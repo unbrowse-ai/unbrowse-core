@@ -149,6 +149,17 @@ pub async fn log_action(state: &mut DaemonState, action: &str, cmd: &Value) -> O
         ("fill" | "type" | "select", Some(sel)) => field_name(state, sel).await,
         _ => None,
     };
+    // A choice made by a click is the caller's value as much as text they typed: a radio or a box that a form sends
+    // by its name and its value (`size=medium`). The step is logged with both, as a fill is, so a route learned from
+    // it takes the choice as an input and does not send the first choice ever after.
+    let chosen = match (action, selector) {
+        ("click" | "check", Some(sel)) => chosen_control(state, sel).await,
+        _ => None,
+    };
+    let (field, value) = match chosen {
+        Some((name, sent)) => (Some(name), Some(Value::String(sent))),
+        None => (field, value),
+    };
     // What finds the element again on a later visit: a snapshot's ref names it for that snapshot alone.
     let locator = match selector {
         Some(sel) if STEPS_ON_AN_ELEMENT.contains(&action) => element_locator(state, sel).await,
@@ -269,6 +280,25 @@ pub(super) async fn element_locator(state: &DaemonState, selector: &str) -> Opti
         .await
         .ok()
         .and_then(|r| r.get("result")?.get("value")?.as_str().map(String::from))
+}
+
+/// The name and the value a form sends for the control at `selector`, when a click on it is a choice: a radio or a
+/// checkbox with a name, or the label that stands for one. None for anything else a click lands on.
+async fn chosen_control(state: &DaemonState, selector: &str) -> Option<(String, String)> {
+    let mgr = state.browser.as_ref()?;
+    let session_id = mgr.active_session_id().ok()?;
+    let (object_id, sid) = super::element::resolve_element_object_id(&mgr.client, session_id, &state.ref_map, selector, &state.iframe_sessions).await.ok()?;
+    let read = "function() { \
+        const of = (e) => e && e.tagName === 'INPUT' && (e.type === 'radio' || e.type === 'checkbox') && e.name ? e : null; \
+        const e = of(this) || of(this.control) || (this.querySelector ? of(this.querySelector('input[type=radio], input[type=checkbox]')) : null); \
+        return e ? [String(e.name).slice(0, 80), String(e.value).slice(0, 200)] : null; }";
+    let said = mgr
+        .client
+        .send_command("Runtime.callFunctionOn", Some(json!({ "objectId": object_id, "functionDeclaration": read, "returnByValue": true })), Some(&sid))
+        .await
+        .ok()?;
+    let pair = said.get("result")?.get("value")?.as_array()?;
+    Some((pair.first()?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())).filter(|(name, _)| !name.is_empty())
 }
 
 async fn field_name(state: &DaemonState, selector: &str) -> Option<String> {

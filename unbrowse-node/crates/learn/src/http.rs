@@ -637,26 +637,87 @@ pub fn cookie_http_only(line: &str) -> bool {
     line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("httponly"))
 }
 
-/// Whether a Set-Cookie date (`Thu, 01 Jan 1970 00:00:00 GMT`) is in a year already over: a site deleting a cookie
-/// dates it in the past.
-fn expired(date: &str) -> bool {
-    let this_year = 1970 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) / 31_556_952;
-    date.split(|c: char| !c.is_ascii_digit()).filter(|t| t.len() == 4).filter_map(|t| t.parse::<u64>().ok()).next().is_some_and(|year| year < this_year)
+/// A `Set-Cookie` date read the way a browser reads one (RFC 6265 §5.1.1), in Unix seconds: its tokens, split on the
+/// characters the RFC names, give a time (`hh:mm:ss`), a day of the month, a month by its first three letters, and a
+/// year (two digits read as 1970-2069). Any order, any separators (`Thu, 01-Jan-1970 00:00:00 GMT` reads like
+/// `Thu, 01 Jan 1970 00:00:00 GMT`). None for text that isn't a date: the line then names no life.
+pub fn cookie_date(date: &str) -> Option<f64> {
+    let delimiter = |c: char| c == '\t' || (' '..='/').contains(&c) || (';'..='@').contains(&c) || ('['..='`').contains(&c) || ('{'..='~').contains(&c);
+    let (mut time, mut day, mut month, mut year) = (None, None, None, None);
+    for token in date.split(delimiter).filter(|t| !t.is_empty()) {
+        let digits = |t: &str, lo: usize, hi: usize| {
+            let n = t.chars().take_while(char::is_ascii_digit).count();
+            (lo..=hi).contains(&n).then(|| t[..n].parse::<u32>().ok()).flatten()
+        };
+        if time.is_none() {
+            let parts: Vec<&str> = token.splitn(3, ':').collect();
+            if parts.len() == 3 {
+                if let (Some(h), Some(m), Some(s)) = (digits(parts[0], 1, 2), digits(parts[1], 1, 2), digits(parts[2], 1, 2)) {
+                    time = Some((h, m, s));
+                    continue;
+                }
+            }
+        }
+        if day.is_none() {
+            if let Some(d) = digits(token, 1, 2) {
+                day = Some(d);
+                continue;
+            }
+        }
+        if month.is_none() {
+            let lower = token.to_ascii_lowercase();
+            if let Some(i) = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| lower.starts_with(m)) {
+                month = Some(i as u32 + 1);
+                continue;
+            }
+        }
+        if year.is_none() {
+            if let Some(y) = digits(token, 2, 4) {
+                year = Some(match y {
+                    70..=99 => y + 1900,
+                    0..=69 => y + 2000,
+                    y => y,
+                });
+                continue;
+            }
+        }
+    }
+    let ((h, mi, s), d, mo, y) = (time?, day?, month?, year?);
+    if !(1..=31).contains(&d) || y < 1601 || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    // Days from 1970-01-01 to the date, by the civil calendar.
+    let (y, mo) = (i64::from(y) - i64::from(mo <= 2), i64::from(mo));
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + i64::from(h) * 3_600 + i64::from(mi) * 60 + i64::from(s)) as f64)
 }
 
-/// Whether a `Set-Cookie` line ends its cookie: a Max-Age at or under zero, or with none, an Expires already past.
-/// Max-Age wins where a line has both (RFC 6265 §5.3).
-pub(crate) fn ends_the_cookie(line: &str) -> bool {
+/// When a `Set-Cookie` line's cookie runs out, in Unix seconds: from its `Max-Age` when it has one (which wins, RFC 6265
+/// §5.3; zero or less is now), else from its `Expires`. None when it names neither, or a date that doesn't read: a
+/// cookie that lives as long as its session. The one reader of a cookie's life from its line.
+pub fn cookie_expiry(line: &str) -> Option<f64> {
     let attr = |name: &str| {
         line.split(';').skip(1).find_map(|a| {
             let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
             k.eq_ignore_ascii_case(name).then(|| v.to_string())
         })
     };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     match attr("max-age").and_then(|v| v.parse::<i64>().ok()) {
-        Some(seconds) => seconds <= 0,
-        None => attr("expires").is_some_and(|v| expired(&v)),
+        Some(seconds) => Some(if seconds <= 0 { 0.0 } else { now + seconds as f64 }),
+        None => attr("expires").and_then(|v| cookie_date(&v)),
     }
+}
+
+/// Whether a `Set-Cookie` line ends its cookie: its life ([`cookie_expiry`]) is already over, Max-Age winning where a
+/// line has both (RFC 6265 §5.3).
+pub fn ends_the_cookie(line: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    cookie_expiry(line).is_some_and(|e| e <= now)
 }
 
 /// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
@@ -689,10 +750,12 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
                 }
                 "path" if v.starts_with('/') => c.path = v.to_string(),
                 "secure" => c.secure = true,
-                "max-age" if v.parse::<i64>().is_ok_and(|s| s <= 0) => c.value = None,
-                "expires" if expired(v) => c.value = None,
                 _ => {}
             }
+        }
+        // A line whose life is over (Max-Age, or else Expires, already past) takes the cookie off.
+        if ends_the_cookie(line) {
+            c.value = None;
         }
         if refused {
             continue;

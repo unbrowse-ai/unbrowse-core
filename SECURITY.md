@@ -235,6 +235,22 @@ owner's own account.
   (`ledger::writes`): every `GET` and `HEAD` is a read, and writes are never repeated at learn time. A site that
   changes state on a `GET` (an unsubscribe link, a one-click confirm) therefore sees that `GET` again, once or twice,
   while the node learns the page. The node's own routes only: a route another node listed is never probed this way.
+- **What a walk with a fragment can share.** A route is listed under the rule in SHARING.md only when its walk shows
+  it was never at an address with a fragment, or every text it carries is found in what the site served before any
+  of the walk's page code ran. That costs: every route learned before walks recorded their addresses, every route a
+  browsing session taught (its capture records no addresses), and every route a heal rebuilt needs a fresh walk to be
+  listed; a walk at a page with an ad or a sign-in frame whose address has a fragment is held to the rule; and a
+  hash-routed or signed-in page (one whose first document runs code of its own, or came with a cookie) rarely
+  explains its constants, so most such routes stay on the owner's node. What it does not cover: state the site's
+  pages left in the walk's browser profile on an earlier walk (local storage, a cookie the jar didn't keep) that this
+  walk's page code reads and sends: such a value has no address of this walk to be found at.
+  The record of where a walk's browser was counts only when it is whole (`walk::addresses_in`): it closes with a
+  count of its address lines that matches, no failed write and no event the walk lost, no attached frame or page
+  refused to report its moves, every line reads, nothing is recorded outside its opening and closing lines, and every
+  request names a frame or target whose address was recorded first; anything less reads as a walk that
+  may have been at an address with a fragment. One gap stays: an attached frame or popup starts running before the
+  node asks it to report its moves, so a move it makes in that moment is missed while its address at attach is
+  recorded. Holding each new target until it reports (`waitForDebuggerOnStart`) would close it.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the
@@ -243,9 +259,23 @@ owner's own account.
   line that set it or the walk's browser. A cookie the jar held before paths were kept has none recorded, and goes as
   a root-path cookie: to every path of its host, as a browser sends a cookie set with `Path=/`. One the site meant for
   a single path (`/admin`) can then reach the host's other paths until the next walk or answer records its path. Its
-  HttpOnly is never assumed the same way: unknown is hidden from a page's script. The jar holds one entry per name,
-  so two cookies of one name (two paths, two domains) keep one value with the tighter of their facts
-  (`mint::tighter`); which value is kept is the browser's or the site's order, not the node's choice.
+  HttpOnly is never assumed the same way: unknown is hidden from a page's script.
+- **One cookie per name.** A browser can hold several cookies of one name with different paths or domains and sends
+  each only where its own line said. The node's jar holds one per name, and keeps it whole: one line's value with
+  that same line's domain (or its host alone), path and life, never a mix of two lines (`mint::keep_line`). Of two
+  cookies of one name it keeps the narrower (the host alone before any domain, a longer domain before a shorter one,
+  a longer path before a shorter one), and on a tie (two disjoint paths of one length) the one it already held;
+  HttpOnly is never loosened by the choice. Every writer keeps to this: an answer's cookies, a walk's capture and its
+  browser's cookies, a heal, an import, a door's earned cookies. So a value is never sent where its own line didn't
+  send it. The cost: an address only the other cookie's line covers gets no cookie of that name from the node, where
+  a browser would send it that other cookie, and a call there may fail as one with no session would.
+  A line that ends a cookie ends it everywhere the node keeps cookies: by `Max-Age`, or by an `Expires` already past,
+  read as a browser reads the date (RFC 6265 §5.1.1, `http::cookie_date`), Max-Age winning where a line has both. And
+  when the walk's browser is asked what it holds, its answer is the judge: a cookie the walk saw set that the browser
+  no longer holds leaves the jar, even when it holds nothing for the host. Only a well-formed answer is a judgment
+  (`mint::browser_cookie_list`): a query that failed, timed out or answered in another shape is asked again, up to
+  three times, and a walk that still has no answer fails plainly; a heal then changes none of the jar's cookies. No
+  cookie is ever kept on the capture's word alone.
 
 ### References
 

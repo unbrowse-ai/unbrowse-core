@@ -45,9 +45,8 @@ fn at_a_door(ab: &dyn Fn(&[&str]) -> Result<String, MintError>, asked: &url::Url
 /// leaf or a query parameter under a widget's name.
 pub fn harvest_capture(raw: &str) -> MintedSession {
     let mut session = MintedSession::default();
-    // The (domain, path) each name was set for: a line for the same pair is the cookie set again, and one for another
-    // pair is a second cookie under the name, which the session's one entry can't tell apart (`tighter`).
-    let mut set_for: std::collections::HashMap<String, std::collections::HashSet<(Option<String>, String)>> = std::collections::HashMap::new();
+    // One line per name, the jar's way (`keep_line`): the value and the reach, path and HttpOnly of the line that set it.
+    let mut lines: std::collections::HashMap<String, CookieLine> = std::collections::HashMap::new();
     for line in raw.lines() {
         let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
@@ -60,33 +59,23 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
                     if let Some((name, val)) = value.split_once('=') {
                         if let Some(end) = val.find(';') {
                             let name = name.trim().to_string();
-                            session.cookies.insert(name.clone(), val[..end].to_string());
-                            let domain = agent_browser_core::session::set_cookie_domain(value);
-                            let path = set_at.as_ref().map(|at| crate::http::cookie_path(value, at)).unwrap_or_else(|| "/".into());
-                            let pairs = set_for.entry(name.clone()).or_default();
-                            let another = !pairs.is_empty() && !pairs.contains(&(domain.clone(), path.clone()));
-                            pairs.insert((domain.clone(), path.clone()));
-                            // The path it goes to and whether a page's script may read it, as the line said.
-                            if set_at.is_some() {
-                                let facts = agent_browser_core::session::CookieFacts { path, http_only: crate::http::cookie_http_only(value) };
-                                let kept = match session.facts.get(&name).filter(|_| another) {
-                                    Some(old) => tighter(old, &facts),
-                                    None => facts,
-                                };
-                                session.facts.insert(name.clone(), kept);
-                            }
-                            // The line's own `Domain` says how far the cookie goes, kept beside its value so a call
-                            // later sends it where this walk's browser did. A second cookie under the name set for
-                            // one host alone keeps the name to that host.
-                            match domain {
-                                Some(d) if !(another && !session.domains.contains_key(&name)) => {
-                                    session.domains.insert(name, d);
+                            let line = CookieLine {
+                                value: val[..end].to_string(),
+                                domain: agent_browser_core::session::set_cookie_domain(value),
+                                path: set_at.as_ref().map(|at| crate::http::cookie_path(value, at)).unwrap_or_else(|| "/".into()),
+                                http_only: crate::http::cookie_http_only(value),
+                                expires: crate::http::cookie_expiry(value),
+                            };
+                            // A line that ends its cookie (set empty, or its life already over by Max-Age or Expires)
+                            // takes out the one the session holds, when it names the same reach and path.
+                            if line.value.is_empty() || crate::http::ends_the_cookie(value) {
+                                if lines.get(&name).is_some_and(|held| same_scope(held.domain.as_deref(), &held.path, line.domain.as_deref(), &line.path)) {
+                                    lines.remove(&name);
                                 }
-                                Some(_) => {}
-                                None => {
-                                    session.domains.remove(&name);
-                                }
+                                continue;
                             }
+                            let kept = keep_line(lines.remove(&name), line);
+                            lines.insert(name, kept);
                         }
                     }
                 }
@@ -118,6 +107,9 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
                 }
             }
         }
+    }
+    for (name, line) in lines {
+        line.into_session(&name, &mut session, true);
     }
     session
 }
@@ -341,6 +333,7 @@ fn launch_switches() -> Result<Vec<String>, MintError> {
 }
 
 pub use agent_browser_core::session::SeedCookie;
+pub use agent_browser_core::session::CookieFacts;
 
 /// Reads the page's storages through the browser program (the fallback mint, for a machine where the engine can't
 /// launch Chrome): one expression, so both come back in one round trip.
@@ -770,12 +763,14 @@ impl BrowserMint {
             .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))
             .map(|s| s.trace);
         let mut session = harvest_capture(&raw);
-        if let Ok(jar) = _ab(&["--json", "cookies", "get"]) {
-            for (k, v) in cookies_sent_to(&jar, host) {
-                session.cookies.entry(k).or_insert(v);
-            }
-            session.domains.extend(scopes_of(&cookies_of(&jar), host));
-            session.facts.extend(facts_of(&jar, host));
+        // The browser is the judge of the session's cookies. One that won't say leaves none of what the capture saw set:
+        // a heal then changes no cookie of the jar, rather than keep one the page may have taken out since.
+        if let Err(e) = ask_cookies(_ab).and_then(|jar| take_browsers(&mut session, &jar, host)) {
+            eprintln!("   [mint] {e}");
+            session.cookies.clear();
+            session.domains.clear();
+            session.facts.clear();
+            session.judged = false;
         }
         match trace {
             Ok(trace) => Sighting { trace, session },
@@ -796,29 +791,178 @@ pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// What the browser's `--json cookies get` answer says of each cookie it would send to `host` beyond its value: the
-/// path it goes to and whether it is HttpOnly. A cookie the answer says neither of is left out: it is then one whose
-/// script access isn't known, which a page's script is never shown.
+/// What the browser's `--json cookies get` answer says of each cookie the jar would keep for `host` ([`browser_lines`])
+/// beyond its value: the path it goes to and whether it is HttpOnly. A cookie the answer says no HttpOnly of is left
+/// out: it is then one whose script access isn't known, which a page's script is never shown.
 pub fn facts_of(answer: &str, host: &str) -> std::collections::HashMap<String, agent_browser_core::session::CookieFacts> {
-    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
-    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
-    list.iter()
-        .filter(|c| sent_to(c["domain"].as_str().unwrap_or_default(), host))
-        .filter_map(|c| {
-            let name = c["name"].as_str().filter(|n| !n.is_empty())?.to_string();
-            let http_only = c["httpOnly"].as_bool()?;
-            let path = c["path"].as_str().filter(|p| p.starts_with('/')).unwrap_or("/").to_string();
-            Some((name, agent_browser_core::session::CookieFacts { path, http_only }))
-        })
-        // Two cookies the browser holds under one name keep the more restrictive of their facts (`tighter`).
-        .fold(std::collections::HashMap::new(), |mut all, (name, f)| {
-            let kept = match all.get(&name) {
-                Some(old) => tighter(old, &f),
-                None => f,
-            };
-            all.insert(name, kept);
-            all
-        })
+    browser_lines(answer, host).into_iter().filter_map(|(name, line, known)| known.then_some((name, agent_browser_core::session::CookieFacts { path: line.path, http_only: line.http_only, expires: line.expires }))).collect()
+}
+
+/// One cookie line: a value with the reach (`domain`, None for the host alone), path and HttpOnly of the line that
+/// set it. They travel together: a value never goes where its own line didn't send it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CookieLine {
+    pub value: String,
+    pub domain: Option<String>,
+    pub path: String,
+    pub http_only: bool,
+    /// When it runs out, in Unix seconds, as its own line said; None for a session cookie.
+    pub expires: Option<f64>,
+}
+
+
+impl CookieLine {
+    /// Puts the line in a session as its one entry for `name`: its value, its reach (none for the host alone), and,
+    /// when its HttpOnly is `known`, its path and HttpOnly; when it isn't, no facts, which read as unknown and hidden.
+    fn into_session(self, name: &str, session: &mut MintedSession, known: bool) {
+        session.cookies.insert(name.to_string(), self.value);
+        match self.domain {
+            Some(d) => {
+                session.domains.insert(name.to_string(), d.to_ascii_lowercase());
+            }
+            None => {
+                session.domains.remove(name);
+            }
+        }
+        if known {
+            session.facts.insert(name.to_string(), agent_browser_core::session::CookieFacts { path: self.path, http_only: self.http_only, expires: self.expires });
+        } else {
+            session.facts.remove(name);
+        }
+    }
+}
+
+/// Whether a cookie set for (`a_domain`, `a_path`) reaches strictly fewer addresses than one set for (`b_domain`,
+/// `b_path`) by the measure the jar keeps one cookie per name by: the host alone is narrower than any domain, a longer
+/// domain narrower than a shorter one, and under one reach a longer path narrower than a shorter one.
+pub fn narrower_than(a_domain: Option<&str>, a_path: &str, b_domain: Option<&str>, b_path: &str) -> bool {
+    let reach = |d: Option<&str>| d.map_or(usize::MAX, |d| d.trim_start_matches('.').len());
+    (reach(a_domain), a_path.len()) > (reach(b_domain), b_path.len())
+}
+
+/// Whether two lines set the same cookie: the same reach and the same path. Then the later one replaces the earlier.
+pub fn same_scope(a_domain: Option<&str>, a_path: &str, b_domain: Option<&str>, b_path: &str) -> bool {
+    let reach = |d: Option<&str>| d.map(|d| d.trim_start_matches('.').to_ascii_lowercase());
+    reach(a_domain) == reach(b_domain) && a_path == b_path
+}
+
+/// The one line the jar keeps for a name when `new` arrives after `held`. The jar holds one cookie per name, where a
+/// browser can hold several of one name with different reaches or paths and sends each only where its own line said:
+/// so the value it keeps carries its own line's reach and path, and is never sent anywhere that line didn't cover.
+///
+/// - The same reach and path: the same cookie set again, and the new line replaces it.
+/// - Otherwise, the narrower of the two ([`narrower_than`]) is kept, its value with its own reach and path; on a tie
+///   (two disjoint paths of one length) the one already held stays.
+/// - HttpOnly is never loosened by the choice: if either line said HttpOnly, the kept one is HttpOnly.
+///
+/// The cost: an address only the other cookie's line covers gets no cookie of that name from the node, where a
+/// browser would send it the other one.
+pub fn keep_line(held: Option<CookieLine>, new: CookieLine) -> CookieLine {
+    let Some(held) = held else { return new };
+    if same_scope(new.domain.as_deref(), &new.path, held.domain.as_deref(), &held.path) {
+        return new;
+    }
+    let http_only = new.http_only || held.http_only;
+    let mut kept = if narrower_than(new.domain.as_deref(), &new.path, held.domain.as_deref(), &held.path) { new } else { held };
+    kept.http_only = http_only;
+    kept
+}
+
+/// The cookies the browser's `--json cookies get` answer holds that it would send to `host`, one per name the jar's
+/// way ([`keep_line`]): each with its own line's value, reach, path and HttpOnly, and whether the browser said its
+/// HttpOnly. DevTools reports a cookie set for a whole domain with the leading dot, and one for its host alone bare.
+pub fn browser_lines(answer: &str, host: &str) -> Vec<(String, CookieLine, bool)> {
+    let list = browser_cookie_list(answer).unwrap_or_default();
+    let mut kept: Vec<(String, CookieLine, bool)> = Vec::new();
+    for c in &list {
+        let (Some(name), Some(value)) = (c["name"].as_str().filter(|n| !n.is_empty()), c["value"].as_str()) else { continue };
+        let domain = c["domain"].as_str().unwrap_or_default();
+        if !sent_to(domain, host) {
+            continue;
+        }
+        let known = c["httpOnly"].as_bool().is_some();
+        let line = CookieLine {
+            value: value.to_string(),
+            domain: domain.starts_with('.').then(|| domain.to_ascii_lowercase()),
+            path: c["path"].as_str().filter(|p| p.starts_with('/')).unwrap_or("/").to_string(),
+            http_only: c["httpOnly"].as_bool().unwrap_or(true),
+            // DevTools says -1 for a cookie that lives as long as its session.
+            expires: c["expires"].as_f64().filter(|e| *e > 0.0),
+        };
+        match kept.iter().position(|(n, _, _)| n == name) {
+            Some(i) => {
+                let (_, held, held_known) = kept.remove(i);
+                let both = held_known && known;
+                kept.insert(i, (name.to_string(), keep_line(Some(held), line), both));
+            }
+            None => kept.push((name.to_string(), line, known)),
+        }
+    }
+    kept
+}
+
+/// Puts the browser's cookies for `host` into `session`, one per name, each with its own line's reach and facts
+/// ([`browser_lines`]): the live jar is what the browser would send, so its word replaces what the capture said of a
+/// name, value and reach and facts together, and a name the capture holds that the browser doesn't leaves.
+pub fn take_browsers(session: &mut MintedSession, answer: &str, host: &str) -> Result<(), MintError> {
+    if !browser_answered(answer) {
+        return Err(MintError::Browser("the browser's answer about its cookies is not one: no session is kept on the capture's word alone".into()));
+    }
+    let held = browser_lines(answer, host);
+    // The browser is the judge of what it holds: a cookie the walk saw set that it no longer holds for this host (the
+    // site took it out, its life ran out, another line replaced it) is not kept, however the capture read it.
+    let gone: Vec<String> = session.cookies.keys().filter(|k| !held.iter().any(|(n, _, _)| n == *k)).cloned().collect();
+    for name in gone {
+        session.cookies.remove(&name);
+        session.domains.remove(&name);
+        session.facts.remove(&name);
+    }
+    for (name, line, known) in held {
+        line.into_session(&name, session, known);
+    }
+    session.judged = true;
+    Ok(())
+}
+
+/// Whether a `--json cookies get` answer is one: the browser answered with its list, empty or not. An empty answer is
+/// no browser asked, which says nothing of what it holds.
+pub fn browser_answered(answer: &str) -> bool {
+    browser_cookie_list(answer).is_some()
+}
+
+/// The cookies a browser's answer lists, when the answer is one: JSON whose `cookies` (or `data.cookies`) is a list
+/// of cookies, each with a name, a value and a domain as text. An empty list is an answer; anything else (an error
+/// said in text, a list of something else, a cookie without its name or value) is not, and says nothing of what the
+/// browser holds. The one reader of the browser's answer: every path that is judged by it asks here.
+pub fn browser_cookie_list(answer: &str) -> Option<Vec<serde_json::Value>> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies"))?.as_array()?.clone();
+    let whole = |c: &serde_json::Value| ["name", "value", "domain"].iter().all(|k| c.get(*k).is_some_and(serde_json::Value::is_string));
+    list.iter().all(whole).then_some(list)
+}
+
+/// The browser's answer to which cookies it holds, asked up to [`COOKIE_ASKS`] times until it gives one
+/// ([`browser_cookie_list`]): a command that failed, timed out or answered in another shape is asked again. None of
+/// those is a judgment, so when no answer comes the walk fails plainly rather than keep cookies on the capture's word.
+pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<String, MintError> {
+    let mut last = String::new();
+    for _ in 0..COOKIE_ASKS {
+        match ab(&["--json", "cookies", "get"]) {
+            Ok(answer) if browser_answered(&answer) => return Ok(answer),
+            Ok(answer) => last = format!("an answer in another shape ({} bytes)", answer.len()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(MintError::Browser(format!("the browser didn't say which cookies it holds, asked {COOKIE_ASKS} times ({last}): no session is kept on the capture's word alone")))
+}
+
+/// How many times a walk asks its browser which cookies it holds before it gives up.
+pub const COOKIE_ASKS: usize = 3;
+
+/// The browser's cookies for `host`, one per name ([`browser_lines`]), as (name, value, domain as DevTools reports it):
+/// what the jar is made from.
+pub fn held_for(answer: &str, host: &str) -> Vec<(String, String, String)> {
+    browser_lines(answer, host).into_iter().map(|(name, line, _)| (name, line.value, line.domain.unwrap_or_else(|| host.to_ascii_lowercase()))).collect()
 }
 
 /// Whether the browser sends a cookie it holds under `domain` (as DevTools reports it) to `host`. A cookie set with a
@@ -833,33 +977,18 @@ pub fn sent_to(domain: &str, host: &str) -> bool {
     }
 }
 
-/// The cookies in the browser's `--json cookies get` answer that it would send to `host`. The browser holds every
-/// frame's and every other site's cookies too; sent along, they swell a request past what the site accepts.
+/// The cookies in the browser's `--json cookies get` answer that it would send to `host`, one per name the jar's way
+/// ([`browser_lines`]). The browser holds every frame's and every other site's cookies too; sent along, they swell a
+/// request past what the site accepts.
 pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
-    cookies_of(answer).into_iter().filter(|(_, _, d)| sent_to(d, host)).map(|(k, v, _)| (k, v)).collect()
+    browser_lines(answer, host).into_iter().map(|(name, line, _)| (name, line.value)).collect()
 }
 
-/// The reach of the cookies a browser holds for `host`, by name: those set for a whole domain (DevTools reports
-/// them with the leading dot), so a caller can keep the `Domain` beside the jar's value and send the cookie where
-/// this browser would — down the site, as far as the domain goes. A cookie set for one host alone is left out: its
-/// host is the whole of its reach, and the jar alone says where it goes.
-///
-/// Two cookies under one name the browser would both send to `host`, one of them for that host alone, keep the name to
-/// the host: the jar holds one entry per name and takes the narrower reach.
-pub fn scopes_of(held: &[(String, String, String)], host: &str) -> std::collections::HashMap<String, String> {
-    let host_only: std::collections::HashSet<&String> = held.iter().filter(|(_, _, d)| !d.starts_with('.') && sent_to(d, host)).map(|(k, _, _)| k).collect();
-    held.iter()
-        .filter(|(k, _, d)| d.starts_with('.') && sent_to(d, host) && !host_only.contains(k))
-        .map(|(k, _, d)| (k.clone(), d.to_ascii_lowercase()))
-        .collect()
-}
-
-/// The facts the jar keeps when two cookies of one name collapse into its one entry (two paths, two domains, one
-/// HttpOnly and one not): the more restrictive of each. HttpOnly if either is, and the narrower path (the longer one:
-/// a request under it is under both). Which value the entry holds the browser's own order decides; what it may reach
-/// and who may read it is never wider than either cookie's.
-pub fn tighter(a: &agent_browser_core::session::CookieFacts, b: &agent_browser_core::session::CookieFacts) -> agent_browser_core::session::CookieFacts {
-    agent_browser_core::session::CookieFacts { path: if b.path.len() > a.path.len() { b.path.clone() } else { a.path.clone() }, http_only: a.http_only || b.http_only }
+/// The reach of the cookies a browser holds for `host`, by name: the `Domain` of the one line per name the jar keeps
+/// ([`browser_lines`]), when that line was set for a whole domain (DevTools reports it with the leading dot). A name
+/// whose kept line was set for the host alone has none: its host is the whole of its reach.
+pub fn scopes_of(answer: &str, host: &str) -> std::collections::HashMap<String, String> {
+    browser_lines(answer, host).into_iter().filter_map(|(name, line, _)| line.domain.map(|d| (name, d))).collect()
 }
 
 /// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
@@ -915,7 +1044,22 @@ pub(crate) fn live_endpoint(opts: &agent_browser_core::session::MintOptions) -> 
 
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
+    /// The in-process walk, its cookies judged by the browser's own answer (`MintedSession::browser_answer`), read as every
+    /// path reads it ([`take_browsers`]): one per name, each with its own reach and facts. A walk whose browser handed
+    /// over no answer that reads as one keeps no session: it fails plainly.
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+        let host = url.host_str().unwrap_or_default();
+        let Some(mut session) = self.mint_in_process_raw(url)? else { return Ok(None) };
+        let answer = session.browser_answer.take().map(|a| a.to_string()).unwrap_or_default();
+        // What the core read from the same answer is put aside: the reader here decides.
+        session.cookies.clear();
+        session.domains.clear();
+        session.facts.clear();
+        take_browsers(&mut session, &answer, host)?;
+        Ok(Some(session))
+    }
+
+    fn mint_in_process_raw(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
         let opts = agent_browser_core::session::MintOptions {
@@ -1064,13 +1208,13 @@ fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
 
 /// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
 /// (`Max-Age=0`) is not a clearance.
-pub(crate) fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
-    let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
+pub(crate) fn set_cookie(line: &str) -> Option<(String, String, Option<String>)> {
+    let (pair, rest) = line.split_once(';').unwrap_or((line, ""));
     let (name, value) = pair.split_once('=')?;
     let name = name.trim();
     let value = value.trim();
-    let cleared = rest.to_ascii_lowercase();
-    if name.is_empty() || cleared.contains("max-age=0") || cleared.contains("01 jan 1970") {
+    // A line that ends its cookie (its life already over, by Max-Age or else Expires) earns nothing.
+    if name.is_empty() || crate::http::ends_the_cookie(line) {
         return None;
     }
     let domain = rest.split(';').find_map(|p| {
@@ -1241,7 +1385,7 @@ pub(crate) fn earned_at_the_door(
             if name.eq_ignore_ascii_case("set-cookie") {
                 if let Some(c) = set_cookie(value) {
                     if !earned.iter().any(|(k, _, _)| k == &c.0) {
-                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value) });
+                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value), expires: crate::http::cookie_expiry(value) });
                         earned.push(c);
                     }
                 }
@@ -1260,7 +1404,7 @@ pub(crate) fn earned_at_the_door(
     for (name, value) in run.cookies {
         if !earned.iter().any(|(k, _, _)| k == &name) {
             // The page's own script wrote it, so its script may read it.
-            facts.insert(name.clone(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false });
+            facts.insert(name.clone(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false, expires: None });
             earned.push((name, value, None));
         }
     }
@@ -1365,12 +1509,9 @@ impl BrowserMint {
         // The live jar is the session the browser would send: a cookie it
         // already held (SESSION, clearance) is not re-set by every response,
         // so the capture alone would hand plain HTTP a stale value.
-        if let Ok(jar) = ab(&["--json", "cookies", "get"]) {
-            let host = url.host_str().unwrap_or_default();
-            session.cookies.extend(cookies_sent_to(&jar, host));
-            session.domains.extend(scopes_of(&cookies_of(&jar), host));
-            session.facts.extend(facts_of(&jar, host));
-        }
+        let host = url.host_str().unwrap_or_default();
+        let jar = ask_cookies(&ab)?;
+        take_browsers(&mut session, &jar, host)?;
         // What the page kept for its own code, as the walk left it: a signing bridge boots the page's scripts again
         // with it in front of them.
         let said = ab(&["eval", STORAGE_JS]).unwrap_or_default();
@@ -1803,23 +1944,114 @@ mod tests {
         assert_eq!(set(Some(false)), serde_json::json!(false));
     }
 
-    /// Two cookies of one name collapse into the jar's one entry with the tighter of their facts, whether the browser
-    /// holds both or the walk saw both lines: HttpOnly if either is, the narrower path, and the host alone if either was.
+    /// Only a well-formed answer from the browser judges a walk's cookies, an empty one included: a command that
+    /// failed, an answer in another shape, or nothing at all says nothing, and is asked again a bounded number of times
+    /// before the walk fails plainly. Such a non-answer never empties a session, and never lets the capture's cookies
+    /// stand on its word alone.
     #[test]
-    fn two_cookies_of_one_name_collapse_to_the_tighter_facts() {
+    fn only_a_well_formed_answer_from_the_browser_judges_the_session() {
+        assert_eq!(browser_cookie_list(r#"{"data":{"cookies":[]}}"#), Some(vec![]), "an empty list is an answer");
+        for not_one in ["", "error: no browser", r#"{"success":false,"error":"timed out"}"#, r#"{"cookies":[{"name":"sid"}]}"#, r#"{"cookies":"none"}"#] {
+            assert!(browser_cookie_list(not_one).is_none(), "{not_one}");
+            let mut session = MintedSession::default();
+            session.cookies.insert("sid".into(), "kept".into());
+            assert!(take_browsers(&mut session, not_one, "shop.test").is_err(), "{not_one}");
+            assert_eq!(session.cookies.get("sid").map(String::as_str), Some("kept"), "a non-answer changes nothing by itself");
+        }
+        let asked = std::cell::Cell::new(0);
+        let flaky = |answers: Vec<Result<String, MintError>>| {
+            asked.set(0);
+            let answers = std::cell::RefCell::new(answers.into_iter());
+            let ab = |_: &[&str]| {
+                asked.set(asked.get() + 1);
+                answers.borrow_mut().next().unwrap_or_else(|| Ok("no".into()))
+            };
+            ask_cookies(&ab)
+        };
+        let good = r#"{"cookies":[{"name":"sid","value":"s","domain":"shop.test","path":"/","httpOnly":true}]}"#.to_string();
+        assert_eq!(flaky(vec![Err(MintError::Browser("busy".into())), Ok("garbage".into()), Ok(good.clone())]).ok(), Some(good));
+        assert_eq!(asked.get(), 3);
+        let gave_up = flaky(vec![Ok(String::new()), Err(MintError::Browser("timed out".into())), Ok("{}".into()), Ok(r#"{"cookies":[]}"#.into())]);
+        assert!(gave_up.is_err_and(|e| e.to_string().contains("asked 3 times")), "a zero-exit empty or malformed answer is no answer");
+        assert_eq!(asked.get(), COOKIE_ASKS, "asked a bounded number of times");
+    }
+
+    /// A line that ends a cookie ends it wherever the node keeps cookies: by Max-Age, or by an Expires already past however
+    /// it is written (earlier this year, with dashes), Max-Age winning where a line has both. A walk's capture takes the
+    /// cookie out when the ending line names its reach and path, and the walk's browser is the judge: a cookie the capture
+    /// saw set that the browser no longer holds is not kept.
+    #[test]
+    fn a_line_that_ends_its_cookie_ends_it_wherever_the_node_keeps_cookies() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let year = 1970 + now / 31_556_952;
+        let earlier = format!("Thu, 01-Jan-{year} 00:00:01 GMT");
+        assert!(crate::http::ends_the_cookie(&format!("sid=old; Path=/; Expires={earlier}")), "an Expires earlier this year");
+        assert!(crate::http::ends_the_cookie("sid=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+        assert!(crate::http::ends_the_cookie("sid=old; Max-Age=0; Expires=Fri, 01 Jan 2100 00:00:00 GMT"), "Max-Age wins");
+        assert!(!crate::http::ends_the_cookie(&format!("sid=new; Max-Age=3600; Expires={earlier}")), "Max-Age wins");
+        assert!(crate::http::cookie_expiry("sid=new; Expires=Fri, 01 Jan 2100 00:00:00 GMT").is_some_and(|e| e > now as f64), "a future Expires is the cookie's life");
+        let line = |set: &str| serde_json::json!({"type": "exchange", "entry": {"request": {"url": "https://www.shop.test/"}, "response": {"headers": [{"name": "set-cookie", "value": set}]}}}).to_string();
+        let walked = |lines: &[String]| harvest_capture(&lines.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n"));
+        let ended = walked(&["sid=old; Domain=.shop.test; Path=/".into(), format!("sid=old; Domain=.shop.test; Path=/; Expires={earlier}")]);
+        assert!(!ended.cookies.contains_key("sid") && !ended.domains.contains_key("sid"));
+        let elsewhere = walked(&["sid=old; Path=/".into(), format!("sid=; Path=/other; Expires={earlier}")]);
+        assert_eq!(elsewhere.cookies.get("sid").map(String::as_str), Some("old"), "a line for another path ends that cookie, not this one");
+        // The browser holds none of it: what the capture kept leaves.
+        let mut session = walked(&["sid=old; Path=/".into(), "pref=p; Path=/".into()]);
+        take_browsers(&mut session, r#"{"data":{"cookies":[{"name":"pref","value":"p","domain":"www.shop.test","path":"/","httpOnly":false}]}}"#, "www.shop.test").unwrap();
+        assert_eq!((session.cookies.contains_key("sid"), session.cookies.get("pref").map(String::as_str)), (false, Some("p")));
+    }
+
+    /// A walk's session that takes in another (a door's clearance) takes each cookie with its own reach and facts: a
+    /// value set for its host alone never keeps the domain an older value of the name had.
+    #[test]
+    fn a_session_taken_in_keeps_each_values_own_reach() {
+        let mut walk = MintedSession::default();
+        walk.cookies.insert("pass".into(), "old".into());
+        walk.domains.insert("pass".into(), ".shop.test".into());
+        walk.facts.insert("pass".into(), CookieFacts { path: "/".into(), http_only: false, expires: None });
+        let mut door = MintedSession::default();
+        door.cookies.insert("pass".into(), "new".into());
+        walk.absorb(door);
+        assert_eq!((walk.cookies["pass"].as_str(), walk.domains.get("pass"), walk.facts.get("pass")), ("new", None, None));
+    }
+
+    /// The jar keeps one cookie per name, and its value always travels with its own line's reach and path: of two
+    /// cookies of one name the narrower is kept with its own facts, on a tie the first, so a value never goes where its
+    /// own line didn't send it. HttpOnly is never loosened by the choice. The capture's lines and the browser's own
+    /// cookies are read alike: disjoint paths of one length, paths that don't nest and differ in length, two domains.
+    #[test]
+    fn a_cookie_value_travels_with_its_own_lines_reach() {
+        let line = |set: &str| serde_json::json!({"type": "exchange", "entry": {"request": {"url": "https://www.shop.test/"}, "response": {"headers": [{"name": "set-cookie", "value": set}]}}}).to_string();
+        let walked = |lines: &[&str]| harvest_capture(&lines.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n"));
+        let kept = |s: &MintedSession| (s.cookies["pair"].clone(), s.domains.get("pair").cloned(), s.facts["pair"].path.clone());
+        // Disjoint paths of one length: the first stays, with its own path.
+        assert_eq!(kept(&walked(&["pair=foo; Path=/foo", "pair=bar; Path=/bar"])), ("foo".into(), None, "/foo".into()));
+        // Paths that don't nest: the longer is narrower, its value with its own path, whichever came first.
+        for order in [["pair=long; Path=/barbaz", "pair=short; Path=/foo"], ["pair=short; Path=/foo", "pair=long; Path=/barbaz"]] {
+            assert_eq!(kept(&walked(&order)), ("long".into(), None, "/barbaz".into()));
+        }
+        // Two domains: the longer is narrower, its value with its own domain, whichever came first.
+        for order in [["pair=wide; Domain=.shop.test; Path=/", "pair=narrow; Domain=.www.shop.test; Path=/"], ["pair=narrow; Domain=.www.shop.test; Path=/", "pair=wide; Domain=.shop.test; Path=/"]] {
+            assert_eq!(kept(&walked(&order)), ("narrow".into(), Some(".www.shop.test".into()), "/".into()));
+        }
+        // The same cookie set again replaces itself; another line's HttpOnly still holds.
+        assert_eq!(walked(&["one=a; Path=/", "one=b; Path=/"]).cookies["one"], "b");
+        let hidden = walked(&["pair=narrow; Path=/admin", "pair=wide; Path=/; HttpOnly"]);
+        assert_eq!((hidden.cookies["pair"].as_str(), hidden.facts["pair"].http_only), ("narrow", true));
+        // The browser holding both: the same choice, value, reach and facts together.
         let answer = r#"{"data":{"cookies":[
-            {"name":"pair","value":"b","domain":"shop.test","path":"/admin","httpOnly":true},
-            {"name":"pair","value":"a","domain":".shop.test","path":"/","httpOnly":false}]}}"#;
-        let facts = facts_of(answer, "shop.test");
-        assert_eq!((facts["pair"].http_only, facts["pair"].path.as_str()), (true, "/admin"));
-        assert!(!scopes_of(&cookies_of(answer), "shop.test").contains_key("pair"), "the host alone, as one of them was");
-        let line = |set: &str| serde_json::json!({"type": "exchange", "entry": {"request": {"url": "https://shop.test/"}, "response": {"headers": [{"name": "set-cookie", "value": set}]}}}).to_string();
-        let session = harvest_capture(&[line("pair=b; Path=/admin; HttpOnly"), line("pair=a; Path=/; Domain=.shop.test")].join("\n"));
-        assert_eq!((session.facts["pair"].http_only, session.facts["pair"].path.as_str()), (true, "/admin"));
-        assert!(!session.domains.contains_key("pair"));
-        // The same cookie set again is that cookie, not a second one: its newer line stands.
-        let again = harvest_capture(&[line("one=a; Path=/; HttpOnly"), line("one=b; Path=/")].join("\n"));
-        assert!(!again.facts["one"].http_only);
+            {"name":"pair","value":"wide","domain":".shop.test","path":"/","httpOnly":true},
+            {"name":"pair","value":"narrow","domain":".www.shop.test","path":"/","httpOnly":false},
+            {"name":"path","value":"foo","domain":"www.shop.test","path":"/foo","httpOnly":false},
+            {"name":"path","value":"bar","domain":"www.shop.test","path":"/bar","httpOnly":false}]}}"#;
+        assert_eq!(cookies_sent_to(answer, "www.shop.test"), vec![("pair".to_string(), "narrow".to_string()), ("path".to_string(), "foo".to_string())]);
+        assert_eq!(scopes_of(answer, "www.shop.test").get("pair").map(String::as_str), Some(".www.shop.test"));
+        let facts = facts_of(answer, "www.shop.test");
+        assert_eq!((facts["pair"].http_only, facts["path"].path.as_str()), (true, "/foo"));
+        // A host the narrow line doesn't reach gets the wide line's own value with its own reach, never the narrow one's.
+        assert_eq!(cookies_sent_to(answer, "api.shop.test"), vec![("pair".to_string(), "wide".to_string())]);
+        assert_eq!(scopes_of(answer, "api.shop.test").get("pair").map(String::as_str), Some(".shop.test"));
     }
 
     /// What the browser knows of each cookie beyond its value is read from its own answer and from the lines the walk
@@ -1858,10 +2090,10 @@ mod tests {
         // And the reach of each is kept beside the value, for the calls that send them later: only the cookie set
         // for the whole domain has a reach to keep.
         assert_eq!(
-            scopes_of(&cookies_of(answer), "help.shop.test"),
+            scopes_of(answer, "help.shop.test"),
             std::collections::HashMap::from([("pref".to_string(), ".shop.test".to_string())])
         );
-        assert!(scopes_of(&cookies_of(answer), "othershop.test").is_empty(), "a cookie's reach never leaves its site");
+        assert!(scopes_of(answer, "othershop.test").is_empty(), "a cookie's reach never leaves its site");
     }
 
     #[test]

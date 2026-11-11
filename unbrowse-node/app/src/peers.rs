@@ -946,7 +946,7 @@ mod tests {
         let route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "route-flights", "site": "www.example.com", "what": "Search flights", "method": "GET", "path": "/api/flights",
             "root": "https://www.example.com/flights?from=SIN", "inputs": [{ "name": "q", "secret": false, "default": "SIN-BKK" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.example.com/api/flights?q={q}",
                 "needs_browser": false, "response_shape": { "flights": [{ "price": "number" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "SIN-BKK" },

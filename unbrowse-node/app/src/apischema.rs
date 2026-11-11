@@ -298,6 +298,12 @@ pub fn types() -> Map<String, Value> {
                     "socket": { "type": "object" },
                     "fetched": r("FetchedFrom"),
                     "share": yes(),
+                    // What the node read of its walk for sharing it (`learn::page_made`, `learn::walk_without_fragment`):
+                    // its own record, read back only by the node.
+                    "page_made": or_null(list(s())),
+                    "walk_without_fragment": yes(),
+                    "given": list(s()),
+                    "session_gave": yes(),
                     "graph": { "type": "object" } }),
                 &["id", "site", "what", "method", "path", "root", "inputs", "steps", "browser_assisted", "write", "provisional", "learned_at", "stats",
                     "listing", "yours", "graph"],
