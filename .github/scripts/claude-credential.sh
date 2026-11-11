@@ -23,12 +23,20 @@ if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
 fi
 
 claude="${CLAUDE_BIN:-}"
+
+# Each token is taken out of the environment before anything else runs: no program started here (mktemp, jq, head, sed,
+# rm) inherits one, and the CLI is given the one token it is asked with and nothing else of this step's.
+for name in "$@"; do
+  eval "held_$name=\${$name:-}"
+  unset "$name"
+done
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 first_set=
 for name in "$@"; do
-  eval "token=\${$name:-}"
+  eval "token=\$held_$name"
   [ -n "$token" ] || { echo "$name: not set"; continue; }
   [ -n "$first_set" ] || first_set="$name"
 
@@ -43,8 +51,8 @@ for name in "$@"; do
   fi
 
   # From an empty directory: the question needs none of the repository's settings, tools or instructions.
-  answer=$(cd "$work" && CLAUDE_CODE_OAUTH_TOKEN="$token" "$claude" -p "Reply with the word ok." \
-    --output-format json --max-turns 1 < /dev/null 2> /dev/null) || true
+  answer=$(cd "$work" && env -i PATH="$PATH" HOME="${HOME:-$work}" CLAUDE_CODE_OAUTH_TOKEN="$token" \
+    "$claude" -p "Reply with the word ok." --output-format json --max-turns 1 < /dev/null 2> /dev/null) || true
   if printf '%s' "$answer" | jq -e '.is_error == false' > /dev/null 2>&1; then
     echo "$name: answers"
     echo "name=$name" >> "$out"
