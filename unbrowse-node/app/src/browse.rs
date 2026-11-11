@@ -379,13 +379,6 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
     });
 }
 
-/// The ways a page may say back a value the node typed (`trace::written_forms`, the one list of how a value may be
-/// written): a second line, behind the rule that no script runs where a secret may sit ([`no_script_near_a_login`]),
-/// since a script can always say it some other way.
-pub(crate) fn said_forms(value: &str) -> Vec<String> {
-    unbrowse_learn::trace::written_forms(value).into_iter().map(|(f, _)| f).collect()
-}
-
 /// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
 /// is filled there: a page can show a login's password itself (a demo site's hint, an account page), and nothing the
 /// browser says back shows one to the agent, filled or not (QA check 5). Kept in memory only.
@@ -427,8 +420,9 @@ pub(crate) fn know(site: &str, secret: &str, name: &str) {
 /// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
 /// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
 fn unsaid(site: &str, text: String) -> String {
-    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)));
-    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
+    let said = |t: String, password: &str, name: &str| unbrowse_learn::trace::Written::of(password).replace_all(&t, name);
+    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said(t, password, name));
+    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said(t, password, name))
 }
 
 /// A page's address as the place a secret was typed: without its fragment, which the page or a link can change
@@ -2583,9 +2577,16 @@ pub fn cookies_answer(site: &str) -> String {
 /// asked at once, and all of them within [`ASK_WAIT`]: one that answers at its door but whose cookies aren't read by
 /// then fails the whole, since its session can't be hidden.
 pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
-    let Ok(dir) = std::fs::read_dir(sockets()) else { return Ok(Vec::new()) };
-    let doors: Vec<PathBuf> = dir
-        .flatten()
+    // No browser folder is no browser running; one that is there and can't be read may hold running browsers whose
+    // sessions can't be hidden.
+    let dir = match std::fs::read_dir(sockets()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("the node couldn't list its running browsers ({e}), so it can't keep their sessions out of this answer")),
+    };
+    let entries: Vec<std::fs::DirEntry> = dir.collect::<Result<_, _>>().map_err(|e| format!("the node couldn't list its running browsers ({e}), so it can't keep their sessions out of this answer"))?;
+    let doors: Vec<PathBuf> = entries
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" }) && answers(p))
         .collect();
@@ -2628,11 +2629,20 @@ pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
         rt.block_on(async {
             let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
             let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
-            Ok(said["cookies"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str().map(String::from)).collect())
+            cookie_values_of(&said)
         })
     })
     .join()
     .map_err(|_| "the read stopped".to_string())?
+}
+
+/// The values in a browser's answer to which cookies it holds, read by the one reader of that answer
+/// (`mint::browser_cookie_list`: a list of cookies, each with a name, a value and a domain as text). An answer of any
+/// other shape is the browser not saying, never a browser that holds nothing: an error, and the answer to the agent
+/// isn't given.
+fn cookie_values_of(said: &serde_json::Value) -> Result<Vec<String>, String> {
+    let list = unbrowse_learn::mint::browser_cookie_list(&said.to_string()).ok_or("its answer wasn't a list of cookies")?;
+    Ok(list.iter().filter_map(|c| c["value"].as_str().map(String::from)).collect())
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
@@ -2954,6 +2964,25 @@ mod tests {
         assert!(!typed_on(site));
         assert!(!profile_file(&sockets(), site).exists(), "the next browser is launched afresh");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A browser's answer to which cookies it holds is read only in its own shape: a list of cookies each with a name, a
+    /// value and a domain as text. A missing list, another shape, or a cookie whose value isn't text is the browser not
+    /// saying, and an error.
+    #[test]
+    fn a_cookie_answer_of_any_other_shape_is_no_answer() {
+        let good = serde_json::json!({ "cookies": [{ "name": "sid", "value": "Zq9xSession", "domain": "shop.example" }] });
+        assert_eq!(cookie_values_of(&good), Ok(vec!["Zq9xSession".to_string()]));
+        assert_eq!(cookie_values_of(&serde_json::json!({ "cookies": [] })), Ok(vec![]));
+        for odd in [
+            serde_json::json!({}),
+            serde_json::json!({ "cookies": {} }),
+            serde_json::json!({ "cookies": "none" }),
+            serde_json::json!({ "cookies": [{ "name": "sid", "value": 7, "domain": "shop.example" }] }),
+            serde_json::json!({ "cookies": [{ "name": "sid", "domain": "shop.example" }] }),
+        ] {
+            assert!(cookie_values_of(&odd).is_err(), "{odd}");
+        }
     }
 
     /// The running browsers are asked for their cookies at once, within one bound: two that answer at their door and then

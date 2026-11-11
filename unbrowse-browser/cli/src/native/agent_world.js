@@ -7,15 +7,17 @@
 // - takes away what can't be answered that way: IndexedDB, the Cache API, the Cookie Store API, the origin's file
 //   system, workers and service workers (a worker could read IndexedDB or the caches), and opening a window;
 // - refuses every way a script here could hand code to the page's own world, where the real values are: a `script`
-//   element, an `on…` handler attribute, a `javascript:` address in any attribute or address property, HTML parsed from
+//   element, an `on…` handler attribute, a script address in any text written to any property or attribute, HTML parsed from
 //   a string (`innerHTML` and its kin, `document.write`, `createContextualFragment`, `DOMParser`, `srcdoc`), XSLT,
 //   `execCommand` and a `blob:` address of its own making;
 // - and hands out a frame's window or document only when that frame's copy of this world has all of the above.
 // Every built-in it uses is taken before any agent code can change one, and called through `Reflect.apply` as taken, so
 // replacing a prototype's method later reaches nothing here. Nothing is configurable once set.
-(() => {
+((activation) => {
   'use strict';
   const g = globalThis;
+  // The built-ins `activation.js` reads with, taken before anything here or any agent code changes one.
+  const act = activation.natives(g);
   const MARK = 'unbrowseSessionCookie';
   const O = Object, R = Reflect;
   const desc = O.getOwnPropertyDescriptor, define = O.defineProperty, getProto = O.getPrototypeOf;
@@ -115,22 +117,30 @@
 
   // No code handed to the page's own world.
   const lower = (s) => apply(toLower, '' + s, []);
-  const bare = (s) => apply(replace, lower(s), [/[\u0000- \u007f- ]/g, '']);
+  const bare = (s) => activation.bare(s, act);
+  // A script address, read as the browser reads one (spaces, tabs, newlines and control characters dropped, any case),
+  // anywhere in the text: an address is written into many places that are not only an address (a refresh's content,
+  // an SVG animation's list of values).
+  const scriptAddress = (value) => activation.holdsScriptAddress(value, act);
   const runsCode = (name, value) => {
     const n = lower(name);
     const local = apply(indexOf, n, [':']) >= 0 ? apply(slice, n, [apply(indexOf, n, [':']) + 1]) : n;
-    return apply(startsWith, local, ['on']) || local === 'srcdoc' || apply(startsWith, bare(value), ['javascript:']) || apply(startsWith, bare(value), ['vbscript:']);
+    return apply(startsWith, local, ['on']) || local === 'srcdoc' || scriptAddress(value);
   };
   const E = g.Element && g.Element.prototype;
   if (E) {
     const realSet = E.setAttribute, realSetNS = E.setAttributeNS, realToggle = E.toggleAttribute;
+    // The value is made text once, and the text checked is the text written: an object whose text changes between
+    // reads gets no second read.
     method(E, 'setAttribute', function setAttribute(name, value) {
-      if (runsCode(name, value)) refuse('an attribute that runs code');
-      return apply(realSet, this, [name, value]);
+      const n = '' + name, v = '' + value;
+      if (runsCode(n, v)) refuse('an attribute that runs code');
+      return apply(realSet, this, [n, v]);
     });
     method(E, 'setAttributeNS', function setAttributeNS(ns, name, value) {
-      if (runsCode(name, value)) refuse('an attribute that runs code');
-      return apply(realSetNS, this, [ns, name, value]);
+      const n = '' + name, v = '' + value;
+      if (runsCode(n, v)) refuse('an attribute that runs code');
+      return apply(realSetNS, this, [ns, n, v]);
     });
     method(E, 'toggleAttribute', function toggleAttribute(name, force) {
       if (runsCode(name, '')) refuse('an attribute that runs code');
@@ -193,17 +203,71 @@
   for (const name of ['XSLTProcessor']) {
     if (desc(g, name)) lock(g, name, { get: function () { refuse(name); }, set: undefined, enumerable: false });
   }
-  // Address properties that would take a `javascript:` address.
-  const urlProps = [
-    ['HTMLAnchorElement', 'href'], ['HTMLAreaElement', 'href'], ['HTMLIFrameElement', 'src'], ['HTMLFrameElement', 'src'],
-    ['HTMLFormElement', 'action'], ['HTMLButtonElement', 'formAction'], ['HTMLInputElement', 'formAction'],
-    ['HTMLObjectElement', 'data'], ['HTMLEmbedElement', 'src'], ['HTMLBaseElement', 'href'], ['HTMLIFrameElement', 'srcdoc'],
-  ];
-  for (const [type, name] of urlProps) {
-    const p = g[type] && g[type].prototype;
-    const was = p && desc(p, name);
-    if (!was || !was.set) continue;
-    lock(p, name, { get: was.get, set: function (v) { if (runsCode(name, v)) refuse('an address that runs code'); apply(was.set, this, [v]); }, enumerable: was.enumerable });
+  // No script address written anywhere: every property of every interface this world has that takes a value, an
+  // address or not (an HTML or SVG link's, an animated string's `baseVal`, a form's `action`, a refresh's content), is
+  // read for one before the value is written. A value that isn't text is made text once where the property holds text,
+  // and that text is what is written.
+  const names = ownKeys(g);
+  for (let i = 0; i < names.length; i++) {
+    let C;
+    try { C = g[names[i]]; } catch (_) { continue; }
+    const p = typeof C === 'function' && C.prototype;
+    if (!p || typeof p !== 'object') continue;
+    const props = ownKeys(p);
+    for (let j = 0; j < props.length; j++) {
+      const name = props[j];
+      const was = desc(p, name);
+      if (!was || !was.set || !was.configurable) continue;
+      try {
+        lock(p, name, {
+          get: was.get,
+          set: function (v) {
+            let pass = v;
+            if (typeof v === 'string') {
+              if (scriptAddress(v)) refuse('a script address');
+            } else if (v !== null && (typeof v === 'object' || typeof v === 'function') && was.get) {
+              let now;
+              try { now = apply(was.get, this, []); } catch (_) { now = undefined; }
+              if (typeof now === 'string') {
+                pass = '' + v;
+                if (scriptAddress(pass)) refuse('a script address');
+              }
+            }
+            apply(was.set, this, [pass]);
+          },
+          enumerable: was.enumerable,
+        });
+      } catch (_) { /* a property the platform won't let be redefined keeps its own setter */ }
+    }
+  }
+  none(g, 'navigation');
+
+  // What the script activates itself (an element's `click()`, an event it dispatches, a form it submits) never runs a
+  // script address the page holds, unless it is a literal no-op (`javascript:void(0)`): the same rule the browser's own
+  // commands keep (`agent_world.rs`, `runs_script_address`).
+  // What activating it could reach, followed as the platform forwards it (`activation.js`: a label to its control, a
+  // control to its form owner wherever that is, an image map to its areas, Enter in a field to its form).
+  const isElement = (el) => { try { return el !== null && el !== undefined && apply(act.nodeType, el, []) === 1; } catch (_) { return false; } };
+  const guard = (el, asInput) => {
+    const t = activation.addresses(el, asInput, act);
+    for (let i = 0; i < t.length; i++) if (activation.runsScript(t[i], act)) refuse('activating a script address');
+  };
+  const HE = g.HTMLElement && g.HTMLElement.prototype, SE2 = g.SVGElement && g.SVGElement.prototype;
+  for (const P of [HE, SE2, E]) {
+    if (!P || !desc(P, 'click')) continue;
+    const real = P.click;
+    method(P, 'click', function click() { guard(this, false); return apply(real, this, []); });
+  }
+  const ET = g.EventTarget && g.EventTarget.prototype;
+  if (ET) {
+    const real = ET.dispatchEvent;
+    method(ET, 'dispatchEvent', function dispatchEvent(ev) { if (isElement(this)) guard(this, true); return apply(real, this, [ev]); });
+  }
+  const FE = g.HTMLFormElement && g.HTMLFormElement.prototype;
+  if (FE) {
+    const realSubmit = FE.submit, realRequest = FE.requestSubmit;
+    method(FE, 'submit', function submit() { guard(this, false); return apply(realSubmit, this, []); });
+    if (realRequest) method(FE, 'requestSubmit', function requestSubmit(by) { if (by !== undefined && by !== null) guard(by, false); guard(this, false); return apply(realRequest, this, by === undefined ? [] : [by]); });
   }
 
   // A frame's window or document only when that frame's copy of this world has all of the above.
@@ -235,4 +299,4 @@
     if (desc(p, 'getSVGDocument')) method(p, 'getSVGDocument', function getSVGDocument() { return null; });
   }
   return true;
-})()
+})

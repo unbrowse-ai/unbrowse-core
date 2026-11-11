@@ -769,27 +769,11 @@ pub fn failure_variant(e: &unbrowse_learn::ReplayError, steps: usize) -> String 
 struct Scrub<'a>(&'a [(String, String)]);
 
 impl Scrub<'_> {
-    fn forms(secret: &str) -> Vec<String> {
-        // Every way a browse reply hides it (markup, base64 and the rest), and the ways an address and a form carry it.
-        let mut forms = crate::browse::said_forms(secret);
-        forms.extend([
-            secret.to_string(),
-            percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string(),
-            url::form_urlencoded::byte_serialize(secret.as_bytes()).collect(),
-            serde_json::to_string(secret).unwrap_or_default().trim_matches('"').to_string(),
-        ]);
-        forms.retain(|f| !f.is_empty());
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-        forms.dedup();
-        forms
-    }
-
     fn text(&self, s: &str) -> String {
         let mut out = s.to_string();
         for (secret, name) in self.0 {
-            for form in Self::forms(secret) {
-                out = out.replace(&form, name);
-            }
+            // Every form the one reader knows (`trace::Written`), each wherever it stands.
+            out = unbrowse_learn::trace::Written::of(secret).replace_all(&out, name);
         }
         out
     }

@@ -551,13 +551,12 @@ pub fn carries_whole(text: &str, value: &str) -> bool {
     })
 }
 
-/// Every way a value may be written as text, the one list of it (each with whether it sits inside longer text by
-/// nature): as itself; as an address carries it (percent-encoded, or form-encoded with `+` for a space); as a JSON
-/// string or markup escapes it (a text node, an attribute, every quote by name or number); and as base64, standard or
-/// for addresses, with or without padding, whole or as the part of a longer encoding that always holds it, at any of
-/// the three places the value can start (these sit inside longer text by nature). [`carries_written`] reads text by
-/// it, and every mask of a value the node holds replaces these.
-pub fn written_forms(value: &str) -> Vec<(String, bool)> {
+/// One layer of the ways a value may be written as text (each with whether it sits inside longer text by nature): as
+/// itself; as an address carries it (percent-encoded, or form-encoded with `+` for a space); as a JSON string or
+/// markup escapes it (a text node, an attribute, every quote by name or number); and as base64, standard or for
+/// addresses, with or without padding, whole or as the part of a longer encoding that always holds it, at any of the
+/// three places the value can start (these sit inside longer text by nature).
+fn written_once(value: &str) -> Vec<(String, bool)> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
     let mut forms: Vec<(String, bool)> = vec![(value.to_string(), false)];
@@ -614,27 +613,149 @@ pub fn written_forms(value: &str) -> Vec<(String, bool)> {
     forms
 }
 
-/// Whether `text` carries `value`, however it is written: any of its [`written_forms`], found in any layer of the
-/// text's escaping ([`readings`]), whole (not inside a longer word or number), or anywhere for a form that sits inside
-/// longer text by nature or a value of [`WRITTEN_ANYWHERE`] characters or more. Case is ignored. The one reading of "this
-/// text still carries that value": the sharing boundary's leftover check, an agent's call guard, the route view an
-/// agent is shown and the masks of what is said to an agent all use it or its forms.
-pub fn carries_written(text: &str, value: &str) -> bool {
-    if value.trim().is_empty() {
-        return false;
+/// How many layers of its own forms the reader applies to a value: base64 of a value already base64, an address's
+/// escape of base64, base64 of a JSON string, and so on, three deep. One layer is how a page or a client usually
+/// writes a value; two is a token wrapped once more on its way (a cookie that holds a base64 blob, sent in a base64
+/// header); three covers one more wrapping than anything seen in a walk, and the count of forms stays bounded
+/// ([`WRITTEN_FORMS_MOST`]). A transform the reader doesn't know (a reversal, a cipher, a split) or nesting deeper than
+/// this isn't seen (SECURITY.md, "What isn't defended").
+pub const WRITTEN_DEPTH: usize = 3;
+/// The most forms one value is read in, its own first, then each layer's in turn.
+pub const WRITTEN_FORMS_MOST: usize = 2048;
+/// A form longer than this (in bytes) isn't written again in a further layer: a value that long is read as it is and in
+/// one layer of its forms, which bounds the work on a long value.
+pub const WRITTEN_FORM_LONGEST: usize = 2048;
+
+/// Every way a value may be written as text, the one list of it: [`written_once`] applied to the value, then to each
+/// form it gave, [`WRITTEN_DEPTH`] layers deep, at most [`WRITTEN_FORMS_MOST`] forms. Each says whether it sits inside
+/// longer text by nature (any layer of base64 does). [`carries_written`] reads text by it, and every mask of a value the
+/// node holds replaces these ([`Written`]).
+pub fn written_forms(value: &str) -> Vec<(String, bool)> {
+    let mut all: Vec<(String, bool)> = written_once(value);
+    let mut seen: std::collections::HashSet<String> = all.iter().map(|(f, _)| f.clone()).collect();
+    let mut layer: Vec<(String, bool)> = all.iter().skip(1).cloned().collect();
+    for _ in 1..WRITTEN_DEPTH {
+        let mut next = Vec::new();
+        for (form, within) in &layer {
+            if form.len() > WRITTEN_FORM_LONGEST {
+                continue;
+            }
+            for (again, inside) in written_once(form).into_iter().skip(1) {
+                if all.len() >= WRITTEN_FORMS_MOST {
+                    return all;
+                }
+                if seen.insert(again.clone()) {
+                    all.push((again.clone(), *within || inside));
+                    next.push((again, *within || inside));
+                }
+            }
+        }
+        layer = next;
     }
-    let long = value.chars().count() >= WRITTEN_ANYWHERE;
-    let readings = readings(text);
-    written_forms(value).iter().any(|(form, within)| {
-        let f = form.to_lowercase();
-        readings.iter().any(|r| {
-            r.match_indices(f.as_str()).any(|(at, _)| {
-                let before = r[..at].chars().next_back();
-                let after = r[at + f.len()..].chars().next();
-                long || *within || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
-            })
+    all
+}
+
+/// A value's [`written_forms`], ready to find in text and to replace: built once per value and kept a while.
+pub struct Written {
+    forms: Vec<(String, bool)>,
+    /// The forms in lower case, found overlapping, each with whether it may stand inside longer text.
+    detect: Option<(aho_corasick::AhoCorasick, Vec<bool>)>,
+    /// The forms as written, longest first where they overlap, for a mask.
+    replace: Option<aho_corasick::AhoCorasick>,
+    long: bool,
+}
+
+/// The values a [`Written`] was built for lately; dropped whole when it grows past this.
+const WRITTEN_KEPT: usize = 1024;
+static WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<Written>>>> = std::sync::Mutex::new(None);
+
+impl Written {
+    /// The reader for `value`.
+    pub fn of(value: &str) -> std::sync::Arc<Written> {
+        let mut kept = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = kept.get_or_insert_with(Default::default);
+        if let Some(w) = map.get(value) {
+            return w.clone();
+        }
+        if map.len() >= WRITTEN_KEPT {
+            map.clear();
+        }
+        let w = std::sync::Arc::new(Written::build(value));
+        map.insert(value.to_string(), w.clone());
+        w
+    }
+
+    fn build(value: &str) -> Written {
+        let forms: Vec<(String, bool)> = if value.trim().is_empty() { Vec::new() } else { written_forms(value).into_iter().filter(|(f, _)| !f.is_empty()).collect() };
+        let mut lower: Vec<(String, bool)> = Vec::new();
+        for (f, within) in &forms {
+            let l = f.to_lowercase();
+            match lower.iter_mut().find(|(g, _)| *g == l) {
+                Some((_, w)) => *w |= *within,
+                None => lower.push((l, *within)),
+            }
+        }
+        let detect = (!lower.is_empty())
+            .then(|| aho_corasick::AhoCorasick::new(lower.iter().map(|(f, _)| f.as_str())).ok().map(|ac| (ac, lower.iter().map(|(_, w)| *w).collect())))
+            .flatten();
+        let replace = (!forms.is_empty())
+            .then(|| aho_corasick::AhoCorasick::builder().match_kind(aho_corasick::MatchKind::LeftmostLongest).build(forms.iter().map(|(f, _)| f.as_str())).ok())
+            .flatten();
+        Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE }
+    }
+
+    /// The reader for `value` with no finder, as one that couldn't build reads: for tests of that path.
+    #[cfg(test)]
+    pub(crate) fn without_finder(value: &str) -> Written {
+        Written { detect: None, replace: None, ..Written::build(value) }
+    }
+
+    /// The forms, the value's own first.
+    pub fn forms(&self) -> &[(String, bool)] {
+        &self.forms
+    }
+
+    /// Whether `text` carries the value ([`carries_written`]). Should the finder not have built (it can refuse a set
+    /// past its own limits), each form is looked for on its own: slower, never a reading that found nothing because it
+    /// didn't run.
+    pub fn carries(&self, text: &str) -> bool {
+        let counts = |r: &str, at: usize, end: usize, within: bool| {
+            let before = r[..at].chars().next_back();
+            let after = r[end..].chars().next();
+            self.long || within || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
+        };
+        readings(text).iter().any(|r| match &self.detect {
+            Some((ac, within)) => ac.find_overlapping_iter(r.as_str()).any(|m| counts(r, m.start(), m.end(), within[m.pattern().as_usize()])),
+            None => self.forms.iter().any(|(f, within)| {
+                let f = f.to_lowercase();
+                r.match_indices(f.as_str()).any(|(at, _)| counts(r, at, at + f.len(), *within))
+            }),
         })
-    })
+    }
+
+    /// `text` with every form of the value, wherever it stands, said as `with`. Without a finder, each form is replaced
+    /// on its own, longest first.
+    pub fn replace_all(&self, text: &str, with: &str) -> String {
+        match &self.replace {
+            Some(ac) => ac.replace_all(text, &vec![with; ac.patterns_len()]),
+            None => {
+                let mut forms: Vec<&str> = self.forms.iter().map(|(f, _)| f.as_str()).collect();
+                forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+                forms.into_iter().fold(text.to_string(), |t, f| t.replace(f, with))
+            }
+        }
+    }
+}
+
+/// Whether `text` carries `value`, however it is written: any of its [`written_forms`] (to [`WRITTEN_DEPTH`] layers),
+/// found in any layer of the text's escaping ([`readings`]), whole (not inside a longer word or number), or anywhere for
+/// a form that sits inside longer text by nature or a value of [`WRITTEN_ANYWHERE`] characters or more. Case is
+/// ignored. Read in one pass over each layer of the text, however many forms there are, so a large text costs its
+/// length times its layers. The one reading of "this text still carries that value": the sharing boundary's leftover
+/// check, an agent's call guard, the route view an agent is shown and the masks of what is said to an agent all use it
+/// or its forms. A transform it doesn't know, or nesting deeper than [`WRITTEN_DEPTH`], isn't seen.
+pub fn carries_written(text: &str, value: &str) -> bool {
+    !value.trim().is_empty() && Written::of(value).carries(text)
 }
 
 /// A value at least this long is carried wherever it stands, inside a longer word too: too long to turn up by chance.
@@ -913,6 +1034,46 @@ struct HarHeader {
 #[cfg(test)]
 mod tests {
     use super::{asked_pairs, fragment_credential, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{carries_written, written_forms, WRITTEN_FORMS_MOST, WRITTEN_FORM_LONGEST};
+
+    /// The reader applies its own forms to its own output, three layers deep: a value base64'd twice, base64 of its
+    /// address escape, the escape of its base64, three wrappings; a fourth isn't read, and the forms stay bounded.
+    /// A reader whose finder couldn't be built reads and masks the same, slower: never one that finds nothing.
+    #[test]
+    fn a_reader_without_its_finder_still_reads_and_masks() {
+        use base64::Engine;
+        let v = "case-4471-private";
+        let twice = base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::STANDARD.encode(v));
+        let plain = super::Written::without_finder(v);
+        let text = format!("a {v} b {twice} c");
+        assert!(plain.carries(&text) && plain.carries(&twice));
+        assert!(!plain.carries("nothing here"));
+        assert_eq!(plain.replace_all(&text, "{q}"), super::Written::of(v).replace_all(&text, "{q}"));
+        assert!(!plain.replace_all(&text, "{q}").contains(v));
+    }
+
+    #[test]
+    fn a_value_written_inside_its_own_forms_is_read_three_deep() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let v = "case-4471-private";
+        let b = |s: &str| STANDARD.encode(s);
+        let pct = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+        for (how, text) in [
+            ("twice base64", format!("{{\"t\":\"{}\"}}", b(&b(v)))),
+            ("base64 of its escape", format!("x={}", b(&pct(&format!("q={v}&n=1"))))),
+            ("the escape of its base64", format!("{{\"t\":\"{}\"}}", pct(&b(v)))),
+            ("base64 of a JSON string holding it", b(&format!("{{\"q\":\"{v}\"}}"))),
+            ("three wrappings", URL_SAFE_NO_PAD.encode(b(&b(v)))),
+        ] {
+            assert!(carries_written(&text, v), "{how}: {text}");
+        }
+        assert!(!carries_written(&b(&b(&b(&b(v)))), v), "a fourth layer isn't read");
+        assert!(!carries_written("nothing of it here", v));
+        assert!(written_forms(v).len() <= WRITTEN_FORMS_MOST);
+        let long = "x".repeat(WRITTEN_FORM_LONGEST * 2);
+        assert!(written_forms(&long).len() <= WRITTEN_FORMS_MOST, "a long value is bounded too");
+    }
 
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
     /// holds a bracket is still text.

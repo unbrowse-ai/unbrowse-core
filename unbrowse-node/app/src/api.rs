@@ -177,14 +177,9 @@ pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: 
         match v {
             Value::String(t) => {
                 for (name, value) in own {
-                    // Every way a page or a site says a value back as text (`browse::said_forms`): as itself, as an address
-                    // carries it, as JSON or markup escapes it, as base64.
-                    let forms = crate::browse::said_forms(value);
-                    for f in forms.iter().filter(|f| !f.is_empty()) {
-                        if t.contains(f.as_str()) {
-                            *t = t.replace(f.as_str(), &format!("{{{name}}}"));
-                        }
-                    }
+                    // Every way a page or a site says a value back as text (`trace::Written`): as itself, as an address
+                    // carries it, as JSON or markup escapes it, as base64, and those again, three layers deep.
+                    *t = unbrowse_learn::trace::Written::of(value).replace_all(t, &format!("{{{name}}}"));
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(|i| walk(i, own)),
@@ -684,7 +679,16 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
 /// `r` with every value the node holds as a site's session said as `{session}` ([`crate::session_held`]): the last
 /// pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer is given.
 async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
-    let held = match tokio::task::spawn_blocking(crate::session_held::read).await {
+    // A test's scratch home is the thread's own: the read runs on another thread, which is handed it, so a test never
+    // reads the owner's real jars or asks the owner's running browsers.
+    #[cfg(test)]
+    let home = crate::store::home();
+    let read = move || {
+        #[cfg(test)]
+        crate::store::use_home(&home);
+        crate::session_held::read()
+    };
+    let held = match tokio::task::spawn_blocking(read).await {
         Ok(Ok(held)) => held,
         Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),

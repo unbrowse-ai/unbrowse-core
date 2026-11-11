@@ -425,6 +425,36 @@ fn an_eval_of_document_cookie_never_hands_an_agent_the_session() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What the node can't read of what it holds as the session can't be hidden, so the answer isn't given: a jar that is
+/// there and won't parse, and a browser folder that is there and can't be listed. No jar folder and no browser folder
+/// is nothing held, and the answer goes.
+#[test]
+fn a_session_the_node_cannot_read_refuses_the_answer() {
+    let home = store::scratch_home("session-unread");
+    let (rt, node, agent) = agent_node(&home);
+    let _ = std::fs::remove_dir_all(store::jars_dir());
+    assert_eq!(heard_by_an_agent(&rt, &node, &agent, json!("plain words")), "\"plain words\"", "nothing held, the answer goes");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    std::fs::write(store::jar_path("shop.example"), b"{ not a jar").unwrap();
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!("plain words"));
+    assert!(heard.contains("can't keep the session it holds out of this answer"), "{heard}");
+    std::fs::remove_file(store::jar_path("shop.example")).unwrap();
+    // A file of a jar's name that holds JSON of another shape (a stale graph) is no jar, and holds nothing sent.
+    std::fs::write(store::jar_path("shop.example.graph"), br#"{"steps":[{"url":"https://shop.example/"}]}"#).unwrap();
+    assert_eq!(heard_by_an_agent(&rt, &node, &agent, json!("plain words")), "\"plain words\"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let browsers = store::home().join("browser");
+        std::fs::create_dir_all(&browsers).unwrap();
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let heard = heard_by_an_agent(&rt, &node, &agent, json!("plain words"));
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(heard.contains("couldn't list its running browsers"), "{heard}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A walk's capture holds the cookies the walk's browser sent: a page that reflects one into the address of a call it
 /// makes puts it in the list of calls the walk answers with (`unbrowse_walk`'s candidates), and that list says
 /// `{session}` there, even after the walk's browser has gone and its jar holds nothing.
@@ -582,6 +612,16 @@ fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
     let refused = r.callable_by_an_agent().expect_err("base64 in a body constant");
     assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
     let shared = crate::recipe::compile_with(&r, false).expect_err("not listed");
+    assert!(shared.contains("still appears"), "{shared}");
+    // Twice: the reader applies its own forms to its own output.
+    let twice = base64::engine::general_purpose::STANDARD.encode(&b64);
+    let mut r2 = r.clone();
+    r2.id = "in-body-b64-twice".into();
+    r2.graph.steps[0].fields[1].class = unbrowse_learn::Class::Constant { value: twice.clone(), origin: None };
+    r2.graph.steps[0].body = Some(unbrowse_learn::Body::Json { template: json!({ "t": twice }), types: Default::default() });
+    let refused = r2.callable_by_an_agent().expect_err("twice-base64 in a body constant");
+    assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
+    let shared = crate::recipe::compile_with(&r2, false).expect_err("and it isn't listed");
     assert!(shared.contains("still appears"), "{shared}");
     // What the signing sandbox runs with.
     let plain = || {
