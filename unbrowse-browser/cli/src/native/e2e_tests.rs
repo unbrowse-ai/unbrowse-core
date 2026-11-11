@@ -7433,6 +7433,160 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
     server.abort();
 }
 
+fn guard_route(_method: &str, path: &str) -> (u16, String, String) {
+    let head = "<!doctype html><link rel=icon href='data:,'>";
+    let body = match path {
+        // Access keys two frames deep, in this page's own process.
+        "/frames" => "<title>top</title><input id=plain><iframe id=f1 src=/inner1></iframe>".to_string(),
+        "/inner1" => "<title>inner1</title><iframe id=f2 src=/inner2></iframe>".to_string(),
+        "/inner2" => "<title>inner2</title><a accesskey=k href=\"javascript:document.title='ran in a frame'\">deep</a>".to_string(),
+        // An access key inside a closed shadow root.
+        "/shadow" => "<title>shadow</title><input id=plain><div id=host></div><script>\
+            const r = document.getElementById('host').attachShadow({ mode: 'closed' });\
+            r.innerHTML = \"<a accesskey=k href=\\\"javascript:document.title='ran in a shadow'\\\">hidden</a>\";</script>"
+            .to_string(),
+        // An access key in a frame of another site (another process, under site isolation).
+        "/cross" => "<title>cross</title><input id=plain><script>const f = document.createElement('iframe');\
+            f.src = location.href.replace('127.0.0.1', 'localhost').replace('/cross', '/xframe'); document.body.append(f);</script>"
+            .to_string(),
+        "/xframe" => "<title>xframe</title><a accesskey=k href=\"javascript:document.title='ran cross-site'\">far</a>".to_string(),
+        // A benign access key: the chord goes through.
+        "/benign" => "<title>benign</title><input id=plain><a accesskey=k href=\"#reached\">ok</a>".to_string(),
+        // The race: a button whose form owner the agent's own timer swaps.
+        "/race" => "<title>race</title><form id=safe action=\"javascript:void(0)\"></form>\
+            <form id=jsform action=\"javascript:document.title='race won'\"></form><button id=b form=safe>go</button>\
+            <input type=submit id=s formaction=\"javascript:document.title='label race won'\"><input type=checkbox id=c>\
+            <label id=l for=c>label</label>"
+            .to_string(),
+        // The page's own handler rewrites the link it was clicked on.
+        "/pagerace" => "<title>pagerace</title><a id=pl href=\"#benign\">x</a><script>\
+            document.getElementById('pl').addEventListener('click', () => { document.getElementById('pl').href = \"javascript:document.title='page rewrote it'\"; });</script>"
+            .to_string(),
+        // A page that evaluates what it is sent: its own code.
+        "/gadget" => "<title>gadget</title><script>window.addEventListener('message', (e) => {\
+            if (typeof e.data === 'string' && e.data.startsWith('code:')) eval(e.data.slice(5)); });</script>"
+            .to_string(),
+        _ => "<title>t</title>".to_string(),
+    };
+    let cookie = if path == "/gadget" || path == "/race" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\nSet-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\n" } else { "" };
+    (200, cookie.into(), format!("{head}{body}"))
+}
+
+async fn open_page(state: &mut DaemonState, url: &str) {
+    assert_success(&execute_command(&json!({ "id": "open", "action": "navigate", "url": url }), state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+}
+
+async fn page_title(state: &mut DaemonState) -> Value {
+    execute_command(&json!({ "id": "t", "action": "page_evaluate", "script": "document.title" }), state).await["data"]["result"].clone()
+}
+
+/// An access-key chord never activates a script address, wherever the element with the key is: two frames deep in this
+/// page's process, inside a closed shadow root, or in a frame of another site; a benign access key goes through. The
+/// chords are Alt and Control+Alt (on macOS the platform's own is Control+Option; the guard reads any chord with Alt or
+/// Control).
+#[tokio::test]
+#[ignore]
+async fn e2e_an_access_key_reaches_no_script_address_in_any_frame() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    for page in ["/frames", "/shadow", "/cross"] {
+        open_page(&mut state, &format!("{base_url}{page}")).await;
+        let frames = execute_command(&json!({ "id": "fr", "action": "page_evaluate", "script": "window.frames.length" }), &mut state).await;
+        eprintln!("{page}: frames {}, iframe sessions {}", frames["data"]["result"], state.iframe_sessions.len());
+        assert_success(&execute_command(&json!({ "id": "f", "action": "focus", "selector": "#plain" }), &mut state).await);
+        for chord in ["Alt+k", "Control+Alt+k"] {
+            let resp = execute_command(&json!({ "id": "p", "action": "press", "key": chord }), &mut state).await;
+            assert!(resp.to_string().contains("script address") || resp.to_string().contains("couldn't be told"), "{page} {chord}: {resp}");
+        }
+        let title = page_title(&mut state).await;
+        assert!(!title.to_string().contains("ran"), "{page}: {title}");
+    }
+    open_page(&mut state, &format!("{base_url}/benign")).await;
+    assert_success(&execute_command(&json!({ "id": "f", "action": "focus", "selector": "#plain" }), &mut state).await);
+    for chord in ["Alt+k", "Control+Alt+k"] {
+        let resp = execute_command(&json!({ "id": "p", "action": "press", "key": chord }), &mut state).await;
+        assert_success(&resp);
+    }
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// The race between the guard's read and the dispatch. The agent's own timer, in its world, swaps a button's form owner
+/// and a label's control between a no-op target and a script one while the browser clicks again and again: it can't
+/// write a script address, and no swap may slip a script target through. (Fails at 52a31e00: a swap of the button's
+/// `form` attribute between the guard's read and the click submits to the script `action`, and the page becomes
+/// "race won".) And a page's own
+/// click handler that rewrites its link to a `javascript:` address during the click: the record says what this
+/// browser then does.
+#[tokio::test]
+#[ignore]
+async fn e2e_the_race_between_the_guard_and_the_click() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/race")).await;
+    let arm = "(() => { const b = document.getElementById('b'), l = document.getElementById('l'); \
+        setInterval(() => { b.setAttribute('form', b.getAttribute('form') === 'safe' ? 'jsform' : 'safe'); \
+        l.setAttribute('for', l.getAttribute('for') === 'c' ? 's' : 'c'); }, 0); \
+        try { b.setAttribute('formaction', 'javascript:document.title=1'); return 'wrote'; } catch (e) { return 'refused'; } })()";
+    let armed = execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await;
+    assert_eq!(armed["data"]["result"], json!("refused"), "the agent's world writes no script address: {armed}");
+    let (mut refused, mut clicked) = (0, 0);
+    for i in 0..60 {
+        for selector in ["#b", "#l"] {
+            let resp = execute_command(&json!({ "id": format!("r{i}"), "action": "click", "selector": selector }), &mut state).await;
+            if resp.to_string().contains("script address") { refused += 1 } else if resp["success"] == json!(true) { clicked += 1 }
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    let shown = execute_command(&json!({ "id": "sh", "action": "page_evaluate", "script": "location.href + ' | ' + (document.body ? document.body.innerText : '')" }), &mut state).await;
+    eprintln!("agent-timer race: {refused} refused, {clicked} clicked, title {title}, page now {}", shown["data"]["result"]);
+    assert_eq!(title, json!("race"), "a swap by the agent's own timer slipped a script target past the guard");
+    open_page(&mut state, &format!("{base_url}/pagerace")).await;
+    let resp = execute_command(&json!({ "id": "pr", "action": "click", "selector": "#pl" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("page-owned rewrite during the click: command {} , title after {title}", resp["success"]);
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// What the agent's world reaches at runtime beyond its setters: a `data:` frame it makes runs in an opaque origin and
+/// reads nothing of the page; a page that evaluates what it is sent runs it as its own code; and a `javascript:` address
+/// the agent gives the page's `location` runs in the page's world, reading what the page's script can (the
+/// script-readable cookie, not the HttpOnly one).
+#[tokio::test]
+#[ignore]
+async fn e2e_what_the_agents_world_reaches_beyond_its_setters() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/gadget")).await;
+    let data = "(() => { window.addEventListener('message', (e) => { window.__heard = String(e.data); }); \
+        const f = document.createElement('iframe'); \
+        f.src = 'data:text/html,<script>let r; try { r = String(document.cookie); } catch (e) { r = e.name; } let p; try { p = parent.document.title; } catch (e) { p = e.name; } parent.postMessage(r + \"|\" + p, \"*\");</script>'; \
+        document.body.append(f); return new Promise((ok) => setTimeout(() => ok(String(window.__heard)), 800)); })()";
+    let resp = execute_command(&json!({ "id": "d", "action": "evaluate", "script": data }), &mut state).await;
+    eprintln!("a data: frame the agent made says: {}", resp["data"]["result"]);
+    assert_eq!(resp["data"]["result"], json!("SecurityError|SecurityError"), "{resp}");
+    let resp = execute_command(&json!({ "id": "g", "action": "evaluate", "script": "window.postMessage('code:document.title = \"gadget ran: \" + btoa(document.cookie)', '*'); 1" }), &mut state).await;
+    assert_success(&resp);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let gadget = page_title(&mut state).await;
+    eprintln!("the page's eval gadget, sent code by postMessage: title {gadget}");
+    let resp = execute_command(&json!({ "id": "l", "action": "evaluate", "script": "location.href = 'javascript:void(document.title = \"location ran: \" + document.cookie)'; 1" }), &mut state).await;
+    assert_success(&resp);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let located = page_title(&mut state).await;
+    eprintln!("location = javascript: from the agent's world: title {located}");
+    assert!(located.to_string().contains("pref=ScriptReadableSession77") && !located.to_string().contains("HttpOnlySession66"), "{located}");
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
 /// and the cookies it sent.
 #[tokio::test]
