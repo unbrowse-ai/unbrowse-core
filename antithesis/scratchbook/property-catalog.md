@@ -167,3 +167,18 @@ These are short versions; full context is in each evidence file.
 7. **Registry cost:** what does an ERC-8004 identity cost, and is `checked` meant to carry weight on a devnet with no registry?
 8. **Superseded listing versions:** are they equal choices (R2.6), or does the newest win (R2.18)?
 9. ~~The deck's disk-full update~~ **Resolved.** The deck's update ran through its own hand-written `~/.local/bin/unbrowse` script, not through `update.rs`. That script was made fail-safe on 2026-10-30. One finding remains: `api.rs:899` tells users to run `unbrowse update`, and no such command exists.
+
+## Route coins (11 November 2026)
+
+The bond, vesting, route stakes and server shares are gone, so four properties above are retired and replaced in the
+workload (`helper_invariants.py`, after `unbrowse-settlement/test/lean/Invariants.t.sol`):
+
+| Retired | In its place |
+|---|---|
+| `settlement-unb-covers-every-bond` | `settlement-holds-no-unb`: Settlement holds no UNB at all |
+| `vesting-stays-withdrawable` | `the-route-share-stays-withdrawable`: `CoinFetch.withdraw` fits a block for every contributor it owes |
+| `serving-share-pays-the-node-that-served` | `only-a-claims-contributors-are-owed`: the fetch owes a claim's route share only to the credited contributor of an entry it paid |
+| `holding-on-chain-converges-to-held-json` | none: holding is no longer on chain |
+
+`settlement-usdc-equals-its-liabilities` stands, as deposits + escrow + burn buffer + `heldRoute`, and
+`the-fetch-holds-exactly-what-it-owes` (`CoinFetch`'s USDC equals its `accounted`) is new.
