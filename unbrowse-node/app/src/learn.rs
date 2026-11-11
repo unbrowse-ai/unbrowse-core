@@ -1259,6 +1259,31 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
                 u.query_pairs_mut().append_pair(&k, named.as_deref().unwrap_or(&v));
             }
         }
+        // A page asked through its fragment (`#q=dividend`, `trace::asked_pairs`) is templated there the same way.
+        if let Some(fragment) = u.fragment().map(String::from).filter(|f| f.contains('=')) {
+            let (head, asked) = fragment.split_once('?').map(|(h, q)| (format!("{h}?"), q.to_string())).unwrap_or_else(|| (String::new(), fragment.clone()));
+            let mut named_any = false;
+            let again: Vec<String> = asked
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((k, v)) => {
+                        let value = url::form_urlencoded::parse(format!("v={v}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+                        match route.inputs.iter().find(|i| i.default.as_deref() == Some(value.as_str()) && !unbrowse_learn::slots::bound_by_key(&value)) {
+                            Some(i) => {
+                                named_any = true;
+                                format!("{k}={{{}}}", i.name)
+                            }
+                            None => pair.to_string(),
+                        }
+                    }
+                    None => pair.to_string(),
+                })
+                .collect();
+            if named_any {
+                u.set_fragment(Some(&format!("{head}{}", again.join("&"))));
+                changed = true;
+            }
+        }
         if changed {
             page = u.to_string().replace("%7B", "{").replace("%7D", "}");
         }
@@ -1633,7 +1658,8 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // The answer that carries the list is the data call: a search's itineraries, a listing page's results. A call
         // answering a few policies beside the same search is a piece of the answer, and a page's menu is not one.
         let answer = answer_of(e);
-        let parsed = serde_json::from_str::<serde_json::Value>(&answer).ok().or_else(|| unbrowse_learn::trace::event_stream_json(&answer));
+        // The call's own JSON in any wrapping, else the state a page carries (`answer_of`).
+        let parsed = e.own_json().or_else(|| serde_json::from_str::<serde_json::Value>(&answer).ok());
         if let Some(parsed) = parsed {
             let longest = longest_list(&parsed);
             if longest >= 3 {
@@ -2499,7 +2525,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     let body = got.response_body.clone().unwrap_or_default();
     let content_type = got.response_header("content-type").unwrap_or_default().to_string();
     let page = unbrowse_learn::page::is_html(&body) || content_type.to_ascii_lowercase().contains("html");
-    let data = !page && (serde_json::from_str::<serde_json::Value>(&body).is_ok() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
+    let data = !page && (got.own_json().is_some() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
     let said = unbrowse_learn::answer::site_said(&body);
     if got.status >= 400 {
         let told = if said.is_empty() { format!("the site answered {}", got.status) } else { format!("the site answered {}: {said}", got.status) };

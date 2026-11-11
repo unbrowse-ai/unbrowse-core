@@ -150,7 +150,7 @@ fn name_of(loc: &Loc) -> Option<String> {
 /// records or facets the answer offers, which the reader picked; a token is the answer's own word about itself.
 fn token(first: &Exchange, next: &str, name: &Option<String>) -> Option<Paging> {
     let input = name.clone()?;
-    let answer = first.response_body.as_deref().and_then(|b| serde_json::from_str::<Value>(b).ok())?;
+    let answer = first.own_json()?;
     let (from, _) = json_leaves(&answer).into_iter().find(|(pointer, v)| v == next && !pointer.split('/').any(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))?;
     Some(Paging::Token { input, from })
 }

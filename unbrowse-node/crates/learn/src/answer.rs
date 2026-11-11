@@ -12,7 +12,7 @@ use crate::trace::Exchange;
 /// start of its body.
 pub fn site_said(body: &str) -> String {
     let body = body.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    if let Some(v) = serde_json::from_str::<Value>(body).ok().or_else(|| crate::trace::guarded_json(body)) {
         if let Some(m) = message_in(&v) {
             return cut(&m, 300);
         }
@@ -143,15 +143,13 @@ pub fn said_failure(body: &Value) -> Option<String> {
     let others = || o.iter().filter(|(k, _)| !failed.iter().any(|(f, _)| f == k));
     let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty()));
     let said_besides = others().filter(|(k, v)| !about_the_request(k, v)).count();
-    if data || said_besides > 2 {
+    // A failure code is the site's own explicit word: beside it, with no data, the plain values that ride along (the
+    // API's name, its version, a trace id) are the envelope every answer of that gateway wears, however many there are.
+    let coded = failed.iter().any(|(_, v)| v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(failure_code))));
+    if data || (said_besides > 2 && !coded) {
         return None;
     }
     Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)))
-}
-
-/// The body as JSON, when the body itself is JSON (not a page's embedded state).
-fn own_json(body: &str) -> Option<Value> {
-    serde_json::from_str(body.trim()).ok()
 }
 
 /// Why a recorded exchange can't be a route's answer, read from the exchange alone: the site refused it (4xx, 5xx),
@@ -178,9 +176,9 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
             return Some(format!("the site answered {} with nothing", e.status));
         }
     }
-    // The answer's JSON: the body itself, or what the body wraps in the name its own address gave it (`cb({...})`),
-    // which says it failed in the same words.
-    if let Some(v) = own_json(body).or_else(|| e.padded_json().and_then(|j| serde_json::from_str(j).ok())) {
+    // The answer's JSON in whatever the site wrapped it in (`Exchange::own_json`): a failure says so in the same words
+    // inside a callback, behind a guard or as a stream's event.
+    if let Some(v) = e.own_json() {
         if crate::verify::challenge_response(&e.url, &v) {
             return Some("it is the site's challenge, not its data".into());
         }
@@ -193,7 +191,7 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
 
 /// Whether the answer is the site's challenge, read from its own JSON.
 pub fn a_challenge(e: &Exchange) -> bool {
-    own_json(e.response_body.as_deref().unwrap_or_default()).is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
+    e.own_json().is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
 }
 
 /// The page's own address as a page that sends the reader back to it would carry it: host and path, as read.
@@ -336,7 +334,7 @@ mod tests {
         assert_eq!(said_failure(&graphql).as_deref(), Some("Cannot query field"));
         // A gateway that answers 200 with its outcome as a list of codes, under a name of its own, and an empty data
         // member: the code says it failed (a search kept as a route answered "the token is empty" to every call).
-        let coded = json!({ "api": "shop.search.recommend", "data": {}, "ret": ["FAIL_SYS_TOKEN_EMPTY::the token is empty"], "v": "1.0" });
+        let coded = json!({ "api": "shop.search.recommend", "data": {}, "ret": ["FAIL_SYS_TOKEN_EMPTY::the token is empty"], "traceId": "d74c5c5217943804162331588e6264", "v": "1.0" });
         assert!(said_failure(&coded).is_some(), "{:?}", said_failure(&coded));
         assert!(said_failure(&json!({ "api": "shop.search.recommend", "data": { "items": [1] }, "ret": ["SUCCESS::ok"], "v": "1.0" })).is_none());
         assert!(said_failure(&json!({ "note": "the build failed to start", "name": "nightly" })).is_none(), "a sentence is not a code");

@@ -114,6 +114,19 @@ impl Exchange {
     /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
     /// the route was learned (`embedded_json_like`).
     pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        if let Some(v) = self.own_json() {
+            return Some(v);
+        }
+        let embedded = embedded_json_like(self.response_body.as_deref()?, like)?;
+        serde_json::from_str(&embedded).ok()
+    }
+
+    /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address
+    /// asked for (`cb({...})`), behind a guard (`)]}'`), or as the events of a stream. Never a page's embedded state:
+    /// that is the page's, read by `json_body_like`. This is the one reading of "what JSON did this call answer
+    /// with": learning a call, replaying it, judging whether it failed and paging through it all ask it here, so a
+    /// wrapping one of them can read is one all of them can.
+    pub fn own_json(&self) -> Option<serde_json::Value> {
         let body = self.response_body.as_deref()?;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
@@ -121,14 +134,7 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        if let Some(v) = guarded_json(body) {
-            return Some(v);
-        }
-        if let Some(v) = event_stream_json(body) {
-            return Some(v);
-        }
-        let embedded = embedded_json_like(body, like)?;
-        serde_json::from_str(&embedded).ok()
+        guarded_json(body).or_else(|| event_stream_json(body))
     }
 
     /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
@@ -206,10 +212,10 @@ impl Exchange {
                 leaf => out.push(leaf),
             }
         }
-        let (Some(sent), Some(body)) = (self.request_body.as_deref(), self.response_body.as_deref()) else {
+        let Some(sent) = self.request_body.as_deref() else {
             return false;
         };
-        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+        let Some(answer) = self.own_json() else {
             return false;
         };
         let mut said = Vec::new();
