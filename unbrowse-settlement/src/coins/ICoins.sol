@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IUnbPool} from "../lean/IUnbPool.sol";
 
 /// @title The route-coin contracts' interfaces
 /// @notice What the rest of the system calls: Settlement calls `ICoinFetch`, `ICoinStakes` and `ICoinBounties` from a
@@ -396,6 +397,14 @@ interface ICoinFetch {
 
     function parked(address coin, address payer) external view returns (uint256 usdc);
     function owedOf(address contributor) external view returns (uint256 usdc);
+
+    /// @notice The deployment this fetch is wired to, which Settlement's constructor checks, and the gas its buy gets.
+    function SETTLEMENT() external view returns (ICoinSettlement);
+    function COINS() external view returns (IRouteCoins);
+    function STAKES() external view returns (ICoinStakes);
+    function POOL() external view returns (IUnbPool);
+    function USDC() external view returns (IERC20);
+    function FETCH_GAS() external view returns (uint256);
 }
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `-confirm`, `-by-use`, `-limit`, `-no-slicing`)
@@ -457,4 +466,10 @@ interface ICoinBounties {
 
     function bountyOf(uint256 id) external view returns (Bounty memory);
     function refundableOf(uint256 id) external view returns (uint256);
+
+    /// @notice The deployment these bounties are wired to, which Settlement's constructor checks.
+    function SETTLEMENT() external view returns (ICoinSettlement);
+    function COINS() external view returns (IRouteCoins);
+    function STAKES() external view returns (ICoinStakes);
+    function POOL() external view returns (IUnbPool);
 }

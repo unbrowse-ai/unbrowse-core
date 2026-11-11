@@ -14,31 +14,15 @@ import {CoinGraduation} from "../src/coins/CoinGraduation.sol";
 import {CoinInitGuardHook} from "../src/coins/CoinInitGuardHook.sol";
 import {ICoinGraduation, ICoinSettlement, ICoinStakes, IRouteCoins} from "../src/coins/ICoins.sol";
 
-/// @notice Deploys the route-coin set (`protocol/spec/06-route-coins.md`) on an existing UNB, USDC, Settlement, UNB pool
-///         and Uniswap v4 PoolManager: `RouteCoins` (the factory and every curve), `CoinStakes`, `CoinFetch`,
-///         `CoinBounties` and `CoinGraduation`, which deploys the pools' init-guard hook. None has an owner, an admin or
-///         a setter, so the set is wired by address at construction: `RouteCoins` names the bounties and graduation the
-///         deployer will make after it, `CoinStakes` names the fetch, and each later contract checks it is the one
-///         named. The deployer must therefore send nothing else between these five deployments; the script checks its
-///         nonce before each, mines the hook's CREATE2 salt for graduation's predicted address, and after deploying
-///         asserts the wiring, the hook's permission bits, that a sample coin could seed its pool, that no contract has an
-///         owner, admin, pause or upgrade path, and that every contract fits EIP-170.
-///
-///         Addresses come from the environment only (never from this file); a missing one fails naming it:
-///           COINS_UNB, COINS_USDC, COINS_SETTLEMENT, COINS_UNB_POOL, COINS_FEE_RECIPIENT, and COINS_POOL_MANAGER.
-///         On a local devnet (31337, 1337) an unset COINS_POOL_MANAGER deploys v4-core's PoolManager from `out/v4`
-///         (`FOUNDRY_PROFILE=v4 forge build` first); on any other chain it must name the chain's own (`arc.v4-poolmanager`).
-///
-///         Any chain but a devnet is refused unless COINS_LIVE_CHAIN_ID equals its chain id (an acknowledgement for that
-///         chain only, so a variable left set can't deploy on another); even then the script only prints what it would
-///         deploy unless COINS_LIVE_EXECUTE=true. (`DeployLean` has no live path at all: it refuses every chain but a
-///         devnet, and a live network is deployed by `unbrowse-node chain deploy`.)
-///
-///         It prints each address, then one JSON object to put under the network file's `deployment` as `coins`
-///         (`unbrowse-node/app/networks/<network>.json`), as the owner copies `chain deploy`'s output there.
-///
-///   forge script script/DeployCoins.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --private-key <anvil key>
-contract DeployCoins is Script {
+/// @notice The route-coin set's part of the one deployment (`DeployLean`): `RouteCoins` (the factory and every curve),
+///         `CoinStakes`, `CoinFetch`, `CoinBounties` and `CoinGraduation`, which deploys the pools' init-guard hook,
+///         their numbers, and the checks a deployment must pass. None has an owner, an admin or a setter, so the set is
+///         wired by address at construction: `RouteCoins` names the bounties and graduation deployed after it,
+///         `CoinStakes` names the fetch, every one names the Settlement deployed after all five, and each later contract
+///         checks it is the one named. `DeployLean` deploys them in one run from one key, checking the key's nonce
+///         before each (`_expectNonce`), so a transaction sent in between fails the deployment instead of wiring it to
+///         an address nobody holds.
+abstract contract DeployCoins is Script {
     // ─────────────────────────────────────────────── `protocol/params.toml [route_coin]`, in base units
     // UNB and every coin count in 18 decimals (checked against UNB before deploying), so `ether` is one whole unit.
 
@@ -87,8 +71,7 @@ contract DeployCoins is Script {
     bytes32 internal constant SAMPLE_ENTRY = keccak256(abi.encodePacked("unbrowse/content/", "deploy-coins-check"));
     uint256 internal constant EIP170 = 24_576;
     uint160 internal constant ALL_HOOK_MASK = (1 << 14) - 1;
-    uint256 internal constant DEPLOYMENTS = 5;
-    /// @dev ERC-1967's implementation, admin and beacon slots: a proxy keeps its upgrade path there.
+        /// @dev ERC-1967's implementation, admin and beacon slots: a proxy keeps its upgrade path there.
     bytes32 internal constant ERC1967_IMPLEMENTATION =
         0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
     bytes32 internal constant ERC1967_ADMIN = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
@@ -131,119 +114,27 @@ contract DeployCoins is Script {
         address hook;
     }
 
-    /// @notice The script's entry point: deploys from the broadcasting key (`--private-key` or `--sender`).
-    function run() external returns (Deployment memory) {
-        return runFrom(msg.sender);
-    }
-
-    /// @notice Reads the environment, guards the chain, and deploys from `deployer`, or only describes what it would.
-    function runFrom(address deployer) public returns (Deployment memory d) {
-        bool execute = mayExecute(); // a live chain is refused here, before anything else is read
-        Inputs memory inputs = readInputs();
-        if (!execute) {
-            describe(plan(inputs, deployer), inputs);
-            console.log("Dry run: nothing was sent. Set COINS_LIVE_EXECUTE=true to deploy on this chain.");
-            return d;
-        }
-        d = deploy(inputs, deployer);
-        check(d, inputs);
-        print(d);
-    }
-
-    // ─────────────────────────────────────────────── the chain and the environment
-
-    /// @notice A devnet runs. Any other chain runs only when COINS_LIVE_CHAIN_ID names it, and then only as a dry run
-    ///         unless COINS_LIVE_EXECUTE=true. Returns whether to deploy.
-    function mayExecute() public view returns (bool) {
-        if (isDevnet()) return true;
-        require(
-            vm.envOr("COINS_LIVE_CHAIN_ID", uint256(0)) == block.chainid,
-            string.concat(
-                "DeployCoins: chain ",
-                vm.toString(block.chainid),
-                " is not a devnet; set COINS_LIVE_CHAIN_ID=",
-                vm.toString(block.chainid),
-                " to acknowledge a live deployment"
-            )
-        );
-        return vm.envOr("COINS_LIVE_EXECUTE", false);
-    }
-
-    function isDevnet() public view returns (bool) {
-        return block.chainid == 31337 || block.chainid == 1337;
-    }
-
-    /// @notice Every address the deployment builds on, from the environment, each checked for what it must be.
-    function readInputs() public view returns (Inputs memory inputs) {
-        inputs.unb = _envAddress("COINS_UNB", "UNB, the coins' quote token");
-        inputs.usdc = _envAddress("COINS_USDC", "USDC's 6-decimal ERC-20 interface (on a devnet, its test USDC)");
-        inputs.settlement = _envAddress("COINS_SETTLEMENT", "Settlement (LeanSettlement)");
-        inputs.unbPool = _envAddress("COINS_UNB_POOL", "the UNB/USDC pool adapter (V4UnbPool; UnbPool on a devnet)");
-        inputs.feeRecipient = _envAddress("COINS_FEE_RECIPIENT", "the curve trade fee's recipient");
-        inputs.poolManager = vm.envOr("COINS_POOL_MANAGER", address(0));
-        if (inputs.poolManager == address(0)) {
-            require(
-                isDevnet(),
-                "DeployCoins: set COINS_POOL_MANAGER, the chain's own Uniswap v4 PoolManager (arc.v4-poolmanager)"
-            );
-        }
-        validate(inputs);
-    }
-
-    /// @notice What the inputs must be before anything is sent.
-    function validate(Inputs memory inputs) public view {
-        _hasCode(inputs.unb, "COINS_UNB");
-        _hasCode(inputs.usdc, "COINS_USDC");
-        _hasCode(inputs.settlement, "COINS_SETTLEMENT");
-        _hasCode(inputs.unbPool, "COINS_UNB_POOL");
-        if (inputs.poolManager != address(0)) _hasCode(inputs.poolManager, "COINS_POOL_MANAGER");
-        require(
-            IERC20Metadata(inputs.unb).decimals() == 18,
-            "DeployCoins: COINS_UNB must count in 18 decimals (route_coin numbers are in 18-decimal units)"
-        );
-        require(
-            IUnbPool(inputs.unbPool).unb() == inputs.unb && IUnbPool(inputs.unbPool).usdc() == inputs.usdc,
-            "DeployCoins: COINS_UNB_POOL must trade COINS_USDC for COINS_UNB"
-        );
-        // Settlement must answer what the coins read of it (`ICoinSettlement`).
-        ICoinSettlement s = ICoinSettlement(inputs.settlement);
-        s.epoch();
-        s.controllerOf(address(1));
-        s.entry(bytes32(0));
-    }
-
     // ─────────────────────────────────────────────── the deployment
 
-    /// @notice Where the five contracts will land if `deployer` sends nothing else first, and the hook's salt.
-    function plan(Inputs memory inputs, address deployer) public view returns (Plan memory p) {
+    /// @notice Where the five contracts land when `deployer` creates them from nonce `first` on, sending nothing else
+    ///         between them, and the hook's salt for graduation's address and `manager`.
+    function planCoins(address deployer, uint64 first, address manager) public pure returns (Plan memory p) {
         p.deployer = deployer;
-        p.nonce = vm.getNonce(deployer);
-        // On a devnet that deploys its PoolManager here, that is the deployer's next transaction.
-        uint64 n = p.nonce + (inputs.poolManager == address(0) ? 1 : 0);
-        p.routeCoins = vm.computeCreateAddress(deployer, n);
-        p.stakes = vm.computeCreateAddress(deployer, n + 1);
-        p.fetch = vm.computeCreateAddress(deployer, n + 2);
-        p.bounties = vm.computeCreateAddress(deployer, n + 3);
-        p.graduation = vm.computeCreateAddress(deployer, n + 4);
-        address manager =
-            inputs.poolManager == address(0) ? vm.computeCreateAddress(deployer, p.nonce) : inputs.poolManager;
+        p.nonce = first;
+        p.routeCoins = vm.computeCreateAddress(deployer, first);
+        p.stakes = vm.computeCreateAddress(deployer, first + 1);
+        p.fetch = vm.computeCreateAddress(deployer, first + 2);
+        p.bounties = vm.computeCreateAddress(deployer, first + 3);
+        p.graduation = vm.computeCreateAddress(deployer, first + 4);
         (p.hookSalt, p.hook) = mineHookSalt(p.graduation, manager);
     }
 
-    /// @notice Deploys the set from `deployer`, which must send nothing else meanwhile.
-    function deploy(Inputs memory inputs, address deployer) public returns (Deployment memory d) {
-        vm.startBroadcast(deployer);
+    /// @notice Deploys the five from `deployer`, as `p` planned, naming `inputs.settlement` (deployed after them). The
+    ///         caller broadcasts.
+    function deployCoins(Inputs memory inputs, Plan memory p) internal returns (Deployment memory d) {
         d.poolManager = inputs.poolManager;
-        if (d.poolManager == address(0)) {
-            d.poolManager = deployCode(POOL_MANAGER_ARTIFACT, abi.encode(deployer));
-            d.poolManagerDeployed = true;
-        }
-        _between(0);
-        Plan memory p = plan(
-            Inputs(inputs.unb, inputs.usdc, inputs.settlement, inputs.unbPool, inputs.feeRecipient, d.poolManager),
-            deployer
-        );
         d.hookSalt = p.hookSalt;
+        address deployer = p.deployer;
 
         _expectNonce(deployer, p.nonce, "RouteCoins");
         d.routeCoins = new RouteCoins(
@@ -304,7 +195,6 @@ contract DeployCoins is Script {
                 hookSalt: p.hookSalt
             })
         );
-        vm.stopBroadcast();
         d.hook = d.graduation.HOOK();
         d.implementation = d.routeCoins.IMPLEMENTATION();
     }
@@ -499,23 +389,6 @@ contract DeployCoins is Script {
         vm.serializeBytes32(k, "hook_salt", d.hookSalt);
         vm.serializeUint(k, "chain_id", block.chainid);
         return vm.serializeUint(k, "block", block.number);
-    }
-
-    function describe(Plan memory p, Inputs memory inputs) public pure {
-        console.log("Deployer:", p.deployer);
-        console.log("Deployer nonce now:", p.nonce, "- it must send nothing else until the last of five deployments");
-        console.log("UNB:", inputs.unb);
-        console.log("USDC:", inputs.usdc);
-        console.log("Settlement:", inputs.settlement);
-        console.log("UNB pool:", inputs.unbPool);
-        console.log("Fee recipient:", inputs.feeRecipient);
-        console.log("PoolManager:", inputs.poolManager);
-        console.log("Would deploy RouteCoins at:", p.routeCoins);
-        console.log("Would deploy CoinStakes at:", p.stakes);
-        console.log("Would deploy CoinFetch at:", p.fetch);
-        console.log("Would deploy CoinBounties at:", p.bounties);
-        console.log("Would deploy CoinGraduation at:", p.graduation);
-        console.log("and its hook at:", p.hook);
     }
 
     // ─────────────────────────────────────────────── internals
