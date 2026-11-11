@@ -15,10 +15,12 @@ pub struct CookieChange {    pub name: String,
     pub value: Option<String>,
     /// The `Domain` the site set it for, when it said one (`None`: this host alone).
     pub domain: Option<String>,
-    /// The path it goes to, `/` when the line said none.
+    /// The path it goes to: the line's own, or the folder of the address that set it when the line said none.
     pub path: String,
     /// When it runs out, from `Max-Age`, in Unix seconds.
     pub expires: Option<f64>,
+    /// The line said `HttpOnly`: the cookie goes with requests and is never shown to a page's script.
+    pub http_only: bool,
 }
 
 fn now_secs() -> f64 {
@@ -346,9 +348,10 @@ impl Exchange {
                         k.eq_ignore_ascii_case(name).then(|| v.to_string())
                     })
                 };
-                let path = attr("path").filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".to_string());
+                let path = crate::http::cookie_path(line, &self.url);
                 let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
-                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires })
+                let http_only = crate::http::cookie_http_only(line);
+                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires, http_only })
             })
             .collect()
     }

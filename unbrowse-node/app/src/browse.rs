@@ -2613,14 +2613,15 @@ pub fn target_of(site: &str, tab: &str) -> Option<String> {
     tab_info(site, tab)?["targetId"].as_str().map(String::from)
 }
 
-/// The cookies the node's browser holds now, each with the domain it was set for: the session a route learned from
-/// this browsing runs with. Asking never starts a browser that isn't running.
-pub fn cookies(site: &str) -> Vec<(String, String, String)> {
+/// The browser's own answer about the cookies it holds for a site, as it gave it: their values, domains, paths and
+/// which are HttpOnly, the session a route learned from this browsing runs with. Empty when no browser of the site is
+/// running: asking never starts one.
+pub fn cookies_answer(site: &str) -> String {
     if !running(site) {
-        return Vec::new();
+        return String::new();
     }
-    let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return Vec::new() };
-    unbrowse_learn::mint::cookies_of(&String::from_utf8_lossy(&out.stdout))
+    let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return String::new() };
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site

@@ -39,6 +39,19 @@ pub struct MintedSession {
     /// samples the environment computes the values the browser did, not a generic shim's.
     #[serde(default)]
     pub fingerprint: Option<serde_json::Value>,
+    /// Cookie name -> what the browser knew of it beyond its value and domain: the path it goes to and whether a page's
+    /// script may read it. A cookie with no entry here is one whose path and script access weren't seen: a caller sends
+    /// it as a root-path cookie and never shows it to a page's script.
+    #[serde(default)]
+    pub facts: HashMap<String, CookieFacts>,
+}
+
+/// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with
+/// requests, never shown to a page's script).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookieFacts {
+    pub path: String,
+    pub http_only: bool,
 }
 
 impl MintedSession {
@@ -52,6 +65,7 @@ impl MintedSession {
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
         self.domains.extend(other.domains);
+        self.facts.extend(other.facts);
         self.local_storage.extend(other.local_storage);
         self.session_storage.extend(other.session_storage);
     }

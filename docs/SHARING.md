@@ -229,7 +229,11 @@ call as `client::Held`), so every request of the call, the start page, the page 
 address a redirect leads one to are checked against it before anything is sent there (`Fetch::fetch_within`): a hop to
 an origin the graph doesn't name, or a redirect whose answer replaces the owner's session, ends the fetch there with
 nothing sent on and nothing of the other address's answer handed back. A cookie of the owner's jar is attached only where both hold: the request's
-origin is one the route names, and the cookie's own reach covers the host. A sibling subdomain, which may be someone
+origin is one the route names, and a browser would send the cookie there (`client::Sent::goes_to`): its host, or a host
+its recorded `Domain` reaches; a path its recorded `Path` covers; unexpired; over HTTPS. That holds for a cookie a step
+names by its own field too: where it wouldn't go, it is taken off the request. The jar keeps each cookie's path and
+whether it is HttpOnly beside it (`jars/<host>.json.meta`), as the walk's browser reported them or as the line that set
+it said; a cookie whose path was never recorded goes as a root-path cookie. A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
 a session value or is answered with a cookie) isn't asked about.
 
