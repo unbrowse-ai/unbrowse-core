@@ -392,12 +392,14 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // one wrapped) can't be found by its text, so a constant no source the page's code couldn't have shaped explains
     // isn't shared, and a route never read for them isn't either (`learn::page_made`). Keyed on the fragment being
     // there, never on what it parses as.
+    // The guard is the walk's, not one address's: a walk that was at any address with a fragment (a redirect's, a
+    // callback the page went on to, a hash its code set), or whose capture can't say it wasn't, is held to it.
     let fragment = url::Url::parse(&route.root).ok().and_then(|u| u.fragment().map(String::from)).filter(|f| !f.is_empty());
-    if fragment.is_some() {
+    if fragment.is_some() || !route.walk_without_fragment {
         match &route.page_made {
-            None => return Err(refuse("its page's address has a fragment, and the route was learned before what its page made from it was read: walk the page again")),
+            None => return Err(refuse("the route was learned before what its page made from its walk's addresses was read, and its walk can't show it was never at an address with a fragment: walk the page again")),
             Some(made) if !made.is_empty() => {
-                return Err(refuse(format!("{} sends a value nothing the site served before the page's code ran explains, on a page whose address has a fragment: what the fragment held never leaves this node", made[0])))
+                return Err(refuse(format!("{} sends a value nothing the site served before the walk's page code ran explains, on a walk that was at an address with a fragment or can't say it wasn't: what a fragment held never leaves this node", made[0])))
             }
             Some(_) => {}
         }
@@ -1133,7 +1135,10 @@ mod tests {
     /// A route from a graph written out as JSON, as a route record keeps it.
     fn route_of(steps: Value) -> store::Route {
         let graph: Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
-        store::Route::from_graph("r1".into(), "search items".into(), "https://shop.example/search?q=red+shoes&uid=8812345".into(), graph).unwrap()
+        // A route from a walk that recorded its addresses and was never at one with a fragment.
+        let mut r = store::Route::from_graph("r1".into(), "search items".into(), "https://shop.example/search?q=red+shoes&uid=8812345".into(), graph).unwrap();
+        r.walk_without_fragment = true;
+        r
     }
 
     fn step(url: &str, fields: Value) -> Value {
@@ -1539,6 +1544,8 @@ mod tests {
         // A recipe made again from the fetched route is the same body.
         let mut again = back.clone();
         again.fetched = None;
+        // As the contributor's own route was: from a walk shown never to have been at an address with a fragment.
+        again.walk_without_fragment = true;
         assert_eq!(content_id(&canonical(&of_route(&again).unwrap())), listing.content_id);
     }
 
@@ -1638,7 +1645,7 @@ mod tests {
             ] }],
         })).unwrap()).unwrap();
         place_optional(route.graph.steps.last_mut().unwrap(), &Loc::Query("sort".into()), "sort", None);
-        route = store::Route { paging: Some(Paging::Count { input: "page".into(), step: 1 }), ..store::Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap() };
+        route = store::Route { paging: Some(Paging::Count { input: "page".into(), step: 1 }), walk_without_fragment: true, ..store::Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap() };
         route.inputs.iter_mut().find(|i| i.name == "sort").unwrap().options = vec![unbrowse_learn::controls::Choice { value: "price".into(), label: Some("Price".into()) }];
         let r = of_route(&route).unwrap();
         assert_eq!(r.format, FORMAT_2);
@@ -1654,12 +1661,12 @@ mod tests {
 
     #[test]
     fn a_body_never_says_a_secret_has_a_value() {
-        let mut r = of_route(&store::Route::from_graph("r".into(), "x".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({
+        let mut r = of_route(&store::Route { walk_without_fragment: true, ..store::Route::from_graph("r".into(), "x".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "needs_browser": false, "sets_cookie": false, "fields": [
                 { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" },
             ] }],
-        })).unwrap()).unwrap()).unwrap();
+        })).unwrap()).unwrap() }).unwrap();
         assert_eq!(r.format, FORMAT, "a route with neither stays the version it always was");
         r.params[0].secret = true;
         r.params[0].default = Some("hunter2".into());
@@ -1707,7 +1714,7 @@ mod tests {
             reads_page: false,
         };
         let graph = unbrowse_learn::Graph { steps: vec![step], ..Default::default() };
-        let route = crate::store::Route::from_graph("r1".into(), "read my orders".into(), "https://shop.example/account/42/orders".into(), graph).expect("a route");
+        let route = crate::store::Route { walk_without_fragment: true, ..crate::store::Route::from_graph("r1".into(), "read my orders".into(), "https://shop.example/account/42/orders".into(), graph).expect("a route") };
         let recipe = compile(&route).expect("a recipe");
         let named: Vec<(String, String)> = recipe.steps[0]
             .fields

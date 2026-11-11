@@ -962,7 +962,7 @@ mod tests {
     fn route() -> store::Route {
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": "crates.io", "what": "search crates", "method": "GET", "path": "/api/v1/crates?q={q}",
-            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://crates.io/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .expect("a route")
@@ -1307,7 +1307,7 @@ mod tests {
     fn read_route(id: &str, url: &str) -> store::Route {
         let r: store::Route = serde_json::from_value(serde_json::json!({
             "id": id, "site": "127.0.0.1", "what": "list rows", "method": "GET", "path": "/rows",
-            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
         }))
         .unwrap();
@@ -1342,7 +1342,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/checkout/confirm");
         let r: store::Route = serde_json::from_value(serde_json::json!({
             "id": "confirm", "site": "127.0.0.1", "what": "confirm the order", "method": "POST", "path": "/checkout/confirm",
-            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": true, "provisional": false, "learned_at": 1,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": true, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
         }))
         .unwrap();
@@ -1389,7 +1389,7 @@ mod tests {
             let url = format!("http://127.0.0.1:{port}/{id}");
             let r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "127.0.0.1", "what": id, "method": method, "path": format!("/{id}"),
-                "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "write": write, "provisional": false, "learned_at": 1,
+                "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": write, "provisional": false, "learned_at": 1,
                 "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": url, "fields": [], "needs_browser": false }] }
             }))
             .unwrap();

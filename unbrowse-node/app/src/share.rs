@@ -1392,7 +1392,7 @@ mod tests {
         let route = |id: &str, live: Option<bool>| {
             let mut r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
                 "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
             }))
             .unwrap();
@@ -1572,6 +1572,7 @@ mod tests {
     fn fetched_route(steps: serde_json::Value) -> store::Route {
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
+        r.walk_without_fragment = true;
         r.fetched = Some(store::Fetched {
             entry_id: format!("{:#x}", chain::test_entry("r1")),
             route_id: "r1".into(),
@@ -1979,7 +1980,7 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(serde_json::json!({
             "id": format!("{route_id}-kept"), "site": "127.0.0.1", "what": "Search items", "method": method, "path": path,
             "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "write": write, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": write, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": format!("http://127.0.0.1:{port}{path}?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -2773,7 +2774,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": format!("http://shop.localtest.me:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://shop.localtest.me:{port}/api/items?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },

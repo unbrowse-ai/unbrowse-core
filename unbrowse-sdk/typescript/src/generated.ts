@@ -410,6 +410,8 @@ export type KeptRoute = {
   socket?: Record<string, unknown>;
   fetched?: FetchedFrom;
   share?: boolean;
+  page_made?: string[] | null;
+  walk_without_fragment?: boolean;
   graph: Record<string, unknown>;
 };
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
