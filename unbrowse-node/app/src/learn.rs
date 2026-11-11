@@ -2828,6 +2828,31 @@ fn sign_in_asked(trace: &Trace, url: &str, site: &str) -> Option<unbrowse_learn:
     crate::setups::load(site).into_iter().find(|s| s.kind == unbrowse_learn::setup::Kind::SignIn && url::Url::parse(&s.page).ok().is_some_and(|p| same(&p, &landed.url)))
 }
 
+/// Whether call `i` of a walk may be kept for the goal, read from the walk alone: a page whose own data call failed,
+/// an answer that fails the goal (`fails_goal`) or one that shows nothing of what the page showed may not.
+fn may_answer(trace: &Trace, i: usize, goal: &str, url: &str, query_values: &[String], shown: &unbrowse_learn::shown::Shown, site: &str) -> bool {
+    let e = &trace.exchanges[i];
+    !(e.is_main_document() && its_data_failed(trace, i)) && fails_goal(e, goal, url, query_values, &landed(trace), trace).is_none() && shows_nothing(e, shown, site, query_values).is_none()
+}
+
+/// What a walk's own traffic picks, with no site asked: the call, who picked it and why. One reader for a live learn
+/// and for a kept walk read again (`corpus`), so a change to picking is measured on every walk kept.
+fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>, passes: &dyn Fn(usize) -> bool, model: Option<usize>) -> Option<(usize, &'static str, Vec<String>)> {
+    // The model may choose, but not a call the rule scores far below one that passes: a goal that names a call's own
+    // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
+    let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
+    let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
+    if model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of) {
+        return Some((model.expect("a model pick that stands"), "the decision model", vec!["the decision model was confident it answers the goal".to_string()]));
+    }
+    match rule_pick(trace, view, goal, query_values, scores) {
+        Ok((i, reasons)) => Some((i, "the rule", reasons)),
+        // No call answers, but a page the agent opened that serves the answer in its own content is the answer
+        // itself: for a server-rendered page the route is just the GET that returns the HTML.
+        Err(_) => document_answer(trace).filter(|&i| passes(i)).map(|i| (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()])),
+    }
+}
+
 fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(Unlearned::Unwalkable(why));
@@ -2892,41 +2917,23 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 .collect(),
         });
         }
-        // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
+        // Whoever picks, the pick is kept only when its answer answers the goal (`may_answer`), and never a call an
+        // agent rejected or the site has just shown deaf.
         let shown = page_shown(&trace.exchanges, url, &[]);
-        let passes = |i: usize| {
-            !is_rejected(&rejected, &trace.exchanges[i])
-                && !unheard.iter().any(|(j, _)| *j == i)
-                && !(trace.exchanges[i].is_main_document() && its_data_failed(trace, i))
-                && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
-                && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
-        };
-        // The model may choose, but not a call the rule scores far below one that passes: a goal that names a call's own
-        // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
-        let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
-        let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let passes = |i: usize| !is_rejected(&rejected, &trace.exchanges[i]) && !unheard.iter().any(|(j, _)| *j == i) && may_answer(trace, i, goal, url, &query_values, &shown, &view.site);
         let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
-        let model_stands = model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of);
         let (index, by, reasons) = if let Some((i, _)) = &settled {
             (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
-        } else if model_stands {
-            let i = model.expect("a model pick that stands");
-            (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()])
         } else {
-            match rule_pick(trace, &view, goal, &query_values, scores) {
-                Ok((i, reasons)) => (i, "the rule", reasons),
-                // No call answers, but a page the agent opened that serves the answer in its own content is the answer
-                // itself: for a server-rendered page the route is just the GET that returns the HTML.
-                Err(_) => match document_answer(trace).filter(|&i| passes(i)) {
-                    Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
-                    // Every call that answered was shown deaf: the first of them still answers this page.
-                    None => match unheard.first().cloned() {
-                        Some(first) => {
-                            settled = Some(first);
-                            continue;
-                        }
-                        None => return Err(Unlearned::Loading),
-                    },
+            match walk_pick(trace, &view, goal, &query_values, scores, &passes, model) {
+                Some(pick) => pick,
+                // Every call that answered was shown deaf: the first of them still answers this page.
+                None => match unheard.first().cloned() {
+                    Some(first) => {
+                        settled = Some(first);
+                        continue;
+                    }
+                    None => return Err(Unlearned::Loading),
                 },
             }
         };
@@ -4116,6 +4123,9 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 #[cfg(test)]
+mod corpus;
+
+#[cfg(test)]
 mod tests {
 
     /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:
@@ -4495,12 +4505,12 @@ mod tests {
             let h = holding_of(&trace.exchanges[*i], &fields, &values);
             println!("  {score:6.1} {}{} {} {} | {}", if *noise { "noise " } else { "" }, c.method, c.host, bare(&c.path), h.said() + if h.has_shapes() { "" } else { " [missing a shaped field]" });
         }
-        match rule_pick(&trace, &view, &goal, &values, scores) {
-            Ok((i, reasons)) => println!("PICK {} {}{}  ({})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
-            Err(e) => match document_answer(&trace).filter(|&i| fails_goal(&trace.exchanges[i], &goal, &url, &values, &landed(&trace), &trace).is_none()) {
-                Some(i) => println!("PICK {} {}{}  (the page itself)", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path()),
-                None => println!("NONE {e}"),
-            },
+        // The pick itself is the live learn's (`walk_pick`), so this prints what a walk of the page would keep.
+        let shown = page_shown(&trace.exchanges, &url, &[]);
+        let passes = |i: usize| may_answer(&trace, i, &goal, &url, &values, &shown, &view.site);
+        match walk_pick(&trace, &view, &goal, &values, scores, &passes, None) {
+            Some((i, by, reasons)) => println!("PICK {} {}{}  (by {by}: {})", trace.exchanges[i].method, trace.exchanges[i].url.host_str().unwrap(), trace.exchanges[i].url.path(), reasons.join("; ")),
+            None => println!("NONE {NEEDS_HANDS}"),
         }
     }
 
