@@ -227,6 +227,10 @@ owner's own account.
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace
   it ([MONEY.md](docs/MONEY.md)).
+- **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
+  all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
+  browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the
+  node's memory for that moment: the node sets no buffer limit on the browser, and the browser's own is the bound.
 - **A cookie's path in an older jar.** The jar keeps each cookie's path beside it (`jars/<host>.json.meta`), from the
   line that set it or the walk's browser. A cookie the jar held before paths were kept has none recorded, and goes as
   a root-path cookie: to every path of its host, as a browser sends a cookie set with `Path=/`. One the site meant for
