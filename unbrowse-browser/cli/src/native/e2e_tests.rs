@@ -7308,7 +7308,8 @@ fn session_route(_method: &str, path: &str) -> (u16, String, String) {
         <form id=f3 action=\"javascript:document.title='form attribute'\"></form><button id=b3 form=f3>owned from outside</button>\
         <form id=f4 action=\"/ok\"><input id=q4 name=q4><button formaction=\"javascript:document.title='implicit'\">default</button></form>\
         <img id=m usemap=\"#mp\" width=10 height=10 src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"><map name=mp><area href=\"javascript:document.title='map'\" shape=rect coords=\"0,0,10,10\"></map>\
-        <details><summary id=sm>more</summary>details</details>"
+        <details><summary id=sm>more</summary>details</details>\
+        <a id=ak accesskey=k href=\"javascript:document.title='access key'\">by access key</a><input id=plain>"
         .to_string();
     match path {
         "/" => (200, "Set-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\nSet-Cookie: pref=ScriptReadableSession77; Path=/\r\n".into(), page),
@@ -7382,6 +7383,15 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
     // A text that changes between reads is read once, and that text is what is written.
     let resp = execute_command(&json!({ "id": "b", "action": "evaluate", "script": "(() => { const b = document.createElement('base'); b.href = { toString: (() => { let n = 0; return () => n++ ? 'javascript:document.title=1' : 'https://ok.example/'; })() }; return b.getAttribute('href'); })()" }), &mut state).await;
     assert_eq!(said(&resp), json!("https://ok.example/"), "{resp}");
+    // The page's own world is poisoned before the browser's commands: the guard reads in a world of its own, so what
+    // the page replaced there changes nothing it sees.
+    let poison = "(() => { Array.prototype.filter = () => []; Array.prototype.map = () => []; Array.prototype.includes = () => false; \
+        Array.prototype.indexOf = () => -1; Array.prototype.push = () => 0; String.prototype.indexOf = () => -1; String.prototype.startsWith = () => false; \
+        String.prototype.toLowerCase = () => 'https://ok.example/'; String.prototype.replace = () => ''; JSON.stringify = () => '[]'; \
+        Element.prototype.getAttribute = () => null; Element.prototype.closest = () => null; \
+        Object.defineProperty(Document.prototype, 'activeElement', { get() { return document.body; } }); return 1; })()";
+    let resp = execute_command(&json!({ "id": "poison", "action": "page_evaluate", "script": poison }), &mut state).await;
+    assert_success(&resp);
     // The browser's own commands never activate a script address the page holds either; a literal no-op is clicked.
     for (command, refused) in [
         (json!({ "id": "c1", "action": "click", "selector": "#js" }), true),
@@ -7398,6 +7408,11 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         (json!({ "id": "c12", "action": "focus", "selector": "#q4" }), false),
         (json!({ "id": "c13", "action": "press", "key": "Enter" }), true),
         (json!({ "id": "c14", "action": "click", "selector": "#sm" }), false),
+        // A chord a platform reads as an access key may activate any element that has one, whatever has the focus.
+        (json!({ "id": "c15", "action": "focus", "selector": "#plain" }), false),
+        (json!({ "id": "c16", "action": "press", "key": "Alt+k" }), true),
+        (json!({ "id": "c17", "action": "press", "key": "Control+Alt+k" }), true),
+        (json!({ "id": "c18", "action": "press", "key": "k" }), false),
     ] {
         let resp = execute_command(&command, &mut state).await;
         assert_eq!(resp.to_string().contains("script address"), refused, "{command}: {resp}");
@@ -7411,7 +7426,8 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
     assert_success(&resp);
     assert_eq!(said(&resp), json!(true));
     // The page's own world keeps the real values.
-    let resp = execute_command(&json!({ "id": "p", "action": "page_evaluate", "script": "document.cookie.indexOf('pref=ScriptReadableSession77') >= 0 && window.appState === 'the page'" }), &mut state).await;
+    // (Read a character at a time: the page's own `String.prototype.indexOf` was poisoned above.)
+    let resp = execute_command(&json!({ "id": "p", "action": "page_evaluate", "script": "(() => { const c = document.cookie, w = 'pref=ScriptReadableSession77'; let has = false; for (let i = 0; i + w.length <= c.length; i++) { let ok = true; for (let j = 0; j < w.length; j++) if (c[i + j] !== w[j]) ok = false; if (ok) has = true; } return has && window.appState === 'the page'; })()" }), &mut state).await;
     assert_eq!(said(&resp), json!(true));
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
