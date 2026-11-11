@@ -48,7 +48,7 @@ async fn select_values(
 
 async fn assert_evaluate(state: &mut DaemonState, id: &str, script: &str, expected: Value) {
     let resp = execute_command(
-        &json!({ "id": id, "action": "evaluate", "script": script }),
+        &json!({ "id": id, "action": "page_evaluate", "script": script }),
         state,
     )
     .await;
@@ -159,7 +159,7 @@ async fn e2e_webmcp_discovery_invocation_and_cancellation() {
             let resp = execute_command(
                 &json!({
                     "id": "2b",
-                    "action": "evaluate",
+                    "action": "page_evaluate",
                     "script": "document.getElementById('tool-frame')?.contentDocument?.body?.dataset?.webmcpReady === 'true'"
                 }),
                 &mut state,
@@ -270,7 +270,7 @@ async fn e2e_webmcp_discovery_invocation_and_cancellation() {
     let resp = execute_command(
         &json!({
             "id": "5",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.getElementById('result').textContent"
         }),
         &mut state,
@@ -473,7 +473,7 @@ async fn e2e_webmcp_discovery_invocation_and_cancellation() {
     let resp = execute_command(
         &json!({
             "id": "17",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.getElementById('tool-frame').remove()"
         }),
         &mut state,
@@ -572,7 +572,7 @@ async fn e2e_webmcp_context_follows_actions_without_explicit_discovery() {
         ),
         (json!({"action": "gettext", "selector": "#result"}), -1),
         (
-            json!({"action": "evaluate", "script": "history.pushState({}, '', '#route')"}),
+            json!({"action": "page_evaluate", "script": "history.pushState({}, '', '#route')"}),
             -1,
         ),
         (
@@ -738,7 +738,7 @@ async fn e2e_webmcp_same_document_navigation_preserves_catalog_and_invocations()
         json!({"action": "navigate", "url": format!("{url}/#route")}),
         json!({"action": "snapshot"}),
         json!({"action": "navigate", "url": format!("{url}/#next")}),
-        json!({"action": "evaluate", "script": "history.pushState({}, '', '#history')"}),
+        json!({"action": "page_evaluate", "script": "history.pushState({}, '', '#history')"}),
         json!({"action": "title"}),
     ] {
         cmd["id"] = json!("same-document");
@@ -799,7 +799,7 @@ async fn e2e_webmcp_ordinary_page_stays_quiet_without_reprobing() {
         json!({"action": "navigate", "url": format!("{url}/empty.html")}),
         json!({"action": "snapshot"}),
         json!({"action": "title"}),
-        json!({"action": "evaluate", "script": "document.title"}),
+        json!({"action": "page_evaluate", "script": "document.title"}),
         json!({"action": "wait", "timeout": 1}),
     ]
     .into_iter()
@@ -819,7 +819,7 @@ async fn e2e_webmcp_ordinary_page_stays_quiet_without_reprobing() {
         .send_command_no_params("WebMCP.disable", Some(&session))
         .await
         .unwrap();
-    let resp = execute_command(&json!({"id": "register", "action": "evaluate", "script": "document.modelContext.registerTool({name: 'probe', description: 'probe', inputSchema: {type: 'object'}, execute: async () => ({ok: true})}); true"}), &mut state).await;
+    let resp = execute_command(&json!({"id": "register", "action": "page_evaluate", "script": "document.modelContext.registerTool({name: 'probe', description: 'probe', inputSchema: {type: 'object'}, execute: async () => ({ok: true})}); true"}), &mut state).await;
     assert_success(&resp);
     assert!(get_data(&resp).get("webmcp").is_none());
     assert_eq!(state.webmcp.observations.len(), 1);
@@ -1341,7 +1341,7 @@ async fn verify_obscura_page(auto_launch: bool) {
     );
 
     let resp = obscura_command(&mut state, json!({
-        "id": "3", "action": "evaluate", "script": "document.querySelector('#message').textContent",
+        "id": "3", "action": "page_evaluate", "script": "document.querySelector('#message').textContent",
     })).await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["result"], "JavaScript ready");
@@ -1814,7 +1814,7 @@ async fn e2e_snapshot_refs_survive_dom_updates_and_never_recycle() {
 
     assert_success(
         &execute_command(
-            &json!({ "id": "5", "action": "evaluate", "script": "document.body.prepend(document.getElementById('a')); document.getElementById('b').remove()" }),
+            &json!({ "id": "5", "action": "page_evaluate", "script": "document.body.prepend(document.getElementById('a')); document.getElementById('b').remove()" }),
             &mut state,
         )
         .await,
@@ -1858,7 +1858,7 @@ async fn e2e_snapshot_refs_invalidate_iframe_navigation() {
     ] {
         assert_success(&execute_command(&command, &mut state).await);
     }
-    let replace = json!({"action": "evaluate", "script": "new Promise(resolve => { const f = document.getElementById('child'); f.onload = () => resolve(true); f.srcdoc = '<button>Child</button>'; })"});
+    let replace = json!({"action": "page_evaluate", "script": "new Promise(resolve => { const f = document.getElementById('child'); f.onload = () => resolve(true); f.srcdoc = '<button>Child</button>'; })"});
     assert_success(&execute_command(&replace, &mut state).await);
     let first = execute_command(&json!({"action": "snapshot"}), &mut state).await;
     assert_success(&first);
@@ -2009,7 +2009,7 @@ async fn e2e_screenshot() {
     let resp = execute_command(
         &json!({
             "id": "7",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.getElementById('__agent_browser_annotations__') === null"
         }),
         &mut state,
@@ -2028,7 +2028,7 @@ async fn e2e_screenshot() {
     let resp = execute_command(
         &json!({
             "id": "9",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.getElementById('result').textContent"
         }),
         &mut state,
@@ -2085,7 +2085,7 @@ async fn e2e_form_interaction() {
 
     // Verify fill
     let resp = execute_command(
-        &json!({ "id": "11", "action": "evaluate", "script": "document.getElementById('name').value" }),
+        &json!({ "id": "11", "action": "page_evaluate", "script": "document.getElementById('name').value" }),
         &mut state,
     )
     .await;
@@ -2101,7 +2101,7 @@ async fn e2e_form_interaction() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "13", "action": "evaluate", "script": "document.getElementById('email').value" }),
+        &json!({ "id": "13", "action": "page_evaluate", "script": "document.getElementById('email').value" }),
         &mut state,
     )
     .await;
@@ -2117,7 +2117,7 @@ async fn e2e_form_interaction() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "15", "action": "evaluate", "script": "document.getElementById('color').value" }),
+        &json!({ "id": "15", "action": "page_evaluate", "script": "document.getElementById('color').value" }),
         &mut state,
     )
     .await;
@@ -2215,7 +2215,7 @@ async fn e2e_select_option_label_override_names() {
         document.body.appendChild(multi);
     })()"#;
     let resp = execute_command(
-        &json!({ "id": "3", "action": "evaluate", "script": script }),
+        &json!({ "id": "3", "action": "page_evaluate", "script": script }),
         &mut state,
     )
     .await;
@@ -2273,7 +2273,7 @@ async fn e2e_select_option_label_override_names() {
             selector
         );
         let actual = execute_command(
-            &json!({ "id": "state", "action": "evaluate", "script": script }),
+            &json!({ "id": "state", "action": "page_evaluate", "script": script }),
             &mut state,
         )
         .await;
@@ -2359,7 +2359,7 @@ async fn e2e_select_option_normalized_names() {
         document.body.appendChild(multi);
     })()"#;
     let resp = execute_command(
-        &json!({ "id": "3", "action": "evaluate", "script": script }),
+        &json!({ "id": "3", "action": "page_evaluate", "script": script }),
         &mut state,
     )
     .await;
@@ -2473,7 +2473,7 @@ async fn e2e_navigation_history() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "document.querySelector('h1').textContent" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "document.querySelector('h1').textContent" }),
         &mut state,
     )
     .await;
@@ -2485,7 +2485,7 @@ async fn e2e_navigation_history() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "7", "action": "evaluate", "script": "document.querySelector('h1').textContent" }),
+        &json!({ "id": "7", "action": "page_evaluate", "script": "document.querySelector('h1').textContent" }),
         &mut state,
     )
     .await;
@@ -2497,7 +2497,7 @@ async fn e2e_navigation_history() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "9", "action": "evaluate", "script": "document.querySelector('h1').textContent" }),
+        &json!({ "id": "9", "action": "page_evaluate", "script": "document.querySelector('h1').textContent" }),
         &mut state,
     )
     .await;
@@ -2705,7 +2705,7 @@ async fn e2e_tabs() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "7", "action": "evaluate", "script": "document.querySelector('h1').textContent" }),
+        &json!({ "id": "7", "action": "page_evaluate", "script": "document.querySelector('h1').textContent" }),
         &mut state,
     )
     .await;
@@ -3073,7 +3073,7 @@ async fn e2e_a_popup_has_the_sessions_identity_from_its_first_document() {
     }
     enter_popup(&mut state).await;
     for _ in 0..30 {
-        let read = execute_command(&json!({ "id": "6b", "action": "evaluate", "script": "!!window.first" }), &mut state).await;
+        let read = execute_command(&json!({ "id": "6b", "action": "page_evaluate", "script": "!!window.first" }), &mut state).await;
         if get_data(&read)["result"] == true {
             break;
         }
@@ -3445,7 +3445,7 @@ async fn e2e_getbyrole_uses_accessibility_tree_for_implicit_roles() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "window.__clicked" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "window.__clicked" }),
         &mut state,
     )
     .await;
@@ -3668,7 +3668,7 @@ async fn e2e_viewport_scale_factor() {
 
     // Default devicePixelRatio should be 1
     let resp = execute_command(
-        &json!({ "id": "3", "action": "evaluate", "script": "window.devicePixelRatio" }),
+        &json!({ "id": "3", "action": "page_evaluate", "script": "window.devicePixelRatio" }),
         &mut state,
     )
     .await;
@@ -3689,7 +3689,7 @@ async fn e2e_viewport_scale_factor() {
 
     // devicePixelRatio should now be 2
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "window.devicePixelRatio" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "window.devicePixelRatio" }),
         &mut state,
     )
     .await;
@@ -3702,7 +3702,7 @@ async fn e2e_viewport_scale_factor() {
 
     // CSS viewport width should still be 1920 (not 3840)
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "window.innerWidth" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "window.innerWidth" }),
         &mut state,
     )
     .await;
@@ -3739,7 +3739,7 @@ async fn e2e_viewport_emulation() {
 
     // Get initial width
     let resp = execute_command(
-        &json!({ "id": "3", "action": "evaluate", "script": "window.innerWidth" }),
+        &json!({ "id": "3", "action": "page_evaluate", "script": "window.innerWidth" }),
         &mut state,
     )
     .await;
@@ -3763,7 +3763,7 @@ async fn e2e_viewport_emulation() {
 
     // Width should differ from default (setDeviceMetricsOverride applied)
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "window.innerWidth" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "window.innerWidth" }),
         &mut state,
     )
     .await;
@@ -3785,7 +3785,7 @@ async fn e2e_viewport_emulation() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "navigator.userAgent" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "navigator.userAgent" }),
         &mut state,
     )
     .await;
@@ -3843,7 +3843,7 @@ async fn e2e_hover_scroll_press() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "window.scrollY" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "window.scrollY" }),
         &mut state,
     )
     .await;
@@ -3894,7 +3894,7 @@ async fn e2e_mouse_down_move_up_preserves_drag_state() {
     let resp = execute_command(
         &json!({
             "id": "3",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": r#"(() => {
                 const rect = document.getElementById('target').getBoundingClientRect();
                 return {
@@ -3948,7 +3948,7 @@ async fn e2e_mouse_down_move_up_preserves_drag_state() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "8", "action": "evaluate", "script": "window.__dragProbe" }),
+        &json!({ "id": "8", "action": "page_evaluate", "script": "window.__dragProbe" }),
         &mut state,
     )
     .await;
@@ -4019,7 +4019,7 @@ async fn e2e_mouse_drag_reaches_pointer_capture_target() {
     let resp = execute_command(
         &json!({
             "id": "3",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": r#"(() => {
                 const rect = document.getElementById('handle').getBoundingClientRect();
                 return {
@@ -4068,7 +4068,7 @@ async fn e2e_mouse_drag_reaches_pointer_capture_target() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "8", "action": "evaluate", "script": "window.__pointerCaptureProbe" }),
+        &json!({ "id": "8", "action": "page_evaluate", "script": "window.__pointerCaptureProbe" }),
         &mut state,
     )
     .await;
@@ -4140,7 +4140,7 @@ async fn e2e_drag_action_sends_buttons_during_move() {
     assert_eq!(get_data(&resp)["dragged"].as_bool(), Some(true));
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "window.__html5DragProbe" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "window.__html5DragProbe" }),
         &mut state,
     )
     .await;
@@ -4399,7 +4399,7 @@ async fn e2e_domain_filter() {
     // after a later navigation.
     let resp = execute_command(
         &json!({
-            "id": "1-rtc", "action": "evaluate",
+            "id": "1-rtc", "action": "page_evaluate",
             "script": "(() => { try { new RTCPeerConnection({iceServers:[{urls:'stun:secret.blocked.com:3478'}]}); return 'NOT_BLOCKED'; } catch (error) { return error.name; } })()",
         }),
         &mut state,
@@ -4418,7 +4418,7 @@ async fn e2e_domain_filter() {
     assert_success(&resp);
     let resp = execute_command(
         &json!({
-            "id": "1-tab-rtc", "action": "evaluate",
+            "id": "1-tab-rtc", "action": "page_evaluate",
             "script": "(() => { try { new RTCPeerConnection({iceServers:[{urls:'stun:secret.blocked.com:3478'}]}); return 'NOT_BLOCKED'; } catch (error) { return error.name; } })()",
         }),
         &mut state,
@@ -4448,7 +4448,7 @@ async fn e2e_domain_filter() {
     assert_success(&resp);
     let resp = execute_command(
         &json!({
-            "id": "1-window-rtc", "action": "evaluate",
+            "id": "1-window-rtc", "action": "page_evaluate",
             "script": "(() => { try { new RTCPeerConnection({iceServers:[{urls:'stun:secret.blocked.com:3478'}]}); return 'NOT_BLOCKED'; } catch (error) { return error.name; } })()",
         }),
         &mut state,
@@ -4492,7 +4492,7 @@ async fn e2e_domain_filter() {
     // Attempt a cross-origin fetch to a blocked domain from the page.
     let resp = execute_command(
         &json!({
-            "id": "5", "action": "evaluate",
+            "id": "5", "action": "page_evaluate",
             "script": "fetch('https://blocked.com/data').then(() => 'ok').catch(e => 'blocked:' + e.message)",
             "await": true,
         }),
@@ -4512,7 +4512,7 @@ async fn e2e_domain_filter() {
     // can create a peer connection.
     let resp = execute_command(
         &json!({
-            "id": "6", "action": "evaluate",
+            "id": "6", "action": "page_evaluate",
             "script": "['RTCPeerConnection','webkitRTCPeerConnection'].filter(name => typeof window[name] === 'function').map(name => { try { new window[name]({iceServers:[{urls:'stun:secret.blocked.com:3478'}]}); return name + ':NOT_BLOCKED'; } catch (error) { return name + ':' + error.name; } })",
         }),
         &mut state,
@@ -4695,7 +4695,7 @@ async fn e2e_domain_filter_blocks_page_created_popup_before_first_request() {
     let resp = execute_command(
         &json!({
             "id": "3",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": format!("window.open('http://127.0.0.1:{}/leak'); 'done'", port),
         }),
         &mut state,
@@ -4816,7 +4816,7 @@ navigator.serviceWorker.register('/sw.js').then(async reg => {
         let resp = execute_command(
             &json!({
                 "id": "3",
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": "window.swResult || 'pending'",
             }),
             &mut state,
@@ -4963,7 +4963,7 @@ worker.postMessage('go');
         let resp = execute_command(
             &json!({
                 "id": "3",
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": "window.workerWsResult || 'pending'",
             }),
             &mut state,
@@ -5106,7 +5106,7 @@ worker.postMessage('go');
         let resp = execute_command(
             &json!({
                 "id": "3",
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": "window.workerCspResult || 'pending'",
             }),
             &mut state,
@@ -5234,7 +5234,7 @@ worker.onerror = () => {
         let resp = execute_command(
             &json!({
                 "id": "3",
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": "window.moduleWorkerResult || 'pending'",
             }),
             &mut state,
@@ -5349,7 +5349,7 @@ async fn e2e_diff_snapshot() {
     let resp = execute_command(
         &json!({
             "id": "8",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.querySelector('#primary-action').textContent = 'Updated action'"
         }),
         &mut state,
@@ -5377,7 +5377,7 @@ async fn e2e_diff_snapshot() {
     let resp = execute_command(
         &json!({
             "id": "10",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.querySelector('#primary-action').textContent = 'Changed again'"
         }),
         &mut state,
@@ -5444,7 +5444,7 @@ async fn e2e_diff_url_aligns_refs_after_snapshot() {
     let resp = execute_command(
         &json!({
             "id": "5",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.querySelector('#primary-action')?.textContent"
         }),
         &mut state,
@@ -5565,7 +5565,7 @@ async fn e2e_phase8_commands() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "12", "action": "evaluate", "script": "document.getElementById('a').value" }),
+        &json!({ "id": "12", "action": "page_evaluate", "script": "document.getElementById('a').value" }),
         &mut state,
     )
     .await;
@@ -5642,7 +5642,7 @@ async fn e2e_auto_launch() {
     assert!(state.browser.is_some(), "Browser should be auto-launched");
 
     let resp = execute_command(
-        &json!({ "id": "2", "action": "evaluate", "script": "document.querySelector('h1').textContent" }),
+        &json!({ "id": "2", "action": "page_evaluate", "script": "document.querySelector('h1').textContent" }),
         &mut state,
     )
     .await;
@@ -5707,7 +5707,7 @@ async fn e2e_error_handling() {
 
     // Evaluate syntax error
     let resp = execute_command(
-        &json!({ "id": "13", "action": "evaluate", "script": "}{invalid" }),
+        &json!({ "id": "13", "action": "page_evaluate", "script": "}{invalid" }),
         &mut state,
     )
     .await;
@@ -5951,7 +5951,7 @@ async fn e2e_fill_and_type_reach_a_model_bound_to_typing_events() {
     assert_eq!(text_of(&mut state, "#model").await, "3|25|75", "type reaches the model and its totals");
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "document.getElementById('qty').value + ',' + document.getElementById('price').value" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "document.getElementById('qty').value + ',' + document.getElementById('price').value" }),
         &mut state,
     )
     .await;
@@ -6259,7 +6259,7 @@ async fn e2e_a_frame_selection_goes_with_the_page_that_held_it() {
     assert_success(&execute_command(&json!({ "id": "7", "action": "forward" }), &mut state).await);
     assert_success(&execute_command(&json!({ "id": "8", "action": "frame", "selector": "#f" }), &mut state).await);
     let script = "setTimeout(() => history.back(), 0); true";
-    assert_success(&execute_command(&json!({ "id": "9", "action": "evaluate", "script": script }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "9", "action": "page_evaluate", "script": script }), &mut state).await);
     tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
     assert_success(&execute_command(&json!({ "id": "10", "action": "click", "selector": "#top" }), &mut state).await);
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await);
@@ -7296,6 +7296,64 @@ fn walk_route(method: &str, path: &str) -> (u16, String, String) {
     }
 }
 
+fn session_route(_method: &str, path: &str) -> (u16, String, String) {
+    let page = "<!doctype html><title>t</title><link rel=icon href='data:,'><script>\
+        localStorage.setItem('authState', 'St0rageSessionToken55'); window.appState = 'the page';\
+        document.title = document.cookie.indexOf('ScriptReadableSession77') >= 0 ? 'sees its cookie' : 'blind';\
+        </script><p id=p>app</p>"
+        .to_string();
+    match path {
+        "/" => (200, "Set-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\nSet-Cookie: pref=ScriptReadableSession77; Path=/\r\n".into(), page),
+        _ => (200, String::new(), page),
+    }
+}
+
+/// A caller's script runs in a world of its own, where the site's session reads as `{session}` before the script can
+/// change it: `evaluate`, a wait on a function and a handle all read the stand-in, a frame the script makes does too,
+/// writes and what can't be a stand-in are refused, and the page's own code still sees its cookie and its globals.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
+    let (base_url, server) = start_routed_server(session_route).await;
+    let mut state = DaemonState::new();
+    for command in [json!({ "id": "launch", "action": "launch", "headless": true }), json!({ "id": "open", "action": "navigate", "url": format!("{base_url}/") })] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let said = |r: &Value| r["data"]["result"].clone();
+    for (script, want) in [
+        ("document.title", json!("sees its cookie")),
+        // Another server on this machine may have left a cookie on 127.0.0.1 (a cookie isn't kept by port): the page's
+        // own is read out of the rest.
+        ("PREF(document.cookie)", json!("pref={session}")),
+        ("btoa(PREF(document.cookie))", json!("cHJlZj17c2Vzc2lvbn0=")),
+        ("[...PREF(document.cookie)].reverse().join('')", json!("}noisses{=ferp")),
+        ("(() => { const f = document.createElement('iframe'); document.body.appendChild(f); return [PREF(f.contentWindow.document.cookie), PREF(window[window.length - 1].document.cookie)].join(' | '); })()", json!("pref={session} | pref={session}")),
+        ("document.cookie.indexOf('Session') < 0 && document.cookie.indexOf('{session}') >= 0", json!(true)),
+        ("localStorage.getItem('authState') + ' ' + JSON.stringify(localStorage)", json!("{session} {\"authState\":\"{session}\"}")),
+        ("typeof window.appState", json!("undefined")),
+    ] {
+        let script = script.replace("PREF(", "((c) => c.split('; ').filter((p) => p.startsWith('pref=')).join())(");
+        let resp = execute_command(&json!({ "id": "e", "action": "evaluate", "script": script }), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(said(&resp), want, "{script}");
+    }
+    for script in ["document.cookie = 'pref=x'", "localStorage.setItem('authState', 'x')", "indexedDB", "document.createElement('script')", "document.body.innerHTML = '<img src=x onerror=1>'"] {
+        let resp = execute_command(&json!({ "id": "r", "action": "evaluate", "script": script }), &mut state).await;
+        assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
+    }
+    // A wait on a function, and a function waited for, read the same world.
+    let resp = execute_command(&json!({ "id": "w", "action": "wait", "function": "document.cookie.indexOf('pref={session}') >= 0", "timeout": 2000 }), &mut state).await;
+    assert_success(&resp);
+    let resp = execute_command(&json!({ "id": "w2", "action": "waitforfunction", "expression": "document.cookie.indexOf('ScriptReadableSession77') < 0 && document.cookie.indexOf('pref={session}') >= 0", "timeout": 2000 }), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(said(&resp), json!(true));
+    // The page's own world keeps the real values.
+    let resp = execute_command(&json!({ "id": "p", "action": "page_evaluate", "script": "document.cookie.indexOf('pref=ScriptReadableSession77') >= 0 && window.appState === 'the page'" }), &mut state).await;
+    assert_eq!(said(&resp), json!(true));
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
 /// and the cookies it sent.
 #[tokio::test]
@@ -7344,7 +7402,7 @@ async fn e2e_a_frame_in_a_tab_not_active_is_in_the_walk() {
     for command in [
         json!({ "id": "launch", "action": "launch", "headless": true }),
         json!({ "id": "open", "action": "navigate", "url": base_url }),
-        json!({ "id": "frame", "action": "evaluate", "script": frame }),
+        json!({ "id": "frame", "action": "page_evaluate", "script": frame }),
         json!({ "id": "other", "action": "tab_new" }),
     ] {
         assert_success(&execute_command(&command, &mut state).await);
@@ -7375,7 +7433,7 @@ async fn e2e_a_body_chrome_held_back_reaches_the_log() {
     }
     let send = "(async () => { const body = 'q='.padEnd(200000, 'x'); \
         await fetch('/held-back-blob', { method: 'POST', body: new Blob([body]) }); return true; })()";
-    assert_success(&execute_command(&json!({ "id": "send", "action": "evaluate", "script": send }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "send", "action": "page_evaluate", "script": send }), &mut state).await);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let lines = walk_after_close(&mut state, dir.path()).await;
     server.abort();
@@ -7489,13 +7547,13 @@ async fn e2e_a_har_recording_leaves_the_walk_whole() {
         json!({ "id": "1", "action": "launch", "headless": true }),
         json!({ "id": "2", "action": "navigate", "url": base_url }),
         // Asked just before the recording starts, answered inside it.
-        json!({ "id": "3", "action": "evaluate", "script": "fetch('/slow-before').then(r => r.text()); true" }),
+        json!({ "id": "3", "action": "page_evaluate", "script": "fetch('/slow-before').then(r => r.text()); true" }),
         json!({ "id": "4", "action": "har_start", "content": "none" }),
-        json!({ "id": "5", "action": "evaluate", "script": "fetch('/during').then(r => r.text())" }),
+        json!({ "id": "5", "action": "page_evaluate", "script": "fetch('/during').then(r => r.text())" }),
         // Asked inside the recording, answered after it stops.
-        json!({ "id": "6", "action": "evaluate", "script": "fetch('/slow-across').then(r => r.text()); true" }),
+        json!({ "id": "6", "action": "page_evaluate", "script": "fetch('/slow-across').then(r => r.text()); true" }),
         json!({ "id": "7", "action": "har_stop", "path": har.to_str().unwrap() }),
-        json!({ "id": "8", "action": "evaluate", "script": "fetch('/after').then(r => r.text())" }),
+        json!({ "id": "8", "action": "page_evaluate", "script": "fetch('/after').then(r => r.text())" }),
     ] {
         assert_success(&execute_command(&command, &mut state).await);
     }
@@ -7666,7 +7724,7 @@ async fn e2e_auth_login_selects_usable_controls_and_preserves_credential_targets
             );
             assert_success(
                 &execute_command(
-                    &json!({ "id": "fixture", "action": "evaluate", "script": script }),
+                    &json!({ "id": "fixture", "action": "page_evaluate", "script": script }),
                     &mut state,
                 )
                 .await,
@@ -7682,7 +7740,7 @@ async fn e2e_auth_login_selects_usable_controls_and_preserves_credential_targets
             let login = execute_command(&command, &mut state).await;
             let observation = execute_command(
                 &json!({
-                    "id": "observe", "action": "evaluate",
+                    "id": "observe", "action": "page_evaluate",
                     "script": "({ user: document.getElementById('user').value ?? document.getElementById('user').textContent, pass: document.getElementById('pass').value ?? document.getElementById('pass').textContent, decoy: document.getElementById('decoy').value, events: window.events, hiddenUser: document.getElementById('hidden-user').value, hiddenPass: document.getElementById('hidden-pass').value, hiddenClicked: window.hiddenClicked, visibleClicked: window.visibleClicked, submitted: window.submitted, detached: !!window.detached && !window.detached.isConnected })"
                 }),
                 &mut state,
@@ -7783,7 +7841,7 @@ async fn e2e_auth_login_no_navigate_preserves_active_page_state() {
     );
     assert_success(
         &execute_command(
-            &json!({ "id": "4", "action": "evaluate", "script": "window.__marker = 'preserved'" }),
+            &json!({ "id": "4", "action": "page_evaluate", "script": "window.__marker = 'preserved'" }),
             &mut state,
         )
         .await,
@@ -7818,7 +7876,7 @@ async fn e2e_auth_login_no_navigate_preserves_active_page_state() {
     let verify = execute_command(
         &json!({
             "id": "7",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "({ marker: window.__marker, revealed: !!window.__revealed, submitted: !!window.__submitted, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value })",
         }),
         &mut state,
@@ -7888,7 +7946,7 @@ printf '%s' '{{"protocol":"agent-browser.plugin.v1","success":true,"credential":
     );
     assert_success(
         &execute_command(
-            &json!({ "id": "4", "action": "evaluate", "script": "window.__marker = 'provider-preserved'" }),
+            &json!({ "id": "4", "action": "page_evaluate", "script": "window.__marker = 'provider-preserved'" }),
             &mut state,
         )
         .await,
@@ -7923,7 +7981,7 @@ printf '%s' '{{"protocol":"agent-browser.plugin.v1","success":true,"credential":
     let verify = execute_command(
         &json!({
             "id": "6",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "({ marker: window.__marker, submitted: !!window.__submitted, user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value })",
         }),
         &mut state,
@@ -8007,7 +8065,7 @@ async fn e2e_auth_login_rejects_cross_origin_no_navigate() {
     let verify = execute_command(
         &json!({
             "id": "6",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "({ user: document.querySelector('input[type=email]').value, pass: document.querySelector('input[type=password]').value, submitted: !!window.__submitted })",
         }),
         &mut state,
@@ -8121,7 +8179,7 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
     let verify = execute_command(
         &json!({
             "id": "4",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "({ user: document.querySelector('input[type=email]')?.value ?? '', pass: document.querySelector('input[type=password]')?.value ?? '', search: document.querySelector('#search')?.value ?? '', submitted: !!window.__submitted })",
         }),
         &mut state,
@@ -8264,7 +8322,7 @@ async fn e2e_headers_persist_same_origin_navigation() {
     // The page body is the echo JSON. Read it via evaluate.
     let resp = execute_command(
         &json!({
-            "id": "4", "action": "evaluate",
+            "id": "4", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -8325,7 +8383,7 @@ async fn e2e_a_save_never_asks_a_visited_site() {
     );
     assert_success(
         &execute_command(
-            &json!({ "id": "3", "action": "evaluate", "script": "localStorage.setItem('kept', 'yes')" }),
+            &json!({ "id": "3", "action": "page_evaluate", "script": "localStorage.setItem('kept', 'yes')" }),
             &mut state,
         )
         .await,
@@ -8368,7 +8426,7 @@ async fn e2e_headers_reach_a_tab_opened_before_them() {
     );
     assert_success(&execute_command(&json!({ "id": "5", "action": "tab_switch", "tabId": "t2" }), &mut state).await);
 
-    let echoed = |id: &'static str| json!({ "id": id, "action": "evaluate", "script": "JSON.parse(document.body.innerText)" });
+    let echoed = |id: &'static str| json!({ "id": id, "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" });
     assert_success(
         &execute_command(
             &json!({ "id": "6", "action": "navigate", "url": format!("{second_origin}/b"), "headers": { "X-Test": "second" } }),
@@ -8418,7 +8476,7 @@ async fn e2e_headers_persist_same_origin_fetch() {
     // In-page fetch to the same origin (relative URL).
     let resp = execute_command(
         &json!({
-            "id": "3", "action": "evaluate",
+            "id": "3", "action": "page_evaluate",
             "script": "fetch('/echo').then(r => r.json())",
             "await": true,
         }),
@@ -8476,7 +8534,7 @@ async fn e2e_headers_do_not_leak_cross_origin() {
 
     let resp = execute_command(
         &json!({
-            "id": "4", "action": "evaluate",
+            "id": "4", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -8525,7 +8583,7 @@ async fn e2e_headers_do_not_leak_cross_origin_fetch() {
     // Fetch from the page to server B (cross-origin sub-resource).
     let resp = execute_command(
         &json!({
-            "id": "3", "action": "evaluate",
+            "id": "3", "action": "page_evaluate",
             "script": format!("fetch('{}/echo').then(r => r.json())", server_b),
             "await": true,
         }),
@@ -8584,7 +8642,7 @@ async fn e2e_set_headers_not_regressed() {
 
     let resp = execute_command(
         &json!({
-            "id": "4", "action": "evaluate",
+            "id": "4", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -8642,7 +8700,7 @@ async fn e2e_headers_multiple_origins_independent() {
 
     // Verify B got its own header.
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8658,7 +8716,7 @@ async fn e2e_headers_multiple_origins_independent() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8713,7 +8771,7 @@ async fn e2e_headers_persist_after_roundtrip() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8767,7 +8825,7 @@ async fn e2e_headers_override_same_origin() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8787,7 +8845,7 @@ async fn e2e_headers_override_same_origin() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8836,7 +8894,7 @@ async fn e2e_global_and_scoped_headers_stack() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "JSON.parse(document.body.innerText)" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "JSON.parse(document.body.innerText)" }),
         &mut state,
     )
     .await;
@@ -8887,7 +8945,7 @@ async fn e2e_headers_case_insensitive_no_duplicates() {
 
     let resp = execute_command(
         &json!({
-            "id": "3", "action": "evaluate",
+            "id": "3", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -9375,7 +9433,7 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     let resp = execute_command(
         &json!({
             "id": "3",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "history.pushState({}, '', '/spa'); location.href"
         }),
         &mut state,
@@ -9387,7 +9445,7 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     let resp = execute_command(
         &json!({
             "id": "4",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "location.hash = 'section'; location.href"
         }),
         &mut state,
@@ -9402,7 +9460,7 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     let resp = execute_command(
         &json!({
             "id": "5",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.querySelector('#child').contentWindow.history.pushState({}, '', '/child-spa'); 'done'"
         }),
         &mut state,
@@ -9452,7 +9510,7 @@ async fn e2e_stream_url_tracks_active_main_frame_navigation_categories() {
     let resp = execute_command(
         &json!({
             "id": "9",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "history.pushState({}, '', '/after-switch'); location.href"
         }),
         &mut state,
@@ -9615,7 +9673,7 @@ async fn e2e_lightpanda_stream_url_tracks_active_full_navigation() {
     let resp = execute_command(
         &json!({
             "id": "lp-child-navigation",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "document.querySelector('#child').src = '/lp-forbidden-child'; 'done'"
         }),
         &mut state,
@@ -9835,7 +9893,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         let resp = execute_command(
             &json!({
                 "id": format!("stress-child-{iteration}"),
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": format!(
                     "const child = document.querySelector('#child'); if (!child?.contentWindow) throw new Error('missing stress iframe'); child.contentWindow.history.pushState({{}}, '', '/{forbidden_marker}-active-child'); 'done'"
                 )
@@ -9849,7 +9907,7 @@ async fn e2e_stream_url_survives_real_world_navigation_stress() {
         let resp = execute_command(
             &json!({
                 "id": format!("stress-active-{iteration}"),
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": format!(
                     "history.replaceState({{}}, '', {}); location.href",
                     serde_json::to_string(&expected_url).expect("stress URL should serialize")
@@ -10090,7 +10148,7 @@ async fn e2e_stream_click_is_not_queued_behind_a_mouse_sweep() {
     let resp = execute_command(
         &json!({
             "id": "3",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "window.__down = null; document.addEventListener('mousedown', () => { if (window.__down === null) window.__down = Date.now(); }); 'armed'"
         }),
         &mut state,
@@ -10136,7 +10194,7 @@ async fn e2e_stream_click_is_not_queued_behind_a_mouse_sweep() {
     while tokio::time::Instant::now() < deadline && latency_ms.is_none() {
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
         let resp = execute_command(
-            &json!({ "id": "4", "action": "evaluate", "script": "window.__down" }),
+            &json!({ "id": "4", "action": "page_evaluate", "script": "window.__down" }),
             &mut state,
         )
         .await;
@@ -10305,7 +10363,7 @@ async fn e2e_recording_default_records_active_page() {
 
     // In-memory page state: a cold navigation or a new page would lose this.
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "window.__abMarker = 42; window.__abMarker" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "window.__abMarker = 42; window.__abMarker" }),
         &mut state,
     )
     .await;
@@ -10335,7 +10393,7 @@ async fn e2e_recording_default_records_active_page() {
 
     // Same page, same JS heap: the marker survived and the URL is unchanged.
     let resp = execute_command(
-        &json!({ "id": "7", "action": "evaluate", "script": "window.__abMarker" }),
+        &json!({ "id": "7", "action": "page_evaluate", "script": "window.__abMarker" }),
         &mut state,
     )
     .await;
@@ -10347,7 +10405,7 @@ async fn e2e_recording_default_records_active_page() {
     );
 
     let resp = execute_command(
-        &json!({ "id": "8", "action": "evaluate", "script": "location.href" }),
+        &json!({ "id": "8", "action": "page_evaluate", "script": "location.href" }),
         &mut state,
     )
     .await;
@@ -10355,7 +10413,7 @@ async fn e2e_recording_default_records_active_page() {
     assert_eq!(get_data(&resp)["result"], page_url);
 
     let resp = execute_command(
-        &json!({ "id": "9", "action": "evaluate", "script": "[window.innerWidth, window.innerHeight]" }),
+        &json!({ "id": "9", "action": "page_evaluate", "script": "[window.innerWidth, window.innerHeight]" }),
         &mut state,
     )
     .await;
@@ -10443,7 +10501,7 @@ async fn e2e_recording_default_with_url_navigates_active_tab() {
     );
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "location.href" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "location.href" }),
         &mut state,
     )
     .await;
@@ -10730,7 +10788,7 @@ async fn e2e_recording_fails_fast_without_ffmpeg() {
         "failed start must not leave the recording active"
     );
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "location.href" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "location.href" }),
         &mut state,
     )
     .await;
@@ -10864,7 +10922,7 @@ async fn e2e_recording_cursor_and_contact_sheet() {
 
     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "Boolean(document.getElementById('__agent_browser_recording_cursor__'))" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "Boolean(document.getElementById('__agent_browser_recording_cursor__'))" }),
         &mut state,
     )
     .await;
@@ -10886,14 +10944,14 @@ async fn e2e_recording_cursor_and_contact_sheet() {
     assert!(cursor.visible);
     assert_eq!((cursor.x, cursor.y), (360.0, 260.0));
     let resp = execute_command(
-        &json!({ "id": "6", "action": "evaluate", "script": "document.querySelector('.card').style.background='#dbeafe'; document.querySelector('h1').textContent='Ready to continue'; true" }),
+        &json!({ "id": "6", "action": "page_evaluate", "script": "document.querySelector('.card').style.background='#dbeafe'; document.querySelector('h1').textContent='Ready to continue'; true" }),
         &mut state,
     )
     .await;
     assert_success(&resp);
     tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
     let resp = execute_command(
-        &json!({ "id": "7", "action": "evaluate", "script": "document.querySelector('.card').style.background='#dcfce7'; document.querySelector('p').textContent='The important region is highlighted.'; true" }),
+        &json!({ "id": "7", "action": "page_evaluate", "script": "document.querySelector('.card').style.background='#dcfce7'; document.querySelector('p').textContent='The important region is highlighted.'; true" }),
         &mut state,
     )
     .await;
@@ -10925,7 +10983,7 @@ async fn e2e_recording_cursor_and_contact_sheet() {
     }
 
     let resp = execute_command(
-        &json!({ "id": "9", "action": "evaluate", "script": "Boolean(document.getElementById('__agent_browser_recording_cursor__'))" }),
+        &json!({ "id": "9", "action": "page_evaluate", "script": "Boolean(document.getElementById('__agent_browser_recording_cursor__'))" }),
         &mut state,
     )
     .await;
@@ -10955,7 +11013,7 @@ async fn e2e_recording_cursor_overlay_lifecycle() {
     ] {
         assert_success(&execute_command(&command, &mut state).await);
     }
-    let inspected = execute_command(&json!({"action":"evaluate","script":"(() => { const host = document.querySelector('[data-agent-browser-recording-cursor]'); return !!host && host.inert && host.getAttribute('aria-hidden') === 'true' && host.shadowRoot === null && typeof globalThis.__agentBrowserRecordingCursorCleanup === 'undefined' && window.clicks === 1; })()"}), &mut state).await;
+    let inspected = execute_command(&json!({"action": "page_evaluate","script":"(() => { const host = document.querySelector('[data-agent-browser-recording-cursor]'); return !!host && host.inert && host.getAttribute('aria-hidden') === 'true' && host.shadowRoot === null && typeof globalThis.__agentBrowserRecordingCursorCleanup === 'undefined' && window.clicks === 1; })()"}), &mut state).await;
     assert_success(&inspected);
     assert_eq!(get_data(&inspected)["result"], true);
     let snapshot = execute_command(&json!({"action":"snapshot"}), &mut state).await;
@@ -10970,11 +11028,11 @@ async fn e2e_recording_cursor_overlay_lifecycle() {
         )
         .await,
     );
-    let after_navigation = execute_command(&json!({"action":"evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
+    let after_navigation = execute_command(&json!({"action": "page_evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
     let stopped = execute_command(&json!({"action":"recording_stop"}), &mut state).await;
-    let after_stop = execute_command(&json!({"action":"evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
+    let after_stop = execute_command(&json!({"action": "page_evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
     assert_success(&execute_command(&json!({"action":"navigate","url":url}), &mut state).await);
-    let after_next_navigation = execute_command(&json!({"action":"evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
+    let after_next_navigation = execute_command(&json!({"action": "page_evaluate","script":"document.querySelectorAll('[data-agent-browser-recording-cursor]').length"}), &mut state).await;
     assert_success(&execute_command(&json!({"action":"close"}), &mut state).await);
     assert_success(&stopped);
     assert_eq!(get_data(&after_navigation)["result"], 1);
@@ -11123,7 +11181,7 @@ async fn e2e_recording_cursor_moves_after_release_without_repaint() {
     // Paint while pressed, then leave the page completely static after release.
     assert_success(
         &execute_command(
-            &json!({ "action": "evaluate", "script": "document.body.style.background = '#303030'" }),
+            &json!({ "action": "page_evaluate", "script": "document.body.style.background = '#303030'" }),
             &mut state,
         )
         .await,
@@ -11254,7 +11312,7 @@ async fn e2e_tab_new_inherits_init_script_on_first_load() {
     assert_success(&resp);
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "document.title" }),
+        &json!({ "id": "4", "action": "page_evaluate", "script": "document.title" }),
         &mut state,
     )
     .await;
@@ -11348,7 +11406,7 @@ async fn e2e_tab_new_removes_replayed_init_script_by_original_identifier() {
 
     let resp = execute_command(
         &json!({
-            "id": "8", "action": "evaluate",
+            "id": "8", "action": "page_evaluate",
             "script": "window.__abSecondInit === true",
         }),
         &mut state,
@@ -11376,7 +11434,7 @@ async fn e2e_tab_new_removes_replayed_init_script_by_original_identifier() {
 
     let resp = execute_command(
         &json!({
-            "id": "11", "action": "evaluate",
+            "id": "11", "action": "page_evaluate",
             "script": "window.__abSecondInit === true",
         }),
         &mut state,
@@ -11474,7 +11532,7 @@ async fn e2e_tab_init_script_handles_are_unique_across_preexisting_tabs() {
 
     let resp = execute_command(
         &json!({
-            "id": "9", "action": "evaluate",
+            "id": "9", "action": "page_evaluate",
             "script": "[window.__abFirstExistingTab === true, window.__abSecondExistingTab === true]",
         }),
         &mut state,
@@ -11531,7 +11589,7 @@ async fn e2e_click_new_tab_inherits_user_agent_and_headers() {
 
     let resp = execute_command(
         &json!({
-            "id": "5", "action": "evaluate",
+            "id": "5", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -11616,7 +11674,7 @@ async fn e2e_tab_new_inherits_user_agent_and_headers() {
 
     let resp = execute_command(
         &json!({
-            "id": "4", "action": "evaluate",
+            "id": "4", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -11634,7 +11692,7 @@ async fn e2e_tab_new_inherits_user_agent_and_headers() {
     );
 
     let resp = execute_command(
-        &json!({ "id": "5", "action": "evaluate", "script": "navigator.userAgent" }),
+        &json!({ "id": "5", "action": "page_evaluate", "script": "navigator.userAgent" }),
         &mut state,
     )
     .await;
@@ -11679,7 +11737,7 @@ async fn e2e_tab_new_inherits_http_credentials_on_first_load() {
 
     let resp = execute_command(
         &json!({
-            "id": "4", "action": "evaluate",
+            "id": "4", "action": "page_evaluate",
             "script": "JSON.parse(document.body.innerText)",
         }),
         &mut state,
@@ -12110,7 +12168,7 @@ async fn e2e_a_restore_check_waits_for_the_page_the_session_opens() {
         for command in [
             json!({ "id": "1", "action": "launch", "headless": true, "restoreKey": restore_key }),
             json!({ "id": "2", "action": "navigate", "url": base_url }),
-            json!({ "id": "3", "action": "evaluate", "script": "document.cookie = 'kept=1; path=/'" }),
+            json!({ "id": "3", "action": "page_evaluate", "script": "document.cookie = 'kept=1; path=/'" }),
         ] {
             assert_success(&execute_command(&command, &mut state).await);
         }
@@ -12541,7 +12599,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         assert_eq!(get_data(&resp)["lifecycle"]["restoreStatus"], "missing");
 
         let resp = execute_command(
-            &json!({ "id": "2", "action": "evaluate", "script": "document.body.innerText" }),
+            &json!({ "id": "2", "action": "page_evaluate", "script": "document.body.innerText" }),
             &mut state,
         )
         .await;
@@ -12580,7 +12638,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         assert_success(&resp);
 
         let resp = execute_command(
-            &json!({ "id": "5", "action": "evaluate", "script": "document.body.innerText" }),
+            &json!({ "id": "5", "action": "page_evaluate", "script": "document.body.innerText" }),
             &mut state,
         )
         .await;
@@ -12618,7 +12676,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         assert_eq!(get_data(&resp)["lifecycle"]["restoreStatus"], "loaded");
 
         let resp = execute_command(
-            &json!({ "id": "11", "action": "evaluate", "script": "document.body.innerText" }),
+            &json!({ "id": "11", "action": "page_evaluate", "script": "document.body.innerText" }),
             &mut state,
         )
         .await;
@@ -13256,7 +13314,7 @@ async fn e2e_recording_cursor_uses_page_coordinates_for_oopif() {
         )
         .await,
     );
-    assert_success(&execute_command(&json!({"action": "evaluate", "script": "document.getElementById('outer').style.cssText = 'position:absolute;left:240px;top:160px;width:400px;height:300px;border:10px solid black'"}), &mut state).await);
+    assert_success(&execute_command(&json!({"action": "page_evaluate", "script": "document.getElementById('outer').style.cssText = 'position:absolute;left:240px;top:160px;width:400px;height:300px;border:10px solid black'"}), &mut state).await);
     let child_session = state
         .iframe_sessions
         .values()
@@ -13479,7 +13537,7 @@ async fn e2e_a11y_uses_vendored_engine_and_preserves_shadow_targets() {
     let resp = execute_command(
         &json!({
             "id": "4",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "[window.axe.version, document.querySelector('#audit-frame').contentWindow.axe.version, window.axeSetterCalls, document.querySelector('#audit-frame').contentWindow.frameAxeSetterCalls, window.amdCalls]"
         }),
         &mut state,
@@ -13854,7 +13912,7 @@ async fn e2e_a_workers_calls_reach_the_request_log() {
         &execute_command(
             &json!({
                 "id": "5",
-                "action": "evaluate",
+                "action": "page_evaluate",
                 "script": "new Promise(ok => { window.w = new Worker('/worker.js'); w.onmessage = e => ok(e.data); })"
             }),
             &mut state,
@@ -13969,7 +14027,7 @@ async fn e2e_a_dialog_on_a_tab_not_active_is_answered_on_that_tab() {
     for command in [
         json!({ "id": "1", "action": "launch", "headless": true }),
         json!({ "id": "2", "action": "navigate", "url": page, "tab": "held" }),
-        json!({ "id": "3", "action": "evaluate", "tab": "held",
+        json!({ "id": "3", "action": "page_evaluate", "tab": "held",
             "script": "setTimeout(() => { window.answer = confirm('sure?'); }, 300); true" }),
         json!({ "id": "4", "action": "navigate", "url": "data:text/html,<h1>beside</h1>", "tab": "beside" }),
     ] {
@@ -13977,20 +14035,20 @@ async fn e2e_a_dialog_on_a_tab_not_active_is_answered_on_that_tab() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
 
-    let beside = json!({ "id": "5", "action": "evaluate", "tab": "beside", "script": "1 + 1" });
+    let beside = json!({ "id": "5", "action": "page_evaluate", "tab": "beside", "script": "1 + 1" });
     assert_success(&execute_command(&beside, &mut state).await);
     let status = execute_command(&json!({ "id": "6", "action": "dialog", "response": "status" }), &mut state).await;
     assert_eq!(get_data(&status)["hasDialog"], true, "{status}");
 
     // Reaching the tab is quick, and a command that needs its page says why it can't have it.
     let started = std::time::Instant::now();
-    let held = json!({ "id": "7", "action": "evaluate", "tab": "held", "script": "1" });
+    let held = json!({ "id": "7", "action": "page_evaluate", "tab": "held", "script": "1" });
     let held = execute_command(&held, &mut state).await;
     assert!(held["error"].as_str().is_some_and(|e| e.contains("dialog is blocking")), "{held}");
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     let accept = json!({ "id": "8", "action": "dialog", "response": "accept", "tab": "held" });
     assert_success(&execute_command(&accept, &mut state).await);
-    let answered = json!({ "id": "9", "action": "evaluate", "tab": "held", "script": "window.answer" });
+    let answered = json!({ "id": "9", "action": "page_evaluate", "tab": "held", "script": "window.answer" });
     let answered = execute_command(&answered, &mut state).await;
     assert_eq!(get_data(&answered)["result"], true, "{answered}");
     assert!(state.pending_dialogs.is_empty());
@@ -14006,14 +14064,14 @@ async fn e2e_a_dialog_goes_with_its_tab() {
         json!({ "id": "1", "action": "launch", "headless": true }),
         json!({ "id": "2", "action": "navigate", "url": "data:text/html,<h1>a</h1>", "tab": "stays" }),
         json!({ "id": "3", "action": "navigate", "url": "data:text/html,<h1>b</h1>", "tab": "goes" }),
-        json!({ "id": "4", "action": "evaluate", "tab": "goes", "script": "setTimeout(() => confirm('sure?'), 100); true" }),
+        json!({ "id": "4", "action": "page_evaluate", "tab": "goes", "script": "setTimeout(() => confirm('sure?'), 100); true" }),
     ] {
         assert_success(&execute_command(&command, &mut state).await);
     }
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     assert_success(&execute_command(&json!({ "id": "5", "action": "tab_close", "tab": "goes" }), &mut state).await);
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let reply = execute_command(&json!({ "id": "6", "action": "evaluate", "tab": "stays", "script": "1" }), &mut state).await;
+    let reply = execute_command(&json!({ "id": "6", "action": "page_evaluate", "tab": "stays", "script": "1" }), &mut state).await;
     assert_success(&reply);
     assert!(reply.get("warning").is_none(), "{reply}");
     assert!(state.pending_dialogs.is_empty());
@@ -14190,7 +14248,7 @@ async fn e2e_a_crashed_tab_says_so_and_a_reload_brings_it_back() {
     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
     let asked = std::time::Instant::now();
-    let resp = execute_command(&json!({ "id": "3", "action": "evaluate", "script": "1" }), &mut state).await;
+    let resp = execute_command(&json!({ "id": "3", "action": "page_evaluate", "script": "1" }), &mut state).await;
     assert_eq!(resp["code"], "tab_crashed", "got: {resp}");
     assert!(asked.elapsed() < std::time::Duration::from_secs(2), "took {:?}", asked.elapsed());
 
@@ -14321,7 +14379,7 @@ async fn e2e_auto_attached_foreign_tab_does_not_steal_pinned_tab() {
     let resp = execute_command(
         &json!({
             "id": "foreign-open",
-            "action": "evaluate",
+            "action": "page_evaluate",
             "script": "window.open('data:text/html,foreign-popup'); 'opened'"
         }),
         &mut state_a,
@@ -14789,10 +14847,10 @@ async fn e2e_mouse_interpolation_starts_at_last_element_interaction() {
         );
         let start = (state.mouse_state.x, state.mouse_state.y);
         assert!(start.0 >= 200.0 && start.1 >= 200.0, "{action}: {start:?}");
-        assert_success(&execute_command(&json!({"id": "4", "action": "evaluate", "script": "window.moves=[];document.onmousemove=e=>moves.push([e.clientX,e.clientY]);"}), &mut state).await);
+        assert_success(&execute_command(&json!({"id": "4", "action": "page_evaluate", "script": "window.moves=[];document.onmousemove=e=>moves.push([e.clientX,e.clientY]);"}), &mut state).await);
         assert_success(&execute_command(&json!({"id": "5", "action": "mousemove", "x": start.0 + 100.0, "y": start.1, "steps": 2}), &mut state).await);
         let result = execute_command(
-            &json!({"id": "6", "action": "evaluate", "script": "moves"}),
+            &json!({"id": "6", "action": "page_evaluate", "script": "moves"}),
             &mut state,
         )
         .await;
@@ -15021,7 +15079,7 @@ async fn e2e_a_password_typed_by_any_command_reaches_the_log_as_its_name() {
         for command in [
             json!({ "id": "launch", "action": "launch", "headless": true }),
             json!({ "id": "open", "action": "navigate", "url": base_url }),
-            json!({ "id": "hint", "action": "evaluate", "script": "document.querySelector('#pw').placeholder = 'Password'; document.querySelector('#pw').focus()" }),
+            json!({ "id": "hint", "action": "page_evaluate", "script": "document.querySelector('#pw').placeholder = 'Password'; document.querySelector('#pw').focus()" }),
         ] {
             assert_success(&execute_command(&command, &mut state).await);
         }
@@ -15137,7 +15195,7 @@ async fn a_command_answers(cmd: Value, state: &mut DaemonState) -> Value {
 async fn e2e_a_mousedown_that_opens_a_dialog_answers_at_once() {
     let mut state = launch_on_pointer_page().await;
     let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
-    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "page_evaluate", "script": arm }), &mut state).await);
     assert_success(&execute_command(&json!({ "id": "4", "action": "mousemove", "x": 50, "y": 50 }), &mut state).await);
 
     let pressed = a_command_answers(json!({ "id": "5", "action": "mousedown" }), &mut state).await;
@@ -15157,7 +15215,7 @@ async fn e2e_a_mousedown_that_opens_a_dialog_answers_at_once() {
 async fn e2e_a_drag_stopped_by_a_dialog_lets_go_when_it_ends() {
     let mut state = launch_on_pointer_page().await;
     let arm = "addEventListener('mousedown',()=>confirm('sure?'))";
-    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": arm }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "page_evaluate", "script": arm }), &mut state).await);
 
     let drag = json!({ "id": "4", "action": "drag", "source": "#box", "target": "#there" });
     let dragged = a_command_answers(drag, &mut state).await;
@@ -15213,7 +15271,7 @@ async fn e2e_a_drag_that_fails_after_its_press_leaves_no_button_down() {
     let mut state = launch_on_pointer_page().await;
     assert_success(&execute_command(&json!({ "id": "3", "action": "tab_new", "url": POINTER_PAGE }), &mut state).await);
     let arm = "addEventListener('mousedown',()=>close())";
-    assert_success(&execute_command(&json!({ "id": "4", "action": "evaluate", "script": arm }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "4", "action": "page_evaluate", "script": arm }), &mut state).await);
 
     let drag = json!({ "id": "5", "action": "drag", "source": "#box", "target": "#there" });
     let dragged = a_command_answers(drag, &mut state).await;
@@ -15234,7 +15292,9 @@ async fn e2e_a_wait_for_text_or_a_condition_reads_the_selected_frame() {
     assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "#f" }), &mut state).await);
     let text = json!({ "id": "4", "action": "wait", "text": "only here", "timeout": 2000 });
     assert_success(&execute_command(&text, &mut state).await);
-    let condition = json!({ "id": "5", "action": "wait", "function": "window.ready === 1", "timeout": 2000 });
+    // A caller's condition reads the frame's document, never the page's own script (`agent_world`): the frame alone
+    // holds a script element.
+    let condition = json!({ "id": "5", "action": "wait", "function": "!!document.querySelector('script')", "timeout": 2000 });
     assert_success(&execute_command(&condition, &mut state).await);
     assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
 }
@@ -15271,7 +15331,7 @@ async fn e2e_a_network_idle_wait_counts_what_was_already_on_its_way() {
     assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), &mut state).await);
     assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": url }), &mut state).await);
     let call = "fetch('/slow').then(() => { window.answered = true }); 1";
-    assert_success(&execute_command(&json!({ "id": "3", "action": "evaluate", "script": call }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "3", "action": "page_evaluate", "script": call }), &mut state).await);
     let wait = json!({ "id": "4", "action": "waitforloadstate", "state": "networkidle" });
     assert_success(&execute_command(&wait, &mut state).await);
     assert_evaluate(&mut state, "5", "window.answered === true", json!(true)).await;
