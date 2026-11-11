@@ -13,9 +13,11 @@
 // - and hands out a frame's window or document only when that frame's copy of this world has all of the above.
 // Every built-in it uses is taken before any agent code can change one, and called through `Reflect.apply` as taken, so
 // replacing a prototype's method later reaches nothing here. Nothing is configurable once set.
-(() => {
+((activation) => {
   'use strict';
   const g = globalThis;
+  // The built-ins `activation.js` reads with, taken before anything here or any agent code changes one.
+  const act = activation.natives(g);
   const MARK = 'unbrowseSessionCookie';
   const O = Object, R = Reflect;
   const desc = O.getOwnPropertyDescriptor, define = O.defineProperty, getProto = O.getPrototypeOf;
@@ -115,11 +117,11 @@
 
   // No code handed to the page's own world.
   const lower = (s) => apply(toLower, '' + s, []);
-  const bare = (s) => apply(replace, lower(s), [/[\u0000- \u007f- ]/g, '']);
+  const bare = (s) => activation.bare(s, act);
   // A script address, read as the browser reads one (spaces, tabs, newlines and control characters dropped, any case),
   // anywhere in the text: an address is written into many places that are not only an address (a refresh's content,
   // an SVG animation's list of values).
-  const scriptAddress = (value) => { const b = bare(value); return apply(indexOf, b, ['javascript:']) >= 0 || apply(indexOf, b, ['vbscript:']) >= 0; };
+  const scriptAddress = (value) => activation.holdsScriptAddress(value, act);
   const runsCode = (name, value) => {
     const n = lower(name);
     const local = apply(indexOf, n, [':']) >= 0 ? apply(slice, n, [apply(indexOf, n, [':']) + 1]) : n;
@@ -243,75 +245,29 @@
   // What the script activates itself (an element's `click()`, an event it dispatches, a form it submits) never runs a
   // script address the page holds, unless it is a literal no-op (`javascript:void(0)`): the same rule the browser's own
   // commands keep (`agent_world.rs`, `runs_script_address`).
-  const getAttr = E && E.getAttribute, getAttrNS = E && E.getAttributeNS, closest = E && E.closest;
-  const parentEl = Nd && desc(Nd, 'parentElement').get, parentNd = Nd && desc(Nd, 'parentNode').get, localName = E && desc(E, 'localName').get;
-  const nodeTypeOf = Nd && desc(Nd, 'nodeType').get;
-  const isElement = (el) => { try { return el !== null && el !== undefined && apply(nodeTypeOf, el, []) === 1; } catch (_) { return false; } };
-  const hostOf = g.ShadowRoot && desc(g.ShadowRoot.prototype, 'host').get;
-  const host = (n) => { try { return apply(hostOf, n, []); } catch (_) { return null; } };
-  const formGets = [];
-  for (const type of ['HTMLButtonElement', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLObjectElement', 'HTMLOutputElement', 'HTMLFieldSetElement']) {
-    const d = g[type] && desc(g[type].prototype, 'form');
-    if (d && d.get) apply(push, formGets, [d.get]);
-  }
-  const formOf = (el) => {
-    for (let i = 0; i < formGets.length; i++) { try { return apply(formGets[i], el, []); } catch (_) { /* not this kind */ } }
-    return null;
+  // What activating it could reach, followed as the platform forwards it (`activation.js`: a label to its control, a
+  // control to its form owner wherever that is, an image map to its areas, Enter in a field to its form).
+  const isElement = (el) => { try { return el !== null && el !== undefined && apply(act.nodeType, el, []) === 1; } catch (_) { return false; } };
+  const guard = (el, asInput) => {
+    const t = activation.addresses(el, asInput, act);
+    for (let i = 0; i < t.length; i++) if (activation.runsScript(t[i], act)) refuse('activating a script address');
   };
-  const typeOf = (el) => { try { return lower(apply(getAttr, el, ['type']) || ''); } catch (_) { return ''; } };
-  const noop = (code) => {
-    const c = apply(replace, code, [/\s/g, '']);
-    return c === '' || c === ';' || c === 'void(0)' || c === 'void(0);' || c === 'void0' || c === 'void0;' || c === 'undefined' || c === 'undefined;';
-  };
-  const runsScript = (address) => {
-    if (address === null || address === undefined) return false;
-    const b = bare(address);
-    if (apply(startsWith, b, ['vbscript:'])) return true;
-    if (!apply(startsWith, b, ['javascript:'])) return false;
-    let code;
-    try { code = g.decodeURIComponent(apply(slice, b, [11])); } catch (_) { return true; }
-    return !noop(code);
-  };
-  const targets = (el) => {
-    const out = [];
-    for (let n = el; n; ) {
-      if (isElement(n)) {
-        const ln = apply(localName, n, []);
-        if (ln === 'a' || ln === 'area') { apply(push, out, [apply(getAttr, n, ['href'])]); apply(push, out, [apply(getAttrNS, n, ['http://www.w3.org/1999/xlink', 'href'])]); break; }
-        n = apply(parentEl, n, []) || host(apply(parentNd, n, []));
-      } else {
-        n = null;
-      }
-    }
-    if (!isElement(el)) return out;
-    const control = apply(closest, el, ['button,input']);
-    const form = control && formOf(control);
-    if (form && (typeOf(control) === 'submit' || typeOf(control) === 'image' || (apply(localName, control, []) === 'button' && typeOf(control) === ''))) {
-      apply(push, out, [apply(getAttr, control, ['formaction'])]);
-      apply(push, out, [apply(getAttr, form, ['action'])]);
-    }
-    if (apply(localName, el, []) === 'form') apply(push, out, [apply(getAttr, el, ['action'])]);
-    const own = formOf(el);
-    if (own) apply(push, out, [apply(getAttr, own, ['action'])]);
-    return out;
-  };
-  const guard = (el) => { const t = targets(el); for (let i = 0; i < t.length; i++) if (runsScript(t[i])) refuse('activating a script address'); };
   const HE = g.HTMLElement && g.HTMLElement.prototype, SE2 = g.SVGElement && g.SVGElement.prototype;
   for (const P of [HE, SE2, E]) {
     if (!P || !desc(P, 'click')) continue;
     const real = P.click;
-    method(P, 'click', function click() { guard(this); return apply(real, this, []); });
+    method(P, 'click', function click() { guard(this, false); return apply(real, this, []); });
   }
   const ET = g.EventTarget && g.EventTarget.prototype;
   if (ET) {
     const real = ET.dispatchEvent;
-    method(ET, 'dispatchEvent', function dispatchEvent(ev) { if (isElement(this)) guard(this); return apply(real, this, [ev]); });
+    method(ET, 'dispatchEvent', function dispatchEvent(ev) { if (isElement(this)) guard(this, true); return apply(real, this, [ev]); });
   }
   const FE = g.HTMLFormElement && g.HTMLFormElement.prototype;
   if (FE) {
     const realSubmit = FE.submit, realRequest = FE.requestSubmit;
-    method(FE, 'submit', function submit() { guard(this); return apply(realSubmit, this, []); });
-    if (realRequest) method(FE, 'requestSubmit', function requestSubmit(by) { guard(by || this); guard(this); return apply(realRequest, this, by === undefined ? [] : [by]); });
+    method(FE, 'submit', function submit() { guard(this, false); return apply(realSubmit, this, []); });
+    if (realRequest) method(FE, 'requestSubmit', function requestSubmit(by) { if (by !== undefined && by !== null) guard(by, false); guard(this, false); return apply(realRequest, this, by === undefined ? [] : [by]); });
   }
 
   // A frame's window or document only when that frame's copy of this world has all of the above.
@@ -343,4 +299,4 @@
     if (desc(p, 'getSVGDocument')) method(p, 'getSVGDocument', function getSVGDocument() { return null; });
   }
   return true;
-})()
+})

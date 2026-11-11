@@ -247,9 +247,15 @@ owner's own account.
   from a string, `srcdoc`, a `blob:` address of its own making, XSLT and `execCommand`. And neither the agent's script
   (an element's `click()`, an event it dispatches, a form it submits) nor any command the browser takes (`click`,
   `dblclick`, `check`, `uncheck`, `press` on the focused element, a newline `type`d into a field) activates an element
-  whose link or form would navigate to a script address the page holds, unless that address is a literal no-op
-  (`javascript:void(0)`, `javascript:;`, `javascript:`), which runs nothing and leaves the page's own handlers to act
-  (`agent_world.rs`, `runs_script_address`). The cost: a link or form whose address is code (an old site's
+  when anything that activation could reach is a script address the page holds, unless that address is a literal
+  no-op (`javascript:void(0)`, `javascript:;`, `javascript:`), which runs nothing and leaves the page's own handlers to
+  act. What it could reach is read as the platform forwards it, from one description both use
+  (`unbrowse-browser/cli/src/native/activation.js`): every element on the click's path up (through slots and shadow
+  roots), a link's address, a submit control's `formaction` and its form owner's `action` (the owner the `form`
+  attribute names from outside included), a label's labelled control read as clicked itself, every `area` in an image
+  map's tree, and for Enter in a field its form with every submit control in it; where which one would be reached isn't
+  certain (an image map's point, a form's default button), every one it could be is read. A form submitted without a
+  submitter is refused if any submit control in it has a script `formaction`, though only its `action` would be used. The cost: a link or form whose address is code (an old site's
   `javascript:__doPostBack(…)`) can't be activated by an agent at all; the owner can, from the window.
 - **A token a site shows in an answer that nothing in the walk ever sent back is, to the node, just page content.** And a token an answer delivered further in than its first 4 MiB (inside a larger script or page) is read there by nothing: any answer of the walk, an asset as much as an API's, is read for a value a later request sent back, but only that far (`provenance::ANSWER_SCAN_MOST`); such a token is held as the session only if a cookie, a credential field or a smaller answer carries it too.
 - **Masking every agent answer costs a read of what the node holds, and can refuse an answer.** Each answer to an agent
