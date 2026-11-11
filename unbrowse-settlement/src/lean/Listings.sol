@@ -73,7 +73,7 @@ contract Listings {
     IIdentityRegistry public immutable identity;
 
     /// @notice Where the listing an entry is credited to sits: the block its root was first posted in, and its leaf's
-    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown, or only `listEntry` made it.
+    ///         index in that root. A `rootBlock` of zero is none: the entry is unknown.
     struct Place {
         uint64 rootBlock;
         uint24 leaf;
@@ -182,8 +182,7 @@ contract Listings {
         if (at == 0) revert NotPosted();
         if (x.proof.length > MAX_DEPTH || x.index >> x.proof.length != 0) revert BadProof();
         uint24 leaf = uint24(x.index);
-        // Where the credited listing sits; a block of zero is none, or an entry listEntry made, which any listing
-        // shown outranks.
+        // Where the credited listing sits; a block of zero is none, which any listing shown outranks.
         Place memory now_ = _place[id];
         uint64 e = settlement.epoch();
         bool earlier = now_.rootBlock == 0

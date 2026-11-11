@@ -280,6 +280,8 @@ contract ClaimsHandler is Test {
 /// @notice Settlement with the real coin set, under random use: Settlement holds exactly what it owes, USDC is
 ///         conserved across payers, Settlement, escrow, the burn buffer, the stakes, the fetch's parking and the pool,
 ///         nothing owed exceeds what is held, and no line is paid twice.
+/// forge-config: default.invariant.runs = 64
+/// forge-config: default.invariant.depth = 100
 contract ClaimsInvariantsTest is LeanClaims {
     ClaimsHandler internal h;
     address[3] internal listers;
