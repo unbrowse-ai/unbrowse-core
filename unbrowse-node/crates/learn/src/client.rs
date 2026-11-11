@@ -399,7 +399,7 @@ impl RouteClient {
         let proxy = self.local_proxy();
         let mut transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
-                Ok(t) => Box::new(t),
+                Ok(t) => Box::new(t.as_sampled(&self.fingerprint)),
                 Err(_) => return false,
             },
             false => match HttpFetch::held_to_proxy(self.egress, proxy.as_deref()) {
@@ -694,9 +694,10 @@ impl RouteClient {
         let proxy = self.local_proxy();
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
-                // The request shape the walk's browser had: a Chrome-shaped ClientHello, and the client hints that
-                // browser sent on every request. A sample from a mint that recorded none says nothing.
-                Ok(t) => Box::new(t.with_client_hints(crate::http::ClientHints::of(&self.fingerprint))),
+                // The request shape the walk's browser had: a Chrome-shaped ClientHello, the client hints that browser
+                // sent on every request, and the user agent that names the same browser. A sample from a mint that
+                // recorded none says nothing.
+                Ok(t) => Box::new(t.as_sampled(&self.fingerprint)),
                 Err(e) => return (Err(e), ledger),
             },
             false => match HttpFetch::held_to_proxy(self.egress, proxy.as_deref()) {
@@ -1211,6 +1212,16 @@ impl Fetch for Runner {
         self.keep_set_cookies(&plain);
         if plain.status == 403 && !self.refused_on_the_walk.contains(&req.exchange) {
             eprintln!("   [debug] step {} {} -> 403 (a wall): the browser runs it", req.exchange, req.url.path());
+            // What the refused request looked like, by header name and in order: the shape a door reads. Values stay
+            // out but for the ones that say which browser asks, which a door checks against the transport under them.
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                let shape: Vec<String> = req
+                    .headers
+                    .iter()
+                    .map(|(k, v)| if k.eq_ignore_ascii_case("user-agent") || k.to_ascii_lowercase().starts_with("sec-ch-ua") { format!("{k}={v}") } else { k.clone() })
+                    .collect();
+                eprintln!("   [debug] the refused request sent {shape:?}");
+            }
         }
         if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
             if plain.status >= 400 {
