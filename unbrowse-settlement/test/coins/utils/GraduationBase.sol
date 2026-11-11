@@ -161,9 +161,10 @@ abstract contract GraduationBase is Test {
         return vm.getBlockTimestamp();
     }
 
+    /// @dev Time passes a block a second (at least one), as on a chain: the fetch's settled price is block-based.
     function _warpBy(uint256 dt) internal {
         vm.warp(_now() + dt);
-        vm.roll(block.number + 1);
+        vm.roll(block.number + (dt == 0 ? 1 : dt));
     }
 
     // ─────────────────────────────────────────────────────────────── money

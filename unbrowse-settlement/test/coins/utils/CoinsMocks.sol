@@ -198,6 +198,11 @@ contract MockGraduation is ICoinGraduationPool {
         return (_cum[coin], priceOf(coin), priceOf(coin), _at[coin]);
     }
 
+    /// @dev The mock's record holds its price now, so that is its settled price too (`CoinGraduation` keeps marks).
+    function settledPriceOf(address coin) external view returns (uint256) {
+        return priceOf(coin);
+    }
+
     function priceOf(address coin) public view returns (uint256) {
         return poolCoins[coin] == 0 ? 0 : poolUnb[coin] * 1e18 / poolCoins[coin];
     }

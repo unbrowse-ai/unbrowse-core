@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {CoinMarks} from "./CoinMarks.sol";
 import {CoinMath} from "./CoinMath.sol";
 import {RouteCoin} from "./RouteCoin.sol";
 import {CoinState, ICoinGraduation, ICoinGraduationPool, ICoinSettlement, IRouteCoins} from "./ICoins.sol";
@@ -65,6 +66,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         uint64 launchedAt;
         uint64 observedAt;
         CoinState state;
+        CoinMarks.Marks marks;
     }
 
     uint256 private constant BPS = 10_000;
@@ -349,6 +351,18 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         return c.cumulative + _price(c) * (block.timestamp - c.observedAt);
     }
 
+    /// @inheritdoc IRouteCoins
+    function settledPriceOf(address coin) external view returns (uint256) {
+        Curve storage c = _curves[coin];
+        // Graduation's own trade marks the curve in its block: a pool seeded in this block or the last has a price the
+        // filling trade set, so none is settled yet.
+        if (c.state == CoinState.Graduated) {
+            return c.marks.lastAt + 2 > block.number ? 0 : _pool().settledPriceOf(coin);
+        }
+        if (c.state == CoinState.None) return 0;
+        return CoinMarks.settled(c.marks, _price(c));
+    }
+
     // ─────────────────────────────────────────────────────────────── internals: the curve
 
     function _buy(address coin, Curve storage c, uint256 unbIn, uint256 minCoins, address to, uint256 taxBps)
@@ -436,13 +450,19 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     /// @dev Called before a trade moves the reserves: the first trade at a later timestamp weighs the price that held
     ///      since the last one by the seconds it held. Later trades at the same timestamp weigh nothing until time
-    ///      passes, so a price pushed and undone within one timestamp never enters the sum.
+    ///      passes, so a price pushed and undone within one timestamp never enters the sum. The first trade in a block
+    ///      marks the price that held until then (`settledPriceOf`).
     function _observe(Curve storage c) private {
         uint64 now_ = uint64(block.timestamp);
-        if (now_ > c.observedAt) {
-            c.cumulative += _price(c) * (now_ - c.observedAt);
+        bool later = now_ > c.observedAt;
+        bool fresh = c.marks.lastAt != block.number;
+        if (!later && !fresh) return;
+        uint256 p = _price(c);
+        if (later) {
+            c.cumulative += p * (now_ - c.observedAt);
             c.observedAt = now_;
         }
+        if (fresh) CoinMarks.note(c.marks, p);
     }
 
     // ─────────────────────────────────────────────────────────────── internals: the pool

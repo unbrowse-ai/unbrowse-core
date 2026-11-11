@@ -23,6 +23,7 @@ import {ProtocolFeeLibrary} from "@uniswap/v4-core/src/libraries/ProtocolFeeLibr
 import {ClankMigrationMath} from "../../lib/clank/contracts/libraries/ClankMigrationMath.sol";
 import {ICoinGraduation, ICoinGraduationPool, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 import {CoinInitGuardHook} from "./CoinInitGuardHook.sol";
+import {CoinMarks} from "./CoinMarks.sol";
 
 /// @title A v4 PoolManager's pool state, read through `extsload`
 /// @notice The reads graduation needs: a pool's `slot0`, its active liquidity, its tick bitmap, a tick's net liquidity
@@ -136,6 +137,7 @@ contract CoinGraduation is ICoinGraduationPool, IUnlockCallback, ReentrancyGuard
         uint256 sample;
         uint256 parkedUnb;
         uint256 parkedCoins;
+        CoinMarks.Marks marks;
     }
 
     enum Op {
@@ -433,6 +435,13 @@ contract CoinGraduation is ICoinGraduationPool, IUnlockCallback, ReentrancyGuard
         return (p.parkedUnb, p.parkedCoins);
     }
 
+    /// @inheritdoc ICoinGraduationPool
+    function settledPriceOf(address coin) external view returns (uint256) {
+        Pool storage p = _pools[coin];
+        if (p.liquidity == 0) return 0;
+        return CoinMarks.settled(p.marks, p.held);
+    }
+
     /// @inheritdoc ICoinGraduation
     function priceOf(address coin) public view returns (uint256) {
         if (_pools[coin].liquidity == 0) return 0;
@@ -558,6 +567,7 @@ contract CoinGraduation is ICoinGraduationPool, IUnlockCallback, ReentrancyGuard
     function _sample(address coin, Pool storage p) private {
         uint256 spot = priceOf(coin);
         uint64 now_ = uint64(block.timestamp);
+        CoinMarks.note(p.marks, p.held);
         if (now_ > p.observedAt) {
             uint256 h = p.held;
             p.cumulative += h * (now_ - p.observedAt);

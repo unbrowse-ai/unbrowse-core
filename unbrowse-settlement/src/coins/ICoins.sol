@@ -192,6 +192,11 @@ interface IRouteCoins {
     function SNIPE_START_BPS() external view returns (uint256);
     /// @notice `route_coin.snipe_window`, seconds.
     function SNIPE_WINDOW() external view returns (uint256);
+
+    /// @notice `coin`'s price as it stood at the end of the block two before this one, which no trade in this block or
+    ///         the last can move (audit round 2 H-2): on the curve, its price then; graduated, the pool record's held
+    ///         value then (`ICoinGraduationPool.settledPriceOf`). Zero for no coin. `CoinFetch` reads it.
+    function settledPriceOf(address coin) external view returns (uint256);
 }
 
 /// @title Graduation, as `RouteCoins` calls it (`coin.graduate`, `arc.v4-poolmanager`; built in the next stage)
@@ -268,6 +273,10 @@ interface ICoinGraduationPool is ICoinGraduation {
         external
         view
         returns (uint256 cumulative, uint256 held, uint256 sample, uint64 observedAt);
+
+    /// @notice The record's held value as it stood at the end of the block two before this one, which no sample in this
+    ///         block or the last can move (`RouteCoins.settledPriceOf` answers zero for a pool seeded in either).
+    function settledPriceOf(address coin) external view returns (uint256);
 }
 
 /// @title Staked coins, checks and holders' earnings (`coin.stake`, `coin.check`, `coin.holders-share`, `coin.claims`,

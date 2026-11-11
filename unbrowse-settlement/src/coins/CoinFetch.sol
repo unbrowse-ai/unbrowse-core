@@ -143,9 +143,13 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── anyone
 
     /// @inheritdoc ICoinFetch
+    /// @dev Anyone may complete a parked buy, but only the payer at a price above the settled one (audit round 2 H-2):
+    ///      a third party can't complete right after its own push, so it can't sandwich the buy in one transaction; to
+    ///      buy ahead of it, it must hold the position two blocks, in the open. The payer completes within the drift.
     function completeBuy(address coin, address payer) external nonReentrant returns (uint256 coins) {
         uint256 amount = parked[coin][payer];
         if (amount == 0) revert NothingParked();
+        if (msg.sender != payer && COINS.priceOf(coin) > COINS.settledPriceOf(coin)) revert Refused(Why.Drift);
         parked[coin][payer] = 0;
         accounted -= amount;
         _poke(coin);
@@ -262,11 +266,20 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         }
     }
 
-    /// @dev The sandwich bound (brief Part 3 item 4): a price pushed above its mean by more than the drift waits. A
-    ///      coin younger than a window, or one nobody has marked a window ago while it traded, has no mean and waits.
+    /// @dev The sandwich bound (brief Part 3 item 4, audit round 2 H-2): a fetch buys only at a price within
+    ///      `MAX_DRIFT_BPS`, up or down, of both the coin's time-weighted mean over the window and its settled price, the
+    ///      price at the end of the block two before this one (`IRouteCoins.settledPriceOf`), which no trade in this
+    ///      block or the last can move. So a push in one transaction, one block or two takes the price no further than
+    ///      the drift from where it stood before them, whatever the mean says; and a fast move either way waits until
+    ///      the mean has caught up. A coin younger than a window, one nobody marked a window ago while it traded, and one
+    ///      graduated in this block or the last have no reference and wait.
     function _steadyPrice(address coin) private view returns (bool) {
         (uint256 mean, uint256 spot) = referenceOf(coin);
-        return mean != 0 && spot * BPS <= mean * (BPS + MAX_DRIFT_BPS);
+        return _within(spot, mean) && _within(spot, COINS.settledPriceOf(coin));
+    }
+
+    function _within(uint256 price, uint256 ref) private view returns (bool) {
+        return ref != 0 && price * BPS <= ref * (BPS + MAX_DRIFT_BPS) && price * BPS >= ref * (BPS - MAX_DRIFT_BPS);
     }
 
     function _steadyQuote(uint256 usdcIn) private view returns (uint256) {

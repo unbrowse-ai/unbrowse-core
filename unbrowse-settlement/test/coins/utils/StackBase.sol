@@ -117,9 +117,10 @@ abstract contract StackBase is Test {
         return vm.getBlockTimestamp();
     }
 
+    /// @dev Time passes a block a second (at least one), as on a chain: the fetch's settled price is block-based.
     function _warpBy(uint256 dt) internal {
         vm.warp(_now() + dt);
-        vm.roll(vm.getBlockNumber() + 1);
+        vm.roll(vm.getBlockNumber() + (dt == 0 ? 1 : dt));
     }
 
     function _tickMinutes(uint256 m) internal {
