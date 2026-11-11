@@ -253,7 +253,12 @@ owner's own account.
   recorded. Holding each new target until it reports (`waitForDebuggerOnStart`) would close it. Evidence is only as good as the reader that judged it:
   a route records which version of the address reader and of the rule of what explains a constant judged it
   (`Route::read_by`), and one judged by another version, or kept before this was recorded, is read as unjudged and
-  listed only after its page is walked again.
+  listed only after its page is walked again. That holds for a listing already live too: a listing stands only while
+  its route would be listed today (`share::listed_today`). One that fails the check is served, spread and announced
+  no more at once, and the node's regular pass, which runs at start, withdraws it by the node's one delist path (on
+  the chain with the node's key when it may; when only the owner's wallet may, the transaction is handed to them),
+  telling the owner once in the activity log to walk the page again. On an upgrade this may withdraw many listings at
+  once: that is meant, and each comes back once its page is walked again and the route shared again.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the
