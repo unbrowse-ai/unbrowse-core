@@ -1424,6 +1424,11 @@ mod tests {
     }
 
     impl Fetch for Site {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
             let body = match req.url.path() {

@@ -184,6 +184,37 @@ impl Within {
 
 /// Runs one step's request. Plain HTTP is the default; the node can run a site's
 /// front-door step in a browser tab so it is seen by the session the browser minted.
+///
+/// Every runner says how it sends a request without following redirects ([`Fetch::fetch_unredirected`] has no
+/// default): [`Fetch::fetch_within`] sends through it, so a runner whose `fetch` follows redirects can't leave a hop
+/// unchecked by forgetting to say so. One that says only `fetch` doesn't compile:
+///
+/// ```compile_fail
+/// use unbrowse_learn::replay::{Fetch, Request, ReplayError};
+/// use unbrowse_learn::trace::Exchange;
+/// struct FollowsRedirects;
+/// impl Fetch for FollowsRedirects {
+///     fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+///         unimplemented!()
+///     }
+/// }
+/// ```
+///
+/// And one that states it does:
+///
+/// ```
+/// use unbrowse_learn::replay::{Fetch, Request, ReplayError};
+/// use unbrowse_learn::trace::Exchange;
+/// struct Plain;
+/// impl Fetch for Plain {
+///     fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
+///         unimplemented!()
+///     }
+///     fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+///         self.fetch(req)
+///     }
+/// }
+/// ```
 pub trait Fetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
 
@@ -197,10 +228,9 @@ pub trait Fetch {
 
     /// Runs one step's request without following redirects, for a check that asks where a page lands rather
     /// than what it ends up saying: a signed-in page that moves to the sign-in page must be seen moving. A
-    /// runner that does not follow redirects anyway answers this with its ordinary fetch.
-    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.fetch(req)
-    }
+    /// runner that does not follow redirects anyway answers this with its ordinary fetch, and says so: there is no
+    /// default, so a runner that follows redirects in `fetch` can't hand it to [`Fetch::fetch_within`] by omission.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
 
     /// Whether the runner may make this request at all, asked before it counts as sent: a request the call's rule
     /// refuses is never made, so it never reached the site. Plain HTTP checks it again as it sends, hop by hop.
@@ -302,6 +332,11 @@ impl Default for HttpFetch {
 }
 
 impl Fetch for HttpFetch {
+    /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.fetch(req)
+    }
+
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.egress.request(&req.url).map_err(ReplayError::Refused)
     }
@@ -1270,6 +1305,11 @@ mod tests {
         });
         struct Gated;
         impl Fetch for Gated {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 Ok(Exchange {
                     method: req.method.clone(),
@@ -1317,6 +1357,11 @@ mod tests {
         let graph = build(&[trace], |_| true).unwrap();
         struct Page(String);
         impl Fetch for Page {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 Ok(Exchange { url: req.url.clone(), response_body: Some(self.0.clone()), ..Exchange {
                     method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -1435,6 +1480,11 @@ mod tests {
     }
 
     impl Fetch for Stub {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
             Ok(Exchange {
@@ -1502,6 +1552,11 @@ mod signing_tests {
     }
 
     impl Fetch for Signs {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
             Ok(Exchange {
@@ -1551,6 +1606,11 @@ mod signing_tests {
         .unwrap();
         struct Sends(RefCell<Vec<Request>>);
         impl Fetch for Sends {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.borrow_mut().push(req.clone());
                 Ok(Exchange {
@@ -1595,6 +1655,11 @@ mod signing_tests {
     /// A transport that answers everything with an empty JSON object and remembers what it was sent.
     struct Sent0(RefCell<Vec<Request>>);
     impl Fetch for Sent0 {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.0.borrow_mut().push(req.clone());
             Ok(Exchange {
@@ -1689,6 +1754,11 @@ mod signing_tests {
         .unwrap();
         struct Skips { seen: RefCell<Vec<String>> }
         impl Fetch for Skips {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.seen.borrow_mut().push(req.url.path().to_string());
                 Ok(Exchange {
@@ -1726,6 +1796,11 @@ mod signing_tests {
         .unwrap();
         struct Pages { seen: RefCell<Vec<String>> }
         impl Fetch for Pages {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.seen.borrow_mut().push(req.url.path().to_string());
                 if req.url.path() == "/" {
@@ -1763,6 +1838,11 @@ mod signing_tests {
         .unwrap();
         struct Pages { seen: RefCell<Vec<String>> }
         impl Fetch for Pages {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.seen.borrow_mut().push(req.url.path().to_string());
                 Ok(Exchange {
@@ -1794,6 +1874,11 @@ mod signing_tests {
         .unwrap();
         struct Says(&'static str);
         impl Fetch for Says {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 Ok(Exchange {
                     method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
@@ -1838,6 +1923,11 @@ mod signing_tests {
     fn a_script_signed_step_with_no_bridge_still_goes_to_the_browser() {
         struct Plain;
         impl Fetch for Plain {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
                 panic!("a script-signed step must not be sent unsigned")
             }
@@ -1873,6 +1963,11 @@ mod signing_tests {
         }
         struct Sends(RefCell<Vec<Request>>);
         impl Fetch for Sends {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.borrow_mut().push(req.clone());
                 Ok(Exchange {
@@ -1904,6 +1999,11 @@ mod signing_tests {
         }
         struct Plain;
         impl Fetch for Plain {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, _req: &Request) -> Result<Exchange, ReplayError> {
                 panic!("a step whose program failed must not be sent")
             }
@@ -1957,6 +2057,11 @@ mod reseed_tests {
     }
 
     impl Fetch for Flap {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let status = if req.url.path() == "/api/p/list" && !self.reseeded.get() { 403 } else { 200 };
             Ok(Exchange {
@@ -1994,6 +2099,11 @@ mod reseed_tests {
             sent: Cell<usize>,
         }
         impl Fetch for Refuses {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.sent.set(self.sent.get() + 1);
                 Ok(Exchange {
@@ -2096,6 +2206,11 @@ mod rekey_tests {
         let mut seen = None;
         struct Sees<'a>(&'a mut Option<String>);
         impl Fetch for Sees<'_> {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0 = req.text().map(String::from);
                 Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
@@ -2135,6 +2250,11 @@ mod rekey_tests {
         let mut seen = None;
         struct Sees<'a>(&'a mut Option<url::Url>);
         impl Fetch for Sees<'_> {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0 = Some(req.url.clone());
                 Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
