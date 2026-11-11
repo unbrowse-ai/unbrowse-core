@@ -1691,6 +1691,37 @@ mod signing_tests {
         assert_eq!(&*pages.seen.borrow(), &["/api/items"], "only the target is fetched");
     }
 
+    /// A call whose answer says it failed, wrapped in the callback its address asked for, fails the call: the site said
+    /// no, whatever its status and however it wrapped the word.
+    #[test]
+    fn a_failure_the_site_states_inside_a_callback_fails_the_call() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://api.shop.example/h5/search/1.0/?callback=cb7&q=flask", "needs_browser": false,
+                "response_shape": { "data": { "items": [{ "name": "string" }] }, "ret": ["string"] },
+                "fields": [
+                    { "loc": { "in": "query", "key": "callback" }, "class": "constant", "value": "cb7", "origin": null },
+                    { "loc": { "in": "query", "key": "q" }, "class": "constant", "value": "flask", "origin": null }
+                ] }]
+        }))
+        .unwrap();
+        struct Says(&'static str);
+        impl Fetch for Says {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange {
+                    method: "GET".into(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                    response_headers: vec![("content-type".into(), "application/javascript".into())],
+                    response_body: Some(self.0.into()), response_mime: "application/javascript".into(),
+                    resource_type: None, main_frame: None,
+                })
+            }
+        }
+        let failed = replay(&graph, &HashMap::new(), &mut Says(r#"cb7({"data":{},"ret":["FAIL_SYS_TOKEN_EMPTY::the token is empty"]})"#));
+        assert!(matches!(&failed, Err(ReplayError::NotAnAnswer { why, .. }) if why.contains("says it failed")), "{failed:?}");
+        let answered = replay(&graph, &HashMap::new(), &mut Says(r#"cb7({"data":{"items":[{"name":"flask"}]},"ret":["SUCCESS::ok"]})"#)).expect("the site answered");
+        assert_eq!(answered.target.own_json().expect("its JSON")["data"]["items"][0]["name"], "flask");
+    }
+
     /// The same, from the step-level marker: a route learned after the change has `page_signed` and its producers, not
     /// a field per header. Replay asks the bridge for the page's request on the marker alone.
     #[test]

@@ -59,7 +59,7 @@ LONG_PAGE_LINES = 20
 MIN_RECORDS = 3  # one record is a config object, not a list
 MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
 FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
-FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs")  # per site, from the Eden report
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless")  # per site, from the Eden report
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -1037,6 +1037,19 @@ def check_odd_links(node):
     return out
 
 
+def browserless_finding(warm_checks):
+    """Whether the warm calls answered with no browser. A route that answers only through the node's browser reads
+    right and costs a page visit a call: it is not the route the bank is here to find, whatever its other checks say.
+    A node that doesn't say (an older one) leaves this not run."""
+    told = [c for c in warm_checks if c.get("result_ok") is True and c.get("browser") is not None]
+    if not told:
+        return {"outcome": "not_run", "why": "no_answered_warm_call_said"}
+    used = [c["step"] for c in told if c["browser"] is True]
+    if used:
+        return {"outcome": "fail", "why": "the_browser_ran_" + "_".join(used)}
+    return {"outcome": "pass", "why": None}
+
+
 def record_step(step, value, status, reply, route, kept):
     """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
     result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
@@ -1059,6 +1072,9 @@ def record_step(step, value, status, reply, route, kept):
         "truncated": bool(result.get("truncated")),
         "fields_more": (result.get("fields") or {}).get("more_total"),
         "route_failed": bool(reply.get("route_failed")),
+        # Whether the node's browser ran any step of the call: an answer that needed it is not a browserless one,
+        # however right it reads.
+        "browser": result.get("browser"),
     }
     read = read_answer(result.get("data"))
     read["prices"] = price_marks(result.get("data"))
@@ -1382,6 +1398,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             "sse": sse_finding(walked, offered, bool(lines)),
             "short_values": short_values_finding(route, url_for(case, values[0])),
             "inputs": inputs_finding(route, input_name, added),
+            "browserless": browserless_finding(warm_checks),
         }
     site_result["findings"] = findings
     site_result["model"] = {
@@ -1393,6 +1410,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         "checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks),
         "vary": case.get("vary"),
         "warm_steps": [c["step"] for c in warm_checks],
+        # The warm calls the node's browser ran a step of: a route that answers only through it is no route yet.
+        "warm_in_browser": [c["step"] for c in warm_checks if c.get("browser") is True],
         "warm_ms": warm, "warm_answered_ms": answered, "warm_median_ms": median(warm), "browser_ms": browser_ms, "faster_than_browser": beats_browser(warm, browser_ms),
         "chrome_before": chrome_before, "chrome_after": files.chrome_left(),
     })
@@ -1427,6 +1446,8 @@ def digest(site):
     """A site's checks, for the person reading the run."""
     print(f"\n== {site['site']} [{site['phase']}] input={site.get('bound_input')} first_party={site.get('route_first_party')} calls={site['calls']} stopped={site['stopped']}")
     speed = f" warm={site.get('warm_median_ms')}ms browser={site.get('browser_ms')}ms faster={site.get('faster_than_browser')}" if site.get("warm_ms") is not None else ""
+    if site.get("warm_in_browser"):
+        speed += f" IN_BROWSER={','.join(site['warm_in_browser'])}"
     page = " page_route" if site.get("route_is_page") else " data_route" if site.get("route_is_page") is not None else ""
     left = "" if site.get("chrome_before") is None else f" chrome={site.get('chrome_before')}->{site.get('chrome_after')}"
     print(f"  route:{page}{speed}{left} vary={site.get('vary')}")

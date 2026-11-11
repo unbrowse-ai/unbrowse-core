@@ -230,6 +230,22 @@ impl ChromeFetch {
     }
 }
 
+impl ChromeFetch {
+    /// The browser a fingerprint sample names (`jars/<host>.json.fp`), whole: its client hints and the user agent that
+    /// goes with them. A request whose hints say one version and whose user agent says another is a shape no browser
+    /// sends, and a door that reads both refuses it; the transport's own default user agent is whatever version its
+    /// emulation was built for, which is the walk's browser only by chance. A sample without a user agent leaves the
+    /// transport's own.
+    pub fn as_sampled(self, sample: &serde_json::Value) -> Self {
+        let named = sample.get("ua").and_then(|u| u.as_str()).filter(|u| !u.trim().is_empty()).map(String::from);
+        let sampled = self.with_client_hints(ClientHints::of(sample));
+        match named {
+            Some(ua) => sampled.with_identity(&ua),
+            None => sampled,
+        }
+    }
+}
+
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         self.send(req, true)
@@ -650,6 +666,23 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// The transport names one browser: the user agent the sample holds goes out beside the hints it holds, so the two
+    /// never say different versions (a door that reads both answered 403 to a version-157 hint under the transport's
+    /// own older user agent). A sample that names no user agent leaves the transport's.
+    #[test]
+    fn the_user_agent_is_the_sampled_browsers_beside_its_hints() {
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let sample = serde_json::json!({
+            "ua": ua,
+            "uaData": { "brands": [{ "brand": "Chromium", "version": "157" }], "mobile": false, "platform": "macOS" }
+        });
+        let t = ChromeFetch::new().unwrap().as_sampled(&sample);
+        assert_eq!(t.user_agent.as_deref(), Some(ua));
+        assert_eq!(t.hints.as_ref().map(|h| h.brands.clone()), Some(vec![("Chromium".to_string(), "157".to_string())]));
+        let bare = ChromeFetch::new().unwrap().as_sampled(&serde_json::json!({ "lang": "en-US" }));
+        assert!(bare.user_agent.is_none() && bare.hints.is_none());
+    }
 
     /// The client hints a browser sends are the ones it reported at mint: the greet brands in the browser's own
     /// order, the mobile flag, and the platform, in Chrome's shape. A sample from a mint that recorded none sends

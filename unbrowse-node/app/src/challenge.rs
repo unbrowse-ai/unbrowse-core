@@ -62,7 +62,7 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     };
     // The step, and the picture after it, are one turn of the site's browser: no card fill or agent command comes
     // between them, and the gates are read inside it, so a hold begun while it waited is seen.
-    crate::browse::in_the_sites_turn(&site.clone(), || shown(who, &site, session, act))
+    crate::browse::in_the_sites_turn(&site.clone(), format!("a challenge step for {who}"), || shown(who, &site, session, act))
 }
 
 /// The browse commands a challenge call amounts to, for the one page policy (`browse::page_policy`) to judge: its step
