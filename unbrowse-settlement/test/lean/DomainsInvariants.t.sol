@@ -2,26 +2,26 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {LeanStack} from "../utils/LeanStack.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
-import {RouteStakes} from "../../src/lean/RouteStakes.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
-import {IUnbPool} from "../../src/lean/IUnbPool.sol";
+import {UnbPool} from "../../src/lean/Pool.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
+import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {booksFor} from "../utils/Stakes.sol";
 
 /// Drives domain proofs the ways the network does (R4.14, R4.15): lines on two domains' routes are claimed, so their
 /// escrow accrues or their site share is paid; anyone asks for a domain by HTTP witnesses, who answer honestly or not,
 /// some not at all; anyone pays for re-checks; DNSSEC proofs arrive, naming one wallet or another; escrow is released;
-/// witnesses unbond, pledge again and leave; and time passes between it all.
+/// witnesses lock more UNB, ask some back and withdraw it after the wait, pledge again and leave; and time passes
+/// between it all.
 ///
-/// Whether a witness's stake counts (R6.27) is RouteStakes' rule, tested with it; here `heldOn` is stood in for, so a
-/// witness's own stake counts in full while it holds it (`ownCounted` still caps it at its own part of its bond), and
-/// the run exercises what Domains does with it: the stake-weighted draw, answer deposits off the pledge, and USDC
-/// request deposits and fees (spec §85 item 6).
+/// A witness's pledge is UNB it locked in Domains (`open.witness-backing`, option (a)); the run exercises what Domains
+/// does with it: the draw weighted as the list stood at the request, answer deposits taken from the lock, the unlock
+/// wait, and USDC request deposits and fees (spec §85 item 6).
 contract DomainsHandler is Test {
     uint64 constant EPOCH = 1 days;
     uint256 constant AGENT_PK = 0xA11CE;
@@ -31,6 +31,7 @@ contract DomainsHandler is Test {
     Domains public dm;
     UNB public unb;
     USDC public usdc;
+    CoinFetch public fetch;
 
     address public payer = makeAddr("dom-payer");
     address public agent;
@@ -42,7 +43,6 @@ contract DomainsHandler is Test {
     string[2] public names = ["shop.example", "news.example"];
     bytes32[2] public entries;
     address[12] public witnesses;
-    uint256[12] internal _witnessPks;
 
     uint256 private _index;
     uint32 private _inception = 1;
@@ -56,13 +56,19 @@ contract DomainsHandler is Test {
     uint256 public openUsdc;
     /// The witness pledge at the start (R4.15 item 2).
     uint256 constant PLEDGE = 10 ether;
+    /// What each witness locks at the start: its pledge and ten answer deposits more.
+    uint256 constant LOCK = 20 ether;
+    /// The route share of every line claimed: with no coin launched, CoinFetch owes it to the credited contributor.
+    uint256 public routeModel;
     uint256 public binds;
     uint256 public overturns;
     uint256 public dnssecProofs;
     uint256 public releases;
+    uint256 public unlockRequests;
+    uint256 public withdrawals;
 
-    constructor(LeanSettlement s_, UNB unb_, USDC usdc_) {
-        (s, unb, usdc) = (s_, unb_, usdc_);
+    constructor(LeanSettlement s_, UNB unb_, USDC usdc_, CoinFetch fetch_) {
+        (s, unb, usdc, fetch) = (s_, unb_, usdc_, fetch_);
         dm = s_.domains();
         agent = vm.addr(AGENT_PK);
         contributor = vm.addr(CONTRIB_PK);
@@ -89,9 +95,8 @@ contract DomainsHandler is Test {
     }
 
     /// Called once by the test: the payer's deposit and key, the contributor's entry on each domain, and twelve
-    /// witnesses, each listed, bonded to its base and enlisted: enough that a re-check finds five fresh ones.
+    /// witnesses, each with its pledge locked and enlisted: enough that a re-check finds five fresh ones.
     function open() external {
-        _counting();
         usdc.faucet(payer, 1_000_000e6);
         vm.startPrank(payer);
         usdc.approve(address(s), type(uint256).max);
@@ -104,37 +109,18 @@ contract DomainsHandler is Test {
         vm.prank(contributor);
         s.setFee(1e6);
         for (uint256 i; i < 12; ++i) {
-            _witnessPks[i] = 0x1000 + i;
-            address w = vm.addr(_witnessPks[i]);
+            address w = vm.addr(0x1000 + i);
             witnesses[i] = w;
-            _list(_witnessPks[i], string.concat("dom-witness-", vm.toString(i)), "w.example");
-            // Its bond: stake on its own route (spec §85), pledged in full.
-            unb.faucet(w, PLEDGE);
+            // Its lock: UNB of its own locked in Domains, its pledge and its answer deposits.
+            unb.faucet(w, LOCK);
             vm.startPrank(w);
-            unb.approve(address(s), type(uint256).max);
-            s.stakes().stakeOn(_routeOf(i), PLEDGE);
-            dm.enlist(PLEDGE, _routes(i));
             unb.approve(address(dm), type(uint256).max);
+            dm.lock(LOCK);
+            dm.enlist(PLEDGE);
             vm.stopPrank();
-            // UNB of its own for its answer deposits, apart from the bond.
-            unb.faucet(w, 10 * dm.answerDeposit(PLEDGE));
         }
         _fund(requester);
         _fund(challenger);
-    }
-
-    /// Stands in for R6.27: every wallet's stake on a route counts, up to what it holds.
-    function _counting() private {
-        vm.mockCall(address(s.stakes()), abi.encodeWithSelector(RouteStakes.heldOn.selector), abi.encode(PLEDGE));
-    }
-
-    function _routes(uint256 i) private pure returns (bytes32[] memory rs) {
-        rs = new bytes32[](1);
-        rs[0] = _routeOf(i);
-    }
-
-    function _routeOf(uint256 i) private pure returns (bytes32) {
-        return keccak256(abi.encodePacked("unbrowse/entry/", string.concat("dom-witness-", vm.toString(i))));
     }
 
     function _fund(address who) private {
@@ -148,27 +134,30 @@ contract DomainsHandler is Test {
 
     /// Frees what can be freed, as any node would: every bound request that has seasoned or lost its binding.
     function _tidy() private {
-        uint256 bonds = _bonds();
+        uint256 pledges = pledgedSum();
         for (uint256 id = 1; id <= dm.rounds(); ++id) {
             try dm.release(id) {} catch {}
         }
-        _sameBonds(bonds);
+        if (pledgedSum() != pledges) lockTouched = true;
     }
 
-    /// Every witness's own UNB in Settlement, staked and free: what witnessing must never move.
-    function _bonds() private view returns (uint256 sum) {
+    /// Every witness's UNB locked in Domains: what only its own `lock`, `withdrawUnlocked` and the answer deposits its
+    /// commits take may move.
+    function pledgedSum() public view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
-            (, uint256 filled,,,) = s.bondOf(witnesses[i]);
-            sum += filled;
+            sum += dm.pledgedOf(witnesses[i]);
         }
     }
 
-    /// A Domains action that changed a bond is a breach.
-    bool public bondTouched;
-
-    function _sameBonds(uint256 before) private {
-        if (_bonds() != before) bondTouched = true;
-    }
+    /// A lock moved by anything but its wallet's `lock` and `withdrawUnlocked`, or by a commit by more than its answer
+    /// deposit.
+    bool public lockTouched;
+    /// A drawn witness weighed other than at the request, or one that couldn't commit in its window.
+    bool public drawBroken;
+    /// A withdrawal before its wait was over, or of other than what was leaving, up to what was locked.
+    bool public unlockBroken;
+    /// The answer deposits the current round's commits took.
+    uint256 private _taken;
 
     // ─────────────────────────────────────────── actions
 
@@ -189,20 +178,25 @@ contract DomainsHandler is Test {
         ps[0] = new bytes32[](0);
         s.claimBatch(vs, sigs, ls, ps);
         if (held) escrowModel[h] += amount * 30 / 100;
+        routeModel += amount * 65 / 100;
     }
 
     /// Witness i, if `answers` has bit i, commits and reveals: the wallet asked for when `asked` has bit i, else, by
     /// the seed, another wallet or none, so minority losses (spec §87) are played too.
     function _round(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
-        uint256 bonds = _bonds();
+        uint256 pledges = pledgedSum();
+        _taken = 0;
         _play(id, asked, answers, seed);
-        _sameBonds(bonds);
+        if (pledges - pledgedSum() != _taken) lockTouched = true;
     }
 
     function _play(uint256 id, uint8 asked, uint8 answers, bytes32 seed) private {
         (,,,,, uint64 b,,,,,,,,) = dm.roundOf(id);
-        vm.roll(b + 1);
-        vm.setBlockhash(b, seed);
+        // The seed window: sixteen blocks from the seed block, each with a hash of the run's choosing.
+        vm.roll(b + dm.SEED_BLOCKS());
+        for (uint256 i; i < dm.SEED_BLOCKS(); ++i) {
+            vm.setBlockhash(b + i, keccak256(abi.encode(seed, i)));
+        }
         // A round is drawn over as many calls as it takes (each makes at most MAX_PROBES probes).
         for (uint256 k; k <= dm.MAX_DRAW_PROBES() / dm.MAX_PROBES(); ++k) {
             (,,,, Domains.State now_,,,,,,,,,) = dm.roundOf(id);
@@ -211,12 +205,20 @@ contract DomainsHandler is Test {
         }
         (, address wallet,,, Domains.State st,,,, address[5] memory ws,,,,,) = dm.roundOf(id);
         if (st != Domains.State.Drawn) return;
+        (uint128[5] memory pledges, uint256[5] memory deposits,,) = dm.depositsOf(id);
+        for (uint256 i; i < 5; ++i) {
+            if (pledges[i] == 0 || pledges[i] != dm.weightAt(ws[i], b - dm.SEED_DELAY())) drawBroken = true;
+        }
         for (uint256 i; i < 5; ++i) {
             if (answers & (1 << i) == 0) continue;
             address found = _found(asked, wallet, seed, i);
             bytes32 c = dm.commitment(id, ws[i], found, bytes32(i));
             vm.prank(ws[i]);
-            try dm.commit(id, c, _routes(_indexOf(ws[i]))) {} catch {}
+            try dm.commit(id, c) {
+                _taken += deposits[i];
+            } catch {
+                drawBroken = true;
+            }
         }
         vm.roll(vm.getBlockNumber() + EPOCH);
         for (uint256 i; i < 5; ++i) {
@@ -232,12 +234,6 @@ contract DomainsHandler is Test {
     function _found(uint8 asked, address wallet, bytes32 seed, uint256 i) private pure returns (address) {
         if (asked & (1 << i) != 0) return wallet;
         return (uint256(seed) >> i) & 1 != 0 ? address(0xB0B) : address(0);
-    }
-
-    function _indexOf(address w) private view returns (uint256 i) {
-        for (; i < 12; ++i) {
-            if (witnesses[i] == w) return i;
-        }
     }
 
     function request(uint256 which, uint256 owner, uint8 asked, uint8 answers, bytes32 seed) external {
@@ -287,7 +283,6 @@ contract DomainsHandler is Test {
             ++dnssecProofs;
         } catch {}
         vm.clearMockedCalls();
-        _counting();
     }
 
     function release(uint256 which) external {
@@ -310,32 +305,53 @@ contract DomainsHandler is Test {
         _tidy();
     }
 
-    function unbond(uint256 who, uint256 amount, bool leave) external {
+    /// A witness locks more UNB, asks some back, withdraws what it asked back (refused before the wait is over), or,
+    /// rarely, leaves the list; then, most of the time, it pledges what it has locked and isn't taking back, so the
+    /// draw keeps finding it. A witness that doesn't keeps a pledge above that, and weighs only what stays.
+    function pledge(uint256 who, uint256 amount, uint8 how) external {
         _tidy();
-        address w = witnesses[who % 12];
-        vm.startPrank(w);
-        // Leaving is rare, as it is for real wallets: a wallet that left is no witness again until it lists.
-        RouteStakes st = s.stakes();
-        bytes32 r = _routeOf(who % 12);
-        if (leave && amount % 16 == 0) {
-            try st.unstakeFrom(r, 10 ether) {} catch {}
-            try s.leave() {} catch {}
+        who %= 12;
+        address w = witnesses[who];
+        amount = bound(amount, 1, PLEDGE);
+        uint8 mode = how % 8;
+        if (mode < 3) {
+            unb.faucet(w, amount);
+            vm.prank(w);
+            dm.lock(amount);
+        } else if (mode < 5) {
+            vm.prank(w);
+            try dm.requestUnlock(amount) {
+                ++unlockRequests;
+            } catch {}
+        } else if (mode < 7) {
+            // The first witness from `who` on that is taking UNB back, if any.
+            for (uint256 k; k < 12 && dm.leaving(w) == 0; ++k) {
+                w = witnesses[(who + k) % 12];
+            }
+            uint256 owed = dm.leaving(w) < dm.pledgedOf(w) ? dm.leaving(w) : dm.pledgedOf(w);
+            bool early = vm.getBlockNumber() < dm.leavesAt(w);
+            uint256 before = unb.balanceOf(w);
+            vm.prank(w);
+            try dm.withdrawUnlocked() {
+                ++withdrawals;
+                if (early || unb.balanceOf(w) != before + owed) unlockBroken = true;
+            } catch {}
         } else {
-            try st.unstakeFrom(r, bound(amount, 1, 10 ether)) {} catch {}
+            vm.prank(w);
+            try dm.unenlist() {} catch {}
         }
-        try st.release(r) {} catch {}
-        try s.unbond(bound(amount, 1, 10 ether)) {} catch {}
-        // It pledges what it still holds, if it can, so the draw keeps finding it.
-        (uint256 own,,,,) = s.bondOf(w);
-        try dm.enlist(own, _routes(who % 12)) {} catch {}
-        vm.stopPrank();
+        if (how & 0x80 == 0) {
+            uint256 free = dm.pledgedOf(w) - dm.leaving(w);
+            vm.prank(w);
+            try dm.enlist(free < 2 * PLEDGE ? free : 2 * PLEDGE) {} catch {}
+        }
     }
 
     // ─────────────────────────────────────────── what the invariants read
 
     function owedUsdc() external view returns (uint256 sum) {
         (uint256 balance,,) = s.account(payer);
-        sum = balance + s.burnBuffer() + s.vestingOf(contributor) + s.vestedOf(contributor);
+        sum = balance + s.burnBuffer() + s.heldRoute();
         for (uint256 i; i < 2; ++i) {
             sum += s.escrow(keccak256(bytes(names[i])));
         }
@@ -349,10 +365,28 @@ contract DomainsHandler is Test {
         return true;
     }
 
+    /// Whether every witness takes back no more than it has locked.
+    function leavingWithinLocks() external view returns (bool) {
+        for (uint256 i; i < 12; ++i) {
+            if (dm.leaving(witnesses[i]) > dm.pledgedOf(witnesses[i])) return false;
+        }
+        return true;
+    }
+
     /// The answer deposits Domains holds for the witnesses.
     function lockedSum() external view returns (uint256 sum) {
         for (uint256 i; i < 12; ++i) {
             sum += dm.locked(witnesses[i]);
+        }
+    }
+
+    /// The UNB deposits of the re-checks still open, read from Domains' own rounds.
+    function openRecheckDeposits() external view returns (uint256 sum) {
+        for (uint256 id = 1; id <= dm.rounds(); ++id) {
+            (,,, bool again, Domains.State st,,,,,,,,,) = dm.roundOf(id);
+            if (!again || st == Domains.State.Done) continue;
+            (,,, uint256 unbIn) = dm.depositsOf(id);
+            sum += unbIn;
         }
     }
 
@@ -365,7 +399,7 @@ contract DomainsHandler is Test {
     }
 }
 
-contract DomainsInvariants is Test {
+contract DomainsInvariants is LeanStack {
     UNB unb;
     USDC usdc;
     LeanSettlement s;
@@ -376,16 +410,14 @@ contract DomainsInvariants is Test {
         vm.roll(1_790_000_000);
         unb = new UNB();
         usdc = new USDC(6);
-        (RouteStakes books, Domains dm) = booksFor(address(this), 1 days, TestZone.anchors(), 14);
-        s = new LeanSettlement(
-            usdc, unb, 1 days, 30, makeAddr("dom-platform"), IUnbPool(address(0)), IIdentityRegistry(address(0)), books, dm, address(0)
-        );
-        h = new DomainsHandler(s, unb, usdc);
+        UnbPool pool = new UnbPool(usdc, unb);
+        (s,) = _deployLean(usdc, unb, pool, 1 days, TestZone.anchors(), 14, IIdentityRegistry(address(0)));
+        h = new DomainsHandler(s, unb, usdc, coinFetch);
         unb.transferOwnership(address(h));
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](9);
+        bytes4[] memory acts = new bytes4[](10);
         acts[0] = h.claim.selector;
         acts[1] = h.claim.selector;
         acts[2] = h.request.selector;
@@ -394,37 +426,72 @@ contract DomainsInvariants is Test {
         acts[5] = h.dnssec.selector;
         acts[6] = h.release.selector;
         acts[7] = h.quiet.selector;
-        acts[8] = h.unbond.selector;
+        acts[8] = h.pledge.selector;
+        acts[9] = h.pledge.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
-    /// usdc-conservation: with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, vesting
-    /// and burn buffer: a release only moves escrow to its wallet, and a share paid to a wallet leaves at once.
+    /// usdc-conservation: with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, held
+    /// route shares and burn buffer: a release only moves escrow to its wallet, a share paid to a wallet leaves at
+    /// once, and every route share has left for CoinFetch, which owes it to the contributor (no coin is launched).
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
     function invariant_settlementUsdcEqualsItsLiabilities() public view {
         assertEq(usdc.balanceOf(address(s)), h.owedUsdc());
+        assertEq(coinFetch.owedOf(h.contributor()), h.routeModel(), "65% of every line, owed to the contributor");
+        assertEq(usdc.balanceOf(address(coinFetch)), h.routeModel(), "and held by CoinFetch");
     }
 
     /// Each domain's escrow is every site share claimed while it had no payee, less what was released.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
     function invariant_escrowIsWhatAccruedLessWhatWasReleased() public view {
         assertTrue(h.escrowMatches());
     }
 
-    /// witnessing-never-touches-a-bond: no request, draw, answer, settle, re-check or release ever moved a bond.
-    function invariant_witnessingNeverTouchesABond() public view {
-        assertFalse(h.bondTouched());
+    /// witnessing-takes-only-answer-deposits: a round moves the witnesses' locks by exactly the answer deposits its
+    /// commits took, and a release, settle, re-check or overturn never moves a lock; only the witness's own `lock` and
+    /// `withdrawUnlocked` do otherwise.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
+    function invariant_witnessingTakesOnlyAnswerDepositsFromALock() public view {
+        assertFalse(h.lockTouched());
+    }
+
+    /// the-draw-is-fixed-at-the-request: every witness drawn is seated by its weight at the request's block, and every
+    /// one of them could commit in its window, its lock covering its answer deposit, with no approval.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
+    function invariant_aDrawWeighsTheRequestAndEverySeatCanCommit() public view {
+        assertFalse(h.drawBroken());
+    }
+
+    /// the-unlock-wait-holds: no withdrawal came before its wait was over, each paid what was leaving up to what was
+    /// locked, and no wallet is ever taking back more than it has locked.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
+    function invariant_unlockingWaitsAndPaysWhatLeaves() public view {
+        assertFalse(h.unlockBroken());
+        assertTrue(h.leavingWithinLocks());
     }
 
     /// backlog-moves-only-on-dnssec: an HTTP-bound domain's escrow never falls below its backlog, and a release to an
     /// HTTP-bound wallet leaves exactly the backlog; only a DNSSEC owner is ever paid it.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
     function invariant_theBacklogMovesOnlyOnDnssec() public view {
         assertFalse(h.backlogUnderEscrow());
         assertFalse(h.backlogMoved());
     }
 
-    /// domains-holds-the-deposits: Domains holds exactly the deposits of every open round and the answer deposits still
-    /// at stake, and nothing else stays.
+    /// domains-holds-the-deposits: Domains holds exactly the witnesses' locked pledges, the deposits of every open
+    /// re-check and the answer deposits still at stake, and nothing else stays: a pledge and an answer deposit are
+    /// separate, and neither pays for the other.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
     function invariant_domainsHoldsExactlyTheOpenDeposits() public view {
-        assertEq(unb.balanceOf(address(s.domains())), h.openDeposits() + h.lockedSum());
+        assertEq(unb.balanceOf(address(s.domains())), h.pledgedSum() + h.openDeposits() + h.lockedSum());
+        assertEq(h.openDeposits(), h.openRecheckDeposits(), "the open re-checks' deposits, as Domains' rounds read");
         assertEq(usdc.balanceOf(address(s.domains())), h.openUsdc(), "and in USDC only open rounds' deposits");
     }
 
@@ -434,5 +501,7 @@ contract DomainsInvariants is Test {
         emit log_named_uint("overturns", h.overturns());
         emit log_named_uint("dnssec proofs", h.dnssecProofs());
         emit log_named_uint("releases", h.releases());
+        emit log_named_uint("unlock requests", h.unlockRequests());
+        emit log_named_uint("withdrawals", h.withdrawals());
     }
 }
