@@ -825,14 +825,15 @@ pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'
     found
 }
 
-/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
+/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`; a fragment written
+/// as a query, `#q=rust`, counts the same), the url's path
 /// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
 /// there), the values a url that is one of the route's own calls sets where that call takes inputs, then the agent's
 /// own, which win.
 pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
     let Ok(u) = url::Url::parse(url) else { return given };
     let mut inputs: HashMap<String, String> =
-        u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        unbrowse_learn::trace::asked_pairs(&u).into_iter().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).collect();
     inputs.extend(path_inputs(route, &u));
     if let Some(read) = route.graph.steps.iter().rev().find_map(|s| call_inputs(s, &u)) {
         inputs.extend(read);
@@ -852,7 +853,8 @@ pub(super) fn fits(route: &store::Route, url: &str) -> bool {
     // Every value the url's query sets is the page's own, or one the route takes: a route learned from `?search=planet`
     // that never bound it answers only planet (#23), and one that never sends `hitsPerPage` can't do a page that asks
     // for it.
-    let query_fits = u.query_pairs().all(|(k, v)| v.is_empty() || takes(&k) || root.query_pairs().any(|(rk, rv)| rk == k && rv == v));
+    let asked_on_the_walk = unbrowse_learn::trace::asked_pairs(&root);
+    let query_fits = unbrowse_learn::trace::asked_pairs(&u).iter().all(|(k, v)| v.is_empty() || takes(k) || asked_on_the_walk.iter().any(|(rk, rv)| rk == k && rv == v));
     let the_page = u.host_str() == root.host_str()
         && u.port_or_known_default() == root.port_or_known_default()
         && query_fits

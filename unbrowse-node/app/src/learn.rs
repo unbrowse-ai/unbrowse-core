@@ -653,15 +653,15 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
     document || (json && body.len() > 64 && readable())
 }
 
-/// The values the owner asked the page for: the walked URL's query (`?q=rust` makes `q` an input), plus any the
-/// owner names. Everything else the call sends is traced to its source, or kept as a constant.
+/// The values the owner asked the page for: the walked URL's query (`?q=rust` makes `q` an input) and its fragment
+/// where that is written as one (`#q=rust`, `trace::asked_pairs`), plus any the owner names. Everything else the call sends is traced to its source, or kept as a constant.
 ///
 /// However short: a guest count (`adults=2`) is asked for as much as a city is, and kept as a constant it would make
 /// every other count a page the route can't do. A value that short binds only where a call sends it under the same
 /// key (`slots::bound_by_key`), so another call's `version=2` is never taken for it.
 pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
     let mut out: Vec<Input> = url::Url::parse(url)
-        .map(|u| u.query_pairs().filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| Input::new(&k, &v)).collect())
+        .map(|u| unbrowse_learn::trace::asked_pairs(&u).into_iter().filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| Input::new(&k, &v)).collect())
         .unwrap_or_default();
     for (k, v) in extra {
         if !k.trim().is_empty() && !v.is_empty() && !out.iter().any(|i| i.name == *k) {

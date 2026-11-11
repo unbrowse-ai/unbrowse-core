@@ -443,6 +443,24 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
+/// What a page's address asks it for, as names and values: its query, and its fragment where that is written as a
+/// query too (`#q=dividend`, `#/search?q=dividend`). A page that reads its search from the fragment is asked there as
+/// much as one that reads its query; a fragment that names a place on the page (`#reviews`) asks for nothing.
+pub fn asked_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let fragment = url.fragment().unwrap_or_default();
+    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
+    if pairs.contains('=') {
+        for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
+            let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+            if named && !out.iter().any(|(have, _)| *have == k) {
+                out.push((k.into_owned(), v.into_owned()));
+            }
+        }
+    }
+    out
+}
+
 /// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
 /// escaping undone in turn (`%20` or `+` for a space, `\"` or `é` inside a JSON string) until nothing changes,
 /// so a value nested at any depth (a form string inside JSON inside a query) is still seen. Case is ignored.
@@ -739,7 +757,20 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{asked_pairs, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
+    /// place on the page asks for nothing.
+    #[test]
+    fn a_fragment_written_as_a_query_asks_the_page() {
+        let asked = |u: &str| asked_pairs(&u.parse().unwrap());
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(asked("https://fund.example/search#q=dividend%20growth&sort=date"), vec![pair("q", "dividend growth"), pair("sort", "date")]);
+        assert_eq!(asked("https://fund.example/app?lang=en#/search?q=dividend"), vec![pair("lang", "en"), pair("q", "dividend")]);
+        assert_eq!(asked("https://fund.example/search?q=bonds#q=dividend"), vec![pair("q", "bonds")], "the query's own value stands");
+        assert!(asked("https://fund.example/fund/1#reviews").is_empty());
+        assert!(asked("https://fund.example/fund/1#a sentence = another").is_empty(), "a name is a word");
+    }
 
     /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the
     /// stub is part of the door (the browser passed it), so a route never replays it. Measured on Booking.com, whose
