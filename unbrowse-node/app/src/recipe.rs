@@ -405,6 +405,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         }
     }
     let fragment_input = |name: &str, default: Option<&String>| withheld.iter().any(|(k, v)| k == name || default.is_some_and(|d| d == v));
+    // A value the owner's own session gave the page (typed, selected, or a choice made by a click, whose text the page
+    // chose) is the owner's: it leaves only as an input the caller fills, with no default, and must appear nowhere else,
+    // whatever the site said back about it (`Route::given`).
+    let given_input = |name: &str| route.given.iter().any(|g| g == name);
+    let mut given_values: Vec<(String, String)> = Vec::new();
     let templates: HashMap<usize, String> = route.graph.steps.iter().map(|s| (s.exchange, s.url.clone())).collect();
     // Every concrete value taken out, so nothing of it can be left anywhere else in the body.
     let mut removed: Vec<(String, String)> = Vec::new();
@@ -427,7 +432,10 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 // An optional input's default is the page's own value, held to what a constant is held to.
                 Class::Input { name, secret: false, default, optional: true } => {
                     // A default the walk's fragment gave is the owner's, not the page's: the caller supplies it.
-                    let default = default.clone().filter(|_| !fragment_input(name, default.as_ref()));
+                    if given_input(name) {
+                        given_values.extend(default.clone().map(|d| (name.clone(), d)));
+                    }
+                    let default = default.clone().filter(|_| !fragment_input(name, default.as_ref()) && !given_input(name));
                     if let Some(d) = &default {
                         unsourced(&at, &f.loc, d, detect)?;
                     }
@@ -436,6 +444,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                     Source::Param { name: name.clone() }
                 }
                 Class::Input { name, secret, default, .. } => {
+                    if given_input(name) {
+                        given_values.extend(default.clone().map(|d| (name.clone(), d)));
+                    }
                     removed.extend(default.iter().map(|d| (d.clone(), at.clone())));
                     add_param(name, *secret, type_at(step, &f.loc));
                     Source::Param { name: name.clone() }
@@ -572,6 +583,11 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let whole = fragment.iter().flat_map(|f| [f.clone(), percent_encoding::percent_decode_str(f).decode_utf8_lossy().into_owned()]);
     if whole.filter(|f| !f.trim_start_matches(['#', '/', '!', '?']).is_empty()).any(|f| unbrowse_learn::trace::carries_whole(&sent, f.trim_start_matches(['#', '/', '!', '?']))) {
         return Err(refuse("the walked address's fragment still appears in the route: what the fragment held never leaves this node"));
+    }
+    // What the owner's session gave appears nowhere either, matched whole whatever its length: a flag or a single
+    // character (`slots::bound_by_key`) carries nothing of the owner's and would turn up anywhere.
+    if let Some((name, _)) = given_values.iter().find(|(_, v)| !unbrowse_learn::slots::bound_by_key(v) && unbrowse_learn::trace::carries_whole(&sent, v)) {
+        return Err(refuse(format!("the value the owner's session gave for {name} still appears in the route: what the owner typed or chose never leaves this node")));
     }
     if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_whole(&sent, v)) {
         return Err(refuse(format!("the value the walked address carried in its fragment for {name} still appears in the route: what the fragment held never leaves this node")));
@@ -1631,6 +1647,31 @@ mod tests {
         assert_eq!(load_body(&id).unwrap(), bytes);
         assert!(load_body("sha256:00").is_none());
         assert!(save_body(serde_json::to_string_pretty(&recipe).unwrap().as_bytes()).is_err());
+    }
+
+    /// What the owner's session gave the page (typed, selected, or a choice made by a click, whose text the page chose)
+    /// leaves a shared route only as an input the caller fills: no default, an optional one's included, whatever the
+    /// site said back (the learner's echo test marked it no secret), and a route in which it still appears anywhere,
+    /// matched whole however short, isn't listed. A value no one gave keeps its page default.
+    #[test]
+    fn what_the_owners_session_gave_leaves_only_as_the_callers_input() {
+        let route = |token_elsewhere: bool| {
+            let mut fields = vec![
+                serde_json::json!({ "loc": { "in": "query", "key": "choice" }, "class": "input", "name": "choice", "secret": false, "default": "a1b2c", "optional": true }),
+                serde_json::json!({ "loc": { "in": "query", "key": "sort" }, "class": "input", "name": "sort", "secret": false, "default": "price", "optional": true }),
+            ];
+            if token_elsewhere {
+                fields.push(serde_json::json!({ "loc": { "in": "header", "key": "x-trace" }, "class": "constant", "value": "a1b2c" }));
+            }
+            let mut r = route_of(serde_json::json!([step("https://shop.example/api/search?choice={choice}&sort={sort}", serde_json::Value::Array(fields))]));
+            r.given = vec!["choice".into()];
+            r
+        };
+        let recipe = compile(&route(false)).unwrap();
+        let param = |n: &str| recipe.params.iter().find(|p| p.name == n).cloned().unwrap();
+        assert_eq!((param("choice").default, param("sort").default.as_deref()), (None, Some("price")));
+        assert!(!serde_json::to_string(&recipe).unwrap().contains("a1b2c"));
+        assert!(compile(&route(true)).is_err_and(|why| why.contains("owner's session gave")));
     }
 
     /// A route that reads on keeps doing so on another node: the next page, the filter left unset, and the value the
