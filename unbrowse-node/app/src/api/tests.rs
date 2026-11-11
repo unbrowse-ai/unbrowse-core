@@ -730,7 +730,7 @@ fn walked(method: &str, url: &str, body: Option<&str>, answer: &str, page: bool)
 fn learned_from(page: &str, exchanges: Vec<unbrowse_learn::Exchange>, target: &str) -> store::Route {
     let mut trace = unbrowse_learn::Trace { exchanges, inputs: Vec::new() };
     let (in_path, _) = learn::path_inputs(page, "the goal", &trace);
-    trace.inputs = learn::walk_inputs(page, &in_path);
+    trace.inputs = learn::walk_inputs(page, &in_path, &trace.exchanges);
     let graph = unbrowse_learn::build(&[trace], |e| e.url.as_str() == target).unwrap();
     store::Route::from_graph("r".into(), "the goal".into(), page.into(), graph).unwrap()
 }

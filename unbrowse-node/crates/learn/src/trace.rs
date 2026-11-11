@@ -475,17 +475,55 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// much as one that reads its query; a fragment that names a place on the page (`#reviews`) asks for nothing.
 pub fn asked_pairs(url: &url::Url) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let fragment = url.fragment().unwrap_or_default();
-    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
-    if pairs.contains('=') {
-        for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
-            let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
-            if named && !out.iter().any(|(have, _)| *have == k) {
-                out.push((k.into_owned(), v.into_owned()));
-            }
+    for (k, v) in fragment_pairs(url) {
+        if !out.iter().any(|(have, _)| *have == k) {
+            out.push((k, v));
         }
     }
     out
+}
+
+/// The pairs the address's fragment asks for, where it is written as a query ([`asked_pairs`]): what the page was
+/// asked that never reached a server in the address.
+pub fn fragment_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let fragment = url.fragment().unwrap_or_default();
+    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
+    if !pairs.contains('=') {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
+        let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        if named && !out.iter().any(|(have, _)| *have == k) {
+            out.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    out
+}
+
+/// Whether a value the walked address carried in its fragment acted as a credential in the walk. A fragment never
+/// reaches a server in the address: the page's own code read it and carried it on, and where it carried it says what it
+/// is. It is a credential when the walk sends it where a credential goes (a cookie, or a header that isn't the browser's
+/// own: an `Authorization`, an API key's), or when the walk sends it to a site and no answer to a request that carried
+/// it says it back whole: a value the site was given only to check, as a typed password is read. A value the site says
+/// back (the search it ran) is what the page was asked. A value too short to be traced by itself
+/// (`provenance::MIN_TRACEABLE`) is never one: it turns up anywhere by chance.
+pub fn fragment_credential(value: &str, exchanges: &[Exchange]) -> bool {
+    if value.len() < crate::provenance::MIN_TRACEABLE || crate::slots::bound_by_key(value) {
+        return false;
+    }
+    let in_a_credentials_place = exchanges.iter().any(|e| {
+        e.request_headers.iter().any(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            (k == "cookie" || !crate::slots::is_browser_header(&k)) && carries_whole(v, value)
+        })
+    });
+    let carried: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|e| carries_text(e.url.as_str(), value) || e.request_body.as_deref().is_some_and(|b| carries_text(b, value)))
+        .collect();
+    let only_checked = !carried.is_empty() && !carried.iter().any(|e| e.response_body.as_deref().is_some_and(|b| carries_whole(b, value)));
+    in_a_credentials_place || only_checked
 }
 
 /// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
@@ -784,7 +822,7 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{asked_pairs, fragment_credential, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
 
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
     /// holds a bracket is still text.
@@ -810,6 +848,34 @@ mod tests {
         assert_eq!(asked("https://fund.example/search?q=bonds#q=dividend"), vec![pair("q", "bonds")], "the query's own value stands");
         assert!(asked("https://fund.example/fund/1#reviews").is_empty());
         assert!(asked("https://fund.example/fund/1#a sentence = another").is_empty(), "a name is a word");
+    }
+
+    /// A value the page read from its address's fragment is a credential when the walk carries it where one goes, or
+    /// sends it to the site and is never told it back; a search term the site runs and says back is what the page was
+    /// asked. A value too short to tell apart is never one.
+    #[test]
+    fn a_fragment_value_the_walk_uses_as_a_credential_is_one() {
+        let ex = |url: &str, headers: &[(&str, &str)], body: Option<&str>, answer: &str| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        };
+        let token = "tok_9f8e7d6c5b4a";
+        let bearer = [ex("https://api.app.example/me", &[("authorization", &format!("Bearer {token}"))], None, r#"{"name":"owner"}"#)];
+        assert!(fragment_credential(token, &bearer), "sent where a credential goes");
+        let checked = [ex("https://api.app.example/session", &[], Some(&format!(r#"{{"access_token":"{token}"}}"#)), r#"{"ok":true}"#)];
+        assert!(fragment_credential(token, &checked), "sent, and never said back");
+        let search = [ex("https://api.app.example/search?q=dividend", &[("accept-language", "en")], None, r#"{"results":[{"title":"Dividend growth fund"}]}"#)];
+        assert!(!fragment_credential("dividend", &search), "a search the site runs and says back");
+        assert!(!fragment_credential("en", &search), "too short to tell apart");
+        assert!(!fragment_credential("unsent", &search), "a value the walk never sends acted as nothing");
     }
 
     /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the
