@@ -2629,11 +2629,20 @@ pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
         rt.block_on(async {
             let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
             let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
-            Ok(said["cookies"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str().map(String::from)).collect())
+            cookie_values_of(&said)
         })
     })
     .join()
     .map_err(|_| "the read stopped".to_string())?
+}
+
+/// The values in a browser's answer to which cookies it holds, read by the one reader of that answer
+/// (`mint::browser_cookie_list`: a list of cookies, each with a name, a value and a domain as text). An answer of any
+/// other shape is the browser not saying, never a browser that holds nothing: an error, and the answer to the agent
+/// isn't given.
+fn cookie_values_of(said: &serde_json::Value) -> Result<Vec<String>, String> {
+    let list = unbrowse_learn::mint::browser_cookie_list(&said.to_string()).ok_or("its answer wasn't a list of cookies")?;
+    Ok(list.iter().filter_map(|c| c["value"].as_str().map(String::from)).collect())
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
@@ -2955,6 +2964,25 @@ mod tests {
         assert!(!typed_on(site));
         assert!(!profile_file(&sockets(), site).exists(), "the next browser is launched afresh");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A browser's answer to which cookies it holds is read only in its own shape: a list of cookies each with a name, a
+    /// value and a domain as text. A missing list, another shape, or a cookie whose value isn't text is the browser not
+    /// saying, and an error.
+    #[test]
+    fn a_cookie_answer_of_any_other_shape_is_no_answer() {
+        let good = serde_json::json!({ "cookies": [{ "name": "sid", "value": "Zq9xSession", "domain": "shop.example" }] });
+        assert_eq!(cookie_values_of(&good), Ok(vec!["Zq9xSession".to_string()]));
+        assert_eq!(cookie_values_of(&serde_json::json!({ "cookies": [] })), Ok(vec![]));
+        for odd in [
+            serde_json::json!({}),
+            serde_json::json!({ "cookies": {} }),
+            serde_json::json!({ "cookies": "none" }),
+            serde_json::json!({ "cookies": [{ "name": "sid", "value": 7, "domain": "shop.example" }] }),
+            serde_json::json!({ "cookies": [{ "name": "sid", "domain": "shop.example" }] }),
+        ] {
+            assert!(cookie_values_of(&odd).is_err(), "{odd}");
+        }
     }
 
     /// The running browsers are asked for their cookies at once, within one bound: two that answer at their door and then
