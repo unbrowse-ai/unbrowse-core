@@ -1301,6 +1301,7 @@ class _RouteInputRequired(TypedDict):
 class RouteInput(_RouteInputRequired, total=False):
     kind: Literal["text", "file"]
     optional: bool
+    supply: bool
     options: List[RouteInputOptionsItem]
 
 

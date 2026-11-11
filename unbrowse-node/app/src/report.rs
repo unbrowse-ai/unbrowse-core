@@ -925,6 +925,9 @@ fn page(u: &str, known: &Known, c: &mut Counts) -> Option<String> {
 /// A route's shape: its method, host ([`public_host`]), path template ([`public_path`]), input names, write flag and
 /// step count. Never an input's value or default, a cookie, a header or a body.
 pub fn shape(r: &store::Route, known: &Known, c: &mut Counts) -> Option<Value> {
+    // As an agent is shown the route: nothing the owner's own session gave its page, in its address or elsewhere.
+    let shown = r.shown_to_an_agent();
+    let r = &shown;
     let method = if r.socket.is_some() { "WS".to_string() } else { r.method.to_uppercase() };
     if !METHODS.contains(&method.as_str()) {
         return None;
