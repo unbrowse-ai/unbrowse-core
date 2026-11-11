@@ -594,6 +594,19 @@ fn may_have_run(unsure: bool, marks: &[String], scope: Scope, page_of: impl Fn(&
 /// What the owner and the asking agent are told when a page an agent's script ran in would be handed to the owner.
 pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab since it opened, and what it left on the page could read what the owner types there: the node hands no such page to the owner. Close this tab (close), open the page again, and ask the owner before running any script";
 
+/// What the owner and the asking agent are told when a checkout an agent's script ran in would be shown for a card.
+pub(crate) const SCRIPTED_FOR_A_CARD: &str = "an agent script ran in this tab since it opened, and it could have changed what the checkout shows the owner (its total, its items, the shop's name): the node asks the owner about a card on no such page. Close this tab (close), open the checkout again, and ask for the card before running any script";
+
+/// Refuses to show the owner `tab`'s page on `site` to approve a card when an agent's script may have run there: the
+/// owner reads the amount and the order on the page itself, since the node can't vouch for them, and a script could
+/// have redrawn them. The same check a hand-over to the owner makes ([`SCRIPTED_FOR_THE_OWNER`]), for the same page.
+pub(crate) fn unscripted_for_a_card(site: &str, tab: &str) -> Result<(), String> {
+    match script_may_have_run(site, Scope::Tab(tab)) {
+        true => Err(SCRIPTED_FOR_A_CARD.to_string()),
+        false => Ok(()),
+    }
+}
+
 /// How many pages `site`'s browser has open that no session's tab names (popups a tab opened): `None` when it can't
 /// say, or isn't running.
 fn unnamed_pages(site: &str) -> Option<usize> {
@@ -674,7 +687,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
-        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
+        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script, takes no picture and reads no field's value, attribute or markup here while it may still hold it: a script could read it, and a picture or a raw read shows it. Read the page's text or a snapshot, submit the form, or open another page first".into());
     }
     Ok(())
 }
@@ -723,9 +736,15 @@ fn unhidden_at(doubted: bool, places: &[Place], known: &dyn Fn(&str) -> bool, do
 }
 
 /// Whether a command waits while a page may hold a secret: one that runs the agent's script (it could read the
-/// field), and one that makes a picture of the page (a picture can't be said back with references).
+/// field), one that makes a picture of the page (a picture can't be said back with references), and one that reads a
+/// field's value, an attribute or the markup as they are. Those last hand back what the page holds in whatever form
+/// the page put it, and scrubbing ([`unsaid`]) knows only the forms it lists: a page that writes the value reversed,
+/// split or in an encoding of its own gets it past them. So they are refused where a secret sits, not scrubbed. The
+/// page's text and its snapshot still go, said back with references: they show what a person reads, not the fields.
 fn held_near_a_secret(args: &[String]) -> bool {
-    runs_script(args) || matches!(args.first().map(String::as_str), Some("screenshot"))
+    runs_script(args)
+        || matches!(args.first().map(String::as_str), Some("screenshot"))
+        || (args.first().map(String::as_str) == Some("get") && matches!(args.get(1).map(String::as_str), Some("value" | "html" | "attr")))
 }
 
 /// Whether the page at `now` (a document's name, or an address) in `site`'s browser may still hold a secret the node
@@ -991,6 +1010,22 @@ pub(crate) fn secrets_of(site: &str) -> Vec<(String, String)> {
     out
 }
 
+/// How many secrets the owner has typed by hand on each site this run ([`owner_typed`]): a hand-over in which the
+/// count grew was one where the owner signed in or answered a code themselves (`owner_signed_in_since`).
+static OWNER_SECRETS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// How many secrets the owner has typed by hand on `site` this run, for [`owner_signed_in_since`].
+pub fn owner_secrets_typed(site: &str) -> u64 {
+    OWNER_SECRETS.locked().iter().find(|(s, _)| s == site).map_or(0, |(_, n)| *n)
+}
+
+/// Whether the owner typed a secret by hand on `site` since [`owner_secrets_typed`] read `before`: their own sign-in
+/// (a password, a code) on the page they were handed. A hand-over where they only clicked, solved a check or looked
+/// is not one, and neither is a page an agent filled from the vault.
+pub fn owner_signed_in_since(site: &str, before: u64) -> bool {
+    owner_secrets_typed(site) > before
+}
+
 /// Something the owner typed by hand into a secret field of `site`'s page (`hands`): said as `[typed by the owner]`
 /// in everything the browser returns to an agent, and no agent script runs on that page while it may hold it.
 pub fn owner_typed(site: &str, secret: &str, page: &str) {
@@ -1001,6 +1036,13 @@ pub fn owner_typed(site: &str, secret: &str, page: &str) {
     // A password the node filled from the vault keeps its login's name.
     if filled.iter().any(|(s, p, name, _)| s == site && p == secret && name.starts_with("vault:")) {
         return;
+    }
+    {
+        let mut typed = OWNER_SECRETS.locked();
+        match typed.iter_mut().find(|(s, _)| s == site) {
+            Some((_, n)) => *n += 1,
+            None => typed.push((site.to_string(), 1)),
+        }
     }
     filled.retain(|(s, p, ..)| !(s == site && p == secret));
     filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
@@ -1582,7 +1624,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
     let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
     let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
-        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
+        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab }))
             .and_then(|said| checked_field(&said))
     });
     store::log_activity(&Activity {
@@ -3826,6 +3868,56 @@ mod tests {
         assert!(held_near_a_secret(&args(&["eval", "1"])));
         assert!(!held_near_a_secret(&args(&["snapshot", "-i"])), "a snapshot is said back with references");
         assert!(!held_near_a_secret(&args(&["click", "@e1"])));
+    }
+
+    /// A page holding a secret answers no read of a field's value, an attribute or its markup: those come back in
+    /// whatever form the page wrote the secret, which no list of forms covers. Its text and snapshot still go, said
+    /// back with references, and a page holding nothing answers every read.
+    #[test]
+    fn no_field_value_attribute_or_markup_is_read_where_a_secret_may_sit() {
+        let site = "rawread.example";
+        for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"]] {
+            assert!(held_near_a_secret(&args(read)), "{read:?}");
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "nothing held yet: {read:?}");
+        }
+        FILLED.locked().push((site.into(), "Raw-Read-Pass-19".into(), "vault:rawread.example:me".into(), "https://rawread.example/login".into()));
+        for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"]] {
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_err_and(|e| e.contains("reads no field's value")), "{read:?}");
+        }
+        for read in [&["get", "text", "body"][..], &["snapshot"], &["get", "url"], &["get", "count", "input"]] {
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "{read:?}");
+        }
+        FILLED.locked().retain(|(s, ..)| s != site);
+    }
+
+    /// A checkout page an agent's script ran in is never shown to the owner for a card: what they read there (the
+    /// total, the order) the script could have drawn. Another tab of the site, untouched, still may be.
+    #[test]
+    fn no_card_is_asked_for_on_a_page_an_agent_script_ran_in() {
+        let site = "scriptedpay.example";
+        assert!(unscripted_for_a_card(site, "1:pay").is_ok());
+        mark_scripted(site, "1:pay");
+        assert_eq!(unscripted_for_a_card(site, "1:pay"), Err(SCRIPTED_FOR_A_CARD.to_string()));
+        assert!(unscripted_for_a_card(site, "1:other").is_ok(), "another tab, no script in it");
+        SCRIPTED.locked().retain(|(s, _)| s != site);
+    }
+
+    /// Only the owner's own typing of a secret counts as their sign-in: a vault password the node filled, typed back,
+    /// or nothing typed at all, is not.
+    #[test]
+    fn only_a_secret_the_owner_typed_counts_as_their_sign_in() {
+        let site = "handsign.example";
+        let before = owner_secrets_typed(site);
+        assert!(!owner_signed_in_since(site, before), "nothing typed");
+        FILLED.locked().push((site.into(), "Vault-Pass-31".into(), "vault:handsign.example:me".into(), "https://handsign.example/login".into()));
+        owner_typed(site, "Vault-Pass-31", "https://handsign.example/login");
+        assert!(!owner_signed_in_since(site, before), "the vault's own password, filled by the node");
+        owner_typed(site, "", "https://handsign.example/login");
+        assert!(!owner_signed_in_since(site, before), "nothing");
+        owner_typed(site, "Owner-Pass-88", "https://handsign.example/login");
+        assert!(owner_signed_in_since(site, before), "the owner's own password");
+        assert!(!owner_signed_in_since("elsewhere.example", owner_secrets_typed("elsewhere.example")), "another site");
+        FILLED.locked().retain(|(s, ..)| s != site);
     }
 
     /// No vault secret goes into a tab an agent's script ran in since it opened: the script could have left a listener

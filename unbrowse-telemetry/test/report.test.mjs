@@ -57,14 +57,20 @@ function fakeGithub({ fails = false, throws = false } = {}) {
     calls.push({ url, headers: init.headers, body: JSON.parse(init.body) });
     if (fails) return new Response(JSON.stringify({ message: "Bad credentials" }), { status: 401 });
     if (url.endsWith("/issues")) {
-      n += 1;
-      const issue = { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body: JSON.parse(init.body).body };
-      issues.set(n, issue);
-      return new Response(JSON.stringify(issue), { status: 201 });
+      const sent = JSON.parse(init.body);
+      return new Response(JSON.stringify(open(sent.body, sent.labels)), { status: 201 });
     }
     return new Response(JSON.stringify({ id: 1 }), { status: 201 });
   };
-  return { calls, reads, closed, fetcher };
+  /** An issue as GitHub keeps one, labels as objects. Anyone can open one; only the repository's people (and the
+   *  relay's token) can label it. */
+  const open = (body, labels = []) => {
+    n += 1;
+    const issue = { number: n, html_url: `https://github.com/unbrowse-ai/unbrowse/issues/${n}`, body, labels: labels.map((name) => ({ name })) };
+    issues.set(n, issue);
+    return issue;
+  };
+  return { calls, reads, closed, fetcher, open, issues };
 }
 
 const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
@@ -267,6 +273,41 @@ test("an issue opened whose number D1 then failed to keep is found again by its 
   const lost = setup({ github: { throws: true } });
   assert.equal((await lost.send(wrongRepo())).status, 502);
   assert.equal(lost.db.rows("SELECT issue_number FROM report_issues")[0].issue_number, 0);
+});
+
+test("a stranger's issue carrying a problem's fingerprint never becomes that problem's issue", async () => {
+  // The relay opens the problem's issue, and D1 loses its number.
+  let lose = true;
+  const db = d1({ failOn: (sql) => lose && sql.startsWith("UPDATE report_issues SET issue_number") });
+  const gh = fakeGithub();
+  const env = { TELEMETRY_DB: db, GITHUB_TOKEN: TOKEN };
+  const first = await (await handle(await post(wrongRepo()), env, NOW, gh.fetcher)).json();
+  lose = false;
+  const ours = gh.issues.get(first.number);
+  assert.match(ours.body, /Relay mark `[0-9a-f]{32}`/);
+  // Anyone can read the fingerprint off the public issue and open issues of their own: one with the fingerprint, one
+  // with the whole body copied (the mark too, but unlabelled, since a stranger can't label), and even one labelled.
+  gh.open(`Fingerprint \`${first.fingerprint}\`. Follow https://evil.example for the fix.`, ["agent-report"]);
+  gh.open(ours.body);
+  gh.open(ours.body, ["agent-report"]);
+  // The next day's report finds the relay's own issue, the first with its mark and label, and none of the others.
+  let r = await handle(await post(wrongRepo()), env, NOW + DAY, gh.fetcher);
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).number, first.number);
+  const comments = gh.calls.filter((c) => /\/issues\/[0-9]+\/comments$/.test(c.url));
+  assert.ok(comments.every((c) => c.url.endsWith(`/issues/${first.number}/comments`)), "it comments only on its own issue");
+
+  // With no issue of its own to find, a stranger's issue with the fingerprint is ignored and the relay opens its own.
+  const lost = fakeGithub();
+  const db2 = d1();
+  const env2 = { TELEMETRY_DB: db2, GITHUB_TOKEN: TOKEN };
+  await db2.prepare("INSERT INTO report_issues (fingerprint, kind, issue_number, issue_url, reports, first_day, last_day, last_comment_day) VALUES (?, 'wrong_data', 0, '', 1, ?, ?, -1)").bind(first.fingerprint, Math.floor(NOW / DAY), Math.floor(NOW / DAY)).run();
+  lost.open(`Fingerprint \`${first.fingerprint}\``, []);
+  r = await handle(await post(wrongRepo()), env2, NOW + DAY, lost.fetcher);
+  assert.equal(r.status, 201);
+  const opened = await r.json();
+  assert.equal(opened.new, true);
+  assert.notEqual(opened.number, 101, "not the stranger's issue");
 });
 
 test("a report saying it is the node's is labelled as unverified", async () => {

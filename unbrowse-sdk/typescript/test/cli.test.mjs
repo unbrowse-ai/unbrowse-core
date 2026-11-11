@@ -4,10 +4,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir, newestApp, appVersion } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir, newestApp, appVersion, trustedApp, teamOf } from "../dist/cli.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -82,6 +83,32 @@ test("replaces an earlier skill of the same name whole", () => {
   assert.ok(existsSync(join(to, "SKILL.md")));
 });
 
+test("an install replaces only the skill an install wrote, unchanged", () => {
+  const home = mkdtempSync(join(tmpdir(), "unbrowse-home-"));
+  const to = join(home, ".claude", "skills", "unbrowse");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  const install = () => spawnSync(process.execPath, [cli, "postinstall"], { env: { ...process.env, HOME: home, npm_config_global: "true" } });
+  assert.equal(install().status, 0);
+  assert.ok(existsSync(join(to, "SKILL.md")), "nothing there: the skill goes in");
+  assert.equal(install().status, 0);
+  assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/, "its own copy, untouched: replaced");
+  // The owner's edit, or a page they added, is theirs: an install leaves it.
+  writeFileSync(join(to, "SKILL.md"), "the owner's own words");
+  const r = install();
+  assert.equal(r.status, 0, "an install never fails for it");
+  assert.match(r.stderr.toString(), /left ~\/\.claude\/skills\/unbrowse as it is/);
+  assert.equal(readFileSync(join(to, "SKILL.md"), "utf8"), "the owner's own words");
+  // One that came from elsewhere, with no record of an install's, is left too.
+  const theirs = join(mkdtempSync(join(tmpdir(), "unbrowse-home-")), ".claude");
+  mkdirSync(join(theirs, "skills", "unbrowse"), { recursive: true });
+  writeFileSync(join(theirs, "skills", "unbrowse", "SKILL.md"), "another skill");
+  spawnSync(process.execPath, [cli, "postinstall"], { env: { ...process.env, HOME: dirname(theirs), npm_config_global: "true" } });
+  assert.equal(readFileSync(join(theirs, "skills", "unbrowse", "SKILL.md"), "utf8"), "another skill");
+  // The owner's own command still replaces it.
+  assert.equal(spawnSync(process.execPath, [cli, "skill", to]).status, 0);
+  assert.match(readFileSync(join(to, "SKILL.md"), "utf8"), /^---\nname: unbrowse\n/);
+});
+
 test("a missing program is said plainly", () => {
   const r = spawnSync(process.execPath, [cli, "whoami"], { env: { ...process.env, UNBROWSE_BIN: join(tmpdir(), "nowhere") } });
   assert.equal(r.status, 127);
@@ -129,6 +156,27 @@ test("the newest app wins over the one the platform package brought", () => {
   assert.equal(newestApp([none.app, old.app]), old.app);
   assert.equal(newestApp([old.app, join(tmpdir(), "no-such", "Unbrowse.app")]), old.app);
   assert.equal(newestApp([]), undefined);
+});
+
+test("an app found elsewhere runs instead of the package's only when its signature is the package app's team", () => {
+  const plist = (v) => `<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>${v}</string></dict></plist>`;
+  const own = fakeApp(), ours = fakeApp(), planted = fakeApp(), unsigned = fakeApp();
+  writeFileSync(join(own.app, "Contents", "Info.plist"), plist("13.0.0"));
+  for (const a of [ours, planted, unsigned]) writeFileSync(join(a.app, "Contents", "Info.plist"), plist("99.0.0"));
+  const teams = new Map([[own.app, "OURTEAM"], [ours.app, "OURTEAM"], [planted.app, "OTHERTEAM"]]);
+  const team = (a) => teams.get(a);
+  // A newer app signed by the package app's team is an update the owner installed: it runs.
+  assert.equal(trustedApp(own.app, [ours.app], team), ours.app);
+  // One that says a higher version and is another team's, or unsigned, never runs in the package's app's place.
+  assert.equal(trustedApp(own.app, [planted.app, unsigned.app], team), own.app);
+  // A package app that isn't signed (a build of one's own) has no team: only it runs.
+  teams.delete(own.app);
+  assert.equal(trustedApp(own.app, [ours.app, planted.app], team), own.app);
+  // No app from the package: an installed one runs once signed, never an unsigned one.
+  assert.equal(trustedApp(undefined, [unsigned.app], team), undefined);
+  assert.equal(trustedApp(undefined, [unsigned.app, ours.app], team), ours.app);
+  // A folder with no signature has no team, wherever this runs.
+  assert.equal(teamOf(unsigned.app), undefined);
 });
 
 test("unbrowse app says plainly when there's no app to open", () => {

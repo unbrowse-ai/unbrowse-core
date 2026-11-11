@@ -1537,6 +1537,7 @@ class VaultLogin(TypedDict):
     counter: int
     created: int
     code: bool
+    derivation: int
 
 
 class _WalkArgsRequired(TypedDict):

@@ -695,6 +695,7 @@ export type VaultLogin = {
   counter: number;
   created: number;
   code: boolean;
+  derivation: number;
 };
 export type Wallet = {
   address: string;

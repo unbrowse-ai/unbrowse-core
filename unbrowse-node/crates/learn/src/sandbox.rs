@@ -1906,12 +1906,12 @@ impl Drop for RunDir {
     }
 }
 
-/// A runtime whose layers held when it was tried: its real path, and the shared libraries it loads (the macOS
-/// profile lets it read those and nothing else of the machine's own).
+/// A runtime whose layers held when it was tried: its real path, and the shared libraries it loads (the operating
+/// system's layer lets it read those and nothing else of the machine's own).
 #[derive(Clone, Debug)]
 struct Confined {
     node: std::path::PathBuf,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     libraries: Vec<std::path::PathBuf>,
 }
 
@@ -2201,9 +2201,9 @@ fn os_layer_on(platform: &str, sandbox_exec: bool) -> bool {
 }
 
 /// The shared libraries the runtime loads, as it reports them itself (no page code runs for this): a runtime a
-/// package manager installed links libraries from beside it, and the macOS profile lets it read those.
+/// package manager installed links libraries from beside it, and the operating system's layer lets it read those.
 fn libraries_of(node: &std::path::Path) -> Vec<std::path::PathBuf> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Vec::new();
     }
     let said = Command::new(node)
@@ -2262,6 +2262,10 @@ impl Confined {
         if layers != Layers::OsAlone {
             cmd.arg("--permission").arg(format!("--allow-fs-read={}", dir.path.display()));
         }
+        // The runtime's OpenSSL reads the system's configuration at start (`/etc/ssl/openssl.cnf` on Linux) and fails
+        // to start when it is refused: it is given an empty one instead, so the layer reaches no more of `/etc`.
+        #[cfg(unix)]
+        cmd.arg("--openssl-config=/dev/null");
         cmd.arg("--experimental-vm-modules")
             .arg(format!("--max-old-space-size={}", (memory_mb() / 2).max(64)))
             .env_clear()
@@ -2274,9 +2278,10 @@ impl Confined {
     }
 }
 
-/// What the Linux layer lets the runtime touch: read its own install and the system's libraries (and run them, for
-/// the runtime to start), read the run's folder and the few files a runtime reads at start, write only `/dev/null`.
-/// Nothing else of the machine, the owner's home included, is reachable.
+/// What the Linux layer lets the runtime touch: read the runtime's own file, the libraries it reports loading and the
+/// system's libraries (and run them, for the runtime to start), read the run's folder and the few files a runtime
+/// reads at start, write only `/dev/null`. Nothing else of the machine is reachable: not the folder the runtime was
+/// installed in (a runtime in `~/.local/bin` would otherwise open `~/.local` to the page), and not the owner's home.
 #[cfg(unix)]
 #[derive(Default)]
 struct OsRules {
@@ -2293,8 +2298,8 @@ fn os_rules(c: &Confined, dir: &std::path::Path) -> OsRules {
         const WRITE_FILE: u64 = 2;
         const READ_FILE: u64 = 4;
         const READ_DIR: u64 = 8;
-        let prefix = c.node.parent().and_then(|bin| bin.parent()).unwrap_or(std::path::Path::new("/")).to_path_buf();
-        let mut paths: Vec<(std::path::PathBuf, u64)> = vec![(prefix, EXECUTE | READ_FILE | READ_DIR), (dir.to_path_buf(), READ_FILE | READ_DIR)];
+        let mut paths: Vec<(std::path::PathBuf, u64)> = vec![(c.node.clone(), EXECUTE | READ_FILE), (dir.to_path_buf(), READ_FILE | READ_DIR)];
+        paths.extend(c.libraries.iter().map(|l| (l.clone(), EXECUTE | READ_FILE)));
         for lib in ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"] {
             paths.push((lib.into(), EXECUTE | READ_FILE | READ_DIR));
         }
@@ -2462,7 +2467,7 @@ fn resident_mb(pid: u32) -> Option<u64> {
         let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: sysconf reads a constant of the system.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-        Some(pages * page >> 20)
+        Some((pages * page) >> 20)
     }
     #[cfg(target_os = "macos")]
     {
@@ -3093,7 +3098,8 @@ pub(crate) fn read_global(name: &str, scripts: &Bundle, page_url: &str, cookies:
 /// given plus whatever it wrote). A door's clearance is a cookie the site issued in a response or the page wrote; the
 /// caller installs it and the site's next answer decides whether it passed.
 pub(crate) struct DoorRun {
-    #[allow(dead_code)]
+    // The node acts on the cookies; the calls are the page's own account of what it sent, which the tests read.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub calls: Vec<Signed>,
     pub cookies: Vec<(String, String)>,
 }
@@ -4306,5 +4312,31 @@ mod tests {
         p.os_alone = None;
         let refused = layers_hold(&p).expect_err("no operating-system layer, no page code");
         assert!(refused.contains("no operating-system layer"), "{refused}");
+    }
+
+    /// The Linux layer opens nothing of the owner's home but the runtime's own file and the libraries it loads: a
+    /// runtime installed under the home (`~/.local/bin/node`) doesn't open the folder it sits in, or any other, to
+    /// the page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_layer_opens_no_folder_of_the_owners_home() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let node = home.join(".local/bin/node");
+        let lib = home.join(".local/lib/libnode.so.127");
+        let c = Confined { node: node.clone(), libraries: vec![lib.clone()] };
+        let dir = RunDir::new_in(std::path::Path::new("/tmp"), "rules").expect("a run folder");
+        let rules = os_rules(&c, &dir.path);
+        let mut runtime = false;
+        for (path, access) in &rules.paths {
+            let p = std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
+            if p == node || p == lib {
+                assert_eq!(access & 8, 0, "{} is a file rule, not a folder", p.display());
+                runtime |= p == node && access & 1 == 1;
+                continue;
+            }
+            assert!(!p.starts_with(&home) && !home.starts_with(p), "{} opens the owner's home", p.display());
+        }
+        assert!(runtime, "the runtime itself may be started");
     }
 }

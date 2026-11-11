@@ -132,7 +132,7 @@
 
 **R1.36** A card is the one payment the node asks its owner about, and it asks only for what is more than expected. With no limit set on a card and a site, every payment with it asks. *(client)* (spec §103)
 
-*Informative.* The node can't see what a checkout charges, so the limit proposed in spec §103 goes by the amount the agent states.
+*Informative.* The node can't see what a checkout charges, so the limit proposed in spec §103 goes by the amount the agent states. The client today does not apply it: an amount the agent states is not evidence, so every card use asks, limit or none (SECURITY.md, Purchases).
 
 **R1.37** A node that walks a page for its owner's agent starts the walk's browser with the session it keeps for that site, unless the owner keeps signed-in calls off. A try of a page's own controls runs with no session. What the walk learns names the session and never carries it (R2.2). *(client)* (spec §104)
 

@@ -1501,7 +1501,41 @@ pub fn api_port() -> u16 {
     std::env::var("UNBROWSE_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p > 0).unwrap_or_else(|| load_settings().api_port)
 }
 
+/// The owner's yes a shell's command waits on before it writes settings (`ask_before_shell_writes`).
+pub type SettingsYes = fn(&Settings) -> Result<(), String>;
+
+static SHELL_YES: std::sync::OnceLock<SettingsYes> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static SHELL_YES_IN_TEST: std::cell::Cell<Option<SettingsYes>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set once in a process that runs one of the owner's shell commands, never in the node: every settings write that
+/// process makes goes through `yes` first, whichever command makes it. The rule is at the write, not in a list of
+/// commands, so a command added later that loosens a setting asks too.
+pub fn ask_before_shell_writes(yes: SettingsYes) {
+    let _ = SHELL_YES.set(yes);
+}
+
+/// The same for this thread of a test.
+#[cfg(test)]
+pub fn ask_before_shell_writes_in_test(yes: Option<SettingsYes>) {
+    SHELL_YES_IN_TEST.with(|y| y.set(yes));
+}
+
+fn shell_yes() -> Option<SettingsYes> {
+    #[cfg(test)]
+    if let Some(yes) = SHELL_YES_IN_TEST.with(std::cell::Cell::get) {
+        return Some(yes);
+    }
+    SHELL_YES.get().copied()
+}
+
 pub fn save_settings(s: &Settings) -> Result<(), String> {
+    if let Some(yes) = shell_yes() {
+        yes(s)?;
+    }
     let written = write_json(&settings_path(), &unbrowse_files::SETTINGS, s);
     apply_proxies();
     written

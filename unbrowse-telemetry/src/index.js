@@ -145,13 +145,32 @@ async function json(call) {
   return res.ok ? res.json().catch(() => null) : null;
 }
 
-/** The issue a fingerprint was filed under, found by its fingerprint in the body: for a claim whose issue may have
- *  been opened without its number being kept. `undefined` when GitHub couldn't be asked. */
+/** The relay's mark for a fingerprint's issue: an HMAC of the fingerprint under the relay's own GitHub token, so only
+ *  the relay can make it. The fingerprint is public (it is in every issue), and anyone can open an issue in the
+ *  repository; the mark is what says an issue is one the relay opened. 32 hex digits. */
+export async function issueMark(env, fp) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(String(env.GITHUB_TOKEN)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`unbrowse/report-issue\n${fp}`));
+  return Array.from(new Uint8Array(mac), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+/** The issue a fingerprint was filed under, for a claim whose issue may have been opened without its number being
+ *  kept: only an issue the relay opened, one carrying its mark and its label, and of those the first, since a copy of
+ *  a public issue's body comes after it. Never an issue someone else opened with the fingerprint in its body.
+ *  `undefined` when GitHub couldn't be asked. */
 async function findIssue(env, fetcher, fp) {
-  const q = encodeURIComponent(`repo:${env.REPORTS_REPO || REPO} is:issue in:body ${fp}`);
+  const mark = await issueMark(env, fp);
+  const q = encodeURIComponent(`repo:${env.REPORTS_REPO || REPO} is:issue label:agent-report in:body ${mark}`);
   const found = await json(github(env, fetcher, `/search/issues?q=${q}`, undefined, { repoPath: false }));
   if (found === undefined || found === null) return undefined;
-  const issue = (found.items || []).find((i) => Number.isSafeInteger(i.number) && String(i.body || "").includes(fp));
+  const ours = (found.items || []).filter(
+    (i) =>
+      Number.isSafeInteger(i.number) &&
+      String(i.body || "").includes(`Relay mark \`${mark}\``) &&
+      String(i.body || "").includes(`Fingerprint \`${fp}\``) &&
+      (i.labels || []).some((l) => (typeof l === "string" ? l : l && l.name) === "agent-report"),
+  );
+  const issue = ours.sort((a, b) => a.number - b.number)[0];
   return issue ? { number: issue.number, html_url: issue.html_url } : null;
 }
 
@@ -238,7 +257,8 @@ async function relay(request, env, now, fetcher) {
       if (own.count > issuesPerSigner) return { capped: true };
       const filed = await db.prepare(BUMP).bind(`issues:${day}`, day).first();
       if (filed.count > report.NEW_ISSUES_PER_DAY) return { capped: true };
-      const res = await github(env, fetcher, "/issues", { title: report.title(r), body: report.issueBody(r, fp, previous), labels: ["agent-report", r.kind] }).catch(() => undefined);
+      const body = report.issueBody(r, fp, previous, await issueMark(env, fp));
+      const res = await github(env, fetcher, "/issues", { title: report.title(r), body, labels: ["agent-report", r.kind] }).catch(() => undefined);
       if (res === undefined) return { lost: true };
       const issue = res.ok ? await res.json().catch(() => null) : null;
       if (!issue || !Number.isSafeInteger(issue.number)) return {};
