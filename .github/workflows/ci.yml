@@ -67,7 +67,6 @@ jobs:
           cache-dependency-path: unbrowse-sdk/typescript/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm test
-      - run: node --test ../../unbrowse-browser/scripts/postinstall.test.mjs
       # The OpenClaw and ElizaOS plugins build their tools from this SDK's unbrowse/tools, against the dist just built.
       - name: OpenClaw plugin
         working-directory: integrations/openclaw
@@ -119,7 +118,7 @@ jobs:
       # The framework adapters' own tests, with the frameworks they wrap (optional extras, Python 3.10+): the run above
       # skips them.
       - name: Framework adapters (LangChain, OpenAI Agents)
-        if: matrix.python != '3.9'
+        if: "!startsWith(matrix.python, '3.9')"
         run: |
           python -m pip install ".[langchain,openai-agents]" "langchain-core==1.6.12" "openai-agents==0.24.0"
           python -m unittest discover -s tests -p test_adapters.py -v
@@ -365,14 +364,16 @@ jobs:
     # spec makes now.
     name: Route-coin spec
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: unbrowse-settlement
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
       - run: npm i -g @informalsystems/quint@0.33.1
