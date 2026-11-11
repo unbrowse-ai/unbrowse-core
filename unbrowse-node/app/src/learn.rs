@@ -958,7 +958,8 @@ fn mint_walked_cookies(route: &mut Route, walked: &Trace) {
 /// Asks the route once with the walked value of every header the page's code makes, on a different call (one input
 /// sent in the request moves), and keeps that value as the session's only when the target answers. A header the site
 /// doesn't check against the call needs no producer and no page: the jar keeps the walk's value, and the route names
-/// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default, or a step
+/// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default (an optional
+/// one is left out of the call), or a step
 /// a browser is still needed for, means the call can't be made here at all and the producer stays.
 fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| call_answers(g, i);
@@ -993,7 +994,9 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
             }
         }
     }
-    if !signed || route.inputs.iter().any(|i| i.default.is_none()) {
+    // An optional input the walk never set (a filter, the next page) is simply not sent: only a value the caller
+    // must give, and the walk has none of, leaves no call to try.
+    if !signed || route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
@@ -3955,6 +3958,40 @@ mod tests {
         assert!(!out.graph.steps[0].is_page_signed(), "the route keeps the plain step");
         assert!(out.graph.scripts.is_empty());
         assert!(!out.browser_assisted);
+    }
+
+    /// An input a call needn't give (the next page's token, a filter) has no default and is left out of the call: the
+    /// trial still runs. A search whose page writes only a tracing header went to the browser on every call for it.
+    #[test]
+    fn an_optional_input_the_walk_never_set_does_not_stop_the_trial() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search?q={q}",
+            "scripts": [{ "url": "https://shop.example/app.js", "body": "headers['traceparent']=id()" }],
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200,
+                "url": "https://api.shop.example/search?q={q}&pageToken={pageToken}", "needs_browser": true,
+                "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "traceparent" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } }],
+                "fields": [
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "flask" },
+                    { "loc": { "in": "query", "key": "pageToken" }, "class": "input", "name": "pageToken", "secret": false, "default": null, "optional": true }
+                ]
+            }]
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        assert!(route.inputs.iter().any(|i| i.name == "pageToken" && i.optional && i.default.is_none()), "{:?}", route.inputs);
+        let mut asked: Option<HashMap<String, String>> = None;
+        let mut answers = |_g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            asked = Some(i.clone());
+            true
+        };
+        let out = mint_trial(route, &Trace { exchanges: vec![], inputs: vec![] }, &mut answers);
+        let asked = asked.expect("the plain trial ran");
+        assert!(!asked.contains_key("pageToken"), "nothing is sent for it: {asked:?}");
+        assert_eq!(out.plain_trial, Some(true));
+        assert!(!out.graph.steps[0].is_page_signed() && out.graph.scripts.is_empty());
     }
 
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
