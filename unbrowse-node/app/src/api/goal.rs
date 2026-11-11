@@ -632,7 +632,7 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
 pub(super) fn page_values(url: &str) -> Vec<String> {
     let Ok(u) = url::Url::parse(url) else { return Vec::new() };
     let said = |v: &str| v.chars().count() >= 3 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
-    let mut out: Vec<String> = u.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| said(v)).collect();
+    let mut out: Vec<String> = unbrowse_learn::trace::asked_pairs(&u).into_iter().map(|(_, v)| v).filter(|v| said(v)).collect();
     let site = u.host_str().unwrap_or_default().to_lowercase();
     for p in u.path_segments().into_iter().flatten() {
         let p = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
@@ -988,7 +988,7 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
     if mine.len() != segments.len() || mine == segments {
         return HashMap::new();
     }
-    let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let asked_by_query: Vec<String> = unbrowse_learn::trace::asked_pairs(&root).into_iter().map(|(k, _)| k).collect();
     let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| unbrowse_learn::slots::piece_holds(v, d))).collect::<Vec<_>>();
     let mut read: HashMap<String, String> = HashMap::new();
     for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
@@ -1073,7 +1073,7 @@ pub(super) fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String
 }
 
 pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
-    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
+    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| unbrowse_learn::trace::asked_pairs(&u).iter().any(|(_, v)| !v.is_empty()));
     !has_query_value || !route.inputs.is_empty()
 }
 
