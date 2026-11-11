@@ -7143,9 +7143,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
                 )
             })?
             .to_string();
-        if super::agent_world::runs_script_address(&href) {
-            return Err("the link's address runs a script in the page's own world, which no command opens: nothing was done".to_string());
-        }
+        super::agent_world::no_script_target(&mgr.client, &effective_session_id, &object_id, false).await?;
 
         let domain_filter = state.domain_filter.read().await.clone();
         let has_proxy_creds = state.proxy_credentials.read().await.is_some();

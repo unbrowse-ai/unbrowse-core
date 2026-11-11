@@ -7302,7 +7302,13 @@ fn session_route(_method: &str, path: &str) -> (u16, String, String) {
         document.title = document.cookie.indexOf('ScriptReadableSession77') >= 0 ? 'sees its cookie' : 'blind';\
         </script><p id=p>app</p><a id=js href=\"javascript:document.title='ran'\">run</a>\
         <a id=noop href=\"javascript:void(0)\" onclick=\"document.title='noop clicked'\">noop</a>\
-        <form id=f action=\"javascript:document.title='submitted'\"><input id=q name=q><button id=go>go</button></form>"
+        <form id=f action=\"javascript:document.title='submitted'\"><input id=q name=q><button id=go>go</button></form>\
+        <form id=f2 action=\"/ok\"><input type=submit id=s formaction=\"javascript:document.title='label'\"></form><label id=l for=s>by label</label>\
+        <label id=l2><span id=inl>inside a label</span><input type=image form=f2 formaction=\"javascript:document.title='nested'\"></label>\
+        <form id=f3 action=\"javascript:document.title='form attribute'\"></form><button id=b3 form=f3>owned from outside</button>\
+        <form id=f4 action=\"/ok\"><input id=q4 name=q4><button formaction=\"javascript:document.title='implicit'\">default</button></form>\
+        <img id=m usemap=\"#mp\" width=10 height=10 src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"><map name=mp><area href=\"javascript:document.title='map'\" shape=rect coords=\"0,0,10,10\"></map>\
+        <details><summary id=sm>more</summary>details</details>"
         .to_string();
     match path {
         "/" => (200, "Set-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\nSet-Cookie: pref=ScriptReadableSession77; Path=/\r\n".into(), page),
@@ -7356,6 +7362,18 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         "document.getElementById('js').dispatchEvent(new MouseEvent('click', { bubbles: true }))",
         "document.getElementById('f').requestSubmit()",
         "document.getElementById('f').submit()",
+        // Activation the platform forwards: a label to its control, a span inside a label, a control to the form its
+        // `form` attribute names from outside, an image to its map's areas, Enter in a field to its form's default button.
+        "document.getElementById('l').click()",
+        "document.getElementById('l').dispatchEvent(new MouseEvent('click', { bubbles: true }))",
+        "document.getElementById('inl').click()",
+        "document.getElementById('b3').click()",
+        "document.getElementById('m').click()",
+        "document.getElementById('q4').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))",
+        "document.getElementById('f4').requestSubmit()",
+        // A pattern's own replace, swapped by the script, reaches nothing the world reads an address with.
+        "(() => { RegExp.prototype[Symbol.replace] = () => 'https://ok.example/'; String.prototype.replace = () => 'https://ok.example/'; document.createElement('a').href = 'javascript:document.title=1'; })()",
+        "(() => { Array.prototype.shift = () => undefined; Array.prototype.indexOf = () => 0; document.getElementById('l').click(); })()",
         "typeof navigation",
     ] {
         let resp = execute_command(&json!({ "id": "a", "action": "evaluate", "script": script }), &mut state).await;
@@ -7372,6 +7390,14 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         (json!({ "id": "c4", "action": "focus", "selector": "#js" }), false),
         (json!({ "id": "c5", "action": "press", "key": "Enter" }), true),
         (json!({ "id": "c6", "action": "click", "selector": "#noop" }), false),
+        (json!({ "id": "c7", "action": "click", "selector": "#l" }), true),
+        (json!({ "id": "c8", "action": "click", "selector": "#inl" }), true),
+        (json!({ "id": "c9", "action": "click", "selector": "#b3" }), true),
+        (json!({ "id": "c10", "action": "click", "selector": "#m" }), true),
+        (json!({ "id": "c11", "action": "type", "selector": "#q4", "text": "x\n" }), true),
+        (json!({ "id": "c12", "action": "focus", "selector": "#q4" }), false),
+        (json!({ "id": "c13", "action": "press", "key": "Enter" }), true),
+        (json!({ "id": "c14", "action": "click", "selector": "#sm" }), false),
     ] {
         let resp = execute_command(&command, &mut state).await;
         assert_eq!(resp.to_string().contains("script address"), refused, "{command}: {resp}");
