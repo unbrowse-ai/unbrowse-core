@@ -865,7 +865,7 @@ fn a_full_batch_goes_whatever_it_pays() {
 #[test]
 fn a_short_balance_sends_a_smaller_batch() {
     let two = |_: usize| 2;
-    let pays_for = |lines: usize| U256::from(ARC_PRICE) * U256::from(2u64) * U256::from(CLAIM_GAS.of(lines, 2));
+    let pays_for = |lines: usize| U256::from(ARC_PRICE) * U256::from(2u64) * U256::from(CLAIM_GAS.limit(lines, 2));
     assert_eq!(claim_fits(pays_for(CLAIM_BATCH) * U256::from(5u64), ARC_PRICE, two), CLAIM_BATCH, "never past a full batch");
     assert_eq!(claim_fits(pays_for(7), ARC_PRICE, two), 7);
     assert_eq!(claim_fits(pays_for(7) - U256::from(1u64), ARC_PRICE, two), 6);
@@ -1060,10 +1060,10 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     assert_eq!(paid, U256::from(500_000u64), "the fee's units, exactly");
     assert_eq!(wallet(&chain, &keys).await.unwrap().deposit, 999.5);
 
-    // Gas for a claim of three lines, not of all ten waiting: the node sends batches no bigger than its gas pays
-    // for, sized again from what is left after each, rather than one it can't pay for or none.
+    // Gas to send a claim of three lines, not of all ten waiting: the node sends batches no bigger than its gas
+    // covers, sized again from what is left after each, rather than one it can't pay for or none.
     let price = probe.get_gas_price().await.unwrap();
-    let few = U256::from(price) * U256::from(2u64) * U256::from(CLAIM_GAS.of(3, 1));
+    let few = U256::from(price) * U256::from(2u64) * U256::from(CLAIM_GAS.limit(3, 1));
     let _: serde_json::Value = probe.raw_request("anvil_setBalance".into(), (owner, few)).await.unwrap();
     for _ in 0..10 {
         add_receipt(0, epoch, "route-a", 0.5, true, 0.0, 10.0, 1_000.0).unwrap();
@@ -1073,10 +1073,11 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("smaller batches are claimed");
     let (paid_lines, txs) = (10 - open(), (probe.get_transaction_count(owner).await.unwrap() - sent) as usize);
     assert!(paid_lines > 0, "the gas pays for some");
-    // Gas for three lines pays at most three, in batches of at most three: the node never sends a batch its gas can't
-    // finish. (Fees are priced as the write is signed, so the batch spends about what it was sized for, and what is left
-    // after it pays no second one.)
-    assert!(paid_lines <= 3 && txs >= paid_lines.div_ceil(3), "no batch carried more than the gas paid for: {paid_lines} lines in {txs} claims");
+    // A balance that covers a three-line claim's sending limit sends batches of at most three: the node never sends a
+    // batch whose limit its balance can't cover. The limit is far above what a claim uses (Settlement wants a coin
+    // leg's gas in hand before it starts one, `LEG_RESERVE`), so what a batch leaves can cover a smaller one after it;
+    // it never covers all ten.
+    assert!(paid_lines < 10 && txs >= paid_lines.div_ceil(3), "no batch carried more than the balance covered: {paid_lines} lines in {txs} claims");
     let paid = d.usdc_f(s.claimedOf(owner, agent_signer(&keys, 0).unwrap().address(), epoch).call().await.unwrap());
     assert!((paid - 0.5 * (1 + paid_lines) as f64).abs() < 1e-9, "what was claimed was paid: {paid}");
     // With gas for no line, the owner is told where to get it and nothing is sent.
@@ -1131,7 +1132,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     let d2 = on_pool.deployment.unwrap();
     assert_eq!((d2.usdc, d2.usdc_decimals, d2.unb, d2.pool), (d.usdc, 6, d.unb, d.pool), "the pool's own pair");
     assert_ne!(d2.settlement, d.settlement);
-    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 7, "only the domain proofs, the five coin contracts' nonces and Settlement were sent");
+    assert_eq!(probe.get_transaction_count(owner).await.unwrap(), sent + 6, "only the domain proofs, the four coin contracts and Settlement were sent");
     assert_eq!(on_pool.existing, named.existing, "the file keeps what it named");
 
     // An RPC that answers as another chain is never taken for the network.
