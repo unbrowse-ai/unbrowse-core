@@ -119,6 +119,7 @@ so nothing showed until someone timed a call or read an answer.
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
+  | Is this step a value of the caller's? | `Action::gives_a_value` (text typed, an option selected, a radio or box chosen by a click) |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
 
   Before parsing a body, reading a query or building a transport by hand, look
