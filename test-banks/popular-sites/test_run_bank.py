@@ -260,9 +260,55 @@ class EvidenceTests(unittest.TestCase):
         read = read_answer({"response": {"body": {"hits": {"hits": [{"fields": {"title": "Jazz at noon"}}, {"fields": {"title": "Jazz age"}}]}}}})
         self.assertEqual((read["kind"], read["lines"]), ("records", ["Jazz at noon", "Jazz age"]))
 
+    def test_a_record_wrapped_in_a_list_of_its_own_is_named_by_what_it_wraps(self):
+        games = lambda word: {"searchResults": [{"contents": [{"universeId": 100 + n, "name": f"{word} game {n}"}], "topicId": "Invalid"} for n in range(6)]}
+        read = read_answer(games("Tycoon"))
+        self.assertEqual((read["count"], read["lines"][:2]), (6, ["Tycoon game 0", "Tycoon game 1"]))
+        answers = {"first": ("tycoon", read), "other": ("obby", read_answer(games("Obby")))}
+        self.assertEqual(judge_check("first", "tycoon", read, compare(answers)["first"], True), ("pass", None))
+
+    def test_a_list_every_record_holds_one_of_is_its_part_and_the_record_says_it(self):
+        tags = lambda *names: [{"name": n, "search_term": n.lower()} for n in names]
+        filler = ("Aqua", "Blue", "Calm", "Coast", "Deep", "Flow", "Wide")
+        photos = [{"attributes": {"title": f"Waves in motion {n}", "tags": tags(*filler[: 4 + n % 3], "Ocean")}} for n in range(4)]
+        read = read_answer({"data": photos})
+        self.assertEqual(read["count"], 4, "the photos, not one photo's longer list of tags")
+        self.assertTrue(all(mentions(line, "ocean") for line in read["lines"]), "a photo tagged with the value is a photo of it")
+        self.assertTrue(read["lines"][0].startswith("Waves in motion 0"), "its own name first")
+
+    def test_a_list_that_holds_most_of_what_its_like_hold_stands_on_its_own(self):
+        products = [{"title": f"Steel kettle {n}"} for n in range(20)]
+        zones = [{"name": "Results", "items": products}, {"name": "Sponsored", "items": [{"title": "Glass teapot"}]}, {"name": "Related", "items": []}]
+        self.assertEqual(read_answer({"zones": zones})["count"], 20)
+
     def test_a_door_needs_its_words(self):
         self.assertIsNone(door_in("How to fix a kettle"))
         self.assertEqual(door_in("Please log in to see this"), ("requires_account", "login_wall"))
+
+
+class KeptWalkTests(unittest.TestCase):
+    """A run's walks, kept as cases the learner reads again with no site asked."""
+
+    def test_a_walk_is_kept_with_the_page_and_the_goal_it_was_walked_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            (walks / "learn_bb22.jsonl").write_text("")
+            log = [
+                'eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/search?q=lamps","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"bb22","url":"https://www.shop.test/search?q=kettles","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"cc33","url":"https://gone.test/","goal":"read it","agent":"bank"}',
+                'eye {"kind":"picked","walk":"aa11","index":4}',
+                "browser proxy: something else",
+            ]
+            kept = run_bank.keep_walks(log, walks, corpus)
+            self.assertEqual(kept, ["shop.test--aa11"], "a walk that recorded nothing, or left no capture, is no case")
+            case = json.loads((corpus / "shop.test--aa11" / "case.json").read_text())
+            self.assertEqual((case["url"], case["goal"]), ("https://www.shop.test/search?q=lamps", "search the shop"))
+            self.assertTrue((corpus / "shop.test--aa11" / "learn_aa11.jsonl").is_file())
+            self.assertFalse((walks / "learn_aa11.jsonl").exists(), "moved, not copied: a capture is large")
+            self.assertEqual(corpus.stat().st_mode & 0o077, 0, "a capture holds a session: the corpus is its owner's alone")
 
 
 class RunTests(unittest.TestCase):
