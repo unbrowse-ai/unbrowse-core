@@ -7,6 +7,7 @@ log (for a systemd user service, `journalctl --user -u <unit>`). The window logs
 
 - [The window or an agent says "the owner's token only"](#the-window-or-an-agent-says-the-owners-token-only)
 - ["this needs the node's browser" (`browser_missing`)](#this-needs-the-nodes-browser-browser_missing)
+- ["<site>'s browser was busy for 90 s with ..."](#sites-browser-was-busy-for-90-s-with-)
 - [The node logs "port 7788: Address already in use"](#the-node-logs-port-7788-address-already-in-use)
 - ["the stored root key is unreadable"](#the-stored-root-key-is-unreadable)
 - [The window crashes when importing passwords (Linux)](#the-window-crashes-when-importing-passwords-linux)
@@ -52,6 +53,19 @@ The goal needs a browser (to learn a page, or to drive one) and the node has non
 Everything else works without it. Run `unbrowse browser install` on the node's machine, or `unbrowse browser fetch on`
 to let the node fetch it the first time a goal needs it; `unbrowse browser status` says what it lacks. `browser:
 installing` means it is fetching it now: try again in a minute. See [guides/the-browser.md](guides/the-browser.md).
+
+## "<site>'s browser was busy for 90 s with ..."
+
+**Why.** A site's browser runs one command at a time, and a command waits up to 90 s for its turn. The message names
+what held it and for how long: an agent's command (`open` for agent 0), the node healing a route, or a browser waiting
+for the node's own walk of a page to give the site's profile back. The node's log has a line for every refusal and
+every turn held 60 s or more (`browser: ... held <site>'s browser for N s`).
+
+**Fix.** Wait for the holder the message names to end, then try again. Before this was fixed (issue #545), a browser
+command waited for the browser program's output pipes to close rather than for the program to exit. On Windows the
+browser's daemon can inherit those pipes, so the first command that started a site's browser (a `do` opening a page that
+needs hands, or `unb browse open`) could hold the site's browser until the daemon exited. A browser command now ends
+when the program does, and is stopped after 180 s plus any time it asked for itself.
 
 ## The node logs "port 7788: Address already in use"
 
