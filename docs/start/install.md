@@ -34,7 +34,9 @@ npm still serves an older `unbrowse` today; until the current releases reach it,
 
 `unbrowse where` prints where the command found the programs: `UNBROWSE_BIN`, else inside `Unbrowse.app` (the
 package's, `/Applications` or `~/Applications`), else the platform package's `bin`, else "on PATH" (`cli.ts` `binDir`,
-`cli.py` `bin_dir`). `UNBROWSE_APP` names an app bundle to use.
+`cli.py` `bin_dir`). `UNBROWSE_APP` names an app bundle to use; `cli.ts` runs it only when its signature names the
+vendor's team, and `UNBROWSE_UNCHECKED_APP=<absolute path>` runs a build of one's own with signature checks off,
+warning on every run.
 
 `unbrowse skill [dir]` copies the skill the package carries into `dir`, by default `~/.claude/skills/unbrowse`,
 replacing what was there ([the-skill.md](../reference/the-skill.md)).

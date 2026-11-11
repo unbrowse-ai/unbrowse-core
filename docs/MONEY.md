@@ -476,7 +476,9 @@ Arc's gas. Nobody is sent USDC to spend.
   from one of them. Nothing lands, nothing is let go and no gas is given back without both; a write whose fate can't be
   proven stays kept until a proof comes or the owner lets it go in their own dialog. Every answer a proof reads is
   bounded in size before it is decoded.
-  - **A second RPC (`check_rpc`).** With one named, the chain ID, every finalized head the node takes, every proven
+  - **A second RPC (`check_rpc`).** Here and below a *witness* is this second RPC standing behind a read, and a
+    *witnessed* reading is one it answered alike at the same head; it has nothing to do with domains, which are proven
+    by DNSSEC alone. With one named, the chain ID, every finalized head the node takes, every proven
     block's hash, and the balances and allowances its writes are judged by are read there too, and any disagreement
     stops every write until the node restarts. A write is signed only once the node has followed the chain to its
     finalized head on that very call with the second RPC standing behind it: a second RPC behind, or not answering,
