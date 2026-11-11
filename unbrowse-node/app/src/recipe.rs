@@ -388,6 +388,18 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // browser held it (a search term, a code, a token a sign-in handed the page). Read from the owner's own address,
     // never from anything the site answered, none of it leaves with a shared route: no default, and nowhere else.
     let withheld = fragment_only(&route.root);
+    // A value the page may have made from what the fragment held (two of its values joined, one wrapped) can't be found
+    // by its text: a constant the walk shows no source for but the page's own code isn't shared on such a route, and a
+    // route never read for them isn't either (`learn::page_made`).
+    if !withheld.is_empty() {
+        match &route.page_made {
+            None => return Err(refuse("its page's address carried values in its fragment, and the route was learned before what its page made from them was read: walk the page again")),
+            Some(made) if !made.is_empty() => {
+                return Err(refuse(format!("{} sends a value the walk shows no source for but the page's own code, on a page whose address carried values in its fragment: what the fragment held never leaves this node", made[0])))
+            }
+            Some(_) => {}
+        }
+    }
     let fragment_input = |name: &str, default: Option<&String>| withheld.iter().any(|(k, v)| k == name || default.is_some_and(|d| d == v));
     let templates: HashMap<usize, String> = route.graph.steps.iter().map(|s| (s.exchange, s.url.clone())).collect();
     // Every concrete value taken out, so nothing of it can be left anywhere else in the body.

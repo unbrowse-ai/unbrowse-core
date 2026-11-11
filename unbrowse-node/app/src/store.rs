@@ -378,6 +378,13 @@ pub struct Route {
     /// (`learn::hears`): the pick is the learner's proposal, and this is the site's word on it.
     #[serde(default, skip_serializing_if = "Heard::is_unasked")]
     pub heard: Heard,
+    /// For a route whose walked address carried values only in its fragment: the constants it sends that the walk
+    /// shows no source for other than the page's own code (`learn::page_made`), by where each goes. None when no such
+    /// reading was made (a route with no fragment-only values, or one learned before it was). This node's own record:
+    /// a route with any, or one never read, isn't listed (`recipe::compile_with`), since the page may have made them
+    /// from what the fragment held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_made: Option<Vec<String>>,
     pub graph: Graph,
 }
 
@@ -612,6 +619,7 @@ impl Route {
             fields: Vec::new(),
             judged: Judged::default(),
             heard: Heard::default(),
+            page_made: None,
             graph,
         })
     }

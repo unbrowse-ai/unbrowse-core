@@ -2605,7 +2605,7 @@ fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
 
 /// A header a browser never lets a page's script set (Fetch §2.2.2, forbidden request-header names): the transport,
 /// the cookie jar and the browser fill them, and the page's word on them is not taken.
-fn forbidden_header(name: &str) -> bool {
+pub fn forbidden_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("proxy-")
         || n.starts_with("sec-")
