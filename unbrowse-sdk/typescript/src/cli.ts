@@ -80,16 +80,44 @@ export function newestApp(places: string[]): string | undefined {
 }
 
 /**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one the platform package brings and those
- * installed in Applications. `undefined` when there is none.
+ * The Team ID `app` is signed by, once its whole signature checks (`codesign --verify --deep --strict`): `undefined`
+ * for an app unsigned, signed ad hoc, or whose signature doesn't check, and off a Mac. The system's own codesign.
+ */
+export function teamOf(app: string): string | undefined {
+  if (process.platform !== "darwin") return undefined;
+  if (spawnSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { stdio: "ignore" }).status !== 0) return undefined;
+  const said = spawnSync("/usr/bin/codesign", ["-dv", app], { encoding: "utf8" }).stderr ?? "";
+  const team = said.match(/^TeamIdentifier=(\S+)$/m)?.[1];
+  return team && team !== "not" ? team : undefined;
+}
+
+/**
+ * The app to run, of the one the platform package brought (`own`: trusted as the package is) and those installed
+ * elsewhere: the newest of `own` and each installed one whose signature checks and is `own`'s team's. One that isn't
+ * (unsigned, another team's, a signature that doesn't check) never runs in its place, whatever version it says: a
+ * folder like ~/Applications is any of this user's programs' to write. With no app from the package there is no team
+ * to hold them to, and an installed one runs once its signature checks under some team.
+ */
+export function trustedApp(own: string | undefined, installed: string[], team: (app: string) => string | undefined = teamOf): string | undefined {
+  const ownTeam = own === undefined ? undefined : team(own);
+  const signed = newestApp(installed) === undefined ? [] : installed.filter((a) => {
+    const t = team(a);
+    return t !== undefined && (own === undefined || t === ownTeam);
+  });
+  return newestApp([...(own === undefined ? [] : [own]), ...signed]);
+}
+
+/**
+ * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, or a newer one installed in
+ * Applications signed by the same team (`trustedApp`). `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
   const env = process.env.UNBROWSE_APP;
   if (!env && process.platform !== "darwin") return undefined;
   if (env) return newestApp([env]);
   const pkg = platformDir();
-  const places = [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
-  return newestApp(places.filter((a): a is string => !!a));
+  const own = pkg === undefined ? undefined : newestApp([join(pkg, "Unbrowse.app")]);
+  return trustedApp(own, ["/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")]);
 }
 
 /**
