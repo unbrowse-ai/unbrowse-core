@@ -360,6 +360,9 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
     let (named, args2, session2, label) = (site.trim().to_string(), args.to_vec(), session.to_string(), card.label.clone());
     let asked = tokio::task::spawn_blocking(move || -> Result<Option<Checkout>, String> {
         let browser = crate::browse::site(&args2, Some(named.as_str()).filter(|s| !s.is_empty()), &session2)?;
+        // The owner reads the amount and the order on this page: one an agent's script ran in is never shown to them,
+        // nor held, nor measured.
+        crate::browse::unscripted_for_a_card(&browser, &crate::browse::tab_of(&session2))?;
         let (on, page, measured) = crate::browse::checkout_of(&browser, &session2)?;
         // From the moment the owner is asked about a card for this site, the site and every host its checkout names
         // are held (`payhold`): nothing an agent sets off reaches them until the owner says the checkout is finished
@@ -478,6 +481,9 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         Some(note) => format!("{why}. {note} Done says the checkout is finished and gives the site back to the agent; Can't do it keeps it held until you dismiss it."),
         None => why,
     };
+    // What the owner had typed by hand on the site before the hand-over: a passkey is kept after it only if they typed
+    // a secret during it, their own sign-in.
+    let typed_before = crate::browse::owner_secrets_typed(&on);
     let answer = crate::hands::ask_alone(&on, Some(&tab), &why, &a.name, wait, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
@@ -490,8 +496,11 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // This is the one place an enrolment arms itself, because it is the one sign-in that is the owner's own act. A
     // vault login an *agent* filled arms nothing (`passkey::signed_in`): a passkey signs in as the owner with no
     // password and no second factor, so an agent that could make one would hold a credential stronger than its key.
+    // And a Done is a sign-in only when the owner typed a secret during the hand-over (a password, a code): an agent
+    // can ask the owner for anything (a click, a check to solve), and the page it gets back must not keep the next
+    // passkey the agent has the site make.
     if answer == crate::hands::Answer::Done {
-        if let Ok(keys) = node.key() {
+        if let (true, Ok(keys)) = (crate::browse::owner_signed_in_since(&on, typed_before), node.key()) {
             crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
         }
         // The owner's own "done" on a held checkout's hand-off says it is finished: the one release besides their

@@ -187,9 +187,12 @@ pub(super) fn network_route_json(r: &network::NetworkRoute, ranking: &Ranking) -
     route
 }
 
-/// A lister's words, as an agent is shown them: on one line, without control characters, at most `max` characters.
+/// A lister's words, as an agent is shown them: on one line, without control characters or characters that read
+/// unseen, at most `max` characters.
 pub(super) fn listed_text(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    // A control character is a break between words; a character that reads unseen (a bidirectional override, a
+    // zero-width mark, a tag character) is taken out, so what the agent reads is the text in the order it is stored.
+    let flat: String = s.chars().filter(|c| !crate::recipe::reads_unseen(*c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     match words.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", &words[..at]),

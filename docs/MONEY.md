@@ -382,7 +382,7 @@ it enlisted with, and the draw weighs it by that pledge:
 
 | Who | Puts in | Gets back or loses |
 |---|---|---|
-| The requester (anyone, usually the site's owner) | the request deposit, USDC | bound: the deposit less one fee for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned (the burn buffer); too few witnesses to draw: all of it back; the seed block's hash gone before anyone drew: burned; a DNSSEC proof first: back less the fees |
+| The requester (anyone, usually the site's owner) | the request deposit, USDC | bound: the deposit less one fee for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned (the burn buffer); too few witnesses to draw: all of it back; the seed block's hash gone before the first draw call: burned (a draw over several calls keeps the seed its first call read); a DNSSEC proof first: back less the fees |
 | Each of the 5 witnesses | an answer deposit per answer, 10% of its pledge, from its own UNB, held by `Domains`; its own stake must count to its pledge to be drawn and to commit, and is never touched | one fee in USDC per answer, whatever it said; an answer on the losing side of the round (3 of 5 the other way, a "no file" answer included) loses `domain.minority_loss` of its deposit, a witness that committed and never revealed loses the same, and one that never committed is paid nothing and taken off the list. Answer deposits come back at the settle, except those of the witnesses who named a bound wallet, which come back once the binding seasons (90 epochs, `release`) |
 | A challenger | the largest answer deposit the first witnesses still hold, in UNB, and five witness fees in USDC, any time before the binding seasons | overturned (3 of 5 fresh witnesses don't name the wallet): its UNB deposit back, plus 25% of the answer deposits the first witnesses lose; the other 75% is burned. Stands: the UNB deposit goes in equal parts to the first witnesses whose answer deposits are still held. Either way the fees its witnesses didn't take come back |
 | The bound wallet | nothing | the site shares claimed after its binding: those of the 14-epoch wait once it has passed with no re-check open (`releaseEscrow`), later ones as they are claimed. A re-check that overturns the binding later leaves what was paid paid; later shares follow the new result. Never the backlog, the escrow that accrued before its binding, which waits for a DNSSEC proof and is then released 14 epochs after it |
@@ -462,8 +462,10 @@ Arc's gas. Nobody is sent USDC to spend.
 **What the node signs, and what bounds it** (security re-audit, 10 November 2026):
 
 - **Allowances.** A token allowance goes only to one of the deployment's own contracts that pull tokens (Settlement,
-  its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
-  (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
+  its domain proofs, its bounties), at the addresses the network file names, once Settlement on the chain names the
+  same ones and the deployment check has verified their code (`chain::network::named_by_file`, `conform::check`). An
+  RPC's word alone never chooses one: a file that names a contract Settlement doesn't is refused whole, and a
+  contract the file doesn't name isn't used. It is for exactly what the one write pulls (a stake, a
   bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
   pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
   Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
@@ -472,7 +474,11 @@ Arc's gas. Nobody is sent USDC to spend.
   domain witness keeps one answer deposit allowed while it is on the list, and none off it.
 - **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
   never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more
-  than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. On a live network every write takes its most cost
+  than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. The tip is paid to the chain whatever the block's
+  base fee, so an RPC that says the base fee is low and suggests a large tip could make every write pay up to the cap:
+  with a second RPC named, the base fee and tip are each the lower of what the two say (`rpc::agreed_fee`), so one RPC
+  alone never raises what a write pays. With one RPC, what remains is that RPC's word, held to the cap and the day's
+  budget below: name a second RPC (`check_rpc`) to close it. On a live network every write takes its most cost
   out of `gas_budget_usdc_per_day` (default 5 USDC) before it is signed, brought down to what it cost once its receipt
   is in (`<chain>/gas-spent.json`); a write past the day's budget waits for the next day. A watchtower spends at most
   `TOWER_GAS_PER_PAYER_USDC` (0.05) an epoch claiming any one payer's lines by itself, by the signed most of every write the claim makes (its gas limit at the most fee a unit it is signed at), taken before each is signed; the payer's whole allowance is set aside on disk before the claim and only what its writes took is counted after, so a restart never gives a payer a fresh one.
@@ -522,7 +528,13 @@ Arc's gas. Nobody is sent USDC to spend.
     reply held back can't stretch it. Right before it reserves and serves, a release reads the finalized height again
     in one call (the second RPC's own, or the node's RPC's with none named) and refuses a voucher whose window has
     closed at it (`network::still_open_now`): a reply held back across an epoch boundary can't have the release's
-    earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1).
+    earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1). That check is the last thing a release
+    awaits: every other read it makes (the payer's free-failure count included) comes before it, and from it to the
+    bytes going out only local work runs, the reservation and the activity line, so no reply held back can carry a
+    release past the voucher's closing epoch once it was judged open (R12-CHAIN-1). The other places a voucher or line
+    is taken against its window serve nothing after it: a line sent back for a body already served (`accept_receipt`)
+    and a tower's hand-over (`watchtower::hold`) end in local books, where a line past its window is only a line no
+    claim pays, let go by the witnessed epoch like any other.
   - **Which head, when the two differ.** The second's own head may be up to `HEAD_SKEW` blocks from the one both
     stand behind. Where a stale head would help an attacker, the more advanced of the two is taken (`Head::latest`):
     the epoch an expiry is judged by is the later of the contract's epoch at the agreed head and the epoch at the
@@ -767,6 +779,28 @@ Found while measuring.
   and R8.26 and R8.28 say otherwise. So a contributor should raise its fee only with notice, and a poster waiting on a
   named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
   (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
+
+- **A wallet the chain can't link to an entry's contributor is another identity** (accepted; external audit
+  a0ed3f4c, NEW items and N11). The contracts tell one party from another only by the agent keys that signed for a
+  payer (`LeanSettlement.controllerOf`). So:
+  - A contributor that pays its own entry through such a wallet has those lines counted as the route's paid use
+    (R6.38): it fades the early weight of earned stake staked on the route later, and stakes the contributor's
+    withheld half early. It costs the line's platform, site and burn shares and the holders' part, each time. Paid by
+    the contributor itself or a key linked to it, a line adds no paid use (`RouteStakes.line`,
+    `test_a_self_paid_line_adds_no_paid_use_and_stakes_at_par`).
+  - A bounty posted from such a wallet and won by the builder stakes the builder's part at par, never early
+    (`LeanSettlement.bounty`, `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`): a self-dealt bounty
+    buys no weight above its UNB, and costs the burn and platform shares.
+  - A break report on an entry that really is broken can be voided by its contributor through such a wallet: the void
+    needs a passed counting line on the entry that was claimed (a paid call), and burns of the voider's own UNB as much
+    as it burns of the reporter's risk (`Breaks.voidBreak`, `VOID_MATCH_BPS`). A report holds 1% of the reporter's
+    exit stake from filing, so holding an entry's one report slot with a false report costs that if anyone voids it.
+- **On public evidence the first commitment takes the reporter's share.** Two conflicting signed listings may be seen
+  by anyone who receives them. Whoever commits to them first (`FraudCourt.commit`) takes the reporter's 25% when it
+  reveals; a copy of a reveal, or a commitment made after the case opened, takes nothing
+  (`test_fraud_theFirstValidCommitmentWinsTheShare`, `test_fraud_a_commitment_made_after_the_case_opened_takes_no_share`).
+  A fraudster that commits to its own evidence before publishing it still loses its whole bond and gets the 25%
+  back as reporter: it loses 75%, and its backers lose at most that much in all (`BACKING_CAP_BPS`).
 
 ---
 

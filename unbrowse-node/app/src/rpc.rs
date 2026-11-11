@@ -1116,12 +1116,35 @@ pub fn held_to_cap(gas: u64, fee: u128, tip: u128, cap: u128) -> Result<Priced, 
     Ok(Priced { gas, max_fee, tip: tip.min(max_fee) })
 }
 
-/// `price` for a write of `gas` on the chain `p` reaches now: the base fee of its latest block and the tip it suggests,
-/// held to the owner's cap.
-pub async fn priced<P: Provider>(p: &P, gas: u64) -> Result<Priced, String> {
+/// The base fee and tip a write is priced at, from what the node's RPC says (`first`) and, when the owner named one,
+/// what the second RPC says: the lower of each. The tip is paid to the chain whatever the block's base fee turns out
+/// to be, so an RPC that says the base fee is low and suggests a large tip would have every write pay up to the owner's
+/// cap; with a second RPC named, one RPC alone never raises what a write pays. With none, it is the one RPC's word,
+/// held to the cap (`price`).
+pub fn agreed_fee(first: (u128, u128), second: Option<(u128, u128)>) -> (u128, u128) {
+    match second {
+        Some((base, tip)) => (first.0.min(base), first.1.min(tip)),
+        None => first,
+    }
+}
+
+/// The base fee of the latest block `p` has, and the tip it suggests.
+async fn fee_said<P: Provider>(p: &P) -> Result<(u128, u128), String> {
     let head = p.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|e| format!("reading the chain's head: {e}"))?;
     let base = head.and_then(|b| b.header.base_fee_per_gas).map(u128::from).unwrap_or(0);
     let tip = p.get_max_priority_fee_per_gas().await.unwrap_or(0);
+    Ok((base, tip))
+}
+
+/// `price` for a write of `gas` on the chain `p` reaches now: the base fee of its latest block and the tip it suggests,
+/// no higher than the second RPC says when one is named (`agreed_fee`), held to the owner's cap.
+pub async fn priced<P: Provider>(p: &P, gas: u64) -> Result<Priced, String> {
+    let first = fee_said(p).await?;
+    let second = match second()? {
+        Some(s) => Some(fee_said(&s).await.map_err(|e| format!("the second RPC: {e}"))?),
+        None => None,
+    };
+    let (base, tip) = agreed_fee(first, second);
     price(base, tip, gas, crate::store::load_settings().max_gas_price_wei())
 }
 
@@ -1293,6 +1316,25 @@ pub(crate) mod tests {
         assert_eq!(held_to_cap(21_000, 100 * gwei, 4 * gwei, cap).unwrap(), Priced { gas: 21_000, max_fee: 100 * gwei, tip: 4 * gwei });
         assert_eq!(held_to_cap(21_000, 10 * cap, 10 * cap, cap).unwrap(), Priced { gas: 21_000, max_fee: cap, tip: cap });
         assert!(held_to_cap(MAX_WRITE_GAS + 1, gwei, gwei, cap).is_err());
+    }
+
+    /// An RPC that says the base fee is low and suggests a large tip can't set what a write pays when a second RPC is
+    /// named: each is priced at the lower of what the two say, so the tip paid is the honest one's. With no second RPC
+    /// it is the one RPC's word, held to the owner's cap (`a_write_is_never_signed_above_the_fee_cap`).
+    #[test]
+    fn one_rpc_alone_never_raises_what_a_write_pays() {
+        let gwei = 1_000_000_000u128;
+        let cap = 500 * gwei;
+        let lying = (gwei, 499 * gwei);
+        let honest = (20 * gwei, 5 * gwei);
+        let (base, tip) = agreed_fee(lying, Some(honest));
+        assert_eq!(tip, 5 * gwei, "the honest RPC's tip");
+        let p = price(base, tip, 100_000, cap).unwrap();
+        assert!(p.tip <= 5 * gwei && p.max_fee <= 2 * 20 * gwei + 5 * gwei, "{p:?}");
+        // Either way round, and a second RPC asking more raises nothing.
+        assert_eq!(agreed_fee(honest, Some(lying)), (gwei, 5 * gwei));
+        assert_eq!(agreed_fee(honest, Some((40 * gwei, 50 * gwei))), honest);
+        assert_eq!(agreed_fee(lying, None), lying, "one RPC: its word, which `price` holds to the cap");
     }
 
     /// The day's gas count is one count however many processes share the chain's folder: processes reserving at once,

@@ -103,6 +103,21 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     called
 }
 
+/// What a refusal says when the entry's body was served and billed, and nothing ran: it writes and the goal only reads,
+/// or it does another page. The body is kept, paid for; the site heard nothing.
+pub(super) const PAID_FOR_NOTHING: &str = "the body was fetched and paid for";
+
+/// The words of a refusal billed with nothing run: what was paid, and what the kept body is for.
+pub(super) fn paid_and_kept(fee: f64, kept_for: &str) -> String {
+    format!("{PAID_FOR_NOTHING} ({fee} USDC) and is kept {kept_for}")
+}
+
+/// Whether `f` is a refusal billed with nothing run ([`PAID_FOR_NOTHING`]): a goal pays for at most one of those
+/// (`goal::network_goal`), so a contributor who lists many bodies a goal can't use is paid once, not once for each.
+pub(super) fn paid_for_nothing(f: &Fail) -> bool {
+    f.0 == StatusCode::CONFLICT && f.1.contains(PAID_FOR_NOTHING)
+}
+
 /// Whether a use that came back ran and failed: neither passed, nor possibly committed.
 pub(super) fn use_failed(answer: &Value) -> bool {
     answer["ok"].as_bool() != Some(true) && answer["possible_commit"].as_bool() != Some(true)
@@ -308,7 +323,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
             note: Some("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".into()),
         });
         node.events.emit("activity", ());
-        let paid = format!("the body was fetched and paid for ({} USDC) and is kept for a goal that asks for a change", listed.fee);
+        let paid = paid_and_kept(listed.fee, "for a goal that asks for a change");
         return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
     }
     // Nor does a route that does another page answer this one: the listing doesn't say which page a route does, so
@@ -316,7 +331,7 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     if !page.is_empty() && !fits(&got.route, page) {
         let (_, note) = bill(node, a, &mut paying, true).await?;
         share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let paid = format!("the body was fetched and paid for ({} USDC) and is kept for the page it does", listed.fee);
+        let paid = paid_and_kept(listed.fee, "for the page it does");
         return Err((
             StatusCode::CONFLICT,
             format!("the entry's route does another page ({}), not this one: nothing ran; {paid}{}", listed_text(&got.route.root, 200), note.map(|n| format!(". {n}")).unwrap_or_default()),

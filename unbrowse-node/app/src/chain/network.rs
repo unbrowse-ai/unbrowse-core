@@ -238,8 +238,13 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     if anchors.as_ref() != ROOT_ANCHORS {
         return Err(Missing::Absent(format!("Settlement on {} proves domains from other trust anchors than the DNS root's; update the network file", net.name)));
     }
-    let domains = verified.domains;
-    let escrow_wait = Domains::new(domains, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?;
+    // The contracts the owner's tokens are approved to are the network file's, held to what Settlement names: an RPC's
+    // word alone never chooses where an allowance goes (`named_by_file`).
+    let domains = named_by_file(net, "its domain proofs", Some(d.domains), Some(verified.domains))?.unwrap_or(Address::ZERO);
+    let escrow_wait = match domains {
+        a if a == Address::ZERO => 0,
+        a => Domains::new(a, p).escrowWait().call().await.map_err(|e| Missing::Unreachable(format!("reading the escrow wait on {}: {e}", net.name)))?,
+    };
     // A key's cap is a daily limit because an epoch is a day: a Settlement counting epochs of another length would make
     // every limit the owner sets, and every "today" the node says, wrong. The code can't say (the length is an immutable,
     // blanked in `conform`), and blocks are the chain's own pace, so the network's file does.
@@ -249,4 +254,40 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     }
     // The coin contracts are Settlement's word, as `check` verified it, never the file's.
     Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, coins: verified.coins, ..d.clone() })
+}
+
+/// The address of a contract that pulls the owner's tokens (the domain proofs, the bounties): the one the network file
+/// names, once Settlement on the chain names the same (`chain`, as `conform::check` read and verified it). The file is
+/// part of the build or the owner's own copy; the chain is one RPC's answer, and an RPC that names a contract of its
+/// own, and serves the expected code for it, would have every approval go there. A file that names one Settlement
+/// doesn't is refused whole; a contract the file doesn't name isn't used (`None`), so nothing is approved to it.
+pub(super) fn named_by_file(net: &arc::Network, what: &str, file: Option<Address>, chain: Option<Address>) -> Result<Option<Address>, Missing> {
+    let named = |a: Option<Address>| a.filter(|a| *a != Address::ZERO);
+    match (named(file), named(chain)) {
+        (None, _) => Ok(None),
+        (Some(f), Some(c)) if f == c => Ok(Some(f)),
+        (Some(f), c) => Err(Missing::Absent(format!(
+            "the {} network file names {what} at {f:#x}, but Settlement there names {}; update the network file",
+            net.name,
+            c.map_or("none".to_string(), |c| format!("{c:#x}"))
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod named_by_file_tests {
+    use super::*;
+
+    /// Where the owner's tokens may be pulled from is never an RPC's word alone: a contract Settlement names on the
+    /// chain is used only where the network file names the same one, and one the file doesn't name is not used.
+    #[test]
+    fn a_contract_that_pulls_tokens_is_the_network_files_never_the_rpcs_alone() {
+        let net = &arc::ARC_TESTNET;
+        let (file, theirs) = (Address::repeat_byte(0xd0), Address::repeat_byte(0xee));
+        assert_eq!(named_by_file(net, "its bounties", Some(file), Some(file)), Ok(Some(file)));
+        assert!(matches!(named_by_file(net, "its bounties", Some(file), Some(theirs)), Err(Missing::Absent(w)) if w.contains("update the network file")), "the RPC names another");
+        assert!(matches!(named_by_file(net, "its bounties", Some(file), None), Err(Missing::Absent(_))), "the RPC names none");
+        assert_eq!(named_by_file(net, "its bounties", None, Some(theirs)), Ok(None), "a file that names none: the RPC's isn't taken");
+        assert_eq!(named_by_file(net, "its domain proofs", Some(Address::ZERO), Some(theirs)), Ok(None));
+    }
 }
