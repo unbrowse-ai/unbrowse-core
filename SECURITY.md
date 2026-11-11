@@ -217,8 +217,9 @@ same owner's word, and anything that can set a variable in the owner's shell can
 ### What isn't defended
 
 - **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
-  as passed; a wrong but well-formed answer is the caller's to catch. Forfeiting a bond for provable fraud is written
-  and tested (`Bond.forfeit`) but nothing triggers it ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
+  as passed; a wrong but well-formed answer is the caller's to catch. Nothing is bonded and nothing is forfeited: a route that
+  fails its payers loses rank, since a stake counts only while its wallet's own latest paid call passed, and a failed
+  line past the free-failure cap is paid for ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
 - **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace

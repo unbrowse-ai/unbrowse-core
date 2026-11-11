@@ -336,13 +336,13 @@ holds, how a listing is signed and checked, and how a caller pays for, keeps and
 
 Fees settle on **Arc** (an EVM network) or on a **local devnet** — Anvil, state in `~/.unbrowse/devnet`, that forks Arc
 testnet so the ERC-8004 registries sit at their real addresses. On the devnet the node deploys a test USDC, a test UNB,
-a stand-in UNB/USDC pool, the route stakes and the **LeanSettlement** contract; on a live
+a stand-in UNB/USDC pool, the domain proofs, the four route-coin contracts and the **LeanSettlement** contract; on a live
 network every node shares the contracts named in its network file (`unbrowse-node/app/networks/<name>.json`), which an
 operator deploys once with `unbrowse-node chain deploy` ([OPERATIONS.md](OPERATIONS.md)). On Arc, Settlement is built on
 Arc's own USDC. On Arc mainnet it is built on UNB's existing pool and token, which the repository's `arc-mainnet.json` doesn't
 name: the operator names them on their own machine (`UNBROWSE_ARC_MAINNET_UNB`, and UNB's v4 pool by its key, `UNBROWSE_ARC_MAINNET_V4_*`, which the deploy puts the adapter `V4UnbPool` over), and a
-mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**, the one entry bond per wallet
-in **UNB** (spec §41). On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
+mainnet deploy refuses to deploy its own (`chain::mainnet_guard`). Fees settle in **USDC**; route coins trade against
+**UNB**, and nothing is bonded. On a live chain the node's key pays its own gas in Arc's native USDC; there is no sponsor (spec §76).
 A devnet is only ever cheaper. What each write costs, where a fee goes and how a new owner
 starts: [MONEY.md](MONEY.md). Neither Arc network file names a deployment yet.
 
@@ -400,17 +400,21 @@ sequenceDiagram
     participant Owner as Payer (node's key)
     participant Agent as Agent key
     participant SC as LeanSettlement
+    participant Coins as Coin contracts
     participant Pool as UNB/USDC pool
 
     Owner->>SC: deposit(USDC)
     Owner->>SC: authorizeAgent(key, cap per epoch, expiry)
     Note over Agent: each paid fetch adds a receipt line,<br/>the agent key signs a running voucher
-    Owner->>SC: claim / claimBatch(voucher, signature, lines, proofs)
+    Owner->>SC: claimBatch(voucher, signature, lines, proofs)
     SC->>SC: draw each fee from the payer's deposit
-    SC->>SC: split each fee 55 / 30 / 5 / 5 / 5
-    SC->>Pool: buy UNB for short bonds (the burn share waits in the buffer)
+    SC->>SC: split each fee 65 / 30 / 5
+    SC->>Coins: the route's share, per entry and payer
+    Coins->>Coins: pay the coin's staked, checked coins in USDC
+    Coins->>Pool: swap the rest for UNB
+    Coins->>Coins: buy the entry's coin on its curve and stake it for the payer
     Anyone->>SC: burnBatch(), once an epoch: buy UNB with the buffer and burn it
-    Note over SC: earnings vest 14 epochs, then withdrawVested
+    Note over Coins: stakers claim their USDC at any time; nothing vests
 ```
 
 ### The split, per detail fee (spec §47.2)
@@ -418,25 +422,23 @@ sequenceDiagram
 ```mermaid
 pie showData
     title Detail fee split
-    "Contributor (learned the entry)" : 55
+    "The route (its coin's stakers, then a buy for the payer)" : 65
     "Website escrow (per domain)" : 30
-    "Platform" : 5
-    "Serving nodes (named on the line)" : 5
     "Bought-and-burned (remainder)" : 5
 ```
 
 | Share | Who | Notes |
 |---|---|---|
-| 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
+| 65% | the route | sent to `CoinFetch`: the entry's staked, checked coins are paid their part in USDC, and the rest is swapped for UNB, buys the entry's coin on its curve and is staked for the payer. An entry with no coin yet has its share owed to its contributor in USDC |
 | 30% | the website, per domain | escrow; released by `Domains.releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly; a domain without DNSSEC can't be proven, and its share waits in escrow |
-| 5% | platform | sent at once |
-| 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
-| 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
+| 5% | bought-and-burned | the remainder, so the three always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |
+
+No server and no platform is paid a share.
 
 **What the contract enforces:** a deposit moves only against a voucher the payer's agent signed, capped by the key's cap
 per epoch and the payer's deposit; a voucher for epoch `e` is claimable in `e` and `e + 1`; a withdrawal waits two
-epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split, vesting and bond
-parameters are constants; the tokens are fixed per deployment; only the platform may replace the pool. Every action
+epochs, so a payer can't leave ahead of vouchers it signed; each line is spent once. The split and every route-coin
+number are fixed at deployment, with the tokens and the pool; nobody can change them. Every action
 that costs gas or tokens, what it costs measured, and how a node pays its own way are in [MONEY.md](MONEY.md). Contract detail in
 [`unbrowse-settlement/`](../unbrowse-settlement).
 

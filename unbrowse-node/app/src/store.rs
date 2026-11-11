@@ -1047,11 +1047,12 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
-    /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
-    /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
-    /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. Off until
-    /// the owner turns it on (`unbrowse-node bounty auto on`), and even on, a release or a decline waits on the owner's
-    /// yes (external security review round 3, 2026-11-04); the `bounty` commands stay either way.
+    /// Whether the node takes the bounty steps for the owner (`autobounty`, spec ch. 8): it asks the owner's agent, in the
+    /// reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty, and on the
+    /// agent's yes and then the owner's own it confirms the bounty once that call's line is claimed; it also releases by
+    /// use the shares of entries the owner lists. Off until the owner turns it on (`unbrowse-node bounty auto on`). On or
+    /// off, the owner's bounties past their deadline are settled and what is the owner's is taken back, and the `bounty`
+    /// commands work.
     #[serde(default)]
     pub bounty_auto: bool,
     /// Whether the vault keeps a card's security code beside the card, so a call that pays with it needs no one at the

@@ -150,11 +150,11 @@ them on 8594 and 8595 and the next run fails. Stop them first (`pkill -f 'anvil.
 
 Two of them print what they measure:
 
-- `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines and prints each receipt's gas beside the claim model
-  (`chain::CLAIM_GAS`). It fails if a claim takes more than the model, or the model is 15% or more above it. On
-  3 November 2026, on the stake-only bond (every claim of a listing wallet withholds half and stakes it, R6.9):
-  302,795 gas for one line (model 314,500), 2,622,144 for 40 (model 2,674,000), and 1,933,241 for 10 lines paying 11
-  wallets (model 1,957,000). It prints every shape before judging any.
+- `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines on one entry with a coin, then 10 lines on ten entries,
+  and prints each receipt's gas beside the claim model (`chain::CLAIM_GAS`). It fails if a claim takes more than the
+  model, or the model drifts far above it. On 11 November 2026, on the route-coin contracts, each claim buying the
+  coin for its payer: 491,587 gas for one line (model 500,000), 3,213,837 for 40 (model 3,230,000), and 3,583,964 for
+  10 lines on ten entries (model 3,605,000). It prints every shape before judging any.
 - `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
   the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent
   key is granted on the chain.
@@ -168,35 +168,30 @@ The suites, the invariants and the 6-decimal runs are described in the
 
 ```sh
 cd unbrowse-settlement
-forge test                                    # every suite: 542 tests (2 skipped without an Arc RPC)
-forge test --match-path 'test/lean/*'         # the lean contracts the node uses
+forge test                                    # every suite: 827 tests in 71 suites (2 skipped without an Arc RPC)
+forge test --match-path 'test/lean/*'         # Settlement, the listings, the domain proofs, the pool
+forge test --match-path 'test/coins/*'        # the route-coin contracts, their model and its replayed traces
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
 forge test --match-test escrow                # the DNSSEC domain proofs and escrow (R4.14), in both decimals
 forge test --match-path test/lean/DomainsInvariants.t.sol
 ```
 
-| Suite | Tests |
-|---|---:|
-| `test/lean/Settlement.t.sol:LeanSettlementTest` | 172 |
-| `test/lean/Settlement.t.sol:LeanSettlementSixDecimalTest` | 172 |
-| `test/lean/Bond.t.sol:BondTest` | 27 |
-| `test/lean/DepositWithAuthorization.t.sol:DepositWithAuthorizationTest` | 7 |
-| `test/lean/Granted.t.sol:GrantedKeysTest` | 7 |
-| `test/lean/Leak.t.sol:LeakTest`, `LeakGroth16.t.sol:LeakGroth16Test` | 11, 3 |
-| `test/lean/Listings.t.sol` (`ListingsTest`, `ListingsFraudTest`, `ListingsVoteTest`, `ListingsErc8004Test`) | 20, 17, 6, 4 |
-| `test/lean/ListingsInvariants.t.sol:ListingsInvariants` | 2 invariants |
-| `test/lean/Pool.t.sol:UnbPoolTest` | 9 |
-| `test/lean/Pool.t.sol:UnbPoolSixDecimalTest` | 9 |
-| `test/lean/RoutePool.t.sol:RoutePoolTest` | 18 |
-| `test/lean/V4UnbPool.t.sol` (`V4UnbPoolTest`, `V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) | 5, 13, 4 (the fork ones run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
-| `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
-| `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
-| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 3 invariants |
-| `test/lean/Controllers.t.sol:ControllersTest` | 2 |
-| `test/lean/Bounties.t.sol:BountiesTest` | 47 |
-| `test/lean/BountiesAttacks.t.sol:BountiesAttacksTest` | 10 |
-| `test/lean/Bounties.t.sol:BountiesInvariants` | 2 invariants |
+| Suites | What they hold |
+|---|---|
+| `test/lean/Settlement.t.sol` (`LeanSettlementTest`, `LeanSettlementSixDecimalTest`) | deposits, agent keys, vouchers, claims, the three-way split, escrow and the burn batch, in 18 and 6 decimals |
+| `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` | a claim's calls into the coin contracts: each leg gets its gas or the claim reverts, a failed leg is held and sent later; 6 invariants |
+| `test/lean/SelfPaidUse.t.sol`, `Controllers.t.sol`, `EntryLiveness.t.sol`, `Granted.t.sol`, `SettlementAttacks.t.sol` | lines a contributor's own party paid count for nothing; who one party is; live entries; granted keys |
+| `test/lean/Listings.t.sol`, `ListingsInvariants.t.sol` | listings shown at first claim, credit to the earliest root, prices, ERC-8004 signers; 2 invariants |
+| `test/lean/Invariants.t.sol` (both decimals), `DomainsInvariants.t.sol` | 15 and 4 invariants: USDC equals its liabilities, Settlement holds no UNB, escrow only to a proven wallet |
+| `test/lean/Pool.t.sol`, `V4UnbPool.t.sol` | the stand-in pool and the adapter over UNB's v4 pool (its fork tests run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
+| `test/lean/DepositWithAuthorization.t.sol`, `DeployLean.t.sol` | deposits under EIP-3009; the deploy script's order and wiring |
+| `test/coins/RouteCoins*.t.sol` | the coin and its curve: unit, fuzz, attack, hardening and model tests; 6 invariants |
+| `test/coins/CoinStakes.t.sol`, `CoinFetch.t.sol`, `CoinBounties.t.sol` | staking lots, the fetch's pay-then-buy and held buys, bounties |
+| `test/coins/Stack*.t.sol`, `RealStackInvariants.t.sol` | the coin contracts together, and with the real Settlement; 8 invariants each |
+| `test/coins/QuintCoinsTraces.t.sol` | 18 traces of the Quint model replayed against the contracts, number for number |
+| `test/coins/audit2/` | the second audit's proofs of concept, mutant killers and a property state machine |
+| `test/regression/` | Settlement's suite on a USDC that blacklists an address, for claims and payouts |
 
 All 540 tests forge ran passed on 2 November 2026 on branch `domain-proof`, and the 2 v4 fork tests skipped with no Arc RPC named (forge 1.8.5, 1,537 s; `--list` counts
 inherited tests again, so its rows add up to more). The invariant suites are most of that: 512
@@ -317,7 +312,7 @@ at run time.
 | `unbrowse-node-1` | a contributor: lists three routes, shares `all`, announces its own address |
 | `unbrowse-node-2` | a caller, announces its own address |
 | `unbrowse-node-3` | a caller with no announced address, so AutoNAT decides its reachability |
-| `unbrowse-workload` | Python: sets up roles (bond, pricing, listings, deposits, agent keys), waits for each caller to find the listing over the peer network, signals setup complete, then hosts the test commands |
+| `unbrowse-workload` | Python: sets up roles (pricing, listings, deposits, agent keys), waits for each caller to find the listing over the peer network, signals setup complete, then hosts the test commands |
 
 The nodes run in live mode (`UNBROWSE_CHAIN=arc-testnet`, `UNBROWSE_RPC=http://unbrowse-chain:8545`), built with the
 `antithesis-coverage` feature ([`antithesis/node/entrypoint.sh`](../antithesis/node/entrypoint.sh)).
@@ -350,7 +345,7 @@ is asserted is in the catalog's implementation table and in
 
 | Group | Implemented (in the node or the workload) | Only catalogued, or partial |
 |---|---|---|
-| Settlement and money | UNB covers every bond; USDC equals its liabilities; the serving share pays who served; the cap is checked before the site is called; a kept body was paid for; no passed line past the cap; one unpayable line never blocks the rest; vesting stays withdrawable; each line paid at most once; passed lines claimed within their window; the receipt ledger never shrinks | a voucher releases one body; the per-fetch maximum bounds the fee's currency; a body is never released below the current fee; auto pricing moves at most once an epoch |
+| Settlement and money | Settlement holds no UNB; USDC equals its liabilities; the cap is checked before the site is called; a kept body was paid for; no passed line past the cap; one unpayable line never blocks the rest; each line paid at most once; passed lines claimed within their window; the receipt ledger never shrinks | a voucher releases one body; the per-fetch maximum bounds the fee's currency; a body is never released below the current fee; auto pricing moves at most once an epoch |
 | Shared routes | no paid write runs for a read goal; a delisted or superseded route isn't run from cache | a state change is never labelled a read by its name; a shared body never reaches another host or a private address; the caller runs only the signed body; release needs a live entry and a full fee; the newest listing version wins; dark only when no provider served |
 | Peer network | nodes booting together find each other; admission recovers after a registry stall; a too-old peer never counts (vacuous here: no minimum version is set); a stuck listings answer frees its slot; a listings answer fits 256 KiB; a node rejoins after a failed first publish | a checked lookup spans two identities; table role follows reachability; light mode answers nothing |
 | Lifecycle | owner-key writes never share a nonce; one ERC-8004 identity per owner; holds on chain converge to `held.json`; the background pass completes after chain faults stop; boot failures heal without a restart; claims run with the peer network off | a kept manifest never lowers the minimum version |
