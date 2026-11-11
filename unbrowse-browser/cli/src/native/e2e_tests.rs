@@ -7346,7 +7346,7 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         assert_success(&resp);
         assert_eq!(said(&resp), want, "{script}");
     }
-    for script in ["document.cookie = 'pref=x'", "localStorage.setItem('authState', 'x')", "indexedDB", "document.createElement('script')", "document.body.innerHTML = '<img src=x onerror=1>'"] {
+    for script in ["document.cookie = 'pref=x'", "localStorage.setItem('authState', 'x')", "indexedDB", "document.createElement('script')", "document.body.innerHTML = '<img src=x onerror=1>'", "typeof caches", "indexedDB.open('x')", "new Worker('data:,')", "new SharedWorker('data:,')", "navigator.serviceWorker.register('/sw.js')", "cookieStore.get('pref')", "navigator.storage.estimate()", "document.body.setAttribute('onclick', '1')"] {
         let resp = execute_command(&json!({ "id": "r", "action": "evaluate", "script": script }), &mut state).await;
         assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
     }
