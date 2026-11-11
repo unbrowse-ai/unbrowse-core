@@ -84,12 +84,13 @@ pub fn batch_pays(buffer: U256, base_fee: u64, usdc_decimals: u8) -> bool {
 }
 
 /// The gas a `burnBatch` is repaid for and the margin over it (`BATCH_GAS`, `BATCH_MARGIN_BPS` in `LeanSettlement.sol`).
-const BATCH_GAS: u64 = 250_000;
+const BATCH_GAS: u64 = 450_000;
 const BATCH_MARGIN_BPS: u64 = 1_000;
 
-/// The gas limit the node sends `burnBatch` with: well over the about 182,000 it takes through the stand-in pool, and
-/// the 250,000 the contract repays (`BATCH_GAS` in `LeanSettlement.sol`).
-pub(super) const BURN_BATCH_GAS: u64 = 400_000;
+/// The gas limit the node sends `burnBatch` with: well over the 401,656 a cold batch takes through the v4 adapter, and
+/// the 327,547 through the stand-in pool, both with the transaction's 21,000 (measured in the settlement's
+/// `test_aBurnBatchsGasThroughThePool`), and over the 450,000 the contract repays (`BATCH_GAS` in `LeanSettlement.sol`).
+pub(super) const BURN_BATCH_GAS: u64 = 600_000;
 
 /// How far into an epoch of `length` seconds the claim loop lets `me` run the burn batch: a point in its first half,
 /// drawn from the address, so that nodes spread out and one has usually run it before the next would.

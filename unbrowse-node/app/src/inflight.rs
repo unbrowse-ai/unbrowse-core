@@ -45,7 +45,8 @@ pub struct Sending {
     /// What it moves, in the write's own token, for whoever counts it once it lands.
     #[serde(default)]
     pub amount: f64,
-    /// The book that counts it, when one must before the record goes (`autostake`). Nobody's is `pass`'s to clear.
+    /// The book that was to count it before the record went. Only the auto-stake book ever did, and it went with route
+    /// stakes: no write names one now, and `pass` clears a record an older node kept for it like any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<String>,
     /// The node's own other transactions signed at its nonce since (`note_nonce`): once one of them is final, this
@@ -320,10 +321,10 @@ fn tell(s: &Sending, result: &str, note: &str) {
 }
 
 /// Run with each claim pass: what became of each kept write nothing else is waiting on, so a record never outlives the
-/// write and the owner hears what became of one the node lost sight of. One a book must count first is that book's.
+/// write and the owner hears what became of one the node lost sight of.
 pub async fn pass<P: Provider>(p: &P) {
     let Ok(kept) = all() else { return };
-    for s in kept.into_iter().filter(|s| s.book.is_none()) {
+    for s in kept {
         if let Ok(Settled::Landed(s, _)) = settle(p, &s.key).await {
             if done(&s.key).is_ok() {
                 tell(&s, "done", "It landed after the node stopped waiting for it");
