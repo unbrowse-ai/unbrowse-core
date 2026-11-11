@@ -3409,6 +3409,45 @@ mod tests {
         assert!(signed.modules.iter().any(|m| m.ends_with("/producer.js")), "the chunk is traced: {:?}", signed.modules);
     }
 
+    /// A chunk bigger than the line's own buffer arrives whole: a page's entry bundle is megabytes, and one cut short
+    /// reads to the page as a failed import, so it never reaches the call it signs.
+    #[test]
+    fn a_chunk_bigger_than_the_lines_buffer_arrives_whole() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.js');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let chunk = format!("/* {} */ self.sign = function (v) {{ return 'sig-' + v; }};", "x".repeat(4 * 1024 * 1024));
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some(chunk.clone()),
+                    response_mime: "text/javascript".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
+    }
+
 
     /// An ES module chunk: evaluated as a module (its dependencies linked through the same line), and its exports sign
     /// the call. This is the other half of the lazily loaded chunk.

@@ -266,7 +266,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // An empty `UNBROWSE_CDP` is no endpoint: the scratch sets it on every run, and an empty string is not a browser
     // address (the engine reads it as one and refuses the walk).
     let mut cdp_endpoint = std::env::var("UNBROWSE_CDP").ok().filter(|s| !s.trim().is_empty()).or_else(|| crate::browse::browser_in(&host, &profile));
-    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile));
+    let _profile = cdp_endpoint.is_none().then(|| crate::browse::hold_profile(&profile, &format!("this node's walk of {}", url.split('?').next().unwrap_or(url))));
     if _profile.is_some() {
         cdp_endpoint = crate::browse::browser_in(&host, &profile);
     }
@@ -433,6 +433,10 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
         unbrowse_learn::slots::Loc::Json(p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
         _ => None,
     };
+    // Each answer's values are read once for the whole list, as a graph build reads them: without it every value of
+    // every candidate read every answer of the walk again, and a busy page's walk (hundreds of calls, megabytes of
+    // answers) spent minutes here while the ask that waited on it timed out.
+    let _memo = unbrowse_learn::provenance::Memo::start();
     let mut candidates = trace
         .exchanges
         .iter()
@@ -440,12 +444,10 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
         .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
         .map(|(index, e)| {
             let mut c = candidate(index, e);
-            let named = unbrowse_learn::slots::slots(e).iter().filter_map(|s| key(&s.loc)).any(|k| written.contains(&k));
-            c.writes = named
-                && unbrowse_learn::graph::unsourced(trace, index, Some(&c.host))
-                    .iter()
-                    .filter_map(&key)
-                    .any(|k| written.contains(&k));
+            // Only the values under a name the page's scripts write are asked where they came from: sourcing one reads
+            // the whole walk, and the rest of the call's values change nothing here.
+            let written_here = |loc: &unbrowse_learn::slots::Loc| key(loc).is_some_and(|k| written.contains(&k));
+            c.writes = !unbrowse_learn::graph::unsourced_among(trace, index, Some(&c.host), written_here).is_empty();
             c
         })
         .collect::<Vec<Candidate>>();
@@ -654,15 +656,15 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
     document || (json && body.len() > 64 && readable())
 }
 
-/// The values the owner asked the page for: the walked URL's query (`?q=rust` makes `q` an input), plus any the
-/// owner names. Everything else the call sends is traced to its source, or kept as a constant.
+/// The values the owner asked the page for: the walked URL's query (`?q=rust` makes `q` an input) and its fragment
+/// where that is written as one (`#q=rust`, `trace::asked_pairs`), plus any the owner names. Everything else the call sends is traced to its source, or kept as a constant.
 ///
 /// However short: a guest count (`adults=2`) is asked for as much as a city is, and kept as a constant it would make
 /// every other count a page the route can't do. A value that short binds only where a call sends it under the same
 /// key (`slots::bound_by_key`), so another call's `version=2` is never taken for it.
 pub fn walk_inputs(url: &str, extra: &[(String, String)]) -> Vec<Input> {
     let mut out: Vec<Input> = url::Url::parse(url)
-        .map(|u| u.query_pairs().filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| Input::new(&k, &v)).collect())
+        .map(|u| unbrowse_learn::trace::asked_pairs(&u).into_iter().filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| Input::new(&k, &v)).collect())
         .unwrap_or_default();
     for (k, v) in extra {
         if !k.trim().is_empty() && !v.is_empty() && !out.iter().any(|i| i.name == *k) {
@@ -971,7 +973,8 @@ fn mint_walked_cookies(route: &mut Route, walked: &Trace) {
 /// Asks the route once with the walked value of every header the page's code makes, on a different call (one input
 /// sent in the request moves), and keeps that value as the session's only when the target answers. A header the site
 /// doesn't check against the call needs no producer and no page: the jar keeps the walk's value, and the route names
-/// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default, or a step
+/// it (`Class::Minted`). Writes are never tried this way; a value the caller must supply with no default (an optional
+/// one is left out of the call), or a step
 /// a browser is still needed for, means the call can't be made here at all and the producer stays.
 fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| call_answers(g, i);
@@ -1006,7 +1009,9 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
             }
         }
     }
-    if !signed || route.inputs.iter().any(|i| i.default.is_none()) {
+    // An optional input the walk never set (a filter, the next page) is simply not sent: only a value the caller
+    // must give, and the walk has none of, leaves no call to try.
+    if !signed || route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
@@ -1265,6 +1270,31 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
                 let named = route.inputs.iter().find(|i| i.default.as_deref() == Some(v.as_str()) && !unbrowse_learn::slots::bound_by_key(&v)).map(|i| format!("{{{}}}", i.name));
                 changed |= named.is_some();
                 u.query_pairs_mut().append_pair(&k, named.as_deref().unwrap_or(&v));
+            }
+        }
+        // A page asked through its fragment (`#q=dividend`, `trace::asked_pairs`) is templated there the same way.
+        if let Some(fragment) = u.fragment().map(String::from).filter(|f| f.contains('=')) {
+            let (head, asked) = fragment.split_once('?').map(|(h, q)| (format!("{h}?"), q.to_string())).unwrap_or_else(|| (String::new(), fragment.clone()));
+            let mut named_any = false;
+            let again: Vec<String> = asked
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((k, v)) => {
+                        let value = url::form_urlencoded::parse(format!("v={v}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+                        match route.inputs.iter().find(|i| i.default.as_deref() == Some(value.as_str()) && !unbrowse_learn::slots::bound_by_key(&value)) {
+                            Some(i) => {
+                                named_any = true;
+                                format!("{k}={{{}}}", i.name)
+                            }
+                            None => pair.to_string(),
+                        }
+                    }
+                    None => pair.to_string(),
+                })
+                .collect();
+            if named_any {
+                u.set_fragment(Some(&format!("{head}{}", again.join("&"))));
+                changed = true;
             }
         }
         if changed {
@@ -1641,7 +1671,8 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         // The answer that carries the list is the data call: a search's itineraries, a listing page's results. A call
         // answering a few policies beside the same search is a piece of the answer, and a page's menu is not one.
         let answer = answer_of(e);
-        let parsed = serde_json::from_str::<serde_json::Value>(&answer).ok().or_else(|| unbrowse_learn::trace::event_stream_json(&answer));
+        // The call's own JSON in any wrapping, else the state a page carries (`answer_of`).
+        let parsed = e.own_json().or_else(|| serde_json::from_str::<serde_json::Value>(&answer).ok());
         if let Some(parsed) = parsed {
             let longest = longest_list(&parsed);
             if longest >= 3 {
@@ -2190,11 +2221,22 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // A search box's suggestion call is a hint, never the answer, when a call beside it answers with results: its path
     // or its own keys say what it is (`autocomplete`, `suggest`, `typeahead`), and its records are the words it offers
     // back, not what the reader came for (itch.io's `/autocomplete` beat `/search`; roblox's `get-suggestion`, its list).
+    // A results call may carry suggestions beside its results (a corrected spelling, related searches): a member named
+    // for them marks the call only when it holds most of what the answer holds, never when the results sit beside it
+    // (a site's own search API, answering `results` and `suggestions`, was dropped for the page that frames it).
     let suggests = |i: usize| {
         let found = view.candidates.iter().find(|c| c.index == i);
         let path = found.map(|c| c.path.to_lowercase()).unwrap_or_default();
-        let keys: Vec<String> = found.map(|c| c.keys.iter().map(|k| k.to_lowercase()).collect()).unwrap_or_default();
-        ["autocomplete", "suggest", "typeahead"].iter().any(|w| path.contains(w) || keys.iter().any(|k| k.contains(w)))
+        let named = |k: &str| ["autocomplete", "suggest", "typeahead"].iter().any(|w| k.to_lowercase().contains(w));
+        if named(&path) {
+            return true;
+        }
+        let Some(answer) = trace.exchanges[i].json_body() else { return false };
+        let Some(members) = answer.as_object() else { return false };
+        let size = |v: &serde_json::Value| if v.is_array() || v.is_object() { v.to_string().len() } else { 0 };
+        let offered: usize = members.iter().filter(|(k, _)| named(k)).map(|(_, v)| size(v).max(1)).sum();
+        let beside: usize = members.iter().filter(|(k, _)| !named(k)).map(|(_, v)| size(v)).sum();
+        offered > 0 && offered >= beside
     };
     if held.iter().any(|(_, _, i, _)| !suggests(*i)) {
         held.retain(|(_, _, i, _)| !suggests(*i));
@@ -2299,6 +2341,13 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
+    // The order the held calls came out in, and what each was ranked by: for the owner's debugging, beside `[held]`.
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        for (h, score, i, _) in held.iter().take(6) {
+            let e = &trace.exchanges[*i];
+            eprintln!("   [rank] {} {}{} score {score:.1}: {:?}", e.method, e.url.host_str().unwrap_or_default(), e.url.path().chars().take(60).collect::<String>(), rank(h, *i));
+        }
+    }
     let (h, _, i, mut reasons) = held.into_iter().next().ok_or(NEEDS_HANDS)?;
     reasons.insert(0, h.said());
     Ok((i, reasons))
@@ -2489,7 +2538,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     let body = got.response_body.clone().unwrap_or_default();
     let content_type = got.response_header("content-type").unwrap_or_default().to_string();
     let page = unbrowse_learn::page::is_html(&body) || content_type.to_ascii_lowercase().contains("html");
-    let data = !page && (serde_json::from_str::<serde_json::Value>(&body).is_ok() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
+    let data = !page && (got.own_json().is_some() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
     let said = unbrowse_learn::answer::site_said(&body);
     if got.status >= 400 {
         let told = if said.is_empty() { format!("the site answered {}", got.status) } else { format!("the site answered {}: {said}", got.status) };
@@ -3994,6 +4043,40 @@ mod tests {
         assert!(!out.browser_assisted);
     }
 
+    /// An input a call needn't give (the next page's token, a filter) has no default and is left out of the call: the
+    /// trial still runs. A search whose page writes only a tracing header went to the browser on every call for it.
+    #[test]
+    fn an_optional_input_the_walk_never_set_does_not_stop_the_trial() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shop.example/search?q={q}",
+            "scripts": [{ "url": "https://shop.example/app.js", "body": "headers['traceparent']=id()" }],
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200,
+                "url": "https://api.shop.example/search?q={q}&pageToken={pageToken}", "needs_browser": true,
+                "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "traceparent" }, "producer": { "script": "https://shop.example/app.js", "at": 1 } }],
+                "fields": [
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "flask" },
+                    { "loc": { "in": "query", "key": "pageToken" }, "class": "input", "name": "pageToken", "secret": false, "default": null, "optional": true }
+                ]
+            }]
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        assert!(route.inputs.iter().any(|i| i.name == "pageToken" && i.optional && i.default.is_none()), "{:?}", route.inputs);
+        let mut asked: Option<HashMap<String, String>> = None;
+        let mut answers = |_g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            asked = Some(i.clone());
+            true
+        };
+        let out = mint_trial(route, &Trace { exchanges: vec![], inputs: vec![] }, &mut answers);
+        let asked = asked.expect("the plain trial ran");
+        assert!(!asked.contains_key("pageToken"), "nothing is sent for it: {asked:?}");
+        assert_eq!(out.plain_trial, Some(true));
+        assert!(!out.graph.steps[0].is_page_signed() && out.graph.scripts.is_empty());
+    }
+
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
     #[test]
     fn the_longest_list_is_how_many_records_an_answer_carried() {
@@ -4716,6 +4799,21 @@ mod tests {
         let page = walked("GET", url, "<html><body><h1>platformer</h1><a href='/g/1'>Platformer One</a><a href='/g/2'>Platformer Two</a><a href='/g/3'>Platformer Three</a></body></html>", true);
         let suggest = walked("GET", "https://games.example/autocomplete?query=platformer", r#"{"tags":[{"id":1,"name":"platformer"},{"id":2,"name":"platform"},{"id":3,"name":"pixel"}],"query":"platformer"}"#, false);
         assert_eq!(picked(url, "search games", vec![page, suggest]).unwrap(), "GET /search", "the page's results, not the suggestion call");
+    }
+
+    /// A results call that offers suggestions beside its results is still the results: the member named for them marks
+    /// a call only when it is most of the answer. A site's search API answering `results` and `suggestions` was dropped
+    /// for the page that frames it, which reads the same for every search.
+    #[test]
+    fn suggestions_beside_the_results_do_not_make_a_suggestion_call() {
+        let url = "https://help.example/support/?s=domain";
+        let page = walked("GET", url, "<html><body><h1>Support</h1><p>Search our guides for domain</p><a href='/a'>Contact us</a></body></html>", true);
+        let results: Vec<String> = (0..10).map(|n| format!(r#"{{"id":{n},"title":"Domain guide {n}","url":"https://help.example/domain-{n}","excerpt":"How to connect a domain, part {n}"}}"#)).collect();
+        let search = walked("GET", "https://api.help.example/v1/sites/7/search?query=domain", &format!(r#"{{"total":10,"results":[{}],"suggestions":[],"corrected_query":false}}"#, results.join(",")), false);
+        assert_eq!(picked(url, "search the support guides", vec![page.clone(), search]).unwrap(), "GET /v1/sites/7/search", "the search call, whatever rides beside its results");
+        // An answer that is its suggestions is still a hint.
+        let hint = walked("GET", "https://api.help.example/v1/sites/7/complete?query=domain", r#"{"query":"domain","suggestions":[{"id":1,"name":"domain"},{"id":2,"name":"domains"},{"id":3,"name":"domain mapping"}]}"#, false);
+        assert_eq!(picked(url, "search the support guides", vec![page, hint]).unwrap(), "GET /support/", "the page, not the hint");
     }
 
     /// The site's own name is not a goal word: "search MySQL site" asks for the search, and a path that spells the name

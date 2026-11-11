@@ -517,6 +517,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if !sends.is_empty() {
         out["also_sends"] = json!(sends);
     }
+    // What the call fell back on, and why, beside the notes on its inputs: an answer that came through the browser, a
+    // skipped sandbox or a second walk is right and slow, and nothing else in the reply says which.
+    let notes: Vec<String> = notes.into_iter().chain(r.fell_back.iter().cloned()).collect();
     if !notes.is_empty() {
         out["notes"] = json!(notes);
     }

@@ -1269,8 +1269,17 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
 /// browserless path can close it. Cookies are the jar's, and the caller's own values are theirs; neither is the page's
 /// to compute.
 pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
+    unsourced_among(a, i, host, |_| true)
+}
+
+/// `unsourced`, asked only of the values at the places `of` names. Sourcing a value reads every answer the walk holds,
+/// so a caller that cares about a few keys says which before that reading starts: asked of every value of every
+/// candidate, a walk of a busy page (hundreds of calls, megabytes of answers) spent minutes here and the ask that
+/// waited on it timed out.
+pub fn unsourced_among(a: &Trace, i: usize, host: Option<&str>, of: impl Fn(&Loc) -> bool) -> Vec<Loc> {
     let all = slots(&a.exchanges[i]);
     all.iter()
+        .filter(|s| of(&s.loc))
         .filter(|s| !matches!(s.loc, Loc::Cookie(_)))
         // The browser's own shape is the walk's, not the page's: its client hints, fetch metadata, priority and
         // languages are the transport's word about itself, and nothing on the page computes them.
@@ -2585,6 +2594,41 @@ mod held_tests {
         let urls: Vec<&str> = g.steps.iter().map(|s| s.url.as_str()).collect();
         assert!(!urls.iter().any(|u| u.contains("multitrack") || u.contains("/g/hit")), "{urls:?}");
         assert!(urls.contains(&"https://api.shop.example/visit"), "the site's own call that took the id still runs first: {urls:?}");
+    }
+
+    /// One answer, wrapped each way a site wraps JSON, is the same answer everywhere it is read: the shape the learner
+    /// records for a route (`answer_shape`), the JSON a call hands back (`json_body_like`) and the JSON that says
+    /// whether the call failed (`answer::not_an_answer`) all come from `Exchange::own_json`. A wrapping one reader knew
+    /// and another didn't was a route learned from an answer its own replay could not read, or a failure only one of
+    /// them saw.
+    #[test]
+    fn an_answer_reads_the_same_at_learn_time_and_at_call_time_however_it_is_wrapped() {
+        let answer = r#"{"results":[{"name":"Oak desk","price":"S$ 120"},{"name":"Pine desk","price":"S$ 80"}],"total":2}"#;
+        let failure = r#"{"api":"shop.search","data":{},"ret":["FAIL_SYS_TOKEN_EMPTY::the token is empty"],"traceId":"d74c5c52","v":"1.0"}"#;
+        let wrapped = |body: &str| -> Vec<(&'static str, String, String)> {
+            vec![
+                ("plain", "https://api.shop.example/search?q=desk".to_string(), body.to_string()),
+                ("in a callback", "https://api.shop.example/search?q=desk&callback=cb7".to_string(), format!("cb7({body})")),
+                ("behind a guard", "https://api.shop.example/search?q=desk".to_string(), format!(")]}}'\n{body}")),
+            ]
+        };
+        let plain: Value = serde_json::from_str(answer).unwrap();
+        for (how, url, body) in wrapped(answer) {
+            let e = exchange("GET", &url, None, vec![], &body);
+            assert_eq!(e.own_json().as_ref(), Some(&plain), "{how}: the answer's own JSON");
+            assert_eq!(answer_shape(&e, &[]), Some(shape(&plain)), "{how}: the shape a route records");
+            assert_eq!(e.json_body_like(Some(&shape(&plain))), Some(plain.clone()), "{how}: what a call hands back");
+            assert!(crate::answer::not_an_answer(&e, false).is_none(), "{how}: an answer is an answer");
+        }
+        for (how, url, body) in wrapped(failure) {
+            let e = exchange("GET", &url, None, vec![], &body);
+            assert!(crate::answer::not_an_answer(&e, false).is_some_and(|w| w.contains("says it failed")), "{how}: a failure is a failure");
+        }
+        // A stream's events are read by both as the list of them: the learner and the call agree on that shape too.
+        let stream = exchange("POST", "https://api.shop.example/search", None, vec![("content-type", "text/event-stream")], &format!("data: {answer}\n\n"));
+        let events = stream.own_json().expect("the stream's events");
+        assert_eq!(answer_shape(&stream, &[]), Some(shape(&events)));
+        assert_eq!(stream.json_body_like(None), Some(events));
     }
 
     /// A page's answer is what the learner judged it by: the state it embeds when that holds what the page shows, else

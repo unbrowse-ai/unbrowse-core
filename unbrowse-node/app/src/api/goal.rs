@@ -641,7 +641,7 @@ pub(super) fn own_records(mut r: Value, subject: &[String], fields: &[String]) -
 pub(super) fn page_values(url: &str) -> Vec<String> {
     let Ok(u) = url::Url::parse(url) else { return Vec::new() };
     let said = |v: &str| v.chars().count() >= 3 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().filter(char::is_ascii_digit).count() * 2 < v.chars().count();
-    let mut out: Vec<String> = u.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| said(v)).collect();
+    let mut out: Vec<String> = unbrowse_learn::trace::asked_pairs(&u).into_iter().map(|(_, v)| v).filter(|v| said(v)).collect();
     let site = u.host_str().unwrap_or_default().to_lowercase();
     for p in u.path_segments().into_iter().flatten() {
         let p = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
@@ -834,14 +834,15 @@ pub(super) fn reads_only<'a>(found: Vec<&'a store::Route>, goal: &str) -> Vec<&'
     found
 }
 
-/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`), the url's path
+/// What to call `route` with: the url's query values for the inputs they name (`?q=rust` gives `q`; a fragment written
+/// as a query, `#q=rust`, counts the same), the url's path
 /// segments where a step of the route takes an input from its own path (`/c/shoes/` gives the input that step reads
 /// there), the values a url that is one of the route's own calls sets where that call takes inputs, then the agent's
 /// own, which win.
 pub(super) fn inputs_for(route: &store::Route, url: &str, given: HashMap<String, String>) -> HashMap<String, String> {
     let Ok(u) = url::Url::parse(url) else { return given };
     let mut inputs: HashMap<String, String> =
-        u.query_pairs().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        unbrowse_learn::trace::asked_pairs(&u).into_iter().filter(|(k, _)| route.inputs.iter().any(|i| i.name == *k)).collect();
     inputs.extend(path_inputs(route, &u));
     if let Some(read) = route.graph.steps.iter().rev().find_map(|s| call_inputs(s, &u)) {
         inputs.extend(read);
@@ -861,7 +862,8 @@ pub(super) fn fits(route: &store::Route, url: &str) -> bool {
     // Every value the url's query sets is the page's own, or one the route takes: a route learned from `?search=planet`
     // that never bound it answers only planet (#23), and one that never sends `hitsPerPage` can't do a page that asks
     // for it.
-    let query_fits = u.query_pairs().all(|(k, v)| v.is_empty() || takes(&k) || root.query_pairs().any(|(rk, rv)| rk == k && rv == v));
+    let asked_on_the_walk = unbrowse_learn::trace::asked_pairs(&root);
+    let query_fits = unbrowse_learn::trace::asked_pairs(&u).iter().all(|(k, v)| v.is_empty() || takes(k) || asked_on_the_walk.iter().any(|(rk, rv)| rk == k && rv == v));
     let the_page = u.host_str() == root.host_str()
         && u.port_or_known_default() == root.port_or_known_default()
         && query_fits
@@ -995,7 +997,7 @@ pub(super) fn page_inputs(route: &store::Route, url: &url::Url, segments: &[Stri
     if mine.len() != segments.len() || mine == segments {
         return HashMap::new();
     }
-    let asked_by_query: Vec<String> = root.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let asked_by_query: Vec<String> = unbrowse_learn::trace::asked_pairs(&root).into_iter().map(|(k, _)| k).collect();
     let holding = |v: &str| route.inputs.iter().filter(|i| !asked_by_query.contains(&i.name) && i.default.as_deref().is_some_and(|d| unbrowse_learn::slots::piece_holds(v, d))).collect::<Vec<_>>();
     let mut read: HashMap<String, String> = HashMap::new();
     for (k, (was, now)) in mine.iter().zip(segments).enumerate() {
@@ -1080,7 +1082,7 @@ pub(super) fn takes_all<'a>(found: Vec<&'a store::Route>, given: &HashMap<String
 }
 
 pub(super) fn route_can_reuse_for_url(route: &store::Route, url: &str) -> bool {
-    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| u.query_pairs().any(|(_, v)| !v.is_empty()));
+    let has_query_value = url::Url::parse(url).ok().is_some_and(|u| unbrowse_learn::trace::asked_pairs(&u).iter().any(|(_, v)| !v.is_empty()));
     !has_query_value || !route.inputs.is_empty()
 }
 

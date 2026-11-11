@@ -91,8 +91,27 @@ mod tests {
         assert!(big.len() > BODY_CAP);
         let line = response_line("1", &serde_json::json!({ "mimeType": "application/json", "url": "https://x.example/api", "status": 200 }), &big);
         assert!(serde_json::from_str::<serde_json::Value>(line["body"].as_str().unwrap()).is_ok(), "the answer parses");
-        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &big);
+        let script = format!("(function () {{ var d = {big}; }})();");
+        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &script);
         assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
+    }
+
+    /// Data is data under any type: a stream's one long event, JSON behind a guard and JSON inside a callback are kept
+    /// whole like a JSON answer, since each cut short parses as nothing.
+    #[test]
+    fn an_answer_is_kept_whole_whatever_type_it_is_sent_as() {
+        let big = serde_json::json!({ "results": (0..60_000).map(|i| serde_json::json!({ "id": i, "title": format!("item {i}") })).collect::<Vec<_>>() }).to_string();
+        assert!(big.len() > BODY_CAP);
+        for (mime, body) in [
+            ("text/event-stream", format!("data:{big}\n\n")),
+            ("text/plain", format!("data: {big}\n\n")),
+            ("text/javascript", format!(")]}}'\n{big}")),
+            ("application/javascript", format!("cb7({big});")),
+            ("text/plain", big.clone()),
+        ] {
+            let line = response_line("1", &serde_json::json!({ "mimeType": mime, "url": "https://x.example/api?callback=cb7", "status": 200 }), &body);
+            assert_eq!(line["body"].as_str().unwrap().len(), body.len(), "{mime}: kept whole");
+        }
     }
 
     #[test]
@@ -2134,11 +2153,31 @@ const PAGE_BODY_CAP: usize = 4_000_000;
 const DATA_BODY_CAP: usize = 16_000_000;
 const BODY_CAP: usize = 1_000_000;
 
+/// Whether a body is data a route may hand back, read from what it is and not only from what its type says: JSON by
+/// its type or its first character, a stream of events (`text/event-stream`, `data:` lines), JSON behind a guard
+/// (`)]}'`), or JSON inside a call of a short name (`cb({…})`). A site sends its answers under whatever type its
+/// framework sets, and one cut at a script's allowance parses as nothing: a flight search streamed as one event of
+/// more than a megabyte was dropped from the walk's candidates whenever the list ran long.
+fn is_data(mime: &str, body: &str) -> bool {
+    if mime.contains("json") || mime.contains("event-stream") {
+        return true;
+    }
+    let head: String = body.trim_start().chars().take(96).collect();
+    if head.starts_with(['{', '[']) || head.starts_with("data:") || head.starts_with("event:") || head.starts_with(")]}'") {
+        return true;
+    }
+    // A callback's name, then the JSON it is handed: `cb7({`, `jQuery1234_5678([`.
+    head.split_once('(').is_some_and(|(name, rest)| {
+        let name = name.trim();
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')) && rest.trim_start().starts_with(['{', '['])
+    })
+}
+
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
     let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
     let cap = if mime.starts_with("text/html") {
         PAGE_BODY_CAP
-    } else if mime.contains("json") {
+    } else if is_data(mime, body) {
         DATA_BODY_CAP
     } else {
         BODY_CAP

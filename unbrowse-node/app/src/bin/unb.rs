@@ -83,7 +83,7 @@ fn main() -> ExitCode {
         eprintln!("usage: unb do <goal> [--url <page>] [name=value ...] [--fields <path,...>] | unb browse <command...> [--site <site>] [--goal <words>] | unb challenge <look|click|drag|type --text -|press|wait|done> [--url <page>] [--site <site>] [--session <name>] | unb search [words] | unb open <unbrowse://link> | unb call <id> [name=value ...] [--fields <path,...>] | unb logins | unb whoami | unb verify-candidates | unb verify <route> <entry> <amount> | unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--intent <intent id> | --bounty <id> --report <id>] | unb report <kind> <summary> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]");
         return ExitCode::from(2);
     };
-    let http = signed_client::plain(std::time::Duration::from_secs(330));
+    let http = client(WAIT);
     if let Err(e) = proven(&http, &base, &token) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -111,11 +111,11 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
         }
         Req::Post(path, body) => (reqwest::Method::POST, format!("{base}{path}"), Some(serde_json::to_vec(&body).map_err(|e| e.to_string())?)),
     };
-    let answer = signed_client::send(method, &url, token, body.as_deref(), &[], None).map_err(|e| match e {
-        signed_client::Failed::Send(e) => format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"),
+    let answer = signed_client::send(method, &url, token, body.as_deref(), &[], Some(WAIT)).map_err(|e| match e {
+        signed_client::Failed::Send(e) => unanswered(&e, base, WAIT),
         refused => refused.to_string(),
     })?;
-    serde_json::from_slice(&answer.body).map_err(|e| format!("the node's answer didn't read: {e}"))
+    serde_json::from_slice(&answer.body).map_err(|_| not_json(base, answer.status, &String::from_utf8_lossy(&answer.body)))
 }
 
 /// `unb mcp`: the node's MCP server (`/mcp`) over stdio, one JSON-RPC message a line, for an agent that starts its MCP
@@ -126,7 +126,7 @@ fn ask(base: &str, token: &str, req: Req) -> Result<Value, String> {
 fn mcp(base: &str, token: &str) -> ExitCode {
     use std::io::{BufRead, Write};
     use std::sync::{Arc, Mutex};
-    let http = signed_client::plain(std::time::Duration::from_secs(330));
+    let http = client(WAIT);
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let session: Arc<Mutex<Option<String>>> = Arc::default();
     let mut running = Vec::new();
@@ -180,9 +180,9 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     let body = serde_json::to_vec(message).ok()?;
     let held = session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let extra: Vec<(&str, &str)> = held.as_deref().map(|s| vec![("mcp-session-id", s)]).unwrap_or_default();
-    let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, None) {
+    let answer = match signed_client::send(reqwest::Method::POST, &format!("{base}/mcp"), token, Some(&body), &extra, Some(WAIT)) {
         Ok(a) => a,
-        Err(signed_client::Failed::Send(e)) => return refuse(format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")),
+        Err(signed_client::Failed::Send(e)) => return refuse(unanswered(&e, base, WAIT)),
         Err(other) => return refuse(other.to_string()),
     };
     if message.get("method").and_then(Value::as_str) == Some("initialize") {
@@ -194,6 +194,58 @@ fn mcp_one(http: &reqwest::blocking::Client, base: &str, token: &str, message: &
     match serde_json::from_slice::<Value>(&answer.body) {
         Ok(v) if !v.is_null() => Some(v),
         _ => refuse(format!("the node answered {} with nothing to read", answer.status)),
+    }
+}
+
+/// How long unb waits for the node's answer: the node's `CALL_WAIT_SECS` (`agent-api.json`'s `call_wait_secs`), as the
+/// SDKs and the MCP configs do, since a `do` may walk a page and a call may heal by walking it again.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(330);
+
+/// How long unb waits for the connection itself. The node is on this machine or a near one, so a connection not made in
+/// this long is a node that isn't there, said as such, never a slow answer.
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The client unb asks the node with for what isn't signed (the node's proof of itself, its health), waiting `wait` for
+/// an answer. Like the signed client (`signed_client::plain`), it follows no redirect: a request to the node goes only
+/// to the address it was made for.
+fn client(wait: std::time::Duration) -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_WAIT)
+        .timeout(wait)
+        .build()
+        .expect("a client with only timeouts set builds")
+}
+
+/// The node's answer to a request sent, as JSON, or what went wrong, said so the caller knows what to do next: a node
+/// that took the request and is still working on it (issue #544: a slow `do` was told as a dead node, and a healthy
+/// node was restarted) is not a node that isn't running, and neither is a node that answered with something unb can't
+/// read.
+fn answer(sent: reqwest::Result<reqwest::blocking::Response>, base: &str, wait: std::time::Duration) -> Result<Value, String> {
+    let res = sent.map_err(|e| unanswered(&e, base, wait))?;
+    let status = res.status();
+    let text = res.text().map_err(|e| unanswered(&e, base, wait))?;
+    serde_json::from_str(&text).map_err(|_| not_json(base, status, &text))
+}
+
+/// What unb says of an answer it can't read as JSON, with the start of what it sent.
+fn not_json(base: &str, status: impl std::fmt::Display, text: &str) -> String {
+    let shown: String = text.trim().chars().take(200).collect();
+    format!("the node at {base} answered ({status}), but not with JSON, so unb can't read it: {shown:?}. Is UNBROWSE_NODE the node's address?")
+}
+
+/// What a request that got no answer means. A failed connection is a node that isn't there; a timeout after it is a
+/// node that took the request and was still working when unb stopped waiting; anything else broke the answer on the way.
+fn unanswered(e: &reqwest::Error, base: &str, wait: std::time::Duration) -> String {
+    if e.is_connect() {
+        format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?")
+    } else if e.is_timeout() {
+        format!(
+            "the node at {base} took the request but hadn't answered after {} s, when unb stops waiting. The node is up, and the work may still be running on it",
+            wait.as_secs()
+        )
+    } else {
+        format!("the node at {base} took the request, but its answer broke off: {e}")
     }
 }
 
@@ -397,12 +449,7 @@ fn proven(http: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(
     let port = url::Url::parse(base).ok().and_then(|u| u.port_or_known_default()).ok_or_else(|| format!("UNBROWSE_NODE ({base}) isn't an address"))?;
     let mut challenge = [0u8; 32];
     getrandom::fill(&mut challenge).map_err(|e| e.to_string())?;
-    let answer: Value = http
-        .get(format!("{base}/v1/node/proof"))
-        .query(&[("challenge", hex::encode(challenge)), ("key", hex::encode(unbrowse_core::token_key(token)))])
-        .send()
-        .and_then(|r| r.json())
-        .map_err(|e| format!("couldn't reach the node at {base}: {e}. Is the Unbrowse app running?"))?;
+    let answer = answer(http.get(format!("{base}/v1/node/proof")).query(&[("challenge", hex::encode(challenge)), ("key", hex::encode(unbrowse_core::token_key(token)))]).send(), base, WAIT)?;
     if let Some(e) = answer.get("error").and_then(Value::as_str) {
         return Err(format!("the node at {base} couldn't prove who it is: {e}"));
     }
@@ -473,7 +520,7 @@ fn connect(base: &str, index: Option<u32>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let http = signed_client::plain(std::time::Duration::from_secs(330));
+    let http = client(WAIT);
     if let Err(e) = proven(&http, base, &token) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -773,6 +820,66 @@ mod tests {
         assert_eq!(mcp_agent(&["--agent".into(), "first".into()]), Ok(Some(None)));
         assert_eq!(mcp_agent(&["--agent".into(), "2".into()]), Ok(Some(Some(2))));
         assert!(mcp_agent(&["--token".into(), "unb_x".into()]).is_err(), "a token is never taken on the command line");
+    }
+
+    /// What unb says when a GET to a listener at `base` goes unanswered or answers badly, waiting `wait`.
+    fn said_for(base: &str, wait: std::time::Duration) -> String {
+        answer(client(wait).get(format!("{base}/v1/whoami")).send(), base, wait).expect_err("nothing here answers with JSON")
+    }
+
+    /// A node that took the request and is still working on it is a slow answer, never a dead node (issue #544): unb
+    /// says it waited, how long, and that the work may still be running, and doesn't ask whether the app is running.
+    #[test]
+    fn a_slow_answer_is_never_told_as_a_node_that_isnt_running() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Takes the connection and never answers, as a node busy with a long `do` does.
+        let held = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            drop(conn);
+        });
+        let said = said_for(&base, std::time::Duration::from_secs(1));
+        assert!(said.contains("hadn't answered after 1 s"), "{said}");
+        assert!(said.contains("may still be running"), "{said}");
+        assert!(!said.contains("Is the Unbrowse app running?"), "{said}");
+        held.join().unwrap();
+    }
+
+    /// Nothing listening is the one case that asks whether the app is running.
+    #[test]
+    fn a_failed_connection_asks_whether_the_app_is_running() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let said = said_for(&base, std::time::Duration::from_secs(5));
+        assert!(said.starts_with(&format!("couldn't reach the node at {base}")), "{said}");
+        assert!(said.ends_with("Is the Unbrowse app running?"), "{said}");
+    }
+
+    /// Something that answered, but not with JSON, is said as that, with what it sent.
+    #[test]
+    fn an_answer_that_isnt_json_is_said_as_such() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let other = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut asked = [0u8; 1024];
+            let _ = conn.read(&mut asked);
+            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 15\r\nconnection: close\r\n\r\n<html>hi</html>").unwrap();
+        });
+        let said = said_for(&base, std::time::Duration::from_secs(5));
+        assert!(said.contains("answered (200 OK), but not with JSON"), "{said}");
+        assert!(said.contains("<html>hi</html>"), "{said}");
+        assert!(!said.contains("Is the Unbrowse app running?"), "{said}");
+        other.join().unwrap();
+    }
+
+    /// unb waits as long as the node says a client should (`call_wait_secs`), like the SDKs.
+    #[test]
+    fn unb_waits_as_long_as_the_node_says_a_call_may_take() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../agent-api.json")).unwrap();
+        assert_eq!(Some(WAIT.as_secs()), manifest["local"]["call_wait_secs"].as_u64());
     }
 
     #[test]

@@ -63,6 +63,10 @@ pub struct RouteClient {
     /// A browser was opened for this call: a heal, a walled step or a signing page. The caller logs it when the route
     /// was someone else's.
     used_browser: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the call fell back on, and why, in the order it happened: the sandbox skipped, a step the browser ran, the
+    /// page walked again. A fallback that still answers is otherwise silent, and a route that only ever answers through
+    /// one looks healthy. The caller hands these back with the answer.
+    fell_back: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Chrome-shaped transport for the plain side of every call.
     chrome: bool,
     /// The page where the flow starts. When a call fails because the site has
@@ -112,7 +116,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, #[cfg(test)] wire: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, scratch_profile: None, session_reads_approved: false, owner_consent: None, held: None, #[cfg(test)] wire: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -272,6 +276,11 @@ impl RouteClient {
     pub fn with_shared_mint(mut self, allow: bool) -> Self {
         self.shared_mint = allow;
         self
+    }
+
+    /// What this call fell back on and why, in order (`fell_back`). Empty for a call that ran as the route says.
+    pub fn fell_back(&self) -> Vec<String> {
+        self.fell_back.lock().map(|f| f.clone()).unwrap_or_default()
     }
 
     /// Whether a browser was opened for this call (a heal, a walled step or a signing page).
@@ -557,7 +566,7 @@ impl RouteClient {
         let proxy = self.local_proxy();
         let mut transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
-                Ok(t) => Box::new(t),
+                Ok(t) => Box::new(t.as_sampled(&self.fingerprint)),
                 Err(_) => return false,
             },
             false => match HttpFetch::held_to_proxy(self.egress, proxy.as_deref()) {
@@ -799,6 +808,8 @@ impl RouteClient {
         }
         let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        let why = first.as_ref().err().map(|e| e.to_string().chars().take(160).collect::<String>()).unwrap_or_default();
+        said(&self.fell_back, format!("the call failed ({why}), so the node's browser walked the page again"));
         let sighting = mint.sight(&root);
         let _ = std::fs::remove_dir_all(&mint.capture_dir);
         let sighting = match sighting {
@@ -887,9 +898,10 @@ impl RouteClient {
         let proxy = self.local_proxy();
         let transport: Box<dyn Fetch> = match self.chrome {
             true => match crate::http::ChromeFetch::held_to_proxy(self.egress, proxy.as_deref()) {
-                // The request shape the walk's browser had: a Chrome-shaped ClientHello, and the client hints that
-                // browser sent on every request. A sample from a mint that recorded none says nothing.
-                Ok(t) => Box::new(t.with_client_hints(crate::http::ClientHints::of(&self.fingerprint))),
+                // The request shape the walk's browser had: a Chrome-shaped ClientHello, the client hints that browser
+                // sent on every request, and the user agent that names the same browser. A sample from a mint that
+                // recorded none says nothing.
+                Ok(t) => Box::new(t.as_sampled(&self.fingerprint)),
                 Err(e) => return (Err(e), ledger),
             },
             false => match HttpFetch::held_to_proxy(self.egress, proxy.as_deref()) {
@@ -937,6 +949,7 @@ impl RouteClient {
             page_html: graph.page_html.clone(),
             egress: self.egress,
             used_browser: self.used_browser.clone(),
+            fell_back: self.fell_back.clone(),
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
@@ -1178,6 +1191,8 @@ struct Runner {
     egress: crate::egress::Egress,
     /// Shared with the client: a browser was opened for this call.
     used_browser: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with the client: what the call fell back on, and why.
+    fell_back: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The requests the page's own code made, by `METHOD path`: read once per run, from the page opened with the
     /// caller's values (the browser bridge), and reused for every signed step after it.
     signed: std::cell::RefCell<HashMap<String, crate::sandbox::Signed>>,
@@ -1225,6 +1240,22 @@ impl Runner {
         }
         let (Some((_, home)), Ok(u)) = (self.home.as_ref(), url::Url::parse(url)) else { return false };
         u.scheme() == "https" && u.host_str().is_some_and(|h| crate::identity::same_site(home, h))
+    }
+
+    /// The site's own document for `page`, asked for as a browser's navigation asks, with this call's session. None when
+    /// the site answers anything but a page.
+    fn the_sites_page(&mut self, page: &str) -> Option<String> {
+        let url = url::Url::parse(page).ok()?;
+        if self.egress == crate::egress::Egress::Foreign && !self.on_the_routes_site(page) {
+            return None;
+        }
+        let headers = crate::site::Site::browser_headers(url.host_str()?, "").into_iter().filter(|(k, _)| k != "cookie").collect();
+        let asked = self.with_session_cookies(&Request { method: "GET".into(), url, exchange: usize::MAX, headers, body: None });
+        let ex = Fetch::fetch(self.transport.as_mut(), &asked).ok()?;
+        self.keep_set_cookies(&ex);
+        let body = ex.response_body.filter(|_| ex.status == 200)?;
+        let head = body.trim_start().get(..512.min(body.trim_start().len())).unwrap_or_default().to_ascii_lowercase();
+        (head.starts_with("<!doctype html") || head.contains("<html")).then_some(body)
     }
 
     /// The session's cookies as a browser sends what it holds: to the session's own host whole, and down the site
@@ -1450,6 +1481,15 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
     }
 }
 
+/// Notes one fallback of a call, once: the same step falling back on every retry is one thing to say.
+fn said(fell_back: &std::sync::Mutex<Vec<String>>, what: String) {
+    if let Ok(mut all) = fell_back.lock() {
+        if !all.contains(&what) {
+            all.push(what);
+        }
+    }
+}
+
 impl Fetch for Runner {
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.transport.allows(req)
@@ -1497,7 +1537,29 @@ impl Fetch for Runner {
         }
         // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
         // is not signable by it later either.
-        if !self.scripts.is_empty() && !self.sandbox_off.get() {
+        if !self.scripts.is_empty() && !self.sandbox_off.get() && !crate::sandbox::available() {
+            eprintln!("   [sign] no signing runtime on this machine: the sandbox is skipped");
+            said(&self.fell_back, "this machine has no runtime to run the page's code in, so the sandbox was skipped".to_string());
+            self.sandbox_off.set(true);
+        }
+        // The walk's page carries what the walked page was asked, written into its document (a search the server
+        // rendered): booted at another value's address it signs the walked call again, and the caller is answered
+        // with the walk's data. A page opened for another value is the site's own document for that address; when the
+        // site won't hand one over, the browser reads the page.
+        let sandbox = !self.scripts.is_empty() && !self.sandbox_off.get();
+        let html = if !sandbox {
+            None
+        } else if for_another_value {
+            let asked = self.the_sites_page(&page);
+            if asked.is_none() {
+                eprintln!("   [sign] the site did not hand over the page for this value: the sandbox is skipped");
+                said(&self.fell_back, "the site did not hand over the page for this value, so the sandbox was skipped".to_string());
+            }
+            asked
+        } else {
+            Some(self.page_html.clone().unwrap_or_default())
+        };
+        if let Some(html) = html {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
             // The cookie this request would carry, in a browser's order: the page is asked with the session the call
             // sends, not with the jar wholesale (a header token is not a cookie).
@@ -1505,7 +1567,6 @@ impl Fetch for Runner {
             // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
             // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
             let page_cookies = self.jar.iter().filter(|(k, v)| self.may_send(k, v)).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            let html = self.page_html.clone().unwrap_or_default();
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
@@ -1595,6 +1656,7 @@ impl Fetch for Runner {
         }
         let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        said(&self.fell_back, format!("the sandbox did not make the page's own call ({key}), so the node's browser opened the page to make it"));
         let made = browser.signed_page(&page);
         // The page has been read for this run whether or not it made the call asked about: asking it again would
         // load the same page and make the same calls, which is a visit's cost for no new answer.
@@ -1641,6 +1703,16 @@ impl Fetch for Runner {
         }
         if plain.status == 403 && !self.refused_on_the_walk.contains(&req.exchange) {
             eprintln!("   [debug] step {} {} -> 403 (a wall): the browser runs it", req.exchange, req.url.path());
+            // What the refused request looked like, by header name and in order: the shape a door reads. Values stay
+            // out but for the ones that say which browser asks, which a door checks against the transport under them.
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                let shape: Vec<String> = req
+                    .headers
+                    .iter()
+                    .map(|(k, v)| if k.eq_ignore_ascii_case("user-agent") || k.to_ascii_lowercase().starts_with("sec-ch-ua") { format!("{k}={v}") } else { k.clone() })
+                    .collect();
+                eprintln!("   [debug] the refused request sent {shape:?}");
+            }
         }
         if plain.status != 403 || self.refused_on_the_walk.contains(&req.exchange) {
             if plain.status >= 400 {
@@ -1659,6 +1731,7 @@ impl Fetch for Runner {
             return Ok(plain);
         }
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        said(&self.fell_back, format!("{} answered 403 to a plain request, so the node's browser made that step", req.url.path()));
         let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
         self.walled.insert(req.exchange);
         // The browser's answer is held to the same rule as the plain one's: it never replaces the owner's session.
@@ -2603,6 +2676,7 @@ mod tests {
             page_html: None,
             egress: crate::egress::Egress::Own,
             used_browser: Default::default(),
+            fell_back: Default::default(),
             fingerprint: serde_json::Value::Null,
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
@@ -2734,6 +2808,87 @@ mod tests {
                 main_frame: Some(true),
             })
         }
+    }
+
+    /// A site whose page carries the search it was asked, written into the document by the server.
+    struct RenderedSearch;
+    impl Fetch for RenderedSearch {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let q = req.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.to_string());
+            let (status, body) = match (req.url.path(), q) {
+                ("/search", Some(q)) => (200, format!("<!doctype html><html><head><script>window.__SEARCH__ = {{ q: '{q}' }};</script></head><body></body></html>")),
+                _ => (404, String::new()),
+            };
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: vec![],
+                response_body: Some(body),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            })
+        }
+    }
+
+    /// The walk's page holds the walked search in its document. Opened for another value, the sandbox boots the
+    /// site's own document for that address, so the page signs the call the caller asked for and not the walk's.
+    #[test]
+    fn a_page_opened_for_another_value_boots_the_sites_document_for_it() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let mut r = runner("https://www.shop.example/");
+        r.transport = Box::new(RenderedSearch);
+        r.page = Some("https://www.shop.example/search?q={q}".to_string());
+        r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'walked' };</script></head><body></body></html>".to_string());
+        r.scripts = vec![crate::signing::Script {
+            url: "https://cdn.shop.example/app.js".into(),
+            body: "fetch('/api/search', { method: 'POST', headers: { 'x-sig': 'sig-' + window.__SEARCH__.q }, body: JSON.stringify(window.__SEARCH__) });".into(),
+        }];
+        let asked = Request { method: "POST".into(), url: "https://www.shop.example/api/search".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        let signed = r.sign_request(&asked, &HashMap::from([("q".to_string(), "asked".to_string())])).expect("the page's signed call");
+        assert_eq!(signed.body.as_deref(), Some(br#"{"q":"asked"}"#.as_slice()), "{:?}", signed.body.as_deref().map(String::from_utf8_lossy));
+        assert!(signed.headers.iter().any(|(k, v)| k == "x-sig" && v == "sig-asked"), "{:?}", signed.headers);
+
+        // The walked value still boots the page the route carries: nothing is asked of the site for it.
+        let mut r = runner("https://www.shop.example/");
+        r.transport = Box::new(RenderedSearch);
+        r.page = Some("https://www.shop.example/search?q=walked".to_string());
+        r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'carried' };</script></head><body></body></html>".to_string());
+        r.scripts = vec![crate::signing::Script {
+            url: "https://cdn.shop.example/app.js".into(),
+            body: "fetch('/api/search', { method: 'POST', headers: {}, body: JSON.stringify(window.__SEARCH__) });".into(),
+        }];
+        let signed = r.sign_request(&asked, &HashMap::new()).expect("the page's signed call");
+        assert_eq!(signed.body.as_deref(), Some(br#"{"q":"carried"}"#.as_slice()));
+    }
+
+    /// A call that falls back says so, with why, and says each thing once: a fallback that still answers is otherwise
+    /// silent, and a route that only ever answers through one reads as healthy.
+    #[test]
+    fn a_fallback_is_said_with_its_reason_and_once() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let mut r = runner("https://www.shop.example/");
+        r.transport = Box::new(RenderedSearch);
+        // The site has no page at this address: nothing to boot for the new value.
+        r.page = Some("https://www.shop.example/gone?q={q}".to_string());
+        r.page_html = Some("<!doctype html><html><body></body></html>".to_string());
+        r.scripts = vec![crate::signing::Script { url: "https://cdn.shop.example/app.js".into(), body: "1".into() }];
+        let asked = Request { method: "POST".into(), url: "https://www.shop.example/api/search".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        let inputs = HashMap::from([("q".to_string(), "asked".to_string())]);
+        assert!(r.sign_request(&asked, &inputs).is_none(), "no page, and no browser to fall back on");
+        assert!(r.sign_request(&asked, &inputs).is_none());
+        let told = r.fell_back.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("did not hand over the page"), "{told:?}");
     }
 
     /// The same page, answering with the cookie it was sent: nothing new.
