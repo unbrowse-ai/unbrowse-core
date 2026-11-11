@@ -521,7 +521,10 @@ setting where both exist.
 | `UNBROWSE_MINT_DEBUG`, `UNBROWSE_TLS_DEBUG`, `UNBROWSE_WIRE_DEBUG` | Debug output from the mint, the TLS stack and the wire (`crates/learn`) |
 | `UNBROWSE_ALPS_OLD` | Sends ALPS under its old codepoint (`crates/learn/src/http.rs`) |
 
-`unbrowse` reads `UNBROWSE_APP` and `UNBROWSE_BIN` to find the app and the programs (§3).
+`unbrowse` reads `UNBROWSE_APP` and `UNBROWSE_BIN` to find the app and the programs (§3). An app `UNBROWSE_APP` names
+runs only when its signature names the vendor's team, as an installed one does. `UNBROWSE_UNCHECKED_APP=<absolute path
+of the app>` runs a build of one's own with signature checks off, and every run says so on stderr
+([SECURITY.md](../SECURITY.md)).
 
 ---
 
