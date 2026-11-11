@@ -2922,11 +2922,11 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///   unbrowse-node chain kept release <key>
 ///                                       forgets one after you checked the chain (asked in your own dialog)
 ///   unbrowse-node chain deploy [--pool <usdc> <unb>]
-///                                       deploys the domain proofs, the five route-coin contracts and Settlement (and
+///                                       deploys the domain proofs, the four route-coin contracts and Settlement (and
 ///                                       UNB and a pool where the network names none) to the live chain, signed by the
-///                                       owner's key, and writes ~/.unbrowse/networks/<name>.json. The chain's own v4
-///                                       PoolManager and the curves' fee recipient come from the operator's machine
-///                                       (`UNBROWSE_<NET>_POOL_MANAGER`, `UNBROWSE_<NET>_FEE_RECIPIENT`).
+///                                       owner's key, and writes ~/.unbrowse/networks/<name>.json. The curves' fee
+///                                       recipient comes from the operator's machine
+///                                       (`UNBROWSE_<NET>_FEE_RECIPIENT`).
 ///   unbrowse-node chain deploy … --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's

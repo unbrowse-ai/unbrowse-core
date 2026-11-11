@@ -76,9 +76,8 @@ every call to prove its answer.
 
 **Not built yet.**
 
-- Embeddings and the pinned model (R2.24), exploration picks for unverified entries (R3.4, R3.36), the reported pass
-  rate and default entry (R5.16 to R5.19), reputation (R5.2), commit-and-reveal reports (R5.7), and the false-fail gate
-  (R4.26 to R4.29).
+- Embeddings and the pinned model (R2.24), the reported pass rate and default entry (R5.16 to R5.19), commit-and-reveal
+  reports (R5.7), and the false-fail gate (R4.26 to R4.29).
 - Capacity, which in the spec skips a wallet's entries once they take their day's fees (R3.6, R6.12). See
   [Payments and UNB](payments-and-unb.md).
 

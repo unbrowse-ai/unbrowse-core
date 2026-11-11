@@ -165,7 +165,7 @@ The papers repo's `AGENTS.md` says the same.
 
 - **Ping him only for an important decision.** Important means it sets the direction, it's hard to undo, and Lewis
   hasn't decided it: what Unbrowse builds or sells and for whom, the launch gates, customer prices, the token's supply
-  and allocation, the fee split, the bond and the burn, and the constitution.
+  and allocation, the fee split, route coins and the burn, and the constitution.
 - **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
   adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
   detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a

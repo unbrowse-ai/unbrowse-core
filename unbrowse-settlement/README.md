@@ -1089,9 +1089,7 @@ artifact whose ABI or code (metadata aside) differs from the build, or every con
 settlement job runs both checks after its tests.
 
 The node's code that drove the domain witnesses (its witness duty, and the `domain_prove_http`, `domain_recheck`,
-`witness_lock` and `witness_unlock` commands) calls `Domains` functions that no longer exist, and goes in the node's own
-change; so do the open values its `chain deploy` passed to `Domains`' constructor. Until then the node's embedded
-`Domains` artifact is the older one: regenerate it with the commands above.
+`witness_lock` and `witness_unlock` commands) is gone with them, and its embedded artifacts are these contracts'.
 
 ---
 

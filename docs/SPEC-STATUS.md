@@ -1,92 +1,39 @@
 # Spec status
 
-> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
-> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
-> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md)).
-> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
-> it changes only when that PR merges.
+Where the code stands against the protocol specification, [`papers/protocol.md`](../papers/protocol.md), chapter by
+chapter. That copy is the route-coin specification, synced from `protocol/spec/` in unbrowse-papers
+(`papers/sync.py check`), and its Annex A is held to the code's own constants by `papers/params_check.py`. The concept
+pages ([`concepts/`](concepts/papers.md)) explain the ideas, and each ends with what is in the code today.
 
-This page tracks where the code stands against every numbered rule in the protocol specification,
-[`papers/protocol.md`](../papers/protocol.md). That copy is the specification as merged, from before route coins; the
-current design is `protocol/spec/` in unbrowse-papers (PR 105), and this page has not been redone against it. This
-page says what unbrowse-core `main` does
-about each rule. Where the two disagree, the page records what the code does, and the spec is left unchanged. The
-concept pages ([`concepts/`](concepts/papers.md)) explain the ideas, and each one ends with what is in the code today.
+This page was rewritten on 11 November 2026, when the route-coin contracts replaced the earlier economy (the five-way
+split, the entry bond, the route pool, the fraud court and the bounty stakes). The rule-by-rule tables that stood here
+were checked against the earlier specification and went with it; they are in this repository's history. The rules have
+not yet been re-checked one by one against the new text, so a row below says what is built and names where, and
+doesn't claim every numbered rule of its chapter.
 
-| Part | Covers |
-|---|---|
-| [Part 1](spec-status/part-1.md) | §0 to §5: conventions, roles and keys, routes and listing, calling and paying, fees and the split, reports and ranking |
-| [Part 2](spec-status/part-2.md) | §6 to §11: the bond and capacity, serving, bounties, supply and allocation, what no version may change, launch. Also Annex A (parameters) and Annex C (open items) |
+| Chapter | Status | Where |
+|---|---|---|
+| 0. Conventions | Built: epochs counted in the chain's blocks, fixed at deployment (R1.28) | `LeanSettlement.epoch`, `epoch_blocks` in the network file |
+| 1. Accounts, wallets and identity | Built: the node's own wallet, agent keys with a cap per epoch and an expiry, an optional linked wallet, one wallet paying for several nodes, the ERC-8004 identity registered by the node itself. No admin key on any contract (R1.10) | `agents.rs`, `link.rs`, `erc8004.rs`, `LeanSettlement.authorizeAgent`; [ONBOARDING.md](ONBOARDING.md) |
+| 2. Routes, credentials and listings | Built: signed listings under posted roots, credit to the earliest root at a body's first claim, delisting and relisting, automatic sharing. Not built: embeddings and the pinned model (R2.24); matching is by words | `listing.rs`, `autolist.rs`, `Listings.sol`; [LISTINGS.md](LISTINGS.md), [SHARING.md](SHARING.md) |
+| 3. Discovery, calling and settlement claims | Built: running EIP-712 vouchers, receipt lines claimed with a Merkle proof, the claim window, the payee first, the payer's backstop and the watchtowers, a node's own routes free to its own agents. Differs: one price per contributor (`setFee`), where the spec has a schedule per entry (R3.30, R3.31). Not built: capacity (R3.6, R6.12) | `chain/claims.rs`, `chain/served.rs`, `watchtower.rs`, `LeanSettlement.claimBatch`; [MONEY.md §2](MONEY.md#2-every-action-that-needs-funds) |
+| 4. Fee splits, website escrow and free-failure bounds | Built: the 65 / 30 / 5 split with no server's or platform's share, escrow per domain released to a wallet proven by DNSSEC only (`decide.dnssec-only`), the free-failure cap by count and by value (`decide.fail-value-five`), the burn batch. Not built: the statistical false-failure gate (R4.26 to R4.29), which the spec leaves to clients | `LeanSettlement._claim`, `Domains.sol`, `FailureCap.sol`; [MONEY.md §3](MONEY.md#3-where-money-flows) |
+| 5. Ranking, selection and diagnostic reports | Built: `S = √(Q·M)` computed by each node from chain reads, counted stake weighted by exit delay, the 24-hour price window, last-out collateral, 5% of read picks kept for entries with no rank. Not built: the reported pass rate and default entry (R5.16 to R5.19), commit-and-reveal reports (R5.7) | `rank/coin.rs`, `coin_rank`; [Search and ranking](concepts/search-and-ranking.md) |
+| 6. Route coins, curves and pay-then-buy settlement | Built: one fixed-supply coin per credited entry on a permanent constant-product curve against UNB (no graduation, `decide.no-graduation`), the 1% trade fee and the snipe tax, staking in lots by exit delay with earnings from a running sum (nothing vests, `decide.no-claims-vest`), the fetch paying earlier stakers and buying for the payer within the drift bound, held buys completed later, the listing's first buy on by default (`decide.dev-buy-default-on`). No bond and no slashing (`decide.no-bond-no-slash-11nov`) | `src/coins/` ([reference](../unbrowse-settlement/src/coins/README.md)), `chain/coins.rs`; modelled in [`spec/coins/`](../unbrowse-settlement/spec/coins/README.md) |
+| 7. Peer-to-peer serving, liveness and the hash table | Built: the libp2p network, provider records, holding and serving bodies, light mode, the dark set (each node's own, in memory). Partly: per-peer rate limits (R7.18, R7.26). Nothing is paid for serving | `crates/net`, `peers.rs`; [NETWORK.md](NETWORK.md) |
+| 8. Bounties as judge-free limit orders | Built: post, confirm by the poster's own claimed call, settle, release by use capped at 5% of the USDC paid, refund; the node's bounty steps judged by the owner's agent, off by default | `CoinBounties.sol`, `chain/bounty.rs`, `autobounty.rs` |
+| 9. Token supply, genesis allocation and burns | Built: buy-and-burn from the burn buffer once an epoch, the snipe tax burned. Outside this repository: the supply and allocation of mainnet's UNB, which the contracts take as an existing token | `LeanSettlement.burnBatch`, `RouteCoins.sol` |
+| 10. Constitutional commitments and voluntary upgrades | Built: every contract immutable, no owner, no pauser, no upgrade path; a node holds a deployment to this build's code and the protocol's numbers before it uses it | `chain/conform.rs`; [contracts reference](../unbrowse-settlement/README.md) |
+| 11. Staged launch, safety gates and handover | Not started: no network has the route-coin contracts deployed. The deployment of the contracts before route coins on Arc testnet is no longer read | [OPERATIONS.md](OPERATIONS.md) |
+| Annex A. Parameters | 58 keys are mapped to a constant in the code and checked on every pull request; the keys with nothing in the code yet are listed as unmapped in `papers/params-map.json` | `papers/params_check.py` |
 
-## Counts
+## How this is checked
 
-322 rules were first checked against `main` at `e8f59f82` on 31 October 2026, and the rows were re-checked against
-`main` at `f30d4264` on 3 November 2026. A status of "built" names a code path the auditor read, not a doc that says
-so. The counts below are counted from the rows of the two parts.
-
-| | built | partly | differs | not built | n/a | unknown |
-|---|---|---|---|---|---|---|
-| §0–§5 (163 rules) | 70 | 40 | 11 | 21 | 21 | 0 |
-| §6–§11 (163 rules) | 73 | 11 | 1 | 10 | 66 | 2 |
-| **All 326** | **143** | **51** | **12** | **31** | **87** | **2** |
-
-Counting epochs in blocks (issue #199) moved R0.7, R1.20 and R1.28 from differs to built.
-
-Roadmap item 8 (branch `domain-proof`, 1 November 2026) moved five rows: R4.14 to built, R4.15 from n/a to built,
-and R3.32, R4.11 and R4.17 to partly (the chain stores a site's policy). Its follow-up, the node honouring that policy
-(`sitepolicy.rs`), moved R3.32 and R4.17 on to built; R4.11 stays partly (no execute line pays the price). On
-11 November 2026 the owner removed R4.15, the domain proof by HTTP witnesses: its row is **removed** and counted as
-n/a, the `domain.*` witness parameters of Annex A are kept as **retired**, and a domain is proven by DNSSEC only
-(R4.14). A domain without DNSSEC can't be proven; its site share waits in escrow.
-
-Bounties (branch `feat/bounty-bounties`, 2 November 2026) rewrote §8 against the papers' bounty-stake chapter (papers
-PR lekt9/unbrowse-papers#46, merged; staging 6ab23ea), whose chapter has 30 rules where staging's had 25: 15 built,
-15 retired. The adopted parameters are constants (builder share 50%, respond window 30 epochs, on); R8.5 pays the next
-builder 50% of what remains.
-
-Spec §84 (3 November 2026; core PR #205, 4 November 2026) moved the bounties onto its rules. The release is the
-poster's named call: a receipt line's `bounty` field names one stake and one report (R3.14), and Settlement's claim of
-that line releases the stake (R8.26). Reports are filed per stake, with single and batch declines (R8.4, R8.28, R8.31).
-A line counts only at `max(fee, 1 unit)` (R4.33). The owner decided R8.11 on 4 November 2026: every deployment ships the
-bounties (`DeployLean`, `chain deploy`, the devnet).
-
-The node's bounty steps (spec §88, papers PR lekt9/unbrowse-papers#70, 4 November 2026) added R8.32 to R8.35, all
-client rules and all built (`autobounty.rs`): the node reports, releases and declines for its owner as its agent judges,
-off by default since the external security review round 3, 2026-11-04 (R8.35 departs: `bounty auto on` starts it), and a release or decline waits on the owner's yes. Since §84 a release is the node naming the owner's next paid call to the
-reported entry once the agent says yes; the node then claims that line itself.
-
-The re-check of 3 November moved rows the code had caught up with: the free-failure cap (`FailureCap.sol`: R4.20 to
-R4.25, R4.29, R10.4, R7.5, R7.6), listings learned at first claim with credit to the earliest root (`Listings.sol`:
-R1.3, R2.4, R2.15, R2.16, R2.18, R3.13, R3.22), fraud proofs (R2.11, R6.6), a node's own routes free to its own agents
-(R3.12, R3.34), and contracts with no admin (R1.10, R10.3). Rules the papers retired in spec §78 (no ratings), §79 (no
-relayer, no pay on fetch) and §80 (no reserve builders part) are n/a. Against the papers' staging at faa967d it added
-the rules the pages lacked (R2.14a, R6.36, R7.29, all built), and moved R5.3, R9.2 and R9.28 to built. Main's own
-changes of 3 November are kept: R1.22 (#155) and R1.25 (#160) built, R3.4's text (#156).
-
-Spec §92 item D9 (core, 5 November 2026) closed a dodge in R6.9 without changing a status: a claim whose withholding
-swap failed, for example because a batch of claims was too big for the pool's 1% impact limit, used to be paid in full.
-Now the withheld half waits in Settlement as USDC for the claim's routes, is swapped and staked by the wallet's
-`stakeHeld` at most 0.5% of the pool a swap, and is forfeited by a fraud proof. It is never paid out. The 50% share is
-unchanged.
-
-The 2026-11-02 contract audit's fixes (4 Highs, 11 Mediums) changed no status but tightened rules: R8.26 (only the
-poster's explicit verify of one report releases), R8.5 (a failed builder is never repaid on that stake), R8.28 (decline
-cursor, one live report per builder, withdrawal held only by reports from before it), the line rules behind R6.27 and
-R8.26 (a line for less than the entry's fee checks, spends and counts nothing, S-1), R6.30 (delegation splits first; delegation itself was retired by spec §89 on 4 November 2026),
-R6.16 (commitments bind the evidence; since issue #184, no granted key is evidence at all), R2.18 (credit final after 7 epochs) and
-R4.14 (an HTTP binding's inception was its bind time; moot since R4.15's removal). R8.26, R8.5, R8.28 and the S-1 floor are also being written into
-the papers by a separate run; R2.18's finality is a spec change still to be written.
-
-Statuses:
-- **n/a** covers launch, governance, disclosures, open questions, off-chain process and rules the spec has removed.
-- **unknown** marks the two rules whose answer lies outside this repo (R9.1, R10.2: the mainnet UNB's source).
-
-§0's informative note on versioned files and protocols adds no rule, so it isn't counted; it is built (roadmap item 9,
-[part 1 §0](spec-status/part-1.md#0-conventions)).
-
-Annex A was re-checked on 3 November against the papers' `protocol/params.toml` at staging faa967d. Of its 132
-parameters, 84 match the code, 10 match in part, 1 has another value in the code (`liveness.detection_lag`), 19 have
-nothing in the code yet, 16 are launch or owner decisions or left open, and 2 are unknown. It also keeps, marked
-retired, the 12 keys the papers removed (`relay.margin`, now `fees.batch_margin`; `fees.fetch_authorisation`; the
-refund right's `min_sites` and `min_epochs`; `partner.*`; `pool.fee_later*`; `agent.confirm_*`;
-`launch.gate_payers`; `bond.share_multiple`).
+- **The text.** `python3 papers/sync.py check` fails when `papers/` differs from the papers repository at the ref it
+  records.
+- **The numbers.** `python3 papers/params_check.py` reads each mapped parameter's value out of the contract or node
+  source and fails on a mismatch.
+- **The design's model.** `unbrowse-settlement/spec/coins/` is the Quint model the contracts were built from; its
+  traces are replayed against the contracts (`test/coins/QuintCoinsTraces.t.sol`).
+- **The contracts.** The audits, their findings and the test that closes each are in the
+  [coin contracts' reference](../unbrowse-settlement/src/coins/README.md).

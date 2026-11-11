@@ -508,6 +508,7 @@ setting where both exist.
 | `UNBROWSE_CHAIN` | The chain, over the `chain` setting: `devnet`, `arc-testnet`, `arc-mainnet` |
 | `UNBROWSE_RPC` | A live network's RPC, instead of the one `app/src/arc.rs` names |
 | `UNBROWSE_<NETWORK>_<USDC\|UNB\|POOL>` | A token or pool for `chain deploy` to build on, over the network file's `existing` (`UNBROWSE_ARC_MAINNET_UNB` names mainnet's UNB, which the repository's `arc-mainnet.json` doesn't; `chain::network_file`) |
+| `UNBROWSE_<NETWORK>_FEE_RECIPIENT` | Who the 1% trade fee of every route coin accrues to, fixed for good by `chain deploy`; else the deploying key. A mainnet deploy refuses to go without it ([OPERATIONS.md](OPERATIONS.md)) |
 | `UNBROWSE_SITE` | The site tried first for sign-in, its relay and the linked owner's events (`https://…`, no path) |
 | `UNBROWSE_DEVNET_PORT` | The devnet's Anvil port (8546) |
 | `UNBROWSE_DEVNET_FORK` | What a new devnet forks: `arc-testnet` by default, another network's name, or `none` |

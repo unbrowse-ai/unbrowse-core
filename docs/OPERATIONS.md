@@ -354,7 +354,7 @@ read instead from `~/.unbrowse/networks/<name>.json` when that exists (`chain::n
 |---|---|---|
 | `chain_id` | 5042002 | 5042 |
 | `registry_from` (the block ERC-8004 registrations are read from) | 69,700,000 | 28,500,000 |
-| `deployment` | Settlement `0xdb93…272f` and Bounties `0xe28a…3f29`, deployed 6 November 2026 at block 71,006,209 by `0x8B4d…8C81`, which holds the test UNB's faucet and the platform share | `null` |
+| `deployment` | `null`: the deployment of the contracts before route coins (Settlement `0xdb93…272f`, 6 November 2026) is no longer read, and the route-coin contracts are not deployed yet | `null` |
 | `existing.usdc` | Arc's USDC, `0x3600…0000` | Arc's USDC, `0x3600…0000` |
 | `existing.unb` | `null`: the deploy makes a test UNB | `null`: named on the deploying machine with `UNBROWSE_ARC_MAINNET_UNB` |
 | `existing.pool` | `null`: the deploy makes a stand-in pool | `null`: the same |
@@ -368,13 +368,13 @@ they do.
 ### The command
 
 ```
-unbrowse-node chain deploy --juror-stake <unb> [--pool <usdc> <unb>]
+unbrowse-node chain deploy [--pool <usdc> <unb>]
 ```
 
-`--juror-stake` is the value the papers leave OPEN (owner): `fraud.juror_stake`, in whole UNB. It is required and fixed
-for the deployment's life; it has no default, and zero is refused.
+Nothing is named on the command line but the pool's seed: every number the contracts hold is the spec's, fixed for the
+deployment's life.
 
-One more value is fixed by the deploy and read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
+One value is read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
 (R1.28). It is the chain's own pace, so it has no default either: measure it and set it in the network's file first,
 or the deploy refuses. Measure it over a week of the chain's blocks, as a day's share of them
 (`arc::tests::a_networks_epoch_blocks_are_a_day_of_its_blocks`, which reads the last week), and round it: a small drift
@@ -386,15 +386,15 @@ from a day is accepted, since nothing on chain corrects for it. The owner's numb
 | arc-mainnet | not set | measured for a week before its deploy, then set in `arc-mainnet.json` |
 
 Nothing can change it afterwards, and a node refuses a deployment whose `epochBlocks()` isn't the file's. If the chain's block time later moves, every epoch moves with it:
-blocks made faster shorten vesting, unbonding, withdrawal and claim windows in proportion, until a new deployment.
+blocks made faster shorten the escrow wait and the withdrawal and claim windows in proportion, until a new deployment.
 
 It runs on the live chain the node is set to (`UNBROWSE_CHAIN`, else the `chain` setting; the RPC from `arc.rs` unless
-`UNBROWSE_RPC` names another), signed by the node's own root key. Settlement's `platform` (the 5% share's recipient, with
-no other power: the pool, the DNSSEC trust anchors and the escrow wait are fixed by the deploy) is the address
-`UNBROWSE_<NETWORK>_PLATFORM` names, or `existing.platform` in the owner's network file, else that key. **It can never be
-changed**, and the key is a node's, online, so on mainnet it must be named: use a multisig. The platform is also the
-disclosed canary operator (R1.10, R5.9): a node counts canary sets only from that address, so a multisig has to send
-them too. It needs no running node. It refuses:
+`UNBROWSE_RPC` names another), signed by the node's own root key. The curves' fee recipient (who the 1% trade fee of every route coin accrues to,
+with no other power: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed by the
+deploy) is the address `UNBROWSE_<NETWORK>_FEE_RECIPIENT` names, or `existing.fee_recipient` in the owner's network
+file, else that key. **It can never be changed**, and the key is a node's, online, so on mainnet it must be named: use
+a multisig. No address takes a share of fees, and no canary operator is disclosed, so a node counts no canary sets. It
+needs no running node. It refuses:
 
 - on the devnet;
 - while the node is running on this machine, or while the key has a write still pending: anything else writing with
@@ -413,18 +413,18 @@ token comes from the deployer's balance. Arc testnet names Arc's USDC, so it nee
 deployer's wallet. On mainnet no pool is seeded: the deploy builds on UNB's existing pool (below).
 
 It deploys, in order: the test USDC and test UNB if the file names none, the stand-in `UnbPool` (minting, approving
-and seeding it), the leak proof's verifier, the route stakes, the domain proofs (`Domains`, which makes the DNSSEC
-verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`. The route stakes and the domain proofs
-both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
-another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
+and seeding it), the domain proofs (`Domains`, which makes the DNSSEC verifier on the root's anchors and holds the
+escrow wait), the four route-coin contracts (`RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties`) and
+`LeanSettlement`. Each of the first five names the address the key's contract after them will have, and each
+constructor refuses a neighbour that names another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
 write took it (`chain::settlement_lands`). The escrow wait (`escrow_wait` in the network file, else
 `UNBROWSE_ESCROW_WAIT`, else 14 epochs) is how long a DNSSEC-proven domain's shares are held before they are paid.
 
 A deploy that stops partway (the RPC gone, the gas run out) picks up where it stopped when run again with the same
 flags and variables. Each contract it makes is written to `~/.unbrowse/networks/<net>.deploying.json` as it goes, and a
-rerun uses each one still on the chain, the pool's seed included, so nothing is paid for twice. The route stakes, the
-domain proofs and the bounties are kept only while the key still makes the Settlement they name; otherwise they are made
-again (`chain::books_kept`). A rerun with other values is refused until that file is moved aside. The file is removed
+rerun uses each one still on the chain, the pool's seed included, so nothing is paid for twice. The domain proofs
+and the coin contracts are kept only while the key still makes the Settlement they name; otherwise they are made
+again. A rerun with other values is refused until that file is moved aside. The file is removed
 once the deployment is recorded. Then it prints:
 
 ```
@@ -440,7 +440,7 @@ for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
 ```sh
 unbrowse-node wallet address          # the deployer: fund it with testnet USDC from https://faucet.circle.com
 unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN=arc-testnet
-unbrowse-node chain deploy --juror-stake <unb> --pool 1000 1000
+unbrowse-node chain deploy --pool 1000 1000
 ```
 
 The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
@@ -470,7 +470,7 @@ export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
 export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
 export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
 unbrowse-node chain arc-mainnet
-unbrowse-node chain deploy --juror-stake <unb>
+unbrowse-node chain deploy
 ```
 
 The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
@@ -483,7 +483,7 @@ against a buy on a fork right before deploying. For a pool that already speaks `
 
 The deployer needs real USDC for the gas. Nothing is minted or seeded. Mainnet is not deployed yet.
 
-There is no account contract to deploy (spec §76). Settlement, its route stakes and its domain proofs name each other
+There is no account contract to deploy (spec §76). Settlement, the coin contracts and the domain proofs name each other
 in their constructors, so their addresses follow the deployer's nonce, not Arc's CREATE2 factory. The network file's
 deployment records the domain proofs' address (`domains`); a node reads it, and the escrow wait, from Settlement
 (`chain::usable`).
@@ -505,7 +505,7 @@ to a UNB address named in the deployer's network file), the deployer funded from
 ```sh
 anvil --port 8611 --chain-id 5042002 --base-fee 20000000000
 # … stand-in USDC at 0x3600…0000, minted to the deployer …
-UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --juror-stake <unb> --pool 1000 1000
+UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --pool 1000 1000
 ```
 
 What it showed: with no `--pool` the deploy is refused before anything is sent; a seed above the deployer's balance is
@@ -719,11 +719,11 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $Z/include \
 
 | Role | Key | Fund it with | Why |
 |---|---|---|---|
-| Deployer | the root key of the node that runs `chain deploy` | gas (0.80 USDC at 25 gwei), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors and the escrow wait are fixed at deployment, and no function is its alone (R10.3, R1.10) |
-| Settlement's `platform` | `UNBROWSE_<NETWORK>_PLATFORM`, else the deployer; must be named on mainnet (§3) | nothing | receives the 5% platform share, for good, and has no other power |
+| Deployer | the root key of the node that runs `chain deploy` | gas (the deploy checks for 2.25 USDC at 25 gwei before it starts, and uses less), plus the `--pool` seed: Arc USDC on testnet; Arc USDC and Unbrowse's UNB on mainnet | the deploy and the pool. It has no power afterwards: the pool, the DNSSEC trust anchors, the escrow wait and every route-coin number are fixed at deployment, and no function is its alone (R10.3, R1.10) |
+| The curves' fee recipient | `UNBROWSE_<NETWORK>_FEE_RECIPIENT`, else the deployer; must be named on mainnet (§3) | nothing | the 1% trade fee of every route coin accrues to it, for good, and it has no other power. Nobody takes a share of fetch fees |
 | Each node's key | the node's root key | nothing while local. Signed in on a live chain: a few cents of USDC once for its identity, from its owner (the sign-in page offers the transfer), and its deposit when its agents pay others | its writes, deposits and fees |
 | Agent keys | derived from the root key | nothing | they sign vouchers, off chain |
-| Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals and vested earnings |
+| Owner wallet | Privy's or the owner's own | nothing | it signs the link, and receives withdrawals |
 | Release key | `UNBROWSE_RELEASE_KEY` | not a wallet | signs the update manifest older nodes read, and is root 1 of the update metadata |
 | Update root keys | offline, never in CI | not a wallet | sign each new update root (§2) |
 | Targets and timestamp keys | `UNBROWSE_TARGETS_KEY`, `UNBROWSE_TIMESTAMP_KEY` | not a wallet | sign the update targets and timestamp, once root 2 names them |
@@ -737,7 +737,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 ### Arc testnet
 
 1. Fund the deployer's key with testnet USDC (gas and the pool's USDC seed).
-2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --juror-stake <unb> --pool <usdc> <unb>` (§3).
+2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.
@@ -750,8 +750,8 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 1. Fix npm publishing first (§10), so a mainnet node can be updated.
 2. Fund the deployer with real USDC for the gas.
 3. Set `UNBROWSE_ARC_MAINNET_UNB` and the `UNBROWSE_ARC_MAINNET_V4_*` variables to UNB's v4 pool on the deploying
-   machine (§3), and `UNBROWSE_ARC_MAINNET_PLATFORM` to the multisig that takes the platform share, set `epoch_blocks` in the network's file to a day of mainnet's blocks, measured over the week before (§3; a small drift is accepted), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
-   pool or USDC, to seed a pool, or to go without a named platform (`chain::mainnet_guard`, §3).
+   machine (§3), and `UNBROWSE_ARC_MAINNET_FEE_RECIPIENT` to the multisig the curves' trade fee accrues to, set `epoch_blocks` in the network's file to a day of mainnet's blocks, measured over the week before (§3; a small drift is accepted), check them with the fork tests, then `unbrowse-node chain arc-mainnet` and `unbrowse-node chain deploy`. The deploy refuses to deploy its own UNB,
+   pool or USDC, to seed a pool, or to go without a named fee recipient (`chain::mainnet_guard`, §3).
 4. Put the printed file in `unbrowse-node/app/networks/arc-mainnet.json`.
 5. Landing: nothing to change for the deploy.
 6. Repository variables: `UNBROWSE_DEFAULT_CHAIN=arc-mainnet`. Raise `MIN_VERSION` if testnet-era nodes must leave.

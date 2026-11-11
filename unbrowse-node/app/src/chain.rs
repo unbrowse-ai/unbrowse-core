@@ -2,7 +2,7 @@
 //!
 //! The node runs Anvil with its state kept in `~/.unbrowse/devnet`, deploys the test USDC and UNB tokens, a stand-in
 //! UNB/USDC pool seeded from the devnet's faucets, and then, from one key with nothing sent between them, the domain
-//! proofs, the five route-coin contracts and the lean Settlement contract the first time, and signs every write with
+//! proofs, the four route-coin contracts and the lean Settlement contract the first time, and signs every write with
 //! the owner's root key. A new devnet forks Arc testnet (`arc`), so the real USDC and ERC-8004 registries sit at their
 //! real addresses; it forks nothing when `UNBROWSE_DEVNET_FORK=none` or Arc testnet doesn't answer. Stock Anvil can't
 //! reproduce Arc's own rules (the base fee's 20 Gwei floor, the blocklist, its precompiles): its fork lets the base fee

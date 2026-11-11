@@ -7,9 +7,9 @@ These are lifecycle and design patterns taken from systems that have run at scal
 - **Design:** the design we will build.
 - **Code:** the files it touches.
 - **Done when:** the tests that say it is done.
-- **Spec:** any rule in [`papers/protocol.md`](../papers/protocol.md) that changes. That copy is the specification
-  before route coins; the current design is `protocol/spec/` in unbrowse-papers (PR 105), so an item that touches the
-  economy (the bond, the route pool, the fee split) must be read against that.
+- **Spec:** any rule in [`papers/protocol.md`](../papers/protocol.md) that changes. That copy is the route-coin
+  specification, synced from `protocol/spec/` in unbrowse-papers; an item written before it that touches the economy
+  must be read against it.
 
 Items are built in three waves. A wave starts after the one it depends on has merged, so two waves never edit the same
 files at once.
@@ -142,7 +142,7 @@ Already done in the same spirit:
     served.
   - If finality is instant, record that, test it, and keep a cheap check.
   - Otherwise, a write that moves money counts only once its block is finalized: a claim, a deposit, a withdrawal, a
-    bond, or a listing.
+    coin trade, a stake, or a listing.
   - Local state that followed it (receipt marks, `held.json`, autolist and pricing records) is re-checked after a
     reorg.
 - **Code:** `rpc.rs`, `chain/` (the claim marks and deposits), `peers.rs` (holds) and `autolist.rs`.
@@ -222,7 +222,7 @@ Already done in the same spirit:
 - **From:** EigenTrust and PageRank. Trust is weighted by who vouches, so votes from sybils count for little.
 - **Problem:**
   - Almost all of §5 (ratings, reputation, the default entry, exploration, canaries) is unbuilt.
-  - A network entry is picked by matching words and the lowest fee (see `docs/SPEC-STATUS.md` part 1, §5).
+  - A network entry is picked by matching words and the lowest fee (see `docs/SPEC-STATUS.md`, chapter 5).
 - **Design:**
   - An entry's score comes from claimed, passed lines on chain, weighted by the payer's own standing (R5.3); a payer
     an audit links to the contributor gives no switch evidence (R5.18).
@@ -257,7 +257,7 @@ Already done in the same spirit:
 
 - **From:** ACME (Let's Encrypt's HTTP-01 check).
 - **Status: removed** by the owner on 11 November 2026. It was built on 1 November (branch `domain-proof`) as proof by
-  bonded nodes that fetched a file from the site over HTTPS; the contract path, the node's duty, its setting and its
+  nodes that fetched a file from the site over HTTPS; the contract path, the node's duty, its setting and its
   commands are gone. A domain is proven by DNSSEC only (R4.14, `Domains.claimEscrow`). A domain without DNSSEC can't
   be proven: its site share waits in escrow until it has DNSSEC and a proof is submitted.
 - What stayed from the branch: `Domains.sol` as the home of the DNSSEC proof, the escrow's release and the site policy
