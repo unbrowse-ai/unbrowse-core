@@ -199,7 +199,7 @@ fn identity_param(loc: &Loc, value: &str, url_template: &str) -> Option<String> 
 /// Takes a promoted value out of the step's address and body, where it stood as a constant: the path segment becomes
 /// `{path[i]}`, the query pair `{k}`, the JSON leaf `null` (its type kept, so a number stays a number) and the form
 /// field empty. What is left is what the caller fills.
-fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, value: &str) {
+pub(crate) fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, value: &str) {
     let (head, query) = match url.split_once('?') {
         Some((h, q)) => (h.to_string(), Some(q.to_string())),
         None => (url.clone(), None),
@@ -591,13 +591,22 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     }
     // What the owner's session gave appears nowhere either, matched whole whatever its length: a flag or a single
     // character (`slots::bound_by_key`) carries nothing of the owner's and would turn up anywhere.
-    if let Some((name, _)) = given_values.iter().find(|(_, v)| !unbrowse_learn::slots::bound_by_key(v) && unbrowse_learn::trace::carries_whole(&sent, v)) {
+    if let Some((name, _)) = given_values.iter().find(|(_, v)| still_carries(&sent, v)) {
         return Err(refuse(format!("the value the owner's session gave for {name} still appears in the route: what the owner typed or chose never leaves this node")));
     }
     if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_whole(&sent, v)) {
         return Err(refuse(format!("the value the walked address carried in its fragment for {name} still appears in the route: what the fragment held never leaves this node")));
     }
     Ok(recipe)
+}
+
+/// Whether `text` (what a call would send, as JSON) still carries `value`, a value the owner's own session gave: whole,
+/// at any layer of escaping (`trace::carries_whole`), whatever its length but a flag or a single character
+/// (`slots::bound_by_key`), which carries nothing of the owner's and turns up anywhere. The one reading of "still
+/// carries": the sharing boundary refuses a body by it, and an agent's call refuses a route by it
+/// (`store::Route::callable_by_an_agent`).
+pub fn still_carries(text: &str, value: &str) -> bool {
+    !unbrowse_learn::slots::bound_by_key(value) && unbrowse_learn::trace::carries_whole(text, value)
 }
 
 /// The pairs `root` (the owner's walked address) carried only in its fragment, never in its query: what never reached

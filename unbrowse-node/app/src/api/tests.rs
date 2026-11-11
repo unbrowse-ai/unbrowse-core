@@ -302,13 +302,9 @@ fn what_the_owners_session_gave_is_never_said_to_an_agent() {
     assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
 }
 
-/// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
-/// fixed part of an address the call still sends may hold it, and the error that names the address says `{q}` there.
-/// What the agent sent itself it hears back as it was.
-#[test]
-fn an_agents_call_never_hears_the_owners_value_back() {
-    let home = store::scratch_home("owners-own-call");
-    let h = home.clone();
+/// A node for an agent's calls in a scratch home: its runtime, the node and the agent's key.
+fn agent_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>, Agent) {
+    let h = home.to_path_buf();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
@@ -324,21 +320,63 @@ fn an_agents_call_never_hears_the_owners_value_back() {
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
     });
-    let private = "case-4471-private";
-    // The site says back what its address holds, as a page reading a case does.
-    let port = crate::run::test_site(vec![("/cases/case-4471-private", 200, "application/json", json!({ "case": private, "title": "a case" }).to_string())]);
-    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
-    let mut r = route("owners-call", "127.0.0.1", "Read a case", &["q"]);
+    (rt, node, agent)
+}
+
+/// A site on 127.0.0.1 that answers every request with `body` and keeps each request's address. Its port and what it
+/// heard.
+fn hearing_site(body: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Write};
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = heard.clone();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            kept.lock().unwrap().push(first.split_whitespace().nth(1).unwrap_or_default().to_string());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, heard)
+}
+
+/// A route the owner's own browsing taught, its `q` the owner's `private`, on the site at `port`, with `steps`.
+fn owners_route(id: &str, port: u16, private: &str, steps: Value) -> store::Route {
+    let mut r = route(id, "127.0.0.1", "Read a case", &["q"]);
     r.inputs[0].default = Some(private.into());
     r.given = vec!["q".into()];
     r.session_gave = true;
-    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
-        step_of("GET", &format!("http://127.0.0.1:{port}/cases/{private}?q={{q}}"), json!([
-            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
-            { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private },
-        ])),
-    ] })).unwrap();
+    r.root = format!("http://127.0.0.1:{port}/cases?q={private}");
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": steps })).unwrap();
     store::save_route(&r).unwrap();
+    r
+}
+
+/// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
+/// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
+/// itself it hears back as it was.
+#[test]
+fn an_agents_call_never_hears_the_owners_value_back() {
+    let home = store::scratch_home("owners-own-call");
+    let (rt, node, agent) = agent_node(&home);
+    let private = "case-4471-private";
+    let (port, _) = hearing_site(json!({ "recent": private, "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    owners_route("owners-call", port, private, json!([
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
+        ])),
+    ]));
     let call = |inputs: HashMap<String, String>| {
         let (at, agent) = (node.clone(), agent.clone());
         match rt.block_on(async move { do_call(&at, &agent, "owners-call".into(), inputs).await }) {
@@ -352,6 +390,55 @@ fn an_agents_call_never_hears_the_owners_value_back() {
     // An agent that sent the value itself hears it as the site said it.
     let mine = call(HashMap::from([("q".to_string(), private.to_string())]));
     assert!(mine.contains(private), "{mine}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An agent's call never sends what the owner's own session gave, wherever the route keeps it: a fixed path piece,
+/// a fixed header or a constant's own source address refuses the call by the place it sits, before anything is sent;
+/// a fixed value at the very place another step takes the input becomes the agent's there; and the page a heal walks
+/// keeps none of it.
+#[test]
+fn an_agents_call_never_sends_what_the_owners_session_gave() {
+    let home = store::scratch_home("owners-own-sent");
+    let (rt, node, agent) = agent_node(&home);
+    let private = "case-4471-private";
+    let (port, heard) = hearing_site(json!({ "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let call = |id: &str| {
+        let (at, agent, id) = (node.clone(), agent.clone(), id.to_string());
+        let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+        match rt.block_on(async move { do_call(&at, &agent, id, inputs).await }) {
+            Ok(v) => Ok(v.to_string()),
+            Err((_, e)) => Err(e),
+        }
+    };
+    let input = json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private });
+    for (id, step, at) in [
+        ("in-path", step_of("GET", &format!("http://127.0.0.1:{port}/cases/{private}?q={{q}}"), json!([input, { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private }])), "step 1"),
+        ("in-header", step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input, { "loc": { "in": "header", "key": "x-case" }, "class": "constant", "value": private }])), "step 1"),
+        ("in-origin", step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input, { "loc": { "in": "header", "key": "x-page" }, "class": "constant", "value": "7",
+            "origin": { "exchange": 0, "url": format!("http://127.0.0.1:{port}/find?q={private}"), "at": { "from": "json", "pointer": "/page" } } }])), "step 1"),
+    ] {
+        owners_route(id, port, private, json!([step]));
+        let refused = call(id).expect_err(id);
+        assert!(refused.contains("still carries what they typed at") && refused.contains(at) && !refused.contains(private), "{id}: {refused}");
+    }
+    assert!(heard.lock().unwrap().is_empty(), "nothing was sent: {:?}", heard.lock().unwrap());
+    // A fixed value where another step takes the input: the graph says which input it is, so it is the agent's there.
+    let r = owners_route("same-place", port, private, json!([
+        step_of("GET", &format!("http://127.0.0.1:{port}/suggest?q={private}"), json!([{ "loc": { "in": "query", "key": "q" }, "class": "constant", "value": private }])),
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input])),
+    ]));
+    let usable = r.callable_by_an_agent().unwrap();
+    assert!(matches!(&usable.graph.steps[0].fields[0].class, unbrowse_learn::Class::Input { name, default: None, .. } if name == "q"));
+    assert!(!usable.root.contains(private), "the page a heal walks: {}", usable.root);
+    let answered = call("same-place").unwrap();
+    assert!(answered.contains("a case"), "{answered}");
+    let sent = heard.lock().unwrap().clone();
+    assert!(sent.iter().any(|p| p.starts_with("/suggest?q=desk")) && sent.iter().all(|p| !p.contains(private)), "{sent:?}");
+    assert_eq!(store::load_route("same-place").unwrap().root, format!("http://127.0.0.1:{port}/cases?q={private}"), "the owner's own record keeps it");
+    // The owner's own route as kept is untouched by any of it.
+    assert!(store::load_route("in-path").unwrap().graph.steps[0].url.contains(private));
     let _ = std::fs::remove_dir_all(&home);
 }
 
