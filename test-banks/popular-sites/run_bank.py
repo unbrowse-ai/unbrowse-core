@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -1785,6 +1786,48 @@ def command_compare(args):
     return 1 if result["regressed"] else 0
 
 
+def walks_started(log_lines):
+    """Each walk the node's log says it started: its id, the page and the goal it was walked for."""
+    out = {}
+    for line in log_lines:
+        if not line.startswith("eye {"):
+            continue
+        try:
+            said = json.loads(line[4:])
+        except ValueError:
+            continue
+        if said.get("kind") == "started" and said.get("walk") and said.get("url"):
+            out[said["walk"]] = {"walk": said["walk"], "url": said["url"], "goal": said.get("goal") or ""}
+    return out
+
+
+def keep_walks(log_lines, walks_dir, corpus):
+    """Moves each walk's capture into the corpus as a case of its own, with the page and the goal it was walked for:
+    what the learner reads again offline (`learn/corpus.rs`). A walk that recorded nothing is no case. A capture holds
+    the session that walked, so the corpus is made for its owner alone and is never the repository's."""
+    walks_dir, corpus = Path(walks_dir), Path(corpus)
+    corpus.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kept = []
+    for walk, case in sorted(walks_started(log_lines).items()):
+        capture = walks_dir / f"learn_{walk}.jsonl"
+        if not capture.is_file() or capture.stat().st_size == 0:
+            continue
+        host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
+        home = corpus / f"{host.removeprefix('www.')}--{walk}"
+        home.mkdir(mode=0o700, exist_ok=True)
+        shutil.move(str(capture), str(home / capture.name))
+        (home / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n")
+        kept.append(home.name)
+    return kept
+
+
+def command_walks(args):
+    lines = Path(args.node_log).read_text(errors="replace").splitlines()
+    kept = keep_walks(lines, args.walks, args.corpus)
+    print(f"kept {len(kept)} walks in {args.corpus}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1841,6 +1884,12 @@ def main(argv=None):
     compared.add_argument("--out", required=True)
     compared.add_argument("--summary")
     compared.set_defaults(func=command_compare)
+
+    walks = commands.add_parser("walks", help="keep a run's walks as a corpus the learner reads again offline")
+    walks.add_argument("--node-log", required=True)
+    walks.add_argument("--walks", required=True, help="where the node wrote its captures: <scratch>/tmp/unbrowse-node-walks")
+    walks.add_argument("--corpus", required=True, help="a folder outside the repository")
+    walks.set_defaults(func=command_walks)
 
     args = parser.parse_args(argv)
     return args.func(args)

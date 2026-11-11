@@ -286,6 +286,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(door_in("Please log in to see this"), ("requires_account", "login_wall"))
 
 
+class KeptWalkTests(unittest.TestCase):
+    """A run's walks, kept as cases the learner reads again with no site asked."""
+
+    def test_a_walk_is_kept_with_the_page_and_the_goal_it_was_walked_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            walks, corpus = Path(tmp) / "walks", Path(tmp) / "corpus"
+            walks.mkdir()
+            (walks / "learn_aa11.jsonl").write_text('{"type":"request"}\n')
+            (walks / "learn_bb22.jsonl").write_text("")
+            log = [
+                'eye {"kind":"started","walk":"aa11","url":"https://www.shop.test/search?q=lamps","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"bb22","url":"https://www.shop.test/search?q=kettles","goal":"search the shop","agent":"bank"}',
+                'eye {"kind":"started","walk":"cc33","url":"https://gone.test/","goal":"read it","agent":"bank"}',
+                'eye {"kind":"picked","walk":"aa11","index":4}',
+                "browser proxy: something else",
+            ]
+            kept = run_bank.keep_walks(log, walks, corpus)
+            self.assertEqual(kept, ["shop.test--aa11"], "a walk that recorded nothing, or left no capture, is no case")
+            case = json.loads((corpus / "shop.test--aa11" / "case.json").read_text())
+            self.assertEqual((case["url"], case["goal"]), ("https://www.shop.test/search?q=lamps", "search the shop"))
+            self.assertTrue((corpus / "shop.test--aa11" / "learn_aa11.jsonl").is_file())
+            self.assertFalse((walks / "learn_aa11.jsonl").exists(), "moved, not copied: a capture is large")
+            self.assertEqual(corpus.stat().st_mode & 0o077, 0, "a capture holds a session: the corpus is its owner's alone")
+
+
 class RunTests(unittest.TestCase):
     def test_all_the_steps_of_a_right_answer_pass(self):
         site = run(FakeNode(GOOD, ROUTE))
