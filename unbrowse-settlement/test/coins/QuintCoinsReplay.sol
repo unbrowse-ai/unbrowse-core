@@ -116,11 +116,6 @@ abstract contract QuintCoinsReplay is Test {
     ///      contracts count only lines made while the bounty is open, as `coin.bounty-by-use` ("since posting") says,
     ///      and refuse such a confirm (`NotUsedByPoster`). The trace stops there, with the numbers.
     string internal constant F_SAME_MINUTE_USE = "FINDING (model): a line made before the post, in its minute, counts";
-    /// @dev FINDING (the contracts): `CoinBounties._useOf` counts a bounty's use as
-    ///      `upperLookupRecent(deadline) - upperLookupRecent(postedAt)`, the half-open window (postedAt, deadline], so
-    ///      a counted line made after the post but in the same second never counts for release by use. The model and
-    ///      `coin.bounty-by-use` ("since posting") count it. The trace stops there, with the numbers.
-    string internal constant F_POSTING_SECOND = "FINDING (contracts): release by use skips lines in the posting second";
     /// @dev A fetch on a coin sold out and not yet graduated: the model pays the lister (the coin waits), the contracts
     ///      have graduated it in the filling buy and buy in the pool. The trace stops there.
     string internal constant D_SOLD_OUT_FETCH = "fetch on a sold-out coin";
@@ -671,14 +666,14 @@ abstract contract QuintCoinsReplay is Test {
         }
         uint256 modelUsdc;
         uint256 before;
-        uint256 sameSecond;
         uint256 own;
         for (uint256 j; j < countedLines.length; ++j) {
             CountedLine memory l = countedLines[j];
             if (l.site != site || l.time < b.postedAt || l.time > b.deadline) continue;
             modelUsdc += l.usdc;
+            // A line in the posting second counts if it came after the post (audit round 2 L-1: the contracts order
+            // lines and posts within a second; they used to skip the posting second's lines after the post).
             if (l.time == b.postedAt && l.step < postStep[id]) before += l.usdc;
-            else if (l.time == b.postedAt) sameSecond += l.usdc;
             else if (l.own) own += l.usdc;
         }
         string memory numbers = string.concat(
@@ -692,11 +687,7 @@ abstract contract QuintCoinsReplay is Test {
             vm.toString(b.useUsdc),
             ")"
         );
-        if (b.useUsdc + before + sameSecond + own == modelUsdc) {
-            if (sameSecond > 0) {
-                _stop(i, F_POSTING_SECOND, numbers);
-                return;
-            }
+        if (b.useUsdc + before + own == modelUsdc) {
             if (before > 0) {
                 _stop(i, F_SAME_MINUTE_USE, numbers);
                 return;

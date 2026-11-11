@@ -121,20 +121,15 @@ contract QuintTraceFetchPaysAndBuysTest is QuintTrace {
     }
 }
 
-/// @notice `finding_posting_second` (31 steps, stops at step 30): transfer, post, pick, tick, list, break, launch,
-///         feedback, stake, pay, buy, sell, unstake, settle.
+/// @notice `finding_posting_second` (31 steps, replayed to the end): transfer, post, pick, tick, list, break, launch,
+///         feedback, stake, pay, buy, sell, unstake, settle. It used to stop at step 30, where the contracts skipped a
+///         line counted after the post in its second (audit round 2 L-1); they now count it, as the model does.
 contract QuintTraceFindingPostingSecondTest is QuintTrace {
     function test_replay_finding_posting_second() public {
-        string[] memory d = new string[](3);
+        string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        d[2] = F_POSTING_SECOND;
-        _check(
-            QuintFixtures.finding_posting_second(),
-            30,
-            "FINDING (contracts): release by use skips lines in the posting second at step 30 (UNB spent: model 2, contracts 0; USDC counted: model 100, contracts 0)",
-            d
-        );
+        _check(QuintFixtures.finding_posting_second(), 31, "", d);
     }
 }
 

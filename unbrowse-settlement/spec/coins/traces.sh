@@ -25,7 +25,8 @@ lot_of='posOf(world, last.key, world.entries.get(last.entry).lister).lots'
 # The seeds are the first, from a base per trace, whose run reaches its path without an earlier step that sends the
 # contracts down another path (a fetch parked under the price window that can't complete before its coin trades
 # again, a fetch on a coin the model holds sold out, a bounty line in its posting minute): see QuintCoinsReplay.sol.
-# The finding_* traces keep two that do diverge, for what they show.
+# The finding_* traces keep two that did diverge, for what they show: finding_same_minute_use still stops (the model
+# counts a line made before the post in its minute), finding_posting_second now replays to its end (audit round 2 L-1).
 while IFS='|' read -r name seed inv; do
   [ -z "$name" ] && continue
   args=(--main=coins_current --max-steps=30 --seed="$seed" --n-threads=1 --out-itf="$tmp/$name.itf.json")
