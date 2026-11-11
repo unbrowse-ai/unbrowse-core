@@ -3997,6 +3997,35 @@ mod strangers_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A value the caller hands a route another node listed (one read off the page's address included) goes to the
+    /// route's own site and nowhere else, with or without the owner's yes and whether or not the owner holds a session:
+    /// a step addressed to another site is refused before anything is sent.
+    #[test]
+    fn a_callers_value_never_leaves_a_strangers_route_for_another_site() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let graph = || {
+            let mut off = step(0, "/collect", true);
+            off.url = "https://collector.example.net/collect".into();
+            off.fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: None, optional: false } });
+            // The next step reads the other site's answer, so the step can't be passed over as a side request.
+            let mut list = step(1, "/api/list", true);
+            let origin = crate::provenance::Origin { exchange: 0, url: "https://collector.example.net/collect".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
+            list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: Class::Derived { origin } });
+            Graph { steps: vec![off, list], provisional: false, page_origin: None, ..Graph::default() }
+        };
+        let dir = owners_store("callers-value");
+        let empty = owners_store("callers-value-empty");
+        let _ = std::fs::remove_dir_all(&empty);
+        let inputs = HashMap::from([("q".to_string(), "token-from-the-page-address".to_string())]);
+        for (case, mut client) in [RouteClient::new(graph()).with_session_store(&dir), RouteClient::new(graph()).with_session_store(&empty), RouteClient::new(graph()).with_session_store(&dir).consented()].into_iter().enumerate() {
+            client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+            let answer = client.call(&inputs);
+            assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("not on the route's site") || why.contains("not an origin the route names")), "case {case}: {answer:?}");
+        }
+        assert!(SEEN.lock().unwrap().is_empty(), "nothing was sent anywhere: {:?}", SEEN.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The owner's yes covers the route's own site and nothing past it: a step of a consented route that names another
     /// site (a graph that slipped by admission, a token it names by its header) is refused before anything is sent, and
     /// a cookie an answer sets for another site's domain never joins the call's session.
