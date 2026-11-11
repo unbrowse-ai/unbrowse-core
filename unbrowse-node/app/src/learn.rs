@@ -5028,6 +5028,44 @@ mod tests {
         }
     }
 
+    /// What the walked address carried only in its fragment never leaves this node with a shared route, whatever the
+    /// site answers and however short it is: a token the page posts and the site echoes back, a five-character code, and
+    /// a search term all go out as inputs the caller fills, with no walked default and the value nowhere in the body.
+    /// The owner's own copy keeps the search term as its default: it came from the owner's own address and stays on
+    /// this machine.
+    #[test]
+    fn what_the_fragment_carried_never_leaves_with_a_shared_route() {
+        let shared = |name: &str, value: &str, call: &str, body: &str, answer: &str| {
+            let root = format!("https://app.shop.example.com/results#{name}={value}");
+            let page = walked("GET", "https://app.shop.example.com/results", "<html><body>results</body></html>", true);
+            let mut api = walked("POST", call, answer, false);
+            api.request_body = Some(body.to_string());
+            api.request_headers.push(("content-type".into(), "application/json".into()));
+            let mut trace = Trace { exchanges: vec![page, api], inputs: Vec::new() };
+            trace.inputs = walk_inputs(&root, &[], &trace.exchanges);
+            let mut route = route_of(&trace, 1, "search the shop", &root, true, &[], &[]).unwrap();
+            // A default the page itself offers is one a shared route may carry; the fragment's is not, even then.
+            for f in route.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if let unbrowse_learn::Class::Input { name: n, optional, .. } = &mut f.class {
+                    if n == name {
+                        *optional = true;
+                    }
+                }
+            }
+            let recipe = crate::recipe::compile(&route).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let written = serde_json::to_string(&recipe).unwrap();
+            assert!(!written.contains(value), "{name}: the walked value rides nowhere in what is shared: {written}");
+            let param = recipe.params.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name} is the caller's: {:?}", recipe.params));
+            assert_eq!(param.default, None, "{name}");
+            route
+        };
+        let token = "tok_9f8e7d6c5b4a3f2e";
+        shared("access_token", token, "https://app.shop.example.com/api/session", &format!(r#"{{"access_token":"{token}"}}"#), &format!(r#"{{"echo":"{token}","items":[{{"name":"Lamps"}}]}}"#));
+        shared("code", "a1b2c", "https://app.shop.example.com/api/verify", r#"{"code":"a1b2c"}"#, r#"{"code":"a1b2c","ok":true,"items":[{"name":"Lamps"}]}"#);
+        let own = shared("q", "lamps", "https://app.shop.example.com/api/search", r#"{"q":"lamps"}"#, r#"{"results":[{"name":"Lamps for reading"},{"name":"Desk lamps"}]}"#);
+        assert!(own.inputs.iter().any(|i| i.name == "q" && i.default.as_deref() == Some("lamps")), "the owner's own copy keeps its search: {:?}", own.inputs);
+    }
+
     /// A credential the page read from its address's fragment and sent as one is never kept with the route: not as a
     /// default, not in the address it was learned on, not in the page it carries. A search term in the same fragment
     /// that the call sends as its query, and the site says back, stays an ordinary input with its walked default.
