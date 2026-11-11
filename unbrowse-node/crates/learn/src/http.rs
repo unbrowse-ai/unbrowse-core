@@ -584,7 +584,7 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
                     // A domain the host is in, and on the host's own site: a public suffix (`co.uk`, a hosting suffix)
                     // spans every site under it, so a cookie set for one would go to the next hop on another site.
-                    if host == d || (host.ends_with(&format!(".{d}")) && crate::identity::same_site(&d, &host)) {
+                    if crate::identity::at_or_under(&host, &d) && (host == d || crate::identity::same_site(&d, &host)) {
                         (c.domain, c.host_only) = (d, false);
                     } else {
                         refused = true;
