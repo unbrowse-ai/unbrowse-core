@@ -233,6 +233,36 @@ impl ChromeFetch {
     }
 }
 
+/// The user agent a request must go out with so it names the browser its client hints name, when the one it would
+/// send doesn't: the hints say Chrome (or Chromium) at a major version, and `named` is absent or says another. A
+/// Chrome's user agent is fixed by that version and its platform (the browser reduced it to exactly that), so the
+/// hints say all of it. None when the two already agree, or the hints name no Chrome: nothing is made up for a
+/// browser this transport isn't.
+pub fn agreeing_user_agent(headers: &[(String, String)], named: Option<&str>) -> Option<String> {
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let brands = header("sec-ch-ua")?;
+    // `"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"`: the browser's own brand, not the grease.
+    let version = brands.split(',').find_map(|b| {
+        let (brand, v) = b.split_once(";v=")?;
+        let brand = brand.trim().trim_matches('"');
+        (brand == "Google Chrome" || brand == "Chromium").then(|| v.trim().trim_matches('"').to_string())
+    })?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if named.is_some_and(|ua| ua.contains(&format!("Chrome/{version}."))) {
+        return None;
+    }
+    let system = match header("sec-ch-ua-platform").map(|p| p.trim_matches('"').to_ascii_lowercase()).as_deref() {
+        Some("windows") => "Windows NT 10.0; Win64; x64",
+        Some("linux") => "X11; Linux x86_64",
+        Some("macos") | None => "Macintosh; Intel Mac OS X 10_15_7",
+        // A phone's or another system's user agent has parts the hints don't say.
+        Some(_) => return None,
+    };
+    Some(format!("Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version}.0.0.0 Safari/537.36"))
+}
+
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
         self.send(req, true)
@@ -365,7 +395,15 @@ impl ChromeFetch {
         if let Some(hints) = &self.hints {
             hints.add_to(&mut headers);
         }
+        // One browser on the wire, whoever built the request: the user agent says the version the client hints say.
+        // Held here, where every request leaves, so no caller can send the two apart (`agreeing_user_agent`).
+        let named = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()).or(self.user_agent.as_deref());
+        let agreed = agreeing_user_agent(&headers, named);
         for (k, v) in &headers {
+            // The request's own user agent gives way to the one that agrees, never rides beside it.
+            if agreed.is_some() && k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
             if let (Ok(name), Ok(value)) = (
                 wreq::header::HeaderName::from_bytes(k.as_bytes()),
                 wreq::header::HeaderValue::from_str(v),
@@ -373,8 +411,13 @@ impl ChromeFetch {
                 builder = builder.header(name, value);
             }
         }
-        if let Some(ua) = &self.user_agent {
-            builder = builder.header(wreq::header::USER_AGENT, ua.as_str());
+        match agreed {
+            Some(ua) => builder = builder.header(wreq::header::USER_AGENT, ua.as_str()),
+            None => {
+                if let Some(ua) = &self.user_agent {
+                    builder = builder.header(wreq::header::USER_AGENT, ua.as_str());
+                }
+            }
         }
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
@@ -643,6 +686,22 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// Whoever builds a request, it leaves naming one browser: hints for one version under a user agent for another
+    /// (or none) are brought to agree where the request is sent. Hints that name no Chrome, and a pair that already
+    /// agrees, are left alone.
+    #[test]
+    fn a_request_leaves_naming_the_browser_its_hints_name() {
+        let hints = |v: &str, platform: &str| vec![("sec-ch-ua".to_string(), format!("\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"{v}\", \"Chromium\";v=\"{v}\"")), ("sec-ch-ua-platform".to_string(), format!("\"{platform}\""))];
+        let older = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+        let agreed = agreeing_user_agent(&hints("157", "macOS"), Some(older)).expect("the two disagree");
+        assert!(agreed.contains("Chrome/157.0.0.0") && agreed.contains("Macintosh"), "{agreed}");
+        assert!(agreeing_user_agent(&hints("157", "Windows"), None).is_some_and(|ua| ua.contains("Windows NT 10.0") && ua.contains("Chrome/157.")));
+        assert_eq!(agreeing_user_agent(&hints("149", "macOS"), Some(older)), None, "already one browser");
+        assert_eq!(agreeing_user_agent(&[], Some(older)), None, "no hints: nothing to agree with");
+        assert_eq!(agreeing_user_agent(&[("sec-ch-ua".into(), "\"Brave\";v=\"1\"".into())], None), None, "not a Chrome");
+        assert_eq!(agreeing_user_agent(&hints("157", "Android"), Some(older)), None, "a phone's user agent says more than the hints do");
+    }
 
     /// The transport names one browser: the user agent the sample holds goes out beside the hints it holds, so the two
     /// never say different versions (a door that reads both answered 403 to a version-157 hint under the transport's
