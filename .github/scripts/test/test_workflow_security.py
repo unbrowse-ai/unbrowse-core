@@ -111,6 +111,29 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertNotIn("python3", model_step)
         self.assertNotIn("test-banks/", model_step)
 
+    def test_no_model_credential_is_in_the_environment_of_an_install(self):
+        # A package's install scripts, or the package manager itself, read the environment they run in. A model
+        # credential sits only on the steps that use it, never on a workflow's or job's env (which every step reads),
+        # never handed on through GITHUB_ENV, and never on a step that installs anything.
+        installs = re.compile(
+            r"\b(?:npm\s+(?:install|i|ci|exec|update)|npx|pnpm\s+(?:install|i|add|dlx)|yarn(?:\s+(?:install|add|dlx))?|bunx?(?:\s+(?:install|add|x))?|pip3?\s+install|python3?\s+-m\s+pip|pipx|uvx?|cargo\s+install|brew\s+install|apt(?:-get)?\s+install|curl|wget)\b"
+        )
+        model = re.compile(r"secrets\s*\.\s*(?:ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN\w*)", re.IGNORECASE)
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        for path in workflows:
+            doc = yaml.safe_load(path.read_text()) or {}
+            self.assertNotRegex(yaml.safe_dump(doc.get("env") or {}), model, f"{path.name}: a model credential in the workflow's env")
+            for name, job in (doc.get("jobs") or {}).items():
+                where = f"{path.name}: job {name}"
+                self.assertNotRegex(yaml.safe_dump(job.get("env") or {}), model, f"{where}: a model credential in the job's env")
+                for step in job.get("steps", []):
+                    if not isinstance(step, dict) or not model.search(yaml.safe_dump(step)):
+                        continue
+                    run = str(step.get("run", ""))
+                    self.assertNotRegex(run, installs, f"{where}: a step holding a model credential installs something")
+                    self.assertNotIn("GITHUB_ENV", run, f"{where}: a step holding a model credential writes the env later steps read")
+                    self.assertNotRegex(run, r"(?m)^\s*(?:sh|bash)\s+(?!\.github/scripts/claude-credential\.sh\b)\S", f"{where}: a step holding a model credential runs a script")
+
     def test_the_credential_picker_installs_nothing_and_asks_with_the_locked_cli(self):
         # The picker runs where the tokens are: it may run only the CLI a secret-free step installed from the lockfile.
         picker = (ROOT / ".github/scripts/claude-credential.sh").read_text()
