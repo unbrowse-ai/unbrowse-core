@@ -38,10 +38,12 @@ find() { # main invariant
 run() { # main invariant seed samples steps expect(ok|violation)
   local res t0 mark=""
   t0=$(date +%s)
-  # The run prints a whole trace, tens of thousands of lines; only the verdict line is kept. Colour codes are
-  # stripped first: a terminal that forces colour (FORCE_COLOR) puts them before the verdict.
-  res=$(NO_COLOR=1 quint run --main="$1" --invariant="$2" --seed="$3" --max-samples="$4" --max-steps="$5" coins.qnt 2>&1 \
-    | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE '^\[(ok|violation)\]' | head -1 | tr -d '[]')
+  # The run prints a whole trace, tens of thousands of lines, and quint exits before a pipe has drained: read from a
+  # pipe, the verdict line at the end is often lost. So the output goes to a file and the verdict is read from it.
+  local tmp; tmp=$(mktemp)
+  NO_COLOR=1 quint run --main="$1" --invariant="$2" --seed="$3" --max-samples="$4" --max-steps="$5" coins.qnt >"$tmp" 2>&1
+  res=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^\[(ok|violation)\]' | head -1 | tr -d '[]')
+  rm -f "$tmp"
   [ -n "$res" ] || res="error"
   [ "$res" = "$6" ] || { mark="  UNEXPECTED"; bad=1; }
   printf '%-20s %-56s seed=%-6s %-9s %4ss%s\n' "$1" "$2" "$3" "$res" "$(( $(date +%s) - t0 ))" "$mark"
@@ -131,8 +133,10 @@ TESTS='^(broken_route_rank_falls_once_holders_sell|a_broken_route_keeps_rank_ins
 tests() { # main match count
   local t0 out passing mark=""
   t0=$(date +%s)
-  out=$(quint test --main="$1" --match "$2" coins.qnt 2>&1)
-  passing=$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
+  local tmp; tmp=$(mktemp)
+  NO_COLOR=1 quint test --main="$1" --match "$2" coins.qnt >"$tmp" 2>&1
+  passing=$(sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -oE '^ *[0-9]+ passing' | grep -oE '[0-9]+')
+  rm -f "$tmp"
   [ "${passing:-0}" = "$3" ] || { mark="  UNEXPECTED"; bad=1; }
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 }
