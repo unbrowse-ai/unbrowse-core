@@ -288,17 +288,17 @@ pub const Funding = struct { live: ?[]const u8 = null, short: ?GasShort = null, 
 /// One source's earnings, in USDC (`earnings`): earned all time, taken to the wallet, and waiting for it to take.
 pub const EarningsLine = struct { earned: f64 = 0, claimed: f64 = 0, to_claim: f64 = 0 };
 /// What the wallet earned, by where it came from: staking route coins, and as a contributor (route shares owed for
-/// paid fetches of its entries that had no coin); what graduated pools' fees paid its stake, in UNB and in coins; the
+/// paid fetches of its entries that had no coin); the
 /// route share its entries' paid fetches sent to their coins (the coins' money, not the wallet's); and the USDC waiting
 /// for it in all. Paid whole: nothing vests.
-pub const Earnings = struct { staking: EarningsLine = .{}, contributor: EarningsLine = .{}, pool_fees_unb: f64 = 0, pool_fees_coins: f64 = 0, routes_paid: f64 = 0, to_claim: f64 = 0 };
+pub const Earnings = struct { staking: EarningsLine = .{}, contributor: EarningsLine = .{}, routes_paid: f64 = 0, to_claim: f64 = 0 };
 /// One staked lot of a route coin (`coin_holdings`): its exit delay in seconds; coins earning now, and coins staked this
 /// epoch that earn from the next; coins asked back, and when they are ready to take back (seconds since the epoch, 0
 /// when none are).
 pub const CoinLot = struct { delay: f64 = 0, earning: f64 = 0, pending: f64 = 0, unstaking: f64 = 0, ready_at: f64 = 0 };
-/// What the owner's wallet holds of one route coin: its entry, the coin's state ("trading", "sold out", "graduated"),
-/// unstaked coins, each staked lot, what its stake earned and hasn't claimed (USDC, and UNB and coins from a graduated
-/// pool's fees), USDC a fetch paid whose buy is parked, whether the wallet checked the entry and its latest paid call
+/// What the owner's wallet holds of one route coin: its entry, the coin's state ("trading" or "not launched"),
+/// unstaked coins, each staked lot, what its stake earned and hasn't claimed (USDC),
+/// USDC a fetch paid whose buy is parked, whether the wallet checked the entry and its latest paid call
 /// on it passed (both needed for its stake to earn), and the coin's price and what the wallet's coins are worth, in UNB.
 pub const Holding = struct {
     coin: []const u8 = "",
@@ -307,8 +307,6 @@ pub const Holding = struct {
     held: f64 = 0,
     lots: []const CoinLot = &.{},
     owed_usdc: f64 = 0,
-    owed_unb: f64 = 0,
-    owed_coins: f64 = 0,
     parked_usdc: f64 = 0,
     checked: bool = false,
     latest_passed: bool = false,

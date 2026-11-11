@@ -371,10 +371,6 @@ class Coins(TypedDict):
     coin_stakes: str
     coin_fetch: str
     coin_bounties: str
-    coin_graduation: str
-    coin_init_guard_hook: str
-    pool_manager: str
-    hook_salt: str
 
 
 class ConfirmationsResultItem(TypedDict):
@@ -498,8 +494,6 @@ class DomainStatus(TypedDict):
 class Earnings(TypedDict):
     staking: EarningsLine
     contributor: EarningsLine
-    pool_fees_unb: float
-    pool_fees_coins: float
     routes_paid: float
     to_claim: float
 
@@ -664,12 +658,10 @@ class HandsPage(TypedDict):
 class Holding(TypedDict):
     coin: str
     entry: str
-    state: Literal["trading", "sold out", "graduated", "not launched"]
+    state: Literal["trading", "not launched"]
     held: float
     lots: List[CoinLot]
     owed_usdc: float
-    owed_unb: float
-    owed_coins: float
     parked_usdc: float
     checked: bool
     latest_passed: bool
@@ -1823,11 +1815,11 @@ class OwnerCommands:
         return self.command("claim_now")
 
     def coin_buy(self, entry: str, unb: float) -> CoinDone:
-        """Buys an entry's coin with `unb` of the wallet's UNB, on its curve or in its pool once graduated, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`)."""
+        """Buys an entry's coin with `unb` of the wallet's UNB, on its curve, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`)."""
         return self.command("coin_buy", {"entry": entry, "unb": unb})
 
     def coin_claim(self, entry: str) -> CoinDone:
-        """Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated."""
+        """Claims what the wallet's stake in an entry's coin earned from fetches, in USDC."""
         return self.command("coin_claim", {"entry": entry})
 
     def coin_dev_buy(self, bps: Optional[int] = None) -> CoinDevBuyResult:
@@ -1867,7 +1859,7 @@ class OwnerCommands:
         return self.command("coin_withdraw", {"entry": entry, "delay": delay})
 
     def collect_earnings(self) -> List[str]:
-        """Takes everything waiting for the wallet: each route coin's stake earnings (USDC, and UNB and coins from a graduated pool's fees) and the route shares the fetch owes it as a contributor. Answers the transactions."""
+        """Takes everything waiting for the wallet: each route coin's stake earnings in USDC and the route shares the fetch owes it as a contributor. Answers the transactions."""
         return self.command("collect_earnings")
 
     def confirm(self, id: str, passphrase: Optional[str] = None) -> str:
@@ -1903,7 +1895,7 @@ class OwnerCommands:
         return self.command("download_browser")
 
     def earnings(self) -> Earnings:
-        """What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the UNB and coins graduated pools' fees paid its stake; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests."""
+        """What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests."""
         return self.command("earnings")
 
     def entries(self, site: Optional[str] = None) -> List[RouteEntries]:
