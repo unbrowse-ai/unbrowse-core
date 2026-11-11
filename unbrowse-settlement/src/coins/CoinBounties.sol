@@ -313,18 +313,43 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     }
 
     /// @dev Buys what fills at or under the limit with at most `budget` UNB (launching the coin when it has none), and
-    ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought.
+    ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought. A buy on the
+    ///      curve that the curve's end cut short goes on in the coin's pool, at the same limit, so the rest of the budget
+    ///      still buys the entry's coin (audit round 2 L-2: it went back to the poster, and anyone could steer that by
+    ///      buying the curve to nearly sold out first); while the coin can't graduate, nothing is bought.
     function _buyFill(uint256 id, bytes32 entryId, address contributor, address poster, uint256 budget, uint256 limit)
         private
         returns (uint256 spent, uint256 got)
     {
         address coin = COINS.coinOf(entryId);
-        bool inPool = coin != address(0) && COINS.stateOf(coin) == CoinState.Graduated;
+        bool inPool = coin != address(0) && _inPool(coin);
         (uint256 unbIn, uint256 least) = inPool ? _poolFill(coin, budget, limit) : _fill(coin, budget, limit);
         if (unbIn != 0) {
             (spent, got) = _buy(coin, entryId, contributor, poster, unbIn, least);
         }
+        if (!inPool && got != 0 && spent < budget) {
+            coin = COINS.coinOf(entryId);
+            if (COINS.stateOf(coin) != CoinState.Trading) {
+                if (!_inPool(coin)) revert NotTrading();
+                (unbIn, least) = _poolFill(coin, budget - spent, limit);
+                if (unbIn != 0) {
+                    (uint256 more, uint256 coins) = _buy(coin, entryId, contributor, poster, unbIn, least);
+                    (spent, got) = (spent + more, got + coins);
+                }
+            }
+        }
         emit Released(id, entryId, !_bounties[id].confirmed, spent, got);
+    }
+
+    /// @dev Whether `coin` trades in its pool, graduating it first if it is sold out and can graduate now (audit round 2
+    ///      I-4: a coin left sold out made every bounty buy of it revert until someone else graduated it).
+    function _inPool(address coin) private returns (bool) {
+        CoinState s = COINS.stateOf(coin);
+        if (s == CoinState.SoldOut) {
+            try COINS.graduate(coin) {} catch {}
+            s = COINS.stateOf(coin);
+        }
+        return s == CoinState.Graduated;
     }
 
     function _buy(address coin, bytes32 entryId, address contributor, address poster, uint256 unbIn, uint256 least)
