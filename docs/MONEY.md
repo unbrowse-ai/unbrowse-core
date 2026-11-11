@@ -748,8 +748,8 @@ Found while measuring.
   price then. Anyone but the payer completes it only at or below the settled price of two blocks back, so nobody can
   push the price and complete in one transaction; a buyer who holds a position in the open for two blocks can still
   sell into the completed buy, for at most the 1% drift the buy allows.
-- **The curve's 1% trade fee goes to one address fixed at deployment** (`fee_recipient_of`), which has no other power.
-  Where that fee should go is not settled.
+- **The curve's 1% trade fee goes to one address fixed at deployment** (`fee_recipient_of`), which has no other power:
+  the owner's wallet, named on the deploying machine and written in no file here (`decide.trade-fee-to-owner`).
 
 ---
 
