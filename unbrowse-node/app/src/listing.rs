@@ -485,6 +485,119 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
 }
 
+/// How long a lookup's chain check of one listing stands, whatever it found (kept, refused, or the chain unread): long
+/// enough that searching again and again reads the chain once for the same listings, short enough that a listing a
+/// claim has since credited, delisted or repriced reads as it is now soon after. Paying for a use checks afresh
+/// (`share::listing_of`), never from here.
+const CHECK_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
+/// Checks remembered, at most.
+const CHECKS_REMEMBERED: usize = 4096;
+/// Chain-backed checks of listings that lookups read, node-wide: at most this many at once, and a burst of two whole
+/// lookups' worth, then four a second. Each costs a few RPC reads, and peers choose what a lookup reads: past this a
+/// listing is left out of that lookup, never kept unchecked.
+const CHECKS_AT_ONCE: usize = 8;
+const CHECK_BURST: f64 = 2.0 * MAX_CHECKED as f64;
+const CHECKS_PER_SECOND: f64 = 4.0;
+
+/// The chain checks lookups make (`verify_found`): what each found lately, by the listing exactly as it was signed and
+/// proved, and the node's allowance for more. Only a listing that passed every check needing no chain gets here
+/// (`checked_found`), so the lookup's own bounds and its turns by provider still come first.
+pub struct ChainChecks {
+    fresh: std::time::Duration,
+    burst: f64,
+    per_second: f64,
+    done: std::sync::Mutex<std::collections::HashMap<FixedBytes<32>, (std::time::Instant, Result<Verified, String>)>>,
+    allowance: std::sync::Mutex<Option<(f64, std::time::Instant)>>,
+    at_once: tokio::sync::Semaphore,
+}
+
+impl ChainChecks {
+    pub fn new(fresh: std::time::Duration, at_once: usize, burst: f64, per_second: f64) -> ChainChecks {
+        ChainChecks {
+            fresh,
+            burst,
+            per_second,
+            done: Default::default(),
+            allowance: std::sync::Mutex::new(None),
+            at_once: tokio::sync::Semaphore::new(at_once),
+        }
+    }
+
+    /// What checking the listing `key` names found, when it is fresh.
+    fn found(&self, key: FixedBytes<32>, now: std::time::Instant) -> Option<Result<Verified, String>> {
+        let done = self.done.locked();
+        let (at, found) = done.get(&key)?;
+        (now.saturating_duration_since(*at) < self.fresh).then(|| found.clone())
+    }
+
+    /// Takes one check from the allowance, if it has one.
+    fn spend(&self, now: std::time::Instant) -> bool {
+        let mut a = self.allowance.locked();
+        let (left, at) = a.unwrap_or((self.burst, now));
+        let left = (left + now.saturating_duration_since(at).as_secs_f64() * self.per_second).min(self.burst);
+        if left < 1.0 {
+            *a = Some((left, now));
+            return false;
+        }
+        *a = Some((left - 1.0, now));
+        true
+    }
+
+    fn keep(&self, key: FixedBytes<32>, found: Result<Verified, String>, now: std::time::Instant) {
+        let mut done = self.done.locked();
+        if !done.contains_key(&key) && done.len() >= CHECKS_REMEMBERED {
+            let fresh = self.fresh;
+            done.retain(|_, (at, _)| now.saturating_duration_since(*at) < fresh);
+            if done.len() >= CHECKS_REMEMBERED {
+                return;
+            }
+        }
+        done.insert(key, (now, found));
+    }
+
+    /// The listing `key` names, checked by `run` unless a check of it is fresh. A new check waits for a place among
+    /// those at once and needs the allowance; with none left the listing is left out, and that is not remembered.
+    pub async fn check<F, Fut>(&self, key: FixedBytes<32>, run: F) -> Result<Verified, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Verified, String>>,
+    {
+        if let Some(found) = self.found(key, std::time::Instant::now()) {
+            return found;
+        }
+        let _place = self.at_once.acquire().await.map_err(|e| e.to_string())?;
+        // Another lookup may have checked it while this one waited.
+        if let Some(found) = self.found(key, std::time::Instant::now()) {
+            return found;
+        }
+        if !self.spend(std::time::Instant::now()) {
+            return Err("the node has checked as many listings against the chain as it may for now".into());
+        }
+        let found = run().await;
+        self.keep(key, found.clone(), std::time::Instant::now());
+        found
+    }
+}
+
+/// The node's chain checks for lookups.
+static CHAIN_CHECKS: std::sync::LazyLock<ChainChecks> =
+    std::sync::LazyLock::new(|| ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, CHECK_BURST, CHECKS_PER_SECOND));
+
+/// What names a listing for `ChainChecks`: the deployment it is checked against and the listing, signature, root and
+/// proof exactly as sent, so no two listings that could check differently share one.
+pub fn check_key(domain: &Eip712Domain, p: &Proven) -> FixedBytes<32> {
+    let mut bytes = domain.separator().to_vec();
+    bytes.extend(serde_json::to_vec(p).unwrap_or_default());
+    keccak256(bytes)
+}
+
+/// [`verify`] for a listing a lookup read from peers, through the node's `ChainChecks`: a listing checked lately is
+/// answered from that check, accepted or refused, and new checks share one node-wide bound.
+pub async fn verify_found(chain: &chain::Chain, p: Proven) -> Result<Verified, String> {
+    let key = check_key(&chain::domain(&chain.deployed()?), &p);
+    CHAIN_CHECKS.check(key, || async move { verify(chain, &p).await }).await
+}
+
 /// Listings one lookup keeps, at most: counted over those that check, so a listing that doesn't takes no place.
 pub const MAX_FOUND: usize = 64;
 /// Listings one lookup checks against the chain, at most. The network hands them over every provider's first before
@@ -1259,6 +1372,88 @@ mod tests {
             Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
         };
         assert_eq!(checked_found(many, "shop.example", &d, all).await.len(), MAX_FOUND);
+    }
+
+    /// Listings that pass every check needing no chain and that the chain turns away cost one chain check each, once:
+    /// a lookup that finds them again while the check stands reads nothing, whatever the check found, and once it is
+    /// old they are read again.
+    #[tokio::test]
+    async fn a_repeated_lookup_of_failing_listings_reads_the_chain_once() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, 1e9, 1e9);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let strangers: Vec<Proven> = (0..MAX_CHECKED).map(|n| proven_alone(listing(2 + n as u64).signed(&PrivateKeySigner::random(), &d).unwrap(), &d)).collect();
+        let lookup = || {
+            let found = strangers.iter().map(on_wire).collect();
+            checked_found(found, "shop.example", &d, |p: Proven| {
+                let key = check_key(&d, &p);
+                checks.check(key, || async {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err::<Verified, _>("the listing is in no posted root".to_string())
+                })
+            })
+        };
+        assert!(lookup().await.is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "each costs one check");
+        for _ in 0..5 {
+            assert!(lookup().await.is_empty(), "still refused");
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "searching again reads nothing while the check stands");
+        // A listing changed in any part (here its proof's root) is another listing, and is checked.
+        let mut other = strangers[0].clone();
+        other.index = 1;
+        assert_ne!(check_key(&d, &other), check_key(&d, &strangers[0]));
+        assert_ne!(check_key(&domain(1, Address::repeat_byte(0x11)), &strangers[0]), check_key(&d, &strangers[0]), "another deployment's check is its own");
+        // The window passes.
+        for (at, _) in checks.done.locked().values_mut() {
+            *at -= CHECK_FRESH;
+        }
+        assert!(lookup().await.is_empty());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2 * MAX_CHECKED, "once old, read again");
+    }
+
+    /// Lookups at once share one bound on chain checks: never more running than CHECKS_AT_ONCE, never more in all
+    /// than the allowance; a listing past it is left out (not kept unchecked) and is checked by a later lookup.
+    #[tokio::test]
+    async fn concurrent_lookups_stay_within_the_chain_check_budget() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let burst = 50.0;
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, burst, 0.0);
+        let (running, most, reads) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+        let run = || async {
+            let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<Verified, _>("the entry is delisted".to_string())
+        };
+        let lookups = (0..16).map(|_| {
+            let found: Vec<_> = (0..20).map(|n| on_wire(&proven_alone(listing(2 + n).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+            let (checks, d, run) = (&checks, &d, &run);
+            async move { checked_found(found, "shop.example", d, |p: Proven| checks.check(check_key(d, &p), run)).await }
+        });
+        let kept = futures_util::future::join_all(lookups).await;
+        assert!(kept.iter().all(Vec::is_empty));
+        assert!(most.load(std::sync::atomic::Ordering::SeqCst) <= CHECKS_AT_ONCE, "at most {CHECKS_AT_ONCE} at once");
+        assert!(most.load(std::sync::atomic::Ordering::SeqCst) > 1, "lookups do run together");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), burst as usize, "never past the allowance");
+        // A listing left out for want of allowance was not remembered as refused: it is checked once there is some.
+        let key = check_key(&d, &proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d));
+        assert!(checks.check(key, run).await.unwrap_err().contains("as many listings"));
+        *checks.allowance.locked() = None;
+        assert!(checks.check(key, run).await.unwrap_err().contains("delisted"));
+    }
+
+    fn on_wire(p: &Proven) -> unbrowse_net::Listing {
+        unbrowse_net::Listing {
+            entry_id: format!("{:#x}", p.listing.entry()),
+            site: p.listing.site.clone(),
+            description: p.listing.terms.description.clone(),
+            contributor: "0xh".into(),
+            fee: 0.0,
+            signed: Some(serde_json::to_value(p).unwrap()),
+        }
     }
 
     fn wallets() -> (Address, Address, Address) {

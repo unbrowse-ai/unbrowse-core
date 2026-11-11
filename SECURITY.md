@@ -203,6 +203,12 @@ install one. Every read from the registry is size-bounded, a package unpacks to 
 path outside its folder is refused), and an older signed manifest never lowers the network's `min_version` the node
 kept. A build from source never updates itself. More: [docs/guides/updates.md](docs/guides/updates.md).
 
+On a Mac the `unbrowse` command runs the Unbrowse.app its platform package brought, or a newer one installed in
+Applications only when that one's signature checks and names the vendor's Apple Team ID: the one the release pinned in
+the package (`unbrowseAppTeam`, read back from the signing job's own signature), else the package app's own. Signed by
+somebody is not identity: with no pinned team and no signed app from the package, no app found elsewhere runs, and the
+command says so (`UNBROWSE_APP` runs one on the owner's word).
+
 ### What isn't defended
 
 - **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
