@@ -33,17 +33,17 @@ checked before each create (`DeployCoins._expectNonce`), in this order:
 
 | Nonce | Contract | Names | Checks at construction |
 |---|---|---|---|
-| n | `Domains` | Settlement = n+6 | its own numbers |
-| n+1 | `RouteCoins` | `BOUNTIES` = n+4, `GRADUATION` = n+5, `SETTLEMENT` = n+6, `FEE_RECIPIENT`, `UNB` | every number in its bounds (below) |
+| n | `Domains` | Settlement = n+5 | its own numbers |
+| n+1 | `RouteCoins` | `BOUNTIES` = n+4, `SETTLEMENT` = n+5, `FEE_RECIPIENT`, `UNB`; no graduation, the whole supply on the curve | every number in its bounds (below) |
 | n+2 | `CoinStakes` | `FETCH` = n+3; reads `BOUNTIES`, `GRADUATION`, `SUPPLY`, `UNB` from `RouteCoins` | `RouteCoins.SETTLEMENT()` is its Settlement; `FETCH` is neither `RouteCoins` nor `BOUNTIES`; USDC has code; `DEFAULT_DELAY` > 0 |
 | n+3 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes.FETCH()` is itself; `CoinStakes.COINS()`, `USDC()`, `SETTLEMENT()` and `RouteCoins.SETTLEMENT()` agree; the pool trades this USDC against this UNB |
 | n+4 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins.BOUNTIES()` and `CoinStakes.BOUNTIES()` are itself; `CoinStakes.COINS()` and `RouteCoins.SETTLEMENT()` agree |
-| n+5 | `CoinGraduation` | the PoolManager, `RouteCoins`, `CoinStakes`; deploys `CoinInitGuardHook` at a mined CREATE2 salt | `RouteCoins.GRADUATION()` and `CoinStakes.GRADUATION()` are itself; `CoinStakes.COINS()` is `RouteCoins`; the PoolManager answers `extsload`; the curve's terminal reserves can seed a pool in both token orders |
-| n+6 | `LeanSettlement` | `fetch`, `coinStakes`, `coinBounties`, `domains`, the pool; makes `Listings` and `FailureCap` | Domains names it; `CoinFetch`, `CoinStakes`, `CoinBounties` and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB (`NotWired`) |
+| n+5 | `LeanSettlement` | `fetch`, `coinStakes`, `coinBounties`, `domains`, the pool; makes `Listings` and `FailureCap` | Domains names it; `CoinFetch`, `CoinStakes`, `CoinBounties` and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB (`NotWired`) |
 
 Settlement is deployed last, at the address everything before it names, so every link is checked by a constructor
 that can read the contract it links to. A transaction sent in between moves every later address and fails the next
-check. A `RouteCoins` whose `GRADUATION` was never deployed launches nothing (`NotSeedable`), so it can't strand a coin.
+check. Graduation was dropped on 11 November 2026: the deployment makes no graduation contract, hook or coin pool, and
+deploys `RouteCoins` with nothing held back.
 
 ### Numbers
 
@@ -357,8 +357,8 @@ through the pool; the invariant handler now keeps a failing graduation failing.
   remove the risk.
 - **The node's `chain deploy` must deploy in `DeployLean`'s order** (Domains, the five coin contracts, Settlement last)
   and mine the hook's salt as `DeployCoins.mineHookSalt` does.
-- **Nothing vests.** `CoinStakes.claim` and `CoinFetch.withdraw` pay at once; whether they should hold each payment for
-  `claims.vest` is the owner's open question (`open.claims-vest`).
+- **Nothing vests** (owner, `decide.no-claims-vest`). `CoinStakes.claim` and `CoinFetch.withdraw` pay at once: vesting
+  existed so a fraud forfeit could reach claims, and there is no forfeit and no bond.
 - **Unreleased by-use shares wait for ever**, releasable by anyone at any time; the poster can't take them back.
 - **`coin.claims` says "Merkle root" and `coin.holders-share` "running sum"** (brief Q1); the contracts use the sum.
 - **`params.toml` describes `route_coin.unstake_delay` as "unstaking takes this long"**; it is the default fetch delay.

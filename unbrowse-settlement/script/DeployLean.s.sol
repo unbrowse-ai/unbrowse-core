@@ -14,20 +14,19 @@ import {ICoinFetch, ICoinStakes, ICoinBounties} from "../src/coins/ICoins.sol";
 import {DeployCoins} from "./DeployCoins.s.sol";
 
 /// @notice The one deployment of the whole set, to a devnet such as the node app's local Anvil: the test USDC and UNB,
-///         a stand-in UNB/USDC pool seeded from the deployer's faucets, v4-core's PoolManager (from `out/v4`; run
-///         `FOUNDRY_PROFILE=v4 forge build` first), and then, from one key with nothing sent between them, in this order:
+///         a stand-in UNB/USDC pool seeded from the deployer's faucets, and then, from one key with nothing sent between
+///         them, in this order:
 ///
-///           n      Domains          naming Settlement (n+6); makes the DNSSEC verifier
-///           n+1    RouteCoins       naming CoinBounties (n+4), CoinGraduation (n+5) and Settlement (n+6)
+///           n      Domains          naming Settlement (n+5); makes the DNSSEC verifier
+///           n+1    RouteCoins       naming CoinBounties (n+4) and Settlement (n+5); the whole supply on the curve
 ///           n+2    CoinStakes       naming CoinFetch (n+3) and Settlement
 ///           n+3    CoinFetch        naming Settlement; checks CoinStakes names it
 ///           n+4    CoinBounties     naming Settlement; checks RouteCoins and CoinStakes name it
-///           n+5    CoinGraduation   checks RouteCoins and CoinStakes name it; deploys its hook at a mined salt
-///           n+6    LeanSettlement   checks Domains and the coin contracts name it; makes Listings and FailureCap
+///           n+5    LeanSettlement   checks Domains and the coin contracts name it; makes Listings and FailureCap
 ///
 ///         The key's nonce is checked before each, so a transaction sent in between fails the run instead of wiring the
-///         set to an address nobody holds; after it, every link, the hook's permission bits, a sample coin's pool and the
-///         absence of any owner, admin, pause or upgrade path are checked.
+///         set to an address nobody holds; after it, every link and the absence of any owner, admin, pause or upgrade
+///         path are checked. There is no graduation and no coin pool (dropped 11 November 2026).
 ///
 ///   The open values (R10.11) have no default: DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in USDC's smallest unit, and
 ///   DOMAIN_MINORITY_LOSS_BPS (spec §87), in basis points. IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry,
@@ -73,21 +72,19 @@ contract DeployLean is DeployCoins {
         l.usdc.approve(address(l.pool), SEED);
         l.unb.approve(address(l.pool), SEED);
         l.pool.addLiquidity(SEED, SEED, 0, deployer);
-        address manager = deployCode(POOL_MANAGER_ARTIFACT, abi.encode(deployer));
         _between(0);
 
-        // The set: Domains at n, the five coin contracts at n+1 to n+5, Settlement at n+6.
+        // The set: Domains at n, the four coin contracts at n+1 to n+4, Settlement at n+5.
         uint64 n = vm.getNonce(deployer);
-        address settlementAt = vm.computeCreateAddress(deployer, n + 6);
+        address settlementAt = vm.computeCreateAddress(deployer, n + 5);
         Inputs memory inputs = Inputs({
             unb: address(l.unb),
             usdc: address(l.usdc),
             settlement: settlementAt,
             unbPool: address(l.pool),
-            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer),
-            poolManager: manager
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer)
         });
-        Plan memory p = planCoins(deployer, n + 1, manager);
+        Plan memory p = planCoins(deployer, n + 1);
 
         _expectNonce(deployer, n, "Domains");
         l.domains = new Domains(
@@ -101,9 +98,8 @@ contract DeployLean is DeployCoins {
         );
         _between(5);
         l.coins = deployCoins(inputs, p);
-        l.coins.poolManagerDeployed = true;
         _between(6);
-        _expectNonce(deployer, n + 6, "LeanSettlement");
+        _expectNonce(deployer, n + 5, "LeanSettlement");
         l.settlement = new LeanSettlement(
             l.usdc,
             l.unb,
@@ -116,8 +112,6 @@ contract DeployLean is DeployCoins {
             ICoinBounties(address(l.coins.bounties))
         );
         vm.stopBroadcast();
-        l.coins.hook = l.coins.graduation.HOOK();
-        l.coins.implementation = l.coins.routeCoins.IMPLEMENTATION();
 
         check(l.coins, inputs);
         checkLean(l);

@@ -56,6 +56,19 @@ contract UnbPoolTest is Test {
         assertEq(pool.unb(), address(unb));
     }
 
+    /// The UNB a USDC amount buys at the pool's window mean, with no fee and no price impact (what the route-coin bounties
+    /// value their use cap at): zero while there is no mean, and the mean's rate once there is, whatever a swap in the
+    /// block does to the spot price.
+    function test_theMeanQuoteIsTheWindowsRateWithNoFeeOrImpact() public {
+        assertEq(pool.meanQuoteUnbOut(usd(1 ether)), 0, "no pool, no mean");
+        _seed(usd(400 ether), 100 ether); // a quarter UNB a USDC
+        vm.roll(block.number + 2 * pool.WINDOW_BLOCKS());
+        uint256 q = pool.meanQuoteUnbOut(usd(4 ether));
+        assertApproxEqRel(q, 1 ether, 1e9, "4 USDC at a quarter UNB each: one UNB, no fee taken");
+        assertGt(q, pool.quoteUnbOut(usd(4 ether)), "more than a swap pays, which takes the fee and moves the price");
+        assertEq(pool.meanQuoteUnbOut(usd(400 ether)), 100 * pool.meanQuoteUnbOut(usd(4 ether)), "no impact: linear");
+    }
+
     function test_aLaterDepositTakesOnlyItsProportion() public {
         _seed(usd(400 ether), 100 ether);
         uint256 supply = pool.totalSupply();

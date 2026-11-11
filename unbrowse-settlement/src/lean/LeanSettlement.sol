@@ -770,15 +770,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         _settle(o);
         // After every payment, so a line's own check never makes its payer or lister earn from it.
         for (uint256 i; i < n; ++i) {
-            Line calldata l = lines[i];
-            address payer = vs[i].payer;
-            // The line's server is the first holder it names; a line naming none was served by nobody else.
-            address server = l.holders.length == 0 ? payer : l.holders[0];
-            _floor(NOTE_GAS);
-            try coinStakes.noteLine{gas: NOTE_GAS}(l.entryId, payer, server, vs[i].epoch, l.passed, o.counting[i]) {}
-            catch {
-                emit LegFailed(2, l.entryId, payer, 0);
-            }
+            _noteLine(lines[i], vs[i].payer, vs[i].epoch, o.counting[i]);
         }
     }
 
@@ -891,27 +883,44 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
             emit BurnBuffered(o.burn, buffer);
         }
         for (uint256 j; j < o.n; ++j) {
-            bytes32 id = o.entry[j];
-            address payer = o.payer[j];
-            uint256 used = o.used[j];
-            if (used != 0) {
-                _floor(COUNT_GAS);
-                try coinBounties.onCountingLine{gas: COUNT_GAS}(id, payer, used) {}
-                catch {
-                    emit LegFailed(0, id, payer, 0);
-                }
-            }
-            uint256 r = o.route[j];
-            if (r != 0) {
-                uint256 g = _routeGas;
-                _floor(g);
-                try this.sendRoute{gas: g}(id, payer, r) {}
-                catch {
-                    routeHeld[keccak256(abi.encode(id, payer))] += r;
-                    heldRoute += r;
-                    emit LegFailed(1, id, payer, r);
-                }
-            }
+            if (o.used[j] != 0) _countUse(o.entry[j], o.payer[j], o.used[j]);
+            if (o.route[j] != 0) _payRoute(o.entry[j], o.payer[j], o.route[j]);
+        }
+    }
+
+    // Each call into the coin contracts is made from one function below, so a change to a coin interface touches one
+    // place here: `_countUse` (`ICoinBounties.onCountingLine`), `_payRoute` and `sendRoute` (`ICoinFetch.onLine`), and
+    // `_noteLine` (`ICoinStakes.noteLine`).
+
+    /// @dev The bounties' count of one entry and payer's counting lines (`coin.bounty-by-use`).
+    function _countUse(bytes32 id, address payer, uint256 usdc) private {
+        _floor(COUNT_GAS);
+        try coinBounties.onCountingLine{gas: COUNT_GAS}(id, payer, usdc) {}
+        catch {
+            emit LegFailed(0, id, payer, 0);
+        }
+    }
+
+    /// @dev One entry and payer's route share to the fetch (`coin.fetch-pays`); held here if the call fails.
+    function _payRoute(bytes32 id, address payer, uint256 r) private {
+        uint256 g = _routeGas;
+        _floor(g);
+        try this.sendRoute{gas: g}(id, payer, r) {}
+        catch {
+            routeHeld[keccak256(abi.encode(id, payer))] += r;
+            heldRoute += r;
+            emit LegFailed(1, id, payer, r);
+        }
+    }
+
+    /// @dev The stakes' note of one line (`coin.check`, `rank.counted-stake`). The line's server is the first holder it
+    ///      names; a line naming none was served by nobody else.
+    function _noteLine(Line calldata l, address payer, uint64 epoch_, bool counting) private {
+        address server = l.holders.length == 0 ? payer : l.holders[0];
+        _floor(NOTE_GAS);
+        try coinStakes.noteLine{gas: NOTE_GAS}(l.entryId, payer, server, epoch_, l.passed, counting) {}
+        catch {
+            emit LegFailed(2, l.entryId, payer, 0);
         }
     }
 

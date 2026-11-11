@@ -166,6 +166,12 @@ contract V4UnbPool is IUnbPool {
         return p == 0 ? type(uint160).max : FullMath.mulDiv(FixedPoint96.Q96, FixedPoint96.Q96, p);
     }
 
+    /// @notice The UNB `usdcIn` buys at the pool's mean price over its window, with no fee and no price impact: zero
+    ///         while there is no mean. What the route-coin bounties value their use cap at (`IUnbPoolMean`).
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return FullMath.mulDiv(usdcIn, meanPrice(), FixedPoint96.Q96);
+    }
+
     /// @notice Whether the last sample is `SAMPLE_BLOCKS` old or more: what a node reads before it pokes.
     function sampleDue() external view returns (bool) {
         return block.number - _twap.last >= SAMPLE_BLOCKS;

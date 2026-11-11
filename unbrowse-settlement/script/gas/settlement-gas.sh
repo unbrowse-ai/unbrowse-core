@@ -5,8 +5,7 @@
 #
 #   bash unbrowse-settlement/script/gas/settlement-gas.sh
 #
-# It builds first (FOUNDRY_PROFILE=v4 forge build, then forge build): the deployment reads v4-core's PoolManager from
-# out/v4. The devnet's test USDC counts in 18 decimals, as DeployLean's does.
+# It builds first (forge build). The devnet's test USDC counts in 18 decimals, as DeployLean's does.
 set -euo pipefail
 export PATH="$HOME/.foundry/bin:$PATH"
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -14,9 +13,9 @@ PORT=${PORT:-8599}
 RPC=http://127.0.0.1:$PORT
 exec 3>&1
 
-(cd "$HERE" && FOUNDRY_PROFILE=v4 forge build >/dev/null && forge build >/dev/null)
+(cd "$HERE" && forge build >/dev/null)
 
-anvil --port $PORT --silent --base-fee 20000000000 --code-size-limit 30000 &
+anvil --port $PORT --silent --base-fee 20000000000 &
 APID=$!
 trap 'kill $APID 2>/dev/null' EXIT
 until cast chain-id --rpc-url $RPC >/dev/null 2>&1; do sleep 0.2; done
@@ -43,7 +42,7 @@ warp_days 1
 E18=000000000000000000
 CENT=10000000000000000 # 0.01 USDC in the devnet's 18 decimals
 
-row "== deploy (script/DeployLean.s.sol: tokens, stand-in pool, v4 PoolManager, then the set in order) ==" ""
+row "== deploy (script/DeployLean.s.sol: tokens, stand-in pool, then the set in order) ==" ""
 export DOMAIN_DEPOSIT=100$E18 DOMAIN_WITNESS_FEE=1$E18 DOMAIN_MINORITY_LOSS_BPS=2500
 (cd "$HERE" && forge script script/DeployLean.s.sol --rpc-url $RPC --private-key $K0 --broadcast >/dev/null 2>&1) \
   || { echo "DeployLean failed" >&2; exit 1; }
@@ -53,7 +52,7 @@ import json, sys
 run = json.load(open(sys.argv[1]))
 for tx, r in zip(run["transactions"], run["receipts"]):
     if tx["transactionType"] == "CREATE":
-        print(f'{"deploy " + (tx.get("contractName") or "PoolManager (v4-core, out/v4)"):<66} {int(r["gasUsed"], 16):>10}')
+        print(f'{"deploy " + tx.get("contractName"):<66} {int(r["gasUsed"], 16):>10}')
 EOF
 addr_of() { python3 -c "import json,sys;r=json.load(open('$RUN'));print([t['contractAddress'] for t in r['transactions'] if t['transactionType']=='CREATE' and t.get('contractName')=='$1'][0])"; }
 USDC=$(addr_of USDC); UNB=$(addr_of UNB); POOL=$(addr_of UnbPool); SET=$(addr_of LeanSettlement)

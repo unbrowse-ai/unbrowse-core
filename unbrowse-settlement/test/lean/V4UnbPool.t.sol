@@ -65,8 +65,9 @@ contract Provider {
     }
 }
 
-/// The adapter and the v4 pool behind it, wherever the pool is: on a fork of the network UNB trades on (`V4Fork`), or
-/// on a PoolManager deployed here (`V4Local`). It is a `LeanStack`, so a test can deploy the whole set on the adapter.
+/// The adapter and the v4 pool behind it, on a fork of the network UNB trades on (`V4Fork`). It is a `LeanStack`, so a
+/// test can deploy the whole set on the adapter. (A local suite on a PoolManager built here went with graduation, which
+/// was the only use of v4-core's own build in this package; the fork reads the chain's PoolManager.)
 abstract contract V4Pool is LeanStack {
     IV4PoolManager manager;
     V4PoolKey key;
@@ -147,36 +148,6 @@ abstract contract V4Fork is V4Pool {
 
         adapter = new V4UnbPool(manager, key, ARC_USDC, buyFeeBps, lpFee);
         deal(ARC_USDC, payer, 1e15);
-        vm.prank(payer);
-        usdc.approve(address(adapter), type(uint256).max);
-    }
-}
-
-/// A v4 pool made here, on a PoolManager from `out/v4` (`FOUNDRY_PROFILE=v4 forge build`), so the suites built on the
-/// adapter run where no fork is set: UNB against a 6-decimal USDC at 100 UNB a USDC, a million USDC deep over the whole
-/// range, a static 0.3% fee and no hook (so the adapter's in-fee is zero).
-abstract contract V4Local is V4Pool {
-    function setUp() public virtual override {
-        UNB u = new UNB();
-        USDC d = new USDC(6);
-        (usdc, unb) = (IERC20(address(d)), IERC20(address(u)));
-        manager = IV4PoolManager(deployCode(POOL_MANAGER_ARTIFACT, abi.encode(address(this))));
-        bool usdcIs0 = address(d) < address(u);
-        (address c0, address c1) = usdcIs0 ? (address(d), address(u)) : (address(u), address(d));
-        key = V4PoolKey(c0, c1, 3000, 60, address(0));
-        // 100 UNB (1e20 units) a USDC (1e6 units): √P is 1e7 with USDC as currency0, 1e-7 with it as currency1.
-        uint160 sqrtP = usdcIs0 ? uint160(uint256(1e7) << 96) : uint160(uint256(1 << 96) / 1e7);
-        IV4Initialize(address(manager)).initialize(key, sqrtP);
-        // L = 1e19 over the whole range: 1e12 USDC units against 1e26 UNB units.
-        Provider p = new Provider(manager);
-        d.faucet(address(p), 2_000_000e6);
-        u.faucet(address(p), 200_000_000 ether);
-        p.add(key, -887_220, 887_220, 1e19);
-        (buyFeeBps, lpFee) = (0, 3000);
-        adapter = new V4UnbPool(manager, key, address(d), buyFeeBps, lpFee);
-        // The steady quotes need a mean over a whole window of samples since the adapter was made.
-        vm.roll(block.number + 2 * 900);
-        d.faucet(payer, 1e15);
         vm.prank(payer);
         usdc.approve(address(adapter), type(uint256).max);
     }
@@ -287,6 +258,15 @@ contract V4UnbPoolForkTest is V4Fork {
         assertEq(adapter.quoteUsdcIn(0), 0);
     }
 
+    /// The UNB a USDC amount buys at the pool's window mean, with no fee and no impact (what the route-coin bounties
+    /// value their use cap at): at least what a swap pays, and linear in the amount.
+    function test_theMeanQuoteIsTheWindowsRateWithNoFeeOrImpact() public view {
+        uint256 q = adapter.meanQuoteUnbOut(1_000e6);
+        assertGt(q, 0, "a fork's pool has a mean");
+        assertGe(q, adapter.quoteUnbOut(1_000e6) * 99 / 100, "no fee or impact taken off");
+        assertApproxEqAbs(adapter.meanQuoteUnbOut(100_000e6), 100 * q, 100, "linear");
+    }
+
     function test_dustBuysNothing() public view {
         assertEq(adapter.quoteUnbOut(0), 0);
         assertEq(adapter.quoteUnbOut(1), 0, "the hook's share rounds up to all of it");
@@ -348,8 +328,7 @@ contract V4UnbPoolForkTest is V4Fork {
 
 /// A Settlement built on the adapter, the whole set deployed on it (`LeanStack`): a claim's route share buys the
 /// entry's coin for its payer through the pool (`CoinFetch`, `coin.fetch-buys`), and the burn batch buys and burns
-/// through it, each swap at its quote. Run on the fork (`SettlementOnV4ForkTest`, which skips without one) and on a
-/// pool made here (`SettlementOnV4LocalTest`).
+/// through it, each swap at its quote. Run on the fork (`SettlementOnV4ForkTest`, which skips without one).
 abstract contract SettlementOnV4 is V4Pool {
     uint64 constant EPOCH = 1 days;
     uint64 constant ESCROW_WAIT = 14;
@@ -558,14 +537,6 @@ abstract contract SettlementOnV4 is V4Pool {
 contract SettlementOnV4ForkTest is V4Fork, SettlementOnV4 {
     function setUp() public override(V4Pool, V4Fork) {
         V4Fork.setUp();
-        _openSettlement();
-    }
-}
-
-/// The set on the adapter, on a pool made here: the same tests, run without a fork.
-contract SettlementOnV4LocalTest is V4Local, SettlementOnV4 {
-    function setUp() public override(V4Pool, V4Local) {
-        V4Local.setUp();
         _openSettlement();
     }
 }

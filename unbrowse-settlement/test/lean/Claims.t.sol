@@ -291,11 +291,13 @@ contract ClaimsTest is LeanClaims {
     }
 }
 
-/// @notice The model's `pays_report` (`spec/coins/coins.qnt`, `coins_current`), replayed through the real Settlement and
-///         the real coin contracts at the model's numbers: supply 1,000,000, virtual UNB 3,000, a no-fee UNB pool of
-///         100,000 against 100,000, lines of 100. One block is one model minute and an epoch 1,440 of them. The numbers
-///         are the model's, as `test/coins/StackModel.t.sol` has them; there the claim was a mock's, here it is
-///         Settlement's own, with the site's 30 and the burn's 5 of each line staying in Settlement.
+/// @notice The model's `pays_report` (`spec/coins/coins.qnt`), replayed through the real Settlement and the real coin
+///         contracts at the model's numbers: supply 1,000,000, all of it on the curve (no graduation, the model's
+///         `GRADUATION = false`, `coins_no_graduation`, which `coins_current` becomes), virtual UNB 3,000, a no-fee UNB
+///         pool of 100,000 against 100,000, lines of 100. One block is one model minute and an epoch 1,440 of them.
+///         Every expected number was read from the model on 11 Nov 2026 (Quint 0.33.1) with
+///         `echo pays_report | quint -r coins.qnt::coins_no_graduation`, and `owedOn(w1|w2, "b1", "U")` for U's.
+///         The claim is Settlement's own, with the site's 30 and the burn's 5 of each line staying in Settlement.
 contract ClaimsModelTest is LeanStack {
     uint64 internal constant EPOCH_MIN = 1440;
     uint64 internal constant DAY = 1 days;
@@ -436,22 +438,31 @@ contract ClaimsModelTest is LeanStack {
 
         _tickMinutes(EPOCH_MIN);
         _claim(B1, P, L, 10, true);
-        assertEq(_owed(L), 63, "listerPaid1");
-        assertEq(_owed(U), 11);
+        assertEq(_owed(L), 58, "listerPaid1");
+        assertEq(_owed(U), 10);
         assertEq(_owed(P), 0, "payerPaidByItsOwn");
-        assertEq(_coinsOf(P), 139_422, "coins1");
-        assertEq(usdc.balanceOf(address(coinStakes)), 75, "paid1 74 + dust 1");
-        assertEq(pool.reserveUnb(), 99_366);
-        assertEq(pool.reserveUsdc(), 100_640);
+        assertEq(_coinsOf(P), 129_498, "coins1");
+        uint256 held1 = usdc.balanceOf(address(coinStakes));
+        assertGe(held1, 68, "paid1 68");
+        assertLe(held1 - 68, 2, "and under a unit of dust per holder");
+        assertEq(pool.reserveUsdc(), 100_065 + 650 - held1, "the rest of the route share bought UNB");
 
         _tickMinutes(EPOCH_MIN);
         _claim(B1, S, L, 10, true);
-        assertEq(_owed(L), 126, "listerPaid2");
-        assertEq(_owed(U), 23);
-        assertEq(_owed(P), 90, "firstPayerPaidBySecond");
+        assertEq(_owed(L), 116, "listerPaid2 58");
+        // The model's U is 21: it floors each payout and drops what is left. The running sum (`coin.holders-share`,
+        // brief Q1) carries that remainder on, so the unit the first payout left as dust (69 paid in, 68 owed) reaches U
+        // in the second. Every holder's owed still sums to no more than the stakes contract holds.
+        assertEq(_owed(U), 21 + 1, "the model's 21, and the first payout's carried unit");
+        assertEq(_owed(P), 83, "firstPayerPaidBySecond");
+        assertLe(
+            _owed(L) + _owed(U) + _owed(P), usdc.balanceOf(address(coinStakes)), "nothing owed beyond what is held"
+        );
         assertEq(_owed(S), 0);
-        assertEq(_coinsOf(S), 88_844, "coins2");
-        assertEq(usdc.balanceOf(address(coinStakes)), 241, "paid2 165 + dust 2");
+        assertEq(_coinsOf(S), 83_549, "coins2");
+        uint256 held2 = usdc.balanceOf(address(coinStakes));
+        assertGe(held2, 68 + 152, "paid2 152");
+        assertLe(held2 - (68 + 152), 5, "and under a unit of dust per holder per payout");
 
         // The route breaks; A3's failed line, within its cap, pays nobody and costs A3 nothing.
         _tickMinutes(EPOCH_MIN);
@@ -471,6 +482,6 @@ contract ClaimsModelTest is LeanStack {
 
         vm.prank(L);
         coinStakes.claim(b1);
-        assertEq(usdc.balanceOf(L), 126);
+        assertEq(usdc.balanceOf(L), 116);
     }
 }

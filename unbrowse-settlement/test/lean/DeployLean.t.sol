@@ -2,15 +2,13 @@
 pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {Domains} from "../../src/lean/Domains.sol";
 import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
-import {CoinGraduation} from "../../src/coins/CoinGraduation.sol";
-import {CoinState, ICoinStakes} from "../../src/coins/ICoins.sol";
+import {ICoinStakes} from "../../src/coins/ICoins.sol";
 import {DeployCoins} from "../../script/DeployCoins.s.sol";
 import {DeployLean} from "../../script/DeployLean.s.sol";
 
@@ -54,9 +52,9 @@ contract DeployLeanHarness is DeployLean {
 ///      of this contract starts, and the values every other run uses are set last there. No other suite reads them; a
 ///      test here must never set them.
 contract DeployLeanTest is LeanClaims {
-    // The test tokens, the pool, its two faucets, two approvals and liquidity, and the PoolManager: nine transactions
-    // from a fresh deployer before the set, so Domains lands at its nonce 9 and LeanSettlement at 15.
-    uint64 private constant PREFIX = 9;
+    // The test tokens, the pool, its two faucets, two approvals and liquidity: eight transactions from a fresh deployer
+    // before the set, so Domains lands at its nonce 8 and LeanSettlement at 13.
+    uint64 private constant PREFIX = 8;
     // The open values the tests run with: test fixtures in the devnet's 18-decimal USDC, not protocol values.
     uint256 private constant OPEN_DEPOSIT = 100e18;
     uint256 private constant OPEN_WITNESS_FEE = 1e18;
@@ -165,22 +163,18 @@ contract DeployLeanTest is LeanClaims {
 
     function test_the_script_deploys_a_set_that_passes_every_check() public {
         DeployLean.Lean memory l = script.runFrom(deployer); // which ran `check`, `checkLean` and the admin probe
-        DeployCoins.Plan memory p = script.planCoins(deployer, PREFIX + 1, l.coins.poolManager);
+        DeployCoins.Plan memory p = script.planCoins(deployer, PREFIX + 1);
 
-        assertTrue(l.coins.poolManagerDeployed, "a devnet's PoolManager from out/v4");
-        assertEq(l.coins.poolManager, _at(deployer, PREFIX - 1), "the PoolManager, the last before the set");
         assertEq(address(l.domains), _at(deployer, PREFIX), "Domains at n");
         assertEq(address(l.coins.routeCoins), p.routeCoins);
         assertEq(address(l.coins.stakes), p.stakes);
         assertEq(address(l.coins.fetch), p.fetch);
         assertEq(address(l.coins.bounties), p.bounties);
-        assertEq(address(l.coins.graduation), p.graduation);
-        assertEq(p.graduation, _at(deployer, PREFIX + 5), "the five coin contracts at n+1 to n+5");
-        assertEq(address(l.settlement), _at(deployer, PREFIX + 6), "LeanSettlement at n+6");
-        assertEq(address(l.coins.hook), p.hook, "the hook where the mined salt put it");
-        assertEq(l.coins.hookSalt, p.hookSalt);
-        assertEq(uint160(address(l.coins.hook)) & ((1 << 14) - 1), 1 << 13, "beforeInitialize only");
-        assertEq(vm.getNonce(deployer), PREFIX + 7, "seven contracts after the prefix, nothing else");
+        assertEq(p.bounties, _at(deployer, PREFIX + 4), "the four coin contracts at n+1 to n+4");
+        assertEq(address(l.settlement), _at(deployer, PREFIX + 5), "LeanSettlement at n+5");
+        assertEq(vm.getNonce(deployer), PREFIX + 6, "six contracts after the prefix, nothing else");
+        assertEq(l.coins.routeCoins.HELD(), 0, "the whole supply on the curve: no graduation");
+        assertEq(address(l.coins.routeCoins.GRADUATION()), address(0));
 
         // The checks pass again when a deployer runs them on what it was handed.
         script.check(l.coins, _inputsOf(l, deployer));
@@ -202,11 +196,7 @@ contract DeployLeanTest is LeanClaims {
         assertEq(vm.parseJsonAddress(json, ".coin_stakes"), address(l.coins.stakes));
         assertEq(vm.parseJsonAddress(json, ".coin_fetch"), address(l.coins.fetch));
         assertEq(vm.parseJsonAddress(json, ".coin_bounties"), address(l.coins.bounties));
-        assertEq(vm.parseJsonAddress(json, ".coin_graduation"), address(l.coins.graduation));
-        assertEq(vm.parseJsonAddress(json, ".coin_init_guard_hook"), address(l.coins.hook));
         assertEq(vm.parseJsonAddress(json, ".route_coin_implementation"), l.coins.implementation);
-        assertEq(vm.parseJsonAddress(json, ".pool_manager"), l.coins.poolManager);
-        assertEq(vm.parseJsonBytes32(json, ".hook_salt"), l.coins.hookSalt);
         assertEq(vm.parseJsonUint(json, ".chain_id"), block.chainid);
     }
 
@@ -217,7 +207,7 @@ contract DeployLeanTest is LeanClaims {
         script.sendUnplannedAt(0);
         DeployLean.Lean memory l = script.runFrom(deployer);
         assertEq(address(l.domains), _at(deployer, PREFIX + 1), "Domains one later");
-        assertEq(address(l.settlement), _at(deployer, PREFIX + 7), "and LeanSettlement");
+        assertEq(address(l.settlement), _at(deployer, PREFIX + 6), "and LeanSettlement");
         script.check(l.coins, _inputsOf(l, deployer));
         script.checkLean(l);
     }
@@ -238,12 +228,9 @@ contract DeployLeanTest is LeanClaims {
         _expectCaught(3, 4, "CoinBounties");
     }
 
-    function test_an_unplanned_transaction_after_coin_bounties_is_caught() public {
-        _expectCaught(4, 5, "CoinGraduation");
-    }
-
+    /// @notice After CoinBounties, the last coin contract, and so before LeanSettlement.
     function test_an_unplanned_transaction_before_lean_settlement_is_caught() public {
-        _expectCaught(6, 6, "LeanSettlement");
+        _expectCaught(6, 5, "LeanSettlement");
     }
 
     // With the script's own nonce check off, the contracts' constructors still refuse to be mis-wired: each later one
@@ -265,14 +252,9 @@ contract DeployLeanTest is LeanClaims {
         _expectRefused(2, abi.encodeWithSelector(CoinFetch.NotWired.selector, _at(deployer, PREFIX + 3)));
     }
 
-    /// @notice After CoinFetch: CoinBounties lands where RouteCoins named graduation, not bounties.
+    /// @notice After CoinFetch: CoinBounties lands one past where RouteCoins names it.
     function test_unchecked_a_transaction_after_coin_fetch_is_refused_by_coin_bounties() public {
         _expectRefused(3, abi.encodeWithSelector(CoinBounties.NotWired.selector, _at(deployer, PREFIX + 4)));
-    }
-
-    /// @notice After CoinBounties: graduation lands past the address RouteCoins names.
-    function test_unchecked_a_transaction_after_coin_bounties_is_refused_by_coin_graduation() public {
-        _expectRefused(4, abi.encodeWithSelector(CoinGraduation.NotWired.selector, _at(deployer, PREFIX + 5)));
     }
 
     /// @notice Before LeanSettlement: it lands past the address Domains and the coin contracts name.
@@ -295,20 +277,6 @@ contract DeployLeanTest is LeanClaims {
         DeployCoins.Deployment memory mixed = _copy(a.coins);
         mixed.bounties = b.coins.bounties;
         vm.expectRevert(bytes(_mismatch("RouteCoins.BOUNTIES", address(a.coins.bounties), address(b.coins.bounties))));
-        script.check(mixed, inputs);
-
-        mixed = _copy(a.coins);
-        mixed.graduation = b.coins.graduation;
-        mixed.hook = b.coins.hook;
-        vm.expectRevert(
-            bytes(_mismatch("RouteCoins.GRADUATION", address(a.coins.graduation), address(b.coins.graduation)))
-        );
-        script.check(mixed, inputs);
-
-        // Each set's own PoolManager: a's graduation does not name b's.
-        mixed = _copy(a.coins);
-        mixed.poolManager = b.coins.poolManager;
-        vm.expectRevert(bytes(_mismatch("CoinGraduation.POOL_MANAGER", a.coins.poolManager, b.coins.poolManager)));
         script.check(mixed, inputs);
 
         // The coin set names its own Settlement and fee recipient.
@@ -338,8 +306,8 @@ contract DeployLeanTest is LeanClaims {
         script.checkLean(m);
     }
 
-    /// @notice The admin probe finds an owner where one is: the devnet's test USDC and UNB (faucet owners) and v4's
-    ///         PoolManager (protocol-fee owner) all fail it, and none of the set does. The DNSSEC verifier keeps ENS's
+    /// @notice The admin probe finds an owner where one is: the devnet's test USDC and UNB (faucet owners) fail it, and
+    ///         none of the set does. The DNSSEC verifier keeps ENS's
     ///         `owner` slot, given up at construction, so the probe would name it too: its owner is checked to be zero
     ///         instead (`test_the_script_deploys_a_set_that_passes_every_check`).
     function test_the_admin_probe_finds_an_owner_where_there_is_one() public {
@@ -349,31 +317,19 @@ contract DeployLeanTest is LeanClaims {
         script.noAdmin(address(l.unb), "UNB");
         vm.expectRevert(bytes("DeployCoins: USDC answers owner()"));
         script.noAdmin(address(l.usdc), "USDC");
-        vm.expectRevert(bytes("DeployCoins: PoolManager answers owner()"));
-        script.noAdmin(l.coins.poolManager, "PoolManager");
         vm.expectRevert(bytes("DeployCoins: FixedDNSSEC answers owner()"));
         script.noAdmin(oracle, "FixedDNSSEC");
         script.noAdmin(address(l.coins.routeCoins), "RouteCoins");
-        script.noAdmin(address(l.coins.graduation), "CoinGraduation");
+        script.noAdmin(address(l.coins.stakes), "CoinStakes");
         script.noAdmin(address(l.settlement), "LeanSettlement");
         script.noAdmin(address(l.domains), "Domains");
-    }
-
-    function test_the_hook_salt_mined_in_script_lands_on_the_permission_bit() public view {
-        for (uint256 i; i < 3; ++i) {
-            address graduation = address(uint160(uint256(keccak256(abi.encode("graduation", i)))));
-            address manager = address(uint160(uint256(keccak256(abi.encode("manager", i)))));
-            (, address hook) = script.mineHookSalt(graduation, manager);
-            assertEq(uint160(hook) & ((1 << 14) - 1), 1 << 13);
-        }
     }
 
     // ─────────────────────────────────────────────── end to end
 
     /// @notice The deployed set, once through: an entry listed and its coin launched, a payer's deposit and a line
-    ///         claimed through Settlement whose route share buys the coin for the payer, the filling buy and graduation
-    ///         into the deployed PoolManager, pool trades and their fees, and, an epoch on, another payer's line paying
-    ///         the first payer's stake, which claims it with the pool fees.
+    ///         claimed through Settlement whose route share buys the coin for the payer, trades on the curve, and, an epoch
+    ///         on, another payer's line paying the first payer's stake, which claims it.
     function test_the_deployed_set_works_end_to_end() public {
         _adopt(script.runFrom(deployer));
         vm.roll(block.number + 2 * 900); // a price window on the pool, so its steady quotes answer
@@ -401,25 +357,13 @@ contract DeployLeanTest is LeanClaims {
         assertGt(lots[0].pending, 0, "earning from the next epoch");
         assertTrue(coinStakes.checked(entry, payer), "checked by a line another identity served");
 
-        // A buy, and the buy that sells the curve out and graduates it into the deployed PoolManager's pool.
+        // Trades on the curve, which is the coin's market for good: a buy and a sale.
         _unb(bob, 1_000_000 ether, address(coins));
-        vm.prank(bob);
-        coins.buy(coin, 1_000_000 ether, 0, block.timestamp, bob);
-        (,,, uint256 left) = coins.curveOf(coin);
-        uint256 fill = coins.quoteUnbForCoins(coin, left - coins.HELD()) + 1 ether;
-        _unb(alice, fill, address(coins));
-        vm.prank(alice);
-        coins.buy(coin, fill, 0, block.timestamp, alice);
-        assertEq(uint8(coins.stateOf(coin)), uint8(CoinState.Graduated), "graduated in the filling buy");
-        (uint128 seeded,) = coinGraduation.seededOf(coin);
-        assertGt(seeded, 0);
-
-        // Pool trades both ways, and fees collected while nobody earns yet: they wait in CoinStakes.
-        _poolTrades(coin);
-        vm.prank(stranger);
-        coinGraduation.collectFees(coin);
-        (uint256 waitingUnb,) = coinStakes.waitingOf(coin);
-        assertGt(waitingUnb, 0, "the pool's UNB fees, waiting");
+        vm.startPrank(bob);
+        uint256 bought = coins.buy(coin, 1_000_000 ether, 0, block.timestamp, bob);
+        IERC20(coin).approve(address(coins), bought / 2);
+        coins.sell(coin, bought / 2, 0, block.timestamp, bob);
+        vm.stopPrank();
 
         // An epoch on, the payer's stake earns. Another payer's line pays it its part of the route share, at the part
         // per coin of the fixed supply; the rest buys for that payer or waits parked.
@@ -436,18 +380,11 @@ contract DeployLeanTest is LeanClaims {
             "carol's part bought her staked coins or waits parked"
         );
 
-        // More pool trades, their fees collected now that the payer earns, and the payer's claim.
-        _poolTrades(coin);
-        vm.prank(stranger);
-        coinGraduation.collectFees(coin);
+        // The payer's claim.
         vm.prank(payer);
-        (uint256 gotUsdc, uint256 gotUnb, uint256 gotCoins) = coinStakes.claim(coin);
+        (uint256 gotUsdc,,) = coinStakes.claim(coin);
         assertApproxEqAbs(gotUsdc, holdersPart, 1, "the payer's part of carol's line");
-        assertGt(gotUnb, 0, "pool fees in UNB, including those that waited");
-        assertGt(gotCoins, 0, "pool fees in coins");
         assertEq(usdc.balanceOf(payer), gotUsdc);
-        (uint128 still,) = coinGraduation.seededOf(coin);
-        assertEq(coinGraduation.liquidityOf(coin), still, "the locked liquidity, untouched");
     }
 
     // ─────────────────────────────────────────────── helpers
@@ -526,8 +463,7 @@ contract DeployLeanTest is LeanClaims {
             usdc: address(l.usdc),
             settlement: address(l.settlement),
             unbPool: address(l.pool),
-            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", who),
-            poolManager: l.coins.poolManager
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", who)
         });
     }
 
@@ -546,9 +482,8 @@ contract DeployLeanTest is LeanClaims {
     /// @dev The claim harness (`LeanClaims`) on the deployed set, its tokens' faucets handed to this test.
     function _adopt(DeployLean.Lean memory l) private {
         (unb, usdc, pool, s, dm) = (l.unb, l.usdc, l.pool, l.settlement, l.domains);
-        (coins, coinStakes, coinFetch, coinBounties, coinGraduation) =
-        (l.coins.routeCoins, l.coins.stakes, l.coins.fetch, l.coins.bounties, l.coins.graduation);
-        poolManager = IPoolManager(l.coins.poolManager);
+        (coins, coinStakes, coinFetch, coinBounties) =
+            (l.coins.routeCoins, l.coins.stakes, l.coins.fetch, l.coins.bounties);
         agent = vm.addr(agentPk);
         vm.startPrank(deployer);
         usdc.transferOwnership(address(this));
@@ -560,14 +495,5 @@ contract DeployLeanTest is LeanClaims {
         unb.faucet(who, amount);
         vm.prank(who);
         unb.approve(spender, type(uint256).max);
-    }
-
-    function _poolTrades(address coin) private {
-        _unb(bob, 100_000 ether, address(coinGraduation));
-        vm.startPrank(bob);
-        uint256 got = coinGraduation.buy(coin, 100_000 ether, 0, block.timestamp, bob);
-        IERC20(coin).approve(address(coinGraduation), got);
-        coinGraduation.sell(coin, got / 2, 0, block.timestamp, bob);
-        vm.stopPrank();
     }
 }

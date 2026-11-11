@@ -368,7 +368,6 @@ contract ClaimsInvariantsTest is LeanClaims {
         known.push(address(coinStakes));
         known.push(address(coinBounties));
         known.push(address(coins));
-        known.push(address(coinGraduation));
         known.push(address(pool));
         known.push(lp);
         known.push(address(h));

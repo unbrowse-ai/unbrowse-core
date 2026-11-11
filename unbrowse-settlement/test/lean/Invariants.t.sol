@@ -874,7 +874,7 @@ contract SettlementInvariants is LeanStack {
     function invariant_theDeploymentHoldsEveryUsdc() public view {
         uint256 sum = usdc.balanceOf(address(s)) + usdc.balanceOf(address(coinFetch))
             + usdc.balanceOf(address(coinStakes)) + usdc.balanceOf(address(coinBounties))
-            + usdc.balanceOf(address(coins)) + usdc.balanceOf(address(coinGraduation)) + usdc.balanceOf(address(dm))
+            + usdc.balanceOf(address(coins)) + usdc.balanceOf(address(dm))
             + usdc.balanceOf(address(pool)) + usdc.balanceOf(address(this)) + h.walletsUsdc();
         assertEq(sum, usdc.totalSupply());
     }

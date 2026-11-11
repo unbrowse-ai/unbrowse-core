@@ -174,6 +174,12 @@ contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
         return _out(usdcIn, reserveUsdc, reserveUnb);
     }
 
+    /// @notice The UNB `usdcIn` buys at the pool's mean price over its window, with no fee and no price impact: zero
+    ///         while there is no mean. What the route-coin bounties value their use cap at (`IUnbPoolMean`).
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return Math.mulDiv(usdcIn, meanPrice(), 1 << 64);
+    }
+
     // ─────────────────────────────────────────────────────────────── quotes
 
     function quoteUnbOut(uint256 usdcIn) external view returns (uint256) {
