@@ -787,7 +787,7 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
     }
 }
 
-/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`), the
+/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify_found`), the
 /// lookup's bound counted over those that check (`listing::checked_found`): signed
 /// by its contributor identity's key and under a posted root; and, once a claim has credited the body's entry, the
 /// entry is live, that contributor's, and for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
@@ -801,7 +801,9 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
     let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
     let domain = chain::domain(&node.chain.deployed().ok()?);
     // Limits count only listings that check (`listing::checked_found`): junk sent ahead never crowds out a true one.
-    let verified = listing::checked_found(found.listings, &site, &domain, |p| async move { listing::verify(&node.chain, &p).await }).await;
+    // Each chain check goes through the node's `listing::ChainChecks`: searching again for the same listings reads the
+    // chain once while the check stands, accepted or refused, and every lookup shares one bound on new checks.
+    let verified = listing::checked_found(found.listings, &site, &domain, |p| listing::verify_found(&node.chain, p)).await;
     let mut out = Vec::new();
     for v in verified {
         if Some(v.contributor) != me && Some(v.contributor) != wallet {
