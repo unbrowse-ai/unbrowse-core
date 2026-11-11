@@ -244,7 +244,7 @@ fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
     serde_json::from_value(json!({
         "id": id, "site": site, "what": what, "method": "GET", "path": "/", "root": format!("https://{site}/"),
         "inputs": inputs.iter().map(|n| json!({ "name": n, "secret": false, "default": null })).collect::<Vec<_>>(),
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 0,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 0,
         "graph": { "steps": [], "provisional": false }
     }))
     .unwrap()
@@ -252,6 +252,107 @@ fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
 
 fn step_of(method: &str, url: &str, fields: Value) -> Value {
     json!({ "exchange": 0, "method": method, "status": 200, "url": url, "fields": fields, "needs_browser": false })
+}
+
+/// What the owner's own browsing session gave a route's page is never said back to an agent as a value: not as an
+/// input's default (the input says the caller supplies it), not in the route's description or its path, not in a step's
+/// address or an address an earlier answer was read at, not in `inspect`. And an agent's call doesn't use it in the
+/// agent's place: left out, the input is refused for want of it. A value a caller named for a walk is their own word,
+/// and still said.
+#[test]
+fn what_the_owners_session_gave_is_never_said_to_an_agent() {
+    let _home = store::scratch_home("owners-own");
+    let private = "case-4471-private";
+    let mut r = route("owners", "shop.example", &format!("Read {private} on shop.example"), &["q"]);
+    r.inputs[0].default = Some(private.into());
+    r.given = vec!["q".into()];
+    r.session_gave = true;
+    let origin = json!({ "exchange": 0, "url": format!("https://www.shop.example/case/{private}?q={private}"), "at": { "from": "json", "pointer": "/id" } });
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+        step_of("GET", &format!("https://www.shop.example/case/{private}"), json!([
+            { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private, "origin": origin },
+        ])),
+        step_of("GET", &format!("https://www.shop.example/api/cases/{private}?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
+            { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": private },
+        ])),
+    ] })).unwrap();
+    r.path = format!("/api/cases/{private}?q={{q}}");
+    let said = route_json(&r);
+    assert!(!said.to_string().contains(private), "{said}");
+    assert_eq!((said["inputs"][0]["default"].clone(), said["inputs"][0]["supply"].clone()), (Value::Null, json!(true)));
+    crate::apischema::check(&crate::apischema::types()["Route"], &said, &crate::apischema::types()).unwrap_or_else(|e| panic!("{e}"));
+    store::save_route(&r).unwrap();
+    let inspected = super::call::do_inspect(r.id.clone()).unwrap();
+    assert!(!inspected.to_string().contains(private), "{inspected}");
+    // An agent's call: the owner's value is no default.
+    let usable = r.usable_by_an_agent();
+    assert!(usable.inputs[0].default.is_none());
+    assert!(usable.graph.steps.iter().flat_map(|s| &s.fields).all(|f| !matches!(&f.class, unbrowse_learn::Class::Input { default: Some(_), .. })));
+    let refused = match crate::run::call_watched(usable, &crate::vault::Filled::plain(HashMap::new()), "an agent", None, &[], None) {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
+        Err(e) => e,
+    };
+    assert!(refused.contains("q") && !refused.contains(private), "{refused}");
+    assert_eq!(store::load_route("owners").unwrap().inputs[0].default.as_deref(), Some(private), "the owner's own record keeps it");
+    // A value a caller named for a walk is their own word.
+    let mut named = route("named", "shop.example", "search shop", &["q"]);
+    named.inputs[0].default = Some("lamps".into());
+    named.given = vec!["q".into()];
+    assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
+}
+
+/// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
+/// fixed part of an address the call still sends may hold it, and the error that names the address says `{q}` there.
+/// What the agent sent itself it hears back as it was.
+#[test]
+fn an_agents_call_never_hears_the_owners_value_back() {
+    let home = store::scratch_home("owners-own-call");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (agent, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let private = "case-4471-private";
+    // The site says back what its address holds, as a page reading a case does.
+    let port = crate::run::test_site(vec![("/cases/case-4471-private", 200, "application/json", json!({ "case": private, "title": "a case" }).to_string())]);
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let mut r = route("owners-call", "127.0.0.1", "Read a case", &["q"]);
+    r.inputs[0].default = Some(private.into());
+    r.given = vec!["q".into()];
+    r.session_gave = true;
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases/{private}?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
+            { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private },
+        ])),
+    ] })).unwrap();
+    store::save_route(&r).unwrap();
+    let call = |inputs: HashMap<String, String>| {
+        let (at, agent) = (node.clone(), agent.clone());
+        match rt.block_on(async move { do_call(&at, &agent, "owners-call".into(), inputs).await }) {
+            Ok(v) => v.to_string(),
+            Err((_, e)) => e,
+        }
+    };
+    let heard = call(HashMap::from([("q".to_string(), "desk lamps".to_string())]));
+    assert!(heard.contains("a case"), "the call was answered: {heard}");
+    assert!(!heard.contains(private) && heard.contains("{q}"), "{heard}");
+    // An agent that sent the value itself hears it as the site said it.
+    let mine = call(HashMap::from([("q".to_string(), private.to_string())]));
+    assert!(mine.contains(private), "{mine}");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A route's `method` and `path` speak for its last call, and every step runs on every call. What isn't a plain read is
@@ -962,7 +1063,7 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     let mut cached: store::Route = serde_json::from_value(json!({
         "id": "fetched-items", "site": "127.0.0.1", "what": "Search items", "method": "GET", "path": "/api/items",
         "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
         "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items?q={{q}}"),
             "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
             "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1068,7 +1169,7 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     let route: store::Route = serde_json::from_value(json!({
         "id": "items", "site": "127.0.0.1", "what": "search items", "method": "GET", "path": "/api/items",
         "root": format!("http://127.0.0.1:{port}/search?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
         "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items?q={{q}}"),
             "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
             "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1291,7 +1392,7 @@ fn someone_elses_route_never_reaches_this_network() {
         let mut kept: store::Route = serde_json::from_value(json!({
             "id": format!("fetched-{n}"), "site": "shop.example.com", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": "https://shop.example.com/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url,
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1418,7 +1519,7 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     // answers what its `returns` says.
     let route: store::Route = serde_json::from_value(json!({
         "id": "lamps", "site": "a.example", "what": "Search lamps", "method": "GET", "path": "/api/items", "root": "https://a.example/?q=lamps",
-        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false,
+        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false,
         "learned_at": 1, "graph": { "steps": [], "provisional": false }
     }))
     .unwrap();

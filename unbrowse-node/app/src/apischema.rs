@@ -69,7 +69,7 @@ pub fn types() -> Map<String, Value> {
         // `kind` says a file input takes a path to upload; a route listed by a node that predates file inputs has none.
         // A step of a route besides its last that may change something on the site: never an input of the agent's.
         ("RouteStep", all(json!({ "method": s(), "host": s(), "path": s() }))),
-        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(),
+        ("RouteInput", obj(json!({ "name": s(), "default": s_null(), "secret": yes(), "kind": one_of(&["text", "file"]), "optional": yes(), "supply": yes(),
             "options": list(obj(json!({ "value": s(), "label": s() }), &["value"])) }), &["name", "default", "secret"])),
         (
             "Route",
@@ -302,6 +302,7 @@ pub fn types() -> Map<String, Value> {
                     // its own record, read back only by the node.
                     "page_made": or_null(list(s())),
                     "walk_without_fragment": yes(),
+                    "read_by": all(json!({ "addresses": int(), "page_made": int() })),
                     "given": list(s()),
                     "session_gave": yes(),
                     "graph": { "type": "object" } }),

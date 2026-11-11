@@ -41,8 +41,9 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
 /// - every line of the capture reads as JSON (a line that doesn't may have been any of these);
 /// - the capture says it records addresses (`addresses`), before any request, address or target line;
 /// - it closes with exactly one line (`addresses_end`), after every request, address and target line, whose count
-///   matches the `address` and `target` lines it holds, that says no line failed to reach the file, and that says the
-///   walk lost none of the browser's events (`missed` is 0, and present);
+///   matches the `address` and `target` lines it holds, that says no line failed to reach the file, that says the
+///   walk lost none of the browser's events (`missed` is 0, and present), and that says the walk ended the record
+///   itself rather than its browser's line closing under it (`cut_off` is false, and present);
 /// - no target's recording was off (`address_off`), and it holds no exchange of another kind than this walk writes
 ///   (an `exchange` line ties to no frame);
 /// - every address and target line has its address as text and a time, and every target line its target;
@@ -55,6 +56,14 @@ pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<Stri
     let text = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))).ok()?;
     addresses_in(&text)
 }
+
+/// The version of the rule [`addresses_in`] accepts a record by. Bump it whenever that rule changes (what makes a
+/// record whole, what covers a request): a route whose walk was judged by any other version, or by none, is read as one
+/// whose walk may have been at an address with a fragment (`recipe::compile_with`). 1 took the opening line's word; 2
+/// asked for a matching close and covered requests; 3 also asks that no event was lost and that every request names
+/// its frame, and reads a line that doesn't, a second close or anything outside the record as no record; 4 also asks
+/// that the walk, not its browser's line closing, ended the record (`cut_off` false, and present).
+pub const ADDRESS_READER: u32 = 4;
 
 /// [`addresses_from_walk`] over a capture's text.
 pub fn addresses_in(text: &str) -> Option<Vec<String>> {
@@ -83,7 +92,8 @@ pub fn addresses_in(text: &str) -> Option<Vec<String>> {
     let end = &lines[closed];
     let whole = end.get("written").and_then(|n| n.as_u64()) == Some(recorded.len() as u64)
         && end.get("failed").and_then(|f| f.as_bool()) == Some(false)
-        && end.get("missed").and_then(|m| m.as_u64()) == Some(0);
+        && end.get("missed").and_then(|m| m.as_u64()) == Some(0)
+        && end.get("cut_off").and_then(|c| c.as_bool()) == Some(false);
     if !whole {
         return None;
     }
@@ -147,7 +157,7 @@ mod addresses_tests {
         let nav = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
         let doc = line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" }));
         let call = line(serde_json::json!({ "type": "request", "t": 3.0, "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
-        let end = |n: u64, failed: bool| line(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": n, "failed": failed, "missed": 0 }));
+        let end = |n: u64, failed: bool| line(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": n, "failed": failed, "missed": 0, "cut_off": false }));
         let walk = |l: &[&String]| super::addresses_in(&l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(1, false)]), Some(vec!["https://bank.example.com/start".to_string()]), "a whole record");
         assert_eq!(walk(&[&marker, &doc, &nav, &call]), None, "no closing line");
@@ -167,6 +177,19 @@ mod addresses_tests {
         assert_eq!(walk(&[&doc, &nav, &call, &end(1, false)]), None, "a capture that doesn't say it records addresses");
     }
 
+    /// A message from the browser the walk can't read is an event it lost, counted with the relay's drops: one that isn't
+    /// JSON, or a frame that wasn't UTF-8, handed on with its bad bytes replaced, that no longer reads. One that reads is
+    /// read.
+    #[test]
+    fn a_message_the_walk_cannot_read_is_a_lost_event() {
+        use agent_browser_core::session::event_lost;
+        assert!(!event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.example/#t=1"}}"#));
+        assert!(event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.exa"#), "cut short");
+        let mangled = String::from_utf8_lossy(&[b'{', 0xff, b'"', b'm']).into_owned();
+        assert!(event_lost(&mangled), "a frame that wasn't UTF-8");
+        assert!(event_lost(""));
+    }
+
     /// Every field the reader trusts reads as no record when it is absent, empty, duplicated, out of order or says
     /// otherwise than another line: events the walk knows it lost, a request with no frame, a line that isn't JSON, a
     /// second closing line, a request after the close or before the opening, an address with no address or no time, a
@@ -179,13 +202,18 @@ mod addresses_tests {
         let nav = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
         let call = line(serde_json::json!({ "type": "request", "t": 3.0, "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
         let end = |v: serde_json::Value| line(v);
-        let closing = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0 }));
+        let closing = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0, "cut_off": false }));
         let walk = |l: &[&str]| super::addresses_in(&l.join("\n"));
         assert!(walk(&[&marker, &doc, &nav, &call, &closing]).is_some(), "the whole record is evidence");
-        let lost = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 3 }));
+        let lost = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 3, "cut_off": false }));
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &lost]), None, "the walk lost events, one may have been a move to a fragment");
         let unsaid = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false }));
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &unsaid]), None, "a close that doesn't say whether events were lost");
+        // The browser's line closed under the walk (it went, or its connection broke): the walk didn't end the record.
+        let cut = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0, "cut_off": true }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &cut]), None, "a record its source ended, not the walk");
+        let silent = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 1, "failed": false, "missed": 0 }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &silent]), None, "a close that doesn't say who ended the record");
         let frameless = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "1.3", "resourceType": "Ping", "frameId": "" }));
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &frameless, &closing]), None, "a request tied to no frame");
         let unnamed = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "1.3", "resourceType": "Fetch" }));
@@ -205,7 +233,7 @@ mod addresses_tests {
         let theirs = line(serde_json::json!({ "type": "exchange", "t": 3.5, "entry": {} }));
         assert_eq!(walk(&[&marker, &doc, &nav, &call, &theirs, &closing]), None, "an exchange of another kind of capture");
         let blank_target = line(serde_json::json!({ "type": "target", "t": 2.5, "session": "", "kind": "iframe", "url": "https://x.example/" }));
-        let two = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 2, "failed": false, "missed": 0 }));
+        let two = end(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": 2, "failed": false, "missed": 0, "cut_off": false }));
         assert_eq!(walk(&[&marker, &doc, &nav, &blank_target, &call, &two]), None, "a target naming no target");
         let other_frame = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F2" }));
         assert_eq!(walk(&[&marker, &doc, &other_frame, &call, &closing]), None, "an address of another frame covers nothing here");

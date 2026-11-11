@@ -7,7 +7,9 @@ use super::*;
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let route = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
+    let route = kept.shown_to_an_agent();
     let class = |c: &Class| -> &'static str {
         match c {
             Class::Input { .. } => "input",
@@ -49,7 +51,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .collect();
         steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "producer": p.producer })).collect::<Vec<_>>() }));
     }
-    Ok(json!({
+    Ok(said_to_an_agent(&kept, json!({
         "route": {
             "id": route.id,
             "site": route.site,
@@ -67,7 +69,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
         "scripts": { "count": route.graph.scripts.len(), "bytes": route.graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() },
         "steps": steps,
         "describe": route.graph.describe(),
-    }))
+    })))
 }
 
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
@@ -91,7 +93,18 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     let entry = entry_called(&id, route.as_ref());
     let called = match route {
         // A body this node keeps runs free.
-        Some(route) => run_route(node, a, route, inputs, None, fields).await,
+        // An agent's call runs the route without what the owner's own session gave it (`Route::usable_by_an_agent`): the
+        // agent supplies such a value itself, or the call is refused for want of it. What comes back, answer or error,
+        // crosses `said_to_an_agent` too: a fixed part of an address the call still sends may hold the owner's value.
+        Some(route) => {
+            let sent: Vec<String> = inputs.values().cloned().collect();
+            let theirs: Vec<&str> = sent.iter().map(String::as_str).collect();
+            let said = |v: Value| super::said_to_an_agent_who_sent(&route, v, &theirs);
+            match run_route(node, a, route.usable_by_an_agent(), inputs, None, fields).await {
+                Ok(v) => Ok(said(v)),
+                Err((code, e)) => Err((code, said(Value::String(e)).as_str().unwrap_or_default().to_string())),
+            }
+        }
         None => call_entry(node, a, &id, inputs, "", false, fields).await,
     };
     // A use that ran and failed demotes the entry in this node only (R5.4), as one a goal picked does.
@@ -604,7 +617,7 @@ mod tests {
         });
         let route: store::Route = serde_json::from_value(json!({
             "id": "order", "site": "127.0.0.1", "what": "order a lamp", "method": "GET", "path": "/order",
-            "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/order"), "needs_browser": false, "fields": [] }] }
         }))
         .unwrap();

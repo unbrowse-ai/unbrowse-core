@@ -297,6 +297,21 @@ pub struct Listing {
     pub live: bool,
 }
 
+/// The versions of the rules a route's walk was judged by: the address reader (`walk::ADDRESS_READER`) and the rule of
+/// what explains a constant (`learn::PAGE_MADE_RULE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadBy {
+    pub addresses: u32,
+    pub page_made: u32,
+}
+
+impl ReadBy {
+    /// The rules this build judges by.
+    pub fn current() -> Self {
+        Self { addresses: unbrowse_learn::walk::ADDRESS_READER, page_made: crate::learn::PAGE_MADE_RULE }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Route {
     pub id: String,
@@ -391,6 +406,12 @@ pub struct Route {
     /// read, one a heal rebuilt): such a route is listed only as one whose walk had a fragment is (`page_made`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub walk_without_fragment: bool,
+    /// Which rules judged `walk_without_fragment` and `page_made` when the route was learned. Evidence is only as good
+    /// as the reader that judged it: a route judged by another version of either, or by none (one kept before this was
+    /// recorded), is read as unjudged, its walk as one that may have been at an address with a fragment and its
+    /// `page_made` as never read (`recipe::compile_with`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_by: Option<ReadBy>,
     /// The inputs whose walked value the owner's own session gave the page (typed, selected, or chosen by a click), by
     /// name. This node's own record: a shared route carries none of those values, not even as an optional input's
     /// default (`recipe::compile_with`), whatever the site said back.
@@ -570,6 +591,84 @@ impl Route {
         self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
     }
 
+    /// What the owner's own browsing session gave this route's page, by input name with its walked value: typed,
+    /// selected or chosen by a click (`given` with `session_gave`). None of it is said back to an agent as a value, and
+    /// no agent's call uses it in the agent's place ([`Route::usable_by_an_agent`], [`Route::shown_to_an_agent`]). A
+    /// value a caller named for a walk through the API (`given` without `session_gave`) is that caller's own word.
+    pub fn owners_own(&self) -> Vec<(String, String)> {
+        if !self.session_gave {
+            return Vec::new();
+        }
+        self.inputs.iter().filter(|i| self.given.contains(&i.name)).filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect()
+    }
+
+    /// The route as an agent's call runs it: what the owner's own session gave (`owners_own`) keeps no default, so an
+    /// agent's call that leaves such an input out is refused for want of it rather than sent with the owner's value.
+    /// The owner's own calls (the window, the owner's token) run the route as kept.
+    pub fn usable_by_an_agent(&self) -> Route {
+        let mut r = self.clone();
+        if !r.session_gave {
+            return r;
+        }
+        let own: Vec<String> = r.given.clone();
+        for i in r.inputs.iter_mut().filter(|i| own.contains(&i.name)) {
+            i.default = None;
+        }
+        for f in r.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if let unbrowse_learn::Class::Input { name, default, .. } = &mut f.class {
+                if own.contains(name) {
+                    *default = None;
+                }
+            }
+        }
+        r
+    }
+
+    /// The route as an agent is shown it ([`Route::usable_by_an_agent`], and more): on a route the owner's own session
+    /// gave a value to, what the page made from that value can't be found by its text, so no address of it is shown
+    /// whole. Each step's address keeps its scheme, host and path, with no query, and a fixed path piece only where the
+    /// site served it before any of the walk's page code ran (`page_made`, judged by this build's rules); every other
+    /// fixed piece reads `{fixed}`. An address an earlier answer was read at keeps only its scheme and host; the walked
+    /// address and the page keep nothing. The route's own path is its last step's, so shown.
+    pub fn shown_to_an_agent(&self) -> Route {
+        let mut r = self.usable_by_an_agent();
+        if !r.session_gave {
+            return r;
+        }
+        let judged = r.read_by == Some(ReadBy::current());
+        let made = r.page_made.clone().unwrap_or_default();
+        let origin_only = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+        for (n, step) in r.graph.steps.iter_mut().enumerate() {
+            let fixed: Vec<usize> = step
+                .fields
+                .iter()
+                .filter_map(|f| match (&f.loc, &f.class) {
+                    (unbrowse_learn::slots::Loc::Path(i), unbrowse_learn::Class::Constant { .. }) if !judged || made.contains(&format!("step {} path[{i}]", n + 1)) => Some(*i),
+                    _ => None,
+                })
+                .collect();
+            let bare = step.url.split('?').next().unwrap_or_default().to_string();
+            let (head, path) = match bare.splitn(4, '/').collect::<Vec<_>>()[..] {
+                [scheme, empty, authority, path] => (format!("{scheme}/{empty}/{authority}"), path.to_string()),
+                _ => (bare.clone(), String::new()),
+            };
+            let path: Vec<String> = path.split('/').enumerate().map(|(i, p)| if fixed.contains(&i) { "{fixed}".to_string() } else { p.to_string() }).collect();
+            step.url = format!("{head}/{}", path.join("/"));
+            for f in step.fields.iter_mut() {
+                match &mut f.class {
+                    unbrowse_learn::Class::Constant { origin: Some(o), .. } | unbrowse_learn::Class::Derived { origin: o } => o.url = origin_only(&o.url),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(last) = r.graph.steps.last() {
+            r.path = last.url.splitn(4, '/').nth(3).map(|p| format!("/{p}")).unwrap_or_else(|| "/".into());
+        }
+        r.root = origin_only(&r.root);
+        r.graph.page = None;
+        r
+    }
+
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
         let target = graph.steps.last()?;
         let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
@@ -638,6 +737,7 @@ impl Route {
             heard: Heard::default(),
             page_made: None,
             walk_without_fragment: false,
+            read_by: None,
             given: Vec::new(),
             session_gave: false,
             graph,
@@ -1878,7 +1978,7 @@ mod private_tests {
             .collect();
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": site, "what": "x", "method": "GET", "path": "/", "root": root, "inputs": [], "steps": steps.len(),
-            "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": steps, "provisional": false }
         }))
         .expect("a route")
@@ -1893,7 +1993,7 @@ mod private_tests {
             "id": "r1", "site": "foodnetwork.com", "what": "x", "method": "GET",
             "path": "/search/{path[1]}", "root": "https://www.foodnetwork.com/search/chicken-",
             "inputs": [{ "name": "search", "secret": false, "default": "chicken-" }],
-            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.foodnetwork.com/search/{path[1]}", "fields": [], "needs_browser": false }], "provisional": false }
         }))
         .expect("a route");
@@ -2071,7 +2171,7 @@ mod route_record_tests {
     fn route(id: &str) -> Route {
         serde_json::from_value(serde_json::json!({
             "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()

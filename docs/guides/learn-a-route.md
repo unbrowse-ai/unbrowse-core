@@ -73,4 +73,5 @@ change what an account holds. Nothing there is signed in, so a route that needs 
 site that refuses an empty profile shows nothing either.
 
 These are the route's optional inputs, with the values the page offers in `options`. An optional input left unset sends
-the first call's value, or nothing. When an answer is one page of a list, `result.more` holds the inputs that read on.
+the first call's value, or nothing. An input whose value the owner's own browsing gave the page is shown to an agent
+with no default and `supply: true`: the agent sends its own value, and one it leaves out is refused by name. When an answer is one page of a list, `result.more` holds the inputs that read on.

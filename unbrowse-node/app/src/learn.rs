@@ -1433,8 +1433,16 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     // Read from the whole walk, its scripts included: the lean trace the graph was built from sets them aside.
     route.page_made = page_made(&route.graph, walked, root);
     route.walk_without_fragment = walk_without_fragment(root, visited, walked);
+    // Both judged now, by this build's rules: a route judged by others is read as unjudged.
+    route.read_by = Some(store::ReadBy::current());
     Ok(route)
 }
+
+/// The version of what explains a constant ([`page_made`], [`sources_before_code`]). Bump it whenever that changes: a
+/// `page_made` judged by another version is never read as explained (`recipe::compile_with`). 1 read pairs in the
+/// walked address's own fragment; 2 any fragment of it, from the navigated document and what it names; 3 the walk's
+/// first document only, never one that came with a cookie or a later one.
+pub const PAGE_MADE_RULE: u32 = 3;
 
 /// The texts the route carries that the walk wrote and that no source the page's own code couldn't have shaped explains,
 /// by where each goes (`step N <place>`). Read for every route; it decides listing for one whose walk was at an address
@@ -1450,6 +1458,8 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
 /// made never counts, whatever its method and however the document names it: the site could say back what it was
 /// sent. A header the page's script can't set (a `sec-` header, `referer`) and a header value the browser itself sent
 /// on its first navigation are the browser's.
+///
+/// [`PAGE_MADE_RULE`] names this rule's version: bump it whenever what counts as a source changes.
 fn page_made(graph: &unbrowse_learn::Graph, trace: &Trace, root: &str) -> Option<Vec<String>> {
     let walked = url::Url::parse(root).ok()?;
     let mut bare = walked.clone();
@@ -4099,6 +4109,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         heard: Default::default(),
         page_made: None,
         walk_without_fragment: false,
+        read_by: None,
         given: Vec::new(),
         session_gave: false,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
@@ -5116,7 +5127,7 @@ mod tests {
         let url = "https://bank.site.example/parabank/services/accounts";
         let route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "kept", "site": "bank.site.example", "what": "read the accounts", "method": "GET", "path": "/parabank/services/accounts",
-            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "root": url, "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }] }
         }))
         .unwrap();
