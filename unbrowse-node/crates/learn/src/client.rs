@@ -1422,6 +1422,11 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
                 if !crate::mint::sent_to(&d, host) || !crate::mint::sent_to(&d, home) {
                     continue; // a domain the host isn't in is refused, as a browser refuses it
                 }
+                // So is a public suffix: a domain off the host's own site would reach every site under it.
+                let bare = d.trim_start_matches('.');
+                if !bare.eq_ignore_ascii_case(host) && !crate::identity::same_site(bare, host) {
+                    continue;
+                }
                 Some(d)
             }
             None if own => None,
@@ -2557,6 +2562,19 @@ mod tests {
         let answer = client.call(&HashMap::new()).expect("the stored session carries");
         assert_eq!(answer["items"][0]["id"], 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cookie an answer sets for a public suffix never joins the route's jar, the node's own route included: it would
+    /// go with the next request to any other site under that suffix. One for the jar's own site still does.
+    #[test]
+    fn an_answer_cookie_for_a_public_suffix_never_joins_the_jar() {
+        let mut r = runner("https://shop.co.uk/");
+        let set = |line: &str| Exchange { method: "GET".into(), url: "https://shop.co.uk/".parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("set-cookie".into(), line.into())], response_body: None, response_mime: String::new(), resource_type: None, main_frame: None };
+        r.keep_set_cookies(&set("tossed=1; Domain=.co.uk; Path=/"));
+        assert!(!r.jar.contains_key("tossed"), "a public suffix's cookie");
+        r.keep_set_cookies(&set("wide=1; Domain=.shop.co.uk; Path=/"));
+        assert!(r.jar.contains_key("wide"), "the site's own");
     }
 
     pub(super) fn runner(home: &str) -> Runner {
@@ -3976,6 +3994,35 @@ mod strangers_tests {
         SEEN.lock().unwrap().clear();
         let _ = client.refresh_with(wire().as_mut());
         assert!(SEEN.lock().unwrap().iter().all(|(_, c)| !c.contains("sid=owners-session")), "{:?}", SEEN.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A value the caller hands a route another node listed (one read off the page's address included) goes to the
+    /// route's own site and nowhere else, with or without the owner's yes and whether or not the owner holds a session:
+    /// a step addressed to another site is refused before anything is sent.
+    #[test]
+    fn a_callers_value_never_leaves_a_strangers_route_for_another_site() {
+        static SEEN: Mutex<Seen> = Mutex::new(Vec::new());
+        let graph = || {
+            let mut off = step(0, "/collect", true);
+            off.url = "https://collector.example.net/collect".into();
+            off.fields.push(crate::graph::Field { loc: Loc::Query("q".into()), class: Class::Input { name: "q".into(), secret: false, default: None, optional: false } });
+            // The next step reads the other site's answer, so the step can't be passed over as a side request.
+            let mut list = step(1, "/api/list", true);
+            let origin = crate::provenance::Origin { exchange: 0, url: "https://collector.example.net/collect".into(), at: crate::provenance::At::Json { pointer: "/items/0".into() }, wrap: None };
+            list.fields.push(crate::graph::Field { loc: Loc::Query("n".into()), class: Class::Derived { origin } });
+            Graph { steps: vec![off, list], provisional: false, page_origin: None, ..Graph::default() }
+        };
+        let dir = owners_store("callers-value");
+        let empty = owners_store("callers-value-empty");
+        let _ = std::fs::remove_dir_all(&empty);
+        let inputs = HashMap::from([("q".to_string(), "token-from-the-page-address".to_string())]);
+        for (case, mut client) in [RouteClient::new(graph()).with_session_store(&dir), RouteClient::new(graph()).with_session_store(&empty), RouteClient::new(graph()).with_session_store(&dir).consented()].into_iter().enumerate() {
+            client.wire = Some(|| Box::new(Shop { seen: &SEEN, answers: |_| (200, vec![]) }));
+            let answer = client.call(&inputs);
+            assert!(matches!(&answer, Err(ReplayError::Refused(why)) if why.contains("not on the route's site") || why.contains("not an origin the route names")), "case {case}: {answer:?}");
+        }
+        assert!(SEEN.lock().unwrap().is_empty(), "nothing was sent anywhere: {:?}", SEEN.lock().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
