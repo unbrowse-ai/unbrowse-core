@@ -64,8 +64,16 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
                                 domain: agent_browser_core::session::set_cookie_domain(value),
                                 path: set_at.as_ref().map(|at| crate::http::cookie_path(value, at)).unwrap_or_else(|| "/".into()),
                                 http_only: crate::http::cookie_http_only(value),
-                                expires: max_age_of(value),
+                                expires: crate::http::cookie_expiry(value),
                             };
+                            // A line that ends its cookie (set empty, or its life already over by Max-Age or Expires)
+                            // takes out the one the session holds, when it names the same reach and path.
+                            if line.value.is_empty() || crate::http::ends_the_cookie(value) {
+                                if lines.get(&name).is_some_and(|held| same_scope(held.domain.as_deref(), &held.path, line.domain.as_deref(), &line.path)) {
+                                    lines.remove(&name);
+                                }
+                                continue;
+                            }
                             let kept = keep_line(lines.remove(&name), line);
                             lines.insert(name, kept);
                         }
@@ -796,15 +804,6 @@ pub struct CookieLine {
     pub expires: Option<f64>,
 }
 
-/// When a `Set-Cookie` line's cookie runs out, from its `Max-Age`, in Unix seconds.
-pub fn max_age_of(line: &str) -> Option<f64> {
-    let secs = line.split(';').skip(1).find_map(|a| {
-        let (k, v) = a.split_once('=')?;
-        k.trim().eq_ignore_ascii_case("max-age").then(|| v.trim().parse::<i64>().ok()).flatten()
-    })?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-    Some(now + secs as f64)
-}
 
 impl CookieLine {
     /// Puts the line in a session as its one entry for `name`: its value, its reach (none for the host alone), and,
@@ -899,11 +898,28 @@ pub fn browser_lines(answer: &str, host: &str) -> Vec<(String, CookieLine, bool)
 
 /// Puts the browser's cookies for `host` into `session`, one per name, each with its own line's reach and facts
 /// ([`browser_lines`]): the live jar is what the browser would send, so its word replaces what the capture said of a
-/// name, value and reach and facts together.
+/// name, value and reach and facts together, and a name the capture holds that the browser doesn't leaves.
 pub fn take_browsers(session: &mut MintedSession, answer: &str, host: &str) {
-    for (name, line, known) in browser_lines(answer, host) {
+    let held = browser_lines(answer, host);
+    // The browser is the judge of what it holds: a cookie the walk saw set that it no longer holds for this host (the
+    // site took it out, its life ran out, another line replaced it) is not kept, however the capture read it.
+    let gone: Vec<String> = session.cookies.keys().filter(|k| !held.iter().any(|(n, _, _)| n == *k)).cloned().collect();
+    for name in gone {
+        session.cookies.remove(&name);
+        session.domains.remove(&name);
+        session.facts.remove(&name);
+    }
+    for (name, line, known) in held {
         line.into_session(&name, session, known);
     }
+    session.judged = true;
+}
+
+/// Whether a `--json cookies get` answer is one: the browser answered with its list, empty or not. An empty answer is
+/// no browser asked, which says nothing of what it holds.
+pub fn browser_answered(answer: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    v.pointer("/data/cookies").or_else(|| v.get("cookies")).is_some_and(serde_json::Value::is_array)
 }
 
 /// The browser's cookies for `host`, one per name ([`browser_lines`]), as (name, value, domain as DevTools reports it):
@@ -1140,13 +1156,13 @@ fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
 
 /// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
 /// (`Max-Age=0`) is not a clearance.
-pub(crate) fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
-    let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
+pub(crate) fn set_cookie(line: &str) -> Option<(String, String, Option<String>)> {
+    let (pair, rest) = line.split_once(';').unwrap_or((line, ""));
     let (name, value) = pair.split_once('=')?;
     let name = name.trim();
     let value = value.trim();
-    let cleared = rest.to_ascii_lowercase();
-    if name.is_empty() || cleared.contains("max-age=0") || cleared.contains("01 jan 1970") {
+    // A line that ends its cookie (its life already over, by Max-Age or else Expires) earns nothing.
+    if name.is_empty() || crate::http::ends_the_cookie(line) {
         return None;
     }
     let domain = rest.split(';').find_map(|p| {
@@ -1317,7 +1333,7 @@ pub(crate) fn earned_at_the_door(
             if name.eq_ignore_ascii_case("set-cookie") {
                 if let Some(c) = set_cookie(value) {
                     if !earned.iter().any(|(k, _, _)| k == &c.0) {
-                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value), expires: max_age_of(value) });
+                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value), expires: crate::http::cookie_expiry(value) });
                         earned.push(c);
                     }
                 }
@@ -1875,6 +1891,32 @@ mod tests {
         assert_eq!(set(None), serde_json::json!(true), "unknown is HttpOnly");
         assert_eq!(set(Some(true)), serde_json::json!(true));
         assert_eq!(set(Some(false)), serde_json::json!(false));
+    }
+
+    /// A line that ends a cookie ends it wherever the node keeps cookies: by Max-Age, or by an Expires already past however
+    /// it is written (earlier this year, with dashes), Max-Age winning where a line has both. A walk's capture takes the
+    /// cookie out when the ending line names its reach and path, and the walk's browser is the judge: a cookie the capture
+    /// saw set that the browser no longer holds is not kept.
+    #[test]
+    fn a_line_that_ends_its_cookie_ends_it_wherever_the_node_keeps_cookies() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let year = 1970 + now / 31_556_952;
+        let earlier = format!("Thu, 01-Jan-{year} 00:00:01 GMT");
+        assert!(crate::http::ends_the_cookie(&format!("sid=old; Path=/; Expires={earlier}")), "an Expires earlier this year");
+        assert!(crate::http::ends_the_cookie("sid=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT"));
+        assert!(crate::http::ends_the_cookie("sid=old; Max-Age=0; Expires=Fri, 01 Jan 2100 00:00:00 GMT"), "Max-Age wins");
+        assert!(!crate::http::ends_the_cookie(&format!("sid=new; Max-Age=3600; Expires={earlier}")), "Max-Age wins");
+        assert!(crate::http::cookie_expiry("sid=new; Expires=Fri, 01 Jan 2100 00:00:00 GMT").is_some_and(|e| e > now as f64), "a future Expires is the cookie's life");
+        let line = |set: &str| serde_json::json!({"type": "exchange", "entry": {"request": {"url": "https://www.shop.test/"}, "response": {"headers": [{"name": "set-cookie", "value": set}]}}}).to_string();
+        let walked = |lines: &[String]| harvest_capture(&lines.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n"));
+        let ended = walked(&["sid=old; Domain=.shop.test; Path=/".into(), format!("sid=old; Domain=.shop.test; Path=/; Expires={earlier}")]);
+        assert!(!ended.cookies.contains_key("sid") && !ended.domains.contains_key("sid"));
+        let elsewhere = walked(&["sid=old; Path=/".into(), format!("sid=; Path=/other; Expires={earlier}")]);
+        assert_eq!(elsewhere.cookies.get("sid").map(String::as_str), Some("old"), "a line for another path ends that cookie, not this one");
+        // The browser holds none of it: what the capture kept leaves.
+        let mut session = walked(&["sid=old; Path=/".into(), "pref=p; Path=/".into()]);
+        take_browsers(&mut session, r#"{"data":{"cookies":[{"name":"pref","value":"p","domain":"www.shop.test","path":"/","httpOnly":false}]}}"#, "www.shop.test");
+        assert_eq!((session.cookies.contains_key("sid"), session.cookies.get("pref").map(String::as_str)), (false, Some("p")));
     }
 
     /// A walk's session that takes in another (a door's clearance) takes each cookie with its own reach and facts: a

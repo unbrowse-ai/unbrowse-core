@@ -44,6 +44,10 @@ pub struct MintedSession {
     /// it as a root-path cookie and never shows it to a page's script.
     #[serde(default)]
     pub facts: HashMap<String, CookieFacts>,
+    /// The walk's browser was asked what it holds and `cookies` is its answer: a cookie it doesn't name is one it doesn't
+    /// hold, so a caller takes out what its jar held under such a name, even when the browser holds nothing at all.
+    #[serde(default)]
+    pub judged: bool,
 }
 
 /// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with

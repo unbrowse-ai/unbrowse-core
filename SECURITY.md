@@ -261,6 +261,10 @@ owner's own account.
   browser's cookies, a heal, an import, a door's earned cookies. So a value is never sent where its own line didn't
   send it. The cost: an address only the other cookie's line covers gets no cookie of that name from the node, where
   a browser would send it that other cookie, and a call there may fail as one with no session would.
+  A line that ends a cookie ends it everywhere the node keeps cookies: by `Max-Age`, or by an `Expires` already past,
+  read as a browser reads the date (RFC 6265 §5.1.1, `http::cookie_date`), Max-Age winning where a line has both. And
+  when the walk's browser is asked what it holds, its answer is the judge: a cookie the walk saw set that the browser
+  no longer holds leaves the jar, even when it holds nothing for the host.
 
 ### References
 
