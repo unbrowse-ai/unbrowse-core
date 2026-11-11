@@ -7143,6 +7143,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
                 )
             })?
             .to_string();
+        super::agent_world::no_script_target(&mgr.client, &effective_session_id, &object_id, false).await?;
 
         let domain_filter = state.domain_filter.read().await.clone();
         let has_proxy_creds = state.proxy_credentials.read().await.is_some();
@@ -7220,6 +7221,11 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .await?;
     }
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    {
+        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
+        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
+    }
     let result = interaction::click(
         &mgr.client,
         &session_id,
@@ -7251,6 +7257,11 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    {
+        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
+        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
+    }
     let result = interaction::dblclick(
         &mgr.client,
         &session_id,
@@ -7333,6 +7344,11 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .ok_or("Missing 'text' parameter")?;
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
+    // Unbrowse fork: a newline typed is Enter, which submits the field's form: never to a script address.
+    if text.contains(['\n', '\r']) {
+        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
+        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, true).await?;
+    }
 
     interaction::type_text(
         &mgr.client,
@@ -7358,6 +7374,12 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 
     // Parse modifier+key chords like "Control+a", "Shift+Enter", "Control+Shift+a"
     let (actual_key, modifiers) = parse_key_chord(key);
+    // Unbrowse fork: a key activates the focused element (Enter on a link, Enter or Space on a button, Enter in a
+    // field submits its form), and a chord with Alt or Control may activate any element by its access key (the
+    // modifier is the platform's: Alt, Alt+Shift, Control+Option): never one that reaches a script address
+    // (`agent_world`).
+    let access_keys = modifiers.is_some_and(|m| m & (1 | 2) != 0);
+    super::agent_world::no_script_target_of_press(&mgr.client, &session_id, &state.iframe_sessions, access_keys).await?;
 
     interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await?;
     Ok(json!({ "pressed": key }))
@@ -7501,6 +7523,11 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    {
+        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
+        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
+    }
     if let Some(position) = interaction::check(
         &mgr.client,
         &session_id,
@@ -7526,6 +7553,11 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .and_then(|v| v.as_str())
         .ok_or("Missing 'selector' parameter")?;
 
+    // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
+    {
+        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
+        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
+    }
     if let Some(position) = interaction::uncheck(
         &mgr.client,
         &session_id,
