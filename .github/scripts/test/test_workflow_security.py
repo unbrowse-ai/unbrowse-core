@@ -205,6 +205,30 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotIn("actions/cache/restore", text, str(path))
             self.assertNotIn("Swatinem/rust-cache", text, str(path))
 
+    def test_a_job_with_an_agent_saves_its_cache_before_anything_but_the_build_runs(self):
+        # An agent given Write, or a node reading the web, can change the work tree. A cache saved at the job's end (as
+        # rust-cache and actions/cache do in their post step) would carry that into the next run, which builds and runs
+        # it beside the model secrets. So such a job restores and saves explicitly, and saves right after its build.
+        workflows = [*sorted((ROOT / ".github/workflows").glob("*.y*ml")), *sorted((ROOT / "unbrowse-browser/.github/workflows").glob("*.y*ml"))]
+        checked = 0
+        for path in workflows:
+            for name, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
+                steps = [s for s in job.get("steps", []) if isinstance(s, dict)]
+                if not any(str(s.get("uses", "")).startswith("anthropics/claude-code-action@") for s in steps):
+                    continue
+                where = f"{path.name}: job {name}"
+                for step in steps:
+                    uses = str(step.get("uses", ""))
+                    self.assertFalse(uses.startswith("Swatinem/rust-cache@"), f"{where} saves its build folders after the agent ran")
+                    self.assertFalse(uses.startswith("actions/cache@"), f"{where} saves a cache after the agent ran")
+                for i, step in enumerate(steps):
+                    if not str(step.get("uses", "")).startswith("actions/cache/save@"):
+                        continue
+                    checked += 1
+                    self.assertGreater(i, 0, where)
+                    self.assertIn("cargo build", str(steps[i - 1].get("run", "")), f"{where} saves a cache other than right after its build")
+        self.assertGreaterEqual(checked, 2, "bank and QA save their build caches")
+
     def test_bank_does_not_run_secret_bearing_agent_on_pull_request_code(self):
         bank = (ROOT / ".github/workflows/bank.yml").read_text()
         self.assertNotIn("pull_request:", bank)
