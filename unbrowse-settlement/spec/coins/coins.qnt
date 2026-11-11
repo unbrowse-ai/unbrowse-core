@@ -238,9 +238,11 @@ module coins {
   /// One counted paid batch in a wallet's record: when, on which route, how many lines, the USDC paid, and the entry's
   /// lister (the rank weight counts only USDC paid on other wallets' entries).
   type LineRec = { t: int, route: str, entry: str, n: int, usdc: int, lister: str }
-  /// A bounty: "open", "approved" (confirmed early), "released" (released by use at its deadline) or "refunded".
+  /// A bounty: "open", "approved" (confirmed early), "released" (released by use at its deadline), "kept" (settled, and
+  /// still holding a share for an entry that a later settle fills; `amount` is then what it holds) or "refunded".
   /// `limit` is the most its poster pays per coin, fees and tax included, scaled by PS; 0 is no limit (BOUNTY_LIMIT).
-  type Bounty = { poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str, limit: int }
+  type Bounty = { poster: str, site: str, amount: int, postedAt: int, deadline: int, state: str, entry: str, limit: int,
+                  kept: str -> int }   // UNB a release by use reserved for an entry and its limit hasn't filled yet
   type World = {
     time: int,
     unb: str -> int,
@@ -1090,7 +1092,7 @@ module coins {
         unb: world.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
         bounties: world.bounties.append({ poster: x, site: site, amount: amount, postedAt: world.time,
                                           deadline: world.time + BOUNTY_WINDOW, state: "open", entry: "",
-                                          limit: if (BOUNTY_LIMIT) lim * FLOOR_PRICE else 0 }) },
+                                          limit: if (BOUNTY_LIMIT) lim * FLOOR_PRICE else 0, kept: Map() }) },
         { ...NO_ACT, kind: "post", who: x, key: site, n: amount }),
     }
   }
@@ -1193,21 +1195,34 @@ module coins {
     }
   }
 
-  type Rel = { w: World, used: int, blocked: bool, steered: bool, costAbove: bool, grant: int }
+  type Rel = { w: World, used: int, kept: str -> int, back: int, blocked: bool, steered: bool, costAbove: bool, grant: int }
   def bountyUsdc(w: World, b: Bounty, e: str): int = WALLETS.fold(0, (a, x) =>
     a + w.records.get(x).foldl(0, (s, r) => if (r.entry == e and r.t >= b.postedAt and r.t <= b.deadline) s + r.usdc else s))
+  def keptOf(b: Bounty, e: str): int = if (b.kept.keys().contains(e)) b.kept.get(e) else 0
+  def keptSum(b: Bounty): int = b.kept.keys().fold(0, (a, e) => a + b.kept.get(e))
   /// F16's fix (10 Nov 2026): shares follow the USDC the lines paid, not their count, and a share is at most what its lines paid to others (USE_MATCH).
+  /// Audit round 3 H-2 (11 Nov 2026, `decide.by-use-share-stays-the-entrys`): a share that use earned stays the
+  /// entry's. What the limit doesn't fill, or a buy that can't run now, is kept for the entry (`kept`) and filled by a
+  /// later settle; it goes back to the poster (`back`) only when the entry can no longer take it. On an open bounty
+  /// the shares come from use; on one that already settled they are what it kept.
   def releaseByUse(w0: World, i: int): Rel = {
     val b = w0.bounties[i]
-    val es = CONTENTS.filter(e => routeOf(e) == b.site and w0.entries.get(e).lister != "" and bountyUsdc(w0, b, e) > 0)
+    val first = b.state == "open"
+    val es = if (first) CONTENTS.filter(e => routeOf(e) == b.site and w0.entries.get(e).lister != "" and bountyUsdc(w0, b, e) > 0)
+      else CONTENTS.filter(e => keptOf(b, e) > 0)
     val total = es.fold(0, (a, e) => a + bountyUsdc(w0, b, e))
-    es.fold({ w: w0, used: 0, blocked: false, steered: false, costAbove: false, grant: 0 }, (acc, e) => {
+    es.fold({ w: w0, used: 0, kept: Map(), back: 0, blocked: false, steered: false, costAbove: false, grant: 0 }, (acc, e) => {
       val u = bountyUsdc(w0, b, e)
-      val share = min(b.amount * u / total, unbSpot(w0, u * USE_MATCH / BPS))
-      val lister = w0.entries.get(e).lister
+      val share = if (first) min(b.amount * u / total, unbSpot(w0, u * USE_MATCH / BPS)) else keptOf(b, e)
+      val en = w0.entries.get(e)
+      val lister = en.lister
+      val gone = lister == "" or not(en.live or w0.coins.get(coinKey(e)).launched)
       val r = bountyBuy(acc.w, i, e, share)
-      if (share == 0 or not(r.ok)) { ...acc, blocked: true }
-      else { w: r.w, used: acc.used + r.used, blocked: acc.blocked,
+      if (share == 0) { ...acc, blocked: true }
+      else if (gone) { ...acc, back: acc.back + share }
+      else if (not(r.ok)) { ...acc, blocked: true, kept: acc.kept.put(e, share) }
+      else { w: r.w, used: acc.used + r.used, blocked: acc.blocked, back: acc.back,
+             kept: if (share > r.used) acc.kept.put(e, share - r.used) else acc.kept,
              steered: acc.steered or bountyLinesBy(w0, b, e, WALLETS.filter(x => controller(x) == controller(lister))) > 0,
              costAbove: acc.costAbove or r.costAbove,
              grant: acc.grant + (if (HONEST.contains(b.poster) and ATTACKERS.contains(lister))
@@ -1230,26 +1245,30 @@ module coins {
 
   /// F9's fix (Lewis, 9 Nov 2026, "the rest sounds good"): at its deadline a bounty is released by use. Every counted
   /// paid line on a listed entry of its site between posting and the deadline, from any wallet, releases its share of
-  /// the bounty to that entry; the poster takes back only what nobody used (and any share that can't buy, such as a
-  /// sold-out curve's).
+  /// the bounty to that entry; the poster takes back only what nobody used. A share that can't buy now, or that the
+  /// limit fills in part, is kept for its entry (state "kept"), and a later settle of the same bounty fills more of it
+  /// (audit round 3 H-2): the contracts' `releaseByUse` called again for the entry.
   action settle = {
     nondet i = 0.to(world.bounties.length() - 1).oneOf()
     val b = world.bounties[i]
+    val first = b.state == "open"
     val rel = releaseByUse(world, i)
-    val left = b.amount - rel.used
+    val keptNow = rel.kept.keys().fold(0, (a, e) => a + rel.kept.get(e))
+    val left = b.amount - rel.used - keptNow
     all {
-      b.state == "open", world.time > b.deadline,
+      or { all { first, world.time > b.deadline }, all { b.state == "kept", rel.used + rel.back > 0 } },
       world' = { ...rel.w,
         unb: rel.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left),
-        bounties: rel.w.bounties.replaceAt(i, { ...b, state: if (rel.used == 0) "refunded" else "released" }) },
+        bounties: rel.w.bounties.replaceAt(i, { ...b, amount: keptNow, kept: rel.kept,
+          state: if (keptNow > 0) "kept" else if (rel.used == 0 and first) "refunded" else "released" }) },
       ghost' = { ...ghost,
-        refundAfterUse: ghost.refundAfterUse or (ownerUsed(world, b) and rel.used == 0 and not(rel.blocked)),
-        refundAfterOwnUse: ghost.refundAfterOwnUse or (posterUsed(world, b) and rel.used == 0 and not(rel.blocked)),
+        refundAfterUse: ghost.refundAfterUse or (first and ownerUsed(world, b) and rel.used == 0 and not(rel.blocked)),
+        refundAfterOwnUse: ghost.refundAfterOwnUse or (first and posterUsed(world, b) and rel.used == 0 and not(rel.blocked)),
         steered: ghost.steered or rel.steered,
         costAboveMarket: ghost.costAboveMarket or rel.costAbove,
         attackerGrantUnb: ghost.attackerGrantUnb + rel.grant },
       last' = { ...NO_ACT, kind: "settle", who: b.poster, key: b.site, n: rel.used, ok: rel.used > 0,
-                note: if (rel.used == 0) "refund" else "released" },
+                note: if (not(first)) "later" else if (keptNow > 0) "kept" else if (rel.used == 0) "refund" else "released" },
     }
   }
 
@@ -1469,7 +1488,7 @@ module coins {
       + KEYS.fold(0, (a, k) => a + world.coins.get(k).curveUnb + world.coins.get(k).poolUnb + world.coins.get(k).feeUnb) == TOTAL_UNB
     and world.unb.get("stakes") == world.dustUnb + KEYS.fold(0, (a, k) => a + WALLETS.fold(0, (b, x) => b + posOf(world, k, x).owedUnb))
     and world.unb.get("bounties") == world.bounties.foldl(0, (a, b) =>
-      if (b.state == "open") a + b.amount else a)
+      if (b.state == "open" or b.state == "kept") a + b.amount else a)
     and world.unb.get("bonds") == CONTENTS.fold(0, (a, e) => a + world.bonds.get(e))
 
   /// `rank.pick`, R3.4: outside its exploration share the pick never sends a payer to an entry with no rank while a
@@ -1742,6 +1761,8 @@ module coins {
     and security(world, a) > security(world, o))))
   val witness_never_a_near_copy_coin = not(world.coins.get(coinKey("b1n")).launched and world.coins.get(coinKey("b1n")).entry == "b1n")
   val witness_never_a_bounty_refunded = not(last.kind == "settle" and last.note == "refund")
+  val witness_never_a_share_kept = not(last.kind == "settle" and last.note == "kept")
+  val witness_never_a_kept_share_filled = not(last.kind == "settle" and last.note == "later" and last.ok)
   val witness_never_a_bounty_released_by_use = not(last.kind == "settle" and last.ok)
   val witness_never_a_bounty_buys_launch_coins = not((last.kind == "approve" and last.note == "launchCoins")
     or (last.kind == "settle" and last.ok and KEYS.exists(k => world.coins.get(k).optIn and world.coins.get(k).launchLeft < world.coins.get(k).launchCoins)))
@@ -1786,7 +1807,7 @@ module coins {
   def scPost(w: World, x: str, site: str, amount: int): World = { ...w,
     unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
     bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
-                                  state: "open", entry: "", limit: 0 }) }
+                                  state: "open", entry: "", limit: 0, kept: Map() }) }
   /// A1's value in UNB: its UNB plus what selling every coin it has of `k` would return now.
   def valueOf(w: World, x: str, k: str): int = w.unb.get(x) + sellValue(w.coins.get(k), coinsOf(w, k, x))
 
@@ -2057,7 +2078,7 @@ module coins {
   def scPostL(w: World, x: str, site: str, amount: int, lim: int): World = { ...w,
     unb: w.unb.setBy(x, v => v - amount).setBy("bounties", v => v + amount),
     bounties: w.bounties.append({ poster: x, site: site, amount: amount, postedAt: w.time, deadline: w.time + BOUNTY_WINDOW,
-                                  state: "open", entry: "", limit: lim }) }
+                                  state: "open", entry: "", limit: lim, kept: Map() }) }
   /// L launches b1 with 300 and stakes it with exit delay `d`. Ten minutes on, U fetches b1 (L serves), which buys U
   /// coins; U rates L 100 and stakes what it bought with a day's delay.
   def nBaseD(d: int): World = {
@@ -2564,13 +2585,50 @@ module coins {
     val pumped = releaseByUse(wPump, 0)
     val wBack = scSellAll(pumped.w, "A1", "b1")
     { plainUsed: plain.used, pumpedUsed: pumped.used, pumpedBlocked: pumped.blocked,
+      pumpedKept: pumped.kept.keys().fold(0, (x, e) => x + pumped.kept.get(e)),
       listerGrant: sellValue(plain.w.coins.get("b1"), coinsOf(plain.w, "b1", "L") - coinsOf(w2, "b1", "L")),
       pumpCost: w2.unb.get("A1") - wBack.unb.get("A1") }
   }
-  /// The pump blocks the release by use, but costs the pumper far more than the lister's share it denies.
+  /// The pump blocks the release by use for now, but costs the pumper far more than the lister's share it delays, and
+  /// the share stays the entry's (audit round 3 H-2): a later settle fills it.
   run g_a_pump_that_blocks_a_release_costs_more_than_it_denies = init.expect(
-    settle_pump_report.plainUsed > 0 and settle_pump_report.pumpedUsed == 0
+    settle_pump_report.plainUsed > 0 and settle_pump_report.pumpedUsed == 0 and settle_pump_report.pumpedKept > 0
     and settle_pump_report.pumpCost > 10 * settle_pump_report.listerGrant)
+
+  /// The world after bounty `i` settles, as the `settle` action leaves it.
+  def scSettle(w: World, i: int): World = {
+    val b = w.bounties[i]
+    val rel = releaseByUse(w, i)
+    val keptNow = rel.kept.keys().fold(0, (a, e) => a + rel.kept.get(e))
+    val left = b.amount - rel.used - keptNow
+    { ...rel.w,
+      unb: rel.w.unb.setBy("bounties", v => v - left).setBy(b.poster, v => v + left),
+      bounties: rel.w.bounties.replaceAt(i, { ...b, amount: keptNow, kept: rel.kept,
+        state: if (keptNow > 0) "kept" else if (rel.used == 0 and b.state == "open") "refunded" else "released" }) }
+  }
+  /// The same pump, followed to its end: the bounty settles inside the pump and keeps the share for b1, the poster
+  /// takes back only the rest, the pumper sells, and a second settle fills the kept share for b1's lister and the poster.
+  val kept_share_report = {
+    val w0 = scPostL(scTick(gBase, 10), "P", "r1", 3000, 8 * FLOOR_PRICE)
+    val w1 = scPay(scPay(scPay(scTick(w0, 10), "P", "b1", "L"), "S", "b1", "L"), "A3", "b1", "L")
+    val w2 = scTick(w1, BOUNTY_WINDOW + 1)
+    val plain = releaseByUse(w2, 0)
+    val wS = scSettle(scBuy(w2, "A1", "b1", 8000), 0)
+    val wBack = scSellAll(wS, "A1", "b1")
+    val later = releaseByUse(wBack, 0)
+    val wEnd = scSettle(wBack, 0)
+    { share: plain.used, kept: wS.bounties[0].amount, stateKept: wS.bounties[0].state,
+      held: wS.unb.get("bounties"), posterBackFirst: wS.unb.get("P") - w2.unb.get("P"),
+      laterUsed: later.used, stateEnd: wEnd.bounties[0].state, heldEnd: wEnd.unb.get("bounties"),
+      listerCoins: coinsOf(wEnd, "b1", "L") - coinsOf(w2, "b1", "L"), posterCoins: coinsOf(wEnd, "b1", "P") - coinsOf(w2, "b1", "P") }
+  }
+  run k_a_kept_share_is_filled_once_the_price_is_back = init.expect(
+    kept_share_report.share > 0 and kept_share_report.kept >= kept_share_report.share and kept_share_report.stateKept == "kept"
+    and kept_share_report.held == kept_share_report.kept
+    and kept_share_report.posterBackFirst == 3000 - kept_share_report.kept
+    and kept_share_report.laterUsed > 0 and kept_share_report.listerCoins > 0 and kept_share_report.posterCoins > 0
+    and kept_share_report.heldEnd == wEndKept)
+  val wEndKept = { val r = kept_share_report  if (r.stateEnd == "kept") r.kept - r.laterUsed else 0 }
 }
 
 // ───────────────────────────────────────────── the chosen design, and each open choice switched

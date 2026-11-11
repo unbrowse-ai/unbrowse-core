@@ -92,9 +92,10 @@ abstract contract QuintCoinsReplay is Test {
     /// @dev README departure 11: a release by use counts no line from the entry contributor's own party; the model
     ///      counts every wallet's. The trace stops when that changes what is released.
     string internal constant D_OWN_USE = "release by use skips the contributor's own lines";
-    /// @dev README departure 14 (audit round 3 H-2): what a release by use doesn't fill at the bounty's limit stays the
-    ///      entry's, for a later release; the model gives it back to the poster. The trace stops when a share is kept.
-    string internal constant D_SHARE_KEPT = "release by use keeps what the limit didn't fill for the entry";
+    /// @dev README departure 14 (audit round 3 H-1): a release by use buys an existing coin only at a steady price
+    ///      (`ICoinFetch.steadyPrice`) and is tried again later; the model has no price window for a release. The trace
+    ///      stops when a release has to wait.
+    string internal constant D_RELEASE_WAITS = "release by use waits for a steady price";
     /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
     ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
     ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
@@ -496,26 +497,26 @@ abstract contract QuintCoinsReplay is Test {
         _refund(id, poster);
     }
 
+    /// @dev A settle of the model: the first for a bounty settles it and releases each used entry's share; a later one
+    ///      (the model's bounty kept a share) releases again for the entries it kept for. What the limit doesn't fill
+    ///      stays the entry's on both sides (audit round 3 H-2), and the rows compare what the bounty still holds.
     function _settle(uint256 i, Step memory s) private {
         uint256 id = uint256(s.args[0]);
         address poster = _wallet(s.who);
         uint256 held = unb.balanceOf(address(bounties));
-        bounties.settle(id);
-        uint256 kept;
+        if (!bounties.bountyOf(id).settled) bounties.settle(id);
         for (uint256 j = 2; j < s.args.length; ++j) {
             bytes32 e = _entryId(uint256(s.args[j]));
-            uint256 reserved = bounties.bountyOf(id).amount;
             try bounties.releaseByUse(id, e) returns (uint256 coins) {
                 if (coins > 0) released[id] = true;
-                kept += bounties.shareLeftOf(id, e);
             } catch (bytes memory reason) {
-                // A share that fills nothing at the limit stays reserved for its entry (audit round 3 H-2).
-                if (bytes4(reason) == CoinBounties.NothingFills.selector) kept += reserved;
+                // The contracts buy only at a steady price; the model has no price window for a release.
+                if (bytes4(reason) == CoinBounties.Unsteady.selector) {
+                    _stop(i, D_RELEASE_WAITS);
+                    return;
+                }
+                // Any other refusal (nothing fills at the limit, no use counted) leaves the share where it was.
             }
-        }
-        if (kept > 0) {
-            _stop(i, D_SHARE_KEPT, string.concat(" (UNB kept for the entries: ", vm.toString(kept), ")"));
-            return;
         }
         _refund(id, poster);
         uint256 used = held - unb.balanceOf(address(bounties)) - _refunded;
@@ -736,6 +737,8 @@ abstract contract QuintCoinsReplay is Test {
         if (code == 21) {
             ICoinBounties.Bounty memory bo = bounties.bountyOf(a);
             if (bo.confirmed) return (false, 1);
+            // settled and still holding UNB for an entry: a share its limit hasn't filled yet (the model's "kept")
+            if (bo.settled && bo.amount > 0) return (false, 4);
             if (bo.settled) return (false, released[a] ? 2 : 3);
             return (false, 0);
         }

@@ -15,7 +15,7 @@
 // `coins_current` has no graduation: a coin never has a pool, and stake earns USDC only. The converter refuses a trace
 // in which a coin graduates or a holder is owed UNB or coins (the 8, 9, 12-15 and 17 of the with-graduation model).
 //   18 wallet b checked on entry a (0/1)         19 wallet b's latest paid call on entry a passed (0/1)
-//   21 bounty a's state: 0 open, 1 approved, 2 released by use, 3 refunded
+//   21 bounty a's state: 0 open, 1 approved, 2 released by use, 3 refunded, 4 settled with a share kept for an entry
 //
 // Accounts: the wallets A1 A2 A3 L P S U (0..6), then platform 7, burned 8, bounties 9, stakes 10, swap 11,
 // website 12, burnBuffer 13, bonds 14. Coins and entries: b1 b1n b2 b3 b4 (0..4). Sites (routes): r1..r4 (0..3).
@@ -29,6 +29,7 @@
 //     bought (the payer's coins of the entry's coin grew: the fetch bought), …]
 //   post [site, amount, deadline, limit]    approve [bounty, entry, coinsGot, unbUsed]
 //   settle [bounty, used, entry, …] (the entries the release by use bought for)
+//     a settle of a bounty already in state 4 is a later release of its kept shares: the entries are those it kept for
 //   tick [minutes]   transfer [to, coins, unb]   swap [amount, out, buyUnb]
 // With an invariant (violations.sh), every step also carries `broken`: "" but on the last step, its name.
 import fs from 'node:fs';
@@ -52,7 +53,7 @@ const ACCOUNTS = [...WALLETS, 'platform', 'burned', 'bounties', 'stakes', 'swap'
 const CONTENTS = ['b1', 'b1n', 'b2', 'b3', 'b4'];
 const ROUTES = ['r1', 'r2', 'r3', 'r4'];
 const DELAYS = [60, 1440, 10080];
-const STATES = { open: 0, approved: 1, released: 2, refunded: 3 };
+const STATES = { open: 0, approved: 1, released: 2, refunded: 3, kept: 4 };
 const acct = (x) => ACCOUNTS.indexOf(x);
 const ent = (e) => CONTENTS.indexOf(e);
 const routeOf = (e) => (e === 'b1' || e === 'b1n' ? 'r1' : e === 'b2' ? 'r2' : e === 'b3' ? 'r3' : 'r4');
@@ -175,10 +176,13 @@ function argsOf(w0, w1, last) {
       return [i, ent(last.entry), last.n, w0.unb.get('bounties') - w1.unb.get('bounties') - (w1.unb.get(x) - w0.unb.get(x))];
     }
     case 'settle': {
-      const i = w1.bounties.findIndex((b, j) => b.state !== w0.bounties[j].state);
+      // A first settle changes the bounty's state; a later one (of a bounty that kept a share) changes what it holds.
+      const i = w1.bounties.findIndex((b, j) => b.state !== w0.bounties[j].state || b.amount !== w0.bounties[j].amount);
       const b = w0.bounties[i];
-      const got = CONTENTS.filter((e) => routeOf(e) === b.site && w0.entries.get(e).lister !== ''
-        && WALLETS.some((y) => w0.records.get(y).some((r) => r.entry === e && r.t >= b.postedAt && r.t <= b.deadline)));
+      const got = b.state === 'kept'
+        ? CONTENTS.filter((e) => b.kept.has(e) && b.kept.get(e) > 0)
+        : CONTENTS.filter((e) => routeOf(e) === b.site && w0.entries.get(e).lister !== ''
+          && WALLETS.some((y) => w0.records.get(y).some((r) => r.entry === e && r.t >= b.postedAt && r.t <= b.deadline)));
       return [i, last.n, ...got.map(ent)];
     }
     case 'tick':

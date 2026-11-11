@@ -318,10 +318,11 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 13. **Only Settlement writes checks**, so a bounty's grant is checked by the approving call's own line (the poster;
     the lister if it served it), not by the bounty contract. A bounty's "since posting" orders lines and posts within a
     second (audit round 2 L-1), where the model compares minutes.
-15. **What a release by use doesn't fill at the bounty's limit stays the entry's**, to be filled by a later release,
-    and the release buys only at a steady price (audit round 3 H-1, H-2). The model fills what it can at the price of
-    the moment and gives the rest back to the poster, which let a poster push the price over its own limit and take
-    back the share use had earned. Replay: `D_SHARE_KEPT`.
+15. **A release by use buys only at a steady price** (audit round 3 H-1: `ICoinFetch.steadyPrice`), and is tried
+    again later when the price isn't. The model has no price window for a release: it buys at the price of the moment.
+    Replay: `D_RELEASE_WAITS`. The other half of that fix is no longer a departure: what a release doesn't fill at the
+    bounty's limit stays the entry's on both sides (audit round 3 H-2). The model keeps it in the bounty (`kept`) and a
+    later `settle` fills it, as a later `releaseByUse` does here; the `limit_not_filled` trace replays that to its end.
 14. **A line its contributor's own party paid counts for nothing** (Settlement's counting rule, R6.38): it checks nobody,
     moves no flag, adds no bounty use and opens no credit window. The model's `payLines` counts a line whenever its
     server isn't its payer.

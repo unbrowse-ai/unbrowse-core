@@ -166,21 +166,15 @@ contract QuintTraceHolderClaimsTest is QuintTrace {
     }
 }
 
-/// @notice `limit_not_filled` (26 steps, replayed to step 25): seed, tick, scheduleBreak, swap, post, pick, list, pay,
-///         equivocate, transfer, approve, settle. It stops at the settle: the model hands the poster the 2 UNB its limit
-///         didn't fill, and the contracts keep them for the entry (audit round 3 H-2).
+/// @notice `limit_not_filled` (26 steps, replayed to the end): seed, tick, scheduleBreak, swap, post, pick, list, pay,
+///         equivocate, transfer, approve, settle. The last settle fills nothing at the bounty's limit: the model and the
+///         contracts both keep the 2 UNB for the entry and give the poster the rest (audit round 3 H-2).
 contract QuintTraceLimitNotFilledTest is QuintTrace {
     function test_replay_limit_not_filled() public {
-        string[] memory d = new string[](3);
+        string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        d[2] = D_SHARE_KEPT;
-        _check(
-            QuintFixtures.limit_not_filled(),
-            25,
-            "release by use keeps what the limit didn't fill for the entry at step 25 (UNB kept for the entries: 2)",
-            d
-        );
+        _check(QuintFixtures.limit_not_filled(), 26, "", d);
     }
 }
 

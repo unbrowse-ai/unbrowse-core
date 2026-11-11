@@ -103,6 +103,8 @@ extra=$(grep -oE '(val|def)[[:space:]]+witness_never_[a-z_]+' coins.qnt | awk '{
 for w in $WITNESSES $extra; do
   case "$w" in
     witness_never_a_dev_buy) run coins_dev_buy "$w" 0x7 10000 30 violation ;;
+    # a kept by-use share is filled by a later settle only after the price comes back: a path longer than 30 steps
+    witness_never_a_kept_share_filled) run coins_current "$w" 0x1 20000 40 violation ;;
     # holders are paid USDC, and a bounty buys locked launch coins, only before the second round of 10 Nov
     witness_never_holders_paid|witness_never_a_holder_claims|witness_never_a_bounty_buys_launch_coins)
       sd=$(find coins_before "$w"); [ "$sd" = none ] && sd=0x5; run coins_before "$w" "$sd" 10000 30 violation ;;
@@ -142,6 +144,8 @@ tests() { # main match count
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
 for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy coins_dev_buy; do tests "$m" '^n_' 21; done
+# A by-use share kept inside a pump and filled once the price is back (audit round 3 H-2, 11 Nov 2026).
+tests coins_current '^k_' 1
 
 echo "== 5. bond, slashing and griefing (11 Nov 2026)"
 # A = coins_current (no bond, no slashing), B = coins_lister_bond, C = coins_stake_slash, B' = coins_bond_on_reports,

@@ -56,7 +56,7 @@ bounty_launch|0x630c|witness_never_a_bounty_launch
 bounty_buys_trading|0x7011|witness_never_a_bounty_buys_a_trading_coin
 bounty_released_by_use|0x7203|witness_never_a_bounty_released_by_use
 bounty_refunded|0x6310|witness_never_a_bounty_refunded
-limit_not_filled|0x6310|not(last.kind == "settle" and not(last.ok) and world.bounties.foldl(false, (a, b) => a or (b.state == "refunded" and b.limit > 0 and CONTENTS.exists(e => routeOf(e) == b.site and bountyUsdc(world, b, e) > 0))))
+limit_not_filled|0x6310|not(last.kind == "settle" and not(last.ok) and world.bounties.foldl(false, (a, b) => a or (b.state == "kept" and b.limit > 0 and CONTENTS.exists(e => routeOf(e) == b.site and bountyUsdc(world, b, e) > 0))))
 dust_bounty_exit|0x6e30|not(last.kind == "approve" and @lots.foldl(false, (a, l) => a or l.delay == 60) and @lots.foldl(false, (a, l) => a or l.delay == 1440))
 finding_same_minute_use|0x630e|witness_never_a_bounty_released_by_use
 finding_posting_second|0x6d03|witness_never_a_bounty_released_by_use

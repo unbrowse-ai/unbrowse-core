@@ -319,7 +319,7 @@ left out; `--out-itf=<file>` writes a full trace):
 |---|---|---|---|
 | **A grant lengthens another wallet's exit** (`no_exit_is_lengthened_by_anothers_act` fails on A; `lock_report`, `g_a_dust_bounty_lengthens_a_listers_exit`). L stakes with an hour's exit. A1 posts a bounty of 2 UNB units for r1, pays one line on b1 and confirms it. Half the bounty's 265 coins are staked for L with a day's delay, and an unstake waits for the longest delay in the position | 2 UNB units and one line of 100 USDC units, which buys A1 coins worth 62 back | L's whole stake waits a day instead of an hour (24×), repeatable with each grant. An honest bounty does the same by accident | **contract**: each lot unlocks after its own delay, and coins staked for a wallet by anyone else (a bounty) go into their own lot that never lengthens the holder's existing exit |
 | **Free failure, body kept** (`falseFail`) | 0 per line inside the cap | the route's 65% and the site's 30% of each line it didn't pay. Nobody's holdings fall | **contract**: the free-failure cap R4.20 (`failFree`; its value cap is 5%, `decide.fail-value-five`) must be built. The model doesn't count it, so the bound is the spec's, not a model result |
-| **A pump that blocks a release by use** (`settle_pump_report`, `g_a_pump_that_blocks_a_release_costs_more_than_it_denies`). A1 buys 8,000 of b1 just before the bounty settles, so the limit order doesn't fill, then sells | 161 UNB units in fees and price impact | L's grant of 5 UNB units; the poster gets its 3,000 back | nothing needed: the cost is about 32 times the damage |
+| **A pump that blocks a release by use** (`settle_pump_report`, `g_a_pump_that_blocks_a_release_costs_more_than_it_denies`). A1 buys 8,000 of b1 just before the bounty settles, so the limit order doesn't fill, then sells | 161 UNB units in fees and price impact | L's grant of 5 UNB units is delayed, not lost: the bounty keeps the 14 UNB share for b1, the poster gets 2,986 back, and a later settle fills the share once A1 has sold (`kept_share_report`, `k_a_kept_share_is_filled_once_the_price_is_back`) | nothing needed: the cost is about 32 times the grant it delays |
 | A server serving wrong bytes, if the client counted it as the route failing | 0 | the user's stake would stop counting, lowering the rank | **client**: a body that fails the hash check is a failed try of that provider (R7.19), never a failed call of the route; it must not touch `latestPassed`. Not a separate move in the model |
 | Junk crowding the exploration share | a listing is free | a fix's share of the 5% exploration share falls as junk entries are added; nobody pays for junk | **client**: explore uniformly at random among unranked entries (the model takes the first in set order) |
 | Lots growing without bound (each fetch and each grant adds a lot) | a line per lot | gas on the holder's unstake | **contract**: merge lots with the same delay and earning epoch |
@@ -365,7 +365,7 @@ this model is pending.
 | [`coins.qnt`](coins.qnt) | module `coins`: the coins and their curves (and, in `coins_graduation`, their pools), UNB's swap pool, staking, checks, paid calls and the fetch that buys, bounties, the rank and the pick, the attacker's moves, every invariant, the `witness_never_*` reachability witnesses, and 54 `run` scenario tests (21 for `coins_before`, 21 `n_` for `coins_current`, 12 `g_` for bond, slashing and griefing), most with a `*_report` val that holds their numbers. Sixteen `const` switches, and eighteen modules at the end that set them ([Switches](#switches), [the bond modules](#the-modules)) |
 | [`check.sh`](check.sh) | runs every result in [Results](#results) with its seed and prints one line each; exits non-zero on any unexpected result |
 | [`traces.sh`](traces.sh), [`itf-to-steps.mjs`](itf-to-steps.mjs) | write the 18 trace fixtures under `test/coins/fixtures/quint/` (and `test/coins/utils/QuintFixtures.sol`) that the Foundry replay runs. Regenerated on 11 November 2026 from `coins_current` without graduation ([the bridge](#the-bridge-to-the-contracts)) |
-| [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample for each open finding, in the fixtures' step format plus a `broken` field. The eight files were written on 10 November 2026, before the second round: they are stale |
+| [`violations.sh`](violations.sh), [`violations/`](violations) | the shortest counterexample for each open finding, in the fixtures' step format plus a `broken` field. The eight files were written again from this model on 11 November 2026 |
 
 ## Sources
 
@@ -446,7 +446,9 @@ unit.
   the USDC its counted lines paid since posting, at most 5% of that USDC in UNB at the swap pool's price (`USE_MATCH`).
   A share launches the coin or buys on the curve, filling the largest of the whole, a half, a quarter, an eighth or a
   sixteenth whose average price is within the limit, or nothing. Half the coins are staked for the lister and half for
-  the poster. The poster takes back what didn't fill.
+  the poster. A share that use earned stays the entry's (audit round 3 H-2, `decide.by-use-share-stays-the-entrys`):
+  what the limit doesn't fill is kept in the bounty for that entry, and a later settle of the same bounty fills more of
+  it. The poster takes back only what no entry's use earned.
 
 **The client side:**
 
@@ -583,7 +585,8 @@ launch, a bounty launch, a bounty buying a trading coin, a snipe, a sale, an uns
 known break landing, a fetch that buys, a pick by rank, an exploration pick, a pick after a failed call, counted rank,
 one and two weighted attacker wallets, Sybil feedback that counts, a sale lowering a broken route's rank, a broken route
 ranked beside a working one, an exact copy, a near copy outranking its original, a near copy's coin, a refunded bounty,
-a bounty released by use and a false failure, all in `coins_current`; a graduation, a pool trade and pool fees
+a bounty released by use, a by-use share kept for its entry, a kept share filled by a later settle (reached at 40
+steps: the price has to come back first) and a false failure, all in `coins_current`; a graduation, a pool trade and pool fees
 collected in `coins_graduation`. Holders paid, a holder's claim and a bounty buying locked launch coins are reached in
 `coins_before`; a dev buy in `coins_dev_buy`; a fraud proof in `coins_fraud_proofs`; the slash witnesses in the bond
 modules. Three stay unreached in `coins_current`, as they should: no graduation, no fraud proof and no slash.
@@ -757,9 +760,9 @@ key trades F1 for F2.
 runs of 6, 8, … 30 steps with a fixed seed on one thread and keeps the first bound that breaks the invariant. The
 format is the fixtures' plus a `broken` field that is "" on every step but the last, where it names the invariant.
 
-**These files are stale.** They were written on 10 November 2026, before the fetch bought the coin, before the fetch
-paid stakers, before UNB's swap pool, before the 65/30/5 split and before graduation was removed. Run `violations.sh`
-again before reading them as this model's attacks.
+The eight files were written again on 11 November 2026 from the model as it stands (the fetch buys the coin, the
+65/30/5 split, no graduation, a by-use share kept for its entry). Their lengths are 7, 6, 5, 6, 9, 4, 7 and 15 steps,
+in the table's order.
 
 | File | Module | Invariant |
 |---|---|---|
@@ -849,7 +852,7 @@ quint test --main=coins_current --match '^n_the_fix_overtakes_the_broken_route$'
 echo selection_report | quint -r coins.qnt::coins_current                         # its numbers
 
 ./traces.sh                                      # regenerates the 18 replay fixtures and QuintFixtures.sol
-./violations.sh                                  # regenerates violations/*.json (stale since 10 Nov)
+./violations.sh                                  # regenerates violations/*.json
 ```
 
 ## The bridge to the contracts
@@ -919,4 +922,3 @@ The model is replayed against the rebuilt contracts, step by step, in Foundry.
   proves fraud and why; the website escrow paying out; UNB stakers and the burn's swap.
 - **Not run by `check.sh`:** `coins_alone`, `coins_weighted_small` and `coins_fetch_unstaked` are not sampled there
   (they ran `all_invariants` in this round), and `a_stayer_cant_keep_a_broken_route_on_top` isn't checked.
-- **Stale outputs.** `violations/` predates the second round of 10 November.
