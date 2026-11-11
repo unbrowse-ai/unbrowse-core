@@ -121,20 +121,14 @@ contract FetchGasReservePoC is StackBase {
         console2.log("burning pool: gas window reverting OOG  ", okBurn - lowBurn);
         console2.log("FETCH_GAS / 32                          ", fetch2.FETCH_GAS() / 32);
 
-        // Inside the window: the claim reverts with no LowGas (empty revert data: out of gas), not a park.
-        uint256 mid = (lowBurn + okBurn) / 2;
+        // Audit round 2 I-1, inverted: there is no window. Every claim that gets past `LowGas` succeeds, parking the
+        // USDC when the pool burned the buy's allowance; none reverts out of gas.
+        assertLe(okBurn, lowBurn, "no gas window between LowGas and success");
+        assertLe(okHonest, lowHonest);
         bpool.setBurning(true);
         usdc.mint(address(fetch2), route);
         vm.prank(address(settlement));
-        (bool ok, bytes memory ret) =
-            address(fetch2).call{gas: mid}(abi.encodeCall(CoinFetch.onLine, (E, alice, route)));
-        console2.log("call at window midpoint succeeded       ", ok);
-        console2.log("revert data length                      ", ret.length);
-        assertFalse(ok);
-        assertEq(ret.length, 0);
-        // With the least gas that succeeds, it parks.
-        vm.prank(address(settlement));
-        (ok,) = address(fetch2).call{gas: okBurn}(abi.encodeCall(CoinFetch.onLine, (E, alice, route)));
+        (bool ok,) = address(fetch2).call{gas: lowBurn}(abi.encodeCall(CoinFetch.onLine, (E, alice, route)));
         assertTrue(ok);
         assertEq(fetch2.parked(coin, alice), route);
     }

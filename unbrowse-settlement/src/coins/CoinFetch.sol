@@ -60,6 +60,10 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     uint256 public constant MAX_FETCH_GAS = 10_000_000;
     uint256 public constant MAX_DRIFT_LIMIT_BPS = 1000;
     uint256 public constant MAX_WINDOW = 1 days;
+    /// @dev Gas a claim keeps beyond EIP-150's 1/64, so that after a buy that burned its whole allowance there is always
+    ///      enough to park or owe the USDC and finish the line (audit round 2 I-1: without it a 416-gas window reverted
+    ///      out of gas instead of parking).
+    uint256 private constant PARK_GAS = 30_000;
 
     ICoinSettlement public immutable SETTLEMENT;
     IRouteCoins public immutable COINS;
@@ -214,7 +218,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     ///      (whatever the pool or the curve does, gas burned included) parks or is owed, and the claim goes on.
     function _buyOrPark(bytes32 entryId, address coin, address payer, uint256 usdc) private returns (uint256) {
         _poke(coin);
-        if (gasleft() < FETCH_GAS + FETCH_GAS / 32) revert LowGas();
+        if (gasleft() < FETCH_GAS + FETCH_GAS / 32 + PARK_GAS) revert LowGas();
         try this.buyFor{gas: FETCH_GAS}(coin, payer, usdc) returns (uint256 coins) {
             return coins;
         } catch (bytes memory reason) {
