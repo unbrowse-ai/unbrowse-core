@@ -1055,6 +1055,9 @@ def record_step(step, value, status, reply, route, kept):
         "truncated": bool(result.get("truncated")),
         "fields_more": (result.get("fields") or {}).get("more_total"),
         "route_failed": bool(reply.get("route_failed")),
+        # Whether the node's browser ran any step of the call: an answer that needed it is not a browserless one,
+        # however right it reads.
+        "browser": result.get("browser"),
     }
     read = read_answer(result.get("data"))
     read["prices"] = price_marks(result.get("data"))
@@ -1389,6 +1392,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
         "checks": checks, "calls": calls[0], "stopped": stop, "retried_timeout": retried, "paid_usdc": sum(c["paid_usdc"] or 0 for c in checks),
         "vary": case.get("vary"),
         "warm_steps": [c["step"] for c in warm_checks],
+        # The warm calls the node's browser ran a step of: a route that answers only through it is no route yet.
+        "warm_in_browser": [c["step"] for c in warm_checks if c.get("browser") is True],
         "warm_ms": warm, "warm_answered_ms": answered, "warm_median_ms": median(warm), "browser_ms": browser_ms, "faster_than_browser": beats_browser(warm, browser_ms),
         "chrome_before": chrome_before, "chrome_after": files.chrome_left(),
     })
@@ -1423,6 +1428,8 @@ def digest(site):
     """A site's checks, for the person reading the run."""
     print(f"\n== {site['site']} [{site['phase']}] input={site.get('bound_input')} first_party={site.get('route_first_party')} calls={site['calls']} stopped={site['stopped']}")
     speed = f" warm={site.get('warm_median_ms')}ms browser={site.get('browser_ms')}ms faster={site.get('faster_than_browser')}" if site.get("warm_ms") is not None else ""
+    if site.get("warm_in_browser"):
+        speed += f" IN_BROWSER={','.join(site['warm_in_browser'])}"
     page = " page_route" if site.get("route_is_page") else " data_route" if site.get("route_is_page") is not None else ""
     left = "" if site.get("chrome_before") is None else f" chrome={site.get('chrome_before')}->{site.get('chrome_after')}"
     print(f"  route:{page}{speed}{left} vary={site.get('vary')}")
