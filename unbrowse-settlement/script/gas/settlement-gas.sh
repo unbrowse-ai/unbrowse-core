@@ -43,7 +43,6 @@ E18=000000000000000000
 CENT=10000000000000000 # 0.01 USDC in the devnet's 18 decimals
 
 row "== deploy (script/DeployLean.s.sol: tokens, stand-in pool, then the set in order) ==" ""
-export DOMAIN_DEPOSIT=100$E18 DOMAIN_WITNESS_FEE=1$E18 DOMAIN_MINORITY_LOSS_BPS=2500
 (cd "$HERE" && forge script script/DeployLean.s.sol --rpc-url $RPC --private-key $K0 --broadcast >/dev/null 2>&1) \
   || { echo "DeployLean failed" >&2; exit 1; }
 RUN=$HERE/broadcast/DeployLean.s.sol/$(cast chain-id --rpc-url $RPC)/run-latest.json

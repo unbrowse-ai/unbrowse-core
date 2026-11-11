@@ -208,8 +208,8 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         constructor, with its algorithms and digests fixed and no owner left to change them. Its trust anchors,
     ///         the root's DS records, are its `anchors()`. Listings reads it to put a site's name in its one form.
     address public immutable dnssec;
-    /// @notice Where domains are proven, by DNSSEC or by HTTP witnesses, and their escrow released (R4.14, R4.15), and
-    ///         their site policy kept (R4.17). Deployed before this contract, naming it; the only caller of `payEscrow`.
+    /// @notice Where domains are proven, by DNSSEC alone, and their escrow released (R4.14), and their site policy
+    ///         kept (R4.17). Deployed before this contract, naming it; the only caller of `payEscrow`.
     Domains public immutable domains;
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
@@ -561,7 +561,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         keys, each pair of a payer and a key that signed a claimed voucher for it; `who` itself when it never
     ///         signed for another or had a key sign for it. It is the same for every wallet of the set, however the keys
     ///         ran (a key of a key, two wallets each the other's key, one key of several payers), so wallets with one
-    ///         controller are one party wherever the contracts count parties (a witness seat, a payer's paid use). Both
+    ///         controller are one party wherever the contracts count parties (a payer's paid use, a bounty's use). Both
     ///         sides signed for each join (the grant and the voucher), and revoking or letting a key expire later doesn't
     ///         undo it: what the key did for the payer it did as the payer's.
     function controllerOf(address who) public view returns (address) {
@@ -692,20 +692,11 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── domains
 
     /// @notice Pays `amount` of a domain's escrow to `to`, only for `domains`, which judges the proof and the wait
-    ///         (`Domains.releaseEscrow`, R4.14, R4.15).
+    ///         (`Domains.releaseEscrow`, R4.14).
     function payEscrow(bytes32 domainHash, address to, uint256 amount) external nonReentrant {
         if (msg.sender != address(domains)) revert NotAuthorized();
         escrow[domainHash] -= amount;
         usdc.safeTransfer(to, amount);
-    }
-
-    /// @notice Adds `amount` USDC, which `domains` has just sent here, to the burn buffer (R4.6): what is left of a
-    ///         failed or expired HTTP domain request's deposit, which burns (R4.15 items 2 and 4). Only for `domains`.
-    function burnFromDomains(uint256 amount) external nonReentrant {
-        if (msg.sender != address(domains)) revert NotAuthorized();
-        uint256 buffer = burnBuffer + amount;
-        burnBuffer = buffer;
-        emit BurnBuffered(amount, buffer);
     }
 
     // ─────────────────────────────────────────────────────────────── claims
@@ -841,8 +832,8 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         a.balance -= amount;
         if (a.pending > a.balance) a.pending = a.balance;
 
-        // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven or bound and its wait
-        // is over, is paid to that wallet directly (`Domains.payee`, R4.14, R4.15). A wallet the transfer can't reach
+        // The site's share accrues to its domain's escrow, or, once the domain's wallet is proven by DNSSEC and its wait
+        // is over, is paid to that wallet directly (`Domains.payee`, R4.14). A wallet the transfer can't reach
         // leaves it in escrow instead, so no site can stop a claim.
         uint256 site = amount * SITE_PCT / 100;
         address to = domains.payee(e.domainHash);

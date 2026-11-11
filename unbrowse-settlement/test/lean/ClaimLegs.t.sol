@@ -3,7 +3,6 @@ pragma solidity 0.8.28;
 
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
-import {DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS} from "../utils/LeanStack.sol";
 import {HostileCoins} from "../utils/HostileCoins.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {Domains} from "../../src/lean/Domains.sol";
@@ -37,15 +36,7 @@ contract ClaimLegsTest is LeanClaims {
         _setUpTokens(6, 1_000_000e6, 100_000_000 ether);
         uint64 n = vm.getNonce(address(this));
         address settlementAt = vm.computeCreateAddress(address(this), n + 2);
-        dm = new Domains(
-            LeanSettlement(settlementAt),
-            TestZone.anchors(),
-            ESCROW_WAIT,
-            EPOCH,
-            DOMAIN_DEPOSIT,
-            WITNESS_FEE,
-            MINORITY_LOSS
-        );
+        dm = new Domains(LeanSettlement(settlementAt), TestZone.anchors(), ESCROW_WAIT, EPOCH);
         h = new HostileCoins(settlementAt, address(usdc), address(unb), address(pool));
         s = new LeanSettlement(
             usdc,

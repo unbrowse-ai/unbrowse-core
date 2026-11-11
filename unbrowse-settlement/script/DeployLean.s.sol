@@ -28,10 +28,9 @@ import {DeployCoins} from "./DeployCoins.s.sol";
 ///         set to an address nobody holds; after it, every link and the absence of any owner, admin, pause or upgrade
 ///         path are checked. There is no graduation and no coin pool (dropped 11 November 2026).
 ///
-///   The open values (R10.11) have no default: DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in USDC's smallest unit, and
-///   DOMAIN_MINORITY_LOSS_BPS (spec §87), in basis points. IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry,
-///   whose owners sign listings (R2.15); unset, a listing names its contributor by wallet. COINS_FEE_RECIPIENT names who
-///   the curves' 1% trade fee accrues to (brief Q3, open); unset, the deployer.
+///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
+///   names its contributor by wallet. COINS_FEE_RECIPIENT names who the curves' 1% trade fee accrues to (brief Q3,
+///   open); unset, the deployer.
 ///
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --private-key <anvil key>
 contract DeployLean is DeployCoins {
@@ -88,15 +87,7 @@ contract DeployLean is DeployCoins {
         Plan memory p = planFrom(deployer, n + 1);
 
         _expectNonce(deployer, n, "Domains");
-        l.domains = new Domains(
-            LeanSettlement(settlementAt),
-            ROOT_ANCHORS,
-            ESCROW_WAIT,
-            EPOCH_BLOCKS,
-            vm.envUint("DOMAIN_DEPOSIT"),
-            vm.envUint("DOMAIN_WITNESS_FEE"),
-            vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
-        );
+        l.domains = new Domains(LeanSettlement(settlementAt), ROOT_ANCHORS, ESCROW_WAIT, EPOCH_BLOCKS);
         _between(5);
         l.coins = deployCoins(inputs, p);
         _between(6);

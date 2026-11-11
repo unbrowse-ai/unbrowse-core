@@ -13,13 +13,6 @@ import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
 import {ICoinFetch, ICoinStakes, ICoinBounties, ICoinSettlement} from "../../src/coins/ICoins.sol";
 
-// The tests' `domain.deposit` and `domain.witness_fee` (R4.15), in USDC's smallest unit. The papers leave both OPEN
-// (owner), so these are test fixtures, not protocol values: any deposit that covers five fees tests the rule.
-uint256 constant DOMAIN_DEPOSIT = 100e6;
-uint256 constant WITNESS_FEE = 1e6;
-// The tests' `domain.minority_loss` (spec §87), in basis points of an answer deposit. OPEN (owner): a test fixture.
-uint256 constant MINORITY_LOSS = 2_500;
-
 /// @notice The whole set as `script/DeployLean.s.sol` deploys it, for tests: from this contract, in order, Domains,
 ///         RouteCoins, CoinStakes, CoinFetch, CoinBounties and LeanSettlement, each naming the ones after it by predicted
 ///         address. The route-coin numbers are the spec's (`params.toml [route_coin]`) and the deploy script's; the whole
@@ -87,9 +80,7 @@ abstract contract LeanStack is Test {
         address settlementAt = vm.computeCreateAddress(address(this), n + 5);
         address fetchAt = vm.computeCreateAddress(address(this), n + 3);
         address bountiesAt = vm.computeCreateAddress(address(this), n + 4);
-        d = new Domains(
-            LeanSettlement(settlementAt), anchors, escrowWait, epochBlocks, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS
-        );
+        d = new Domains(LeanSettlement(settlementAt), anchors, escrowWait, epochBlocks);
         coins = new RouteCoins(
             RouteCoins.Config({
                 unb: unb,

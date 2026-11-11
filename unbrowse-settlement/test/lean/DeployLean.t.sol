@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
-import {Domains} from "../../src/lean/Domains.sol";
 import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
@@ -54,22 +53,12 @@ contract DeployLeanHarness is DeployLean {
 }
 
 /// @notice `script/DeployLean.s.sol` run in-test on a fresh local chain: the whole set it deploys passes its own
-///         checks, it runs on a devnet only, the open values have no default, an unplanned transaction from the
-///         deployer can't leave a mis-wired set, the checks bite, and the set it deploys works end to end through
-///         Settlement.
-/// @dev The run reads the open values from the environment, which is the process's and shared by every test running
-///      beside this one. So the runs that leave one unset or zero are made in `setUp`, which runs once before any test
-///      of this contract starts, and the values every other run uses are set last there. No other suite reads them; a
-///      test here must never set them.
+///         checks, it runs on a devnet only, an unplanned transaction from the deployer can't leave a mis-wired set,
+///         the checks bite, and the set it deploys works end to end through Settlement.
 contract DeployLeanTest is LeanClaims {
     // The test tokens, the pool, its two faucets, two approvals and liquidity: eight transactions from a fresh deployer
     // before the set, so Domains lands at its nonce 8 and LeanSettlement at 13.
     uint64 private constant PREFIX = 8;
-    // The open values the tests run with: test fixtures in the devnet's 18-decimal USDC, not protocol values.
-    uint256 private constant OPEN_DEPOSIT = 100e18;
-    uint256 private constant OPEN_WITNESS_FEE = 1e18;
-    uint256 private constant OPEN_MINORITY_LOSS_BPS = 2_500;
-    bytes4 private constant CHEATCODE_ERROR = bytes4(keccak256("CheatcodeError(string)"));
     uint256 private constant FEE = 1e18; // one USDC, the devnet's 18 decimals
     uint256 private constant PRICE = 10 * FEE;
 
@@ -83,43 +72,13 @@ contract DeployLeanTest is LeanClaims {
     address private carol = makeAddr("carol");
     address private stranger = makeAddr("stranger");
 
-    /// @dev What each refused run in `setUp` reverted with: each open value absent (when the shell set none), empty,
-    ///      and zero.
-    bool private shellSetOne;
-    bytes[3] private absent;
-    bytes[3] private empty;
-    bytes[3] private zero;
-
     function setUp() public {
         vm.warp(1_800_000_000);
         vm.roll(1_000_000);
         script = new DeployLeanHarness();
-        for (uint256 i; i < 3; ++i) {
-            (string memory name,) = _open(i);
-            shellSetOne = shellSetOne || vm.envExists(name);
-        }
-        // Absent: each in turn, the ones the run reads before it (it reads them in this order) set.
-        if (!shellSetOne) {
-            for (uint256 i; i < 3; ++i) {
-                absent[i] = _refusal();
-                (string memory name, uint256 value) = _open(i);
-                vm.setEnv(name, vm.toString(value));
-            }
-        }
-        // Empty, then zero: each in turn, the others set.
-        for (uint256 i; i < 3; ++i) {
-            _setOpenValues();
-            (string memory name,) = _open(i);
-            vm.setEnv(name, "");
-            empty[i] = _refusal();
-            vm.setEnv(name, "0");
-            zero[i] = _refusal();
-        }
-        // What every test of this contract runs with.
-        _setOpenValues();
     }
 
-    // ─────────────────────────────────────────────── the chain and the open values
+    // ─────────────────────────────────────────────── the chain
 
     /// The script deploys test tokens with open faucets and a stand-in pool: it runs on a local devnet only, and a run
     /// anywhere else is refused before it sends anything.
@@ -142,33 +101,6 @@ contract DeployLeanTest is LeanClaims {
         assertEq(vm.computeCreateAddress(deployer, 0).code.length, 0, "nothing created");
     }
 
-    /// @notice The open values (R10.11) DOMAIN_DEPOSIT, DOMAIN_WITNESS_FEE and DOMAIN_MINORITY_LOSS_BPS have no
-    ///         default: a run with any of them unset (absent or empty) or zero is refused. The runs are made in
-    ///         `setUp`.
-    function test_the_open_values_have_no_default() public view {
-        for (uint256 i; i < 3; ++i) {
-            (string memory name,) = _open(i);
-            // An absent one can be shown only when the shell running the tests set none of the three.
-            if (!shellSetOne) {
-                assertEq(
-                    _cheatMessage(absent[i]),
-                    string.concat("vm.envUint: environment variable \"", name, "\" not found"),
-                    string.concat(name, " absent")
-                );
-            }
-            assertEq(
-                vm.indexOf(_cheatMessage(empty[i]), string.concat("vm.envUint: failed parsing $", name, " as type")),
-                0,
-                string.concat(name, " empty")
-            );
-        }
-        assertEq(
-            zero[0], abi.encodeWithSelector(Domains.FeesOverDeposit.selector), "a zero deposit covers no witness fee"
-        );
-        assertEq(zero[1], abi.encodeWithSelector(Domains.ZeroAmount.selector), "a zero witness fee");
-        assertEq(zero[2], abi.encodeWithSelector(Domains.ZeroAmount.selector), "a zero minority loss");
-    }
-
     // ─────────────────────────────────────────────── a clean deployment
 
     function test_the_script_deploys_a_set_that_passes_every_check() public {
@@ -188,13 +120,10 @@ contract DeployLeanTest is LeanClaims {
         script.check(l.coins, _inputsOf(l, deployer));
         script.checkLean(l);
 
-        // The devnet's tokens and pool, the open values as set, and the DNSSEC verifier's owner given up.
+        // The devnet's tokens and pool, Domains on Settlement's clock, and the DNSSEC verifier's owner given up.
         assertEq(l.usdc.decimals(), 18);
         assertEq(l.pool.usdc(), address(l.usdc));
         assertEq(l.pool.unb(), address(l.unb));
-        assertEq(l.domains.deposit(), OPEN_DEPOSIT);
-        assertEq(l.domains.witnessFee(), OPEN_WITNESS_FEE);
-        assertEq(l.domains.minorityLossBps(), OPEN_MINORITY_LOSS_BPS);
         assertEq(l.domains.epochBlocks(), l.settlement.epochBlocks());
         assertEq(FixedDNSSEC(l.settlement.dnssec()).owner(), address(0), "no one can change the oracle's algorithms");
 
@@ -417,41 +346,6 @@ contract DeployLeanTest is LeanClaims {
     }
 
     // ─────────────────────────────────────────────── helpers
-
-    /// @dev Open value `i`, in the order the run reads them, and the value the tests run with.
-    function _open(uint256 i) private pure returns (string memory name, uint256 value) {
-        if (i == 0) return ("DOMAIN_DEPOSIT", OPEN_DEPOSIT);
-        if (i == 1) return ("DOMAIN_WITNESS_FEE", OPEN_WITNESS_FEE);
-        return ("DOMAIN_MINORITY_LOSS_BPS", OPEN_MINORITY_LOSS_BPS);
-    }
-
-    function _setOpenValues() private {
-        for (uint256 i; i < 3; ++i) {
-            (string memory name, uint256 value) = _open(i);
-            vm.setEnv(name, vm.toString(value));
-        }
-    }
-
-    /// @dev A run that must be refused, and what it reverted with (empty when it was not refused). A refused run leaves
-    ///      its broadcast open; it is closed here.
-    function _refusal() private returns (bytes memory why) {
-        try script.runFrom(makeAddr("refused")) {
-            return "";
-        } catch (bytes memory e) {
-            why = e;
-        }
-        vm.stopBroadcast();
-    }
-
-    /// @dev The message of a cheatcode's revert, or "" for any other revert.
-    function _cheatMessage(bytes memory why) private pure returns (string memory) {
-        if (why.length < 4 || bytes4(why) != CHEATCODE_ERROR) return "";
-        bytes memory body = new bytes(why.length - 4);
-        for (uint256 i; i < body.length; ++i) {
-            body[i] = why[i + 4];
-        }
-        return abi.decode(body, (string));
-    }
 
     /// @dev Where `who` creates a contract at `nonce`: a fresh deployer's Domains at `PREFIX`, LeanSettlement at
     ///      `PREFIX + 6`.
