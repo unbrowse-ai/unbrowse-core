@@ -70,15 +70,119 @@ def newest_app(places: list) -> Optional[Path]:
     return best
 
 
+def team_of(app: Path) -> Optional[str]:
+    """The Team ID `app` is signed by, once its whole signature checks (`codesign --verify --deep --strict`): `None`
+    for an app unsigned, signed ad hoc, or whose signature doesn't check, and off a Mac. The system's own codesign."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        if subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            return None
+        said = subprocess.run(["/usr/bin/codesign", "-dv", str(app)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True, errors="replace").stderr
+    except OSError:
+        return None
+    m = re.search(r"^TeamIdentifier=(\S+)$", said, re.M)
+    return m.group(1) if m and m.group(1) != "not" else None
+
+
+def pinned_team(file: Optional[Path] = None) -> Optional[str]:
+    """The Apple Team ID the release signed the Mac app with, as this package says: its `app-team` file, written when
+    the release packs it from the signing job's own identity (pack-sdks.sh). `None` for a package with none (a build of
+    one's own, or a release signed ad hoc) or with a value that isn't a Team ID."""
+    try:
+        team = (file or HERE / "app-team").read_text().strip()
+    except (OSError, ValueError):
+        return None
+    return team if re.fullmatch(r"[A-Z0-9]{10}", team) else None
+
+
+def trusted_app(own: Optional[Path], installed: list, pinned: Optional[str], team=team_of) -> Optional[Path]:
+    """The app to run, of the one this package carries (`own`: trusted as the package is) and those installed
+    elsewhere: the newest of `own` and each installed one whose signature checks and is the vendor's team. The
+    vendor's team is the one this package pins, else `own`'s. One that isn't (unsigned, another team's, a signature
+    that doesn't check) never runs in its place, whatever version it says: a folder like ~/Applications is any of this
+    user's programs' to write, and any developer can sign an app called Unbrowse. With neither a pinned team nor a
+    signed app in the package there is no team to hold them to, and none found elsewhere runs."""
+    vendor = pinned or (team(own) if own is not None else None)
+    signed = [] if vendor is None or newest_app(installed) is None else [a for a in installed if team(a) == vendor]
+    return newest_app(([own] if own is not None else []) + signed)
+
+
+def named_app(named: Path, own: Optional[Path], pinned: Optional[str], team=team_of) -> Optional[Path]:
+    """The app `UNBROWSE_APP` names, held to the same rule as one installed elsewhere: it runs when it is the
+    package's own app, or its signature checks and names the vendor's team. An environment variable is inherited by
+    everything started from the shell that set it, so naming an app is not vouching for it."""
+    app = newest_app([named])
+    if app is None:
+        return None
+    if own is not None and app.resolve() == own.resolve():
+        return app
+    vendor = pinned or (team(own) if own is not None else None)
+    return app if vendor is not None and team(app) == vendor else None
+
+
+# The variable that runs an app with its signature unchecked: a build of one's own, which no team signed. Its value
+# must be the app's absolute path, nothing else, and every run says on stderr that signature checks are off, so it
+# can't be on without the owner seeing it.
+UNCHECKED_APP = "UNBROWSE_UNCHECKED_APP"
+
+
+def unchecked_app(env=None) -> Tuple[Optional[Path], str]:
+    """The app `UNBROWSE_UNCHECKED_APP` names, run with no signature check, and what to say about it on every run; or,
+    when the value isn't an app's absolute path, no app and why it was ignored. `(None, "")` when it isn't set."""
+    named = (os.environ if env is None else env).get(UNCHECKED_APP)
+    if not named:
+        return None, ""
+    app = newest_app([Path(named)]) if os.path.isabs(named) else None
+    if app is None:
+        return None, f'unbrowse: {UNCHECKED_APP} is set to "{named}", which isn\'t the absolute path of an Unbrowse app; ignoring it.'
+    return app, (
+        f"unbrowse: WARNING: signature checks are OFF. Running {app} because {UNCHECKED_APP} names it: nothing checked "
+        f"who built or signed it. Unset {UNCHECKED_APP} unless you put it there for a build of your own."
+    )
+
+
+def installed_apps() -> list:
+    """The places an installed Unbrowse app is looked for, beside this package's own."""
+    return [Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"]
+
+
 def app_bundle() -> Optional[Path]:
-    """The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one this package carries and those
-    installed in Applications. `None` when there is none."""
+    """The Unbrowse app, on a Mac: the one `UNBROWSE_UNCHECKED_APP` names, unchecked and said so; else the one
+    `UNBROWSE_APP` names when it holds to the vendor's team (`named_app`), and none if it doesn't; else the one this
+    package carries, or a newer one installed in Applications signed by the vendor's team (`trusted_app`). `None` when
+    there is none."""
+    unchecked = unchecked_app()[0]
+    if unchecked is not None:
+        return unchecked
     env = os.environ.get("UNBROWSE_APP")
     if not env and sys.platform != "darwin":
         return None
+    own = newest_app([HERE / "Unbrowse.app"])
     if env:
-        return newest_app([Path(env)])
-    return newest_app([HERE / "Unbrowse.app", Path("/Applications/Unbrowse.app"), Path.home() / "Applications" / "Unbrowse.app"])
+        return named_app(Path(env), own, pinned_team())
+    return trusted_app(own, installed_apps(), pinned_team())
+
+
+def passed_over() -> str:
+    """Why an app that is there wasn't run, when none is: this package names no team to hold it to, or it isn't that
+    team's. Empty otherwise."""
+    if app_bundle() is not None:
+        return ""
+    env = os.environ.get("UNBROWSE_APP")
+    if not env and sys.platform != "darwin":
+        return ""
+    found = newest_app([Path(env)]) if env else newest_app(installed_apps())
+    if found is None:
+        return ""
+    why = ("this package names no signing team to check it against" if pinned_team() is None
+           else "it isn't signed by the team this package names")
+    return (
+        f" {found} is there, but {why}, so it isn't run. For a build of your own that no team signed, "
+        f"{UNCHECKED_APP}=<its absolute path> runs it with signature checks off, and says so on every run."
+    )
 
 
 def bin_dir() -> Optional[Path]:
@@ -153,7 +257,7 @@ def open_app() -> int:
     d = bin_dir()
     window = d / exe("unbrowse-window") if d else None
     if window is None or not window.exists():
-        print(f"unbrowse: there's no Unbrowse app here. {missing('The window')}", file=sys.stderr)
+        print(f"unbrowse: there's no Unbrowse app here.{passed_over()} {missing('The window')}", file=sys.stderr)
         return 1
     make_runnable(d, (*PROGRAMS, "unbrowse-window"))
     # On its own: the window outlives this command, as an app opened from a launcher would.
@@ -177,13 +281,16 @@ def run(program: str, args: List[str]) -> int:
             return subprocess.call([path, *args])
         os.execv(path, [path, *args])
     except OSError as e:
-        print(f"unbrowse: can't run {program} ({e.strerror}). {missing(program)}", file=sys.stderr)
+        print(f"unbrowse: can't run {program} ({e.strerror}).{passed_over()} {missing(program)}", file=sys.stderr)
         return 127
     return 0  # not reached: execv replaced this process
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    unchecked = unchecked_app()[1]
+    if unchecked:
+        print(unchecked, file=sys.stderr)
     if not args or args[0] in ("help", "--help", "-h"):
         print(USAGE)
         return 0
