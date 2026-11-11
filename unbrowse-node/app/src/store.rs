@@ -624,6 +624,70 @@ impl Route {
         r
     }
 
+    /// The route as an agent's call runs it, or why an agent can't run it. On top of [`Route::usable_by_an_agent`]:
+    /// - a fixed value equal to what the owner's session gave for an input, at the very place (`Loc`) another step
+    ///   takes that input, is that input there too: the graph says which it is, so the agent's value goes there;
+    /// - the page the route was learned on (the root a heal walks again) keeps none of it: its query and fragment go,
+    ///   and its path too if that still carries it;
+    /// - and then, if what the call would send (each step's address, body and fixed values, with where each was seen,
+    ///   and the page a signing bridge boots) still carries a value the owner's session gave, read as the sharing
+    ///   boundary reads it (`recipe::still_carries`), the call is refused by the place it sits.
+    pub fn callable_by_an_agent(&self) -> Result<Route, String> {
+        let mut r = self.usable_by_an_agent();
+        let own = self.owners_own();
+        if own.is_empty() {
+            return Ok(r);
+        }
+        use unbrowse_learn::slots::Loc;
+        let taken: Vec<(Loc, String)> = r
+            .graph
+            .steps
+            .iter()
+            .flat_map(|s| &s.fields)
+            .filter_map(|f| match &f.class {
+                Class::Input { name, .. } if own.iter().any(|(n, _)| n == name) => Some((f.loc.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        for step in r.graph.steps.iter_mut() {
+            for f in step.fields.iter_mut() {
+                let fixed = match &f.class {
+                    Class::Constant { value, .. } | Class::Unconfirmed { value } => value.clone(),
+                    _ => continue,
+                };
+                let Some((_, name)) = taken.iter().find(|(loc, name)| *loc == f.loc && own.iter().any(|(n, v)| n == name && *v == fixed)) else { continue };
+                f.class = Class::Input { name: name.clone(), secret: false, default: None, optional: false };
+                // Out of the step's own address and body too, as the sharing boundary takes a value out (`promote`).
+                crate::recipe::promote(&mut step.url, &mut step.body, &f.loc, &fixed);
+            }
+        }
+        let carries = |text: &str| own.iter().find(|(_, v)| crate::recipe::still_carries(text, v)).map(|(n, _)| n.clone());
+        if carries(&r.root).is_some() {
+            let bare = r.root.split(['?', '#']).next().unwrap_or_default().to_string();
+            r.root = if carries(&bare).is_some() { url::Url::parse(&bare).map(|u| u.origin().ascii_serialization()).unwrap_or_default() } else { bare };
+        }
+        let refused = |at: String| format!("this route was taught by the owner's own browsing and still carries what they typed at {at}: walk the page again as the agent (unbrowse_do with the page's url, or unbrowse_browse)");
+        for (n, step) in r.graph.steps.iter().enumerate() {
+            for f in &step.fields {
+                let text = serde_json::to_string(&f.class).unwrap_or_default();
+                if carries(&text).is_some() {
+                    return Err(refused(format!("step {} {}", n + 1, f.loc)));
+                }
+            }
+            let mut sent = serde_json::to_value(step).unwrap_or_default();
+            if let Some(m) = sent.as_object_mut() {
+                m.remove("response_shape");
+            }
+            if carries(&sent.to_string()).is_some() {
+                return Err(refused(format!("step {}", n + 1)));
+            }
+        }
+        if r.graph.page.as_deref().is_some_and(|p| carries(p).is_some()) {
+            return Err(refused("the page the route boots".into()));
+        }
+        Ok(r)
+    }
+
     /// The route as an agent is shown it ([`Route::usable_by_an_agent`], and more): on a route the owner's own session
     /// gave a value to, what the page made from that value can't be found by its text, so no address of it is shown
     /// whole. Each step's address keeps its scheme, host and path, with no query, and a fixed path piece only where the

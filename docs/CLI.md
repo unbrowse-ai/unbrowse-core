@@ -351,7 +351,11 @@ segment the walk didn't read from served bytes reads `{fixed}`, a fixed or deriv
 any whole occurrence left anywhere in the answer reads `{name}` (`store::Route::shown_to_an_agent`,
 `api::said_to_an_agent`). An agent's call doesn't use the owner's kept value either: it runs the route with those
 defaults cleared (`Route::usable_by_an_agent`), so an input it leaves out is refused by name ("the route needs a value
-for q"), and what its call says back, answer or error, crosses the same masking, since a fixed part of an address the
+for q"), and a route that still carries such a value anywhere else the call would send it (a fixed path piece, a header,
+a body field, a fixed value's source address) is refused before anything is sent, naming the place: "this route was
+taught by the owner's own browsing and still carries what they typed at step 1 path[1]: walk the page again as the
+agent" (`Route::callable_by_an_agent`, read by the sharing boundary's `recipe::still_carries`). A fixed value at the
+very place another step takes the input is the agent's there. What its call says back, answer or error, crosses the same masking, since a fixed part of an address the
 call still sends may hold the owner's value: such a value the site says back reads `{name}` unless the agent sent it
 itself (`api::said_to_an_agent_who_sent`). The owner's own calls are unchanged. A value an agent named for a walk (`keep_as`) is its own word and is
 shown as a default, to any agent key the owner has made: the route doesn't record which key named it.
