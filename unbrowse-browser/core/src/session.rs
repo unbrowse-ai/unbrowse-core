@@ -52,6 +52,9 @@ pub struct MintedSession {
 pub struct CookieFacts {
     pub path: String,
     pub http_only: bool,
+    /// When it runs out, in Unix seconds; None for a cookie that lives as long as its session.
+    #[serde(default)]
+    pub expires: Option<f64>,
 }
 
 impl MintedSession {
@@ -62,10 +65,20 @@ impl MintedSession {
 
     /// Merge another session's values over this one.
     pub fn absorb(&mut self, other: MintedSession) {
+        // Each cookie comes with its own line's reach and facts, or none: a value never keeps what an older value of the
+        // name had.
+        for name in other.cookies.keys() {
+            match other.domains.get(name) {
+                Some(d) => self.domains.insert(name.clone(), d.clone()),
+                None => self.domains.remove(name),
+            };
+            match other.facts.get(name) {
+                Some(f) => self.facts.insert(name.clone(), f.clone()),
+                None => self.facts.remove(name),
+            };
+        }
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
-        self.domains.extend(other.domains);
-        self.facts.extend(other.facts);
         self.local_storage.extend(other.local_storage);
         self.session_storage.extend(other.session_storage);
     }

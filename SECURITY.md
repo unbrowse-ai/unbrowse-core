@@ -242,9 +242,16 @@ owner's own account.
   line that set it or the walk's browser. A cookie the jar held before paths were kept has none recorded, and goes as
   a root-path cookie: to every path of its host, as a browser sends a cookie set with `Path=/`. One the site meant for
   a single path (`/admin`) can then reach the host's other paths until the next walk or answer records its path. Its
-  HttpOnly is never assumed the same way: unknown is hidden from a page's script. The jar holds one entry per name,
-  so two cookies of one name (two paths, two domains) keep one value with the tighter of their facts
-  (`mint::tighter`); which value is kept is the browser's or the site's order, not the node's choice.
+  HttpOnly is never assumed the same way: unknown is hidden from a page's script.
+- **One cookie per name.** A browser can hold several cookies of one name with different paths or domains and sends
+  each only where its own line said. The node's jar holds one per name, and keeps it whole: one line's value with
+  that same line's domain (or its host alone), path and life, never a mix of two lines (`mint::keep_line`). Of two
+  cookies of one name it keeps the narrower (the host alone before any domain, a longer domain before a shorter one,
+  a longer path before a shorter one), and on a tie (two disjoint paths of one length) the one it already held;
+  HttpOnly is never loosened by the choice. Every writer keeps to this: an answer's cookies, a walk's capture and its
+  browser's cookies, a heal, an import, a door's earned cookies. So a value is never sent where its own line didn't
+  send it. The cost: an address only the other cookie's line covers gets no cookie of that name from the node, where
+  a browser would send it that other cookie, and a call there may fail as one with no session would.
 
 ### References
 

@@ -3745,7 +3745,8 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
     let old: std::collections::BTreeMap<String, String> = store::read_json(&jar_path, &unbrowse_files::JAR);
     let stays = walk_cant_see(host, &old);
     let answer = crate::browse::cookies_answer(site);
-    let held = unbrowse_learn::mint::cookies_of(&answer);
+    // One cookie per name, each with its own line's reach and facts (`mint::browser_lines`).
+    let held = unbrowse_learn::mint::held_for(&answer, host);
     let before: HashMap<String, String> = old.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     let jar = unbrowse_learn::mint::jar_with(old, &held, host, &stays);
     if !jar.is_empty() {
@@ -3756,7 +3757,7 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
         // would — down the site, while a cookie set for the one host stays the jar's word alone. A browser holding
         // nothing changes neither, as `jar_with` has it.
         if !held.is_empty() {
-            let scope = unbrowse_learn::mint::scopes_of(&held, host);
+            let scope = unbrowse_learn::mint::scopes_of(&answer, host);
             let _ = store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope);
         }
     }
