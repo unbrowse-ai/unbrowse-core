@@ -10,7 +10,8 @@
  *
  * Chain side: one coin per key (`coin.per-entry`), launched by its credited lister's own buy or by a bounty's
  * approval (`coin.launch`, `coin.bounty-launch`), traded on a constant-product curve against UNB with virtual reserves
- * and a snipe tax (`coin.curve`, `coin.snipe-tax`), graduated into a locked UNB pool (`coin.graduate`), never expiring
+ * and a snipe tax (`coin.curve`, `coin.snipe-tax`), the curve being the coin's permanent market (no graduation since
+ * 11 Nov 2026; `coins_graduation` keeps the locked UNB pool of `coin.graduate` as a comparison), never expiring
  * (`coin.no-expiry`), staked with an unstake delay (`coin.stake`), earning USDC from paid calls once checked
  * (`coin.check`, `coin.split`, `coin.claims`). Client side: security as the rank, as Lewis set it on 9 Nov 2026
  * (`rank.counted-stake`; identity weight from paid records and ERC-8004 reputation, collateralised stake, and the
@@ -24,12 +25,15 @@
  * rank; sniping; leaving ahead of a break it knows of; equivocating; seeding without holding.
  *
  * Four switches compare the open choices Lewis named (README, "Switches"):
- *   GRADUATION       on: `coin.graduate` as chosen. off: the fork's §102 item 1, the curve is the permanent market,
- *                    no held-back supply, no pool (Lewis, 6 Nov: "what if we remove graduations ... simulate it").
+ *   GRADUATION       off: the design since 11 Nov 2026, the fork's §102 item 1: the curve is the permanent market, no
+ *                    held-back supply, no pool ("okay drop it then if comparison holds"). on: `coin.graduate`, only in
+ *                    `coins_graduation`, the comparison.
  *   KEY_BY_ROUTE     off: a coin per content identifier (`coin.per-entry`). on: a coin per route hash H(d‖m‖u‖σ)
  *                    shared by every entry of that route (`open.coin-key`; Lewis, 8 Nov: "it should be the hash that the
  *                    curve is for").
  *   DEV_BUY_DEFAULT  on: listing launches the coin with a buy of 1% of the lister's UNB (`open.coin-dev-buy-default`).
+ *                    Since 11 Nov 2026 this is the node's default (`decide.dev-buy-default-on`), a client default the
+ *                    lister can turn off, so `coins_current` keeps it off and `coins_dev_buy` models it on.
  *   FRAUD_PROOFS     on: a proof of equivocation ends the listing (`open.coin-fraud`). off: `fraud.none`.
  *
  * Units (all integers, the contracts' own rounding):
@@ -2588,71 +2592,74 @@ module coins_graduation {
 
 /// `open.coin-key`: a coin per route hash, shared by every entry for the route.
 module coins_route_key {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = true, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
-/// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB.
+/// `open.coin-dev-buy-default`: listing launches the coin with 1% of the lister's UNB. Since 11 Nov 2026 the node does
+/// this by default (`decide.dev-buy-default-on`); it is a client default, so this module is the design's default listing
+/// and `coins_current` the listing with it turned off.
 module coins_dev_buy {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = true, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// `open.coin-fraud`: a proof of equivocation ends the listing.
 module coins_fraud_proofs {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// PROPOSAL (Lewis, 9 Nov 2026): the bounty is the dev buy.
 module coins_bounty_dev_buy {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = true, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// A small network (ten other entries and wallets) and none at all.
 module coins_small_net {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_alone {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 0, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The release candidate before the three decisions above: the 9 Nov split, the opt-in, the fixed unstake delay and
-/// stake age, the 72-hour price average. The first 21 scenario tests are stated for it.
+/// stake age, the 72-hour price average, with no graduation like every module but `coins_graduation`. The first 21
+/// scenario tests are stated for it.
 module coins_before {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_before_small {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = false, BOUNTY_LIMIT = false, CHOSEN_EXIT = false, RANK_WINDOW = 4320, FETCH_STAKES = false, NO_WEIGHT = false, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The current design with the identity weight of 9 Nov still on (w/(w + m) on each share), in a network of 1,000 and
 /// of 10. Lewis dropped the weight on 10 Nov 2026.
 module coins_weighted {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 module coins_weighted_small {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 10, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = false, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 /// The second round alone: a fetch buys coins the payer holds unstaked.
 module coins_fetch_unstaked {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = false, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
 /// The design before FETCH_PAYS: the whole contributor share buys the coin and no USDC goes to stakers.
 module coins_all_buy {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = false, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
@@ -2663,26 +2670,26 @@ module coins_all_buy {
 /// B: a lister locks a bond of 100 UNB units (a third of L's UNB) at listing; a proof of equivocation slashes it, half
 /// to the prover.
 module coins_lister_bond {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 100, SLASH = "bond", SLASH_ON_REPORTS = false).*
 }
 /// C: a proof of equivocation slashes half of every staked and unstaking coin of the entry, half of that to the prover.
 module coins_stake_slash {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "stake", SLASH_ON_REPORTS = false).*
 }
 /// B with failure reports as a fault: what slashing for a broken route (rather than a proof) needs, since the chain
 /// can't check that a call failed.
 module coins_bond_on_reports {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 100, SLASH = "bond", SLASH_ON_REPORTS = true).*
 }
 /// C with failure reports as a fault.
 module coins_stake_slash_on_reports {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = true,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440,
     FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "stake", SLASH_ON_REPORTS = true).*
 }

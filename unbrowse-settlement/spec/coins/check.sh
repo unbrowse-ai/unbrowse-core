@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Runs every result the spec's README reports, with fixed seeds, and prints one line each:
-#   1. the invariants every switch holds (all_invariants), over a large sample, on each of the six modules;
+#   1. the invariants every switch holds (all_invariants), over a large sample, on ten modules. Every module but
+#      coins_graduation (the with-graduation comparison) runs without graduation since 11 Nov 2026, so each varies one
+#      thing from the design;
 #   2. each invariant under each switch, expected to hold or to fail as the README's table says. A failure is a
 #      finding about the §101 rules, recorded here as expected; it is never fixed by changing a rule;
 #   3. the reachability witnesses: each is violated, so the paths the invariants guard are reached;
 #   4. the scenario tests: fixed sequences for a broken route, one big holder, a stayer, a price pump, a paid record
 #      against the median, the concentration bonus, a lister launching ahead of a bounty opted in or out, an open
 #      bounty holding the launch, and the fixes of 10 Nov 2026: a keeper's bounty on a mature route, wash calls against
-#      a rival and against a bounty, dust records, locked launch coins and a weightless stake;
+#      a rival and against a bounty, dust records, locked launch coins and a weightless stake. The 21 `n_` scenarios run
+#      on six modules, coins_dev_buy among them: the node lists with a first buy by default (11 Nov 2026,
+#      `decide.dev-buy-default-on`), a client default that coins_dev_buy models;
 #   5. bond, slashing and griefing (11 Nov 2026): A (coins_current) against a lister's bond (B), a stake slash (C), and
 #      each with failure reports as a fault (B', C'): all_invariants on the four, the six griefing invariants on all
 #      five, and the 12 `g_` scenarios on all five.
@@ -132,7 +136,7 @@ tests() { # main match count
   printf '%-20s %-56s %-16s %4ss%s\n' "$1" "quint test ($3 scenarios)" "${passing:-0} passing" "$(( $(date +%s) - t0 ))" "$mark"
 }
 for m in coins_before coins_before_small; do tests "$m" "$TESTS" 21; done
-for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy; do tests "$m" '^n_' 21; done
+for m in coins_current coins_small_net coins_weighted coins_bounty_dev_buy coins_all_buy coins_dev_buy; do tests "$m" '^n_' 21; done
 
 echo "== 5. bond, slashing and griefing (11 Nov 2026)"
 # A = coins_current (no bond, no slashing), B = coins_lister_bond, C = coins_stake_slash, B' = coins_bond_on_reports,
