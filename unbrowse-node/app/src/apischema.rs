@@ -310,8 +310,8 @@ pub fn types() -> Map<String, Value> {
         ("CoinLot", all(json!({ "delay": int(), "earning": num(), "pending": num(), "unstaking": num(), "ready_at": int() }))),
         (
             "Holding",
-            all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "sold out", "graduated", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
-                "owed_usdc": num(), "owed_unb": num(), "owed_coins": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num() })),
+            all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
+                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num() })),
         ),
         ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int() }))),
         (
@@ -357,7 +357,7 @@ pub fn types() -> Map<String, Value> {
         ("EarningsLine", all(json!({ "earned": num(), "claimed": num(), "to_claim": num() }))),
         (
             "Earnings",
-            all(json!({ "staking": r("EarningsLine"), "contributor": r("EarningsLine"), "pool_fees_unb": num(), "pool_fees_coins": num(), "routes_paid": num(), "to_claim": num() })),
+            all(json!({ "staking": r("EarningsLine"), "contributor": r("EarningsLine"), "routes_paid": num(), "to_claim": num() })),
         ),
         (
             "WalletGrant",
@@ -400,8 +400,7 @@ pub fn types() -> Map<String, Value> {
         ),
         (
             "Coins",
-            all(json!({ "route_coins": s(), "route_coin_implementation": s(), "coin_stakes": s(), "coin_fetch": s(), "coin_bounties": s(), "coin_graduation": s(),
-                "coin_init_guard_hook": s(), "pool_manager": s(), "hook_salt": s() })),
+            all(json!({ "route_coins": s(), "route_coin_implementation": s(), "coin_stakes": s(), "coin_fetch": s(), "coin_bounties": s() })),
         ),
         ("ChainStatus", all(json!({ "up": yes(), "error": s_null(), "rpc": s(), "network": s(), "deployment": or_null(r("Deployment")), "settlement_missing": yes(), "payments": s(), "second_rpc": s(), "held_back": s_null() }))),
         (

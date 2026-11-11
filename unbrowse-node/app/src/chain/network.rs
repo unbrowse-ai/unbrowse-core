@@ -38,8 +38,7 @@ pub struct NetworkFile {
 /// The network's own USDC, UNB and UNB/USDC pool, when they exist: `chain deploy` builds Settlement on them instead of
 /// deploying the test ones. Each left `null` is deployed as the stand-in. A pool fixes the pair it trades, so a token
 /// left out is read from a named pool, and one named must be the pool's. `fee_recipient` is who the curves' trade fee
-/// accrues to (`fee_recipient_of`), and `pool_manager` the chain's own Uniswap v4 PoolManager graduated coins' pools live
-/// in (`arc.v4-poolmanager`); both are named on the operator's machine, never in a shipped file.
+/// accrues to (`fee_recipient_of`), named on the operator's machine, never in a shipped file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Existing {
     #[serde(default)]
@@ -51,8 +50,6 @@ pub struct Existing {
     /// A shipped file leaves it out, and only a deploy reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_recipient: Option<Address>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool_manager: Option<Address>,
 }
 
 /// The owner's own copy of a network's file, read over the one the build ships.
@@ -81,7 +78,6 @@ pub(super) fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(
         ("unb", &mut f.existing.unb),
         ("pool", &mut f.existing.pool),
         ("fee_recipient", &mut f.existing.fee_recipient),
-        ("pool_manager", &mut f.existing.pool_manager),
     ] {
         let name = existing_var(net, what);
         if let Some(v) = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {

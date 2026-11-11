@@ -457,9 +457,7 @@ impl Deployment {
 
 /// The route-coin contracts of a deployment, as `script/DeployCoins.s.sol` prints them (`unbrowse-settlement/script/
 /// README-coins.md`): the factory and curves (`RouteCoins`) with the implementation every coin is a clone of, the
-/// stakes, the fetch Settlement pays the route share to, the bounties, and graduation with its hook and the v4
-/// PoolManager it seeds pools in. `coin_graduation`, its hook and the PoolManager are zero on a deployment whose curves
-/// hold nothing back for graduation (a devnet with no PoolManager: `deploy::devnet_curve_share`).
+/// stakes, the fetch Settlement pays the route share to, and the bounties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coins {
     #[serde(default)]
@@ -472,14 +470,6 @@ pub struct Coins {
     pub coin_fetch: Address,
     #[serde(default)]
     pub coin_bounties: Address,
-    #[serde(default)]
-    pub coin_graduation: Address,
-    #[serde(default)]
-    pub coin_init_guard_hook: Address,
-    #[serde(default)]
-    pub pool_manager: Address,
-    #[serde(default)]
-    pub hook_salt: FixedBytes<32>,
     /// What the deploy script prints beside the addresses: the chain and the head it ran against. Read and kept, never
     /// trusted: the deployment's own `chain_id` and `block` are the ones the node holds it to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,11 +482,6 @@ impl Coins {
     /// Whether every coin contract a node trades, stakes and posts through is named.
     pub fn named(&self) -> bool {
         [self.route_coins, self.route_coin_implementation, self.coin_stakes, self.coin_fetch, self.coin_bounties].iter().all(|a| *a != Address::ZERO)
-    }
-
-    /// Whether the deployment graduates coins into a v4 pool.
-    pub fn graduates(&self) -> bool {
-        self.coin_graduation != Address::ZERO
     }
 }
 
@@ -515,11 +500,9 @@ fn code_hash() -> String {
         &CoinStakes::BYTECODE,
         &CoinFetch::BYTECODE,
         &CoinBounties::BYTECODE,
-        &CoinGraduation::BYTECODE,
     ] {
         all.extend_from_slice(code);
     }
-    all.extend_from_slice(coins::hook_creation_code());
     format!("{:#x}", keccak256(&all))
 }
 
@@ -830,13 +813,12 @@ impl Chain {
                 return Ok(d);
             }
         }
-        let manager = devnet_manager(|k| std::env::var(k).ok())?;
         // A new Anvil is at block 0, in epoch 0, which the contracts read as "never" in places: a chain they run on is
         // always past its first epoch (Arc is hundreds in), so a devnet starts past it too.
         if probe.get_block_number().await.map_err(|e| e.to_string())? < DEVNET_EPOCH_BLOCKS {
             mine_epochs(&probe, DEVNET_EPOCH_BLOCKS, 1).await?;
         }
-        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, manager, Progress::default(), &|_: &Progress| Ok(())).await?;
+        let d = deploy_as(deployer()?, DEPLOY_GAS, &Existing::default(), None, devnet_usdc_decimals()?, None, escrow_wait(None)?, DEVNET_EPOCH_BLOCKS, &DEVNET_OPEN, Progress::default(), &|_: &Progress| Ok(())).await?;
         own_folder(&d, true)?;
         set_line_decimals(d.usdc_decimals);
         *self.deployment.locked() = Some(d.clone());
@@ -913,7 +895,7 @@ pub use amounts::*;
 pub use deploy::*;
 pub use gas::*;
 pub use wallet::*;
-pub use coins::{CoinBounties, CoinFetch, CoinGraduation, CoinStakes, RouteCoins};
+pub use coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins};
 pub use claims::*;
 pub use listing::*;
 pub use grants::*;

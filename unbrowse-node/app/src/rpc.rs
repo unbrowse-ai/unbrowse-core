@@ -779,7 +779,9 @@ pub async fn read_witnessed<P: Provider>(p: &P, to: Address, data: alloy::primit
 }
 
 /// `read_witnessed` for a typed call: every durable record the node clears, prunes or finalizes on a reading of the
-/// chain takes it from here or from a `Head` of its operation (R5-CHAIN-1, R6-CHAIN-2, R7-CHAIN-2, R9-CHAIN-1).
+/// chain takes it from here or from a `Head` of its operation (R5-CHAIN-1, R6-CHAIN-2, R7-CHAIN-2, R9-CHAIN-1). Its
+/// callers went with the fraud court's cases; it is kept, with its tests, for the next record that needs it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn call_witnessed<P: Provider, C: alloy::sol_types::SolCall>(p: &P, to: Address, call: &C) -> Result<Option<C::Return>, String> {
     let Some(got) = read_witnessed(p, to, call.abi_encode().into()).await? else { return Ok(None) };
     C::abi_decode_returns(&got).map(Some).map_err(|e| e.to_string())

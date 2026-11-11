@@ -1898,7 +1898,6 @@ fn earnings_cli() -> i32 {
             row("from staking", &v["staking"]);
             row("as contributor", &v["contributor"]);
             let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
-            println!("pool fees to your stake: {:.6} UNB and {:.6} coins", n("pool_fees_unb"), n("pool_fees_coins"));
             println!("your entries' lines sent {} USDC to their coins, which pays whoever stakes them", money::usdc(n("routes_paid")));
             println!("in all: ${} to take to your account (collect_earnings, or the Money screen's Cash out)", money::usdc(n("to_claim")));
             0
@@ -3012,7 +3011,6 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
             }
             other => return Err(format!("`chain deploy` doesn't take {other}")),
         }
-        i += 2;
     }
     let open = chain::OpenValues {};
     open.units()?;
@@ -4254,7 +4252,6 @@ mod tests {
             ("network kept on", network_cli(&args(&["kept", "on"]))),
             ("passkey on", passkey_cli(&args(&["on"]))),
             ("update channel canary", update_cli(&args(&["channel", "canary"]))),
-            ("auto-stake 500", auto_stake_cli(&args(&["500"]))),
             ("chain <another>", chain_cli(&args(&[other_chain]))),
         ];
         for (cmd, code) in refused {

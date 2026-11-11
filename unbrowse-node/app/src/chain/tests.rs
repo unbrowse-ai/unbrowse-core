@@ -107,7 +107,7 @@ fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
     let arcs = Existing { usdc: Some(net.usdc), ..Default::default() };
     let e = mainnet_guard(net, &arcs, None, None).unwrap_err();
     assert!(e.contains("never deploys its own UNB or pool") && e.contains("UNBROWSE_ARC_MAINNET_POOL"), "{e}");
-    let named = Existing { pool: Some(Address::repeat_byte(7)), fee_recipient: Some(Address::repeat_byte(8)), pool_manager: Some(Address::repeat_byte(9)), ..arcs.clone() };
+    let named = Existing { pool: Some(Address::repeat_byte(7)), fee_recipient: Some(Address::repeat_byte(8)), ..arcs.clone() };
     assert!(mainnet_guard(net, &named, None, None).is_ok(), "the pool named on the operator's machine");
     assert!(mainnet_guard(net, &named, None, Some(PoolSeed { usdc: 1.0, unb: 1.0 })).unwrap_err().contains("never seeds a pool"));
     assert!(mainnet_guard(net, &Existing { usdc: None, ..named.clone() }, None, None).unwrap_err().contains("Arc's own"), "never a test USDC");
@@ -115,18 +115,15 @@ fn a_mainnet_deploy_builds_only_on_the_existing_unb_and_pool() {
 }
 
 /// RouteCoins can't change who its curves' trade fee accrues to, so on mainnet a node's online key doesn't get it by
-/// default (issue #186's rule, now for the fee recipient), and graduated pools live in Arc's own PoolManager, named on
-/// the operator's machine. Anywhere else the deployer still takes the fee, and an address named takes it everywhere.
+/// default (issue #186's rule, now for the fee recipient). Anywhere else the deployer still takes the fee, and an address named takes it everywhere.
 #[test]
-fn a_mainnet_deploy_never_assumes_the_fee_recipient_or_the_pool_manager() {
+fn a_mainnet_deploy_never_assumes_the_fee_recipient() {
     let net = &arc::ARC_MAINNET;
-    let pool = Existing { usdc: Some(net.usdc), pool: Some(Address::repeat_byte(7)), pool_manager: Some(Address::repeat_byte(6)), ..Default::default() };
+    let pool = Existing { usdc: Some(net.usdc), pool: Some(Address::repeat_byte(7)), ..Default::default() };
     let e = mainnet_guard(net, &pool, None, None).unwrap_err();
     assert!(e.contains("trade fee") && e.contains("UNBROWSE_ARC_MAINNET_FEE_RECIPIENT"), "{e}");
     let multisig = Address::repeat_byte(8);
     assert!(mainnet_guard(net, &Existing { fee_recipient: Some(multisig), ..pool.clone() }, None, None).is_ok());
-    let e = mainnet_guard(net, &Existing { fee_recipient: Some(multisig), pool_manager: None, ..pool.clone() }, None, None).unwrap_err();
-    assert!(e.contains("PoolManager") && e.contains("UNBROWSE_ARC_MAINNET_POOL_MANAGER"), "{e}");
 
     let deployer = Address::repeat_byte(9);
     assert_eq!(fee_recipient_of(&Existing::default(), deployer).unwrap(), deployer, "a testnet or devnet deploy");
@@ -134,15 +131,14 @@ fn a_mainnet_deploy_never_assumes_the_fee_recipient_or_the_pool_manager() {
     assert!(fee_recipient_of(&Existing { fee_recipient: Some(Address::ZERO), ..Default::default() }, deployer).unwrap_err().contains("zero address"));
 
     let shipped: NetworkFile = serde_json::from_str(net.file).unwrap();
-    assert_eq!((shipped.existing.fee_recipient, shipped.existing.pool_manager), (None, None), "the shipped file names neither");
+    assert_eq!(shipped.existing.fee_recipient, None, "the shipped file names none");
     let read = named_by_env(shipped, net, |k| match k {
         "UNBROWSE_ARC_MAINNET_FEE_RECIPIENT" => Some(format!("{multisig:#x}")),
-        "UNBROWSE_ARC_MAINNET_POOL_MANAGER" => Some(format!("{:#x}", Address::repeat_byte(6))),
         _ => None,
     })
     .unwrap();
-    assert_eq!((read.existing.fee_recipient, read.existing.pool_manager), (Some(multisig), Some(Address::repeat_byte(6))));
-    assert!(serde_json::to_string(&Existing::default()).is_ok_and(|j| !j.contains("fee_recipient") && !j.contains("pool_manager")), "a file that names none stays as it was");
+    assert_eq!(read.existing.fee_recipient, Some(multisig));
+    assert!(serde_json::to_string(&Existing::default()).is_ok_and(|j| !j.contains("fee_recipient")), "a file that names none stays as it was");
 }
 
 /// A rerun of a deploy that stopped partway keeps the set it made (the domain proofs and the coin contracts, each naming
@@ -172,22 +168,8 @@ fn each_contract_of_the_set_goes_only_at_its_nonce() {
     let e = key_is_quiet(me, 9, 10).unwrap_err();
     assert!(e.contains("1 write still pending"), "{e}");
     assert!(key_is_quiet(me, 9, 12).unwrap_err().contains("3 writes still pending"));
-    // The set's six and Settlement after them, as `script/DeployLean.s.sol` makes them.
-    assert_eq!(SET, ["the domain proofs", "RouteCoins", "CoinStakes", "CoinFetch", "CoinBounties", "CoinGraduation"]);
-}
-
-/// A devnet's deploy finds its PoolManager from the developer's variables: an address, or a v4-core build to deploy;
-/// with neither its curves hold nothing back and never graduate. The node carries no PoolManager of its own.
-#[test]
-fn a_devnet_graduates_only_with_a_pool_manager_it_is_shown() {
-    assert_eq!(devnet_manager(|_| None).unwrap(), Manager::None);
-    let at = Address::repeat_byte(0x4d);
-    assert_eq!(devnet_manager(|k| (k == "UNBROWSE_DEVNET_POOL_MANAGER").then(|| format!("{at:#x}"))).unwrap(), Manager::At(at));
-    assert!(devnet_manager(|k| (k == "UNBROWSE_DEVNET_POOL_MANAGER").then(|| "nope".into())).unwrap_err().contains("isn't an address"));
-    let built = devnet_manager(|k| (k == "UNBROWSE_DEVNET_V4_ARTIFACT").then(|| "/x/PoolManager.json".into())).unwrap();
-    assert_eq!(built, Manager::Artifact(PathBuf::from("/x/PoolManager.json")));
-    assert_eq!(devnet_curve_share(true), coins::ROUTE_COIN.curve_share_bps, "the protocol's share where coins graduate");
-    assert_eq!(devnet_curve_share(false), 10_000, "all of it where nothing can take a sold-out curve");
+    // The set's five and Settlement after them, as `script/DeployLean.s.sol` makes them.
+    assert_eq!(SET, ["the domain proofs", "RouteCoins", "CoinStakes", "CoinFetch", "CoinBounties"]);
 }
 
 /// A deployed RouteCoins accrues its curves' trade fee to the address its network names, not the key that deployed it,
@@ -258,9 +240,7 @@ async fn a_deploy_run_again_uses_what_the_last_run_made() {
     // A first run that stopped once it had made its test UNB.
     let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
     let unb = *UNB::deploy(&p).await.unwrap().address();
-    // The PoolManager a loopback deploy takes from the developer's variables, as `deploy_shared` reads them.
-    let manager = devnet_manager(|k| std::env::var(k).ok()).unwrap();
-    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), epoch_blocks(net, file.epoch_blocks).unwrap(), &DEVNET_OPEN, &manager);
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), epoch_blocks(net, file.epoch_blocks).unwrap(), &DEVNET_OPEN);
     let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
     let at = deploying_path(net);
     let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
@@ -331,7 +311,7 @@ fn a_v4_pool_is_named_by_all_its_variables_or_none() {
         assert_eq!((k.currency0, k.currency1), (lo, hi));
     }
 
-    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None, fee_recipient: Some(Address::repeat_byte(8)), pool_manager: Some(Address::repeat_byte(9)) };
+    let arcs = Existing { usdc: Some(net.usdc), unb: Some(lo), pool: None, fee_recipient: Some(Address::repeat_byte(8)) };
     assert!(mainnet_guard(net, &arcs, Some(&v), None).is_ok(), "the v4 key stands for the pool");
     assert_eq!(v4_guard(net, &arcs, &v, None).unwrap(), (net.usdc, lo));
     assert!(v4_guard(net, &Existing { unb: None, ..arcs.clone() }, &v, None).unwrap_err().contains("UNBROWSE_ARC_MAINNET_UNB"));
@@ -466,12 +446,10 @@ async fn a_live_chain_refuses_what_only_a_devnet_does() {
 }
 
 /// A live network is judged by what runs on it, not by what its file records. A real deployment passes whatever its
-/// file says of its code; one byte of any contract it is made of (the coin set, the clone implementation and the
-/// graduation hook included), right code behind the wrong link, or a file naming other coin contracts, is refused; and a
+/// file says of its code; one byte of any contract it is made of (the coin set and the clone implementation
+/// included), right code behind the wrong link, or a file naming other coin contracts, is refused; and a
 /// coin is traded only once it is its entry's clone of the verified implementation.
-/// `UNBROWSE_DEVNET_V4_ARTIFACT=<unbrowse-settlement>/out/v4/PoolManager.sol/PoolManager.json cargo test -p
-/// unbrowse-node-app live_network_is_judged -- --ignored` (needs Anvil, and v4-core's PoolManager built with
-/// `FOUNDRY_PROFILE=v4 forge build`: a live network graduates coins, so its deploy needs one).
+/// `cargo test -p unbrowse-node-app live_network_is_judged -- --ignored` (needs Anvil).
 #[tokio::test]
 #[ignore = "needs Anvil"]
 async fn a_live_network_is_judged_by_the_code_on_it() {
@@ -514,7 +492,6 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     };
     let s = LeanSettlement::new(d.settlement, &p);
     let c = d.coins;
-    assert!(c.graduates(), "deployed with a PoolManager (UNBROWSE_DEVNET_V4_ARTIFACT), as a live network is");
     let every = [
         ("LeanSettlement", d.settlement),
         ("Listings", s.listings().call().await.unwrap()),
@@ -527,8 +504,6 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
         ("CoinStakes", c.coin_stakes),
         ("CoinFetch", c.coin_fetch),
         ("CoinBounties", c.coin_bounties),
-        ("CoinGraduation", c.coin_graduation),
-        ("CoinInitGuardHook", c.coin_init_guard_hook),
     ];
     for (name, at) in every {
         let good = p.get_code_at(at).await.unwrap().to_vec();

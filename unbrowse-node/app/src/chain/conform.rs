@@ -9,11 +9,11 @@
 //!   metadata changes with a comment, so a comment never costs a redeploy;
 //! - **its links**: blanking the immutables leaves them to be read. Each contract must name the others back, and the
 //!   values a deploy fixes must be the ones it always fixes: every `route_coin.*` number (`coins::ROUTE_COIN`), the
-//!   fetch's gas and window, and the graduation hook's one permission bit. Otherwise a constructor of someone's own
+//!   fetch's gas and window. Otherwise a constructor of someone's own
 //!   could point the right code at the wrong books, or at other economics.
 //!
 //! The route-coin set is walked from Settlement (`fetch`, `coinStakes`, `coinBounties`) and from there to the factory,
-//! the clone implementation every coin delegates to, and graduation with its hook; a coin itself is checked before the
+//! and the clone implementation every coin delegates to; a coin itself is checked before the
 //! node approves or trades it (`coins::verify_coin`), against the implementation verified here.
 //!
 //! A deployment that fails is refused like one that isn't there: the node runs, and only what needs Settlement says
@@ -171,11 +171,10 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
 }
 
 /// The route-coin set Settlement pays through, walked from it: the fetch, the stakes and the bounties Settlement names,
-/// the factory they name, the implementation every coin is a clone of, and graduation with its hook in the chain's
-/// PoolManager. Each is this build's code, names the others and Settlement back, carries the numbers every deployment
+/// the factory they name, and the implementation every coin is a clone of. Each is this build's code, names the others and Settlement back, carries the numbers every deployment
 /// fixes, and is the address the network's file records under `coins`.
 async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb: Address, pool: Address) -> Result<Coins, Missing> {
-    use super::coins::{CoinBounties, CoinFetch, CoinGraduation, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, GRADUATION_GAS, ROUTE_COIN};
+    use super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, ROUTE_COIN};
     let me = d.settlement;
     let s = LeanSettlement::new(me, p);
     let fetch = read!(net, "Settlement's fetch", s.fetch());
@@ -202,12 +201,10 @@ async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb:
     let e18 = U256::from(10u64).pow(U256::from(18u64));
     let supply = U256::from(ROUTE_COIN.supply) * e18;
     names(net, "The coins' supply (route_coin.supply)", read!(net, "the coins' supply", rc.SUPPLY()), supply)?;
-    names(net, "The coins held back (route_coin.curve_share)", read!(net, "the coins held back", rc.HELD()), supply * U256::from(10_000 - ROUTE_COIN.curve_share_bps) / U256::from(10_000u64))?;
     names(net, "The curves' virtual UNB (route_coin.virtual_unb)", read!(net, "the virtual UNB", rc.VIRTUAL_UNB()), U256::from(ROUTE_COIN.virtual_unb) * e18)?;
     names(net, "The trade fee (route_coin.trade_fee)", read!(net, "the trade fee", rc.TRADE_FEE_BPS()), U256::from(ROUTE_COIN.trade_fee_bps))?;
     names(net, "The snipe tax (route_coin.snipe_start)", read!(net, "the snipe tax", rc.SNIPE_START_BPS()), U256::from(ROUTE_COIN.snipe_start_bps))?;
     names(net, "The snipe window (route_coin.snipe_window)", read!(net, "the snipe window", rc.SNIPE_WINDOW()), U256::from(ROUTE_COIN.snipe_window))?;
-    names(net, "The graduation gas", read!(net, "the graduation gas", rc.GRADUATION_GAS()), U256::from(GRADUATION_GAS))?;
     let implementation = read!(net, "the coins' implementation", rc.IMPLEMENTATION());
     same_code(p, net, "The coins' implementation", "RouteCoin", implementation).await?;
 
@@ -227,33 +224,17 @@ async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb:
     names(net, "The lister's share (route_coin.bounty_lister_share)", read!(net, "the lister's share", b.LISTER_SHARE_BPS()), U256::from(ROUTE_COIN.bounty_lister_share_bps))?;
     names(net, "The use cap (route_coin.bounty_use_cap)", read!(net, "the use cap", b.USE_CAP_BPS()), U256::from(ROUTE_COIN.bounty_use_cap_bps))?;
 
-    let graduation = read!(net, "the coins' graduation", rc.GRADUATION());
-    same_code(p, net, "The coins' graduation", "CoinGraduation", graduation).await?;
-    names(net, "The stakes' graduation", read!(net, "the stakes' graduation", st.GRADUATION()), graduation)?;
-    let g = CoinGraduation::new(graduation, p);
-    names(net, "Graduation's coins", read!(net, "graduation's coins", g.ROUTE_COINS()), route_coins)?;
-    names(net, "Graduation's stakes", read!(net, "graduation's stakes", g.STAKES()), stakes)?;
-    let manager = read!(net, "graduation's PoolManager", g.POOL_MANAGER());
-    let hook = read!(net, "graduation's hook", g.HOOK());
-    same_code(p, net, "Graduation's hook", "CoinInitGuardHook", hook).await?;
-    if !super::coins::hook_address_fits(hook) {
-        return Err(Missing::Absent(format!("graduation's hook on {} at {hook:#x} carries other permission bits than beforeInitialize alone", net.name)));
-    }
     let found = Coins {
         route_coins,
         route_coin_implementation: implementation,
         coin_stakes: stakes,
         coin_fetch: fetch,
         coin_bounties: bounties,
-        coin_graduation: graduation,
-        coin_init_guard_hook: hook,
-        pool_manager: manager,
-        hook_salt: d.coins.hook_salt,
         chain_id: d.coins.chain_id,
         block: d.coins.block,
     };
     // The file's word, checked against the chain's: a file naming other coin contracts names nothing this node uses.
-    names(net, "The network file's coin contracts", (d.coins.route_coins, d.coins.coin_stakes, d.coins.coin_fetch, d.coins.coin_bounties, d.coins.coin_graduation), (route_coins, stakes, fetch, bounties, graduation))?;
+    names(net, "The network file's coin contracts", (d.coins.route_coins, d.coins.coin_stakes, d.coins.coin_fetch, d.coins.coin_bounties), (route_coins, stakes, fetch, bounties))?;
     Ok(found)
 }
 
@@ -265,7 +246,7 @@ mod tests {
     /// (CI's `runtime-manifest.py --check` holds it, and those made by a constructor, to the sources.)
     #[test]
     fn the_manifest_is_what_the_node_carries() {
-        use super::super::coins::{CoinBounties, CoinFetch, CoinGraduation, CoinStakes, RouteCoins};
+        use super::super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins};
         for (name, code) in [
             ("LeanSettlement", &LeanSettlement::DEPLOYED_BYTECODE),
             ("Domains", &Domains::DEPLOYED_BYTECODE),
@@ -275,12 +256,11 @@ mod tests {
             ("CoinStakes", &CoinStakes::DEPLOYED_BYTECODE),
             ("CoinFetch", &CoinFetch::DEPLOYED_BYTECODE),
             ("CoinBounties", &CoinBounties::DEPLOYED_BYTECODE),
-            ("CoinGraduation", &CoinGraduation::DEPLOYED_BYTECODE),
         ] {
             assert!(built_from(name, code), "{name}: run unbrowse-settlement/script/runtime-manifest.py");
         }
-        // Every contract the walk reads must have a record, those a constructor makes (RouteCoin, the hook) included.
-        for name in ["Listings", "FailureCap", "FixedDNSSEC", "RouteCoin", "CoinInitGuardHook"] {
+        // Every contract the walk reads must have a record, the one a constructor makes (RouteCoin) included.
+        for name in ["Listings", "FailureCap", "FixedDNSSEC", "RouteCoin"] {
             let _ = expected(name);
         }
         // A coin's own code, a 77-byte clone, is none of these: it is checked as a clone (`coins::verify_coin`).
