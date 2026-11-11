@@ -117,6 +117,7 @@ so nothing showed until someone timed a call or read an answer.
   | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state |
   | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
+  | Did a value from the address's fragment act as a credential? | `trace::fragment_credential` (sent where a credential goes, or sent and never said back) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together) |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
