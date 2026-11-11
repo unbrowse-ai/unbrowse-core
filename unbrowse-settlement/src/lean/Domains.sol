@@ -19,25 +19,29 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///         signature a contract could check, so staked nodes fetch it and say what they saw, and everything else happens
 ///         here:
 ///           0. `lock(amount)`, then `enlist(pledge)`: a wallet locks UNB of its own here and pledges at most what it
-///              has locked. The pledge is its weight in every draw and the base of its answer deposit; a wallet's place
-///              on the list is a run of tickets, one per rise of its largest pledge, so the list only grows and a draw
-///              reads it as it stood at the request. Locked UNB is never at risk and leaves with `unlock`, but not
-///              while its wallet is seated in a round whose reveal window is still open. What backs a pledge is the
-///              owner's open decision (`open.witness-backing`); locked UNB is the brief's option (a), Q6, and it lives
-///              in `lock`, `unlock` and `pledgedOf`.
+///              has locked. Its weight in a draw is its pledge, up to what it has locked and isn't taking back, while it
+///              is on the list; every change of it is kept by block (`weightAt`), so a draw weighs each wallet as it
+///              stood at the request, whatever it did after. A wallet's place on the list is a run of tickets, one per
+///              rise of its largest pledge, so the list only grows. Its answer deposits are taken from its locked UNB;
+///              the rest leaves by `requestUnlock`, which takes it out of every draw requested after, then, `UNLOCK_BLOCKS`
+///              later, when every round requested before has closed its commits, `withdrawUnlocked`. What backs a pledge
+///              is the owner's open decision (`open.witness-backing`); locked UNB is the brief's option (a), Q6, and it
+///              lives in `lock`, `requestUnlock`, `withdrawUnlocked` and `pledgedOf`.
 ///           1. `requestDomain(domain, wallet)`, by anyone, with a deposit in USDC (`deposit`): anyone may ask, holding
 ///              no stake. The request names a seed block a few blocks ahead, so nobody sending it can know the seed.
-///           2. `draw`, by anyone once that block is mined: `WITNESSES` wallets are drawn by the seed block's hash, each
-///              with a chance in proportion to its pledge at the request, none the requester, the wallet claimed, or a
-///              wallet of either's controller. One controller takes at most one seat (`LeanSettlement.controllerOf`: a
-///              wallet and every agent key that signed for it). Wallets the chain can't link are separate parties, so
-///              splitting a pledge across unlinked wallets keeps its weight and can win more seats, in proportion to it:
-///              an open economy-design item (external security review round 3, 2026-11-04).
+///           2. `draw`, by anyone once the `SEED_BLOCKS` blocks from the seed block are mined: `WITNESSES` wallets are
+///              drawn by those blocks' hashes, mixed, each with a chance in proportion to its weight at the request, none
+///              the requester, the wallet claimed, or a wallet of either's controller. One controller takes at most one
+///              seat (`LeanSettlement.controllerOf`: a wallet and every agent key that signed for it). Wallets the chain
+///              can't link are separate parties, so splitting a pledge across unlinked wallets keeps its weight and can
+///              win more seats, in proportion to it: an open economy-design item (external security review round 3,
+///              2026-11-04).
 ///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
-///              found there (or none) within one epoch (`commit`), its pledge still locked, posting an answer deposit
-///              of `STAKE_BPS` of its pledge in UNB from its own UNB, which this contract holds, and reveals it in the
-///              epoch after (`reveal`). Committing first means no witness can copy another's answer. The pledge only
-///              makes a wallet eligible and weighs its draw, and only the answer deposit is ever at risk. Every witness that reveals is paid `witnessFee` USDC from the round's deposit.
+///              found there (or none) within one epoch (`commit`), posting an answer deposit of `STAKE_BPS` of its weight
+///              in UNB, taken from what it has locked here, and reveals it in the epoch after (`reveal`). Committing
+///              first means no witness can copy another's answer. Only the answer deposit is ever at risk; what comes
+///              back of it is paid to the wallet. Every witness that reveals is paid `witnessFee` USDC from the round's
+///              deposit.
 ///           4. `settle`: when `MAJORITY` reveals name the wallet, the domain is bound to it, its challenge window of
 ///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails and the
 ///              rest of the deposit burns (Settlement's burn buffer, R4.6). Answer deposits come back at the settle,
@@ -76,24 +80,31 @@ contract Domains is ReentrancyGuard {
     /// @notice Epochs an HTTP binding must stand, with no re-check open, before its owner may set an execute price or
     ///         declare hosts (`domain.seasoning`).
     uint64 public constant SEASONING = 90;
-    /// @notice A witness's answer deposit, in basis points of its own counted stake at the request, which it pledged
-    ///         (`domain.stake`, 10%, R4.15 item 3). It is held here, never taken from the bond.
+    /// @notice A witness's answer deposit, in basis points of its weight at the request (`domain.stake`, 10%, R4.15
+    ///         item 3), taken from its locked UNB when it commits.
     uint256 public constant STAKE_BPS = 1_000;
     /// @notice A re-check's deposit, in UNB, as a multiple of the largest answer deposit the first witnesses still hold
     ///         (`domain.recheck`, R4.15 item 5): a challenger risks what it can win.
     uint256 public constant RECHECK = 1;
     /// @notice The challenger's share of the stake an overturned binding's witnesses lose (`fraud.reporter_share`).
     uint256 public constant REPORTER_BPS = 2_500;
-    /// @notice Blocks between a request and the block whose hash seeds its draw (`domain.seed_delay`).
+    /// @notice Blocks between a request and the first block whose hash seeds its draw (`domain.seed_delay`).
     uint64 public constant SEED_DELAY = 8;
+    /// @notice Blocks whose hashes, mixed with the round's id, seed its draw: the seed block and the fifteen after it.
+    ///         No block chosen in advance decides the draw any more, so the proposer of the seed block alone can't steer
+    ///         it. The proposer of the window's last block still sees the fifteen hashes before it and can pick among
+    ///         variants of its own block, so it can grind the draw by as many variants as it can make and is willing to
+    ///         lose. Arc's `prevrandao` is zero (the spec's R4.15 informative note), so it is not used; closing the last
+    ///         block's choice needs a randomness beacon or a commitment from a party other than the proposer, which is
+    ///         the owner's call.
+    uint64 public constant SEED_BLOCKS = 16;
     /// @notice Draws of the witness list one call of `draw` makes at most (`domain.max_probes`), which bounds its gas.
     uint256 public constant MAX_PROBES = 64;
     /// @notice Draws of the list a round makes at most, over as many calls of `draw` as it takes, before it gives up
-    ///         with its deposit returned. Wallets that left, lowered their pledge or can't post an answer deposit keep
-    ///         their tickets, so their weight is probed and passed over; a round goes on drawing past them, rather than
-    ///         end after one call's probes (external security review round 3, 2026-11-04: with most of the list's weight
-    ///         dead, one call's probes found fewer than five witnesses most of the time, and any large pledger could
-    ///         make that so by setting its allowance to zero).
+    ///         with its deposit returned. Wallets that left, lowered their pledge or are taking their UNB back keep their
+    ///         tickets, so their weight is probed and passed over; a round goes on drawing past them, rather than end
+    ///         after one call's probes (external security review round 3, 2026-11-04: with most of the list's weight
+    ///         dead, one call's probes found fewer than five witnesses most of the time).
     uint256 public constant MAX_DRAW_PROBES = 1_024;
     /// @notice Hosts a site policy may list (`routes.site_hosts_max`, R4.17).
     uint256 public constant HOSTS_MAX = 64;
@@ -138,7 +149,7 @@ contract Domains is ReentrancyGuard {
         Bound, // the request's majority named its wallet, and it is bound
         Failed, // no majority named it
         NoWitnesses, // too few eligible witnesses: the deposit comes back whole
-        Expired, // nobody drew before the seed block's hash was gone: the deposit burns
+        Expired, // nobody drew before a hash of the seed window was gone: the deposit burns
         Stands, // the re-check didn't overturn the binding
         Overturned, // the re-check's majority didn't name the bound wallet
         Superseded // the request's majority named its wallet, but DNSSEC proved the domain first
@@ -146,7 +157,7 @@ contract Domains is ReentrancyGuard {
 
     /// @notice A wallet on the witness list. `pledge` is the locked UNB it put up (R4.15 item 2), at most what it had
     ///         locked when it enlisted; `capacity` its largest pledge so far, which its tickets cover; `changed` the
-    ///         block it last enlisted in, so a request made before it never draws it; `on` whether it is enlisted now.
+    ///         block it last enlisted in; `on` whether it is enlisted now.
     struct Witness {
         uint128 pledge;
         uint128 capacity;
@@ -165,8 +176,8 @@ contract Domains is ReentrancyGuard {
 
     /// @notice A request (`recheck` false) or a re-check of a binding. `link` is a request's open re-check, or the
     ///         request a re-check checks. Bit i of the masks is `witnesses[i]`. `tickets` and `weight` are the list as
-    ///         it stood at the request; `pledges` the drawn witnesses' pledges, whose `STAKE_BPS` each answer deposit
-    ///         is. `commits[i]` holds witness i's commitment until it reveals, then the wallet it revealed. `deposit` is in USDC: a request's deposit, or the fees a re-check's challenger put up for its
+    ///         it stood at the request; `pledges` the drawn witnesses' weights at the request, whose `STAKE_BPS` each
+    ///         answer deposit is. `commits[i]` holds witness i's commitment until it reveals, then the wallet it revealed. `deposit` is in USDC: a request's deposit, or the fees a re-check's challenger put up for its
     ///         witnesses; `unbIn` a re-check's deposit in UNB.
     struct Round {
         bytes32 domain;
@@ -234,11 +245,22 @@ contract Domains is ReentrancyGuard {
     mapping(address => Witness) private _witnesses;
     /// @notice The answer deposits this contract holds for a witness, in UNB: its answers still at stake.
     mapping(address => uint256) public locked;
-    /// @notice UNB a wallet has locked here to back its pledge (`lock`): never at risk, and its own to `unlock`.
+    /// @notice UNB a wallet has locked here to back its pledge (`lock`), less the answer deposits taken from it.
     mapping(address => uint256) public pledgedOf;
-    /// @notice The block from which a wallet's locked UNB may leave: past the reveal window of every round it was drawn
-    ///         into, so no pledge leaves a round it is seated in.
-    mapping(address => uint64) public seatedUntil;
+    /// @notice The part of `pledgedOf` a wallet has asked to take back (`requestUnlock`): weighed in no draw requested
+    ///         after, and paid out by `withdrawUnlocked` from `leavesAt`.
+    mapping(address => uint256) public leaving;
+    /// @notice The block from which a wallet may take its `leaving` UNB.
+    mapping(address => uint64) public leavesAt;
+    /// @notice Blocks between `requestUnlock` and `withdrawUnlocked`: a round requested before the request is drawn at
+    ///         most `HISTORY_BLOCKS` after its seed block (`SEED_DELAY` after the request) and its commits close an epoch
+    ///         after its draw, so every commit it weighed this UNB for is made first, with the seed window and an epoch
+    ///         to spare.
+    uint256 public immutable UNLOCK_BLOCKS;
+    /// @dev Each wallet's weight in a draw, by the block it took effect in (`weightAt`): checkpoints, each
+    ///      `block << 208 | weight`, in block order, one per block. OpenZeppelin's `Checkpoints.Trace208` keeps the same
+    ///      thing, but put this contract some 1.3 KB further on, past EIP-170's limit.
+    mapping(address => uint256[]) private _weights;
 
     // ─────────────────────────────────────────────────────────────── events
 
@@ -249,9 +271,12 @@ contract Domains is ReentrancyGuard {
     event Unenlisted(address indexed witness);
     /// @notice `wallet` locked `amount` UNB more to back its pledge, and now has `pledged` locked.
     event Locked(address indexed wallet, uint256 amount, uint256 pledged);
+    /// @notice `wallet` asked to take `amount` of its locked UNB back, `leaving` in all, from block `leavesAt`.
+    event UnlockRequested(address indexed wallet, uint256 amount, uint256 leaving, uint64 leavesAt);
     /// @notice `wallet` took `amount` of its locked UNB back, and has `pledged` left locked.
     event Unlocked(address indexed wallet, uint256 amount, uint256 pledged);
-    /// @notice A request (or, with `recheck`, a re-check) was made; its witnesses are drawn from `seedBlock`'s hash.
+    /// @notice A request (or, with `recheck`, a re-check) was made; its witnesses are drawn from the hashes of the
+    ///         `SEED_BLOCKS` blocks from `seedBlock`.
     event Requested(
         uint256 indexed id, bytes32 indexed domainHash, string domain, address indexed wallet, address by, uint64 seedBlock, bool recheck
     );
@@ -289,7 +314,6 @@ contract Domains is ReentrancyGuard {
     error NotTheOwner();
     error NotSeasoned();
     error BadHost();
-    error Seated();
     error FeesOverDeposit();
     error BadShare();
 
@@ -322,6 +346,7 @@ contract Domains is ReentrancyGuard {
         deposit = deposit_;
         witnessFee = witnessFee_;
         minorityLossBps = minorityLossBps_;
+        UNLOCK_BLOCKS = SEED_DELAY + SEED_BLOCKS + HISTORY_BLOCKS + 2 * uint256(epochBlocks_);
     }
 
     function epoch() public view returns (uint64) {
@@ -508,23 +533,40 @@ contract Domains is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── the witnesses
 
-    /// @notice Locks `amount` of the caller's UNB here to back its pledge (approve this contract first). Locked UNB is
-    ///         never at risk: only an answer deposit is (R4.15).
+    /// @notice Locks `amount` of the caller's UNB here to back its pledge (approve this contract first). Answer
+    ///         deposits are taken from it (R4.15 item 3); the rest leaves by `requestUnlock` and `withdrawUnlocked`.
     function lock(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         uint256 pledged = pledgedOf[msg.sender] + amount;
         pledgedOf[msg.sender] = pledged;
+        _note(msg.sender);
         _unb().safeTransferFrom(msg.sender, address(this), amount);
         emit Locked(msg.sender, amount, pledged);
     }
 
-    /// @notice Takes `amount` of the caller's locked UNB back. Not while it is seated in a round whose reveal window is
-    ///         still open (`seatedUntil`). A pledge left above what stays locked is passed over by every draw until the
-    ///         wallet locks enough again.
-    function unlock(uint256 amount) external nonReentrant {
-        if (block.number < seatedUntil[msg.sender]) revert Seated();
+    /// @notice Asks to take `amount` of the caller's locked UNB back, at most what it has locked and isn't already
+    ///         taking back. It weighs in no draw requested from this block on, and may be withdrawn `UNLOCK_BLOCKS`
+    ///         from now (a later request moves the wait for all of it), once every round requested before has closed
+    ///         its commits: no unlock leaves a seat drawn without the UNB it was weighed for.
+    function requestUnlock(uint256 amount) external {
+        uint256 out = leaving[msg.sender] + amount;
+        if (amount == 0 || out > pledgedOf[msg.sender]) revert ZeroAmount();
+        leaving[msg.sender] = out;
+        uint64 at = uint64(block.number + UNLOCK_BLOCKS);
+        leavesAt[msg.sender] = at;
+        _note(msg.sender);
+        emit UnlockRequested(msg.sender, amount, out, at);
+    }
+
+    /// @notice Pays the caller the UNB it asked to take back, from `leavesAt` on: what is leaving, up to what is still
+    ///         locked once answer deposits were taken.
+    function withdrawUnlocked() external nonReentrant {
+        if (block.number < leavesAt[msg.sender]) revert TooEarly();
         uint256 pledged = pledgedOf[msg.sender];
-        if (amount == 0 || amount > pledged) revert ZeroAmount();
+        uint256 amount = leaving[msg.sender];
+        if (amount > pledged) amount = pledged;
+        if (amount == 0) revert ZeroAmount();
+        leaving[msg.sender] -= amount;
         pledged -= amount;
         pledgedOf[msg.sender] = pledged;
         _unb().safeTransfer(msg.sender, amount);
@@ -532,13 +574,14 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @notice Puts the caller on the witness list with `pledge` of its locked UNB (R4.15 item 2), or changes its
-    ///         pledge. It must have at least `pledge` locked (`pledgedOf`). The pledge is its weight in every draw and the
-    ///         base of its answer deposits, so a wallet risks in proportion to its chance of being drawn. A pledge above
-    ///         its largest so far adds a ticket for the rise; any other reuses its tickets. A request made before this
-    ///         block never draws it. One wallet is one witness, however many identities or nodes it runs.
+    ///         pledge. It must have at least `pledge` locked and not leaving. Its weight in a draw is its pledge, up to
+    ///         what stays locked, and the base of its answer deposits, so a wallet risks in proportion to its chance of
+    ///         being drawn. A pledge above its largest so far adds a ticket for the rise; any other reuses its tickets.
+    ///         A draw weighs it as it stood at its request, so enlisting after a request never draws it for that one.
+    ///         One wallet is one witness, however many identities or nodes it runs.
     function enlist(uint256 pledge) external {
         if (answerDeposit(pledge) == 0 || pledge > type(uint128).max) revert ZeroAmount();
-        if (pledgedOf[msg.sender] < pledge) revert NotEligible();
+        if (pledgedOf[msg.sender] - leaving[msg.sender] < pledge) revert NotEligible();
         Witness storage W = _witnesses[msg.sender];
         uint256 cap = W.capacity;
         if (pledge > cap) {
@@ -550,16 +593,51 @@ contract Domains is ReentrancyGuard {
         W.pledge = uint128(pledge);
         W.changed = uint64(block.number);
         W.on = true;
+        _note(msg.sender);
         emit Enlisted(msg.sender, pledge, W.capacity);
     }
 
-    /// @notice Takes the caller off the witness list. Answers it already gave stay at stake; its tickets stay where
-    ///         they are, so it only takes itself out of the draws.
+    /// @notice Takes the caller off the witness list, for draws requested from this block on. Answers it already gave
+    ///         stay at stake, and a draw requested before still weighs it; its tickets stay where they are, so it only
+    ///         takes itself out of the draws.
     function unenlist() external {
         Witness storage W = _witnesses[msg.sender];
         if (!W.on) revert NotAWitness();
         W.on = false;
+        _note(msg.sender);
         emit Unenlisted(msg.sender);
+    }
+
+    /// @dev Keeps `w`'s weight in a draw from this block on: its pledge, up to what it has locked and isn't taking
+    ///      back, while it is on the list; nothing when that is too little to post an answer deposit.
+    function _note(address w) private {
+        Witness storage W = _witnesses[w];
+        uint256 weight_;
+        if (W.on) {
+            weight_ = pledgedOf[w] - leaving[w];
+            if (W.pledge < weight_) weight_ = W.pledge;
+            if (answerDeposit(weight_) == 0) weight_ = 0;
+        }
+        uint256[] storage h = _weights[w];
+        uint256 point = (block.number << 208) | weight_;
+        uint256 n = h.length;
+        if (n != 0 && h[n - 1] >> 208 == block.number) h[n - 1] = point;
+        else h.push(point);
+    }
+
+    /// @notice `w`'s weight in a draw as it stood at the end of block `blockNumber`: what a draw requested in that block
+    ///         seats it by and takes its answer deposit from.
+    function weightAt(address w, uint256 blockNumber) public view returns (uint256) {
+        uint256[] storage h = _weights[w];
+        // The last checkpoint at or before the block: the first after it, less one.
+        uint256 lo;
+        uint256 hi = h.length;
+        while (lo < hi) {
+            uint256 mid = (lo + hi) / 2;
+            if (h[mid] >> 208 > blockNumber) hi = mid;
+            else lo = mid + 1;
+        }
+        return lo == 0 ? 0 : uint208(h[lo - 1]);
     }
 
     /// @notice A wallet's place on the list: its pledge, its largest pledge (which its tickets cover), the block it
@@ -588,15 +666,12 @@ contract Domains is ReentrancyGuard {
         return (t.wallet, t.before + (x - start));
     }
 
-    /// @dev Whether `w` holds, and has let this contract take, an answer deposit of `amount`.
-    function _canPost(IERC20 unb, address w, uint256 amount) private view returns (bool) {
-        return unb.balanceOf(w) >= amount && unb.allowance(w, address(this)) >= amount;
-    }
-
     /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party. Only a key that has signed
     ///      for its payer, under a grant not revoked or expired, counts (`LeanSettlement.linked`): a grant needs nothing
     ///      of the key, so a claimant granting keys to honest witnesses can't keep them out of its round (2026-11-04
-    ///      review, finding 7).
+    ///      review, finding 7). Links and controllers are read at the draw, not the request: making a link needs both
+    ///      sides (a grant and a claimed voucher), so one made after the request takes a wallet out of a round only
+    ///      with that wallet's consent, as staying silent would.
     function _linked(address a, address b) private view returns (bool) {
         return settlement.linked(a, b) || settlement.linked(b, a);
     }
@@ -675,6 +750,16 @@ contract Domains is ReentrancyGuard {
         emit Requested(id, h, r.name, wallet, msg.sender, r.seedBlock, again);
     }
 
+    /// @dev The hashes of the `SEED_BLOCKS` blocks from `b`, with the round's id `id`, mixed: zero if any is gone.
+    function _seed(uint64 b, uint256 id) private view returns (bytes32 seed) {
+        seed = bytes32(id);
+        for (uint256 i; i < SEED_BLOCKS; ++i) {
+            bytes32 h = _hashOf(b + i);
+            if (h == 0) return 0;
+            seed = keccak256(abi.encode(seed, h));
+        }
+    }
+
     /// @dev A block's hash: `blockhash` for the last 256 blocks, EIP-2935's history for the 8,191 before the current
     ///      one where the chain has it; zero for a block not yet mined or too old for both.
     function _hashOf(uint256 n) private view returns (bytes32 hash) {
@@ -685,26 +770,24 @@ contract Domains is ReentrancyGuard {
         if (ok && out.length == 32) hash = abi.decode(out, (bytes32));
     }
 
-    /// @notice Draws a round's witnesses from its seed block's hash (R4.15 step 2, spec §85 item 6). Anyone may, once
-    ///         that block is mined. The seed is fixed by the request: whoever draws, and whenever, draws the same
-    ///         witnesses. Each probe picks a point of the list's weight as it stood at the request, so a wallet is drawn
-    ///         with a chance in proportion to its pledge then. The point's wallet is drawn if it is still enlisted with
-    ///         the pledge it had at the request (one that enlisted again since is passed over, so changing a pledge after
-    ///         seeing the seed only takes a wallet out), its pledge reaches the point, it still has that much UNB locked
-    ///         here (`pledgedOf`), it holds and has let this contract take its answer deposit, and
-    ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
-    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester; and its
-    ///         controller (`LeanSettlement.controllerOf`) is none of theirs and holds no seat already drawn. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
-    ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
-    ///         with its deposit returned. A seed block whose hash is gone ends it with the deposit burned, so drawing
-    ///         late never re-rolls the seed.
+    /// @notice Draws a round's witnesses from the hashes of the `SEED_BLOCKS` blocks from its seed block (R4.15 step
+    ///         2, spec §85 item 6), mixed with its id. Anyone may, once the last of them is mined. The seed is fixed by
+    ///         those blocks: whoever draws, and whenever, draws the same witnesses. Each probe picks a point of the list's
+    ///         weight as it stood at the request, and the point's wallet is drawn if its weight at the end of the
+    ///         request's block (`weightAt`) reaches the point, so a wallet is drawn with a chance in proportion to its
+    ///         weight then, and nothing it does after (enlisting, leaving, locking or taking UNB back) changes the draw;
+    ///         if it is not the requester, the wallet claimed, a live agent key of either that has signed for it
+    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester; and if its
+    ///         controller (`LeanSettlement.controllerOf`) is none of theirs and holds no seat already drawn. Each call
+    ///         makes up to `MAX_PROBES` probes, going on from the last call's; the round stays to be drawn until it has
+    ///         its witnesses, and too few found in `MAX_DRAW_PROBES` ends it with its deposit returned. A seed window
+    ///         with any hash gone ends it with the deposit burned, so drawing late never re-rolls the seed.
     function draw(uint256 id) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Waiting) revert Closed();
-        if (block.number <= r.seedBlock) revert TooEarly();
-        bytes32 seed = _hashOf(r.seedBlock);
+        if (block.number < r.seedBlock + SEED_BLOCKS) revert TooEarly();
+        bytes32 seed = _seed(r.seedBlock, id);
         if (seed == 0) return _end(id, r, Outcome.Expired);
-        seed = keccak256(abi.encode(seed, id));
         // A re-check draws none of the first witnesses, nor the wallet's first requester.
         address[WITNESSES] memory first;
         address firstBy;
@@ -732,18 +815,13 @@ contract Domains is ReentrancyGuard {
         uint256 stop = i + MAX_PROBES < MAX_DRAW_PROBES ? i + MAX_PROBES : MAX_DRAW_PROBES;
         for (; i < stop && n < WITNESSES && r.weight != 0; ++i) {
             (address w, uint256 at) = _ticketAt(uint256(keccak256(abi.encode(seed, i))) % r.weight, r.tickets);
-            Witness storage W = _witnesses[w];
-            uint256 pledge = W.pledge;
-            if (!W.on || W.changed > asked || at >= pledge) continue;
+            uint256 weight_ = weightAt(w, asked);
+            if (at >= weight_) continue;
             if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
             if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
-            if (pledgedOf[w] < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             address c = _controller(w);
             if (_has(out, c) || _drawn(seated, n, c)) continue;
-            // Seated: its pledge stays locked past the round's reveal window, whose end is no later than this (a draw
-            // ends once its seed block's hash is gone, and reveals close two epochs after it).
-            _seat(w, r.seedBlock + uint64(HISTORY_BLOCKS) + 2 * epochBlocks);
-            r.pledges[n] = uint128(pledge);
+            r.pledges[n] = uint128(weight_);
             seated[n] = c;
             ws[n++] = w;
         }
@@ -761,11 +839,6 @@ contract Domains is ReentrancyGuard {
         r.commitEnd = uint64(block.number) + epochBlocks;
         r.revealEnd = r.commitEnd + epochBlocks;
         emit Drawn(id, r.witnesses, r.commitEnd, r.revealEnd);
-    }
-
-    /// @dev Keeps `w`'s locked UNB here until block `until`, or later if it is already kept longer.
-    function _seat(address w, uint64 until) private {
-        if (seatedUntil[w] < until) seatedUntil[w] = until;
     }
 
     function _drawn(address[WITNESSES] memory ws, uint256 n, address w) private pure returns (bool) {
@@ -801,8 +874,9 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @notice A drawn witness commits to its answer within the round's first epoch (R4.15 step 3), posting its
-    ///         answer deposit, `domain.stake` of the pledge it was drawn with, in UNB (approve this contract first). It
-    ///         must still have that pledge locked (`pledgedOf`); the pledge is never taken from.
+    ///         answer deposit, `domain.stake` of the weight it was drawn with, in UNB taken from what it has locked here
+    ///         (`pledgedOf`), which must cover it; nothing is transferred and no approval is needed. UNB it was taking
+    ///         back is taken first only once the rest is gone.
     function commit(uint256 id, bytes32 c) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
@@ -810,14 +884,17 @@ contract Domains is ReentrancyGuard {
         uint256 k = _slot(r, msg.sender);
         uint8 bit = uint8(1 << k);
         if (r.committed & bit != 0) revert Answered();
-        uint256 pledge = r.pledges[k];
-        if (pledgedOf[msg.sender] < pledge) revert NotEligible();
-        uint256 amount = answerDeposit(pledge);
+        uint256 amount = answerDeposit(r.pledges[k]);
+        uint256 pledged = pledgedOf[msg.sender];
+        if (pledged < amount) revert NotEligible();
+        pledged -= amount;
+        pledgedOf[msg.sender] = pledged;
+        if (leaving[msg.sender] > pledged) leaving[msg.sender] = pledged;
         locked[msg.sender] += amount;
         r.committed |= bit;
         r.held |= bit;
         r.commits[k] = c;
-        _unb().safeTransferFrom(msg.sender, address(this), amount);
+        _note(msg.sender);
         emit Committed(id, msg.sender);
     }
 
@@ -904,6 +981,7 @@ contract Domains is ReentrancyGuard {
                 Witness storage W = _witnesses[r.witnesses[i]];
                 if (W.on) {
                     W.on = false;
+                    _note(r.witnesses[i]);
                     emit Unenlisted(r.witnesses[i]);
                 }
             }
@@ -1077,8 +1155,8 @@ contract Domains is ReentrancyGuard {
         _free(r, r.held, 0);
     }
 
-    /// @notice A round's money: the drawn witnesses' pledges and the answer deposit each posts (`domain.stake` of its
-    ///         pledge), its USDC deposit (a request's, or a re-check's fees) and a re-check's UNB deposit.
+    /// @notice A round's money: the drawn witnesses' weights at the request and the answer deposit each posts
+    ///         (`domain.stake` of it), its USDC deposit (a request's, or a re-check's fees) and a re-check's UNB deposit.
     function depositsOf(uint256 id)
         external
         view
