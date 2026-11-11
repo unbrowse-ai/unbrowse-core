@@ -158,8 +158,18 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
 /// (`Route::owners_own`) said as `{name}` wherever it still stands whole, however it is written in an address: a
 /// description made from the walk, an address, an error. The one place an answer about a kept route crosses on its way
 /// to an agent. A flag or a single character carries nothing of the owner's and is left alone.
-pub(crate) fn said_to_an_agent(r: &store::Route, mut v: Value) -> Value {
-    let own: Vec<(String, String)> = r.owners_own().into_iter().filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d)).collect();
+pub(crate) fn said_to_an_agent(r: &store::Route, v: Value) -> Value {
+    said_to_an_agent_who_sent(r, v, &[])
+}
+
+/// [`said_to_an_agent`] for the answer to an agent's own call: a value the agent sent itself (`theirs`) is its own
+/// word, and is said back as the site said it.
+pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: &[&str]) -> Value {
+    let own: Vec<(String, String)> = r
+        .owners_own()
+        .into_iter()
+        .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !theirs.contains(&d.as_str()))
+        .collect();
     if own.is_empty() {
         return v;
     }
