@@ -100,9 +100,11 @@ contract RouteStakes {
     uint256 private _burnUsdc;
 
     event Staked(address indexed wallet, bytes32 indexed route, int256 delta, uint256 staked, uint256 assigned);
-    /// @notice A route's counted stake and stake still warming after every stake, unstake, release or bounty move on it
-    ///         (R8.40, spec §96, PROPOSED): clients read a fall in a route's stake from this one event, never by summing
-    ///         wallets. A fraud proof's stake changes are in `Convicted` and `Unfrozen`.
+    /// @notice A route's counted weight and weight still warming after every stake, unstake, release or bounty move on it
+    ///         (R8.40, spec §96, PROPOSED): clients read a fall in what backs a route from this one event, never by summing
+    ///         wallets. These are weights (R6.38), what the pool pays by, as `routePool` reads them: equal to UNB staked
+    ///         when nothing on the route was earned early, and up to `EARLY_MULTIPLIER_BPS` times it when some was. A
+    ///         wallet's own UNB on a route is in `Staked`. A fraud proof's stake changes are in `Convicted` and `Unfrozen`.
     event RouteStake(bytes32 indexed route, uint256 counted, uint256 warming);
     /// @notice A claimed line's pool part `amount` went to `route`'s pool (R6.25).
     event Pooled(bytes32 indexed route, uint256 amount);
@@ -614,7 +616,7 @@ contract RouteStakes {
         return (e, e, 0, 0);
     }
 
-    /// @notice A route's pool: its counted stake, stake still warming, the running sum per unit of stake (scaled by
+    /// @notice A route's pool: its counted weight (R6.38; its counted stake when nothing on it was earned early), weight still warming, the running sum per unit of stake (scaled by
     ///         1e36), the USDC it holds for its stakers, and its generation (each fraud proof about it starts one).
     function routePool(bytes32 route)
         external
