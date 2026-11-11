@@ -223,9 +223,10 @@ def shorten_error(text):
     return flat.replace(str(Path.home()), "~")[:ERROR_SHORT]
 
 
-def keyed_title(record, depth=3):
+def keyed_title(record, depth=3, through_lists=True):
     """The text a record names itself by: the shallowest level that has one, and at that level a title before a name. A
-    product's title sits beside its brand's name, a level down (`item.product_description.title`, `item.primary_brand.name`)."""
+    product's title sits beside its brand's name, a level down (`item.product_description.title`, `item.primary_brand.name`).
+    `through_lists` off reads only the record's own name, never one a part of it carries."""
     level = [record]
     for _ in range(depth + 1):
         found, following = {}, []
@@ -242,6 +243,10 @@ def keyed_title(record, depth=3):
                     found.setdefault(stem if key not in TITLE_KEYS else key, value)
                 elif isinstance(value, dict):
                     following.append(value)
+                elif isinstance(value, list) and through_lists:
+                    # A record handed over wrapped in a list of its own (`{contents: [{name: ...}], topicId: ...}`)
+                    # is named a level down like any other; its wrapper's tag is not its name.
+                    following.extend(v for v in value if isinstance(v, dict))
         if found:
             return next(found[key] for key in TITLE_KEYS if key in found)
         level = following
@@ -266,6 +271,42 @@ def record_title(record, depth=3):
     return own
 
 
+def part_names(record, limit=60):
+    """What a record's parts are called, where it holds lists of them: a photo's tags, a recipe's ingredients. A record
+    says these too, so a photo tagged with the value is a photo of it whatever its own caption is."""
+    out, level = [], [record]
+    for _ in range(3):
+        following = []
+        for node in level:
+            for value in node.values():
+                if isinstance(value, dict):
+                    following.append(value)
+                elif isinstance(value, list):
+                    out.extend(t for t in (keyed_title(v, 1) for v in value if isinstance(v, dict)) if t)
+        level = following
+    return list(dict.fromkeys(out))[:limit]
+
+
+def record_line(record):
+    """A record as one line: its name, then what its parts are called."""
+    title = record_title(record)
+    parts = [p for p in part_names(record) if p != title]
+    return f"{title} · {', '.join(parts)}" if title and parts else title
+
+
+def lists_in(record):
+    """The lists a record holds, each with the path of keys to it."""
+    out, stack = [], [(record, "")]
+    while stack:
+        node, path = stack.pop()
+        for key, value in node.items():
+            if isinstance(value, dict):
+                stack.append((value, f"{path}.{key}"))
+            elif isinstance(value, list):
+                out.append((f"{path}.{key}", value))
+    return out
+
+
 def says_words(title):
     """Whether a record's title holds a word a person could read, not only an id or an address."""
     return any(word.isalpha() and 3 <= len(word) <= 40 for word in str(title).split())
@@ -276,7 +317,7 @@ def largest_records(value):
     words comes before one known only by ids, whatever their lengths: an id says nothing of what was asked. Of two as
     long, the one whose records name themselves: a layout can list as many slots, holding only ids, as the results it
     lays out."""
-    best, best_rank = [], (False, 0, 0, 0)
+    best, best_rank, parts = [], (False, 0, 0, 0), set()
     stack = [value]
     while stack:
         node = stack.pop()
@@ -286,11 +327,20 @@ def largest_records(value):
             objects = [n for n in node if isinstance(n, dict) and record_title(n).strip()]
             named = sum(1 for n in objects if keyed_title(n))
             words = len(objects) >= 3 and sum(says_words(record_title(n)) for n in objects) * 2 >= len(objects)
+            # A list every record of a named list holds one of is those records' part: a photo's fifty tags, a flight's
+            # two legs. It is no rival to the list of photos, however long one of them runs. A list that holds most of
+            # what its like hold stands on its own: the twenty products in one of a page's three zones.
+            if words and sum(1 for n in objects if keyed_title(n, through_lists=False)) * 2 >= len(objects):
+                held = [(path, inner) for n in objects for path, inner in lists_in(n)]
+                sizes = {}
+                for path, inner in held:
+                    sizes[path] = sizes.get(path, 0) + len(inner)
+                parts.update(id(inner) for path, inner in held if len(inner) * 2 <= sizes[path])
             # Distinct names before a longer list of the same one: an answer that repeats a site's own name ten times
             # beside ten results is a menu, and its lines would read the same whatever was asked (WordPress.com's
             # search nests its titles and repeats `blog_name` in another list).
             distinct = len({record_title(n).strip() for n in objects})
-            if (words, distinct, len(objects), named) > best_rank:
+            if id(node) not in parts and (words, distinct, len(objects), named) > best_rank:
                 best, best_rank = objects, (words, distinct, len(objects), named)
             stack.extend(node)
     return best
@@ -313,7 +363,7 @@ def read_answer(data):
         return {"kind": kind, "lines": lines, "head": f"{data.get('title') or ''}\n{text[:1500]}", "count": len(records) if len(records) >= 3 else None}
     records = largest_records(data)
     if records:
-        return {"kind": "records", "lines": [record_title(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records], "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
+        return {"kind": "records", "lines": [record_line(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records], "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
     return {"kind": "object", "lines": [f"{k}: {str(v)[:120]}" for k, v in data.items()] if isinstance(data, dict) else [str(data)[:200]], "head": json.dumps(data, ensure_ascii=False)[:600], "count": None}
 
 
@@ -342,15 +392,19 @@ def compare(answers, aliases=None):
     for step, (value, answer) in answers.items():
         others = set().union(*[lines for other, lines in held.items() if other != step]) if len(held) > 1 else set()
         own = [l for l in dict.fromkeys(answer["lines"]) if l not in others]
-        results = [l for l in own if not is_echo(l, value) and not (answer["kind"] == "object" and carries_the_query(l, value))]
+        # A line that says the query back, or an object's line that only holds the request, is no result and names
+        # nothing: a tracking envelope's `fullUrl: …?dcity=bjs` and `query: bjs` are the ask, not flights.
+        def said(a, l):
+            return not is_echo(l, value) and not (a["kind"] == "object" and carries_the_query(l, value))
+        results = [l for l in own if said(answer, l)]
         # A hit is a line of the answer that names the value or a word the case says it stands for (`bjs` is Beijing: a
         # flight list names airports, never IATA codes). A line every answer shares names the page, not the query, so
         # the naming only counts where this answer names the value more often than any other does; elsewhere only its
         # own lines count.
         words = (aliases or {}).get(value, ())
-        mine = [l for l in dict.fromkeys(answer["lines"]) if not is_echo(l, value) and mentions(l, value, words)]
+        mine = [l for l in dict.fromkeys(answer["lines"]) if said(answer, l) and mentions(l, value, words)]
         def named(a):
-            plain = [normal(l) for l in dict.fromkeys(a["lines"]) if not is_echo(l, value)]
+            plain = [normal(l) for l in dict.fromkeys(a["lines"]) if said(a, l)]
             return sum(p.count(normal(value)) + sum(p.count(normal(w)) for w in words if w) for p in plain)
         theirs = max((named(a) for other, a in answers.values() if other != step), default=0)
         hits = mine if named(answer) > theirs else [l for l in mine if l in own]
