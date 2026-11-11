@@ -3412,10 +3412,20 @@ fn kept_session(host: &str) -> Vec<unbrowse_learn::mint::SeedCookie> {
     }
     let jar: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_path(host), &unbrowse_files::JAR);
     let scope: std::collections::BTreeMap<String, String> = store::read_json(&store::jar_scope_path(host), &unbrowse_files::JAR);
+    // Each cookie's path and whether a page's script may read it, as the browser that earned it had them: a cookie whose
+    // HttpOnly was never recorded is set HttpOnly, out of the page's script's reach.
+    let meta: std::collections::BTreeMap<String, unbrowse_learn::client::CookieMeta> =
+        unbrowse_files::JAR.read_at(&unbrowse_learn::client::meta_path(&store::jars_dir(), host)).ok().flatten().unwrap_or_default();
     let tokens = header_tokens(host);
     jar.into_iter()
         .filter(|(name, _)| !tokens.contains(name))
-        .map(|(name, value)| unbrowse_learn::mint::SeedCookie { domain: scope.get(&name).cloned(), name, value })
+        .map(|(name, value)| unbrowse_learn::mint::SeedCookie {
+            domain: scope.get(&name).cloned(),
+            path: meta.get(&name).map(|m| m.path.clone()),
+            http_only: meta.get(&name).and_then(|m| m.http_only),
+            name,
+            value,
+        })
         .collect()
 }
 
@@ -4640,8 +4650,8 @@ mod tests {
         assert_eq!(
             seed,
             [
-                unbrowse_learn::mint::SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None },
-                unbrowse_learn::mint::SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) },
+                unbrowse_learn::mint::SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() },
+                unbrowse_learn::mint::SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), ..Default::default() },
             ]
         );
         let mut s = store::load_settings();

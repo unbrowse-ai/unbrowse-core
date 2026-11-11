@@ -195,13 +195,13 @@ mod tests {
     /// said.
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
-        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) };
+        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/" },
-                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/" },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false },
             ] })
         );
     }
@@ -639,20 +639,39 @@ pub struct MintOptions {
 }
 
 /// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
+/// It is set as the browser that earned it had it: on its `path` (the root when none was recorded), and kept from the
+/// page's script unless it is known not to be HttpOnly (`http_only` of `Some(false)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedCookie {
     pub name: String,
     pub value: String,
     pub domain: Option<String>,
+    pub path: Option<String>,
+    pub http_only: Option<bool>,
+}
+
+impl SeedCookie {
+    /// Whether a page's script may read it: only when it is known not to be HttpOnly.
+    pub fn shown_to_script(&self) -> bool {
+        self.http_only == Some(false)
+    }
+
+    /// The path it goes to: the one recorded, or the root.
+    pub fn path(&self) -> &str {
+        self.path.as_deref().filter(|p| p.starts_with('/')).unwrap_or("/")
+    }
 }
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
     let list: Vec<serde_json::Value> = cookies
         .iter()
-        .map(|c| match &c.domain {
-            Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": "/" }),
-            None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": "/" }),
+        .map(|c| {
+            let http_only = !c.shown_to_script();
+            match &c.domain {
+                Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+            }
         })
         .collect();
     serde_json::json!({ "cookies": list })
