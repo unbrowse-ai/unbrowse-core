@@ -1259,7 +1259,7 @@ struct Reads {
 }
 
 #[derive(Debug)]
-enum Read {
+enum Answer {
     /// A fresh answer: no read.
     Known(Option<Identity>),
     /// Read the registry; the allowance is spent.
@@ -1273,19 +1273,19 @@ impl Reads {
         Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now }
     }
 
-    fn ask(&mut self, id: &str, now: Instant) -> Read {
+    fn ask(&mut self, id: &str, now: Instant) -> Answer {
         if let Some((at, answer)) = self.answers.get(id) {
             if now.saturating_duration_since(*at) < REGISTRY_FRESH {
-                return Read::Known(answer.clone());
+                return Answer::Known(answer.clone());
             }
         }
         self.tokens = (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * REGISTRY_READS_PER_SECOND).min(REGISTRY_READ_BURST);
         self.at = now;
         if self.tokens < 1.0 {
-            return Read::Later;
+            return Answer::Later;
         }
         self.tokens -= 1.0;
-        Read::Read
+        Answer::Read
     }
 
     /// Keeps what the registry answered for `id`. A failed read is never kept: it said nothing.
@@ -1323,13 +1323,13 @@ fn start_lookups<R: Registry>(swarm: &Swarm<Behaviour>, st: &mut State, registry
             let reads_now = || reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let asked = reads_now().ask(&claim.identity, Instant::now());
             let answer = match asked {
-                Read::Known(identity) => Ok(Ok(identity)),
-                Read::Later => {
+                Answer::Known(identity) => Ok(Ok(identity)),
+                Answer::Later => {
                     sut_reachable!("a peer was left unjudged because the node had read the registry as often as it may", &serde_json::json!({ "peer": peer.to_string() }));
                     let _ = itx.send(Inner::Unread(peer));
                     return;
                 }
-                Read::Read => {
+                Answer::Read => {
                     let answer = tokio::time::timeout(wait, registry.identity(&claim.identity)).await;
                     if let Ok(Ok(identity)) = &answer {
                         reads_now().answered(claim.identity.clone(), identity.clone(), Instant::now());
@@ -2694,21 +2694,21 @@ mod tests {
     fn peers_cannot_make_the_node_read_the_registry_past_its_rate() {
         let t = Instant::now();
         let mut reads = Reads::new(t);
-        let fresh_ids: Vec<Read> = (0..1000).map(|n| reads.ask(&n.to_string(), t)).collect();
-        assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Read::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
-        assert!(matches!(reads.ask("7", t + Duration::from_millis(500)), Read::Later));
-        assert!(matches!(reads.ask("7", t + Duration::from_secs(1)), Read::Read), "one a second");
+        let fresh_ids: Vec<Answer> = (0..1000).map(|n| reads.ask(&n.to_string(), t)).collect();
+        assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Answer::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
+        assert!(matches!(reads.ask("7", t + Duration::from_millis(500)), Answer::Later));
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1)), Answer::Read), "one a second");
         let known = Identity { id: "7".into(), anchor: [1; 32], nodes: vec![] };
         reads.answered("7".into(), Some(known), t + Duration::from_secs(1));
         reads.answered("8".into(), None, t + Duration::from_secs(1));
         // Asked again and again, by any number of peers, an identity read lately costs nothing.
         for _ in 0..100 {
-            assert!(matches!(reads.ask("7", t + Duration::from_secs(2)), Read::Known(Some(ref i)) if i.id == "7"));
-            assert!(matches!(reads.ask("8", t + Duration::from_secs(2)), Read::Known(None)), "nobody there, lately");
+            assert!(matches!(reads.ask("7", t + Duration::from_secs(2)), Answer::Known(Some(ref i)) if i.id == "7"));
+            assert!(matches!(reads.ask("8", t + Duration::from_secs(2)), Answer::Known(None)), "nobody there, lately");
         }
-        assert!(matches!(reads.ask("9", t + Duration::from_secs(2)), Read::Read), "the allowance wasn't spent on them");
+        assert!(matches!(reads.ask("9", t + Duration::from_secs(2)), Answer::Read), "the allowance wasn't spent on them");
         // Once old it is read again, so a node an identity just added counts.
-        assert!(matches!(reads.ask("7", t + Duration::from_secs(1) + REGISTRY_FRESH + Duration::from_secs(5)), Read::Read));
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1) + REGISTRY_FRESH + Duration::from_secs(5)), Answer::Read));
         // What is remembered is bounded.
         for n in 0..(2 * REGISTRY_REMEMBERED) {
             reads.answered(format!("x{n}"), None, t + Duration::from_secs(30));
