@@ -32,7 +32,7 @@ use crate::sync::Locked;
 pub(crate) const SHORTEST: usize = 4;
 /// A session value at least this long is masked wherever it stands, inside a longer word too; a shorter one only where
 /// it stands whole.
-pub(crate) const ANYWHERE: usize = 12;
+pub(crate) const ANYWHERE: usize = unbrowse_learn::trace::WRITTEN_ANYWHERE;
 /// What an agent reads where a session value stood.
 pub(crate) const SAID: &str = "{session}";
 
@@ -55,8 +55,9 @@ impl Held {
             if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST {
                 continue;
             }
-            let to = if v.chars().count() >= ANYWHERE { &mut anywhere } else { &mut whole };
-            for f in crate::browse::said_forms(&v) {
+            let long = v.chars().count() >= ANYWHERE;
+            for (f, within) in unbrowse_learn::trace::written_forms(&v) {
+                let to = if long || within { &mut anywhere } else { &mut whole };
                 if f.chars().count() >= SHORTEST && !to.contains(&f) {
                     to.push(f);
                 }

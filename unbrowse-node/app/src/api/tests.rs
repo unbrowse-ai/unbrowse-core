@@ -498,6 +498,48 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
+/// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
+/// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
+/// refuses an agent's call too, naming which.
+#[test]
+fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
+    use base64::Engine;
+    let _home = store::scratch_home("owners-own-written");
+    let private = "case-4471-private";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(private);
+    let input = json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private });
+    let mut r = owners_route("in-body-b64", 1, private, json!([
+        step_of("POST", "https://shop.example/api/cases?q={q}", json!([input, { "loc": { "in": "json", "key": "/t" }, "class": "constant", "value": b64 }])),
+    ]));
+    r.graph.steps[0].body = Some(unbrowse_learn::Body::Json { template: json!({ "t": b64 }), types: Default::default() });
+    r.root = "https://shop.example/cases".into();
+    r.read_by = Some(store::ReadBy::current());
+    r.walk_without_fragment = true;
+    r.page_made = Some(Vec::new());
+    let refused = r.callable_by_an_agent().expect_err("base64 in a body constant");
+    assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
+    let shared = crate::recipe::compile_with(&r, false).expect_err("not listed");
+    assert!(shared.contains("still appears"), "{shared}");
+    // What the signing sandbox runs with.
+    let plain = || {
+        let mut r = owners_route("kept", 1, private, json!([step_of("GET", "https://shop.example/api/cases?q={q}", json!([input]))]));
+        r.root = "https://shop.example/cases".into();
+        r
+    };
+    assert!(plain().callable_by_an_agent().is_ok(), "nothing kept, nothing refused");
+    let mut script = plain();
+    script.graph.scripts = vec![unbrowse_learn::signing::Script { url: "https://shop.example/app.js".into(), body: format!("var last = \"{private}\";") }];
+    let mut api = plain();
+    api.graph.api = vec![unbrowse_learn::signing::Answer { url: "https://shop.example/api/me".into(), status: 200, mime: "application/json".into(), body: json!({ "recent": b64 }).to_string() }];
+    let mut page = plain();
+    page.graph.page_html = Some(format!("<p>Results for &quot;{private}&quot;</p>"));
+    for (kept, key) in [(script, "scripts"), (api, "api"), (page, "page_html")] {
+        let refused = kept.callable_by_an_agent().expect_err(key);
+        assert!(refused.contains(&format!("the route's kept {key}")) && !refused.contains(private), "{refused}");
+    }
+}
+
 /// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
 /// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
 /// itself it hears back as it was.

@@ -580,8 +580,8 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     let decoded = percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned();
     // On a page whose address has a fragment, what was taken out may be what the fragment held, however short: it must
     // be gone whole, whatever its length.
-    let gone_whole = |v: &str| fragment.is_some() && !v.is_empty() && (unbrowse_learn::trace::carries_whole(&text, v) || unbrowse_learn::trace::carries_whole(&decoded, v));
-    if let Some((_, at)) = removed.iter().find(|(v, _)| gone_whole(v) || (v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str())))) {
+    let gone_whole = |v: &str| fragment.is_some() && !v.is_empty() && (unbrowse_learn::trace::carries_written(&text, v) || unbrowse_learn::trace::carries_written(&decoded, v));
+    if let Some((_, at)) = removed.iter().find(|(v, _)| gone_whole(v) || (v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str()) || unbrowse_learn::trace::carries_written(&text, v)))) {
         return Err(refuse(format!("the value at {at} is personal and still appears elsewhere in the route")));
     }
     // And a value the fragment carried appears nowhere at all, whatever its length: the body isn't listed rather than
@@ -592,7 +592,7 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     }
     let sent = String::from_utf8(canonical_json(&sent)).unwrap_or_default();
     let whole = fragment.iter().flat_map(|f| [f.clone(), percent_encoding::percent_decode_str(f).decode_utf8_lossy().into_owned()]);
-    if whole.filter(|f| !f.trim_start_matches(['#', '/', '!', '?']).is_empty()).any(|f| unbrowse_learn::trace::carries_whole(&sent, f.trim_start_matches(['#', '/', '!', '?']))) {
+    if whole.filter(|f| !f.trim_start_matches(['#', '/', '!', '?']).is_empty()).any(|f| unbrowse_learn::trace::carries_written(&sent, f.trim_start_matches(['#', '/', '!', '?']))) {
         return Err(refuse("the walked address's fragment still appears in the route: what the fragment held never leaves this node"));
     }
     // What the owner's session gave appears nowhere either, matched whole whatever its length: a flag or a single
@@ -600,19 +600,19 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     if let Some((name, _)) = given_values.iter().find(|(_, v)| still_carries(&sent, v)) {
         return Err(refuse(format!("the value the owner's session gave for {name} still appears in the route: what the owner typed or chose never leaves this node")));
     }
-    if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_whole(&sent, v)) {
+    if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_written(&sent, v)) {
         return Err(refuse(format!("the value the walked address carried in its fragment for {name} still appears in the route: what the fragment held never leaves this node")));
     }
     Ok(recipe)
 }
 
-/// Whether `text` (what a call would send, as JSON) still carries `value`, a value the owner's own session gave: whole,
-/// at any layer of escaping (`trace::carries_whole`), whatever its length but a flag or a single character
-/// (`slots::bound_by_key`), which carries nothing of the owner's and turns up anywhere. The one reading of "still
-/// carries": the sharing boundary refuses a body by it, and an agent's call refuses a route by it
-/// (`store::Route::callable_by_an_agent`).
+/// Whether `text` (what a call would send or run with, as JSON) still carries `value`, a value the owner's own session
+/// gave: however it is written (`trace::carries_written`: as itself, escaped for an address, JSON or markup, or as
+/// base64, at any layer), whatever its length but a flag or a single character (`slots::bound_by_key`), which carries
+/// nothing of the owner's and turns up anywhere. The sharing boundary refuses a body by it, and an agent's call
+/// refuses a route by it (`store::Route::callable_by_an_agent`).
 pub fn still_carries(text: &str, value: &str) -> bool {
-    !unbrowse_learn::slots::bound_by_key(value) && unbrowse_learn::trace::carries_whole(text, value)
+    !unbrowse_learn::slots::bound_by_key(value) && unbrowse_learn::trace::carries_written(text, value)
 }
 
 /// The pairs `root` (the owner's walked address) carried only in its fragment, never in its query: what never reached

@@ -630,8 +630,9 @@ impl Route {
     /// - the page the route was learned on (the root a heal walks again) keeps none of it: its query and fragment go,
     ///   and its path too if that still carries it;
     /// - and then, if what the call would send (each step's address, body and fixed values, with where each was seen,
-    ///   and the page a signing bridge boots) still carries a value the owner's session gave, read as the sharing
-    ///   boundary reads it (`recipe::still_carries`), the call is refused by the place it sits.
+    ///   and everything else of the graph the call or the signing sandbox runs with: the page, its kept page, scripts and
+    ///   answers) still carries a value the owner's session gave, however written, read as the sharing boundary reads
+    ///   it (`recipe::still_carries`), the call is refused by the place it sits.
     pub fn callable_by_an_agent(&self) -> Result<Route, String> {
         let mut r = self.usable_by_an_agent();
         let own = self.owners_own();
@@ -682,8 +683,20 @@ impl Route {
                 return Err(refused(format!("step {}", n + 1)));
             }
         }
-        if r.graph.page.as_deref().is_some_and(|p| carries(p).is_some()) {
-            return Err(refused("the page the route boots".into()));
+        // And everything else of the graph a call sends or runs with, read from the graph as it is serialised, so a field
+        // added to it later is read too: the page a signing bridge boots, its kept page, scripts and the answers the
+        // sandbox replays (`page`, `page_html`, `scripts`, `api`), a door's record. Only an answer's shape is left out:
+        // it holds key names and types, and nothing in it is sent.
+        let mut whole = serde_json::to_value(&r.graph).unwrap_or_default();
+        for step in whole.get_mut("steps").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+            if let Some(m) = step.as_object_mut() {
+                m.remove("response_shape");
+            }
+        }
+        if let Some(m) = whole.as_object() {
+            if let Some((key, _)) = m.iter().find(|(_, v)| carries(&v.to_string()).is_some()) {
+                return Err(refused(format!("the route's kept {key}")));
+            }
         }
         Ok(r)
     }
