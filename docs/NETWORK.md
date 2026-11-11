@@ -134,6 +134,14 @@ refused (`NEXT_IN_LINE`), while they stay connected. When a remembered peer's he
 ahead of every hello not remembered, even past the 256, so peers that keep arriving can't refuse it again on every
 retry. A remembered peer that leaves, or doesn't answer when asked again, gives its place up.
 
+Reads are also bounded in time, so peers can't make the node hammer its RPC. The registry's answer about an identity
+(found, or nobody there) is kept 10 s (`REGISTRY_FRESH`), so peers naming one identity again and again, by retries,
+several nodes or fresh keys, cost one read. Reads for identities with no fresh answer come in a burst of 32, then one a
+second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello; past that a hello is left
+unjudged and asked again, as above. A failed read is never kept as an answer. Peers naming a new identity number each
+time can still use that allowance up, which delays new identities being admitted. It doesn't cut the node off from the
+RPC it pays and claims through.
+
 What remains, accepted: peer keys cost nothing and the node sets no limit on connections, so an attacker can keep every
 read, every waiting place and every next-in-line place filled with its own peers. A new honest peer refused while all
 64 next-in-line places are taken isn't remembered, and its retries (5 s, doubling to 300 s) can keep finding them taken.

@@ -61,7 +61,7 @@ use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::admission::{self, Claim, Refusal, Registry, Rules};
+use crate::admission::{self, Claim, Identity, Refusal, Registry, Rules};
 use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
 use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
@@ -1238,6 +1238,68 @@ impl Lookups {
     }
 }
 
+/// How long the registry's answer about one identity stands before it is read again: short, so a node its identity
+/// has just added is admitted soon after, and long enough that peers naming one identity again and again (retries,
+/// several nodes, fresh keys) cost one read.
+const REGISTRY_FRESH: Duration = Duration::from_secs(10);
+/// Identities whose answers are remembered, at most.
+const REGISTRY_REMEMBERED: usize = 4096;
+/// Registry reads for identities with no fresh answer: a burst, then one a second, however many peers say hello. Keys
+/// and identity numbers cost a peer nothing, so without it peers naming a new one each time would have the node read
+/// the chain as fast as they connect, and the RPC the node pays and claims through would turn it away. Past it a hello
+/// is left unjudged and asked again later, as one whose read failed is.
+const REGISTRY_READ_BURST: f64 = 32.0;
+const REGISTRY_READS_PER_SECOND: f64 = 1.0;
+
+/// The registry's recent answers, by the identity as a peer named it, and the allowance for reads past them.
+struct Reads {
+    answers: HashMap<String, (Instant, Option<Identity>)>,
+    tokens: f64,
+    at: Instant,
+}
+
+#[derive(Debug)]
+enum Read {
+    /// A fresh answer: no read.
+    Known(Option<Identity>),
+    /// Read the registry; the allowance is spent.
+    Read,
+    /// The allowance is spent: ask again later.
+    Later,
+}
+
+impl Reads {
+    fn new(now: Instant) -> Reads {
+        Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now }
+    }
+
+    fn ask(&mut self, id: &str, now: Instant) -> Read {
+        if let Some((at, answer)) = self.answers.get(id) {
+            if now.saturating_duration_since(*at) < REGISTRY_FRESH {
+                return Read::Known(answer.clone());
+            }
+        }
+        self.tokens = (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * REGISTRY_READS_PER_SECOND).min(REGISTRY_READ_BURST);
+        self.at = now;
+        if self.tokens < 1.0 {
+            return Read::Later;
+        }
+        self.tokens -= 1.0;
+        Read::Read
+    }
+
+    /// Keeps what the registry answered for `id`. A failed read is never kept: it said nothing.
+    fn answered(&mut self, id: String, answer: Option<Identity>, now: Instant) {
+        if !self.answers.contains_key(&id) && self.answers.len() >= REGISTRY_REMEMBERED {
+            self.answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < REGISTRY_FRESH);
+            if self.answers.len() >= REGISTRY_REMEMBERED {
+                return;
+            }
+        }
+        self.answers.insert(id, (now, answer));
+    }
+}
+
 /// Says the read for `peer` has ended when dropped, so a read that panics gives its place back too.
 struct LookupEnds(mpsc::UnboundedSender<Inner>, PeerId);
 
@@ -1255,10 +1317,27 @@ fn start_lookups<R: Registry>(swarm: &Swarm<Behaviour>, st: &mut State, registry
             st.lookups.done(peer);
             continue;
         }
-        let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
+        let (registry, itx, rules, wait, reads) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout, st.reads.clone());
         tokio::spawn(async move {
             let _ends = LookupEnds(itx.clone(), peer);
-            match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
+            let reads_now = || reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let asked = reads_now().ask(&claim.identity, Instant::now());
+            let answer = match asked {
+                Read::Known(identity) => Ok(Ok(identity)),
+                Read::Later => {
+                    sut_reachable!("a peer was left unjudged because the node had read the registry as often as it may", &serde_json::json!({ "peer": peer.to_string() }));
+                    let _ = itx.send(Inner::Unread(peer));
+                    return;
+                }
+                Read::Read => {
+                    let answer = tokio::time::timeout(wait, registry.identity(&claim.identity)).await;
+                    if let Ok(Ok(identity)) = &answer {
+                        reads_now().answered(claim.identity.clone(), identity.clone(), Instant::now());
+                    }
+                    answer
+                }
+            };
+            match answer {
                 Ok(Ok(identity)) => {
                     let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
                     // A peer counts under the identity as the registry names it, never as the peer spelled it:
@@ -1288,6 +1367,8 @@ struct State {
     registry_timeout: Duration,
     /// The registry reads for hellos, running and waiting (`Lookups`).
     lookups: Lookups,
+    /// The registry's recent answers and the allowance for reads past them (`Reads`).
+    reads: Arc<std::sync::Mutex<Reads>>,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -1380,6 +1461,7 @@ impl State {
             refusal_ttl: cfg.refusal_ttl,
             registry_timeout: cfg.registry_timeout,
             lookups: Lookups::default(),
+            reads: Arc::new(std::sync::Mutex::new(Reads::new(Instant::now()))),
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -2603,6 +2685,35 @@ mod tests {
         let late = PeerId::random();
         assert_eq!(lookups.offer(late, claim()), Offer::Full);
         assert!(lookups.next_in_line.contains(&late));
+    }
+
+    /// Peers can't have the node read the registry faster than its allowance, however many fresh keys or identity
+    /// numbers they name: an identity read lately is answered from that read, and past the burst a read waits its
+    /// turn at the steady rate. A failed read is never kept as an answer, and an answer is read afresh once it is old.
+    #[test]
+    fn peers_cannot_make_the_node_read_the_registry_past_its_rate() {
+        let t = Instant::now();
+        let mut reads = Reads::new(t);
+        let fresh_ids: Vec<Read> = (0..1000).map(|n| reads.ask(&n.to_string(), t)).collect();
+        assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Read::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
+        assert!(matches!(reads.ask("7", t + Duration::from_millis(500)), Read::Later));
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1)), Read::Read), "one a second");
+        let known = Identity { id: "7".into(), anchor: [1; 32], nodes: vec![] };
+        reads.answered("7".into(), Some(known), t + Duration::from_secs(1));
+        reads.answered("8".into(), None, t + Duration::from_secs(1));
+        // Asked again and again, by any number of peers, an identity read lately costs nothing.
+        for _ in 0..100 {
+            assert!(matches!(reads.ask("7", t + Duration::from_secs(2)), Read::Known(Some(ref i)) if i.id == "7"));
+            assert!(matches!(reads.ask("8", t + Duration::from_secs(2)), Read::Known(None)), "nobody there, lately");
+        }
+        assert!(matches!(reads.ask("9", t + Duration::from_secs(2)), Read::Read), "the allowance wasn't spent on them");
+        // Once old it is read again, so a node an identity just added counts.
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1) + REGISTRY_FRESH + Duration::from_secs(5)), Read::Read));
+        // What is remembered is bounded.
+        for n in 0..(2 * REGISTRY_REMEMBERED) {
+            reads.answered(format!("x{n}"), None, t + Duration::from_secs(30));
+        }
+        assert!(reads.answers.len() <= REGISTRY_REMEMBERED);
     }
 
     /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
