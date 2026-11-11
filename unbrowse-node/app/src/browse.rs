@@ -379,67 +379,11 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
     });
 }
 
-/// The ways a page may say back a value the node typed: as itself; as an address carries it (percent-encoded, or
-/// form-encoded with `+` for a space), which is how a form sent by GET or a fragment shows it in `get url`; as markup
-/// or a JSON string escapes it (`innerHTML`, an attribute, a script's answer); and as base64, whole or inside a longer
-/// encoding at any of the three places it can start. These cover the ways a page or a script says a value back as
-/// text: they are a second line, behind the rule that no script runs where a secret may sit
-/// ([`no_script_near_a_login`]), since a script can always say it some other way.
+/// The ways a page may say back a value the node typed (`trace::written_forms`, the one list of how a value may be
+/// written): a second line, behind the rule that no script runs where a secret may sit ([`no_script_near_a_login`]),
+/// since a script can always say it some other way.
 pub(crate) fn said_forms(value: &str) -> Vec<String> {
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    use base64::Engine;
-    let mut forms = vec![value.to_string()];
-    let mut add = |f: String| {
-        if !f.is_empty() && !forms.contains(&f) {
-            forms.push(f);
-        }
-    };
-    add(percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string());
-    add(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>());
-    if let Ok(json) = serde_json::to_string(value) {
-        add(json[1..json.len() - 1].to_string());
-    }
-    // Markup: what a text node's serialisation escapes, what an attribute's does, and every quote said by name or
-    // number, as servers and libraries write them.
-    let escaped = |quote: &str, apos: &str, all: bool| {
-        value.chars().fold(String::new(), |mut out, c| {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '<' if all => out.push_str("&lt;"),
-                '>' if all => out.push_str("&gt;"),
-                '"' if !quote.is_empty() => out.push_str(quote),
-                '\'' if !apos.is_empty() => out.push_str(apos),
-                '\u{a0}' => out.push_str("&nbsp;"),
-                c => out.push(c),
-            }
-            out
-        })
-    };
-    add(escaped("", "", true));
-    add(escaped("&quot;", "", false));
-    for (quote, apos) in [("&quot;", "&#39;"), ("&quot;", "&#x27;"), ("&#34;", "&#39;"), ("&quot;", "&apos;"), ("&#x22;", "&#x27;")] {
-        add(escaped(quote, apos, true));
-    }
-    // Base64, standard and for addresses, whole (with its padding or without) ...
-    let bytes = value.as_bytes();
-    for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
-        add(engine.encode(bytes));
-    }
-    // ... and the part of it a longer encoding always holds, wherever the value starts in it: at an offset of k bytes
-    // into a group of three, the first characters mix in what came before and the last what comes after.
-    for k in 0..3usize {
-        let mut shifted = vec![0u8; k];
-        shifted.extend_from_slice(bytes);
-        let head = (k * 8).div_ceil(6);
-        let tail = usize::from(shifted.len() % 3 != 0);
-        for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
-            let all = engine.encode(&shifted);
-            if let Some(core) = all.get(head..all.len().saturating_sub(tail)).filter(|c| c.len() >= 4) {
-                add(core.to_string());
-            }
-        }
-    }
-    forms
+    unbrowse_learn::trace::written_forms(value).into_iter().map(|(f, _)| f).collect()
 }
 
 /// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
