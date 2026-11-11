@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -1801,22 +1802,48 @@ def walks_started(log_lines):
     return out
 
 
+def owners_folder(path):
+    """Makes `path` a folder its owner alone can read, or refuses: one made now is made so, one already there that is
+    this user's is narrowed to the owner, and one that is a link, not a folder, or someone else's is refused, since a
+    case holds the session that walked and the page's whole address, fragment and all."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    held = os.lstat(path)
+    if stat.S_ISLNK(held.st_mode) or not stat.S_ISDIR(held.st_mode):
+        raise PermissionError(f"{path} is not a folder of its own: a walk's case is kept only in its owner's folder")
+    if held.st_uid != os.getuid():
+        raise PermissionError(f"{path} is another user's: a walk's case is kept only in its owner's folder")
+    if held.st_mode & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def write_private(path, text):
+    """Writes `text` to `path` for its owner alone (0600), whatever was there, never through a link."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
 def keep_walks(log_lines, walks_dir, corpus):
     """Moves each walk's capture into the corpus as a case of its own, with the page and the goal it was walked for:
     what the learner reads again offline (`learn/corpus.rs`). A walk that recorded nothing is no case. A capture holds
-    the session that walked, so the corpus is made for its owner alone and is never the repository's."""
-    walks_dir, corpus = Path(walks_dir), Path(corpus)
-    corpus.mkdir(mode=0o700, parents=True, exist_ok=True)
+    the session that walked, and the case the page's whole address, so the corpus and every case in it are their
+    owner's alone (`owners_folder`, files 0600), and are never the repository's."""
+    walks_dir, corpus = Path(walks_dir), owners_folder(corpus)
     kept = []
     for walk, case in sorted(walks_started(log_lines).items()):
         capture = walks_dir / f"learn_{walk}.jsonl"
         if not capture.is_file() or capture.stat().st_size == 0:
             continue
         host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
-        home = corpus / f"{host.removeprefix('www.')}--{walk}"
-        home.mkdir(mode=0o700, exist_ok=True)
+        home = owners_folder(corpus / f"{host.removeprefix('www.')}--{walk}")
         shutil.move(str(capture), str(home / capture.name))
-        (home / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n")
+        os.chmod(home / capture.name, 0o600)
+        write_private(home / "case.json", json.dumps(case, indent=2, ensure_ascii=False) + "\n")
         kept.append(home.name)
     return kept
 
