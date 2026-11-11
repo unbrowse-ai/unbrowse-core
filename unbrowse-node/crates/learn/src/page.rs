@@ -47,21 +47,13 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     states.extend(attribute_states(&doc));
     let state = states.into_iter().filter(|(_, v)| v.is_object() || v.is_array()).max_by_key(|(n, _)| *n).map(|(_, v)| v);
 
-    // The page's own content first: a search's results live in its main region, and a header's menu (a hundred links
-    // and labels) would spend the whole text budget before the results are reached. `main`, its ARIA role, the ids
-    // pages use for it, or an article; the body when a page names none.
-    let main = doc
-        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
-        .next()
-        .map(|e| e.id());
     // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
     // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
     // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
     let skip = sel("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]");
     let skipped: std::collections::HashSet<_> = doc.select(&skip).flat_map(|e| e.descendants().map(|n| n.id())).collect();
-    let mut text = String::new();
-    let root = main.and_then(|id| doc.tree.get(id)).or_else(|| doc.select(&sel("body")).next().map(|e| *e));
-    if let Some(root) = root {
+    let text_under = |root: scraper::ElementRef<'_>| {
+        let mut text = String::new();
         for node in root.descendants() {
             if skipped.contains(&node.id()) {
                 continue;
@@ -76,6 +68,23 @@ pub fn read(body: &str, base: &url::Url) -> Value {
             if text.len() > TEXT_LIMIT {
                 break;
             }
+        }
+        text
+    };
+    // The page's own content first: a search's results live in its main region, and a header's menu (a hundred links
+    // and labels) would spend the whole text budget before the results are reached. `main`, its ARIA role, the ids
+    // pages use for it, or an article; the body when a page names none. A region is the page's main one for what it
+    // holds, not for its name: one that sits in the page's chrome or reads nothing (a "skip to main content" link,
+    // a header called `navbar-main`) is passed over, or a page full of results would read as empty.
+    let (main, mut text) = doc
+        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
+        .filter(|e| !skipped.contains(&e.id()))
+        .map(|e| (Some(e.id()), text_under(e)))
+        .find(|(_, text)| !text.is_empty())
+        .unwrap_or((None, String::new()));
+    if main.is_none() {
+        if let Some(body) = doc.select(&sel("body")).next() {
+            text = text_under(body);
         }
     }
 
@@ -420,6 +429,26 @@ fn squash(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page's main region is the one that holds its content, whatever is named like one: a "skip to main content"
+    /// link and a header called `navbar-main` come first in the document and read nothing, and the results below them
+    /// are still the page (Amazon Japan's search read as an empty page, so a 239-byte script stood as its answer).
+    #[test]
+    fn a_region_named_main_that_reads_nothing_is_not_the_main_region() {
+        let body = r##"<!doctype html><html><head><title>Results</title></head><body>
+            <a href="#skip" id="nav-assist-skip-to-main-content"></a>
+            <header id="navbar-main"><a href="/cart">Cart</a></header>
+            <div id="search"><a href="/dp/1">Steel flask 500 ml</a><span>1,980</span></div>
+            <footer>About</footer></body></html>"##;
+        let page = read(body, &"https://www.shop.example/s?k=flask".parse().unwrap());
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains("Steel flask 500 ml") && text.contains("1,980"), "{text:?}");
+        assert!(!text.contains("Cart") && !text.contains("About"), "the chrome stays out: {text:?}");
+        // A main region that does hold the content is still read alone.
+        let body = r#"<!doctype html><html><body><div id="promo">Deals today</div><main><p>Steel flask</p></main></body></html>"#;
+        let page = read(body, &"https://www.shop.example/s?k=flask".parse().unwrap());
+        assert_eq!(page["text"].as_str().unwrap(), "Steel flask");
+    }
 
     /// A search page's results are its main region's: a header's menu of a hundred links would spend the answer's text
     /// budget before the results are reached, and the page would answer with its own navigation (Food Network's
