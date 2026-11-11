@@ -1180,7 +1180,8 @@ pub(crate) fn earned_at_the_door(
             Some(d) => sent_to(d, host),
             None => host.eq_ignore_ascii_case(site),
         };
-        reaches && crate::http::path_matches(c.path(), url.path())
+        // Never in the clear: the seed keeps no Secure flag, so every cookie of it is held to one.
+        reaches && crate::http::path_matches(c.path(), url.path()) && crate::client::secure_context(url)
     };
     let cookie_header = |url: &url::Url| -> String { seed.iter().filter(|c| goes(c, url)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ") };
     let mut earned: Vec<(String, String, Option<String>)> = Vec::new();

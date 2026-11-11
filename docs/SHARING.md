@@ -237,7 +237,7 @@ it said; a cookie whose path was never recorded goes as a root-path cookie. A pa
 sandbox, a door's own page) reads in `document.cookie` only what a browser shows a script on that page: the cookies that
 go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). The page's own code asks, through the
 node, only the origins the route's graph names, redirects included, as every step of the call does
-(`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A cookie whose HttpOnly was
+(`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A door's own page that a call computes instead of opening a browser (`client::RouteClient::compute_the_door`) is held to the same rules: its scripts and calls go through the call's `Within`, carry only the cookies a browser would send them and this call may carry, its script reads only cookies known not to be HttpOnly, and what it earns joins the jar through the checks an answer's cookies meet, never replacing the owner's session. A cookie whose HttpOnly was
 never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script, and set HttpOnly when a walk's
 browser is seeded with it (`session::seed_params`). A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
