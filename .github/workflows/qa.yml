@@ -1,7 +1,11 @@
-# QA by an agent: a node built from the pull request runs on a Mac, and Claude uses it the way every agent does,
-# through its MCP tools, working through .github/qa/checklist.md (learn and call a route, browse a page that needs
-# hands, sign in from the vault without seeing the password, the refusals). The report goes on the pull request; a
-# check that fails fails the job.
+# QA by an agent: a built node runs on a Mac, and Claude uses it the way every agent does, through its MCP tools,
+# working through .github/qa/checklist.md (learn and call a route, browse a page that needs hands, sign in from the
+# vault without seeing the password, the refusals). A check that fails fails the job.
+#
+# It runs nightly on staging, by hand, and on a pull request when someone gives it the `qa` label: its node is then
+# built from the pull request and the report goes on it. It does not run on each push. An agent's run spends the
+# Claude subscription's weekly allowance, and a day of pushes to one pull request once spent all of it, leaving every
+# later run failing on the limit. For a later commit, take the label off and put it back.
 #
 # Needs a Claude credential as a repository secret: ANTHROPIC_API_KEY (an API key) or CLAUDE_CODE_OAUTH_TOKEN (a
 # subscription, from `claude setup-token`). `/install-github-app` in Claude Code adds either. Without one the job says
@@ -14,12 +18,16 @@
 name: QA
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '47 20 * * *'
   workflow_dispatch:
+  pull_request:
+    types: [labeled]
 
+# Another label put on the pull request starts a run of this workflow that does nothing: in a group of its own, so it
+# never cancels the QA that is running.
 concurrency:
-  group: qa-${{ github.ref }}
+  group: qa-${{ github.ref }}-${{ github.event.label.name || 'run' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -27,7 +35,7 @@ permissions: {}
 jobs:
   qa:
     name: Claude QA
-    if: github.event.pull_request.draft != true
+    if: github.event_name != 'pull_request' || (github.event.label.name == 'qa' && github.event.pull_request.draft != true)
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 45
     permissions:
