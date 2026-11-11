@@ -1869,8 +1869,10 @@ async fn walk_tab(
             let body = response_body(&client, &session_id, &request_id).await;
             log.write(kept_bodies.line(&request_id, &resp, &body));
         }
-        // The record of addresses closes with how many it holds and whether any line failed to reach the file.
-        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed() }));
+        // The record of addresses closes with how many it holds, whether any line failed to reach the file, and how many
+        // of the browser's events the walk knows it lost (`missed`): a lost one may have been a move to an address with a
+        // fragment, so a reader takes a record that lost any as no record.
+        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed(), "missed": missed }));
     }
 
     if let Some(c) = cast.take() {
