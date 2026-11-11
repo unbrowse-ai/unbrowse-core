@@ -513,10 +513,14 @@ pub fn fragment_pairs(url: &url::Url) -> Vec<(String, String)> {
 /// is. It is a credential when the walk sends it where a credential goes (a cookie, or a header that isn't the browser's
 /// own: an `Authorization`, an API key's), or when the walk sends it to a site and no answer to a request that carried
 /// it says it back whole: a value the site was given only to check, as a typed password is read. A value the site says
-/// back (the search it ran) is what the page was asked. A value too short to be traced by itself
-/// (`provenance::MIN_TRACEABLE`) is never one: it turns up anywhere by chance.
+/// back (the search it ran) is what the page was asked. A flag or a single character (`slots::bound_by_key`) is never
+/// one.
+///
+/// This marks a value secret on the node's own copy of a route; it never clears one. What leaves the node with a shared
+/// route is decided at the sharing boundary from the owner's own address, whatever this says: a value the fragment
+/// carried is withheld there however the site answered (`recipe::compile_with`).
 pub fn fragment_credential(value: &str, exchanges: &[Exchange]) -> bool {
-    if value.len() < crate::provenance::MIN_TRACEABLE || crate::slots::bound_by_key(value) {
+    if crate::slots::bound_by_key(value) {
         return false;
     }
     let in_a_credentials_place = exchanges.iter().any(|e| {
@@ -527,7 +531,7 @@ pub fn fragment_credential(value: &str, exchanges: &[Exchange]) -> bool {
     });
     let carried: Vec<&Exchange> = exchanges
         .iter()
-        .filter(|e| carries_text(e.url.as_str(), value) || e.request_body.as_deref().is_some_and(|b| carries_text(b, value)))
+        .filter(|e| carries_whole(e.url.as_str(), value) || e.request_body.as_deref().is_some_and(|b| carries_whole(b, value)))
         .collect();
     let only_checked = !carried.is_empty() && !carried.iter().any(|e| e.response_body.as_deref().is_some_and(|b| carries_whole(b, value)));
     in_a_credentials_place || only_checked
@@ -881,7 +885,9 @@ mod tests {
         assert!(fragment_credential(token, &checked), "sent, and never said back");
         let search = [ex("https://api.app.example/search?q=dividend", &[("accept-language", "en")], None, r#"{"results":[{"title":"Dividend growth fund"}]}"#)];
         assert!(!fragment_credential("dividend", &search), "a search the site runs and says back");
-        assert!(!fragment_credential("en", &search), "too short to tell apart");
+        assert!(!fragment_credential("en", &search), "a short word the walk never sends whole");
+        let code = [ex("https://api.app.example/verify", &[("x-otp", "a1b2c")], None, r#"{"ok":true}"#)];
+        assert!(fragment_credential("a1b2c", &code), "a short code sent where a credential goes is one, however short");
         assert!(!fragment_credential("unsent", &search), "a value the walk never sends acted as nothing");
     }
 
