@@ -1,55 +1,55 @@
 {
   "repo": "lekt9/unbrowse-papers",
-  "ref": "origin/staging",
-  "commit": "415d6e196b519bafa8bc30d698e5020c7b5e2c47",
+  "ref": "origin/docs/route-coin-decisions-2026-11-11",
+  "commit": "33e14c74b7c2c93160245ca4618bdfc1b34c2203",
   "files": {
     "abstract.md": {
       "from": "papers/build/abstract.md",
-      "sha256": "84b6ea3b75e53cac837a7093658538d5adf8a2ba3af59e77113e51d36bdd2d7e"
+      "sha256": "82a23f43011db5ea9a938642b087b08bad355c8d9a6542b413813bc8108a99a0"
     },
     "abstract.pdf": {
       "from": "papers/build/abstract.pdf",
-      "sha256": "79faab525469deb5c81393c7b6ce4ad1ec6a0a08fd3ccdaae42987437b6de90f"
+      "sha256": "5439d10fffa56daa21290764943181837a40937fe62aa10b1bed638ca78ef5ba"
     },
     "whitepaper.md": {
       "from": "papers/build/whitepaper.md",
-      "sha256": "dbee7b795de3b99b9d2e48433b3e923e2905445fcd352ef502cb4be7dbbe7e4a"
+      "sha256": "895a4b38f312cefe40f19cb4e5bbd98777991baf412b0b7f18828cc58bc5e46d"
     },
     "whitepaper.pdf": {
       "from": "papers/build/whitepaper.pdf",
-      "sha256": "af8b8737e4d216612f7dc736172274c1ab068b204992345a5db6021c74ce6ee7"
+      "sha256": "7f87ac2b972e1dbb640e954e0f0f689befc7309cc2bba6319bde6425fbde8a22"
     },
     "economy.md": {
       "from": "papers/build/economy.md",
-      "sha256": "09c0ae9714ed7e88bf90ec6a46ee4530f597720ded3525f9f7b3adf05f885792"
+      "sha256": "bbe379d84919979d04639f74e378293d1c5a7b4ae9ff5eadbb9299f570596cf2"
     },
     "economy.pdf": {
       "from": "papers/build/economy.pdf",
-      "sha256": "04f15d7ad3d3045abcb3e5f87eca9eb4b670825cd11679ce3b9a07c568fdd82e"
+      "sha256": "b61e26eb7cf7fc7ae117838a02e37b39d8edbc25a30f5431aebe57371bf38979"
     },
     "selection.md": {
       "from": "papers/build/selection.md",
-      "sha256": "b329300576c5d6ff4469dab82d852512a93c8a78b4ab88f526712186130cd300"
+      "sha256": "e060c14f8b4b72510b75d0f70b5e5f449dc2de370d3543eb1e27d3aad6e1ea57"
     },
     "selection.pdf": {
       "from": "papers/build/selection.pdf",
-      "sha256": "43ec8c18aa890769f016f612736200c1ae4f1a26a08a1d79028ce491b6b8696e"
+      "sha256": "56edb6d046067bae8a2c0d9c0fa8a5ca43a4a1a990818349302d6a7d262cf675"
     },
     "protocol.md": {
       "from": "protocol/build/spec.md",
-      "sha256": "936212942e8a0b2334442179855ec080c13f960eb2a057023dfff3981fdec08e"
+      "sha256": "38a8038edf94059e22fbda730e95655b51b6406282f3180548cae884c040f05e"
     },
     "protocol.pdf": {
       "from": "protocol/build/spec.pdf",
-      "sha256": "e73cb748941d2b4daaff5aeb61300e36e976965e423137edf62dd702d33321ee"
+      "sha256": "a202b6be7c28126d0c7e118e2cf07e994cf88607902dfbba87b39b37696ad227"
     },
     "params.toml": {
       "from": "protocol/params.toml",
-      "sha256": "3a061f6c4f007df09a37ec71227ab7ae5ed4ebfe78ec4132842ee237f2109044"
+      "sha256": "517454a0ab02160e4ed4210a00647f7070b3fb04ed992d06f84bb6011ff7d5b1"
     },
     "mining-the-machine-web.pdf": {
       "from": "arxiv/main.pdf",
-      "sha256": "e861c7f7708c82508913f10e4369dca2379befa1953d811fb3c707540be2460e"
+      "sha256": "6a6594c6a1db8a7cea319f947421c617c408cdbde9fb18b27ecbcf3f8b9602f2"
     },
     "internal-apis-drift.pdf": {
       "from": "paper/internal-apis-maintenance.pdf",
