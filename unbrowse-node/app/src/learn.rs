@@ -564,7 +564,7 @@ fn written_names(trace: &Trace) -> std::collections::HashSet<String> {
 fn candidate(index: usize, e: &Exchange) -> Candidate {
     // A stream of events is a call like any other: its keys are the last event's, which is the one that carries the
     // answer (a search's list arrives after its head).
-    let parsed = e.json_body().or_else(|| unbrowse_learn::trace::event_stream_json(e.response_body.as_deref().unwrap_or_default()));
+    let parsed = e.json_body();
     let page = e.resource_type.as_deref() == Some("Document");
     let shape = answer_shape(page, parsed.as_ref(), &answer_of(e));
     let keys = parsed
@@ -648,9 +648,7 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
     }
     // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), or one
     // read back inside the name its own address gave it, answers with them as much as one that sends them at once.
-    let json = e.response_mime.contains("json")
-        || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']) || unbrowse_learn::trace::event_stream_json(b).is_some())
-        || e.padded_json().is_some();
+    let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '['])) || e.own_json().is_some();
     // And it answers in a form the route's call can read back (`RouteClient`): JSON, events of it, a page's state, or text
     // the site serves as data. One read as none of them (chunks of markup joined by a separator) would answer every
     // call with nothing it can read, however big it was on the walk.
@@ -1107,6 +1105,94 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
     route.plain_trial = Some(false);
     eprintln!("   [route] answers with the walk's {kept} page-made header value(s) on another call: the session keeps them");
     route
+}
+
+/// What the site said when asked whether a route hears its caller.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Hears {
+    /// The answer changed, or the site said no: what the caller sends reaches it.
+    Yes,
+    /// These inputs changed nothing: the answer is the walked page's, whatever they say.
+    Deaf(Vec<String>),
+    /// Not asked, and why: nothing is concluded.
+    Unasked(&'static str),
+}
+
+/// A value nobody searches for: letters only, so it rides wherever a word rides.
+const NOBODYS_WORD: &str = "zqxvkjwpf";
+
+/// Asks the site whether `route` hears what the caller sends: the pick is the learner's proposal, read from one walk,
+/// and a route that sends the caller's word to a call whose answer never depends on it answers the walked page for
+/// every value after, `ok: true` each time. The route is called once as the walk called it and once with a word
+/// nobody searches for in place of each value the page was asked (`asked`). The same answer both times is a route
+/// that does not hear. A refusal, an error or nothing found is the site hearing the word and saying so.
+///
+/// Reads only, and only a route that runs as plain calls: one a page must sign is left to its first real second
+/// value (`Unasked`). Two plain calls, at learn time, never in the call path.
+pub(crate) fn hears(route: &Route, asked: &[String]) -> Hears {
+    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+        client.call_with_ledger(i).0.ok()
+    };
+    hears_with(route, asked, &mut answers)
+}
+
+/// `hears`, with the site's answers as a parameter: a test decides it without a site.
+fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Hears {
+    if route.write || route.socket.is_some() {
+        return Hears::Unasked("it changes something on the site");
+    }
+    if route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return Hears::Unasked("the page makes its call");
+    }
+    // A word someone searches for, among what the page was asked (`asked` holds no flag and no bare number): two
+    // characters is a word in many scripts, and a short one in any (`5G`).
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
+    let probed: Vec<&store::RouteInput> = route
+        .inputs
+        .iter()
+        .filter(|i| !i.secret && !i.file)
+        .filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d))))
+        .collect();
+    if probed.is_empty() {
+        return Hears::Unasked("none of its inputs is a word the page was asked");
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let mut moved = walked.clone();
+    for i in &probed {
+        moved.insert(i.name.clone(), NOBODYS_WORD.to_string());
+    }
+    let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
+    // No answer to a word nobody searches for is an answer: the site heard it.
+    let Some(second) = answers(&route.graph, &moved) else { return Hears::Yes };
+    // What each answer says, line by line, with the word it was asked struck out wherever it stands: an answer that
+    // only says the ask back (in a title, in its own address) then reads the same for any word, and one whose every
+    // record names the word still reads as its records.
+    let says = |v: &serde_json::Value, words: &[&str]| -> std::collections::BTreeSet<String> {
+        unbrowse_learn::slots::json_leaves(v)
+            .into_iter()
+            .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
+            .map(|l| words.iter().fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
+            .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+            .collect()
+    };
+    let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
+    let (was, now) = (says(&first, &walked_words), says(&second, &[NOBODYS_WORD]));
+    if was.len() < 5 {
+        return Hears::Unasked("its answer says too little to tell two apart");
+    }
+    let same = was.intersection(&now).count();
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", same, was.len(), now.len());
+    }
+    // Deaf is an answer with nothing of its own: a line or two may differ by a clock or an id, never the records. A
+    // share of what the two have in common says little, since a results page is mostly its filters and its menus
+    // whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
+    let own = was.len() - same;
+    match own <= (was.len() / 50).max(2) {
+        true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
+        false => Hears::Yes,
+    }
 }
 
 /// Whether the site answers this call: the trial's oracle.
@@ -2666,7 +2752,22 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
     trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
     match route_of(&trace, 0, goal, url, false, &[], &[]).and_then(|r| save_learned(r, who)) {
-        Ok(route) => Plain::Route(route),
+        // An address that answers a plain request with data is a route only when it hears what it is asked (`hears`):
+        // one that answers the same for a word nobody searches for is a frame its page fills in, and the page is walked.
+        Ok(route) => match hears(&route, &asked_values(url, &in_path)) {
+            Hears::Deaf(names) => {
+                eprintln!("   [hears] a plain request for {} answers the same whatever {} says: the page is walked", route.path.chars().take(60).collect::<String>(), names.join(", "));
+                let _ = store::delete_route(&route.id);
+                Plain::Page(None)
+            }
+            Hears::Yes => {
+                let mut route = route;
+                route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                let _ = store::save_route(&route);
+                Plain::Route(route)
+            }
+            Hears::Unasked(_) => Plain::Route(route),
+        },
         Err(e) => Plain::Page(Some(e)),
     }
 }
@@ -2868,75 +2969,121 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             }
         }
     }
-    let guard = walks.0.locked();
-    let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
-    if let Some(why) = page_unreached(trace, url) {
-        return Err(why);
-    }
-    // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
-    let rejected = rejected_calls(url, Some(goal));
-    pass_over(&mut view, trace, &rejected);
-    let (in_path, inputs_by) = path_inputs(url, goal, trace);
-    let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
-    let query_values = asked_values(url, &in_path);
-    let scores = rule_scores(trace, &view, goal, &query_values, &[]);
-    let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
-    eye(Eye::Scored {
-        walk: id.to_string(),
-        exchanges: view.exchanges,
-        candidates: scores
-            .iter()
-            .take(12)
-            .filter_map(|(score, i, noise, _)| {
-                let c = at(*i)?;
-                Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
-            })
-            .collect(),
-    });
-    // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
-    let shown = page_shown(&trace.exchanges, url, &[]);
-    let passes = |i: usize| {
-        !is_rejected(&rejected, &trace.exchanges[i])
-            && !(trace.exchanges[i].is_main_document() && its_data_failed(trace, i))
-            && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
-            && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
-    };
-    // The model may choose, but not a call the rule scores far below one that passes: a goal that names a call's own
-    // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
-    let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
-    let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
-    let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
-    let model_stands = model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of);
-    let (index, by, reasons) = if model_stands {
-        let i = model.expect("a model pick that stands");
-        (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()])
-    } else {
-        match rule_pick(trace, &view, goal, &query_values, scores) {
-            Ok((i, reasons)) => (i, "the rule", reasons),
-            // No call answers, but a page the agent opened that serves the answer in its own content is the answer
-            // itself: for a server-rendered page the route is just the GET that returns the HTML.
-            Err(_) => match document_answer(trace).filter(|&i| passes(i)) {
-                Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
-                None => return Err(Unlearned::Loading),
+    // The calls the site showed deaf to the caller on this walk, with the inputs they ignore, and the one that stands
+    // when none of the rest hears.
+    let mut unheard: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut settled: Option<(usize, Vec<String>)> = None;
+    let (route, by) = loop {
+        let guard = walks.0.locked();
+        let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
+        if let Some(why) = page_unreached(trace, url) {
+            return Err(why);
+        }
+        // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
+        let rejected = rejected_calls(url, Some(goal));
+        pass_over(&mut view, trace, &rejected);
+        let (in_path, inputs_by) = path_inputs(url, goal, trace);
+        let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
+        let query_values = asked_values(url, &in_path);
+        // A call the site has just shown not to hear the caller (`unheard`) is no candidate for this page.
+        let scores: Vec<_> = rule_scores(trace, &view, goal, &query_values, &[]).into_iter().filter(|(_, i, _, _)| !unheard.iter().any(|(j, _)| j == i)).collect();
+        let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
+        if unheard.is_empty() {
+        eye(Eye::Scored {
+            walk: id.to_string(),
+            exchanges: view.exchanges,
+            candidates: scores
+                .iter()
+                .take(12)
+                .filter_map(|(score, i, noise, _)| {
+                    let c = at(*i)?;
+                    Some(Scored { index: *i, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), score: (score * 10.0).round() / 10.0, noise: *noise })
+                })
+                .collect(),
+        });
+        }
+        // Whoever picks, the pick is kept only when its answer answers the goal (`fails_goal`).
+        let shown = page_shown(&trace.exchanges, url, &[]);
+        let passes = |i: usize| {
+            !is_rejected(&rejected, &trace.exchanges[i])
+                && !unheard.iter().any(|(j, _)| *j == i)
+                && !(trace.exchanges[i].is_main_document() && its_data_failed(trace, i))
+                && fails_goal(&trace.exchanges[i], goal, url, &query_values, &landed(trace), trace).is_none()
+                && shows_nothing(&trace.exchanges[i], &shown, &view.site, &query_values).is_none()
+        };
+        // The model may choose, but not a call the rule scores far below one that passes: a goal that names a call's own
+        // words (`FlightListSearchSSE`) is read by the rule, and a model pick of a weaker call is not trusted over it.
+        let score_of = |i: usize| scores.iter().find(|(_, j, _, _)| *j == i).map(|s| s.0);
+        let top = scores.iter().filter(|(_, i, noise, _)| !*noise && passes(*i)).max_by(|a, b| a.0.total_cmp(&b.0));
+        let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
+        let model_stands = model_stands(model, top.map(|(best, at, _, _)| (*best, *at)), score_of);
+        let (index, by, reasons) = if let Some((i, _)) = &settled {
+            (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
+        } else if model_stands {
+            let i = model.expect("a model pick that stands");
+            (i, "the decision model", vec!["the decision model was confident it answers the goal".to_string()])
+        } else {
+            match rule_pick(trace, &view, goal, &query_values, scores) {
+                Ok((i, reasons)) => (i, "the rule", reasons),
+                // No call answers, but a page the agent opened that serves the answer in its own content is the answer
+                // itself: for a server-rendered page the route is just the GET that returns the HTML.
+                Err(_) => match document_answer(trace).filter(|&i| passes(i)) {
+                    Some(i) => (i, "the page itself", vec!["the page the agent opened serves the answer in its own content; no call is needed".to_string()]),
+                    // Every call that answered was shown deaf: the first of them still answers this page.
+                    None => match unheard.first().cloned() {
+                        Some(first) => {
+                            settled = Some(first);
+                            continue;
+                        }
+                        None => return Err(Unlearned::Loading),
+                    },
+                },
+            }
+        };
+        drop(guard);
+        if let Some(c) = at(index) {
+            eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
+        }
+        let mut route = keep_as(walks, &view.walk, index, goal, &in_path, who, node.is_some())?;
+        // The pick is a proposal read from one walk; the site says whether it hears the caller (`hears`). A call that
+        // answers the same for a word nobody searches for gives way to the next, twice at most, and when none hears, the
+        // first stands marked deaf: it answers this page, and an ask for another value walks that page.
+        match &settled {
+            Some((_, names)) => {
+                route.heard = store::Heard { probed: true, deaf: names.clone() };
+                let _ = store::save_route(&route);
+            }
+            None => match hears(&route, &query_values) {
+                Hears::Deaf(names) => {
+                    eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
+                    if unheard.len() < 2 {
+                        let _ = store::delete_route(&route.id);
+                        unheard.push((index, names));
+                        continue;
+                    }
+                    route.heard = store::Heard { probed: true, deaf: names };
+                    let _ = store::save_route(&route);
+                }
+                Hears::Yes => {
+                    route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                    let _ = store::save_route(&route);
+                }
+                Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
             },
         }
+        if !in_path.is_empty() {
+            eprintln!("learn: {} from the path, by {inputs_by}", in_path.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        eye(Eye::Saved {
+            walk: id.to_string(),
+            route: route.id.clone(),
+            what: route.what.clone(),
+            site: route.site.clone(),
+            steps: route.steps,
+            inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
+        });
+        break (route, by);
     };
-    drop(guard);
-    if let Some(c) = at(index) {
-        eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
-    }
-    let route = keep_as(walks, &view.walk, index, goal, &in_path, who, node.is_some())?;
-    if !in_path.is_empty() {
-        eprintln!("learn: {} from the path, by {inputs_by}", in_path.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
-    }
-    eye(Eye::Saved {
-        walk: id.to_string(),
-        route: route.id.clone(),
-        what: route.what.clone(),
-        site: route.site.clone(),
-        steps: route.steps,
-        inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
-    });
     try_the_page_later(&route);
     Ok((route, by))
 }
@@ -3775,6 +3922,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         share: None,
         fields: Vec::new(),
         judged: Default::default(),
+        heard: Default::default(),
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -4150,6 +4298,57 @@ mod tests {
         assert!(!out.graph.steps[0].is_page_signed(), "the route keeps the plain step");
         assert!(out.graph.scripts.is_empty());
         assert!(!out.browser_assisted);
+    }
+
+    /// The site says whether a route hears its caller: the same answer for a word nobody searches for is a route that
+    /// answers the walked page whatever it is sent (a recommendation strip, a page's frame), and a changed answer, a
+    /// refusal or nothing found is the site hearing the word. A route the page signs, or one that writes, is not asked.
+    #[test]
+    fn the_site_says_whether_a_route_hears_its_caller() {
+        let route = |signed: bool| {
+            let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [{
+                    "exchange": 0, "method": "GET", "status": 200, "url": "https://api.shop.example/search?q={q}&size=20", "needs_browser": false, "page_signed": signed,
+                    "fields": [
+                        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "flask" },
+                        { "loc": { "in": "query", "key": "size" }, "class": "constant", "value": "20", "origin": null }
+                    ]
+                }]
+            }))
+            .unwrap();
+            Route::from_graph("r".into(), "search the shop".into(), "https://shop.example/search?q=flask".into(), graph).unwrap()
+        };
+        let list = |of: &str| serde_json::json!({ "items": (0..8).map(|n| serde_json::json!({ "name": format!("{of} number {n}"), "maker": format!("{of} works {n}") })).collect::<Vec<_>>() });
+        let asked = vec!["flask".to_string()];
+        // The same strip of "popular" items whatever was asked.
+        let mut deaf = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(list("popular lamp"));
+        assert_eq!(hears_with(&route(false), &asked, &mut deaf), Hears::Deaf(vec!["q".to_string()]));
+        // Results for the word, and other results for the other word.
+        let mut hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| Some(list(if i["q"] == "flask" { "steel flask" } else { "nothing like it" }));
+        assert_eq!(hears_with(&route(false), &asked, &mut hears), Hears::Yes);
+        // The site answers the nonsense word with an error: it heard it.
+        let mut refuses = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| (i["q"] == "flask").then(|| list("steel flask"));
+        assert_eq!(hears_with(&route(false), &asked, &mut refuses), Hears::Yes);
+        // A results page that is mostly its filters and menus still has its results: nine shared lines in ten is no
+        // deaf route when the tenth is the answer.
+        let mut framed = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let mut lines: Vec<String> = (0..180).map(|n| format!("filter option {n}")).collect();
+            lines.extend((0..20).map(|n| if i["q"] == "flask" { format!("steel flask number {n}") } else { "there were no results".to_string() }));
+            Some(serde_json::json!({ "text": lines.join("\n") }))
+        };
+        assert_eq!(hears_with(&route(false), &asked, &mut framed), Hears::Yes);
+        // An answer that only says the word back differs by nothing else: still deaf.
+        let mut echoes = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let mut v = list("popular lamp");
+            v["query"] = serde_json::json!(i["q"]);
+            Some(v)
+        };
+        assert_eq!(hears_with(&route(false), &asked, &mut echoes), Hears::Deaf(vec!["q".to_string()]));
+        // Not asked: the page makes the call, or the page was asked nothing the route takes.
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("a route that is not asked sends nothing") };
+        assert!(matches!(hears_with(&route(true), &asked, &mut never), Hears::Unasked(_)));
+        assert!(matches!(hears_with(&route(false), &["lamp".to_string()], &mut never), Hears::Unasked(_)));
     }
 
     /// An input a call needn't give (the next page's token, a filter) has no default and is left out of the call: the

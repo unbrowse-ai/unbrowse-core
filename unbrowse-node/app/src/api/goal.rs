@@ -1026,7 +1026,8 @@ pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -
         .inputs
         .iter()
         .filter(|i| given.get(&i.name).is_some_and(|v| Some(v) != i.default.as_ref()))
-        .filter(|i| !unbrowse_learn::reaches_the_answer(&route.graph, &i.name))
+        // By the graph, or by the site's own word when it was asked (`Route::heard`).
+        .filter(|i| !unbrowse_learn::reaches_the_answer(&route.graph, &i.name) || route.heard.deaf.contains(&i.name))
         .map(|i| i.name.clone())
         .collect()
 }

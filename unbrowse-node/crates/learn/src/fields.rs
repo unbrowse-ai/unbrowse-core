@@ -74,6 +74,17 @@ fn join(prefix: &str, key: &str) -> String {
     }
 }
 
+/// A key as a path names it. A key that carries its own arguments (`search({"input":{…}})`, as a client's cache keys
+/// a field by what it was asked with) names the same field whatever the arguments: it is written `search()`, and
+/// read back as every key of that name (`Tree::keep`). Kept whole, the path held one request's ids and matched no
+/// later answer, so a route's default fields found nothing in any answer but the first.
+fn field_key(key: &str) -> String {
+    match key.split_once('(') {
+        Some((name, _)) if key.ends_with(')') && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') => format!("{name}()"),
+        _ => key.to_string(),
+    }
+}
+
 /// An object of records keyed by their ids (`{"a1": {...}, "b2": {...}}`): five or more members, nearly all objects
 /// alike enough to share most of the first one's keys. Its keys are values, not field names, so a path reads every record
 /// through `{}`. Parts of one thing that share only a type tag (a form's `stays`, `guests`, `dates`, each with its own
@@ -108,7 +119,7 @@ fn walk(v: &Value, prefix: &str, depth: usize, sole: bool, out: &mut Vec<Field>)
         Value::Object(map) if map.is_empty() => note(out, prefix, v, sole),
         Value::Object(map) => {
             for (k, x) in map {
-                walk(x, &join(prefix, k), depth + 1, sole, out);
+                walk(x, &join(prefix, &field_key(k)), depth + 1, sole, out);
             }
         }
         Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
@@ -615,7 +626,14 @@ impl Tree {
                     }
                 }
                 for (k, t) in &self.keys {
-                    if let Some(x) = map.get(k).and_then(|x| t.keep(x)) {
+                    // A field named with its arguments left out (`search()`) is every key of that name.
+                    if k.ends_with("()") {
+                        for (held, x) in map.iter().filter(|(held, _)| field_key(held) == *k) {
+                            if let Some(x) = t.keep(x) {
+                                out.insert(held.clone(), x);
+                            }
+                        }
+                    } else if let Some(x) = map.get(k).and_then(|x| t.keep(x)) {
                         out.insert(k.clone(), x);
                     }
                 }
@@ -963,6 +981,25 @@ mod tests {
         let d = defaults(&all, "search homes", &["lisbon".into()]);
         assert!(d.iter().any(|p| p == "results.searchResults[].title"), "{d:?}");
         assert!(!d.iter().any(|p| p.contains("searchInput")), "{d:?}");
+    }
+
+    /// A field keyed by what it was asked with is one field: its path leaves the arguments out, and the same path
+    /// reads the next answer, whose key holds another request's arguments.
+    #[test]
+    fn a_key_that_carries_its_arguments_names_one_field() {
+        let state = |request: &str, city: &str| {
+            let mut search = Map::new();
+            search.insert(format!("search({{\"input\":{{\"requestId\":\"{request}\",\"location\":{{\"name\":\"{city}\"}}}}}})"), serde_json::json!({
+                "results": (0..6).map(|i| serde_json::json!({ "name": format!("Hotel {city} {i}"), "price": format!("S$ {}", 100 + i) })).collect::<Vec<_>>()
+            }));
+            serde_json::json!({ "ROOT_QUERY": { "searchQueries": Value::Object(search) } })
+        };
+        let first = state("32f73a0b5eb00a55", "Paris");
+        let chosen = defaults(&paths(&first), "search stays", &["paris".into()]);
+        assert!(chosen.iter().any(|p| p == "ROOT_QUERY.searchQueries.search().results[].name"), "{chosen:?}");
+        assert!(!chosen.iter().any(|p| p.contains("32f73a0b5eb00a55")), "no request's id in a path: {chosen:?}");
+        let later = project(&state("9c1d4e77aa015b02", "Osaka"), &chosen);
+        assert!(later.to_string().contains("Hotel Osaka 3"), "{later}");
     }
 
     /// A record with a price comes back with it, whatever the goal's words: its own price, the shallowest, once.

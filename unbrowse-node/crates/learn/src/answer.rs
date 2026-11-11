@@ -12,7 +12,7 @@ use crate::trace::Exchange;
 /// start of its body.
 pub fn site_said(body: &str) -> String {
     let body = body.trim();
-    if let Some(v) = serde_json::from_str::<Value>(body).ok().or_else(|| crate::trace::guarded_json(body)) {
+    if let Some(v) = crate::trace::body_json(body) {
         if let Some(m) = message_in(&v) {
             return cut(&m, 300);
         }
