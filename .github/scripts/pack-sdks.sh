@@ -28,6 +28,24 @@ echo "$tags" | while read -r platform tag; do
 done
 [ -s "$stage/machines" ] || { echo "pack-sdks.sh: no machines' packages in $out"; exit 1; }
 
+# The Team ID the Mac apps are signed by, from their packages (pack-platforms.sh): every signed one must say the same,
+# and a release that signs one signs all. `unbrowse` pins it, and its CLI runs an Unbrowse.app found outside the
+# package only when that app is signed by this team (unbrowse-sdk/typescript/src/cli.ts, trustedApp).
+team=""
+macs=0
+while read -r platform tag; do
+  case $platform in darwin-*) ;; *) continue ;; esac
+  macs=$((macs + 1))
+  said=$(tar -xzOf "$out/unbrowse-$platform-$version.tgz" package/package.json | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("unbrowseAppTeam", ""))')
+  [ -n "$said" ] || continue
+  [ -z "$team" ] || [ "$team" = "$said" ] || { echo "pack-sdks.sh: the Mac apps name two teams, $team and $said"; exit 1; }
+  team=$said
+  echo "$platform" >> "$stage/pinned"
+done < "$stage/machines"
+if [ -n "$team" ] && [ "$(wc -l < "$stage/pinned")" -ne "$macs" ]; then
+  echo "pack-sdks.sh: some Mac apps are signed by $team and some name no team"; exit 1
+fi
+
 # npm: the package that names each machine's programs, with the manifest.
 ts=$root/unbrowse-sdk/typescript
 rm -rf "$ts/skill" "$ts/manifest.json" "$ts/manifest.sig"
@@ -41,6 +59,7 @@ cp "$out/manifest.json" "$ts/"
   # Named after the install, which would otherwise look for platform packages not yet published.
   npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
   while read -r platform tag; do npm pkg set "optionalDependencies.@unbrowse/$platform=$version"; done < "$stage/machines"
+  if [ -n "$team" ]; then npm pkg set "unbrowseAppTeam=$team"; else npm pkg delete unbrowseAppTeam; fi
   # npm's trusted publishing takes a package only when its repository is the one the workflow runs in.
   if [ -n "${GITHUB_REPOSITORY:-}" ]; then
     npm pkg set repository.type=git "repository.url=git+${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY.git"
