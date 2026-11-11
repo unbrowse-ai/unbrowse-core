@@ -7,9 +7,6 @@
 #
 # The agent reads pages anyone can write, so its job holds what QA's does: a read-only token kept off the disk, no shell,
 # no web of its own, and a report scrubbed before it leaves.
-#
-# On a pull request the result is also a comment there, one that each later run rewrites. A second job posts it: the
-# job the agent ran in never holds a token that can write.
 name: Bank
 
 on:
@@ -144,50 +141,6 @@ jobs:
             ${{ runner.temp }}/b/guard.log
           if-no-files-found: ignore
 
-      # What the pull request is told: both halves and where to read more. Scrubbed as the report was, and cut to what
-      # a comment holds.
-      - name: Write the comment
-        id: comment
-        if: always() && github.event_name == 'pull_request'
-        env:
-          READS: ${{ steps.reads.outcome }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/comment"
-          out="$RUNNER_TEMP/comment/bank-comment.md"
-          if [ "$READS" = success ]; then reads="pass"; else reads="**fail**"; fi
-          if jq -e '.pass == true' writes-verdict.json > /dev/null 2>&1; then writes="pass"; else writes="**fail, or no verdict**"; fi
-          {
-            echo "<!-- lundy-bank -->"
-            echo "## Lundy bank"
-            echo
-            echo "Reads: $reads. Writes: $writes. [The run]($RUN_URL), on \`$(printf %.8s "$SHA")\`."
-            echo
-            echo "### Reads"
-            echo
-            cat "$RUNNER_TEMP/reads.md" 2> /dev/null || echo "No comparison: see the run's log."
-            echo
-            echo "### Writes"
-            echo
-            sed 's/^# /#### /' writes-report.md
-          } > "$out"
-          perl -pi -e '
-            s/\bunb_[A-Za-z0-9_.-]+/[redacted]/g;
-            s/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/[redacted]/g;
-            s/\bsk-ant-[A-Za-z0-9_-]+/[redacted]/g;
-          ' "$out"
-          if [ "$(wc -c < "$out")" -gt 60000 ]; then
-            head -c 60000 "$out" > "$out.cut"
-            printf '\n\n_Cut short: the rest is in [the run](%s)._\n' "$RUN_URL" >> "$out.cut"
-            mv "$out.cut" "$out"
-          fi
-      - if: always() && steps.comment.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: bank-comment
-          path: ${{ runner.temp }}/comment/bank-comment.md
-
       - name: Verdict
         if: always()
         env:
@@ -199,36 +152,3 @@ jobs:
             jq -e '.pass == true' writes-verdict.json > /dev/null || { echo "::error::A write failed, or wrote no verdict: see the summary"; failed=1; }
           fi
           exit "${failed:-0}"
-
-  # The comment on the pull request, rewritten by each run: found by its marker, since QA's comment is the same
-  # author's and "the last one" may be either.
-  report:
-    name: Lundy bank report
-    needs: bank
-    if: always() && github.event_name == 'pull_request'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      pull-requests: write
-    steps:
-      - uses: actions/download-artifact@v8
-        continue-on-error: true
-        with:
-          name: bank-comment
-          path: ${{ runner.temp }}/comment
-      - name: Report
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          body="$RUNNER_TEMP/comment/bank-comment.md"
-          mkdir -p "$RUNNER_TEMP/comment"
-          [ -f "$body" ] || printf '<!-- lundy-bank -->\n## Lundy bank\n\nThe bank stopped before it had a result: see [the run](%s).\n' "$RUN_URL" > "$body"
-          id=$(gh api "repos/$GH_REPO/issues/$PR/comments" --paginate \
-            --jq '.[] | select(.body | startswith("<!-- lundy-bank -->")) | .id' | tail -1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@"$body" > /dev/null
-          else
-            gh api -X POST "repos/$GH_REPO/issues/$PR/comments" -F body=@"$body" > /dev/null
-          fi
