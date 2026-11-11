@@ -211,7 +211,7 @@ pub async fn bounty_list(chain: &Chain, keys: &(dyn KeyStore + Sync), mine: bool
         let Ok(ev) = CoinBounties::Posted::decode_log(&l.inner) else { continue };
         out.push(view(&p, &d, ev.id.to::<u64>(), me, &names, now).await?);
     }
-    out.sort_by(|a, b| b.id.cmp(&a.id));
+    out.sort_by_key(|a| std::cmp::Reverse(a.id));
     Ok(out)
 }
 
