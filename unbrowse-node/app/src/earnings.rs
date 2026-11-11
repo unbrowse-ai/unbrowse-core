@@ -1,8 +1,7 @@
 //! What the wallet earned, by where it came from (route coins, `coin.split`, `coin.holders-share`, `coin.claims`):
 //!
-//! - **from staking**: USDC its staked, checked coins earned from the fetches on their entries (`coin.fetch-pays`), and
-//!   the UNB and coins graduated pools' fees paid them (`coin.graduate`): what it claimed (`CoinStakes.Claimed`) and
-//!   what it may claim now (`owedOf`). Claims are paid whole, in USDC: there is no vesting and no bond (`bond.none`).
+//! - **from staking**: USDC its staked, checked coins earned from the fetches on their entries (`coin.fetch-pays`):
+//!   what it claimed (`CoinStakes.Claimed`) and what it may claim now (`owedOf`). Claims are paid whole, in USDC: there is no vesting and no bond (`bond.none`).
 //! - **as contributor**: route shares `coin.split`'s fallback owed it for lines on its entries that had no coin, or a
 //!   part too small to buy (`CoinFetch.ContributorOwed`), what it took (`ContributorPaid`) and what it may take now.
 //! - **its routes' use**: the route share its entries' claimed lines sent to their coins, all time. That is the
@@ -36,9 +35,6 @@ pub struct Line {
 pub struct Earnings {
     pub staking: Line,
     pub contributor: Line,
-    /// What graduated pools' fees paid the wallet's stake, in UNB and in coins (whole), claimed and to claim together.
-    pub pool_fees_unb: f64,
-    pub pool_fees_coins: f64,
     /// The route share the wallet's entries' claimed lines sent to their coins, in USDC: the coins' money, not the
     /// wallet's.
     pub routes_paid: f64,
@@ -109,8 +105,6 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     for l in chain::logs(&p, mine(CoinStakes::Claimed::SIGNATURE_HASH, d.coins.coin_stakes), d.block, None).await? {
         let Ok(ev) = CoinStakes::Claimed::decode_log(&l.inner) else { continue };
         out.staking.claimed += d.usdc_f(ev.usdc);
-        out.pool_fees_unb += chain::unb_f(ev.unb);
-        out.pool_fees_coins += chain::unb_f(ev.coins);
         coins.insert(ev.coin);
     }
     for l in chain::logs(&p, mine(CoinStakes::Staked::SIGNATURE_HASH, d.coins.coin_stakes), d.block, None).await? {
@@ -120,9 +114,7 @@ pub async fn of(chain: &Chain, me: Address) -> Result<Earnings, String> {
     }
     for coin in coins {
         let owed = st.owedOf(coin, me).call().await.map_err(e)?;
-        out.staking.to_claim += d.usdc_f(owed.usdc);
-        out.pool_fees_unb += chain::unb_f(owed.unb);
-        out.pool_fees_coins += chain::unb_f(owed.coins);
+        out.staking.to_claim += d.usdc_f(owed);
     }
     out.staking.earned = out.staking.claimed + out.staking.to_claim;
     // As contributor: the fetch's fallback, paid out and owed.
@@ -145,7 +137,7 @@ pub async fn collect_all(chain: &Chain, keys: &(dyn unbrowse_core::KeyStore + Sy
     let held = chain::coins::holdings(chain, keys).await?;
     let mut txs = Vec::new();
     for h in held.coins {
-        if h.owed_usdc + h.owed_unb + h.owed_coins <= 0.0 {
+        if h.owed_usdc <= 0.0 {
             continue;
         }
         let Ok(entry) = h.entry.parse() else { continue };

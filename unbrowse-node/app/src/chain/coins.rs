@@ -39,7 +39,7 @@ use crate::rank::coin::{Market, Rank, StakeBook, StakeEvent};
 pub(crate) mod abi {
     pub mod route_coins {
         alloy::sol!(
-            /// The factory, every coin's curve, and the door to a graduated coin's pool (`RouteCoins.sol`).
+            /// The factory and every coin's curve, its permanent market (`RouteCoins.sol`).
             #[sol(rpc)]
             #[allow(clippy::too_many_arguments)]
             RouteCoins,
@@ -73,19 +73,9 @@ pub(crate) mod abi {
             "contracts/CoinBounties.json"
         );
     }
-    pub mod graduation {
-        alloy::sol!(
-            /// A sold-out curve's full-range Uniswap v4 pool, locked for good (`CoinGraduation.sol`).
-            #[sol(rpc)]
-            #[allow(clippy::too_many_arguments)]
-            CoinGraduation,
-            "contracts/CoinGraduation.json"
-        );
-    }
 }
 pub use abi::bounties::CoinBounties;
 pub use abi::fetch::CoinFetch;
-pub use abi::graduation::CoinGraduation;
 pub use abi::route_coins::RouteCoins;
 pub use abi::stakes::CoinStakes;
 
@@ -110,8 +100,6 @@ sol! {
 pub struct CoinParams {
     /// `route_coin.supply`, whole coins.
     pub supply: u64,
-    /// `route_coin.curve_share`, basis points.
-    pub curve_share_bps: u64,
     /// `route_coin.virtual_unb`, whole UNB.
     pub virtual_unb: u64,
     /// `route_coin.trade_fee`, basis points.
@@ -131,7 +119,6 @@ pub struct CoinParams {
 /// `protocol/params.toml [route_coin]`.
 pub const ROUTE_COIN: CoinParams = CoinParams {
     supply: 1_000_000_000,
-    curve_share_bps: 7_800,
     virtual_unb: 30_000_000,
     trade_fee_bps: 100,
     snipe_start_bps: 5_000,
@@ -142,15 +129,10 @@ pub const ROUTE_COIN: CoinParams = CoinParams {
 };
 
 /// The numbers a deploy gives the coin contracts that `params.toml` doesn't have (proposed in `DeployCoins.s.sol`, the
-/// owner's to set): `CoinFetch.WINDOW`, `MAX_DRIFT_BPS` and `FETCH_GAS`, `RouteCoins.GRADUATION_GAS`, and the graduated
-/// pools' LP fee (pips), tick spacing and price-record step (bps).
+/// owner's to set): `CoinFetch.WINDOW`, `MAX_DRIFT_BPS` and `FETCH_GAS`.
 pub const FETCH_WINDOW: u64 = 900;
 pub const FETCH_MAX_DRIFT_BPS: u64 = 100;
 pub const FETCH_GAS: u64 = 1_500_000;
-pub const GRADUATION_GAS: u64 = 700_000;
-pub const POOL_LP_FEE: u32 = 10_000;
-pub const POOL_TICK_SPACING: i32 = 200;
-pub const POOL_OBSERVE_STEP_BPS: u64 = 100;
 
 /// How long a trade the node sends may wait to be mined before the contract refuses it (CL-03), in seconds.
 pub const TRADE_DEADLINE: u64 = 600;
@@ -404,7 +386,7 @@ async fn allowance_after<T>(p: &(impl Provider + WalletProvider<Wallet = crate::
     }
 }
 
-/// Buys `entry`'s coin with `unb` of the owner's UNB, on its curve or in its pool once graduated, for at least its quote
+/// Buys `entry`'s coin with `unb` of the owner's UNB, on its curve, for at least its quote
 /// at the followed head less `TRADE_SLIPPAGE_BPS`. The owner's word only (`coin.stake`).
 pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: f64) -> Result<CoinDone, String> {
     let d = chain.deployed()?;
@@ -419,7 +401,7 @@ pub async fn buy(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: 
     let units = unb_units(unb);
     let q = read_at(&head, &p, c.route_coins, &RouteCoins::quoteBuyCall { coin: v.coin, unbIn: units }).await?;
     if q.coinsOut.is_zero() {
-        return Err("the coin sells nothing for that now (sold out and waiting to graduate, or too little UNB)".into());
+        return Err("the coin sells nothing for that now (too little UNB)".into());
     }
     let key = coin_key("buy", v.coin);
     clear_to_send(&p, &key).await?;
@@ -573,8 +555,7 @@ pub async fn withdraw_coins(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: 
     Ok(CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: None })
 }
 
-/// Claims what the owner's stake in `entry`'s coin earned: USDC from fetches, and UNB and coins from its pool's fees
-/// (`coin.claims`). A second claims nothing.
+/// Claims what the owner's stake in `entry`'s coin earned: USDC from fetches (`coin.claims`). A second claims nothing.
 pub async fn claim_earned(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256) -> Result<CoinDone, String> {
     let d = chain.deployed()?;
     let c = coins_of(&d)?;
@@ -583,12 +564,12 @@ pub async fn claim_earned(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B2
     let v = verify_coin(&p, &d, entry).await?;
     let st = CoinStakes::new(c.coin_stakes, &p);
     let owed = st.owedOf(v.coin, me).call().await.map_err(|e| e.to_string())?;
-    if owed.usdc.is_zero() && owed.unb.is_zero() && owed.coins.is_zero() {
+    if owed.is_zero() {
         return Err("that coin's stake has earned nothing to claim yet".into());
     }
     let tx = send!(st.claim(v.coin), "claiming a route coin's earnings");
-    log("Claimed a route coin's earnings", "coin", Some(unb_f(owed.unb)), &tx, Some(format!("{} USDC from entry {entry:#x}'s coin", d.usdc_f(owed.usdc))));
-    Ok(CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: Some(d.usdc_f(owed.usdc)) })
+    log("Claimed a route coin's earnings", "coin", None, &tx, Some(format!("{} USDC from entry {entry:#x}'s coin", d.usdc_f(owed))));
+    Ok(CoinDone { tx, coin: format!("{:#x}", v.coin), entry: format!("{entry:#x}"), amount: Some(d.usdc_f(owed)) })
 }
 
 /// Sets the exit delay a fetch's or a bounty's stake for the owner's wallet uses (`coin.fetch-stakes`:
@@ -727,8 +708,8 @@ pub async fn send_own_held(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Resul
     Ok(sent)
 }
 
-/// How long after its last sample a coin's price is sampled again for the fetch's drift bound (`CoinFetch.poke`), and
-/// for a graduated coin's pool record (`CoinGraduation.poke`): an eighth of the fetch's window, as UNB's pool is.
+/// How long after its last sample a coin's price is sampled again for the fetch's drift bound (`CoinFetch.poke`): an
+/// eighth of the fetch's window, as UNB's pool is.
 pub const POKE_EVERY: u64 = FETCH_WINDOW / 8;
 
 /// Whether a coin whose price record last moved at `last` is due a sample at `now`.
@@ -736,8 +717,8 @@ pub fn poke_due_at(last: u64, now: u64) -> bool {
     now.saturating_sub(last) >= POKE_EVERY
 }
 
-/// Samples the price of the coins the owner's wallets hold or stake, once a sample is due (`CoinFetch.poke`, and the
-/// pool's `CoinGraduation.poke` once graduated), as the claim pass samples UNB's pool: the fetch's buy is held to
+/// Samples the price of the coins the owner's wallets hold or stake, once a sample is due (`CoinFetch.poke`), as the
+/// claim pass samples UNB's pool: the fetch's buy is held to
 /// that record (`MAX_DRIFT_BPS` over `WINDOW`), so a node keeps the samples coming for the coins it buys.
 pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
     let d = chain.deployed()?;
@@ -752,21 +733,12 @@ pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec
         if !poke_due_at(last, now) {
             continue;
         }
-        let graduated = rc.stateOf(coin).call().await.map_err(|e| e.to_string())? == 3;
-        let (g, f) = (CoinGraduation::new(c.coin_graduation, &p), CoinFetch::new(c.coin_fetch, &p));
-        let tx = if graduated && c.graduates() {
-            let call = g.poke(coin);
-            if call.call().await.is_err() {
-                continue;
-            }
-            send!(call, "sampling a graduated coin's price")
-        } else {
-            let call = f.poke(coin);
-            if call.call().await.is_err() {
-                continue;
-            }
-            send!(call, "sampling a route coin's price")
-        };
+        let f = CoinFetch::new(c.coin_fetch, &p);
+        let call = f.poke(coin);
+        if call.call().await.is_err() {
+            continue;
+        }
+        let tx = send!(call, "sampling a route coin's price");
         log("Sampled a route coin's price", "coin", None, &tx, Some(format!("{coin:#x}, so the fetch's next buy of it can read it")));
         sent.push(tx);
     }
@@ -1004,15 +976,13 @@ pub struct LotView {
 pub struct Holding {
     pub coin: String,
     pub entry: String,
-    /// `RouteCoins.stateOf`: "trading", "sold out" or "graduated".
+    /// `RouteCoins.stateOf`: "trading" or "not launched".
     pub state: &'static str,
     /// Unstaked coins in the wallet.
     pub held: f64,
     pub lots: Vec<LotView>,
-    /// What its stake earned and hasn't claimed: USDC from fetches, UNB and coins from its pool's fees.
+    /// What its stake earned from fetches and hasn't claimed, in USDC.
     pub owed_usdc: f64,
-    pub owed_unb: f64,
-    pub owed_coins: f64,
     /// USDC a fetch paid for this wallet whose buy is parked, waiting to be completed.
     pub parked_usdc: f64,
     /// Whether the wallet checked the entry (`coin.check`), and whether its latest paid call on it passed: both must
@@ -1038,8 +1008,6 @@ pub struct Holdings {
 fn state_name(s: u8) -> &'static str {
     match s {
         1 => "trading",
-        2 => "sold out",
-        3 => "graduated",
         _ => "not launched",
     }
 }
@@ -1073,9 +1041,7 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
             state: state_name(rc.stateOf(coin).call().await.map_err(e)?),
             held: unb_f(held),
             lots: lots.iter().map(|l| LotView { delay: l.delay, earning: unb_f(l.earning), pending: unb_f(l.pending), unstaking: unb_f(l.unstaking), ready_at: l.readyAt }).collect(),
-            owed_usdc: d.usdc_f(owed.usdc),
-            owed_unb: unb_f(owed.unb),
-            owed_coins: unb_f(owed.coins),
+            owed_usdc: d.usdc_f(owed),
             parked_usdc: d.usdc_f(f.parked(coin, who).call().await.map_err(e)?),
             checked: st.checked(v.entry, who).call().await.map_err(e)?,
             latest_passed: latest.passed,
@@ -1203,11 +1169,7 @@ pub async fn twap(p: &impl Provider, d: &Deployment, coin: Address, head: &crate
     }
     let last = read_at(head, p, c.route_coins, &RouteCoins::lastTradeAtCall { coin }).await?;
     if last + w <= t {
-        // Unmoved for a window: the rate it grows at, the curve's price, or the pool record's held value.
-        if curve.state == 3 && c.graduates() {
-            let r = read_at(head, p, c.coin_graduation, &CoinGraduation::recordOfCall { coin }).await?;
-            return Ok(unb_f(r.held));
-        }
+        // Unmoved for a window: the rate it grows at is the curve's price.
         return Ok(unb_f(read_at(head, p, c.route_coins, &RouteCoins::priceOfCall { coin }).await?));
     }
     if let Some((t0, c0)) = sample_before(coin, t - w) {
@@ -1241,8 +1203,8 @@ pub async fn twap(p: &impl Provider, d: &Deployment, coin: Address, head: &crate
 }
 
 /// What `counted` (delay-weighted) coins of `coin` are worth as the last out (`rank.last-out`): the sale of `counted`
-/// coins after every unstaked coin outside the curve and the pool was sold first, before the trade fee, as the curve
-/// or the pool quotes it at the head.
+/// coins after every unstaked coin outside the curve was sold first, before the trade fee, as the curve quotes it at
+/// the head.
 pub async fn last_out(p: &impl Provider, d: &Deployment, coin: Address, staked: U256, counted: f64, head: &crate::rpc::Head) -> Result<f64, String> {
     let c = coins_of(d)?;
     if !(counted > 0.0) {
@@ -1250,12 +1212,8 @@ pub async fn last_out(p: &impl Provider, d: &Deployment, coin: Address, staked: 
     }
     let curve = read_at(head, p, c.route_coins, &RouteCoins::curveOfCall { coin }).await?;
     let supply = read_at(head, p, c.route_coins, &RouteCoins::SUPPLYCall {}).await?;
-    // Coins in the curve, or for a graduated coin in its pool (held by the PoolManager), are none of anyone's.
-    let inside = if curve.state == 3 && c.graduates() {
-        read_at(head, p, coin, &RouteCoin::balanceOfCall { who: c.pool_manager }).await?
-    } else {
-        curve.coinReserve
-    };
+    // Coins still in the curve are none of anyone's.
+    let inside = curve.coinReserve;
     let unstaked = supply.saturating_sub(inside).saturating_sub(staked);
     let n = unb_units(counted);
     let gross = |q: RouteCoins::quoteSellReturn| q.unbOut + q.fee;
@@ -1348,45 +1306,6 @@ pub(crate) async fn forget_ranks() {
     SAMPLES.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
-// ---- deploying: the hook's salt ----
-
-/// `CoinInitGuardHook`'s creation code, which `CoinGraduation`'s constructor deploys at a mined CREATE2 salt.
-static HOOK_CODE: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    let v: serde_json::Value = serde_json::from_str(include_str!("../../contracts/CoinInitGuardHook.json")).expect("contracts/CoinInitGuardHook.json reads");
-    let hex = v["bytecode"]["object"].as_str().expect("its creation code").trim_start_matches("0x");
-    alloy::hex::decode(hex).expect("its creation code is hex")
-});
-
-/// `CoinInitGuardHook`'s creation code (for the devnet's code hash).
-pub(crate) fn hook_creation_code() -> &'static [u8] {
-    &HOOK_CODE
-}
-
-/// v4's `Hooks.BEFORE_INITIALIZE_FLAG`: the only permission bit the hook's address carries, among the 14 low bits.
-pub const HOOK_FLAGS: u16 = 1 << 13;
-
-/// Whether `hook`'s address carries exactly the hook's permission bit.
-pub fn hook_address_fits(hook: Address) -> bool {
-    u16::from_be_bytes([hook[18], hook[19]]) & 0x3fff == HOOK_FLAGS
-}
-
-/// The first CREATE2 salt at which `graduation` deploys `CoinInitGuardHook(manager)` to an address carrying exactly its
-/// permission bit, and that address: what `DeployCoins.mineHookSalt` finds.
-pub fn mine_hook_salt(graduation: Address, manager: Address) -> (B256, Address) {
-    let mut init = HOOK_CODE.clone();
-    init.extend_from_slice(&manager.abi_encode());
-    let hash = keccak256(&init);
-    let mut i = U256::ZERO;
-    loop {
-        let salt = B256::from(i);
-        let hook = graduation.create2(salt, hash);
-        if hook_address_fits(hook) {
-            return (salt, hook);
-        }
-        i += U256::from(1u8);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1438,20 +1357,6 @@ mod tests {
         assert_eq!(alloy::hex::encode(&creation[40..55]), "5af43d82803e903d91602b57fd5bf3");
     }
 
-    #[test]
-    fn a_mined_hook_salt_carries_only_the_before_initialize_bit() {
-        let (salt, hook) = mine_hook_salt(Address::repeat_byte(0x9a), Address::repeat_byte(0x4d));
-        assert!(hook_address_fits(hook));
-        let mut init = hook_creation_code().to_vec();
-        init.extend_from_slice(&Address::repeat_byte(0x4d).abi_encode());
-        assert_eq!(Address::repeat_byte(0x9a).create2(salt, keccak256(&init)), hook);
-        assert!(!hook_address_fits(Address::ZERO));
-        let mut both = [0u8; 20];
-        both[18] = 0x20;
-        both[19] = 0x01;
-        assert!(!hook_address_fits(Address::from(both)), "another permission bit beside it");
-    }
-
     /// The owner's parked buys are completed, nobody else's, unless the owner turned that on.
     #[test]
     fn parked_buys_are_completed_only_for_the_owners_payers() {
@@ -1480,7 +1385,6 @@ mod tests {
     #[test]
     fn the_route_coin_numbers_are_the_papers() {
         assert_eq!(ROUTE_COIN.supply, 1_000_000_000);
-        assert_eq!(ROUTE_COIN.curve_share_bps, 7_800);
         assert_eq!(ROUTE_COIN.virtual_unb, 30_000_000);
         assert_eq!((ROUTE_COIN.trade_fee_bps, ROUTE_COIN.snipe_start_bps, ROUTE_COIN.snipe_window), (100, 5_000, 300));
         assert_eq!(ROUTE_COIN.unstake_delay, 86_400);

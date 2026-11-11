@@ -2,11 +2,10 @@
 //!
 //! One deployment is, from one key with nothing sent between them (`script/DeployLean.s.sol`'s order, which every
 //! constructor checks): the domain proofs at nonce n, `RouteCoins` at n+1, `CoinStakes` at n+2, `CoinFetch` at n+3,
-//! `CoinBounties` at n+4, `CoinGraduation` at n+5 (which deploys its v4 hook at a mined CREATE2 salt), and Settlement at
-//! n+6, which checks that each names it. Each names the others by the addresses those nonces give.
+//! `CoinBounties` at n+4, and Settlement at n+5, which checks that each names it. Each names the others by the addresses those nonces give.
 
 use super::*;
-use super::coins::{mine_hook_salt, CoinBounties, CoinFetch, CoinGraduation, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, GRADUATION_GAS, POOL_LP_FEE, POOL_OBSERVE_STEP_BPS, POOL_TICK_SPACING, ROUTE_COIN};
+use super::coins::{CoinBounties, CoinFetch, CoinStakes, RouteCoins, FETCH_GAS, FETCH_MAX_DRIFT_BPS, FETCH_WINDOW, ROUTE_COIN};
 
 /// What a stand-in pool is seeded with, in whole tokens of each: its depth and its opening price (USDC a UNB is
 /// `usdc / unb`). Set by whoever deploys; the devnet's is `POOL_SEED` of each, minted from its own faucets.
@@ -56,11 +55,8 @@ pub struct Progress {
     /// Whether the stand-in pool holds its seed: set once the seed is added, so a rerun never seeds it twice.
     #[serde(default)]
     pub seeded: bool,
-    /// The v4 PoolManager a devnet's deploy made from the developer's artifact (`UNBROWSE_DEVNET_V4_ARTIFACT`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manager: Option<Address>,
     /// The key's nonce the set below starts at (the domain proofs'), and the set made so far, in its order: the domain
-    /// proofs, `RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties`, `CoinGraduation` (`set_kept`).
+    /// proofs, `RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties` (`set_kept`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -68,7 +64,7 @@ pub struct Progress {
 }
 
 /// The contracts of one set before Settlement, in the order they are made.
-pub const SET: [&str; 6] = ["the domain proofs", "RouteCoins", "CoinStakes", "CoinFetch", "CoinBounties", "CoinGraduation"];
+pub const SET: [&str; 5] = ["the domain proofs", "RouteCoins", "CoinStakes", "CoinFetch", "CoinBounties"];
 
 /// Where `chain deploy` keeps what it has made on `net` until the deployment is recorded.
 pub fn deploying_path(net: &arc::Network) -> PathBuf {
@@ -104,58 +100,7 @@ async fn still_there(p: &impl Provider, at: Option<Address>) -> Result<Option<Ad
     Ok((!p.get_code_at(a).await.map_err(|e| e.to_string())?.is_empty()).then_some(a))
 }
 
-/// The v4 PoolManager a deploy seeds graduated coins' pools in (`arc.v4-poolmanager`): on a live network the one the
-/// operator's machine names (`existing.pool_manager`, `UNBROWSE_<NETWORK>_POOL_MANAGER`), never a repo's; on a devnet
-/// one named by `UNBROWSE_DEVNET_POOL_MANAGER` (a fork's), or deployed from the v4-core build the developer points
-/// `UNBROWSE_DEVNET_V4_ARTIFACT` at (`unbrowse-settlement/out/v4/PoolManager.sol/PoolManager.json`). The node carries no
-/// PoolManager of its own: v4-core is BUSL-1.1, for tests and private devnets only. With none on a devnet the curves
-/// hold nothing back and never graduate (`devnet_curve_share`).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Manager {
-    At(Address),
-    Artifact(PathBuf),
-    None,
-}
-
-/// The PoolManager a devnet deploy uses, from the developer's variables.
-pub(super) fn devnet_manager(var: impl Fn(&str) -> Option<String>) -> Result<Manager, String> {
-    let named = |k: &str| var(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    if let Some(a) = named("UNBROWSE_DEVNET_POOL_MANAGER") {
-        return a.parse().map(Manager::At).map_err(|_| format!("UNBROWSE_DEVNET_POOL_MANAGER is set to {a:?}, which isn't an address"));
-    }
-    Ok(match named("UNBROWSE_DEVNET_V4_ARTIFACT") {
-        Some(path) => Manager::Artifact(PathBuf::from(path)),
-        None => Manager::None,
-    })
-}
-
-/// The share of each coin's supply sold on its curve: the protocol's (`route_coin.curve_share`) where a PoolManager
-/// takes graduated coins, else all of it, so a devnet with no PoolManager runs curves that never sell out.
-pub fn devnet_curve_share(graduates: bool) -> u64 {
-    if graduates {
-        ROUTE_COIN.curve_share_bps
-    } else {
-        10_000
-    }
-}
-
-/// Deploys v4-core's PoolManager from the build at `path`, owned by `owner` (its protocol-fee controller): devnets only.
-async fn deploy_manager(p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone), path: &Path, owner: Address) -> Result<Address, String> {
-    use alloy::sol_types::SolValue;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("reading the PoolManager build at {}: {e}", path.display()))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} isn't a forge artifact: {e}", path.display()))?;
-    let hex = v["bytecode"]["object"].as_str().ok_or_else(|| format!("{} has no creation code", path.display()))?;
-    let mut code = alloy::hex::decode(hex.trim_start_matches("0x")).map_err(|e| e.to_string())?;
-    code.extend_from_slice(&owner.abi_encode());
-    let call = alloy::contract::RawCallBuilder::new_raw_deploy(p.clone(), code.into());
-    let r = crate::rpc::mined!(call, "deploy v4's PoolManager");
-    if !r.status() {
-        return Err("deploying v4's PoolManager was reverted".into());
-    }
-    r.contract_address.ok_or_else(|| "deploying v4's PoolManager: no contract address".into())
-}
-
-/// Deploys the domain proofs, the five route-coin contracts and LeanSettlement signed by `signer`, with the spec's
+/// Deploys the domain proofs, the four route-coin contracts and LeanSettlement signed by `signer`, with the spec's
 /// constructor values, on the USDC, UNB and pool `existing` names, deploying a stand-in for each it doesn't: the test
 /// tokens (a test USDC of `test_usdc_decimals`), whose faucets the signer then owns, and a constant-product pool of the
 /// two, seeded with `seed`. The seed of a token the signer deployed is minted; of one the network has, it comes from the
@@ -163,7 +108,7 @@ async fn deploy_manager(p: &(impl Provider + WalletProvider<Wallet = crate::rpc:
 /// each, and a deploy that would stand one up beside a network's own token is refused: how much of real money goes into
 /// it is never assumed. The curves' fee recipient (`fee_recipient_of`) has no other power over anything: the pool, the
 /// DNSSEC trust anchors (`ROOT_ANCHORS`), the escrow wait (`escrow_wait`) and every route-coin number (`ROUTE_COIN`)
-/// are fixed by the deploy. `manager` is the v4 PoolManager graduated coins' pools live in (`Manager`).
+/// are fixed by the deploy.
 ///
 /// What an earlier run made (`so_far`) is used where it is still on the chain, and each contract made is recorded
 /// there and handed to `keep` before the next write, so a run that stops partway is picked up by the next (`Progress`).
@@ -177,16 +122,12 @@ pub(super) async fn deploy_as(
     seed: Option<PoolSeed>,
     escrow_wait: u64,
     epoch_blocks: u64,
-    open: &OpenValues,
-    manager: Manager,
+    _open: &OpenValues,
     mut so_far: Progress,
     keep: &(dyn Fn(&Progress) -> Result<(), String> + Sync),
 ) -> Result<Deployment, String> {
     let me = signer.address();
     let fee_recipient = fee_recipient_of(existing, me)?;
-    if matches!(manager, Manager::Artifact(_)) && !loopback(&url()) {
-        return Err(format!("a PoolManager deployed from a v4-core build is only for a devnet on this machine; {} is not one", url()));
-    }
     let p = paying(signer, gas).await?;
     let made = |what: &str, r: &alloy::rpc::types::TransactionReceipt| -> Result<Address, String> {
         if !r.status() {
@@ -334,25 +275,6 @@ pub(super) async fn deploy_as(
     // none known (a plain devnet) gives none, and an identity then speaks for itself.
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
     let identity = arc::by_chain_id(chain_id).map(|n| n.identity).unwrap_or(Address::ZERO);
-    // The PoolManager graduated coins' pools live in, made before the set so its nonce is none of the set's.
-    let manager = match manager {
-        Manager::At(a) => {
-            if p.get_code_at(a).await.map_err(|e| e.to_string())?.is_empty() {
-                return Err(format!("the PoolManager named at {a:#x} has no code"));
-            }
-            Some(a)
-        }
-        Manager::Artifact(path) => match still_there(&p, so_far.manager).await? {
-            Some(a) => Some(a),
-            None => {
-                let a = deploy_manager(&p, &path, me).await?;
-                so_far.manager = Some(a);
-                keep(&so_far)?;
-                Some(a)
-            }
-        },
-        Manager::None => None,
-    };
     // The set, each naming the others by the addresses the key's nonces give from `base`.
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     let mut kept_now = Vec::new();
@@ -366,12 +288,7 @@ pub(super) async fn deploy_as(
     (so_far.base, so_far.set) = (Some(base), set.clone());
     keep(&so_far)?;
     let at = |k: u64| me.create(base + k);
-    let (domains_at, coins_at, stakes_at, fetch_at, bounties_at, graduation_at, settlement_at) = (at(0), at(1), at(2), at(3), at(4), at(5), at(6));
-    let graduates = manager.is_some();
-    let (hook_salt, hook) = match manager {
-        Some(m) => mine_hook_salt(graduation_at, m),
-        None => (FixedBytes::ZERO, Address::ZERO),
-    };
+    let (domains_at, coins_at, stakes_at, fetch_at, bounties_at, settlement_at) = (at(0), at(1), at(2), at(3), at(4), at(5));
     for k in set.len()..SET.len() {
         nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + k as u64, SET[k])?;
         let receipt = match k {
@@ -387,10 +304,7 @@ pub(super) async fn deploy_as(
                         settlement: settlement_at,
                         bounties: bounties_at,
                         feeRecipient: fee_recipient,
-                        graduation: if graduates { graduation_at } else { Address::ZERO },
-                        graduationGas: U256::from(if graduates { GRADUATION_GAS } else { 0 }),
                         supply: U256::from(ROUTE_COIN.supply) * U256::from(10u64).pow(U256::from(18u64)),
-                        curveShareBps: U256::from(devnet_curve_share(graduates)),
                         virtualUnb: U256::from(ROUTE_COIN.virtual_unb) * U256::from(10u64).pow(U256::from(18u64)),
                         tradeFeeBps: U256::from(ROUTE_COIN.trade_fee_bps),
                         snipeStartBps: U256::from(ROUTE_COIN.snipe_start_bps),
@@ -416,36 +330,17 @@ pub(super) async fn deploy_as(
                 ),
                 "deploy CoinFetch"
             ),
-            4 => crate::rpc::mined!(
+            _ => crate::rpc::mined!(
                 CoinBounties::deploy_builder(&p, coins_at, stakes_at, settlement_at, pool, U256::from(ROUTE_COIN.bounty_lister_share_bps), U256::from(ROUTE_COIN.bounty_use_cap_bps)),
                 "deploy CoinBounties"
             ),
-            _ => match manager {
-                Some(m) => crate::rpc::mined!(
-                    CoinGraduation::deploy_builder(
-                        &p,
-                        CoinGraduation::Config {
-                            poolManager: m,
-                            routeCoins: coins_at,
-                            stakes: stakes_at,
-                            lpFee: alloy::primitives::Uint::<24, 1>::from(POOL_LP_FEE),
-                            tickSpacing: alloy::primitives::Signed::<24, 1>::try_from(POOL_TICK_SPACING).expect("a tick spacing fits"),
-                            observeStepBps: U256::from(POOL_OBSERVE_STEP_BPS),
-                            hookSalt: hook_salt,
-                        }
-                    ),
-                    "deploy CoinGraduation"
-                ),
-                // No graduation: the nonce is spent on nothing the set names, so Settlement still lands at n+6.
-                None => crate::rpc::mined!(alloy::contract::RawCallBuilder::new_raw_deploy(p.clone(), Bytes::from_static(&[0x00])), "spend the graduation's nonce"),
-            },
         };
         let a = made(SET[k], &receipt)?;
         set.push(a);
         so_far.set = set.clone();
         keep(&so_far)?;
     }
-    nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + 6, "Settlement")?;
+    nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + 5, "Settlement")?;
     let receipt = crate::rpc::mined!(
         LeanSettlement::deploy_builder(&p, usdc, token, epoch_blocks, pool, identity, domains_at, fetch_at, stakes_at, bounties_at),
         "deploy Settlement"
@@ -457,12 +352,6 @@ pub(super) async fn deploy_as(
     // The domain proofs' constructor made the verifier.
     let dnssec = LeanSettlement::new(settlement, &p).dnssec().call().await.map_err(|e| format!("reading Settlement's DNSSEC verifier: {e}"))?;
     let implementation = RouteCoins::new(coins_at, &p).IMPLEMENTATION().call().await.map_err(|e| format!("reading the coins' implementation: {e}"))?;
-    if graduates {
-        let made_hook = CoinGraduation::new(graduation_at, &p).HOOK().call().await.map_err(|e| format!("reading graduation's hook: {e}"))?;
-        if made_hook != hook {
-            return Err(format!("graduation's hook is at {made_hook:#x}, not {hook:#x} where its salt puts it"));
-        }
-    }
     // Settlement's logs start in the block that made it; the set's logs before it name nothing yet.
     let block = receipt.block_number.ok_or("deploy Settlement: no block")?;
     let coins = Coins {
@@ -471,10 +360,6 @@ pub(super) async fn deploy_as(
         coin_stakes: stakes_at,
         coin_fetch: fetch_at,
         coin_bounties: bounties_at,
-        coin_graduation: if graduates { graduation_at } else { Address::ZERO },
-        coin_init_guard_hook: hook,
-        pool_manager: manager.unwrap_or(Address::ZERO),
-        hook_salt,
         chain_id: Some(chain_id),
         block: Some(block),
     };
@@ -552,14 +437,6 @@ pub fn mainnet_guard(net: &arc::Network, existing: &Existing, v4: Option<&V4Pool
             home_network_file(net).display(),
         ));
     }
-    if existing.pool_manager.is_none() {
-        return Err(format!(
-            "on {} graduated coins' pools live in Arc's own v4 PoolManager (`arc.v4-poolmanager`): name it with {}, or under `existing` in {}",
-            net.name,
-            existing_var(net, "pool_manager"),
-            home_network_file(net).display(),
-        ));
-    }
     Ok(())
 }
 
@@ -588,8 +465,7 @@ pub(super) fn epoch_blocks(net: &arc::Network, file: Option<u64>) -> Result<u64,
 }
 
 /// Deploys the contracts every node on a live network shares, signed by the owner's key: the domain proofs, the route-coin
-/// set (the curves' trade fee to who `existing` names, else the owner, `fee_recipient_of`; graduation in the PoolManager
-/// `existing` names) and Settlement, on the USDC, UNB and pool the network's file names under `existing`, and a
+/// set (the curves' trade fee to who `existing` names, else the owner, `fee_recipient_of`) and Settlement, on the USDC, UNB and pool the network's file names under `existing`, and a
 /// stand-in for each it doesn't (test tokens whose faucets the owner then holds, a pool seeded with `seed`). Only the owner runs this, by
 /// hand (`unbrowse-node chain deploy`); never when the network's file already names a Settlement on chain, since a
 /// second one would split the network. Writes the owner's copy of the network's file, and returns where.
@@ -610,11 +486,6 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     if let Some(v) = &v4 {
         v4_guard(l.net, &file.existing, v, seed)?;
     }
-    let manager = match file.existing.pool_manager {
-        Some(m) => Manager::At(m),
-        None if loopback(&l.rpc) => devnet_manager(|k| std::env::var(k).ok())?,
-        None => return Err(format!("graduated coins' pools live in the chain's own v4 PoolManager: name it with {}, or under `existing` in {}", existing_var(l.net, "pool_manager"), home_network_file(l.net).display())),
-    };
     let escrow = escrow_wait(file.escrow_wait)?;
     let epoch_blocks = epoch_blocks(l.net, file.epoch_blocks)?;
     let signer = owner_signer(keys)?;
@@ -624,7 +495,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
     let pending = read.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     key_is_quiet(me, mined, pending)?;
     // What an earlier run of this deploy made, by this key on this chain; one of another key or chain is no use here.
-    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, epoch_blocks, open, &manager);
+    let asked = asked_of(&file.existing, v4.as_ref(), seed, escrow, epoch_blocks, open);
     let progress_at = deploying_path(l.net);
     let kept: Progress = store::read_json_strict(&progress_at, &unbrowse_files::DEPLOYING)?;
     let so_far = if kept.by == me && kept.chain_id == l.net.chain_id {
@@ -640,7 +511,7 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
         Progress { by: me, chain_id: l.net.chain_id, asked, ..Default::default() }
     };
     let keep = |p: &Progress| store::write_json(&progress_at, &unbrowse_files::DEPLOYING, p);
-    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, epoch_blocks, open, manager, so_far, &keep).await?;
+    let d = deploy_as(signer, DEPLOY_GAS, &file.existing, v4.as_ref(), 18, seed, escrow, epoch_blocks, open, so_far, &keep).await?;
     file.network = l.net.name.into();
     file.chain_id = l.net.chain_id;
     file.deployment = Some(d);
@@ -653,8 +524,8 @@ pub async fn deploy_shared(l: &Live, keys: &(dyn KeyStore + Sync), seed: Option<
 
 /// A deploy as `Progress::asked` records it: everything the contracts are made with that the owner chooses. The epoch's
 /// length goes in too: a set kept from a run that counted another one would refuse the Settlement this run makes.
-pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, epoch_blocks: u64, open: &OpenValues, manager: &Manager) -> String {
-    format!("{existing:?} {v4:?} {seed:?} {escrow} {epoch_blocks} {open:?} {manager:?}")
+pub(super) fn asked_of(existing: &Existing, v4: Option<&V4Pool>, seed: Option<PoolSeed>, escrow: u64, epoch_blocks: u64, open: &OpenValues) -> String {
+    format!("{existing:?} {v4:?} {seed:?} {escrow} {epoch_blocks} {open:?}")
 }
 
 /// Whether `me` is free for a deploy: no write of its still pending (`pending` past `mined`). A deploy's contracts go

@@ -895,7 +895,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "earnings",
-        description: "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the UNB and coins graduated pools' fees paid its stake; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
+        description: "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
         input: none,
         returns: || r("Earnings"),
         sdk_ts: "earnings",
@@ -904,7 +904,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "collect_earnings",
-        description: "Takes everything waiting for the wallet: each route coin's stake earnings (USDC, and UNB and coins from a graduated pool's fees) and the route shares the fetch owes it as a contributor. Answers the transactions.",
+        description: "Takes everything waiting for the wallet: each route coin's stake earnings in USDC and the route shares the fetch owes it as a contributor. Answers the transactions.",
         input: none,
         returns: || list(s()),
         sdk_ts: "collectEarnings",
@@ -939,7 +939,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "coin_buy",
-        description: "Buys an entry's coin with `unb` of the wallet's UNB, on its curve or in its pool once graduated, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
+        description: "Buys an entry's coin with `unb` of the wallet's UNB, on its curve, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
         input: || args(json!({ "entry": s(), "unb": num() }), &["entry", "unb"]),
         returns: || r("CoinDone"),
         sdk_ts: "coinBuy",
@@ -989,7 +989,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "coin_claim",
-        description: "Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated.",
+        description: "Claims what the wallet's stake in an entry's coin earned from fetches, in USDC.",
         input: || args(json!({ "entry": s() }), &["entry"]),
         returns: || r("CoinDone"),
         sdk_ts: "coinClaim",
