@@ -117,54 +117,236 @@ pub async fn wait_for(client: &CdpClient, session: &str, frame: Option<&str>, fu
     }
 }
 
-/// The script addresses activating the element (`this`) could reach, as `activation.js` reads them: the platform's own
-/// forwarding followed (a label to its control, a control to its form owner, an image map to its areas, Enter in a field
-/// to its form), with `asInput` for a key or a newline typed. The same description the agent's world reads by.
-const TARGETS: &str = concat!(
+/// The world the browser's own guard reads in: no code but the guard's ever runs there, the page's least of all, so every
+/// built-in it calls is as the browser made it. The page's own world is never asked: a page can replace anything there
+/// (`Array.prototype.filter`, `document.activeElement`), and a guard that read through it would see what the page chose.
+const GUARD_WORLD: &str = "unbrowse-guard";
+
+/// The script addresses activating the element (`this`) could reach, as `activation.js` reads them (the platform's own
+/// forwarding followed), with `asInput` for a key or a newline typed: run in [`GUARD_WORLD`], gathered by index into a
+/// fresh array, never through an array's methods.
+const GUARD: &str = concat!(
     "function (asInput) { const a = (",
     include_str!("activation.js"),
-    "); const o = a.natives(globalThis); return a.addresses(this, asInput, o).filter((t) => a.runsScript(t, o)); }"
+    "); const o = a.natives(globalThis); const t = a.addresses(this, asInput, o); const out = []; \
+     for (let i = 0; i < t.length; i++) if (a.runsScript(t[i], o)) out[out.length] = '' + t[i]; return out; }"
 );
+
+/// The deepest element with the focus in a document, read in [`GUARD_WORLD`]: through open shadow roots and frames whose
+/// document can be read. It stops at a frame whose document can't be read (another process's) and at a shadow host
+/// whose root is closed; the caller reads those another way.
+const FOCUS: &str = "(() => { let e = document.activeElement; \
+    for (let i = 0; i < 64 && e; i++) { \
+      if (e.shadowRoot && e.shadowRoot.activeElement) { e = e.shadowRoot.activeElement; continue; } \
+      let d = null; try { d = e.contentDocument; } catch (_) { d = null; } \
+      if (d && d.activeElement) { e = d.activeElement; continue; } \
+      break; } \
+    return e || document.body; })()";
 
 fn refused_target(address: &str) -> String {
     let shown: String = address.chars().take(40).collect();
     format!("the element would run a script address ({shown}…) in the page's own world, which no agent's command activates: nothing was done")
 }
 
-/// Refuses, before anything is dispatched, a command that would activate `object_id` (in `session`) when anything that
-/// activation could reach is a script address ([`TARGETS`]). An element whose targets can't be read is refused too.
-pub async fn no_script_target(client: &CdpClient, session: &str, object_id: &str, as_input: bool) -> Result<(), String> {
+fn cannot_tell(what: &str) -> String {
+    format!("what the command would activate couldn't be told ({what}): nothing was done")
+}
+
+/// Every frame of `session`'s page, its main frame first.
+async fn frames_of(client: &CdpClient, session: &str) -> Result<Vec<String>, String> {
+    let tree = client.send_command_no_params("Page.getFrameTree", Some(session)).await.map_err(|e| cannot_tell(&format!("its frames: {e}")))?;
+    let mut out = Vec::new();
+    let mut next = vec![tree["frameTree"].clone()];
+    while let Some(f) = next.pop() {
+        if let Some(id) = f["frame"]["id"].as_str() {
+            out.push(id.to_string());
+        }
+        next.extend(f["childFrames"].as_array().cloned().unwrap_or_default());
+    }
+    if out.is_empty() {
+        return Err(cannot_tell("the page has no frame"));
+    }
+    Ok(out)
+}
+
+/// [`GUARD_WORLD`]'s context in `frame` of `session`.
+async fn guard_context(client: &CdpClient, session: &str, frame: &str) -> Result<i64, String> {
+    let world = client
+        .send_command("Page.createIsolatedWorld", Some(json!({ "frameId": frame, "worldName": GUARD_WORLD })), Some(session))
+        .await
+        .map_err(|e| cannot_tell(&format!("its world: {e}")))?;
+    world["executionContextId"].as_i64().ok_or_else(|| cannot_tell("no world"))
+}
+
+/// The node `backend` as [`GUARD_WORLD`] sees it, in whichever frame of `session` holds it.
+async fn in_guard_world(client: &CdpClient, session: &str, backend: i64) -> Result<String, String> {
+    for frame in frames_of(client, session).await? {
+        let Ok(context) = guard_context(client, session, &frame).await else { continue };
+        if let Ok(node) = client.send_command("DOM.resolveNode", Some(json!({ "backendNodeId": backend, "executionContextId": context })), Some(session)).await {
+            if let Some(id) = node["object"]["objectId"].as_str() {
+                return Ok(id.to_string());
+            }
+        }
+    }
+    Err(cannot_tell("the element is in no frame the guard can read"))
+}
+
+/// The script addresses activating the guard world's `object` could reach: an array of strings, or an error. Anything
+/// else (an exception, another shape, no answer) is "can't tell".
+async fn script_targets(client: &CdpClient, session: &str, object: &str, as_input: bool) -> Result<Vec<String>, String> {
     let said = client
         .send_command(
             "Runtime.callFunctionOn",
-            Some(json!({ "objectId": object_id, "functionDeclaration": TARGETS, "arguments": [{ "value": as_input }], "returnByValue": true })),
+            Some(json!({ "objectId": object, "functionDeclaration": GUARD, "arguments": [{ "value": as_input }], "returnByValue": true })),
             Some(session),
         )
         .await
-        .map_err(|e| format!("what the element would navigate to couldn't be read ({e}): nothing was done"))?;
+        .map_err(|e| cannot_tell(&format!("the read: {e}")))?;
+    script_targets_of(&said)
+}
+
+/// The guard's answer as a list of addresses: exactly an array of strings, with no exception, or "can't tell".
+fn script_targets_of(said: &Value) -> Result<Vec<String>, String> {
     if said.get("exceptionDetails").is_some() {
-        return Err("what the element would navigate to couldn't be read: nothing was done".into());
+        return Err(cannot_tell("the read threw"));
     }
-    let targets = said["result"]["value"].as_array().ok_or("what the element would navigate to couldn't be read: nothing was done")?;
-    match targets.iter().filter_map(Value::as_str).next() {
-        Some(a) => Err(refused_target(a)),
+    let list = said["result"]["value"].as_array().ok_or_else(|| cannot_tell("the read answered something other than a list"))?;
+    list.iter().map(|v| v.as_str().map(String::from).ok_or_else(|| cannot_tell("the read's list held something other than text"))).collect()
+}
+
+/// The backend node id of the page-world object `object_id`.
+async fn backend_of(client: &CdpClient, session: &str, object_id: &str) -> Result<i64, String> {
+    let node = client.send_command("DOM.describeNode", Some(json!({ "objectId": object_id })), Some(session)).await.map_err(|e| cannot_tell(&format!("the element: {e}")))?;
+    node["node"]["backendNodeId"].as_i64().ok_or_else(|| cannot_tell("the element has no node"))
+}
+
+/// Refuses on the first script address of `targets`.
+fn none_of(targets: Vec<String>) -> Result<(), String> {
+    match targets.into_iter().next() {
+        Some(a) => Err(refused_target(&a)),
         None => Ok(()),
     }
 }
 
-/// [`no_script_target`] for the element that has the focus, through open shadow roots, read as an input (Enter submits
-/// its form).
-pub async fn no_script_target_of_focus(client: &CdpClient, session: &str) -> Result<(), String> {
-    let focus = client
-        .send_command(
-            "Runtime.evaluate",
-            Some(json!({ "expression": "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e || document.body; })()" })),
-            Some(session),
-        )
-        .await
-        .map_err(|e| format!("the focused element couldn't be read ({e}): nothing was done"))?;
-    match focus["result"]["objectId"].as_str() {
-        Some(id) => no_script_target(client, session, id, true).await,
-        None => Ok(()),
+/// Refuses, before anything is dispatched, a command that would activate `object_id` (in `session`) when anything that
+/// activation could reach is a script address, read in [`GUARD_WORLD`] ([`GUARD`]). An element whose targets can't be
+/// read, or whose read answers anything but a list of addresses, is refused too.
+pub async fn no_script_target(client: &CdpClient, session: &str, object_id: &str, as_input: bool) -> Result<(), String> {
+    let backend = backend_of(client, session, object_id).await?;
+    let guarded = in_guard_world(client, session, backend).await?;
+    none_of(script_targets(client, session, &guarded, as_input).await?)
+}
+
+/// Every element node under `node` (a `DOM.describeNode` / `DOM.getDocument` tree pierced through shadow roots and frame
+/// documents), with its attributes.
+fn elements_in(node: &Value, out: &mut Vec<(i64, Vec<String>)>) {
+    if node["nodeType"].as_i64() == Some(1) {
+        if let Some(id) = node["backendNodeId"].as_i64() {
+            let attrs = node["attributes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            out.push((id, attrs));
+        }
+    }
+    for key in ["children", "shadowRoots", "pseudoElements"] {
+        for child in node[key].as_array().into_iter().flatten() {
+            elements_in(child, out);
+        }
+    }
+    if let Some(doc) = node.get("contentDocument") {
+        elements_in(doc, out);
+    }
+}
+
+/// [`no_script_target`] for what a key pressed in `session`'s page could activate, read in [`GUARD_WORLD`]:
+/// - the element with the focus, through open shadow roots and frames, read as an input (Enter submits its form); a
+///   frame of another process is followed through its own session (`iframe_sessions`, by frame id), and a frame that
+///   can't be followed is "can't tell";
+/// - a shadow host whose root is closed may hold the focus out of sight: every element inside it is read too;
+/// - with `access_keys` (a chord holding a modifier some platform uses for access keys), every element of the page with
+///   an `accesskey`, closed shadow roots and frames included (`DOM.getDocument`, pierced), and of every frame of its own
+///   process, since which one the chord would reach is the platform's to decide.
+pub async fn no_script_target_of_press(client: &CdpClient, session: &str, iframe_sessions: &std::collections::HashMap<String, String>, access_keys: bool) -> Result<(), String> {
+    if access_keys {
+        let mut sessions = vec![session.to_string()];
+        sessions.extend(iframe_sessions.values().cloned());
+        for s in &sessions {
+            let doc = client
+                .send_command("DOM.getDocument", Some(json!({ "depth": -1, "pierce": true })), Some(s))
+                .await
+                .map_err(|e| cannot_tell(&format!("the page's access keys: {e}")))?;
+            let mut all = Vec::new();
+            elements_in(&doc["root"], &mut all);
+            for (backend, attrs) in all {
+                if attrs.chunks(2).any(|kv| kv[0].eq_ignore_ascii_case("accesskey")) {
+                    let guarded = in_guard_world(client, s, backend).await?;
+                    none_of(script_targets(client, s, &guarded, false).await?)?;
+                }
+            }
+        }
+    }
+    focus_in(client, session, iframe_sessions, 0).await
+}
+
+fn focus_in<'a>(client: &'a CdpClient, session: &'a str, iframe_sessions: &'a std::collections::HashMap<String, String>, depth: usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > 8 {
+            return Err(cannot_tell("frames too deep"));
+        }
+        let main = frames_of(client, session).await?.remove(0);
+        let context = guard_context(client, session, &main).await?;
+        let focus = client
+            .send_command("Runtime.evaluate", Some(json!({ "expression": FOCUS, "contextId": context })), Some(session))
+            .await
+            .map_err(|e| cannot_tell(&format!("the focus: {e}")))?;
+        if focus.get("exceptionDetails").is_some() {
+            return Err(cannot_tell("the focus read threw"));
+        }
+        let object = focus["result"]["objectId"].as_str().ok_or_else(|| cannot_tell("no focused element"))?.to_string();
+        none_of(script_targets(client, session, &object, true).await?)?;
+        // What the guard world couldn't look into: a frame of another process, a closed shadow root.
+        let described = client
+            .send_command("DOM.describeNode", Some(json!({ "objectId": object, "depth": -1, "pierce": true })), Some(session))
+            .await
+            .map_err(|e| cannot_tell(&format!("the focused element: {e}")))?;
+        let node = &described["node"];
+        let name = node["localName"].as_str().unwrap_or_default();
+        if matches!(name, "iframe" | "frame") && node.get("contentDocument").is_none() {
+            let frame = node["frameId"].as_str().ok_or_else(|| cannot_tell("a frame with no id"))?;
+            let inner = iframe_sessions.get(frame).ok_or_else(|| cannot_tell("the focus is in a frame the guard can't read"))?;
+            return focus_in(client, inner, iframe_sessions, depth + 1).await;
+        }
+        if node["shadowRoots"].as_array().is_some_and(|r| r.iter().any(|root| root["shadowRootType"].as_str() == Some("closed"))) {
+            let mut inside = Vec::new();
+            for root in node["shadowRoots"].as_array().into_iter().flatten() {
+                elements_in(root, &mut inside);
+            }
+            for (backend, _) in inside {
+                let guarded = in_guard_world(client, session, backend).await?;
+                none_of(script_targets(client, session, &guarded, true).await?)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script_targets_of;
+    use serde_json::json;
+
+    /// Only a list of text is an answer: an exception, another shape, or a list holding anything else is "can't tell".
+    #[test]
+    fn a_guard_answer_of_any_other_shape_is_refused() {
+        assert_eq!(script_targets_of(&json!({ "result": { "value": ["javascript:x()"] } })), Ok(vec!["javascript:x()".to_string()]));
+        assert_eq!(script_targets_of(&json!({ "result": { "value": [] } })), Ok(vec![]));
+        for odd in [
+            json!({ "result": { "value": {} } }),
+            json!({ "result": { "value": null } }),
+            json!({ "result": {} }),
+            json!({ "result": { "value": [1] } }),
+            json!({ "result": { "value": ["a", null] } }),
+            json!({ "result": { "value": [] }, "exceptionDetails": { "text": "x" } }),
+        ] {
+            assert!(script_targets_of(&odd).is_err(), "{odd}");
+        }
     }
 }

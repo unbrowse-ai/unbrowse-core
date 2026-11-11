@@ -255,7 +255,18 @@ owner's own account.
   attribute names from outside included), a label's labelled control read as clicked itself, every `area` in an image
   map's tree, and for Enter in a field its form with every submit control in it; where which one would be reached isn't
   certain (an image map's point, a form's default button), every one it could be is read. A form submitted without a
-  submitter is refused if any submit control in it has a script `formaction`, though only its `action` would be used. The cost: a link or form whose address is code (an old site's
+  submitter is refused if any submit control in it has a script `formaction`, though only its `action` would be used.
+  The browser's commands read all of it in an isolated world of their own (`unbrowse-guard`) where no code but the
+  guard's runs, so nothing the page replaced in its own world (`Array.prototype.filter`, `document.activeElement`)
+  changes what the guard sees, and an answer of any other shape than a list of addresses refuses the command. A `press`
+  reads the focused element (through shadow roots, closed ones included, and frames, another process's through its own
+  session) and, for a chord holding Alt or Control, which some platform reads as an access key, every element of the
+  page with an `accesskey`: if any of them reaches a script address, the chord isn't pressed.
+
+  This guard is about script addresses an agent supplies or activates. A page that serves its own script addresses and
+  its own code is "the page's own code" above: that code already runs in the page's world with whatever the page's
+  scripts can read, with or without an agent's click. The guard refuses to activate such addresses anyway, as defence
+  in depth, but a page determined to run its own code when an agent interacts with it (any click handler) can. The cost: a link or form whose address is code (an old site's
   `javascript:__doPostBack(…)`) can't be activated by an agent at all; the owner can, from the window.
 - **A token a site shows in an answer that nothing in the walk ever sent back is, to the node, just page content.** And a token an answer delivered further in than its first 4 MiB (inside a larger script or page) is read there by nothing: any answer of the walk, an asset as much as an API's, is read for a value a later request sent back, but only that far (`provenance::ANSWER_SCAN_MOST`); such a token is held as the session only if a cookie, a credential field or a smaller answer carries it too.
 - **Masking every agent answer costs a read of what the node holds, and can refuse an answer.** Each answer to an agent

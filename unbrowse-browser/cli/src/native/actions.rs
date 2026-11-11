@@ -7375,8 +7375,11 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // Parse modifier+key chords like "Control+a", "Shift+Enter", "Control+Shift+a"
     let (actual_key, modifiers) = parse_key_chord(key);
     // Unbrowse fork: a key activates the focused element (Enter on a link, Enter or Space on a button, Enter in a
-    // field submits its form): never one whose target is a script address (`agent_world`).
-    super::agent_world::no_script_target_of_focus(&mgr.client, &session_id).await?;
+    // field submits its form), and a chord with Alt or Control may activate any element by its access key (the
+    // modifier is the platform's: Alt, Alt+Shift, Control+Option): never one that reaches a script address
+    // (`agent_world`).
+    let access_keys = modifiers.is_some_and(|m| m & (1 | 2) != 0);
+    super::agent_world::no_script_target_of_press(&mgr.client, &session_id, &state.iframe_sessions, access_keys).await?;
 
     interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await?;
     Ok(json!({ "pressed": key }))
