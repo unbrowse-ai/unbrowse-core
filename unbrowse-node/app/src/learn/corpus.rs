@@ -36,7 +36,10 @@ pub(super) struct Learned {
 }
 
 /// The learn of `pick_and_keep`, from the walk alone: no model, no agent's rejection, no trial against the site.
-pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe]) -> Learned {
+///
+/// `visited` is what the kept capture records of where its browser was (`walk::addresses_from_walk`), read as a live
+/// walk's is: a capture without a whole record is None, a walk that may have been at an address with a fragment.
+pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_learn::trace::Probe], visited: Option<&[String]>) -> Learned {
     let none = |why: String| Learned { none: Some(why), ..Learned::default() };
     let Some(host) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)) else { return none("not a URL".into()) };
     if let Err(why) = by_loading(goal) {
@@ -57,8 +60,8 @@ pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_l
     };
     let Some((index, by, _)) = pick else { return none(NEEDS_HANDS.into()) };
     let picked = trace.exchanges[index].clone();
-    trace.inputs = walk_inputs(url, &in_path);
-    let route = match route_of(&trace, index, goal, url, true, probes, &[]) {
+    trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+    let route = match route_of(&trace, index, goal, url, true, probes, &[], visited) {
         Ok(route) => route,
         Err(why) => return none(why),
     };
@@ -84,7 +87,9 @@ fn read_case(dir: &std::path::Path) -> Result<(Learned, Option<Learned>), String
     let trace = trace_from_walk(dir, session).ok_or("the capture holds no walk")?;
     let probes = unbrowse_learn::walk::probes_from_walk(dir, session);
     let kept = std::fs::read_to_string(dir.join("learned.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    Ok((read(&url, &goal, trace, &probes), kept))
+    // Where the kept walk's browser was, as its capture records it: never assumed clean.
+    let visited = unbrowse_learn::walk::addresses_from_walk(dir, session);
+    Ok((read(&url, &goal, trace, &probes, visited.as_deref()), kept))
 }
 
 #[test]
@@ -145,7 +150,7 @@ fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
         ],
         inputs: Vec::new(),
     };
-    let learned = read(url, "search the shop for lamps", trace, &[]);
+    let learned = read(url, "search the shop for lamps", trace, &[], None);
     assert_eq!(learned.none, None);
     assert_eq!((learned.call.as_str(), learned.by.as_str()), ("GET shop.example/api/search", "the rule"));
     assert_eq!(learned.inputs, vec!["q".to_string()]);
