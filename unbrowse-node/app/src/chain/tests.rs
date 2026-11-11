@@ -242,7 +242,9 @@ async fn a_deploy_run_again_uses_what_the_last_run_made() {
     // A first run that stopped once it had made its test UNB.
     let p = paying(owner_signer(&operator).unwrap(), DEPLOY_GAS).await.unwrap();
     let unb = *UNB::deploy(&p).await.unwrap().address();
-    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), epoch_blocks(net, file.epoch_blocks).unwrap(), &DEVNET_OPEN, &Manager::None);
+    // The PoolManager a loopback deploy takes from the developer's variables, as `deploy_shared` reads them.
+    let manager = devnet_manager(|k| std::env::var(k).ok()).unwrap();
+    let asked = asked_of(&file.existing, None, None, escrow_wait(file.escrow_wait).unwrap(), epoch_blocks(net, file.epoch_blocks).unwrap(), &DEVNET_OPEN, &manager);
     let record = |asked: String| Progress { by: owner, chain_id: net.chain_id, asked, unb: Some(unb), ..Default::default() };
     let at = deploying_path(net);
     let read = ProviderBuilder::new().connect_http(anvil.url().parse().unwrap());
@@ -2460,15 +2462,26 @@ async fn claim_gas_is_a_call_plus_its_lines() {
     advance_day(&chain).await.unwrap();
     let buys = claimed(vec![entries[0]]).await;
     println!("the payer's first buy and stake in a coin, 1 line: {buys} gas");
+    claimed(entries[1..].to_vec()).await; // the payer's first stake in each other coin
+    // A buy leaves a coin with no price reference a window old until the fetch's anchors age (`CoinFetch.referenceOf`):
+    // within the window a fetch parks. So the window passes, one claim marks every coin's anchors on, and the claims
+    // measured after it buy against a mean read from those anchors, the dearest way a fetch buys.
+    let d = chain.deployed().unwrap();
+    let fetch = CoinFetch::new(d.coins.coin_fetch, &p);
+    let window = fetch.WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    claimed(entries.clone()).await;
     let mut shapes: Vec<(usize, usize, u64)> = Vec::new();
     for n in [1usize, 2, 5, 10, 20, 40] {
         shapes.push((n, 1, claimed(vec![entries[0]; n]).await));
     }
-    claimed(entries[1..].to_vec()).await; // the payer's first stake in each other coin
     shapes.push((10, 10, claimed(entries.clone()).await));
-    let d = chain.deployed().unwrap();
-    let parked = CoinFetch::new(d.coins.coin_fetch, &p).parked(coins::coin_address(d.coins.route_coins, d.coins.route_coin_implementation, entries[0]), owner_address(&keys).unwrap()).call().await.unwrap();
-    assert_eq!(parked, U256::ZERO, "every fetch bought: the model is a buying claim's");
+    let me = owner_address(&keys).unwrap();
+    for e in &entries {
+        let parked = fetch.parked(coins::coin_address(d.coins.route_coins, d.coins.route_coin_implementation, *e), me).call().await.unwrap();
+        assert_eq!(parked, U256::ZERO, "every fetch bought: the model is a buying claim's");
+    }
     // Every shape is printed before any is judged, so a model that drifts shows all it is off by at once.
     for &(n, legs, used) in &shapes {
         let model = CLAIM_GAS.of(n, legs);
@@ -2812,9 +2825,15 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let lots = coins::holdings(&chain, &payer).await.unwrap().coins.into_iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap().lots;
     assert!(lots.iter().any(|l| l.unstaking > 0.0 && l.ready_at > 0), "waiting out its delay: {lots:?}");
 
-    // A stake that may still land is never sent twice (`inflight`).
+    // A stake that may still land is never sent twice (`inflight`). Its allowance is set first, as `allow_ahead` sets a
+    // launch's: the write held up is the stake alone.
     let s = ProviderBuilder::new().connect_http(url());
     let before = CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap();
+    {
+        let ls = as_signer(owner_signer(&lister).unwrap()).await.unwrap();
+        let v = coins::verify_coin(&ls, &d, entry).await.unwrap();
+        approve_coin(&ls, &d, d.coins.coin_stakes, &v, c_addr, unb_units(1.0)).await.unwrap();
+    }
     stop_mining(&s).await;
     assert!(tokio::time::timeout(GIVES_UP, coins::stake(&chain, &lister, entry, 1.0, 7 * 86_400)).await.is_err(), "the stake waits to be mined");
     let again = tokio::time::timeout(GIVES_UP, coins::stake(&chain, &lister, entry, 1.0, 7 * 86_400)).await;
@@ -2890,10 +2909,11 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     assert!(bounty_release_by_use(&chain, &lister, 1, entry).await.is_err(), "once per entry");
     let unb = UNB::new(d.unb, &p);
     let before = unb.balanceOf(me).call().await.unwrap();
-    let back = bounty_show(&chain, &poster, 1).await.unwrap().refundable;
-    assert!(back > 0.0, "what use didn't reserve is the poster's");
+    assert!(bounty_show(&chain, &poster, 1).await.unwrap().refundable > 0.0, "what use didn't reserve is the poster's");
+    // In units, as the contract has it: the view's whole UNB is a float and rounds.
+    let back = coins::CoinBounties::new(d.coins.coin_bounties, &p).refundableOf(U256::from(1u8)).call().await.unwrap();
     bounty_refund(&chain, &poster, 1).await.expect("taken back");
-    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, unb_units(back), "exactly what was the poster's");
+    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, back, "exactly what was the poster's");
     assert_eq!(unb.allowance(me, d.coins.coin_bounties).call().await.unwrap(), U256::ZERO, "no allowance outlives a post");
     let mine = bounty_list(&chain, &poster, true).await.unwrap();
     assert_eq!(mine.iter().map(|b| b.id).collect::<Vec<_>>(), vec![1, 0], "the owner's, newest first");

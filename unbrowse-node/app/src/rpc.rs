@@ -258,7 +258,7 @@ where
     }
     let gas = match call.as_ref().gas {
         Some(g) => g,
-        None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?,
+        None => call.clone().from(payer).estimate_gas().await.map_err(|e| not_sent(what, e.to_string()))?.saturating_add(NEXT_BLOCK_GAS),
     };
     // A fee the node set on the write itself (a replacement outbidding a stuck write) is kept, held to the cap; any
     // other is the node's own price now.
@@ -1031,6 +1031,12 @@ pub const NO_OP_GAS: u64 = 21_000;
 
 /// The most gas one write may take: a deploy's largest contract, with room. A write an RPC says needs more is refused.
 pub const MAX_WRITE_GAS: u64 = 16_000_000;
+
+/// Gas a write is given over its estimate. An RPC estimates a write against the head, and the write is mined in a later
+/// block, where what it stores can cost more: a record kept once a block (a checkpoint keyed by the block number) that
+/// the estimate found already written this block takes a fresh slot in the next, 22,100 gas for a zero-to-nonzero
+/// store against 2,900 to change one. This covers one such slot, with room; what a write doesn't use isn't paid.
+pub const NEXT_BLOCK_GAS: u64 = 25_000;
 
 /// The chain ID every transaction and every typed signature the node makes names: the live network it runs on, or
 /// the devnet it started and proved its own (`chain::Chain::start`). `None` only before any chain has started.
