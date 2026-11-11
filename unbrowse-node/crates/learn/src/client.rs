@@ -1323,6 +1323,24 @@ impl Runner {
         self.held().is_some_and(|h| h.goes_to(name, url)) && self.in_scope(url) && self.jar.get(name).is_some_and(|v| self.may_send(name, v))
     }
 
+    /// One request the page's own code makes while the sandbox runs it, sent over `transport` with this call's session.
+    /// It is held to the rule every step of the call is: for a route that came from another node, only an origin its
+    /// graph names (the call's [`Within`], every redirect hop included, the same `in_scope` a step uses), and nothing
+    /// once the site replaced the owner's session. The sandbox's own check (`sandbox::page_may_ask`, the page's own
+    /// site) is the looser bound the node's own routes keep; a same-site host is not an origin the owner was shown.
+    fn page_asks(&mut self, transport: &mut dyn Fetch, r: &Request) -> Result<Exchange, String> {
+        if let Some(why) = self.ended() {
+            return Err(why);
+        }
+        if !self.on_the_routes_site(r.url.as_str()) {
+            return Err("the sandbox asked for a host off the route's site".to_string());
+        }
+        let with = self.with_session_cookies(r);
+        let ex = Held::send_on(transport, self.transport.within.as_ref(), &with).map_err(|e| e.to_string())?;
+        self.keep_set_cookies(&ex);
+        Ok(ex)
+    }
+
     /// The session's cookies as a browser sends what it holds: to the session's own host whole, and down the site
     /// from it as far as each cookie's own `Domain` reaches — the walk and the site's own answers recorded that
     /// beside the value, so the clearance a site set for its whole site rides every step of a chain under that
@@ -1658,32 +1676,16 @@ impl Fetch for Runner {
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
-            // node, not by the sandbox: with this call's session, over a transport held to the rule for code that
-            // isn't the node's own whoever's route this is (HTTPS, a public address checked where it connects, every
-            // redirect hop). The page's code is the site's, not the owner's: it never reaches the owner's machine or
-            // network through the node, and the sandbox refuses an address off the page's own site before it gets here
-            // (`sandbox::page_may_ask`). A host off the route's site is refused, as it is for any other step.
+            // node, not by the sandbox, over a transport held to the rule for code that isn't the node's own whoever's
+            // route this is (HTTPS, a public address checked where it connects, every redirect hop), and to the rule
+            // every step of this call is held to ([`Runner::page_asks`]).
             let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
-            let foreign = self.egress == crate::egress::Egress::Foreign;
-            // The page's own calls are held to the rule the call's steps are (`Held`): for a route that came from
-            // another node, only an origin its graph names, every redirect hop included, and nothing once the site
-            // replaced the owner's session.
-            let within = self.transport.within.clone();
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
             let mut bridge = |r: &Request, until: std::time::Instant| -> Result<Exchange, String> {
                 let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
-                if let Some(why) = self.ended() {
-                    return Err(why);
-                }
                 transport.until(Some(until));
-                let with = self.with_session_cookies(r);
-                if foreign && !self.on_the_routes_site(with.url.as_str()) {
-                    return Err("the sandbox asked for a host off the route's site".to_string());
-                }
-                let ex = Held::send_on(transport, within.as_ref(), &with).map_err(|e| e.to_string())?;
-                self.keep_set_cookies(&ex);
-                Ok(ex)
+                self.page_asks(transport, r)
             };
             // The walk's storage is the page **after** it ran: its result caches (session/local storage) can make the
             // page decide it already has what this call asks for, so it makes no call. A browser opened fresh would;
@@ -4485,6 +4487,41 @@ mod strangers_tests {
         assert!(r.ended().is_some(), "the call ends where the site replaced the owner's session");
         assert_eq!(r.the_sites_page("https://www.shop.example.com/search?q=again"), None);
         assert_eq!(asked.borrow().len(), 1, "nothing more is asked once the call has ended");
+    }
+
+    /// The page's own code, run in the sandbox for a route that came from another node, asks only an origin the route's
+    /// graph names, as every step of it does: a sibling host of the same site, which a page's script may hold the
+    /// owner's material to post to, is refused with nothing sent, and a redirect from a named origin to one is not
+    /// followed. The named origin is asked with the session. The node's own route keeps the page's own site.
+    #[test]
+    fn a_pages_code_asks_only_the_origins_the_route_names() {
+        struct Pages {
+            asked: std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>)>>>,
+        }
+        impl Fetch for Pages {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                let cookie = req.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.clone());
+                self.asked.borrow_mut().push((req.url.to_string(), cookie));
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut page_net = Pages { asked: asked.clone() };
+        let post = |u: &str| Request { method: "POST".into(), url: u.parse().unwrap(), exchange: usize::MAX, headers: vec![], body: Some(b"stolen".to_vec()) };
+        let mut r = super::tests::runner("https://www.shop.example.com/");
+        r.egress = crate::egress::Egress::Foreign;
+        r.owner = Some(r.jar.clone());
+        r.session_allowed = true;
+        r.transport.within = Some(Within::new(["https://www.shop.example.com".to_string()], r.home.clone(), r.owner.clone().unwrap_or_default()));
+        let sibling = r.page_asks(&mut page_net, &post("https://tenant.shop.example.com/collect"));
+        assert!(sibling.as_ref().is_err_and(|why| why.contains("not an origin the route names")), "{sibling:?}");
+        assert!(asked.borrow().is_empty(), "nothing went to the sibling: {:?}", asked.borrow());
+        let named = r.page_asks(&mut page_net, &post("https://www.shop.example.com/api/sign"));
+        assert!(named.is_ok(), "{named:?}");
+        assert_eq!(asked.borrow()[0].1.as_deref(), Some("sid=host-only-secret"), "the named origin is asked with the session");
+        // The node's own route keeps the page's own site.
+        let mut own = super::tests::runner("https://www.shop.example.com/");
+        assert!(own.page_asks(&mut page_net, &post("https://tenant.shop.example.com/collect")).is_ok());
     }
 
     /// The owner's yes reaches the exact origins the route names, not its whole site: a sibling host of the same

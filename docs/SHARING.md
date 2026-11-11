@@ -235,7 +235,9 @@ names by its own field too: where it wouldn't go, it is taken off the request. T
 whether it is HttpOnly beside it (`jars/<host>.json.meta`), as the walk's browser reported them or as the line that set
 it said; a cookie whose path was never recorded goes as a root-path cookie. A page's script the node runs (the signing
 sandbox, a door's own page) reads in `document.cookie` only what a browser shows a script on that page: the cookies that
-go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). A cookie whose HttpOnly was
+go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). The page's own code asks, through the
+node, only the origins the route's graph names, redirects included, as every step of the call does
+(`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A cookie whose HttpOnly was
 never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script, and set HttpOnly when a walk's
 browser is seeded with it (`session::seed_params`). A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
