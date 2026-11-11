@@ -10,6 +10,7 @@ import {RouteCoins} from "../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../src/coins/CoinBounties.sol";
+import {IUnbPoolMean} from "../src/coins/IUnbPoolMean.sol";
 import {CoinGraduation} from "../src/coins/CoinGraduation.sol";
 import {CoinInitGuardHook} from "../src/coins/CoinInitGuardHook.sol";
 import {ICoinGraduation, ICoinSettlement, ICoinStakes, IRouteCoins} from "../src/coins/ICoins.sol";
@@ -206,6 +207,11 @@ contract DeployCoins is Script {
             IUnbPool(inputs.unbPool).unb() == inputs.unb && IUnbPool(inputs.unbPool).usdc() == inputs.usdc,
             "DeployCoins: COINS_UNB_POOL must trade COINS_USDC for COINS_UNB"
         );
+        // The bounties value their use cap at the pool's mean as well (audit round 2 M-1), and refuse a pool without it.
+        try IUnbPoolMean(inputs.unbPool).meanQuoteUnbOut(0) {}
+        catch {
+            revert("DeployCoins: COINS_UNB_POOL must answer meanQuoteUnbOut (IUnbPoolMean)");
+        }
         // Settlement must answer what the coins read of it (`ICoinSettlement`).
         ICoinSettlement s = ICoinSettlement(inputs.settlement);
         s.epoch();

@@ -5,6 +5,8 @@ import {CoinBounties} from "../../src/coins/CoinBounties.sol";
 import {ICoinBounties, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {StackBase} from "./utils/StackBase.sol";
 import {MockUnbPool} from "./utils/StackMocks.sol";
+import {IUnbPoolMean} from "../../src/coins/IUnbPoolMean.sol";
+import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 
 /// @notice Every function of `CoinBounties` and every revert; the limit fill; release by use and its cap (brief Part 3
 ///         items 19 and 20).
@@ -296,6 +298,30 @@ contract CoinBountiesTest is StackBase {
         bounties.settle(id);
     }
 
+    /// @notice Audit round 2 M-1: the cap is valued at the lower of the pool's steady quote and its mean, so a price
+    ///         pushed to make UNB cheap (more UNB per USDC now than over the window) reserves no more than the mean.
+    function test_settle_values_the_cap_at_the_lower_of_the_steady_quote_and_the_mean() public {
+        uint256 id = _post(AMOUNT, 0);
+        _warpBy(1);
+        _pay(E, alice, lister, 1000);
+        _warpBy(TERM);
+        uint256 cap = 1000 * scale.linePrice * 500 / 10_000;
+        uint256 steady = pool.steadyQuoteUnbOut(cap);
+        // UNB at a third of what it bought over the window: the mean values the cap at a third.
+        pool.setMean(pool.reserveUnb() * 1e18 / pool.reserveUsdc() / 3);
+        uint256 mean = IUnbPoolMean(address(pool)).meanQuoteUnbOut(cap);
+        assertLt(mean, steady);
+        bounties.settle(id);
+        assertEq(bounties.bountyOf(id).reserved, mean);
+    }
+
+    /// @notice Audit round 2 M-1: a pool that can't answer its mean is refused at construction, not at a refund.
+    function test_constructor_refuses_a_pool_without_a_mean() public {
+        IUnbPool meanless = IUnbPool(address(new PoolWithoutMean(address(unb))));
+        vm.expectRevert(CoinBounties.BadConfig.selector);
+        new CoinBounties(rc, stakes, settlement, meanless, 5000, 500);
+    }
+
     function test_settle_waits_for_a_steady_pool() public {
         uint256 id = _post(AMOUNT, 0);
         _warpBy(1);
@@ -419,5 +445,14 @@ contract CoinBountiesTest is StackBase {
         uint256 g = gasleft();
         bounties.onCountingLine(E, alice, 100);
         used = g - gasleft();
+    }
+}
+
+/// @dev A UNB pool that names its UNB and has no mean price.
+contract PoolWithoutMean {
+    address public unb;
+
+    constructor(address unb_) {
+        unb = unb_;
     }
 }

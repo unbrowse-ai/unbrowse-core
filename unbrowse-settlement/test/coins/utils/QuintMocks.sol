@@ -100,6 +100,13 @@ contract QuintUnbPool is IUnbPool {
         return quoteUnbOut(usdcIn);
     }
 
+    /// @dev `IUnbPoolMean`: the model has no drift, so its mean is its price now, with no fee or impact; at or above its
+    ///      quote, so a release by use converts at the quote, as the model's `settle` does.
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        uint256 r = reserveUsdc();
+        return r == 0 ? 0 : reserveUnb() * usdcIn / r;
+    }
+
     function swapUsdcForUnb(uint256 usdcIn, uint256 minUnbOut, address to) external returns (uint256 out) {
         out = quoteUnbOut(usdcIn);
         require(out >= minUnbOut, "short");

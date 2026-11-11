@@ -12,6 +12,16 @@ import {DeployCoins} from "../../script/DeployCoins.s.sol";
 import {MockSettlement} from "./utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./utils/StackMocks.sol";
 
+/// @dev A UNB pool that names its pair and has no mean price.
+contract PoolWithoutMean {
+    address public unb;
+    address public usdc;
+
+    constructor(address unb_, address usdc_) {
+        (unb, usdc) = (unb_, usdc_);
+    }
+}
+
 /// @dev Answers `extsload` with zero and nothing else: not a PoolManager (audit round 2 I-3).
 contract NotAPoolManager {
     function extsload(bytes32) external pure returns (bytes32) {
@@ -155,6 +165,12 @@ contract DeployCoinsTest is Test {
         bad = _inputs();
         bad.poolManager = makeAddr("no PoolManager here");
         vm.expectRevert(bytes("DeployCoins: COINS_POOL_MANAGER has no code on this chain"));
+        script.validate(bad);
+
+        // A UNB pool without its mean (audit round 2 M-1: the bounties value their cap at it).
+        bad = _inputs();
+        bad.unbPool = address(new PoolWithoutMean(address(unb), address(usdc)));
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB_POOL must answer meanQuoteUnbOut (IUnbPoolMean)"));
         script.validate(bad);
     }
 

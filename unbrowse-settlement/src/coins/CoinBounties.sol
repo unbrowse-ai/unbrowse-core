@@ -10,6 +10,7 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 import {IUnbPool} from "../lean/IUnbPool.sol";
 import {CoinMath} from "./CoinMath.sol";
 import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `coin.bounty-confirm`, `coin.bounty-by-use`,
 ///        `coin.bounty-limit`, `coin.bounty-no-slicing`, `decide.bounty-cap-five`)
@@ -105,6 +106,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
                 || address(pool) == address(0)
         ) revert ZeroAddress();
         if (pool.unb() != coins.UNB()) revert BadConfig();
+        // The pool must answer its mean (`_settle`); a pool that can't is refused here, not at a poster's refund.
+        try IUnbPoolMean(address(pool)).meanQuoteUnbOut(0) {}
+        catch {
+            revert BadConfig();
+        }
         // `RouteCoins` and the stakes contract name this contract, and all three read one Settlement.
         if (coins.BOUNTIES() != address(this)) revert NotWired(coins.BOUNTIES());
         if (stakes.BOUNTIES() != address(this)) revert NotWired(stakes.BOUNTIES());
@@ -259,7 +265,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── internals
 
     /// @dev Fixes what an unconfirmed bounty releases by use, once, after its deadline: at most `USE_CAP_BPS` of the
-    ///      USDC its site's lines paid, valued in UNB at the pool's steady quote, and never more than the bounty.
+    ///      USDC its site's lines paid, valued in UNB at the lower of the pool's steady quote and its mean price, and never
+    ///      more than the bounty. The steady quote refuses UNB pushed dear in the transaction (it is then zero: try again
+    ///      later); the mean bounds UNB pushed cheap, which the steady quote lets through (audit round 2 M-1: settled
+    ///      inside such a push, the reserve was several times the cap).
     function _settle(uint256 id) private {
         Bounty storage b = _bounties[id];
         if (b.confirmed || b.settled) revert Closed();
@@ -269,9 +278,12 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         uint256 reserved;
         if (use != 0) {
             uint256 capUsdc = use * USE_CAP_BPS / BPS;
-            uint256 value = capUsdc == 0 ? 0 : POOL.steadyQuoteUnbOut(capUsdc);
-            // A steady quote of nothing for a real amount means the pool's price is pushed: try again later.
-            if (value == 0 && capUsdc != 0 && POOL.quoteUnbOut(capUsdc) != 0) revert Unsteady();
+            uint256 value;
+            if (capUsdc != 0) {
+                value = Math.min(POOL.steadyQuoteUnbOut(capUsdc), IUnbPoolMean(address(POOL)).meanQuoteUnbOut(capUsdc));
+                // Nothing for a real amount means the pool's price is pushed, or it has no mean yet: try again later.
+                if (value == 0 && POOL.quoteUnbOut(capUsdc) != 0) revert Unsteady();
+            }
             reserved = Math.min(b.amount, value);
         }
         b.useUsdc = use;
