@@ -790,10 +790,40 @@ contract ListingsTest is ListingsBase {
         assertEq(c, alice, "no clock started: the original takes its content back");
     }
 
+    /// Argus M21: a copier that sets its own fee to one unit and pays one line of it from a second wallet, one the chain
+    /// can't link to it, starts no clock: the window opens only once others' paid use reaches the protocol's
+    /// `CREDIT_OPEN_USDC`, a sum the copier doesn't set. Long after a window would have closed, the original's earlier
+    /// listing still takes its content back; and once paid use reaches the sum, the credit goes final as before.
+    function test_aCopiersOwnFeeFloorNeverStartsItsCreditClock() public {
+        Listings.Shown memory original = _postOne(ALICE_PK, CONTENT);
+        vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
+        Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
+        bytes32 id = _id(CONTENT);
+        vm.prank(copier);
+        s.setFee(1); // the copier's own fee floor: one unit
+        // `payer` is a wallet the chain can't link to the copier: its second wallet, paying the floor.
+        _claimWith(_one(copy), id, 1);
+        uint256 open = ls.CREDIT_OPEN_USDC() * 10 ** usdc.decimals();
+        assertEq(ls.paidUse(id), 1, "counted, short of the protocol's sum");
+        _claimWith(_none(), id, open - 2); // still one unit short
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
+        uint256 snap = vm.snapshotState();
+        ls.correctCredit(original);
+        (address c,,,) = s.entry(id);
+        assertEq(c, alice, "no clock started: the original takes its content back");
+        // Paid use reaching the protocol's sum opens the window, and seven epochs on the credit is final.
+        vm.revertToState(snap);
+        _claimWith(_none(), id, 1);
+        assertEq(ls.paidUse(id), open);
+        vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
+        vm.expectRevert(Listings.NotEarlier.selector);
+        ls.correctCredit(original);
+    }
+
     /// `creditPaid` is Settlement's: nobody else starts a content's clock.
     function test_onlySettlementOpensACreditsWindow() public {
         vm.expectRevert(Listings.NotCredited.selector);
-        ls.creditPaid(_id(CONTENT));
+        ls.creditPaid(_id(CONTENT), 1e30);
     }
 
     /// An earlier listing of the contributor's own, naming no site, doesn't turn its route's entry into a skill's: the
@@ -1252,7 +1282,8 @@ contract ListingsFraudTest is ListingsBase {
         st.unfreeze(route, k, payer);
         assertEq(supply, unb.totalSupply(), "its check came after the fraud was known: nothing burns");
         assertFalse(st.marked(payer));
-        assertEq(st.cooling(payer), 6 ether, "its stake comes back, cooling");
+        (uint256 back,,) = st.stakeOf(route, payer);
+        assertEq(back, 6 ether, "its stake comes back on the route, as it stood");
     }
 
     /// A commitment not revealed in time is void (R6.16), and it may be made again: the same hash, renewed from now.

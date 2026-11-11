@@ -75,6 +75,40 @@ contract VoidRecordTest is BountiesBase {
         assertEq(frozen, 0, "and the proof is done with it");
     }
 
+    /// N11 (R6.38): a backer the proof spares has its stake back on the route at the weight it had. Its own entry on
+    /// the route earned stake early there; losing that weight because another wallet equivocated would make an honest
+    /// backer pay for a fraud the court spared it of.
+    function test_aSparedBackerKeepsItsEarlyWeight() public {
+        bytes32 own = _id("stranger-on-a");
+        _ownerKeys[stranger] = uint256(keccak256(bytes("stranger")));
+        _alsoList(stranger, own, _contentOf[ENTRY_A]);
+        _unb(stranger, 100 * K);
+        vm.prank(stranger);
+        st.stakeOn(ROUTE_A, 10 * K);
+        _checkPay(stranger, STRANGER_AGENT, ENTRY_A, builder, DOMAIN);
+        for (uint256 i; i < 3; ++i) {
+            _pay(poster, POSTER_AGENT, own); // its withheld half, staked early on the route
+        }
+        uint256 staked = _staked(ROUTE_A, stranger);
+        (uint256 weight,,) = st.weightOf(ROUTE_A, stranger);
+        assertGt(staked, 10 * K, "earned stake beside the top-up");
+        assertGt(weight, staked, "and it weighs early");
+        _unb(builder, 2 * K);
+        vm.prank(builder);
+        st.stakeOn(ROUTE_B, 2 * K);
+        uint64 e = s.epoch();
+        vm.prank(address(st.court()));
+        (uint32 k,) = st.convict(builder, ROUTE_A, ENTRY_A, e, e + 7);
+        st.register(ROUTE_A, stranger, k);
+        (uint256 frozen,,) = st.frozenOf(ROUTE_A, k, stranger);
+        assertEq(frozen, staked);
+        _decide(k, true);
+        st.unfreeze(ROUTE_A, k, stranger);
+        (uint256 after_,,) = st.weightOf(ROUTE_A, stranger);
+        assertEq(_staked(ROUTE_A, stranger), staked, "spared, its stake is back on the route");
+        assertEq(after_, weight, "at the weight it had");
+    }
+
     /// Stake of a later generation is no part of what the proof froze: a spared backer's settlement leaves it standing
     /// and backed, so nothing can be unbonded out from under it.
     function test_aSparedSettlementLeavesLaterStakeBacked() public {

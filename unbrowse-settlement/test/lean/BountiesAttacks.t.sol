@@ -17,13 +17,11 @@ contract BountiesAttacksTest is BountiesBase {
 
         _release(id, rid, ENTRY_A);
 
-        (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_A, builder);
+        (uint256 weightAfter,,) = st.weightOf(ROUTE_A, builder);
         (uint256 stakeAfter,,) = st.stakeOf(ROUTE_A, builder);
-        uint256 builderShare = amount * 40 / 100;
-        uint256 posterShare = amount / 2;
-        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare - posterShare;
-        uint256 expectedWeight = builderShare + posterShare + otherEarnedStake * multBps / 10_000;
-        assertApproxEqAbs(weightAfter - weightBefore, expectedWeight, 4, "self-funded builder share is weighted one to one");
+        assertGt(stakeAfter - stakeBefore, amount * 90 / 100, "the builder's and the poster's parts, and the call's");
+        // The named call is the builder's own line on its own entry: no paid use, so its withheld half is at par too.
+        assertEq(weightAfter - weightBefore, stakeAfter - stakeBefore, "self-funded, every part is weighted one to one");
     }
 
     /// R6.38, spec §93: a bounty adds no paid use to its route, so the builder's part weighs its UNB even when the chain
@@ -90,12 +88,9 @@ contract BountiesAttacksTest is BountiesBase {
         _release(id, rid, ENTRY_B);
         (uint256 weightAfter,, uint256 multBps) = st.weightOf(ROUTE_B, builder2);
         (uint256 stakeAfter,,) = st.stakeOf(ROUTE_B, builder2);
-        uint256 builderShare = amount * 40 / 100;
-        uint256 otherEarnedStake = stakeAfter - stakeBefore - builderShare;
         assertGt(multBps, 10_000, "the route still weighs earned stake early");
-        assertApproxEqAbs(
-            weightAfter - weightBefore, builderShare + otherEarnedStake * multBps / 10_000, 4, "the builder's part at par"
-        );
+        // The named call was paid by the builder's own party: no paid use, so the call's withheld half is at par too.
+        assertEq(weightAfter - weightBefore, stakeAfter - stakeBefore, "the builder's part, and the call's, at par");
     }
 
     /// A fraud proof against the poster takes its bounty stake with the rest of its bond. What it stakes on the route

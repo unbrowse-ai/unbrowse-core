@@ -91,11 +91,14 @@ library RoutePool {
     }
 
     /// @notice What a proof froze of one wallet's: its stake, what it had earned on the route and not taken (at most the
-    ///         route's `held`), and the wallet's generation then.
+    ///         route's `held`), and the wallet's generation then; and of the stake, the part that was on the route (not
+    ///         cooling) and that part's weight (R6.38), so a backer the proof spares has it back as it stood.
     struct Frozen {
         uint128 stake;
         uint96 usdc;
         uint32 gen;
+        uint128 live;
+        uint128 weight;
     }
 
     /// @notice A fraud proof about an entry on a route (R6.31).
@@ -393,6 +396,7 @@ library RoutePool {
         if (k == 0 || _reach(bk, r, s, who, k, now_) == 0) return false;
         _sync(bk, r, R, s, now_);
         uint256 live = uint256(s.amount) + s.warm;
+        uint256 weight = uint256(s.wAmount) + s.wWarm;
         uint256 coolIn = s.coolUntil > bk.proofs[r][k].epoch ? s.cool : 0;
         uint256 x = live + coolIn;
         if (s.checked) {
@@ -413,7 +417,7 @@ library RoutePool {
         s.checked = false;
         s.run = 0;
         s.runStake = 0;
-        bk.frozen[r][k][who] = Frozen(uint128(x), uint96(owed), s.gen);
+        bk.frozen[r][k][who] = Frozen(uint128(x), uint96(owed), s.gen, uint128(live), uint128(weight));
         bk.proofs[r][k].frozen += uint128(x);
         return true;
     }
@@ -443,7 +447,8 @@ library RoutePool {
     }
 
     /// @notice Unfreezes `who`'s stake frozen by proof `k` of `r` once the proof is decided. It leaves the wallet's
-    ///         assignment; returns what of it is burned: none when the backers are spared, else its share of the cap,
+    ///         assignment; returns what of it is burned, and the part of it that was on the route with that part's weight
+    ///         (`live`, `weight`): none burned when the backers are spared, else its share of the cap,
     ///         pro rata over all the proof froze (§73.5 item 1). Its held earnings burn in the same share as its stake;
     ///         the rest, all of it when spared, is paid back to its record on the route, to be taken as any earnings are
     ///         (R6.34). When the wallet was itself
@@ -452,10 +457,11 @@ library RoutePool {
     ///         bond (`own` false).
     function unfreeze(Book storage bk, bytes32 r, uint32 k, address who, uint64 now_)
         internal
-        returns (uint256 burn, uint64 until, bool own)
+        returns (uint256 burn, uint64 until, bool own, uint256 live, uint256 weight)
     {
         Proof storage P = bk.proofs[r][k];
         Frozen memory f = bk.frozen[r][k][who];
+        (live, weight) = (f.live, f.weight);
         uint256 x = f.stake;
         if (P.state == 0 || x == 0) revert NotDecided();
         delete bk.frozen[r][k][who];
@@ -464,7 +470,7 @@ library RoutePool {
         uint256 back = f.usdc;
         if (!own) {
             bk.burnUsdc += back;
-            return (0, until, false);
+            return (0, until, false, 0, 0);
         }
         bk.assigned[who] -= x;
         // Judged against the proof's fraud epoch as it ends: one moved back since the freeze spares the checks after it.

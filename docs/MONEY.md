@@ -376,7 +376,7 @@ it enlisted with, and the draw weighs it by that pledge:
 
 | Who | Puts in | Gets back or loses |
 |---|---|---|
-| The requester (anyone, usually the site's owner) | the request deposit, USDC | bound: the deposit less one fee for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned (the burn buffer); too few witnesses to draw: all of it back; the seed block's hash gone before anyone drew: burned; a DNSSEC proof first: back less the fees |
+| The requester (anyone, usually the site's owner) | the request deposit, USDC | bound: the deposit less one fee for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned (the burn buffer); too few witnesses to draw: all of it back; the seed block's hash gone before the first draw call: burned (a draw over several calls keeps the seed its first call read); a DNSSEC proof first: back less the fees |
 | Each of the 5 witnesses | an answer deposit per answer, 10% of its pledge, from its own UNB, held by `Domains`; its own stake must count to its pledge to be drawn and to commit, and is never touched | one fee in USDC per answer, whatever it said; an answer on the losing side of the round (3 of 5 the other way, a "no file" answer included) loses `domain.minority_loss` of its deposit, a witness that committed and never revealed loses the same, and one that never committed is paid nothing and taken off the list. Answer deposits come back at the settle, except those of the witnesses who named a bound wallet, which come back once the binding seasons (90 epochs, `release`) |
 | A challenger | the largest answer deposit the first witnesses still hold, in UNB, and five witness fees in USDC, any time before the binding seasons | overturned (3 of 5 fresh witnesses don't name the wallet): its UNB deposit back, plus 25% of the answer deposits the first witnesses lose; the other 75% is burned. Stands: the UNB deposit goes in equal parts to the first witnesses whose answer deposits are still held. Either way the fees its witnesses didn't take come back |
 | The bound wallet | nothing | the site shares claimed after its binding: those of the 14-epoch wait once it has passed with no re-check open (`releaseEscrow`), later ones as they are claimed. A re-check that overturns the binding later leaves what was paid paid; later shares follow the new result. Never the backlog, the escrow that accrued before its binding, which waits for a DNSSEC proof and is then released 14 epochs after it |
@@ -773,6 +773,28 @@ Found while measuring.
   and R8.26 and R8.28 say otherwise. So a contributor should raise its fee only with notice, and a poster waiting on a
   named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
   (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
+
+- **A wallet the chain can't link to an entry's contributor is another identity** (accepted; external audit
+  a0ed3f4c, NEW items and N11). The contracts tell one party from another only by the agent keys that signed for a
+  payer (`LeanSettlement.controllerOf`). So:
+  - A contributor that pays its own entry through such a wallet has those lines counted as the route's paid use
+    (R6.38): it fades the early weight of earned stake staked on the route later, and stakes the contributor's
+    withheld half early. It costs the line's platform, site and burn shares and the holders' part, each time. Paid by
+    the contributor itself or a key linked to it, a line adds no paid use (`RouteStakes.line`,
+    `test_a_self_paid_line_adds_no_paid_use_and_stakes_at_par`).
+  - A bounty posted from such a wallet and won by the builder stakes the builder's part at par, never early
+    (`LeanSettlement.bounty`, `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`): a self-dealt bounty
+    buys no weight above its UNB, and costs the burn and platform shares.
+  - A break report on an entry that really is broken can be voided by its contributor through such a wallet: the void
+    needs a passed counting line on the entry that was claimed (a paid call), and burns of the voider's own UNB as much
+    as it burns of the reporter's risk (`Breaks.voidBreak`, `VOID_MATCH_BPS`). A report holds 1% of the reporter's
+    exit stake from filing, so holding an entry's one report slot with a false report costs that if anyone voids it.
+- **On public evidence the first commitment takes the reporter's share.** Two conflicting signed listings may be seen
+  by anyone who receives them. Whoever commits to them first (`FraudCourt.commit`) takes the reporter's 25% when it
+  reveals; a copy of a reveal, or a commitment made after the case opened, takes nothing
+  (`test_fraud_theFirstValidCommitmentWinsTheShare`, `test_fraud_a_commitment_made_after_the_case_opened_takes_no_share`).
+  A fraudster that commits to its own evidence before publishing it still loses its whole bond and gets the 25%
+  back as reporter: it loses 75%, and its backers lose at most that much in all (`BACKING_CAP_BPS`).
 
 ---
 
