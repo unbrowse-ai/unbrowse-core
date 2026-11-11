@@ -131,7 +131,7 @@ contract V4UnbPool is IUnbPool, IUnbPoolMean {
         inFeeBps = inFeeBps_;
         lpFee = lpFee_;
         (_currency0, _currency1, _fee, _tickSpacing, _hooks) =
-            (key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
+        (key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks);
         _usdcIs0 = key.currency0 == usdc_;
         bytes32 id = keccak256(abi.encode(key));
         poolId = id;
@@ -403,7 +403,11 @@ contract V4UnbPool is IUnbPool, IUnbPoolMean {
     }
 
     /// @dev v4's `TickBitmap.nextInitializedTickWithinOneWord` (MIT), reading the bitmap through `extsload`.
-    function _nextInitializedTick(int24 tick, int24 spacing, bool lte) private view returns (int24 next, bool initialized) {
+    function _nextInitializedTick(int24 tick, int24 spacing, bool lte)
+        private
+        view
+        returns (int24 next, bool initialized)
+    {
         unchecked {
             int24 compressed = tick / spacing;
             if (tick < 0 && tick % spacing != 0) compressed--;

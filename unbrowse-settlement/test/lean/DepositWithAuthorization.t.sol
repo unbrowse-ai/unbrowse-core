@@ -32,11 +32,18 @@ contract DepositWithAuthorizationTest is LeanStack {
         usdc.faucet(payer, 100e6);
     }
 
-    function _sign(uint256 pk, address from, uint256 value, uint256 validBefore, bytes32 nonce) internal view returns (bytes memory) {
+    function _sign(uint256 pk, address from, uint256 value, uint256 validBefore, bytes32 nonce)
+        internal
+        view
+        returns (bytes memory)
+    {
         bytes32 structHash = keccak256(
-            abi.encode(usdc.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), from, address(s), value, uint256(0), validBefore, nonce)
+            abi.encode(
+                usdc.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), from, address(s), value, uint256(0), validBefore, nonce
+            )
         );
-        (uint8 v, bytes32 r, bytes32 sg) = vm.sign(pk, keccak256(abi.encodePacked(hex"1901", usdc.DOMAIN_SEPARATOR(), structHash)));
+        (uint8 v, bytes32 r, bytes32 sg) =
+            vm.sign(pk, keccak256(abi.encodePacked(hex"1901", usdc.DOMAIN_SEPARATOR(), structHash)));
         return abi.encodePacked(r, sg, v);
     }
 

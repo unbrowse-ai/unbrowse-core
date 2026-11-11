@@ -17,7 +17,15 @@ import {ICoinFetch, ICoinStakes, ICoinBounties} from "../coins/ICoins.sol";
 /// @dev The EIP-3009 pull USDC has on Arc (FiatTokenV2_2), in its `bytes` form: an account with code (a smart
 ///      wallet) answers by ERC-1271, any other by ECDSA.
 interface IERC3009 {
-    function receiveWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes calldata signature) external;
+    function receiveWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes calldata signature
+    ) external;
 }
 
 /// @dev A token that can burn its holder's own balance. UNB is burned this way when it can be; one without `burn` is
@@ -276,7 +284,12 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice The batch of `epoch` bought `unbBurned` UNB with `usdcIn` of the buffer and destroyed it, and repaid
     ///         `caller` `reimbursed` from the buffer for its gas; `left` waits for a later epoch.
     event BurnBatched(
-        uint256 indexed epoch, address indexed caller, uint256 usdcIn, uint256 unbBurned, uint256 reimbursed, uint256 left
+        uint256 indexed epoch,
+        address indexed caller,
+        uint256 usdcIn,
+        uint256 unbBurned,
+        uint256 reimbursed,
+        uint256 left
     );
     event FeeSet(address indexed contributor, uint256 fee);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
@@ -286,7 +299,12 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
     ///         free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2).
     event Claimed(
-        address indexed payer, address indexed agent, bytes32 indexed entryId, uint256 amount, uint256 index, bool passed
+        address indexed payer,
+        address indexed agent,
+        bytes32 indexed entryId,
+        uint256 amount,
+        uint256 index,
+        bool passed
     );
     event RootPosted(bytes32 indexed root, address indexed poster, uint64 blockNumber);
     /// @notice A call into a coin contract failed inside a claim and the claim stood: `leg` 0 the bounties' count, 1 the
@@ -354,7 +372,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         epochBlocks = epochBlocks_;
         if (pool_.usdc() != address(usdc_) || pool_.unb() != address(unb_)) revert WrongPool();
         pool = pool_;
-        if (address(domains_.settlement()) != address(this) || domains_.epochBlocks() != epochBlocks_) revert NotWired();
+        if (address(domains_.settlement()) != address(this) || domains_.epochBlocks() != epochBlocks_) {
+            revert NotWired();
+        }
         domains = domains_;
         dnssec = domains_.dnssec();
         // The coin contracts were deployed first, naming this address; each must name it, and one another, back.
@@ -433,9 +453,17 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         contract as payee (`receiveWithAuthorization`, which Arc's USDC has): no approval first, and anyone may
     ///         submit it. The authorisation's nonce is `keccak256(abi.encode(to, salt))`, so the account credited is
     ///         part of what `from` signed and no submitter can credit another; USDC refuses a nonce used twice.
-    function depositWithAuthorization(address from, address to, uint256 amount, uint256 validBefore, bytes32 salt, bytes calldata sig) external nonReentrant {
+    function depositWithAuthorization(
+        address from,
+        address to,
+        uint256 amount,
+        uint256 validBefore,
+        bytes32 salt,
+        bytes calldata sig
+    ) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        IERC3009(address(usdc)).receiveWithAuthorization(from, address(this), amount, 0, validBefore, keccak256(abi.encode(to, salt)), sig);
+        IERC3009(address(usdc))
+            .receiveWithAuthorization(from, address(this), amount, 0, validBefore, keccak256(abi.encode(to, salt)), sig);
         _accounts[to].balance += amount;
         emit Deposited(to, amount);
     }
@@ -565,7 +593,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         sides signed for each join (the grant and the voucher), and revoking or letting a key expire later doesn't
     ///         undo it: what the key did for the payer it did as the payer's.
     function controllerOf(address who) public view returns (address) {
-        for (address u = _up[who]; u != address(0); u = _up[who]) who = u;
+        for (address u = _up[who]; u != address(0); u = _up[who]) {
+            who = u;
+        }
         return who;
     }
 
@@ -817,7 +847,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
         // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap; it is
         // still noted (a failed line clears its payer's latest-passed flag).
-        if (!failures.count(v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts, contributor, amount)) return;
+        if (!failures.count(
+                v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts, contributor, amount
+            )) return;
 
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();

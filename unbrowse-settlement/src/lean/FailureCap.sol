@@ -175,7 +175,11 @@ contract FailureCap {
 
     /// @notice `payer`'s paid lines, failed lines and charged failed lines over the window ending with `epoch`. The
     ///         paid lines are those the cap counts: the window's epochs but its last FAIL_OPEN.
-    function countsOf(address payer, uint64 epoch) external view returns (uint256 lines, uint256 failed, uint256 charged) {
+    function countsOf(address payer, uint64 epoch)
+        external
+        view
+        returns (uint256 lines, uint256 failed, uint256 charged)
+    {
         return _window(payer, epoch);
     }
 

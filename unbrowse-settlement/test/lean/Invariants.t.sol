@@ -207,7 +207,13 @@ contract SettlementHandler is Test {
         address a = vm.addr(pk);
         uint256 lines = _signedLines[p][e];
         v = LeanSettlement.Voucher(
-            p, a, e, s.claimedOf(p, a, e) + total, uint64(lines), uint64(lines - _signedFailed[p][e]), Merkle.root(leaves)
+            p,
+            a,
+            e,
+            s.claimedOf(p, a, e) + total,
+            uint64(lines),
+            uint64(lines - _signedFailed[p][e]),
+            Merkle.root(leaves)
         );
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
         sig = abi.encodePacked(sr, ss, sv);
@@ -874,8 +880,8 @@ contract SettlementInvariants is LeanStack {
     function invariant_theDeploymentHoldsEveryUsdc() public view {
         uint256 sum = usdc.balanceOf(address(s)) + usdc.balanceOf(address(coinFetch))
             + usdc.balanceOf(address(coinStakes)) + usdc.balanceOf(address(coinBounties))
-            + usdc.balanceOf(address(coins)) + usdc.balanceOf(address(dm))
-            + usdc.balanceOf(address(pool)) + usdc.balanceOf(address(this)) + h.walletsUsdc();
+            + usdc.balanceOf(address(coins)) + usdc.balanceOf(address(dm)) + usdc.balanceOf(address(pool))
+            + usdc.balanceOf(address(this)) + h.walletsUsdc();
         assertEq(sum, usdc.totalSupply());
     }
 

@@ -49,9 +49,8 @@ contract Provider {
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
         (V4PoolKey memory key, int24 lower, int24 upper, int256 liquidity) =
             abi.decode(data, (V4PoolKey, int24, int24, int256));
-        (int256 d,) = IV4Liquidity(address(manager)).modifyLiquidity(
-            key, ModifyLiquidityParams(lower, upper, liquidity, 0), ""
-        );
+        (int256 d,) =
+            IV4Liquidity(address(manager)).modifyLiquidity(key, ModifyLiquidityParams(lower, upper, liquidity, 0), "");
         _pay(key.currency0, int128(d >> 128));
         _pay(key.currency1, int128(d));
         return "";
@@ -517,7 +516,14 @@ abstract contract SettlementOnV4 is V4Pool {
         leaves[0] = keccak256(
             bytes.concat(
                 keccak256(
-                    abi.encode(ls[0].index, ls[0].entryId, ls[0].amount, ls[0].passed, keccak256(abi.encodePacked(ls[0].holders)), ls[0].bounty)
+                    abi.encode(
+                        ls[0].index,
+                        ls[0].entryId,
+                        ls[0].amount,
+                        ls[0].passed,
+                        keccak256(abi.encodePacked(ls[0].holders)),
+                        ls[0].bounty
+                    )
                 )
             )
         );

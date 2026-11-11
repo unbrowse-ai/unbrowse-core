@@ -63,9 +63,8 @@ contract DomainsHandler is Test {
     /// `pk`'s wallet lists `route` for `site`, as every entry is listed: a signed listing under a posted root, shown.
     function _list(uint256 pk, string memory route, string memory site) private returns (bytes32 id) {
         Listings L = s.listings();
-        Listings.Listing memory l = Listings.Listing(
-            route, site, route, vm.toLowercase(vm.toString(vm.addr(pk))), 1, "", keccak256("terms")
-        );
+        Listings.Listing memory l =
+            Listings.Listing(route, site, route, vm.toLowercase(vm.toString(vm.addr(pk))), 1, "", keccak256("terms"));
         bytes32 d = L.digest(l);
         bytes32 leaf = L.leafOf(d);
         s.postRoot(leaf);
@@ -116,7 +115,11 @@ contract DomainsHandler is Test {
     /// a proof can come at any time the run reaches).
     function dnssec(uint256 owner) external {
         // Only the first domain has DNSSEC, so the second is never proven and its share only accrues.
-        vm.mockCall(dm.dnssec(), abi.encodeWithSelector(FixedDNSSEC.walletOf.selector), abi.encode(owners[owner % 2], _inception++));
+        vm.mockCall(
+            dm.dnssec(),
+            abi.encodeWithSelector(FixedDNSSEC.walletOf.selector),
+            abi.encode(owners[owner % 2], _inception++)
+        );
         try dm.claimEscrow(names[0], "") {
             ++dnssecProofs;
         } catch {}

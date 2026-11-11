@@ -196,7 +196,8 @@ abstract contract ListingsBase is LeanStack {
         vm.roll(block.number + 1);
         out = new Listings.Shown[](listings.length);
         for (uint256 i; i < listings.length; ++i) {
-            out[i] = Listings.Shown(listings[i], _sig(pks[i], ls.digest(listings[i])), root, i, PosMerkle.proof(leaves, i));
+            out[i] =
+                Listings.Shown(listings[i], _sig(pks[i], ls.digest(listings[i])), root, i, PosMerkle.proof(leaves, i));
             bytes32 id = _id(listings[i].contentId);
             if (_shownFor[id].root == 0) _shownFor[id] = out[i];
         }
@@ -783,7 +784,8 @@ contract ListingsTest is ListingsBase {
             Listings.Listing[] memory l = new Listings.Listing[](width);
             uint256[] memory pks = new uint256[](width);
             for (uint256 j; j < width; ++j) {
-                l[j] = _listing(vm.addr(pk), j == at ? CONTENT : string.concat("sha256:filler-", vm.toString(i * 8 + j)));
+                l[j] =
+                    _listing(vm.addr(pk), j == at ? CONTENT : string.concat("sha256:filler-", vm.toString(i * 8 + j)));
                 pks[j] = pk;
             }
             // Some roots share a block.

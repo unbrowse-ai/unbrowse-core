@@ -259,9 +259,8 @@ contract LeanSettlementTest is LeanStack {
         string memory c = _contentOf[id];
         require(bytes(c).length != 0, "list a content made by _id");
         Listings L = s.listings();
-        Listings.Listing memory l = Listings.Listing(
-            c, domain, c, vm.toLowercase(vm.toString(who)), 1, "", keccak256(_terms(_listedPrice()))
-        );
+        Listings.Listing memory l =
+            Listings.Listing(c, domain, c, vm.toLowercase(vm.toString(who)), 1, "", keccak256(_terms(_listedPrice())));
         bytes32 d = L.digest(l);
         uint256 pk = _ownerPk(who);
         require(pk != 0, "a lister needs an owner key");
@@ -369,7 +368,12 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// A batch of one line, the one way a single line is claimed.
-    function _one(LeanSettlement.Voucher memory v, bytes memory sig, LeanSettlement.Line memory line, bytes32[] memory proof)
+    function _one(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line memory line,
+        bytes32[] memory proof
+    )
         internal
         pure
         returns (
@@ -391,11 +395,18 @@ contract LeanSettlementTest is LeanStack {
 
     /// Claims one line, as a batch of one. The next call this makes of Settlement is the claim, so a `vm.prank` or
     /// `vm.expectRevert` before it applies to the claim.
-    function _claimLine(LeanSettlement.Voucher memory v, bytes memory sig, LeanSettlement.Line memory line, bytes32[] memory proof)
-        internal
-    {
-        (LeanSettlement.Voucher[] memory vs, bytes[] memory sigs, LeanSettlement.Line[] memory ls, bytes32[][] memory ps) =
-            _one(v, sig, line, proof);
+    function _claimLine(
+        LeanSettlement.Voucher memory v,
+        bytes memory sig,
+        LeanSettlement.Line memory line,
+        bytes32[] memory proof
+    ) internal {
+        (
+            LeanSettlement.Voucher[] memory vs,
+            bytes[] memory sigs,
+            LeanSettlement.Line[] memory ls,
+            bytes32[][] memory ps
+        ) = _one(v, sig, line, proof);
         s.claimBatch(vs, sigs, ls, ps);
     }
 
@@ -705,7 +716,9 @@ contract LeanSettlementTest is LeanStack {
         }
         uint256 before = s.claimedOf(payer, agent, e0 + 2);
         _claim(x, 5);
-        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "but forty units pay for no 10-USDC failure");
+        assertEq(
+            s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "but forty units pay for no 10-USDC failure"
+        );
     }
 
     /// The value cap is what a self-dealer can never get back (owner, `decide.fail-value-five`). A payer paying its own
@@ -1154,12 +1167,11 @@ contract LeanSettlementTest is LeanStack {
                 address(s)
             )
         );
-        bytes32 structHash =
-            keccak256(
-                abi.encode(
-                    typehash, x.v.payer, x.v.agent, x.v.epoch, x.v.cumulative, x.v.lines, x.v.passedLines, x.v.receiptsRoot
-                )
-            );
+        bytes32 structHash = keccak256(
+            abi.encode(
+                typehash, x.v.payer, x.v.agent, x.v.epoch, x.v.cumulative, x.v.lines, x.v.passedLines, x.v.receiptsRoot
+            )
+        );
         assertEq(s.voucherDigest(x.v), keccak256(abi.encodePacked("\x19\x01", domainSeparator, structHash)));
     }
 
@@ -1527,9 +1539,7 @@ contract LeanSettlementTest is LeanStack {
 
     function test_claimBatch_lengthMismatch() public {
         vm.expectRevert(LeanSettlement.LengthMismatch.selector);
-        s.claimBatch(
-            new LeanSettlement.Voucher[](1), new bytes[](0), new LeanSettlement.Line[](1), new bytes32[][](1)
-        );
+        s.claimBatch(new LeanSettlement.Voucher[](1), new bytes[](0), new LeanSettlement.Line[](1), new bytes32[][](1));
     }
 
     // ─────────────────────────────────────────── escrow and domain proofs (R4.14, R4.16)
@@ -2246,7 +2256,9 @@ contract LeanSettlementTest is LeanStack {
         assertEq(reimbursed, 450_000 * baseFee * 11 / 10 / perUnit, "BATCH_GAS at the base fee, plus 10%");
         assertEq(usdc.balanceOf(submitter), reimbursed, "paid to the caller");
         assertEq(usdcIn + reimbursed + s.burnBuffer(), usd(0.5 ether), "out of the buffer");
-        assertLt(g + 21_000, 450_000, "a batch through this pool, with its transaction, takes less than it is repaid for");
+        assertLt(
+            g + 21_000, 450_000, "a batch through this pool, with its transaction, takes less than it is repaid for"
+        );
     }
 
     /// A buffer no bigger than the repayment is refused, so nothing is swapped from what the caller is owed.
@@ -2419,12 +2431,8 @@ contract LeanSettlementTest is LeanStack {
 
     /// Settlement takes only the domain proofs made for it, on its clock.
     function test_domains_settlementRefusesDomainsThatNameAnother() public {
-        Domains elsewhere = new Domains(
-            LeanSettlement(makeAddr("someone else")),
-            TestZone.anchors(),
-            ESCROW_WAIT,
-            EPOCH
-        );
+        Domains elsewhere =
+            new Domains(LeanSettlement(makeAddr("someone else")), TestZone.anchors(), ESCROW_WAIT, EPOCH);
         vm.expectRevert(LeanSettlement.NotWired.selector);
         new LeanSettlement(
             usdc,
@@ -2474,7 +2482,8 @@ contract LeanSettlementTest is LeanStack {
 
     function test_policy_aPolicyListsOnlyExactLowercaseHosts() public {
         dm.claimEscrow(DOMAIN, TestZone.shop());
-        string[6] memory bad = ["*.shop.example", "API.shop.example", "shop..example", "", "shop.example/a b", ".shop.example"];
+        string[6] memory bad =
+            ["*.shop.example", "API.shop.example", "shop..example", "", "shop.example/a b", ".shop.example"];
         for (uint256 i; i < bad.length; ++i) {
             string[] memory hosts = new string[](1);
             hosts[0] = bad[i];
@@ -2554,7 +2563,6 @@ contract LeanSettlementTest is LeanStack {
         assertEq(ok.escrowWait(), ESCROW_WAIT);
         assertEq(ok.epochBlocks(), EPOCH);
     }
-
 }
 
 /// Every test above again, on a USDC of 6 decimals (Arc's own, as an ERC-20) beside UNB's 18.

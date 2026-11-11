@@ -140,7 +140,8 @@ contract ListingsHandler is Test {
         leaves[0] = s.lineLeaf(lines[0]);
         uint64 e = s.epoch();
         LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](1);
-        vs[0] = LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, Merkle.root(leaves));
+        vs[0] =
+            LeanSettlement.Voucher(payer, agent, e, s.claimedOf(payer, agent, e) + amount, 0, 0, Merkle.root(leaves));
         bytes[] memory sigs = new bytes[](1);
         sigs[0] = _sig(AGENT_PK, s.voucherDigest(vs[0]));
         bytes32[][] memory proofs = new bytes32[][](1);

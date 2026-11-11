@@ -406,7 +406,7 @@ contract DeployLeanTest is LeanClaims {
     function _adopt(DeployLean.Lean memory l) private {
         (unb, usdc, pool, s, dm) = (l.unb, l.usdc, l.pool, l.settlement, l.domains);
         (coins, coinStakes, coinFetch, coinBounties) =
-            (l.coins.routeCoins, l.coins.stakes, l.coins.fetch, l.coins.bounties);
+        (l.coins.routeCoins, l.coins.stakes, l.coins.fetch, l.coins.bounties);
         agent = vm.addr(agentPk);
         vm.startPrank(deployer);
         usdc.transferOwnership(address(this));
