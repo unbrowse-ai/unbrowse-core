@@ -114,16 +114,20 @@ so nothing showed until someone timed a call or read an answer.
 
   | Question | Reader |
   |---|---|
-  | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state |
+  | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state; `trace::body_json` where only the text is at hand |
   | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
-  | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together) |
+  | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
 
   Before parsing a body, reading a query or building a transport by hand, look
   for the reader. A second copy will handle fewer cases than the first, and the
   site that needs the missing case fails silently in that one path.
+  `crates/learn/tests/one_reader.rs` reads the source for the copies it can
+  recognise (a response body parsed by hand, a wrapping read outside
+  `trace.rs`, a Chrome-shaped transport built in a new place) and fails with
+  the reader's name.
 - **A new case goes into the reader, not beside it.** When a site shows a
   wrapping, an address shape or a header the reader does not know, teach the
   reader; every path gains it at once. `an_answer_reads_the_same_at_learn_time_and_at_call_time_however_it_is_wrapped`

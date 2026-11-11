@@ -560,7 +560,7 @@ fn written_names(trace: &Trace) -> std::collections::HashSet<String> {
 fn candidate(index: usize, e: &Exchange) -> Candidate {
     // A stream of events is a call like any other: its keys are the last event's, which is the one that carries the
     // answer (a search's list arrives after its head).
-    let parsed = e.json_body().or_else(|| unbrowse_learn::trace::event_stream_json(e.response_body.as_deref().unwrap_or_default()));
+    let parsed = e.json_body();
     let page = e.resource_type.as_deref() == Some("Document");
     let shape = answer_shape(page, parsed.as_ref(), &answer_of(e));
     let keys = parsed
@@ -644,9 +644,7 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
     }
     // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), or one
     // read back inside the name its own address gave it, answers with them as much as one that sends them at once.
-    let json = e.response_mime.contains("json")
-        || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']) || unbrowse_learn::trace::event_stream_json(b).is_some())
-        || e.padded_json().is_some();
+    let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '['])) || e.own_json().is_some();
     // And it answers in a form the route's call can read back (`RouteClient`): JSON, events of it, a page's state, or text
     // the site serves as data. One read as none of them (chunks of markup joined by a separator) would answer every
     // call with nothing it can read, however big it was on the walk.
