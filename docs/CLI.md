@@ -351,7 +351,9 @@ segment the walk didn't read from served bytes reads `{fixed}`, a fixed or deriv
 any whole occurrence left anywhere in the answer reads `{name}` (`store::Route::shown_to_an_agent`,
 `api::said_to_an_agent`). An agent's call doesn't use the owner's kept value either: it runs the route with those
 defaults cleared (`Route::usable_by_an_agent`), so an input it leaves out is refused by name ("the route needs a value
-for q"), and the owner's own calls are unchanged. A value an agent named for a walk (`keep_as`) is its own word and is
+for q"), and what its call says back, answer or error, crosses the same masking, since a fixed part of an address the
+call still sends may hold the owner's value: such a value the site says back reads `{name}` unless the agent sent it
+itself (`api::said_to_an_agent_who_sent`). The owner's own calls are unchanged. A value an agent named for a walk (`keep_as`) is its own word and is
 shown as a default, to any agent key the owner has made: the route doesn't record which key named it.
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
