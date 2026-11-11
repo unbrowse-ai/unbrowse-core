@@ -538,7 +538,7 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     // is unchanged once blanked, and so are the books', so only the link can tell.
     let signer = as_signer(owner_signer(&operator).unwrap()).await.unwrap();
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().unwrap();
-    let (juror_stake, ..) = DEVNET_OPEN.units(d.usdc_decimals).unwrap();
+    let juror_stake = DEVNET_OPEN.units().unwrap();
     let r = RouteStakes::deploy_builder(&signer, Address::repeat_byte(7), DEVNET_EPOCH_BLOCKS, verifier, program, juror_stake).send().await.unwrap().get_receipt().await.unwrap();
     let other = r.contract_address.unwrap();
     let good = p.get_code_at(d.settlement).await.unwrap().to_vec();
@@ -1427,25 +1427,13 @@ fn the_end_of_an_epoch_is_read_from_the_blocks_left() {
 }
 
 /// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
-/// The open values (R10.11) have no default: each is checked before a deploy sends anything, as the contracts check it.
+/// The open value (R10.11) has no default: it is checked before a deploy sends anything, as the contract checks it.
 #[test]
 fn the_open_values_are_the_deployers_and_never_zero() {
-    let ok = OpenValues { juror_stake: 500.0, domain_deposit: 10.0, witness_fee: 0.5, minority_loss: 0.25 };
-    let (juror, deposit, fee, bps) = ok.units(6).unwrap();
-    assert_eq!(juror, U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64)));
-    assert_eq!(deposit, U256::from(10_000_000u64));
-    assert_eq!(fee, U256::from(500_000u64));
-    assert_eq!(bps, U256::from(2_500u64));
-    for bad in [
-        OpenValues { juror_stake: 0.0, ..ok },
-        OpenValues { domain_deposit: 0.0, ..ok },
-        OpenValues { witness_fee: 0.0, ..ok },
-        OpenValues { witness_fee: 2.5, ..ok },
-        OpenValues { minority_loss: 0.0, ..ok },
-        OpenValues { minority_loss: 1.5, ..ok },
-        OpenValues { minority_loss: 0.00001, ..ok },
-    ] {
-        assert!(bad.units(6).is_err(), "{bad:?} is refused");
+    let ok = OpenValues { juror_stake: 500.0 };
+    assert_eq!(ok.units().unwrap(), U256::from(500u64) * U256::from(10u64).pow(U256::from(18u64)));
+    for bad in [OpenValues { juror_stake: 0.0 }, OpenValues { juror_stake: 1e-30 }] {
+        assert!(bad.units().is_err(), "{bad:?} is refused");
     }
 }
 
@@ -2204,7 +2192,7 @@ fn only_the_chains_own_files_outlast_a_deployment() {
     for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
         assert!(outlasts_a_deployment(f), "{f}");
     }
-    for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "witness-0xab.json", "bounty-auto-0xab.json", "anything-new.json"] {
+    for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "bounty-auto-0xab.json", "anything-new.json"] {
         assert!(!outlasts_a_deployment(f), "{f}");
     }
 }

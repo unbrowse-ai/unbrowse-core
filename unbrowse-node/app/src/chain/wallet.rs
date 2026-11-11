@@ -258,10 +258,10 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 }
 
 /// Whether `spender` may be given an allowance of `token`: one of the deployment's own contracts that pull tokens
-/// (Settlement, its domain proofs, its bounties), each an address the deployment recorded when it was made or checked
+/// (Settlement and its bounties), each an address the deployment recorded when it was made or checked
 /// (`conform::check`), and one of its two tokens. Nothing else is ever approved, whatever an RPC names.
 pub(crate) fn spender_allowed(d: &Deployment, spender: Address, token: Address) -> bool {
-    let pulls = [Some(d.settlement), Some(d.domains), d.bounties].into_iter().flatten().filter(|a| *a != Address::ZERO);
+    let pulls = [Some(d.settlement), d.bounties].into_iter().flatten().filter(|a| *a != Address::ZERO);
     let tokens = [d.unb, d.usdc].into_iter().filter(|a| *a != Address::ZERO);
     spender != Address::ZERO && pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
 }
@@ -770,13 +770,14 @@ mod allowance_tests {
     #[test]
     fn a_spender_is_only_an_address_the_check_verified() {
         let d = deployment();
-        for spender in [d.settlement, d.domains, d.bounties.unwrap()] {
+        for spender in [d.settlement, d.bounties.unwrap()] {
             assert!(spender_allowed(&d, spender, d.unb) && spender_allowed(&d, spender, d.usdc));
         }
         let stranger = Address::repeat_byte(0xee);
         assert!(!spender_allowed(&d, stranger, d.unb), "an address the deployment doesn't name");
+        assert!(!spender_allowed(&d, d.domains, d.unb) && !spender_allowed(&d, d.domains, d.usdc), "the domain proofs pull no token");
         assert!(!spender_allowed(&d, d.settlement, stranger), "a token the deployment doesn't name");
-        let none = Deployment { bounties: None, domains: Address::ZERO, ..deployment() };
+        let none = Deployment { bounties: None, ..deployment() };
         assert!(!spender_allowed(&none, Address::ZERO, none.unb), "a contract the deployment has none of");
     }
 
