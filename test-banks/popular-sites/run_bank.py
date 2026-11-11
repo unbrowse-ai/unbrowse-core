@@ -1801,24 +1801,28 @@ def walks_started(log_lines):
     return out
 
 
-def keep_walks(log_lines, walks_dir, corpus):
-    """Moves each walk's capture into the corpus as a case of its own, with the page and the goal it was walked for:
-    what the learner reads again offline (`learn/corpus.rs`). A walk that recorded nothing is no case. A capture holds
-    the session that walked, so the corpus is made for its owner alone and is never the repository's."""
-    walks_dir, corpus = Path(walks_dir), Path(corpus)
+def keep_capture(capture, case, corpus):
+    """Moves one walk's capture into the corpus as a case of its own, with the page and the goal it was walked for
+    (`case`: url, goal). A capture holds the session that walked, so the corpus is made for its owner alone and is never
+    the repository's. Returns the case's name, or nothing for a walk that recorded nothing."""
+    capture, corpus = Path(capture), Path(corpus)
+    if not capture.is_file() or capture.stat().st_size == 0:
+        return None
     corpus.mkdir(mode=0o700, parents=True, exist_ok=True)
-    kept = []
-    for walk, case in sorted(walks_started(log_lines).items()):
-        capture = walks_dir / f"learn_{walk}.jsonl"
-        if not capture.is_file() or capture.stat().st_size == 0:
-            continue
-        host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
-        home = corpus / f"{host.removeprefix('www.')}--{walk}"
-        home.mkdir(mode=0o700, exist_ok=True)
-        shutil.move(str(capture), str(home / capture.name))
-        (home / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n")
-        kept.append(home.name)
-    return kept
+    host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
+    home = corpus / f"{host.removeprefix('www.')}--{capture.stem.removeprefix('learn_')}"
+    home.mkdir(mode=0o700, exist_ok=True)
+    shutil.move(str(capture), str(home / capture.name))
+    (home / "case.json").write_text(json.dumps(case, indent=2, ensure_ascii=False) + "\n")
+    return home.name
+
+
+def keep_walks(log_lines, walks_dir, corpus):
+    """Keeps every walk the node's log says it started (`keep_capture`): what the learner reads again offline
+    (`learn/corpus.rs`)."""
+    Path(corpus).mkdir(mode=0o700, parents=True, exist_ok=True)
+    kept = [keep_capture(Path(walks_dir) / f"learn_{walk}.jsonl", case, corpus) for walk, case in sorted(walks_started(log_lines).items())]
+    return [name for name in kept if name]
 
 
 def command_walks(args):
