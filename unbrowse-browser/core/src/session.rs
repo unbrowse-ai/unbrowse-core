@@ -1587,8 +1587,8 @@ async fn walk_tab(
             "url": opts.url,
             "t": now_secs(),
         }));
-        // This capture records every address the page was at (`address` lines, below): a reader can tell a walk that
-        // was never at an address with a fragment from one whose capture can't say.
+        // This capture records every address the walk's browser was at (`address` and `target` lines, below), and ends
+        // with a line that counts them (`addresses_end`): a reader takes the record as whole only with that line.
         log.write(serde_json::json!({ "type": "addresses", "recorded": true, "t": now_secs() }));
     }
     // Wait for the door, not for the clock: a challenge page runs its own
@@ -1622,6 +1622,8 @@ async fn walk_tab(
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // How many address and target lines the walk wrote: its closing line says so.
+    let mut addresses_written: u64 = 0;
     // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
     let mut kept_bodies = KeptBodies::default();
     // The session each logged request came from: its body is read on that session, not the page's.
@@ -1697,7 +1699,20 @@ async fn walk_tab(
                             // An out-of-process frame says where it navigates only once asked to: every address the
                             // walk's browser was at is recorded, a frame's included. A worker has no such domain and
                             // refuses, which changes nothing.
-                            let _ = client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await;
+                            // The target's own address as it attached, and whether its moves can be recorded: a frame
+                            // or a page that can't be asked is said to be so, and a reader reads the walk as one that
+                            // can't say where it was.
+                            let info = v.pointer("/params/targetInfo").cloned().unwrap_or_default();
+                            let kind = info.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+                            let navigates = matches!(kind.as_str(), "iframe" | "page");
+                            let enabled = !navigates || client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await.is_ok();
+                            if let Some(log) = log.as_mut() {
+                                log.write(serde_json::json!({ "type": "target", "t": now_secs(), "session": child, "kind": kind, "url": info.get("url").cloned().unwrap_or_default() }));
+                                addresses_written += 1;
+                                if !enabled {
+                                    log.write(serde_json::json!({ "type": "address_off", "t": now_secs(), "session": child }));
+                                }
+                            }
                             // A worker waits at its first line until it is told to run: without this it never calls.
                             let _ = client
                                 .send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child))
@@ -1764,8 +1779,10 @@ async fn walk_tab(
                         // (its address and the fragment Chrome reports apart), and a move within the document (a
                         // hash change, a history push). A request's own address never carries its fragment, so
                         // these lines are the only record of what the page's code could read from `location.hash`.
-                        if let Some(url) = page_address(method, &v) {
-                            log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url }));
+                        if let Some((url, frame)) = page_address(method, &v) {
+                            let from = (event_session != *session_id).then(|| event_session.clone());
+                            log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url, "session": from, "frame": frame }));
+                            addresses_written += 1;
                         }
                         if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
@@ -1848,6 +1865,8 @@ async fn walk_tab(
             let body = response_body(&client, &session_id, &request_id).await;
             log.write(kept_bodies.line(&request_id, &resp, &body));
         }
+        // The record of addresses closes with how many it holds and whether any line failed to reach the file.
+        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed() }));
     }
 
     if let Some(c) = cast.take() {
@@ -2201,16 +2220,21 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 /// The address a frame of the walk is at after a DevTools event, when the event moved it: `Page.frameNavigated` (its
 /// `url` and the `urlFragment` Chrome reports apart), or `Page.navigatedWithinDocument` (a hash change or a history push
 /// or replace, whose `url` is whole). Every frame counts, the page's own and every frame inside it: each is an address
-/// the walk's browser was at, and its own code can read its own fragment.
-pub fn page_address(method: &str, event: &serde_json::Value) -> Option<String> {
+/// the walk's browser was at, and its own code can read its own fragment. With the address, the frame's id.
+pub fn page_address(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
     match method {
         "Page.frameNavigated" => {
             let frame = event.pointer("/params/frame")?;
             let url = frame.get("url").and_then(|u| u.as_str())?;
             let fragment = frame.get("urlFragment").and_then(|f| f.as_str()).unwrap_or_default();
-            Some(format!("{url}{fragment}"))
+            let id = frame.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((format!("{url}{fragment}"), id.to_string()))
         }
-        "Page.navigatedWithinDocument" => event.pointer("/params/url").and_then(|u| u.as_str()).map(String::from),
+        "Page.navigatedWithinDocument" => {
+            let url = event.pointer("/params/url").and_then(|u| u.as_str())?;
+            let id = event.pointer("/params/frameId").and_then(|i| i.as_str()).unwrap_or_default();
+            Some((url.to_string(), id.to_string()))
+        }
         _ => None,
     }
 }

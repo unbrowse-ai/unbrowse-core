@@ -33,23 +33,59 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     Trace::from_har(&har.to_string(), vec![]).ok()
 }
 
-/// Every address the walk's browser was at, fragment and all, in order: each navigation of the page and each move within
-/// it (a hash change, a history push), as the capture recorded them (`agent_browser_core::session::page_address`). None
-/// when the capture doesn't record addresses (a capture from before it did, or one made another way): such a walk can't
-/// say it was never at an address with a fragment.
+/// Every address the walk's browser was at, fragment and all, in order, when the capture shows the record is whole;
+/// None when it doesn't, which a reader takes as a walk that may have been at an address with a fragment. Missing
+/// evidence never reads as clean.
+///
+/// The record is whole only when every one of these holds:
+/// - the capture says it records addresses (`addresses`), and closes with a line (`addresses_end`) whose count matches
+///   the `address` and `target` lines it holds and that says no line failed to reach the file;
+/// - no target's recording was off (`address_off`: a frame or a page the browser wouldn't report the moves of);
+/// - every request in it came from somewhere the record covers: a request of an attached target (its id is the
+///   request's prefix) only after that target's own address was recorded; a request of the page's frames only after an
+///   address of that frame was (a frame's own document arrives before its navigation is reported, so it needs one at
+///   some point; anything else it asks for needs one first).
 pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))).ok()?;
-    let mut recorded = false;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        match v.get("type").and_then(|t| t.as_str()) {
-            Some("addresses") => recorded |= v.get("recorded").and_then(|r| r.as_bool()).unwrap_or(false),
-            Some("address") => out.extend(v.get("url").and_then(|u| u.as_str()).map(String::from)),
-            _ => {}
+    addresses_in(&text)
+}
+
+/// [`addresses_from_walk`] over a capture's text.
+pub fn addresses_in(text: &str) -> Option<Vec<String>> {
+    let lines: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let kind = |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
+    let t = |v: &serde_json::Value| v.get("t").and_then(|t| t.as_f64()).unwrap_or(f64::INFINITY);
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    if !lines.iter().any(|v| kind(v) == "addresses" && v.get("recorded").and_then(|r| r.as_bool()) == Some(true)) {
+        return None;
+    }
+    if lines.iter().any(|v| kind(v) == "address_off") {
+        return None;
+    }
+    let recorded: Vec<&serde_json::Value> = lines.iter().filter(|v| matches!(kind(v).as_str(), "address" | "target")).collect();
+    let closed = lines.iter().any(|v| {
+        kind(v) == "addresses_end" && v.get("written").and_then(|n| n.as_u64()) == Some(recorded.len() as u64) && v.get("failed").and_then(|f| f.as_bool()) == Some(false)
+    });
+    if !closed {
+        return None;
+    }
+    // Where each address was recorded: an attached target's own (by its session), or a frame of the page's (by its id).
+    let target_at = |session: &str, before: f64| recorded.iter().any(|v| kind(v) == "target" && s(v, "session") == session && t(v) <= before);
+    let frame_at = |frame: &str, before: f64| {
+        recorded.iter().any(|v| kind(v) == "address" && v.get("session").is_none_or(|x| x.is_null()) && (frame.is_empty() || s(v, "frame") == frame) && t(v) <= before)
+    };
+    for r in lines.iter().filter(|v| kind(v) == "request") {
+        let id = s(r, "requestId");
+        let covered = match id.split_once(':') {
+            Some((target, _)) => target_at(target, t(r)),
+            None if s(r, "resourceType") == "Document" => frame_at(&s(r, "frameId"), f64::INFINITY),
+            None => frame_at(&s(r, "frameId"), t(r)),
+        };
+        if !covered {
+            return None;
         }
     }
-    recorded.then_some(out)
+    Some(recorded.iter().map(|v| s(v, "url")).collect())
 }
 
 #[cfg(test)]
@@ -61,19 +97,43 @@ mod addresses_tests {
     fn a_walk_records_every_address_its_page_was_at() {
         use agent_browser_core::session::page_address;
         let nav = serde_json::json!({ "params": { "frame": { "id": "F1", "url": "https://bank.example.com/callback", "urlFragment": "#code=7391" } } });
-        assert_eq!(page_address("Page.frameNavigated", &nav).as_deref(), Some("https://bank.example.com/callback#code=7391"));
+        assert_eq!(page_address("Page.frameNavigated", &nav).map(|a| a.0).as_deref(), Some("https://bank.example.com/callback#code=7391"));
         let child = serde_json::json!({ "params": { "frame": { "id": "F2", "parentId": "F1", "url": "https://login.example.net/frame", "urlFragment": "#t=ab12" } } });
-        assert_eq!(page_address("Page.frameNavigated", &child).as_deref(), Some("https://login.example.net/frame#t=ab12"), "a frame inside the page is an address too");
+        assert_eq!(page_address("Page.frameNavigated", &child).map(|a| a.0).as_deref(), Some("https://login.example.net/frame#t=ab12"), "a frame inside the page is an address too");
         let hash = serde_json::json!({ "params": { "frameId": "F1", "url": "https://bank.example.com/app#/reset/ab12" } });
-        assert_eq!(page_address("Page.navigatedWithinDocument", &hash).as_deref(), Some("https://bank.example.com/app#/reset/ab12"));
+        assert_eq!(page_address("Page.navigatedWithinDocument", &hash), Some(("https://bank.example.com/app#/reset/ab12".to_string(), "F1".to_string())));
         assert_eq!(page_address("Network.requestWillBeSent", &hash), None);
-        let dir = std::env::temp_dir().join(format!("unbrowse-addresses-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("w.jsonl"), "{\"type\":\"addresses\",\"recorded\":true}\n{\"type\":\"address\",\"url\":\"https://a.example/#x\"}\n").unwrap();
-        std::fs::write(dir.join("old.jsonl"), "{\"type\":\"mint\",\"url\":\"https://a.example/\"}\n").unwrap();
-        assert_eq!(super::addresses_from_walk(&dir, "w"), Some(vec!["https://a.example/#x".to_string()]));
-        assert_eq!(super::addresses_from_walk(&dir, "old"), None, "a capture that doesn't record addresses can't say");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record of where a walk's browser was is evidence only when it is whole: it closes with a matching count and
+    /// no failed write, no target's recording was off, and every request came from a frame or a target whose address
+    /// was recorded first. Anything less is no record at all, read as a walk that may have been at an address with a
+    /// fragment.
+    #[test]
+    fn a_walks_address_record_counts_only_when_it_is_whole() {
+        let line = |v: serde_json::Value| v.to_string();
+        let marker = line(serde_json::json!({ "type": "addresses", "recorded": true, "t": 0.0 }));
+        let nav = line(serde_json::json!({ "type": "address", "t": 2.0, "url": "https://bank.example.com/start", "session": null, "frame": "F1" }));
+        let doc = line(serde_json::json!({ "type": "request", "t": 1.0, "requestId": "1.1", "resourceType": "Document", "frameId": "F1" }));
+        let call = line(serde_json::json!({ "type": "request", "t": 3.0, "requestId": "1.2", "resourceType": "Fetch", "frameId": "F1" }));
+        let end = |n: u64, failed: bool| line(serde_json::json!({ "type": "addresses_end", "t": 9.0, "written": n, "failed": failed }));
+        let walk = |l: &[&String]| super::addresses_in(&l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(1, false)]), Some(vec!["https://bank.example.com/start".to_string()]), "a whole record");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call]), None, "no closing line");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(2, false)]), None, "a count that doesn't match");
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &end(1, true)]), None, "a line failed to reach the file");
+        let off = line(serde_json::json!({ "type": "address_off", "t": 2.5, "session": "S2" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &off, &call, &end(1, false)]), None, "a target whose moves weren't recorded");
+        // A request from an attached target whose address wasn't recorded first, or from a frame with none at all.
+        let child = line(serde_json::json!({ "type": "request", "t": 4.0, "requestId": "S2:7.1", "resourceType": "Fetch", "frameId": "F9" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &child, &end(1, false)]), None, "a target the record doesn't cover");
+        let target = line(serde_json::json!({ "type": "target", "t": 3.5, "session": "S2", "kind": "iframe", "url": "https://id.example/cb#code=7391" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &call, &target, &child, &end(2, false)]).map(|a| a.len()), Some(2), "covered, its address recorded");
+        let early = line(serde_json::json!({ "type": "request", "t": 1.5, "requestId": "1.3", "resourceType": "Fetch", "frameId": "F1" }));
+        assert_eq!(walk(&[&marker, &doc, &early, &nav, &end(1, false)]), None, "a call before its frame's address was recorded");
+        let elsewhere = line(serde_json::json!({ "type": "request", "t": 5.0, "requestId": "1.4", "resourceType": "Script", "frameId": "F7" }));
+        assert_eq!(walk(&[&marker, &doc, &nav, &elsewhere, &end(1, false)]), None, "a frame with no address recorded");
+        assert_eq!(walk(&[&doc, &nav, &call, &end(1, false)]), None, "a capture that doesn't say it records addresses");
     }
 }
 

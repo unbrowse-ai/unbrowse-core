@@ -243,6 +243,12 @@ owner's own account.
   explains its constants, so most such routes stay on the owner's node. What it does not cover: state the site's
   pages left in the walk's browser profile on an earlier walk (local storage, a cookie the jar didn't keep) that this
   walk's page code reads and sends: such a value has no address of this walk to be found at.
+  The record of where a walk's browser was counts only when it is whole (`walk::addresses_in`): it closes with a
+  count of its address lines that matches and no failed write, no attached frame or page refused to report its moves,
+  and every request came from a frame or target whose address was recorded first; anything less reads as a walk that
+  may have been at an address with a fragment. One gap stays: an attached frame or popup starts running before the
+  node asks it to report its moves, so a move it makes in that moment is missed while its address at attach is
+  recorded. Holding each new target until it reports (`waitForDebuggerOnStart`) would close it.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the
