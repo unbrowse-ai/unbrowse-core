@@ -1836,7 +1836,7 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(json!({
             "id": "r1", "site": "api.github.com", "what": "repo stars", "method": "get",
             "path": "https://api.github.com/repos/firecrawl/firecrawl/issues/123456?per_page={limit}&q={q}&token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
+            "root": "https://github.com/firecrawl/firecrawl", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap();

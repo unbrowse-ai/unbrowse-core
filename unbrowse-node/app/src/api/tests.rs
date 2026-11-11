@@ -244,7 +244,7 @@ fn route(id: &str, site: &str, what: &str, inputs: &[&str]) -> store::Route {
     serde_json::from_value(json!({
         "id": id, "site": site, "what": what, "method": "GET", "path": "/", "root": format!("https://{site}/"),
         "inputs": inputs.iter().map(|n| json!({ "name": n, "secret": false, "default": null })).collect::<Vec<_>>(),
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 0,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 0,
         "graph": { "steps": [], "provisional": false }
     }))
     .unwrap()
@@ -962,7 +962,7 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     let mut cached: store::Route = serde_json::from_value(json!({
         "id": "fetched-items", "site": "127.0.0.1", "what": "Search items", "method": "GET", "path": "/api/items",
         "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
         "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items?q={{q}}"),
             "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
             "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1068,7 +1068,7 @@ fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
     let route: store::Route = serde_json::from_value(json!({
         "id": "items", "site": "127.0.0.1", "what": "search items", "method": "GET", "path": "/api/items",
         "root": format!("http://127.0.0.1:{port}/search?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+        "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
         "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/api/items?q={{q}}"),
             "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
             "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1291,7 +1291,7 @@ fn someone_elses_route_never_reaches_this_network() {
         let mut kept: store::Route = serde_json::from_value(json!({
             "id": format!("fetched-{n}"), "site": "shop.example.com", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": "https://shop.example.com/?q=lamps", "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url,
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -1418,7 +1418,7 @@ fn every_primitive_answers_alike_over_http_and_mcp() {
     // answers what its `returns` says.
     let route: store::Route = serde_json::from_value(json!({
         "id": "lamps", "site": "a.example", "what": "Search lamps", "method": "GET", "path": "/api/items", "root": "https://a.example/?q=lamps",
-        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false,
+        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false,
         "learned_at": 1, "graph": { "steps": [], "provisional": false }
     }))
     .unwrap();

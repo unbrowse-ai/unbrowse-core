@@ -2499,6 +2499,22 @@
         "walk_without_fragment": {
           "type": "boolean"
         },
+        "read_by": {
+          "type": "object",
+          "properties": {
+            "addresses": {
+              "type": "integer"
+            },
+            "page_made": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "addresses",
+            "page_made"
+          ],
+          "additionalProperties": false
+        },
         "given": {
           "type": "array",
           "items": {

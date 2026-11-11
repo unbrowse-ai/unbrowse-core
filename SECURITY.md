@@ -249,7 +249,10 @@ owner's own account.
   request names a frame or target whose address was recorded first; anything less reads as a walk that
   may have been at an address with a fragment. One gap stays: an attached frame or popup starts running before the
   node asks it to report its moves, so a move it makes in that moment is missed while its address at attach is
-  recorded. Holding each new target until it reports (`waitForDebuggerOnStart`) would close it.
+  recorded. Holding each new target until it reports (`waitForDebuggerOnStart`) would close it. Evidence is only as good as the reader that judged it:
+  a route records which version of the address reader and of the rule of what explains a constant judged it
+  (`Route::read_by`), and one judged by another version, or kept before this was recorded, is read as unjudged and
+  listed only after its page is walked again.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the

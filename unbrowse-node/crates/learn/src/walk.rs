@@ -56,6 +56,13 @@ pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<Stri
     addresses_in(&text)
 }
 
+/// The version of the rule [`addresses_in`] accepts a record by. Bump it whenever that rule changes (what makes a
+/// record whole, what covers a request): a route whose walk was judged by any other version, or by none, is read as one
+/// whose walk may have been at an address with a fragment (`recipe::compile_with`). 1 took the opening line's word; 2
+/// asked for a matching close and covered requests; 3 also asks that no event was lost and that every request names
+/// its frame, and reads a line that doesn't, a second close or anything outside the record as no record.
+pub const ADDRESS_READER: u32 = 3;
+
 /// [`addresses_from_walk`] over a capture's text.
 pub fn addresses_in(text: &str) -> Option<Vec<String>> {
     let mut lines: Vec<serde_json::Value> = Vec::new();

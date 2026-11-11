@@ -798,6 +798,7 @@ class KeptRoute(_KeptRouteRequired, total=False):
     share: bool
     page_made: Optional[List[str]]
     walk_without_fragment: bool
+    read_by: KeptRouteReadBy
     given: List[str]
     session_gave: bool
 
@@ -813,6 +814,11 @@ class KeptRouteListing(TypedDict):
     tx: str
     listed_at: int
     live: bool
+
+
+class KeptRouteReadBy(TypedDict):
+    addresses: int
+    page_made: int
 
 
 class KeptRouteStats(TypedDict):

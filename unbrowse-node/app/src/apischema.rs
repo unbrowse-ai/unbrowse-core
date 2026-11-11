@@ -298,6 +298,7 @@ pub fn types() -> Map<String, Value> {
                     // its own record, read back only by the node.
                     "page_made": or_null(list(s())),
                     "walk_without_fragment": yes(),
+                    "read_by": all(json!({ "addresses": int(), "page_made": int() })),
                     "given": list(s()),
                     "session_gave": yes(),
                     "graph": { "type": "object" } }),
