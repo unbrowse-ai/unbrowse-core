@@ -38,7 +38,7 @@ function reply(details: unknown): ToolResult {
   return { content: [{ type: "text", text: JSON.stringify(details, null, 2) }], details };
 }
 
-/** "unbrowse_verify_candidates" → "Unbrowse verify candidates". */
+/** "whoami" → "Unbrowse whoami"; an underscore becomes a space. */
 const label = (short: string) => `Unbrowse ${short.replace(/_/g, " ")}`;
 
 /**
