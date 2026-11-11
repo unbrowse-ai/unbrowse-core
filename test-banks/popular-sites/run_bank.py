@@ -1828,24 +1828,28 @@ def write_private(path, text):
         os.close(fd)
 
 
+def keep_capture(capture, case, corpus):
+    """Moves one walk's capture into the corpus as a case of its own, with the page and the goal it was walked for
+    (`case`: url, goal). A capture holds the session that walked, and the case the page's whole address, so the corpus
+    and every case in it are their owner's alone (`owners_folder`, files 0600), and are never the repository's. Returns
+    the case's name, or nothing for a walk that recorded nothing."""
+    capture, corpus = Path(capture), owners_folder(corpus)
+    if not capture.is_file() or capture.stat().st_size == 0:
+        return None
+    host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
+    home = owners_folder(corpus / f"{host.removeprefix('www.')}--{capture.stem.removeprefix('learn_')}")
+    shutil.move(str(capture), str(home / capture.name))
+    os.chmod(home / capture.name, 0o600)
+    write_private(home / "case.json", json.dumps(case, indent=2, ensure_ascii=False) + "\n")
+    return home.name
+
+
 def keep_walks(log_lines, walks_dir, corpus):
-    """Moves each walk's capture into the corpus as a case of its own, with the page and the goal it was walked for:
-    what the learner reads again offline (`learn/corpus.rs`). A walk that recorded nothing is no case. A capture holds
-    the session that walked, and the case the page's whole address, so the corpus and every case in it are their
-    owner's alone (`owners_folder`, files 0600), and are never the repository's."""
-    walks_dir, corpus = Path(walks_dir), owners_folder(corpus)
-    kept = []
-    for walk, case in sorted(walks_started(log_lines).items()):
-        capture = walks_dir / f"learn_{walk}.jsonl"
-        if not capture.is_file() or capture.stat().st_size == 0:
-            continue
-        host = urllib.parse.urlsplit(case["url"]).hostname or "unknown"
-        home = owners_folder(corpus / f"{host.removeprefix('www.')}--{walk}")
-        shutil.move(str(capture), str(home / capture.name))
-        os.chmod(home / capture.name, 0o600)
-        write_private(home / "case.json", json.dumps(case, indent=2, ensure_ascii=False) + "\n")
-        kept.append(home.name)
-    return kept
+    """Keeps every walk the node's log says it started (`keep_capture`): what the learner reads again offline
+    (`learn/corpus.rs`)."""
+    owners_folder(corpus)
+    kept = [keep_capture(Path(walks_dir) / f"learn_{walk}.jsonl", case, corpus) for walk, case in sorted(walks_started(log_lines).items())]
+    return [name for name in kept if name]
 
 
 def command_walks(args):

@@ -13,9 +13,12 @@
 # pull request's and nothing the agent wrote, only posts its report.
 name: QA
 
+# Nightly and by hand, never on each push: the agent's part spends the Claude subscription's weekly allowance. Not on
+# a pull request either, labelled or not: a job that holds the model's credential runs no code a pull request brought
+# (test_workflow_security.py).
 on:
-  push:
-    branches: [staging]
+  schedule:
+    - cron: '47 20 * * *'
   workflow_dispatch:
 
 concurrency:
