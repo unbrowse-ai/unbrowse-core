@@ -1472,6 +1472,8 @@ async fn walk_tab(
     // itself, and a subscription made after the navigation misses it.
     let mut events = client.relay();
     let mut missed: u64 = 0;
+    // Whether the browser's line ended before the walk did: then the record is not whole.
+    let mut cut_off = false;
     client
         .send_command(
             "Page.enable",
@@ -1860,7 +1862,12 @@ async fn walk_tab(
                 missed += n;
                 continue;
             }
-            Ok(None) => break,
+            // The line to the browser closed before the walk was done with it (the browser went, or its connection
+            // broke): the walk didn't end its record itself, so the record says so.
+            Ok(None) => {
+                cut_off = true;
+                break;
+            }
             // The wait ran out: the walk's end, or the next nudge's turn.
             Err(_) => continue,
         }
@@ -1878,7 +1885,7 @@ async fn walk_tab(
         // The record of addresses closes with how many it holds, whether any line failed to reach the file, and how many
         // of the browser's events the walk knows it lost (`missed`): a lost one may have been a move to an address with a
         // fragment, so a reader takes a record that lost any as no record.
-        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed(), "missed": missed }));
+        log.write(serde_json::json!({ "type": "addresses_end", "t": now_secs(), "written": addresses_written, "failed": log.failed(), "missed": missed, "cut_off": cut_off }));
     }
 
     if let Some(c) = cast.take() {
