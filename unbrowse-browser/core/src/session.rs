@@ -48,6 +48,10 @@ pub struct MintedSession {
     /// hold, so a caller takes out what its jar held under such a name, even when the browser holds nothing at all.
     #[serde(default)]
     pub judged: bool,
+    /// The browser's own answer when asked which cookies it holds (`Network.getAllCookies`), as it gave it: a caller
+    /// reads the session's cookies from this, one per name with each one's own reach and facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_answer: Option<serde_json::Value>,
 }
 
 /// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with
@@ -2058,7 +2062,7 @@ async fn walk_tab(
         .send_command("Network.getAllCookies", Some(serde_json::json!({})), Some(&session_id))
         .await
         .map_err(|e| format!("cookies: {e}"))?;
-    let mut session = MintedSession::default();
+    let mut session = MintedSession { browser_answer: Some(cookies.clone()), ..Default::default() };
     session.local_storage = local_storage;
     session.session_storage = session_storage;
     session.fingerprint = fingerprint;

@@ -763,8 +763,14 @@ impl BrowserMint {
             .map_err(|e| MintError::Browser(format!("parse sighting: {e:?}")))
             .map(|s| s.trace);
         let mut session = harvest_capture(&raw);
-        if let Ok(jar) = _ab(&["--json", "cookies", "get"]) {
-            take_browsers(&mut session, &jar, host);
+        // The browser is the judge of the session's cookies. One that won't say leaves none of what the capture saw set:
+        // a heal then changes no cookie of the jar, rather than keep one the page may have taken out since.
+        if let Err(e) = ask_cookies(_ab).and_then(|jar| take_browsers(&mut session, &jar, host)) {
+            eprintln!("   [mint] {e}");
+            session.cookies.clear();
+            session.domains.clear();
+            session.facts.clear();
+            session.judged = false;
         }
         match trace {
             Ok(trace) => Sighting { trace, session },
@@ -866,8 +872,7 @@ pub fn keep_line(held: Option<CookieLine>, new: CookieLine) -> CookieLine {
 /// way ([`keep_line`]): each with its own line's value, reach, path and HttpOnly, and whether the browser said its
 /// HttpOnly. DevTools reports a cookie set for a whole domain with the leading dot, and one for its host alone bare.
 pub fn browser_lines(answer: &str, host: &str) -> Vec<(String, CookieLine, bool)> {
-    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
-    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    let list = browser_cookie_list(answer).unwrap_or_default();
     let mut kept: Vec<(String, CookieLine, bool)> = Vec::new();
     for c in &list {
         let (Some(name), Some(value)) = (c["name"].as_str().filter(|n| !n.is_empty()), c["value"].as_str()) else { continue };
@@ -899,7 +904,10 @@ pub fn browser_lines(answer: &str, host: &str) -> Vec<(String, CookieLine, bool)
 /// Puts the browser's cookies for `host` into `session`, one per name, each with its own line's reach and facts
 /// ([`browser_lines`]): the live jar is what the browser would send, so its word replaces what the capture said of a
 /// name, value and reach and facts together, and a name the capture holds that the browser doesn't leaves.
-pub fn take_browsers(session: &mut MintedSession, answer: &str, host: &str) {
+pub fn take_browsers(session: &mut MintedSession, answer: &str, host: &str) -> Result<(), MintError> {
+    if !browser_answered(answer) {
+        return Err(MintError::Browser("the browser's answer about its cookies is not one: no session is kept on the capture's word alone".into()));
+    }
     let held = browser_lines(answer, host);
     // The browser is the judge of what it holds: a cookie the walk saw set that it no longer holds for this host (the
     // site took it out, its life ran out, another line replaced it) is not kept, however the capture read it.
@@ -913,14 +921,43 @@ pub fn take_browsers(session: &mut MintedSession, answer: &str, host: &str) {
         line.into_session(&name, session, known);
     }
     session.judged = true;
+    Ok(())
 }
 
 /// Whether a `--json cookies get` answer is one: the browser answered with its list, empty or not. An empty answer is
 /// no browser asked, which says nothing of what it holds.
 pub fn browser_answered(answer: &str) -> bool {
-    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
-    v.pointer("/data/cookies").or_else(|| v.get("cookies")).is_some_and(serde_json::Value::is_array)
+    browser_cookie_list(answer).is_some()
 }
+
+/// The cookies a browser's answer lists, when the answer is one: JSON whose `cookies` (or `data.cookies`) is a list
+/// of cookies, each with a name, a value and a domain as text. An empty list is an answer; anything else (an error
+/// said in text, a list of something else, a cookie without its name or value) is not, and says nothing of what the
+/// browser holds. The one reader of the browser's answer: every path that is judged by it asks here.
+pub fn browser_cookie_list(answer: &str) -> Option<Vec<serde_json::Value>> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies"))?.as_array()?.clone();
+    let whole = |c: &serde_json::Value| ["name", "value", "domain"].iter().all(|k| c.get(*k).is_some_and(serde_json::Value::is_string));
+    list.iter().all(whole).then_some(list)
+}
+
+/// The browser's answer to which cookies it holds, asked up to [`COOKIE_ASKS`] times until it gives one
+/// ([`browser_cookie_list`]): a command that failed, timed out or answered in another shape is asked again. None of
+/// those is a judgment, so when no answer comes the walk fails plainly rather than keep cookies on the capture's word.
+pub fn ask_cookies(ab: &dyn Fn(&[&str]) -> Result<String, MintError>) -> Result<String, MintError> {
+    let mut last = String::new();
+    for _ in 0..COOKIE_ASKS {
+        match ab(&["--json", "cookies", "get"]) {
+            Ok(answer) if browser_answered(&answer) => return Ok(answer),
+            Ok(answer) => last = format!("an answer in another shape ({} bytes)", answer.len()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(MintError::Browser(format!("the browser didn't say which cookies it holds, asked {COOKIE_ASKS} times ({last}): no session is kept on the capture's word alone")))
+}
+
+/// How many times a walk asks its browser which cookies it holds before it gives up.
+pub const COOKIE_ASKS: usize = 3;
 
 /// The browser's cookies for `host`, one per name ([`browser_lines`]), as (name, value, domain as DevTools reports it):
 /// what the jar is made from.
@@ -1007,7 +1044,22 @@ pub(crate) fn live_endpoint(opts: &agent_browser_core::session::MintOptions) -> 
 
 impl BrowserMint {
     /// The engine's own mint: one library call, no process boundary.
+    /// The in-process walk, its cookies judged by the browser's own answer (`MintedSession::browser_answer`), read as every
+    /// path reads it ([`take_browsers`]): one per name, each with its own reach and facts. A walk whose browser handed
+    /// over no answer that reads as one keeps no session: it fails plainly.
     fn mint_in_process(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
+        let host = url.host_str().unwrap_or_default();
+        let Some(mut session) = self.mint_in_process_raw(url)? else { return Ok(None) };
+        let answer = session.browser_answer.take().map(|a| a.to_string()).unwrap_or_default();
+        // What the core read from the same answer is put aside: the reader here decides.
+        session.cookies.clear();
+        session.domains.clear();
+        session.facts.clear();
+        take_browsers(&mut session, &answer, host)?;
+        Ok(Some(session))
+    }
+
+    fn mint_in_process_raw(&self, url: &url::Url) -> Result<Option<MintedSession>, MintError> {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|e| MintError::Browser(format!("mint runtime: {e}")))?;
         let opts = agent_browser_core::session::MintOptions {
@@ -1457,10 +1509,9 @@ impl BrowserMint {
         // The live jar is the session the browser would send: a cookie it
         // already held (SESSION, clearance) is not re-set by every response,
         // so the capture alone would hand plain HTTP a stale value.
-        if let Ok(jar) = ab(&["--json", "cookies", "get"]) {
-            let host = url.host_str().unwrap_or_default();
-            take_browsers(&mut session, &jar, host);
-        }
+        let host = url.host_str().unwrap_or_default();
+        let jar = ask_cookies(&ab)?;
+        take_browsers(&mut session, &jar, host)?;
         // What the page kept for its own code, as the walk left it: a signing bridge boots the page's scripts again
         // with it in front of them.
         let said = ab(&["eval", STORAGE_JS]).unwrap_or_default();
@@ -1893,6 +1944,38 @@ mod tests {
         assert_eq!(set(Some(false)), serde_json::json!(false));
     }
 
+    /// Only a well-formed answer from the browser judges a walk's cookies, an empty one included: a command that
+    /// failed, an answer in another shape, or nothing at all says nothing, and is asked again a bounded number of times
+    /// before the walk fails plainly. Such a non-answer never empties a session, and never lets the capture's cookies
+    /// stand on its word alone.
+    #[test]
+    fn only_a_well_formed_answer_from_the_browser_judges_the_session() {
+        assert_eq!(browser_cookie_list(r#"{"data":{"cookies":[]}}"#), Some(vec![]), "an empty list is an answer");
+        for not_one in ["", "error: no browser", r#"{"success":false,"error":"timed out"}"#, r#"{"cookies":[{"name":"sid"}]}"#, r#"{"cookies":"none"}"#] {
+            assert!(browser_cookie_list(not_one).is_none(), "{not_one}");
+            let mut session = MintedSession::default();
+            session.cookies.insert("sid".into(), "kept".into());
+            assert!(take_browsers(&mut session, not_one, "shop.test").is_err(), "{not_one}");
+            assert_eq!(session.cookies.get("sid").map(String::as_str), Some("kept"), "a non-answer changes nothing by itself");
+        }
+        let asked = std::cell::Cell::new(0);
+        let flaky = |answers: Vec<Result<String, MintError>>| {
+            asked.set(0);
+            let answers = std::cell::RefCell::new(answers.into_iter());
+            let ab = |_: &[&str]| {
+                asked.set(asked.get() + 1);
+                answers.borrow_mut().next().unwrap_or_else(|| Ok("no".into()))
+            };
+            ask_cookies(&ab)
+        };
+        let good = r#"{"cookies":[{"name":"sid","value":"s","domain":"shop.test","path":"/","httpOnly":true}]}"#.to_string();
+        assert_eq!(flaky(vec![Err(MintError::Browser("busy".into())), Ok("garbage".into()), Ok(good.clone())]).ok(), Some(good));
+        assert_eq!(asked.get(), 3);
+        let gave_up = flaky(vec![Ok(String::new()), Err(MintError::Browser("timed out".into())), Ok("{}".into()), Ok(r#"{"cookies":[]}"#.into())]);
+        assert!(gave_up.is_err_and(|e| e.to_string().contains("asked 3 times")), "a zero-exit empty or malformed answer is no answer");
+        assert_eq!(asked.get(), COOKIE_ASKS, "asked a bounded number of times");
+    }
+
     /// A line that ends a cookie ends it wherever the node keeps cookies: by Max-Age, or by an Expires already past however
     /// it is written (earlier this year, with dashes), Max-Age winning where a line has both. A walk's capture takes the
     /// cookie out when the ending line names its reach and path, and the walk's browser is the judge: a cookie the capture
@@ -1915,7 +1998,7 @@ mod tests {
         assert_eq!(elsewhere.cookies.get("sid").map(String::as_str), Some("old"), "a line for another path ends that cookie, not this one");
         // The browser holds none of it: what the capture kept leaves.
         let mut session = walked(&["sid=old; Path=/".into(), "pref=p; Path=/".into()]);
-        take_browsers(&mut session, r#"{"data":{"cookies":[{"name":"pref","value":"p","domain":"www.shop.test","path":"/","httpOnly":false}]}}"#, "www.shop.test");
+        take_browsers(&mut session, r#"{"data":{"cookies":[{"name":"pref","value":"p","domain":"www.shop.test","path":"/","httpOnly":false}]}}"#, "www.shop.test").unwrap();
         assert_eq!((session.cookies.contains_key("sid"), session.cookies.get("pref").map(String::as_str)), (false, Some("p")));
     }
 
