@@ -674,7 +674,7 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = address_without_the_turn(site, tab);
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
-        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
+        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script, takes no picture and reads no field's value, attribute or markup here while it may still hold it: a script could read it, and a picture or a raw read shows it. Read the page's text or a snapshot, submit the form, or open another page first".into());
     }
     Ok(())
 }
@@ -723,9 +723,15 @@ fn unhidden_at(doubted: bool, places: &[Place], known: &dyn Fn(&str) -> bool, do
 }
 
 /// Whether a command waits while a page may hold a secret: one that runs the agent's script (it could read the
-/// field), and one that makes a picture of the page (a picture can't be said back with references).
+/// field), one that makes a picture of the page (a picture can't be said back with references), and one that reads a
+/// field's value, an attribute or the markup as they are. Those last hand back what the page holds in whatever form
+/// the page put it, and scrubbing ([`unsaid`]) knows only the forms it lists: a page that writes the value reversed,
+/// split or in an encoding of its own gets it past them. So they are refused where a secret sits, not scrubbed. The
+/// page's text and its snapshot still go, said back with references: they show what a person reads, not the fields.
 fn held_near_a_secret(args: &[String]) -> bool {
-    runs_script(args) || matches!(args.first().map(String::as_str), Some("screenshot"))
+    runs_script(args)
+        || matches!(args.first().map(String::as_str), Some("screenshot"))
+        || (args.first().map(String::as_str) == Some("get") && matches!(args.get(1).map(String::as_str), Some("value" | "html" | "attr")))
 }
 
 /// Whether the page at `now` (a document's name, or an address) in `site`'s browser may still hold a secret the node
@@ -3826,6 +3832,26 @@ mod tests {
         assert!(held_near_a_secret(&args(&["eval", "1"])));
         assert!(!held_near_a_secret(&args(&["snapshot", "-i"])), "a snapshot is said back with references");
         assert!(!held_near_a_secret(&args(&["click", "@e1"])));
+    }
+
+    /// A page holding a secret answers no read of a field's value, an attribute or its markup: those come back in
+    /// whatever form the page wrote the secret, which no list of forms covers. Its text and snapshot still go, said
+    /// back with references, and a page holding nothing answers every read.
+    #[test]
+    fn no_field_value_attribute_or_markup_is_read_where_a_secret_may_sit() {
+        let site = "rawread.example";
+        for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"]] {
+            assert!(held_near_a_secret(&args(read)), "{read:?}");
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "nothing held yet: {read:?}");
+        }
+        FILLED.locked().push((site.into(), "Raw-Read-Pass-19".into(), "vault:rawread.example:me".into(), "https://rawread.example/login".into()));
+        for read in [&["get", "value", "#pw"][..], &["get", "html", "body"], &["get", "attr", "#pw", "value"]] {
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_err_and(|e| e.contains("reads no field's value")), "{read:?}");
+        }
+        for read in [&["get", "text", "body"][..], &["snapshot"], &["get", "url"], &["get", "count", "input"]] {
+            assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "{read:?}");
+        }
+        FILLED.locked().retain(|(s, ..)| s != site);
     }
 
     /// No vault secret goes into a tab an agent's script ran in since it opened: the script could have left a listener
