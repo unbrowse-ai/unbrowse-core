@@ -1,5 +1,5 @@
 //! The vault (PRD US-011, US-012, FR-14, FR-18c): logins kept on this machine. A stored password lives in the
-//! Keychain; a derived one is computed from the vault key, the site and a counter and never stored. `vault.json`
+//! Keychain; a derived one is computed from the vault key, the site, the account and a counter and never stored. `vault.json`
 //! is the index (site, account, kind, counter) and holds no secret. Agents only ever get a reference.
 //!
 //! A reference is `vault:<site>:<account>`. An agent fills one into a page through the node's browser
@@ -38,6 +38,22 @@ pub struct Login {
     /// Whether the Keychain holds a one-time code key for this login.
     #[serde(default)]
     pub code: bool,
+    /// How a derived password is made: 0 from the site and counter (logins made before 1), 1 from the site, the
+    /// account and the counter (`RootKey::account_password`). A login keeps the one it was made with, so its password
+    /// never changes under it.
+    #[serde(default)]
+    pub derivation: u8,
+}
+
+/// How every derived login made from now on is derived: with its account (`Login::derivation`).
+const DERIVATION: u8 = 1;
+
+/// The derived password for `account` on `site` at `counter`, made as `derivation` says.
+fn derived(root: &RootKey, site: &str, account: &str, counter: u32, derivation: u8) -> zeroize::Zeroizing<String> {
+    match derivation {
+        0 => root.password(site, counter, 20),
+        _ => root.account_password(site, account, counter, 20),
+    }
 }
 
 fn path() -> std::path::PathBuf {
@@ -219,9 +235,10 @@ fn clean_site(site: &str) -> Result<String, String> {
     Ok(s)
 }
 
-/// The counter `site`'s next derived password takes: one past any its derived logins have reached. A derived password
-/// comes from the site and the counter alone, and changing that would change every password the owner has, so two
-/// accounts on a site are told apart here, by never sharing a counter.
+/// The counter `site`'s next derived password takes: one past any its derived logins have reached. A login made since
+/// the account went into the derivation (`DERIVATION`) is its account's own whatever its counter; one made before is
+/// derived from the site and counter alone, so it is told apart from the site's other logins here, by never sharing a
+/// counter with them.
 fn next_counter(all: &[Login], site: &str) -> u32 {
     all.iter().filter(|l| l.site == site && l.kind == "derived").map(|l| l.counter + 1).max().unwrap_or(0)
 }
@@ -246,7 +263,7 @@ pub fn add(keep: &Keep, site: &str, account: &str, kind: &str, password: Option<
         _ => return Err("a login is derived or stored".into()),
     }
     let counter = if kind == "derived" { next_counter(&all, &site) } else { 0 };
-    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter, created: store::now(), code: false };
+    let login = Login { site: site.clone(), account, kind: kind.to_string(), counter, created: store::now(), code: false, derivation: DERIVATION };
     all.push(login.clone());
     store::write_json(&path(), &unbrowse_files::VAULT, &all)?;
     store::log_activity(&Activity {
@@ -310,7 +327,7 @@ pub fn reveal(keep: &Keep, keys: &dyn KeyStore, site: &str, account: &str) -> Re
     let l = list().into_iter().find(|l| l.site == site && l.account == account).ok_or("no such login")?;
     if l.kind == "derived" {
         let root = RootKey::load(keys).map_err(|e| e.to_string())?;
-        return Ok(root.password(&l.site, l.counter, 20).to_string());
+        return Ok(derived(&root, &l.site, &l.account, l.counter, l.derivation).to_string());
     }
     keep.get(Slot::Password, site, account)
 }
@@ -784,7 +801,7 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, S
         return Err(format!("{} isn't in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
-    Ok(root.password(&r.site, next_counter(&list(), &r.site), 20).to_string())
+    Ok(derived(&root, &r.site, &r.account, next_counter(&list(), &r.site), DERIVATION).to_string())
 }
 
 /// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
@@ -1266,7 +1283,7 @@ pub fn import(keep: &Keep, text: &str, who: &str, apps: Apps) -> Result<Imported
         let code = l.code.as_deref().filter(|c| unbrowse_core::CodeKey::parse(c).is_some());
         let code = code.is_some_and(|c| keep.put(Slot::Code, &l.site, &l.account, c).is_ok());
         done.codes += code as usize;
-        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code });
+        all.push(Login { site: l.site, account: l.account, kind: "stored".into(), counter: 0, created: store::now(), code, derivation: DERIVATION });
         done.added += 1;
     }
     done.skipped = skipped.into_iter().map(|(why, count)| Skipped { why, count }).collect();
@@ -1364,6 +1381,26 @@ mod tests {
         assert_eq!(shown("third"), typed, "a new login keeps the password that went into the site");
         assert_ne!(shown("first"), typed);
         assert_ne!(shown("second"), typed);
+    }
+
+    /// A login removed frees its counter, and the next login on the site takes it: the account is part of the
+    /// derivation, so the new account's password is never the removed one's (which may still sign in to the site). A
+    /// login made before the account went in keeps the password it has.
+    #[test]
+    fn a_removed_logins_password_never_comes_back_as_anothers() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        add(&keep, "shop.example", "first", "derived", None, "You").unwrap();
+        let gone = reveal(&keep, &keys, "shop.example", "first").unwrap();
+        remove(&keep, "shop.example", "first").unwrap();
+        let next = add(&keep, "shop.example", "second", "derived", None, "You").unwrap();
+        assert_eq!(next.counter, 0, "the counter came free");
+        assert_ne!(reveal(&keep, &keys, "shop.example", "second").unwrap(), gone);
+        // An index from before: no derivation said, so it is the site's and counter's, as it always was.
+        let old: Vec<Login> = serde_json::from_str(r#"[{"site":"old.example","account":"me","kind":"derived","counter":3,"created":1}]"#).unwrap();
+        assert_eq!(old[0].derivation, 0);
+        let root = RootKey::load(&keys).unwrap();
+        assert_eq!(*derived(&root, "old.example", "me", 3, old[0].derivation), *root.password("old.example", 3, 20));
     }
 
     /// Limits that won't read count as none for a payment, which asks. They must not count as none for a write, which
@@ -1642,7 +1679,7 @@ mod tests {
         store::scratch_home("vault-fill");
         let keys = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&keys).unwrap();
-        let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false };
+        let login = Login { site: "example.com".into(), account: "me".into(), kind: "derived".into(), counter: 0, created: 0, code: false, derivation: DERIVATION };
         store::write_json(&path(), &unbrowse_files::VAULT, &vec![login]).unwrap();
         keys
     }
