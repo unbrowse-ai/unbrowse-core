@@ -56,7 +56,6 @@ def main():
     # ERC-8004 metadata lands: a peer the registry doesn't list yet is asked again within seconds, so the callers
     # finding the listing below is a-site-listed-by-nodes-booting-together-is-found, not a wait.
     if not N.recall("roles"):
-        # No opening bond: a bond starts at zero and fills only as stake on routes (spec §85, R6.4, R6.8).
         once("fee", lambda: must("node-1", "set_pricing", {"fee": FEE, "auto": False, "floor": 0.1, "ceiling": 1.0}))
         entries = N.recall("entries", {})
         for route in ("route-items", "route-cart", "route-lookup"):
