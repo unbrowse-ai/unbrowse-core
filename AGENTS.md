@@ -98,6 +98,53 @@ instrument, and each has a cheap verifier:
 the site's own account of what it does, in order, with the values it issued.
 Learn from it; do not reconstruct it.
 
+## One question, one reader
+
+Most of what breaks on a new site is not a missing capability. The primitive
+exists and one path does not use it: the sample held the browser's user agent
+and the transport was never handed it; a reader of callback-wrapped JSON
+existed and the failure check parsed only plain JSON; a memo existed and the
+candidate list never started it. Each such path then fell back to something
+that still answered `ok: true` (the browser, the page's frame, a second walk),
+so nothing showed until someone timed a call or read an answer.
+
+- **A question about a walk or a call has one reader, and every path asks
+  it.** Learning, calling, healing, signing and judging must read the same
+  thing the same way. The readers today:
+
+  | Question | Reader |
+  |---|---|
+  | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state |
+  | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
+  | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
+  | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together) |
+  | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
+  | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
+
+  Before parsing a body, reading a query or building a transport by hand, look
+  for the reader. A second copy will handle fewer cases than the first, and the
+  site that needs the missing case fails silently in that one path.
+- **A new case goes into the reader, not beside it.** When a site shows a
+  wrapping, an address shape or a header the reader does not know, teach the
+  reader; every path gains it at once. `an_answer_reads_the_same_at_learn_time_and_at_call_time_however_it_is_wrapped`
+  holds learn time and call time to one reading: add the new case there.
+- **A fallback says so.** A path that gives up on the cheap way and takes a
+  dearer one records why (`RouteClient::fell_back`), and the reply carries it
+  in `notes`. `browser: true` on a warm call is a defect to explain, not a
+  detail: the bank's `browserless` finding fails a site whose warm calls
+  needed the browser, whatever they answered.
+- **A check that did not run is not a pass.** A trial that was skipped, a
+  sandbox with no runtime, a walk that waited on another: each leaves a line
+  saying which and why. `null` is a finding.
+- **Test the fixture the site sent, not the one you imagined.** A failure
+  check passed its test and missed the real answer, which carried one more
+  field than the fixture. Build the regression from the capture
+  (`examples/page_probe`, `fields_probe`, `get_probe` read one for you).
+- **Search with the real tool.** A shell's `grep` may be an alias that skips
+  ignored paths, and a worktree under `.agent-grid/` is one: a limit that
+  "appears nowhere in the repo" was a constant the alias never read. Use
+  `git grep` from the checkout, or `/usr/bin/grep`.
+
 ## The network
 
 No node holds the whole map. A node keeps the routes it holds and uses, and
@@ -183,4 +230,7 @@ The papers repo's `AGENTS.md` says the same.
 - Replaying one bare request at a page that expects a sequence.
 - Hard-coding a site's shape into the engine: site knowledge belongs in the
   walk, the jar and the route, never in the transport.
+- Answering a question the engine already has a reader for with a second,
+  smaller copy of it (see "One question, one reader").
+- Letting a fallback answer without saying it was one.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
