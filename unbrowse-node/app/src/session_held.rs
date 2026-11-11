@@ -50,8 +50,9 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// The values, each in every form a page may say it, short ones and flags left out.
-    pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Held {
+    /// The values, each in every form a page may say it, short ones and flags left out. An error when the finder can't
+    /// be built: a mask that isn't there can't be used as one, so the answer isn't given.
+    pub(crate) fn of(values: impl IntoIterator<Item = String>) -> Result<Held, String> {
         let (mut anywhere, mut whole): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         for v in values {
             if unbrowse_learn::slots::bound_by_key(&v) || v.chars().count() < SHORTEST {
@@ -69,8 +70,17 @@ impl Held {
             list.sort_unstable();
             list.dedup();
         }
-        let build = |p: &[String], kind: MatchKind| (!p.is_empty()).then(|| AhoCorasick::builder().match_kind(kind).build(p).ok()).flatten();
-        Held { anywhere: build(&anywhere, MatchKind::LeftmostLongest), whole: build(&whole, MatchKind::Standard) }
+        let build = |p: &[String], kind: MatchKind| -> Result<Option<AhoCorasick>, String> {
+            if p.is_empty() {
+                return Ok(None);
+            }
+            AhoCorasick::builder()
+                .match_kind(kind)
+                .build(p)
+                .map(Some)
+                .map_err(|e| format!("the node couldn't build the mask for the sessions it holds ({e}), so it can't keep them out of this answer"))
+        };
+        Ok(Held { anywhere: build(&anywhere, MatchKind::LeftmostLongest)?, whole: build(&whole, MatchKind::Standard)? })
     }
 
     /// `text` with every session value said as [`SAID`].
@@ -121,7 +131,7 @@ impl Held {
 /// The session values the node holds now ([`Held`]). Fails closed: a running browser whose cookies can't be read
 /// can't be hidden, so the answer isn't given.
 pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
-    let mut values = jar_values();
+    let mut values = jar_values()?;
     values.extend(route_values());
     values.extend(NOTED.locked().iter().cloned());
     values.extend(crate::browse::session_cookies()?);
@@ -141,7 +151,7 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
             return Ok(held.clone());
         }
     }
-    let held = std::sync::Arc::new(Held::of(values));
+    let held = std::sync::Arc::new(Held::of(values)?);
     *last = Some((key, held.clone()));
     Ok(held)
 }
@@ -149,28 +159,39 @@ pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
 /// The finder [`read`] built last, by the values it was built for.
 static LAST: Mutex<Option<(u64, std::sync::Arc<Held>)>> = Mutex::new(None);
 
-/// Every value of every jar the node keeps: `<name>.json` (name to value) and `<name>.json.only` (name to a value and
-/// how long it lasts). The jar's other files say where and how a cookie goes, never a value.
-fn jar_values() -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir(crate::store::jars_dir()) else { return Vec::new() };
+/// Every value of every jar the node keeps: `<name>.json` (name to value), `<name>.json.only` (name to a value and
+/// how long it lasts) and `<name>.json.storage` (the page's storage). The jar's other files say where and how a cookie
+/// goes, never a value. No jar folder, or no such file, is nothing held; a folder or a file that is there and can't be
+/// read or parsed is an error: what it holds can't be hidden, so the answer isn't given.
+fn jar_values() -> Result<Vec<String>, String> {
+    let unread = |what: &str, e: String| format!("the node couldn't read {what} ({e}), so it can't keep the session it holds out of this answer");
+    let dir = match std::fs::read_dir(crate::store::jars_dir()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unread("its session jars", e.to_string())),
+    };
+    fn read<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> Result<T, String> {
+        unbrowse_files::JAR.read_at(path).map(Option::unwrap_or_default).map_err(|e| e.message(path))
+    }
     let mut out = Vec::new();
-    for e in dir.flatten() {
-        let path = e.path();
+    for e in dir {
+        let path = e.map_err(|e| unread("its session jars", e.to_string()))?.path();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let jar = |e: String| unread(&format!("the jar {name}"), e);
         if name.ends_with(".json") {
-            let jar: std::collections::BTreeMap<String, String> = crate::store::read_json(&path, &unbrowse_files::JAR);
+            let jar: std::collections::BTreeMap<String, String> = read(&path).map_err(jar)?;
             out.extend(jar.into_values());
         } else if name.ends_with(".json.only") {
-            let only: std::collections::BTreeMap<String, crate::store::JarOnly> = crate::store::read_json(&path, &unbrowse_files::JAR);
+            let only: std::collections::BTreeMap<String, crate::store::JarOnly> = read(&path).map_err(jar)?;
             out.extend(only.into_values().map(|o| o.value));
         } else if name.ends_with(".json.storage") {
             // What the page kept in its storage when the session was minted, marked as the session's or not: a token a
             // page keeps in `localStorage` is held there, whatever the learner made of it.
-            let kept: unbrowse_learn::sandbox::Storage = crate::store::read_json(&path, &unbrowse_files::JAR);
+            let kept: unbrowse_learn::sandbox::Storage = read(&path).map_err(jar)?;
             out.extend(kept.local.into_values().chain(kept.session.into_values()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// What the routes this node keeps carry as a fixed session value: a cookie, or a value in HTTP's own credential
@@ -232,7 +253,7 @@ mod tests {
     /// a value under four characters stay, since they sign no one in and stand in every page.
     #[test]
     fn a_session_value_is_said_as_the_session_however_it_is_written() {
-        let held = Held::of(["Zq9xSessionToken77".to_string(), "dark".to_string(), "true".to_string(), "en".to_string()]);
+        let held = Held::of(["Zq9xSessionToken77".to_string(), "dark".to_string(), "true".to_string(), "en".to_string()]).unwrap();
         assert_eq!(held.text("sid=Zq9xSessionToken77; x"), "sid={session}; x");
         assert_eq!(held.text("abcZq9xSessionToken77def"), "abc{session}def", "a long one inside a longer word too");
         assert_eq!(held.text("t=Zq9xSessionToken77%3D"), "t={session}%3D");

@@ -704,28 +704,45 @@ impl Written {
         Written { forms, detect, replace, long: value.chars().count() >= WRITTEN_ANYWHERE }
     }
 
+    /// The reader for `value` with no finder, as one that couldn't build reads: for tests of that path.
+    #[cfg(test)]
+    pub(crate) fn without_finder(value: &str) -> Written {
+        Written { detect: None, replace: None, ..Written::build(value) }
+    }
+
     /// The forms, the value's own first.
     pub fn forms(&self) -> &[(String, bool)] {
         &self.forms
     }
 
-    /// Whether `text` carries the value ([`carries_written`]).
+    /// Whether `text` carries the value ([`carries_written`]). Should the finder not have built (it can refuse a set
+    /// past its own limits), each form is looked for on its own: slower, never a reading that found nothing because it
+    /// didn't run.
     pub fn carries(&self, text: &str) -> bool {
-        let Some((ac, within)) = &self.detect else { return false };
-        readings(text).iter().any(|r| {
-            ac.find_overlapping_iter(r.as_str()).any(|m| {
-                let before = r[..m.start()].chars().next_back();
-                let after = r[m.end()..].chars().next();
-                self.long || within[m.pattern().as_usize()] || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
-            })
+        let counts = |r: &str, at: usize, end: usize, within: bool| {
+            let before = r[..at].chars().next_back();
+            let after = r[end..].chars().next();
+            self.long || within || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
+        };
+        readings(text).iter().any(|r| match &self.detect {
+            Some((ac, within)) => ac.find_overlapping_iter(r.as_str()).any(|m| counts(r, m.start(), m.end(), within[m.pattern().as_usize()])),
+            None => self.forms.iter().any(|(f, within)| {
+                let f = f.to_lowercase();
+                r.match_indices(f.as_str()).any(|(at, _)| counts(r, at, at + f.len(), *within))
+            }),
         })
     }
 
-    /// `text` with every form of the value, wherever it stands, said as `with`.
+    /// `text` with every form of the value, wherever it stands, said as `with`. Without a finder, each form is replaced
+    /// on its own, longest first.
     pub fn replace_all(&self, text: &str, with: &str) -> String {
         match &self.replace {
             Some(ac) => ac.replace_all(text, &vec![with; ac.patterns_len()]),
-            None => text.to_string(),
+            None => {
+                let mut forms: Vec<&str> = self.forms.iter().map(|(f, _)| f.as_str()).collect();
+                forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+                forms.into_iter().fold(text.to_string(), |t, f| t.replace(f, with))
+            }
         }
     }
 }
@@ -1021,6 +1038,20 @@ mod tests {
 
     /// The reader applies its own forms to its own output, three layers deep: a value base64'd twice, base64 of its
     /// address escape, the escape of its base64, three wrappings; a fourth isn't read, and the forms stay bounded.
+    /// A reader whose finder couldn't be built reads and masks the same, slower: never one that finds nothing.
+    #[test]
+    fn a_reader_without_its_finder_still_reads_and_masks() {
+        use base64::Engine;
+        let v = "case-4471-private";
+        let twice = base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::STANDARD.encode(v));
+        let plain = super::Written::without_finder(v);
+        let text = format!("a {v} b {twice} c");
+        assert!(plain.carries(&text) && plain.carries(&twice));
+        assert!(!plain.carries("nothing here"));
+        assert_eq!(plain.replace_all(&text, "{q}"), super::Written::of(v).replace_all(&text, "{q}"));
+        assert!(!plain.replace_all(&text, "{q}").contains(v));
+    }
+
     #[test]
     fn a_value_written_inside_its_own_forms_is_read_three_deep() {
         use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
