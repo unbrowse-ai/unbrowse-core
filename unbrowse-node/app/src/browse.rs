@@ -2446,6 +2446,8 @@ fn holder(site: &str) -> Option<String> {
 /// at a time; waiting here instead of at its socket keeps another session's long command from running out the time
 /// this one's answer is given. A command that waits too long is told what holds the browser.
 fn take_turn<'a>(gate: &'a Mutex<()>, site: &str, what: String) -> Result<Turn<'a>, String> {
+    // A turn's label is said in the log and to whoever waits behind it: never an address's query or fragment.
+    let what = unbrowse_learn::identity::said_addresses(&what);
     let Some(held) = hold(gate, TURN_WAIT) else {
         let why = match holder(site) {
             Some(h) => format!("{site}'s browser was busy for {} s with {h}: try again once it ends", TURN_WAIT.as_secs()),
@@ -2512,6 +2514,8 @@ static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 /// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it (up to
 /// `PROFILE_WAIT`) instead of failing on the profile's lock, and goes ahead after that, as it would have.
 pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
+    // What holds a profile is said in the log and to whoever waits: never an address's query or fragment.
+    let what = &unbrowse_learn::identity::said_addresses(what);
     let since = std::time::Instant::now();
     let mut held = PROFILES.locked();
     // A wait is said once, with who is waited for: a walk that sits behind another for two minutes otherwise reads as a
