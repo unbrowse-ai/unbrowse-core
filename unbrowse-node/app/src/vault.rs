@@ -175,11 +175,15 @@ impl Keep {
     }
 
     fn delete(&self, slot: Slot, site: &str, account: &str) {
+        // Rewritten only under its lock: the file holds every login's secret, and a rewrite without it could drop one
+        // another process sealed meanwhile. Without the lock the secret is left: the index no longer names the login,
+        // so it opens nothing, and it is written over if the login comes back.
         if let Some((_, dir)) = &self.sealed {
-            let _held = store::hold_file(&sealed_file(dir));
-            let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
-            if all.remove(&sealed_name(slot, site, account)).is_some() {
-                let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
+            if let Ok(_held) = store::hold_file(&sealed_file(dir)) {
+                let mut all: BTreeMap<String, String> = store::read_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED);
+                if all.remove(&sealed_name(slot, site, account)).is_some() {
+                    let _ = store::write_json(&sealed_file(dir), &unbrowse_files::VAULT_SEALED, &all);
+                }
             }
         }
         let _ = self.keystore(slot, site, account).and_then(|e| e.delete_credential().map_err(|e| e.to_string()));
