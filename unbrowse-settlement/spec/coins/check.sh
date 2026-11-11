@@ -27,11 +27,15 @@ bad=0
 # An expected violation is looked for under up to ten seeds at 30 steps, stopping at the first that finds it: a
 # finding's path can be long, and one seed's sample may miss it.
 find() { # main invariant
-  local sd
+  # Read from a file, as `run` does: read from a pipe, quint's verdict line is often lost, and the search then went
+  # through all ten seeds for every row and fell back to 0x5 (most of the script's time until 12 Nov 2026).
+  local sd tmp
+  tmp=$(mktemp)
   for sd in 0x1 0x2 0x3 0x4 0x5 0x8 0x9 0xa 0xc 0xd; do
-    if quint run --main="$1" --invariant="$2" --seed="$sd" --max-samples=10000 --max-steps=30 coins.qnt 2>&1 \
-      | sed $'s/\x1b\\[[0-9;]*m//g' | grep -qE '^\[violation\]'; then echo "$sd"; return; fi
+    NO_COLOR=1 quint run --main="$1" --invariant="$2" --seed="$sd" --max-samples=10000 --max-steps=30 coins.qnt >"$tmp" 2>&1
+    if sed $'s/\x1b\\[[0-9;]*m//g' "$tmp" | grep -qE '^\[violation\]'; then rm -f "$tmp"; echo "$sd"; return; fi
   done
+  rm -f "$tmp"
   echo none
 }
 

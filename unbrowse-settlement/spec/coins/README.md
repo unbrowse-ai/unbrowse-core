@@ -611,7 +611,9 @@ Every run gave the verdict the script expects:
 | 5. `all_invariants` on the four bond and slashing designs, then the six griefing invariants on all five ([step 3](#step-3-the-invariants-under-a-b-c-b-and-c)), then the `g_` tests | 34 and 5 sets | 13 ok and 21 violations, each as expected; 12 of 12 passing on each |
 
 This is the run made after the model took the kept by-use share (audit round 3 H-2): 165 lines of output, none
-unexpected and none in error. An earlier run the same day, before that change, gave the same verdicts for the runs the
+unexpected and none in error. It was then run again with the script's seed search fixed (it read quint's verdict from
+a pipe, lost it, and tried all ten seeds for every expected violation): the same counts in every section, in about 30
+minutes where the first took 110, with 95 of the violations now found at the first seed. An earlier run the same day, before that change, gave the same verdicts for the runs the
 two have in common.
 
 The separate runs below were made earlier the same day, one at a time.
