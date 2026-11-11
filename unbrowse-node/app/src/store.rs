@@ -1045,13 +1045,6 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
-    /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
-    /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
-    /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
-    /// 2026-11-04). Off, it leaves the list.
-    #[serde(default)]
-    pub witness: bool,
     /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its
     /// agent says does an open bounty's intent, releases the owner's bounty when its agent uses a reported route and says
     /// it does, and declines unanswered reports at their window's end so the stake never burns by silence. Off until
@@ -1122,7 +1115,6 @@ pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
     ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
     ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
-    ("witness", Loosens::On, "put your stake behind its answers as a domain witness"),
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
     ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
     ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
@@ -1355,7 +1347,6 @@ impl Default for Settings {
             gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
             check_rpc: None,
             claim_gas_share: crate::chain::CLAIM_GAS_SHARE,
-            witness: false,
             bounty_auto: false,
             keep_card_codes: false,
             accept_bearer: false,

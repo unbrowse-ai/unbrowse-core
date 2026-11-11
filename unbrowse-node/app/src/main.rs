@@ -19,6 +19,7 @@ mod payhold;
 mod quiet;
 mod commands;
 mod bounty;
+mod domains;
 mod erc8004;
 #[cfg(test)]
 mod formats;
@@ -60,7 +61,6 @@ mod testchain;
 mod update;
 mod vault;
 mod watchtower;
-mod witness;
 mod sitepolicy;
 mod sync;
 
@@ -2240,7 +2240,7 @@ fn agent_cap_cli(args: &[String]) -> i32 {
 
 /// Whether the node joins the peer network: the current terms acknowledged, and the owner not keeping it off. What
 /// joins, announces, lists, grants or reports goes by it; the chain pass (`claim_loop`) never does, by the owner's
-/// rule (`chain_pass_runs`): off the network the node still claims, stakes, witnesses and tops up.
+/// rule (`chain_pass_runs`): off the network the node still claims, stakes and tops up.
 pub fn network_on() -> bool {
     terms::standing(&store::load_settings()) == terms::Standing::Joins
 }
@@ -3183,12 +3183,11 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///   unbrowse-node chain kept           the writes that must not go twice whose fate the node can't prove yet
 ///   unbrowse-node chain kept release <key>
 ///                                       forgets one after you checked the chain (asked in your own dialog)
-///   unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
+///   unbrowse-node chain deploy --juror-stake <unb>
 ///                                       deploys UNB, Settlement and the account delegate to the live chain, signed by
-///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The four values
-///                                       are the ones the papers leave OPEN (owner), fixed for the deployment's life:
-///                                       `fraud.juror_stake`, `domain.deposit`, `domain.witness_fee`,
-///                                       `domain.minority_loss`. Each is required; none has a default.
+///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The juror stake
+///                                       (`fraud.juror_stake`) is the value the papers leave OPEN (owner), fixed for
+///                                       the deployment's life. It is required, with no default.
 ///   unbrowse-node chain deploy … --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
@@ -3216,7 +3215,7 @@ fn chain_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
+                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> [--pool <usdc> <unb>]]",
                 chain::names().join(" | ")
             );
             return 2;
@@ -3255,12 +3254,12 @@ fn chain_show() -> Result<(), String> {
     Ok(())
 }
 
-/// `chain deploy`'s flags: the pool's seed, if any, and the four open values, each required (`chain::OpenValues`).
+/// `chain deploy`'s flags: the pool's seed, if any, and the open value, required (`chain::OpenValues`).
 fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenValues), String> {
     let num = |flag: &str, v: Option<&String>| -> Result<f64, String> {
         v.and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("{flag} takes a number above zero"))
     };
-    let (mut seed, mut juror, mut deposit, mut fee, mut loss) = (None, None, None, None, None);
+    let (mut seed, mut juror) = (None, None);
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -3272,9 +3271,6 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
                 continue;
             }
             "--juror-stake" => juror = Some(num(flag, args.get(i + 1))?),
-            "--domain-deposit" => deposit = Some(num(flag, args.get(i + 1))?),
-            "--witness-fee" => fee = Some(num(flag, args.get(i + 1))?),
-            "--minority-loss" => loss = Some(num(flag, args.get(i + 1))?),
             other => return Err(format!("`chain deploy` doesn't take {other}")),
         }
         i += 2;
@@ -3282,11 +3278,8 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
     let need = |v: Option<f64>, flag: &str, what: &str| v.ok_or_else(|| format!("`chain deploy` needs {flag}: {what}, which the papers leave OPEN (owner) and has no default"));
     let open = chain::OpenValues {
         juror_stake: need(juror, "--juror-stake", "fraud.juror_stake, the least own counted stake a juror holds, in UNB")?,
-        domain_deposit: need(deposit, "--domain-deposit", "domain.deposit, an HTTP domain request's deposit, in USDC")?,
-        witness_fee: need(fee, "--witness-fee", "domain.witness_fee, each revealing witness's fee, in USDC")?,
-        minority_loss: need(loss, "--minority-loss", "domain.minority_loss, the share of an answer deposit a witness off the settled answer loses")?,
     };
-    open.units(6)?;
+    open.units()?;
     Ok((seed, open))
 }
 
@@ -3947,8 +3940,7 @@ async fn watch_what_it_took(n: &Arc<Node>) {
 /// Whether the chain pass (`claim_loop`) runs: whenever the identity is unlocked, on the peer network or off it. The
 /// owner decided this (audit TRUST-03.6): switching the node off the network keeps what it shares on this machine, and
 /// leaves its chain work running, since stopping it would lose what is already earned or staked. Claims of what agents
-/// paid run before their window closes, `autostake` keeps the security hold's stake, `witness` finishes the domain
-/// rounds that drew this wallet (a commit never revealed loses its fee and can burn the requester's deposit) and
+/// paid run before their window closes, `autostake` keeps the security hold's stake and
 /// `top_up` keeps the deposit funded.
 /// Every standing is named, so a new one has to say whether it stops the pass.
 fn chain_pass_runs(unlocked: bool, standing: terms::Standing) -> bool {
@@ -4022,8 +4014,6 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         peers::hold_tick(n).await;
         leak::pass(n).await;
-        // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
-        witness::pass(n).await;
         // The policies of the sites the node's routes call, at most once an epoch (R4.17).
         sitepolicy::refresh_all(&n.chain, store::load_routes().into_iter().map(|r| r.site)).await;
         share::check_kept(n).await;
@@ -4175,7 +4165,7 @@ fn main() {
         std::process::exit(bounty::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("domain") {
-        std::process::exit(witness::cli(&args[2..]));
+        std::process::exit(domains::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("passkey") {
         std::process::exit(passkey_cli(&args[2..]));
@@ -4519,7 +4509,7 @@ mod tests {
 
     /// A shell's command that loosens a setting the window's `save_settings` asks about waits on the owner's yes,
     /// whichever command it is: the rule is at the write (`store::ask_before_shell_writes`), so the network and stake
-    /// switches, the per-day listing count and the witness switch ask as surely as the money settings. On the owner's
+    /// switches, the per-day listing count ask as surely as the money settings. On the owner's
     /// no nothing is written; one that only takes away asks nothing; on a yes it is written.
     #[test]
     fn a_shell_command_that_loosens_a_setting_asks_first_whichever_command_it_is() {
@@ -4541,7 +4531,6 @@ mod tests {
             ("max-fetch 1000", max_fetch_cli(&args(&["1000"]))),
             ("agent bearer on", agent_bearer_cli(&args(&["on"]))),
             ("network kept on", network_cli(&args(&["kept", "on"]))),
-            ("domain witness on", witness::cli(&args(&["witness", "on"]))),
             ("passkey on", passkey_cli(&args(&["on"]))),
             ("update channel canary", update_cli(&args(&["channel", "canary"]))),
             ("auto-stake 500", auto_stake_cli(&args(&["500"]))),
@@ -4794,7 +4783,7 @@ mod tests {
     }
 
     /// The owner's rule (TRUST-03.6): the switch that keeps a node off the network keeps its chain work running, so
-    /// claims, staking, witness duties and top-ups go on; only a locked identity holds the pass back.
+    /// claims, staking and top-ups go on; only a locked identity holds the pass back.
     #[test]
     fn the_chain_pass_runs_while_the_node_is_off_the_network() {
         store::scratch_home("chain-pass-off");

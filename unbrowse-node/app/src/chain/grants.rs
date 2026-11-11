@@ -191,9 +191,8 @@ pub async fn advance_day(chain: &Chain) -> Result<(), String> {
 /// Mines `epochs` of `blocks` each on the devnet the node runs (`url`): a day passes as blocks do (R1.28). The clock
 /// moves with them, at `EPOCH` an epoch, for what is wall time on any chain (a USDC authorisation, a DNSSEC signature).
 /// At most `MINE_PER_REQUEST` blocks a request, each through `rpc::devnet_cheat`, whose bound is the devnet's own: a
-/// devnet's Anvil slows as its chain grows (it saves its whole state every few seconds), and ninety epochs into a
-/// binding's seasoning on a busy machine one request outlasted the bound every other request keeps
-/// (`rpc::REQUEST_TIMEOUT`). `_p` is the provider the caller reaches the devnet with; the cheat goes to the same URL.
+/// devnet's Anvil slows as its chain grows (it saves its whole state every few seconds), and ninety epochs mined on a
+/// busy machine in one request outlasted the bound every other request keeps (`rpc::REQUEST_TIMEOUT`). `_p` is the provider the caller reaches the devnet with; the cheat goes to the same URL.
 pub(crate) async fn mine_epochs(_p: &impl Provider, blocks: u64, epochs: u64) -> Result<(), String> {
     let gap = U256::from((EPOCH / blocks.max(1)).max(1));
     for _ in 0..epochs {

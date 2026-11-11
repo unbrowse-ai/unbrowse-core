@@ -45,7 +45,7 @@ test("start and the node's own commands go to the node; the rest to unb", () => 
   // The most the node pays to fetch one route is the owner's setting, shown or set on the node.
   assert.deepEqual(route(["max-fetch"]), { program: "unbrowse-node", args: ["max-fetch"] });
   assert.deepEqual(route(["max-fetch", "0.1"]), { program: "unbrowse-node", args: ["max-fetch", "0.1"] });
-  assert.deepEqual(route(["domain", "prove-http", "shop.example"]), { program: "unbrowse-node", args: ["domain", "prove-http", "shop.example"] });
+  assert.deepEqual(route(["domain", "status", "shop.example"]), { program: "unbrowse-node", args: ["domain", "status", "shop.example"] });
   assert.deepEqual(route(["do", "search", "--url", "https://x.test"]), {
     program: "unb",
     args: ["do", "search", "--url", "https://x.test"],
