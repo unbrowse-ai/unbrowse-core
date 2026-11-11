@@ -394,12 +394,14 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // there, never on what it parses as.
     // The guard is the walk's, not one address's: a walk that was at any address with a fragment (a redirect's, a
     // callback the page went on to, a hash its code set), or whose capture can't say it wasn't, is held to it.
+    // One guard, two triggers: a walk that was at an address with a fragment (or can't say it wasn't), and a route an
+    // input of which the owner's own browsing session gave. What the page made from either can't be found by its text.
     let fragment = url::Url::parse(&route.root).ok().and_then(|u| u.fragment().map(String::from)).filter(|f| !f.is_empty());
-    if fragment.is_some() || !route.walk_without_fragment {
+    if fragment.is_some() || !route.walk_without_fragment || route.session_gave {
         match &route.page_made {
-            None => return Err(refuse("the route was learned before what its page made from its walk's addresses was read, and its walk can't show it was never at an address with a fragment: walk the page again")),
+            None => return Err(refuse("the route was learned before what its page made from its walk was read: walk the page again")),
             Some(made) if !made.is_empty() => {
-                return Err(refuse(format!("{} sends a value nothing the site served before the walk's page code ran explains, on a walk that was at an address with a fragment or can't say it wasn't: what a fragment held never leaves this node", made[0])))
+                return Err(refuse(format!("{} sends a value nothing the site served before the walk's page code ran explains, on a walk that was at an address with a fragment, can't say it wasn't, or carried what the owner's session gave the page: neither leaves this node", made[0])))
             }
             Some(_) => {}
         }
