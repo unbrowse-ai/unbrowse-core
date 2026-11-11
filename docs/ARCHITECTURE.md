@@ -428,7 +428,7 @@ pie showData
 | Share | Who | Notes |
 |---|---|---|
 | 55% | the contributor whose entry served the call | up to half bought as UNB into its bond while the bond is short of its target; the rest vests 14 epochs, then `withdrawVested` |
-| 30% | the website, per domain | escrow; released by `Domains.releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`) or is bound to it by HTTP witnesses (`requestDomain`, R4.15; then only what accrued after the binding), then paid to it directly |
+| 30% | the website, per domain | escrow; released by `Domains.releaseEscrow` 14 epochs after the domain proves its wallet with DNSSEC (`claimEscrow`), then paid to it directly; a domain without DNSSEC can't be proven, and its share waits in escrow |
 | 5% | platform | sent at once |
 | 5% | the nodes the line names as servers | split equally; never the payer or its own agent keys; withheld and vested like the contributor's |
 | 5% | bought-and-burned | the remainder, so the five always sum to the fee; waits in the burn buffer until `burnBatch`, once an epoch, buys UNB through the pool and burns it |

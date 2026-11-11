@@ -188,10 +188,7 @@ for auto pricing (`paid_since` reads claims) that much later. Batching never wit
 | Unbond | `unbond(amount)` | 43,210 before §85; not re-measured | 0.0011 | the wallet's own UNB out of the bond | Owner (`unbond`), or the node by itself, once stake has cooled and been released |
 | Leave the network | `leave` | 128,267 median before §85; not re-measured | 0.0032 | nothing moves: the stake cools on its routes | Owner (R6.14). Its stake must be off its routes first; its entries leave the live set; listing again joins again |
 | Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone, on `Domains`); more for a longer one | 0.0143 | | Anyone, with the domain's DNSSEC proof (R4.14) |
-| Ask for a domain by HTTP | `Domains.requestDomain(domain, wallet)`, after approving `Domains` for USDC | 246,177 before §85 item 6; not re-measured | 0.0062 | `Domains.deposit` USDC (`domain.deposit`, OPEN; deploys pass 0 until it is set): back less `witnessFee` for each witness that answered once bound; burned (the burn buffer) less those fees if it fails | Anyone; the node's owner with `domain prove-http --send` (R4.15) |
-| Draw, commit, reveal, settle, free | `Domains.draw`, `commit`, `reveal`, `settle`, `release` | draw 581,922 before §85 item 6, not re-measured (the draw now reads a ticket by binary search); commit 142,200 (it takes the answer deposit); reveal 46,456; settle 209,421 (276,137 at most, with an overturn); release 32,882 (128,292 returning five deposits) (medians) | 0.0145; 0.0036; 0.0012; 0.0052; 0.0008 | a witness's answer deposit per answer, 10% of its pledge (`domain.stake`), its own counted stake, from its own UNB (approve `Domains`), never from its bond; 100 UNB paid per answer | The witness duty, every pass ([NETWORK.md](NETWORK.md)); anyone may draw and settle |
-| Re-check a binding | `Domains.recheck(domain)` | 216,829 before §85 item 6; not re-measured | 0.0054 | the largest answer deposit the first witnesses still hold, in UNB (`domain.recheck`, 1 times it), and five witness fees in USDC, what they don't take back | Anyone, until the binding seasons (90 epochs) |
-| Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (on `Domains`, through `Settlement.payEscrow`) | 0.0018 | the escrow, Settlement USDC, to the domain's wallet; an HTTP-bound wallet only what accrued after its binding | Anyone, 14 epochs after the proof or binding (`escrowWait`) |
+| Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (on `Domains`, through `Settlement.payEscrow`) | 0.0018 | the escrow, Settlement USDC, to the domain's wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
 
 There is no bond price to close (spec §85), so no write pays for quiet epochs: the price catch-up (`_accrue`) is gone.
 
@@ -231,7 +228,7 @@ the forge gas report on `test/lean/Bounties.t.sol` and `BountiesAttacks.t.sol`, 
 | Mint test tokens | `faucet(to, amount)` | 36,122–70,366 | | Only the token's owner: the devnet's deployer, or whoever deployed it on a live network (`chain::faucet`). Arc's USDC and mainnet's UNB have no faucet |
 
 Nobody can name another pool or bind a domain by hand: the pool is fixed at deployment, and a domain's wallet is proven
-with DNSSEC (`claimEscrow`) or bound by HTTP witnesses (`requestDomain`, above).
+with DNSSEC only (`claimEscrow`). A domain without DNSSEC can't be proven.
 
 ---
 
@@ -257,7 +254,7 @@ flowchart TB
     earn -->|the rest| vest["Vesting, 14 epochs"]
     vest -->|withdrawVested| wallet["Earner's wallet"]
     bond -->|"unstakeFrom, cool 30 epochs, release,<br/>then unbond"| wallet
-    escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof or an HTTP binding<br/>(an HTTP binding: only what accrued after it)"| site["The domain's proven wallet"]
+    escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
     burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
     buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
 ```
@@ -291,9 +288,9 @@ the sender. Each fee splits:
   spec §89). Pool earnings are not detail fees: they count in no payer
   record and toward no capacity.
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
-  a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`Domains.claimEscrow`, R4.14), or, with
-  no DNSSEC, by HTTP witnesses who find the same line at `https://<domain>/.well-known/unbrowse-escrow` (R4.15, below);
-  14 epochs later (`escrow.wait`) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
+  a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`Domains.claimEscrow`, R4.14),
+  the only way a domain is proven: a domain without DNSSEC can't be proven, and its share waits in escrow until it has
+  DNSSEC and a proof is submitted (`domain status` says so in its `note`). 14 epochs later (`escrow.wait`) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
   claimed (Settlement asks `Domains.payee`). Each host proves its own name. Until a domain proves, its escrow stays in
   the contract; nothing expires it (R4.16, OPEN).
 - **5% to the platform**, sent at once to the platform address (the deployer, on a node's own deploy).
@@ -368,21 +365,6 @@ is the one place the two meet. It is fixed at deployment, like everything else i
 can name another, so a real pool comes with a new deployment. Settlement never leaves a balance approved to the pool.
 
 ---
-
-**A domain proven by HTTP witnesses** (R4.15, `Domains.sol`, spec §85 item 6). The request deposit and the witness fee
-are USDC amounts the owner sets at deployment (`domain.deposit`, `domain.witness_fee`, OPEN; deploys pass 0 until then),
-since anyone may request and may hold no stake. A witness's answer deposit is 10% of its pledge, the own counted stake
-it enlisted with, and the draw weighs it by that pledge:
-
-| Who | Puts in | Gets back or loses |
-|---|---|---|
-| The requester (anyone, usually the site's owner) | the request deposit, USDC | bound: the deposit less one fee for each witness that answered; failed (fewer than 3 of 5 named the wallet): those fees paid, the rest burned (the burn buffer); too few witnesses to draw: all of it back; the seed block's hash gone before the first draw call: burned (a draw over several calls keeps the seed its first call read); a DNSSEC proof first: back less the fees |
-| Each of the 5 witnesses | an answer deposit per answer, 10% of its pledge, from its own UNB, held by `Domains`; its own stake must count to its pledge to be drawn and to commit, and is never touched | one fee in USDC per answer, whatever it said; an answer on the losing side of the round (3 of 5 the other way, a "no file" answer included) loses `domain.minority_loss` of its deposit, a witness that committed and never revealed loses the same, and one that never committed is paid nothing and taken off the list. Answer deposits come back at the settle, except those of the witnesses who named a bound wallet, which come back once the binding seasons (90 epochs, `release`) |
-| A challenger | the largest answer deposit the first witnesses still hold, in UNB, and five witness fees in USDC, any time before the binding seasons | overturned (3 of 5 fresh witnesses don't name the wallet): its UNB deposit back, plus 25% of the answer deposits the first witnesses lose; the other 75% is burned. Stands: the UNB deposit goes in equal parts to the first witnesses whose answer deposits are still held. Either way the fees its witnesses didn't take come back |
-| The bound wallet | nothing | the site shares claimed after its binding: those of the 14-epoch wait once it has passed with no re-check open (`releaseEscrow`), later ones as they are claimed. A re-check that overturns the binding later leaves what was paid paid; later shares follow the new result. Never the backlog, the escrow that accrued before its binding, which waits for a DNSSEC proof and is then released 14 epochs after it |
-
-Witnessing never touches a bond. An answer deposit is the witness's own UNB, held by `Domains` and slashed there; Settlement's
-`forfeit` stays the route stakes' alone, so only a fraud proof forfeits a bond (R6.17).
 
 ## 4. Sharing routes, and what a day of it costs
 
@@ -459,13 +441,12 @@ Arc's gas. Nobody is sent USDC to spend.
   its domain proofs, its bounties), at the addresses the network file names, once Settlement on the chain names the
   same ones and the deployment check has verified their code (`chain::network::named_by_file`, `conform::check`). An
   RPC's word alone never chooses one: a file that names a contract Settlement doesn't is refused whole, and a
-  contract the file doesn't name isn't used. It is for exactly what the one write pulls (a stake, a
-  bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
+  contract the file doesn't name isn't used. It is for exactly what the one write pulls (a stake or a
+  bounty post), an older unlimited one brought down to it, and whatever the write didn't
   pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
   Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
   needs it, and a take-back that doesn't read as nothing is kept as owed (`<chain>/allowance-resets.json`), said to the
-  owner, and taken back before any other approval is made. A
-  domain witness keeps one answer deposit allowed while it is on the list, and none off it.
+  owner, and taken back before any other approval is made.
 - **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
   never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more
   than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. The tip is paid to the chain whatever the block's
@@ -617,9 +598,6 @@ Arc's gas. Nobody is sent USDC to spend.
       a witness reads it spent, and a line goes as past its window only by a witnessed epoch; one only the one RPC
       calls past it is neither tried nor dropped, held within the store's bounds (which refuse new hand-overs, not old
       lines). Nothing.
-    - *A domain witness's rounds and answers* (`witness-<wallet>.json`): a round this wallet has a seat, an answer or a
-      request in is let go of, with its answer, only when a witness reads it done with nothing of its seat's deposit
-      held. Nothing.
     - *The court book* (`court.json`): a juror's vote (its salt) and a reporter's case leave the book only when
       witnessed reads of the epoch and the case give the same step; a reveal's receipt alone no longer drops the
       vote. Nothing.
@@ -639,9 +617,6 @@ Arc's gas. Nobody is sent USDC to spend.
       the next withdrawal), and a USDC send waits for a second RPC. A wrong number shown, never earnings forgotten.
     - *Gas counts and the tower's gas book* (`gas-spent.json`, `tower-gas.json`): a write's cost is given back only on
       an agreed proof, and the tower counts each claim at its signed most. Nothing.
-    - *A domain witness's answer deposit*: an allowance for it is set only where the commit that spends it may be
-      signed (`rpc::once_allowed`, before the approval, as for a stake or a bounty); with one RPC on a chain over the
-      network none is set and no commit goes, while reveals, settles and releases (which only give back) go on.
   - **Two RPCs that lie together.** Two RPCs run by one party, or both taken over, from the node's first look on, can
     show the node a chain of their own making. On it they can make a once-only write look landed (the node then sends
     nothing more for it: a delay, never a loss), or look reverted, and the node would sign it again while they hold the
@@ -671,7 +646,7 @@ Arc's gas. Nobody is sent USDC to spend.
 - **One signer a chain folder.** A node takes its chain's folder (`<chain>/node.lock`) for its whole life, and a second
   process on it is refused at start; `chain deploy` and the shell's `agent create` take it too, and leave signing to a
   running node. Every money file (the day's gas count, `sending.json`, receipts and owed lines, the paid-out sum, the
-  watchtower's store and allowance, the stake book, the bounty memory, the witness duty) is changed only under its own
+  watchtower's store and allowance, the stake book and the bounty memory) is changed only under its own
   lock across processes (`store::hold_money_file`), held from the read to the write; a lock that can't be had within
   ten seconds refuses the change.
 - **Settings.** Any change that lets the node spend more, sooner, or on another chain (`store::SPENDING`: every

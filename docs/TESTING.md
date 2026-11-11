@@ -130,8 +130,7 @@ No script loops over them. "Anvil" means `~/.foundry/bin/anvil` (`testchain.rs`)
 | `a_kept_route_that_writes_never_runs_while_the_chain_cant_be_read` | `app/src/share.rs` | Anvil and a relay it cuts | free |
 | `a_route_body_travels_between_nodes_and_runs_on_the_caller` | `app/src/share.rs` | Anvil and DNS for `localtest.me` | 8597 |
 | `a_watchtower_claims_what_a_stopped_payer_left_before_the_window_closes` | `app/src/watchtower.rs` | Anvil | 8593 |
-| `witnesses_bind_a_site_served_on_loopback_and_its_share_is_paid` | `app/src/witness.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test), and a site the test serves on loopback, which only a test build may fetch from (`witness::tests::ORIGIN`) | free |
-| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/witness.rs` | the same: a domain bound by five witness nodes on Anvil, its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
+| `the_node_honours_a_sites_policy_from_the_chain` | `app/src/sitepolicy.rs` | Anvil, with `UNBROWSE_DEVNET_FORK=none` (set by the test): a DNSSEC proof's result written into `Domains` (the devnet's verifier trusts the IANA root only), its owner's policy set on `Domains` and read by `sitepolicy.rs` | free |
 | `owner_key_writes_never_share_a_nonce` | `app/src/rpc.rs` | Anvil | free |
 | `background_pass_completes_after_chain_faults_stop` | `app/src/rpc.rs` | Anvil | free |
 | `boot_failures_heal_without_restart` | `app/src/rpc.rs` | Anvil and a relay | free |
@@ -173,7 +172,7 @@ forge test                                    # every suite: 542 tests (2 skippe
 forge test --match-path 'test/lean/*'         # the lean contracts the node uses
 forge test --match-contract SixDecimal        # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
-forge test --match-test http                  # the HTTP domain proofs (R4.15), in both decimals
+forge test --match-test escrow                # the DNSSEC domain proofs and escrow (R4.14), in both decimals
 forge test --match-path test/lean/DomainsInvariants.t.sol
 ```
 
@@ -193,7 +192,8 @@ forge test --match-path test/lean/DomainsInvariants.t.sol
 | `test/lean/V4UnbPool.t.sol` (`V4UnbPoolTest`, `V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) | 5, 13, 4 (the fork ones run with `UNBROWSE_ARC_MAINNET_RPC` and skip without it) |
 | `test/lean/Invariants.t.sol:SettlementInvariants` | 13 invariants |
 | `test/lean/Invariants.t.sol:SettlementInvariantsSixDecimals` | 13 invariants |
-| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 5 invariants |
+| `test/lean/DomainsInvariants.t.sol:DomainsInvariants` | 3 invariants |
+| `test/lean/Controllers.t.sol:ControllersTest` | 2 |
 | `test/lean/Bounties.t.sol:BountiesTest` | 47 |
 | `test/lean/BountiesAttacks.t.sol:BountiesAttacksTest` | 10 |
 | `test/lean/Bounties.t.sol:BountiesInvariants` | 2 invariants |
@@ -206,23 +206,16 @@ applies), every invariant with no reverts. `forge test` needs no network: no tes
 **The 6-decimal suites** inherit every test of the 18-decimal one and override `_usdcDecimals()` to return 6, as Arc's
 USDC counts as an ERC-20.
 
-**Domain proofs (R4.15).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_http_*` and
-`testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys`: three honest witnesses of five bind a domain and two
-don't; witnesses who named a wallet the site doesn't serve are overturned by a re-check and lose their answer deposits,
-their bonds untouched, even when the re-check comes after the 14-epoch wait (shares paid before it stay paid); a
-binding that seasons returns its deposits and may change hands after; a witness that unstaked, or hasn't its answer deposit
-at hand, can't answer; a DNSSEC proof overrides a binding during its escrow wait, after it and over a pending request; an HTTP binding never releases the
-backlog; an execute price and hosts wait for seasoning or DNSSEC; and the claimer can't pick its witnesses (the seed
-block is fixed by the request, the same five are drawn whoever draws and whenever, later enlisters are never drawn, and
-a hash that is gone burns the deposit). Since spec §85 item 6 they also check the stake-weighted draw: dust-stake
-wallets are almost never drawn, so a majority of witnesses costs a majority of pledged stake; each answer deposit is
-10% of its witness's pledge and a re-check deposits the largest one held; a witness that pledges again after a request,
-or that took itself off the witness list, is passed over; enlisting needs own counted stake to the pledge; and the request deposit and
-fees are USDC, a failed request's rest joining the burn buffer. `DomainsInvariants` checks that USDC is conserved with domain proofs in play,
-that witnessing never touches a bond, that `Domains` holds exactly the open rounds' deposits and the answer deposits
-still at stake, and that the backlog moves only on DNSSEC. In the node, `witness.rs` has
-`a_file_names_one_wallet_or_none`, `a_domain_is_keyed_as_the_chain_keys_it`, `a_witness_fetches_only_public_hosts_over_https`
-and the ignored Anvil test above. The site policy the node honours (R4.17) has `sitepolicy.rs`
+**Domain proofs (R4.14).** `LeanSettlementTest` (and its 6-decimal twin) carries `test_escrow_*`, `test_dnssec_*` and
+`test_domains_*`: a proven wallet is paid its escrow after the wait, and later shares directly; only a newer proof names
+another wallet; a record proves only its own domain's `_unbrowse` name and must name exactly one wallet; a proof its
+signatures don't cover is refused; a domain without DNSSEC can't be proven and its share waits in escrow
+(`test_escrow_aDomainWithoutDnssecCannotBeProvenAndItsShareWaits`); a DNSSEC owner sets an execute price and hosts at
+once, and a policy lists only exact lowercase hosts. `DomainsInvariants` checks that USDC is conserved with domain
+proofs in play, that each domain's escrow is what accrued less what was released, and that a release pays all of it
+and `Domains` itself holds no token. `ControllersTest` checks that agent keys joined both ways or in a chain have one
+controller, and that the free-failure cap counts by it. In the node, `domains.rs` has
+`an_unproven_domain_is_told_only_dnssec_proves_one` and `a_domain_has_one_canonical_form`. The site policy the node honours (R4.17) has `sitepolicy.rs`
 `a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
 and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the
 ignored Anvil test `the_node_honours_a_sites_policy_from_the_chain`.
