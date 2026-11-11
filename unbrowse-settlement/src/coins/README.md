@@ -235,7 +235,7 @@ Events: `Seeded`, `FeesCollected`, `FeesPaid`, `FeesHeld`, `PoolBought`, `PoolSo
 point, `beforeInitialize`, answering only the PoolManager and refusing every opener but graduation; its address carries
 that one permission bit.
 
-## What Settlement calls inside `_claim`
+## What a claim calls
 
 Built in stage B (`src/lean/LeanSettlement.sol`). A claimed line of price `p` splits 65 / 30 / 5: the route's
 `⌊0.65p⌋`, the site's `⌊0.30p⌋` (to its escrow, or to the wallet `Domains.payee` names), and the remainder, at least

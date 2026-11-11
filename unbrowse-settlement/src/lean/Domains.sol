@@ -43,8 +43,9 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              back of it is paid to the wallet. Every witness that reveals is paid `witnessFee` USDC from the round's
 ///              deposit.
 ///           4. `settle`: when `MAJORITY` reveals name the wallet, the domain is bound to it, its challenge window of
-///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails and the
-///              rest of the deposit burns (Settlement's burn buffer, R4.6). Answer deposits come back at the settle,
+///              `escrowWait` epochs opens, and the deposit comes back less the fees. Otherwise the request fails: the rest
+///              of the deposit burns (Settlement's burn buffer, R4.6) when `MAJORITY` reveals were against the wallet or
+///              the round expired, and comes back to the requester when its witnesses kept quiet. Answer deposits come back at the settle,
 ///              except those of the witnesses who named a bound wallet, which stay until the binding seasons. When
 ///              `MAJORITY` reveals are on one side (naming the round's wallet, or not: another wallet or no file
 ///              found), each reveal on the other side loses `minorityLossBps` of its answer deposit, burned, in a first
@@ -86,7 +87,8 @@ contract Domains is ReentrancyGuard {
     /// @notice A re-check's deposit, in UNB, as a multiple of the largest answer deposit the first witnesses still hold
     ///         (`domain.recheck`, R4.15 item 5): a challenger risks what it can win.
     uint256 public constant RECHECK = 1;
-    /// @notice The challenger's share of the stake an overturned binding's witnesses lose (`fraud.reporter_share`).
+    /// @notice The challenger's share of the answer deposits an overturned binding's witnesses lose (R4.15 item 5; the
+    ///         share is OPEN in the route-coin spec, and this is the value the retired fraud reporter's share had).
     uint256 public constant REPORTER_BPS = 2_500;
     /// @notice Blocks between a request and the first block whose hash seeds its draw (`domain.seed_delay`).
     uint64 public constant SEED_DELAY = 8;
@@ -1106,7 +1108,7 @@ contract Domains is ReentrancyGuard {
     }
 
     /// @dev A re-check's majority didn't name the bound wallet: the binding ends, if it is still this request's, and
-    ///      the first witnesses who named it lose their answer deposits (R4.15 step 5); their bonds are untouched. A
+    ///      the first witnesses who named it lose their answer deposits (R4.15 step 5); their locked pledges are not. A
     ///      quarter of what they lose goes to the challenger and the rest burns.
     function _overturn(uint256 id, IERC20 unb, Round storage r, Round storage first) private {
         Site storage st = _sites[r.domain];

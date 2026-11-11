@@ -385,7 +385,13 @@ contract ClaimsModelTest is LeanStack {
         for (uint256 i; i < n; ++i) {
             ls[i] = LeanSettlement.Line(lineNo[payer]++, entryId, 100, passed, h, 0);
             leaves[i] = keccak256(
-                bytes.concat(keccak256(abi.encode(ls[i].index, entryId, uint256(100), passed, keccak256(abi.encodePacked(h)), uint256(0))))
+                bytes.concat(
+                    keccak256(
+                        abi.encode(
+                            ls[i].index, entryId, uint256(100), passed, keccak256(abi.encodePacked(h)), uint256(0)
+                        )
+                    )
+                )
             );
         }
         LeanSettlement.Voucher memory v = LeanSettlement.Voucher(

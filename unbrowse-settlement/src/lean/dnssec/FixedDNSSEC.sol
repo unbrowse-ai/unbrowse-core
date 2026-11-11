@@ -25,7 +25,7 @@ contract FixedDNSSEC is DNSSECImpl {
     bytes9 private constant WALLET_KEY = "wallet=0x";
     uint256 private constant TXT_IN = 0x00100001; // a record's type, TXT (16), and class, IN (1)
 
-    /// @dev Settlement's own reasons for a record it can't read (the same selectors as `LeanSettlement`'s).
+    /// @dev Why a record can't be read: a domain not in its one written form, or a record that isn't the domain's.
     error BadDomain();
     error NotTheDomainsRecord();
     error NoWalletInRecord();

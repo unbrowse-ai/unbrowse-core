@@ -14,9 +14,7 @@ import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
 import {CoinGraduation} from "../../src/coins/CoinGraduation.sol";
 import {CoinInitGuardHook} from "../../src/coins/CoinInitGuardHook.sol";
-import {
-    ICoinFetch, ICoinStakes, ICoinBounties, ICoinGraduation, ICoinSettlement
-} from "../../src/coins/ICoins.sol";
+import {ICoinFetch, ICoinStakes, ICoinBounties, ICoinGraduation, ICoinSettlement} from "../../src/coins/ICoins.sol";
 
 // The tests' `domain.deposit` and `domain.witness_fee` (R4.15), in USDC's smallest unit. The papers leave both OPEN
 // (owner), so these are test fixtures, not protocol values: any deposit that covers five fees tests the rule.
@@ -123,14 +121,7 @@ abstract contract LeanStack is Test {
         coinStakes = new CoinStakes(coins, usdc, ICoinSettlement(settlementAt), fetchAt, t.defaultDelay);
         coinFetch = new CoinFetch(
             CoinFetch.Config(
-                ICoinSettlement(settlementAt),
-                coins,
-                coinStakes,
-                pool,
-                usdc,
-                COIN_FETCH_GAS,
-                t.driftBps,
-                t.window
+                ICoinSettlement(settlementAt), coins, coinStakes, pool, usdc, COIN_FETCH_GAS, t.driftBps, t.window
             )
         );
         coinBounties = new CoinBounties(

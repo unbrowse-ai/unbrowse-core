@@ -38,7 +38,13 @@ contract ClaimLegsTest is LeanClaims {
         uint64 n = vm.getNonce(address(this));
         address settlementAt = vm.computeCreateAddress(address(this), n + 2);
         dm = new Domains(
-            LeanSettlement(settlementAt), TestZone.anchors(), ESCROW_WAIT, EPOCH, DOMAIN_DEPOSIT, WITNESS_FEE, MINORITY_LOSS
+            LeanSettlement(settlementAt),
+            TestZone.anchors(),
+            ESCROW_WAIT,
+            EPOCH,
+            DOMAIN_DEPOSIT,
+            WITNESS_FEE,
+            MINORITY_LOSS
         );
         h = new HostileCoins(settlementAt, address(usdc), address(unb), address(pool));
         s = new LeanSettlement(
@@ -171,7 +177,9 @@ contract ClaimLegsTest is LeanClaims {
         // Each leg found at least its allowance less the call's own overhead on entry.
         assertGe(h.leastGas(0), s.COUNT_GAS() - 10_000, "the count got its gas");
         assertGe(h.leastGas(2), s.NOTE_GAS() - 10_000, "the note got its gas");
-        assertGe(h.leastGas(1), h.fetchGas() + h.fetchGas() / 32 + 300_000, "the route leg got the fetch's buy and more");
+        assertGe(
+            h.leastGas(1), h.fetchGas() + h.fetchGas() / 32 + 300_000, "the route leg got the fetch's buy and more"
+        );
     }
 
     /// @notice The gas a claim must be sent with: the floor of each leg in turn. Below it, `LowGas`; at it, every leg ran

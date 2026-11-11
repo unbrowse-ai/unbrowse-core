@@ -3,7 +3,6 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {IUnbPool} from "../src/lean/IUnbPool.sol";
 import {RouteCoins} from "../src/coins/RouteCoins.sol";
@@ -24,7 +23,7 @@ import {ICoinGraduation, ICoinSettlement, ICoinStakes, IRouteCoins} from "../src
 ///         an address nobody holds.
 abstract contract DeployCoins is Script {
     // ─────────────────────────────────────────────── `protocol/params.toml [route_coin]`, in base units
-    // UNB and every coin count in 18 decimals (checked against UNB before deploying), so `ether` is one whole unit.
+    // UNB and every coin count in 18 decimals (DeployLean deploys the devnet's 18-decimal UNB), so `ether` is one whole unit.
 
     /// route_coin.supply = 1_000_000_000 (count): coins in each entry's coin.
     uint256 internal constant ROUTE_COIN_SUPPLY = 1_000_000_000 ether;
@@ -77,7 +76,7 @@ abstract contract DeployCoins is Script {
     bytes32 internal constant ERC1967_ADMIN = 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
     bytes32 internal constant ERC1967_BEACON = 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
 
-    /// @notice What the deployment is built on: every address from the environment.
+    /// @notice What the coin contracts are built on: the addresses `DeployLean` deployed or predicted for them.
     struct Inputs {
         address unb;
         address usdc;
@@ -413,15 +412,6 @@ abstract contract DeployCoins is Script {
                 "); the set would not be wired to itself"
             )
         );
-    }
-
-    function _envAddress(string memory name, string memory what) internal view returns (address a) {
-        a = vm.envOr(name, address(0));
-        require(a != address(0), string.concat("DeployCoins: set ", name, " to ", what));
-    }
-
-    function _hasCode(address a, string memory name) internal view {
-        require(a.code.length != 0, string.concat("DeployCoins: ", name, " has no code on this chain"));
     }
 
     function _same(address have, address want, string memory what) internal pure {

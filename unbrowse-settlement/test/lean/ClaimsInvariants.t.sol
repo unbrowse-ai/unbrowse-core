@@ -58,7 +58,14 @@ contract ClaimsHandler is Test {
     mapping(address => uint256) internal _next;
     bytes internal _last; // the last claimed batch, for replays
 
-    constructor(LeanSettlement s_, RouteCoins coins_, CoinStakes stakes_, CoinFetch fetch_, address[3] memory listers_, bytes32[3] memory entries_) {
+    constructor(
+        LeanSettlement s_,
+        RouteCoins coins_,
+        CoinStakes stakes_,
+        CoinFetch fetch_,
+        address[3] memory listers_,
+        bytes32[3] memory entries_
+    ) {
         s = s_;
         usdc = USDC(address(s_.usdc()));
         unb = UNB(address(s_.unb()));
@@ -94,10 +101,14 @@ contract ClaimsHandler is Test {
         _send(payer, _signed(who, ls, leaves), ls);
     }
 
-    function _lineAt(address payer, uint256 i, uint256 failMask, uint256 entryMask, uint256 amountSeed, uint256 serverSeed)
-        internal
-        returns (LeanSettlement.Line memory l, bytes32 leaf)
-    {
+    function _lineAt(
+        address payer,
+        uint256 i,
+        uint256 failMask,
+        uint256 entryMask,
+        uint256 amountSeed,
+        uint256 serverSeed
+    ) internal returns (LeanSettlement.Line memory l, bytes32 leaf) {
         uint256 e = (entryMask >> (2 * i)) % 3;
         l.index = _next[payer]++;
         l.entryId = entries[e];
@@ -113,8 +124,9 @@ contract ClaimsHandler is Test {
     }
 
     function _leafOf(LeanSettlement.Line memory l) internal pure returns (bytes32) {
-        bytes32 inner =
-            keccak256(abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)), l.bounty));
+        bytes32 inner = keccak256(
+            abi.encode(l.index, l.entryId, l.amount, l.passed, keccak256(abi.encodePacked(l.holders)), l.bounty)
+        );
         return keccak256(bytes.concat(inner));
     }
 

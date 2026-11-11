@@ -32,8 +32,10 @@ interface IControllers {
 ///      the payer's controller (`LeanSettlement.controllerOf`). And past the `ρ·N` failures every payer has free, a
 ///      failure is free only while the window's free failed lines, by value, stay within `FAIL_VALUE_BPS` of the paid
 ///      lines' value: a payer that pads `n` with one-unit lines to its own entry at a zero fee buys nothing, and one
-///      that pays a wallet the chain can't link loses at least the platform's and the burn's 10% of what it pays, which
-///      is all `FAIL_VALUE_BPS` lets it fail free. The views (`failFree`, `chargeableFailures`) read the count rule
+///      that pays a wallet the chain can't link loses at least what of each line never comes back to it, which
+///      `FAIL_VALUE_BPS` bounds what it may fail free by (10%, set when that loss was the platform's and the burn's 5%
+///      each; under the 65 / 30 / 5 split the site's 30% and the burn's 5% leave the payer, so the bound is the owner's to
+///      confirm). The views (`failFree`, `chargeableFailures`) read the count rule
 ///      alone; the value rule only ever charges more.
 contract FailureCap {
     /// @notice ρ in basis points: the share of its lines a payer may fail for free (`refund.max_fail_rate`, R10.11).
@@ -47,8 +49,9 @@ contract FailureCap {
     ///         (Settlement's `CLAIM_WINDOW` + 1).
     uint64 public constant FAIL_OPEN = 2;
     /// @notice Past the `ρ·N` floor, the most of its paid lines' value a payer's free failed lines may come to over the
-    ///         window, in basis points (OPEN, owner-tunable; 10%, the least a payer loses paying an entry of its own
-    ///         through a wallet the chain can't link: the platform's 5% and the burn's 5%).
+    ///         window, in basis points (OPEN, owner-tunable; 10%, set as the least a payer then lost paying an entry of its
+    ///         own through a wallet the chain can't link, the platform's 5% and the burn's 5%; under the 65 / 30 / 5 split
+    ///         that loss is the site's and the burn's, and the value is the owner's to confirm).
     uint256 public constant FAIL_VALUE_BPS = 1_000;
 
     /// @notice One stream's (payer, agent, voucher epoch) failed lines: the most any of its claimed vouchers signed, and

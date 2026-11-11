@@ -133,7 +133,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
 
     /// @notice Why a swap through the pool wasn't made.
     enum NoSwap {
-        NoPool, // no pool is named
+        NoPool, // kept for the error's encoding: the constructor refuses a zero pool, so it no longer happens
         NoLiquidity, // the pool has nothing to sell, or the amount buys nothing
         PriceImpact, // the swap would move the pool more than MAX_IMPACT_BPS
         PoolFailed // the pool reverted, took other than the amount, or paid under its quote
