@@ -1418,7 +1418,68 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
         store::write_json(&path, &unbrowse_files::JAR, &jar)?;
     }
     withhold_secrets(&mut route, &trace.inputs)?;
+    route.page_made = page_made(&route.graph, trace, root);
     Ok(route)
+}
+
+/// For a route whose walked address (`root`) carried values only in its fragment, the constants its steps send that
+/// the walk shows no source for but the page's own code: by where each goes (`step N <place>`). None when the address
+/// carried nothing only in its fragment.
+///
+/// A fragment never reaches a server, so what the site served before the page's code could read it holds nothing of
+/// it: the page's own document (fetched for the address without its fragment) and what that document names by its
+/// own address (a script, a stylesheet), whose addresses the server wrote. A constant found whole there, or in the
+/// walked address outside its fragment, has a source the site couldn't have made from the fragment. Anything else may
+/// be the page's own work on what the fragment held (two of its values joined, one wrapped in base64 or a token), which
+/// no reading of encodings can rule out, so it is named here and the route isn't listed. Nothing an answer to the page's
+/// own calls says counts: the site could say back what it was sent. A header the page's script can't set (a `sec-`
+/// header, `referer`) and a header value the browser sent on its own navigation to the page are the browser's.
+fn page_made(graph: &unbrowse_learn::Graph, trace: &Trace, root: &str) -> Option<Vec<String>> {
+    let walked = url::Url::parse(root).ok()?;
+    let query: Vec<String> = walked.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    if !unbrowse_learn::trace::fragment_pairs(&walked).iter().any(|(k, v)| !query.contains(k) && !v.is_empty()) {
+        return None;
+    }
+    let mut bare = walked.clone();
+    bare.set_fragment(None);
+    let documents: Vec<&str> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.is_main_document() && e.url == bare)
+        .filter_map(|e| e.response_body.as_deref())
+        .collect();
+    let named = |e: &Exchange| {
+        let at = match e.url.query() {
+            Some(q) => format!("{}?{q}", e.url.path()),
+            None => e.url.path().to_string(),
+        };
+        e.method.eq_ignore_ascii_case("GET") && e.url.path().len() > 1 && documents.iter().any(|d| d.contains(&at) || d.contains(&at.replace('&', "&amp;")))
+    };
+    let served: Vec<&str> = documents
+        .iter()
+        .copied()
+        .chain(trace.exchanges.iter().filter(|e| !e.is_main_document() && named(e)).filter_map(|e| e.response_body.as_deref()))
+        .collect();
+    // What the browser itself sent when it navigated to the page, before any of the page's code ran.
+    let navigated: Vec<&(String, String)> = trace.exchanges.iter().filter(|e| e.is_main_document() && e.url == bare).flat_map(|e| e.request_headers.iter()).collect();
+    let address = bare.as_str();
+    let explained = |v: &str| unbrowse_learn::trace::carries_whole(address, v) || served.iter().any(|b| unbrowse_learn::trace::carries_whole(b, v));
+    // A header a page's script can't set (the Fetch standard's forbidden names) the browser writes, never the page.
+    let browsers_own = |loc: &unbrowse_learn::slots::Loc, v: &str| match loc {
+        unbrowse_learn::slots::Loc::Header(h) => unbrowse_learn::sandbox::forbidden_header(h) || navigated.iter().any(|(k, nv)| k.eq_ignore_ascii_case(h) && nv == v),
+        _ => false,
+    };
+    let mut made = Vec::new();
+    for (n, step) in graph.steps.iter().enumerate() {
+        for f in &step.fields {
+            if let unbrowse_learn::Class::Constant { value, .. } = &f.class {
+                if !matches!(f.loc, unbrowse_learn::slots::Loc::Cookie(_)) && !browsers_own(&f.loc, value) && !explained(value) {
+                    made.push(format!("step {} {}", n + 1, f.loc));
+                }
+            }
+        }
+    }
+    Some(made)
 }
 
 /// A secret input's walked value never rides with the route, wherever the walk put it: the page the route carries and
@@ -3925,6 +3986,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         fields: Vec::new(),
         judged: Default::default(),
         heard: Default::default(),
+        page_made: None,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -5030,6 +5092,48 @@ mod tests {
         }
     }
 
+    /// A value the page makes from what its address's fragment held (two of its values joined, one wrapped in base64)
+    /// and sends as a fixed field is never shared, however the learner keeps it: a constant the walk shows no source for
+    /// but the page's own code keeps the route unlisted, and a value it keeps unconfirmed goes out as the caller's to
+    /// fill. A constant the site's own document and the scripts it names hold (`mode`, `limit`) is the site's, and shares.
+    #[test]
+    fn a_value_the_page_made_from_its_fragment_is_never_shared() {
+        let learned = |fragment: &str, body: &str, twice: bool| {
+            let root = format!("https://app.shop.example.com/results#{fragment}");
+            let page = walked("GET", "https://app.shop.example.com/results", r#"<html><head><script src="/app.js"></script></head><body>results</body></html>"#, true);
+            let app = walked("GET", "https://app.shop.example.com/app.js", "fetch('/api/search', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: k, mode: 'search', limit: '20' }) });", false);
+            let mut api = walked("POST", "https://app.shop.example.com/api/search", r#"{"results":[{"name":"Lamps for reading"},{"name":"Desk lamps"}]}"#, false);
+            api.request_body = Some(body.to_string());
+            api.request_headers.push(("content-type".into(), "application/json".into()));
+            let mut exchanges = vec![page, app, api.clone()];
+            if twice {
+                exchanges.push(api);
+            }
+            let mut trace = Trace { exchanges, inputs: Vec::new() };
+            trace.inputs = walk_inputs(&root, &[], &trace.exchanges);
+            route_of(&trace, trace.exchanges.len() - 1, "search the shop", &root, true, &[], &[]).unwrap()
+        };
+        let never_shared = |route: &Route, value: &str| match crate::recipe::compile(route) {
+            Ok(r) => assert!(!serde_json::to_string(&r).unwrap().contains(value), "{value} rides in what is shared"),
+            Err(why) => assert!(why.contains("fragment"), "{why}"),
+        };
+        // Two of the fragment's values joined: a plain word the learner keeps as a constant.
+        let joined = learned("a=foo&b=bar", r#"{"key":"foobar","mode":"search","limit":"20"}"#, false);
+        assert_eq!(joined.page_made.as_deref().map(|m| m.iter().any(|w| w.contains("key"))), Some(true), "{:?}", joined.page_made);
+        never_shared(&joined, "foobar");
+        assert!(crate::recipe::compile(&joined).is_err_and(|why| why.contains("the page's own code")));
+        // One of them wrapped in base64, seen once and seen twice alike.
+        for twice in [false, true] {
+            let wrapped = learned("t=foobar", r#"{"key":"Zm9vYmFy","mode":"search","limit":"20"}"#, twice);
+            never_shared(&wrapped, "Zm9vYmFy");
+        }
+        // What the site's document and its script hold is the site's own: such a route shares, the caller filling q.
+        let search = learned("q=lamps", r#"{"key":"lamps","mode":"search","limit":"20"}"#, false);
+        assert_eq!(search.page_made.as_deref(), Some(&[][..]), "{:?}", search.page_made);
+        let recipe = crate::recipe::compile(&search).unwrap();
+        assert!(recipe.params.iter().any(|p| p.name == "q" && p.default.is_none()), "{:?}", recipe.params);
+    }
+
     /// What the walked address carried only in its fragment never leaves this node with a shared route, whatever the
     /// site answers and however short it is: a token the page posts and the site echoes back, a five-character code, and
     /// a search term all go out as inputs the caller fills, with no walked default and the value nowhere in the body.
@@ -5039,13 +5143,14 @@ mod tests {
     fn what_the_fragment_carried_never_leaves_with_a_shared_route() {
         let shared = |name: &str, value: &str, call: &str, body: &str, answer: &str| {
             let root = format!("https://app.shop.example.com/results#{name}={value}");
-            let page = walked("GET", "https://app.shop.example.com/results", "<html><body>results</body></html>", true);
+            let page = walked("GET", "https://app.shop.example.com/results", r#"<html><head><script src="/app.js"></script></head><body>results</body></html>"#, true);
+            let app = walked("GET", "https://app.shop.example.com/app.js", "const json = { 'content-type': 'application/json' }; fetch('/api/session'); fetch('/api/verify'); fetch('/api/search');", false);
             let mut api = walked("POST", call, answer, false);
             api.request_body = Some(body.to_string());
             api.request_headers.push(("content-type".into(), "application/json".into()));
-            let mut trace = Trace { exchanges: vec![page, api], inputs: Vec::new() };
+            let mut trace = Trace { exchanges: vec![page, app, api], inputs: Vec::new() };
             trace.inputs = walk_inputs(&root, &[], &trace.exchanges);
-            let mut route = route_of(&trace, 1, "search the shop", &root, true, &[], &[]).unwrap();
+            let mut route = route_of(&trace, 2, "search the shop", &root, true, &[], &[]).unwrap();
             // A default the page itself offers is one a shared route may carry; the fragment's is not, even then.
             for f in route.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
                 if let unbrowse_learn::Class::Input { name: n, optional, .. } = &mut f.class {
