@@ -1547,7 +1547,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_refund">>("bounty_refund", { id });
   }
 
-  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry. */
+  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release: it is never the poster's. Anyone may. */
   bountyRelease(id: number, entry: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_release">>("bounty_release", { id, entry });
   }

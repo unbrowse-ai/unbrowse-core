@@ -196,7 +196,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     uint256 public constant COUNT_GAS = 300_000;
     /// @notice The gas `CoinStakes.noteLine` gets for one line: about twice its most on cold storage, with two checks
     ///         and the deepest controller sets.
-    uint256 public constant NOTE_GAS = 500_000;
+    uint256 public constant NOTE_GAS = 1_400_000;
     /// @notice What the route leg needs beyond the fetch's own buy allowance: the transfer, paying earlier stake and
     ///         marking the coin's price, on cold storage, with margin.
     uint256 public constant ROUTE_OVERHEAD = 500_000;

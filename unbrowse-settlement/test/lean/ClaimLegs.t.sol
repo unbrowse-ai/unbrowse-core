@@ -292,4 +292,9 @@ contract ClaimLegsTest is LeanClaims {
         shown[0] = Listings.Shown(fresh, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
         return abi.encodeCall(Listings.show, (shown));
     }
+
+    /// `test/coins/audit3/NoteLineGas.t.sol` measures the dearest note against this number (audit round 3 L-1).
+    function test_note_gas_is_what_the_stakes_test_assumes() public view {
+        assertEq(s.NOTE_GAS(), 1_400_000);
+    }
 }

@@ -180,8 +180,12 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
                 if memory.released.contains(&k) || chain::entry_by_hash(chain_, entry).await.ok().flatten().map(|(c, _)| c) != Some(me) {
                     continue;
                 }
+                // A release refused now (the price isn't steady, or nothing fills at the limit) is tried again on a
+                // later pass, and so is one that left part of the share unfilled: only a share wholly spent is done.
                 if chain::bounty_release_by_use(chain_, keys, b.id, entry).await.is_ok() {
-                    edit(me, |m| m.released.insert(k.clone()))?;
+                    if !chain::bounty_share_left(chain_, b.id, entry).await.unwrap_or(true) {
+                        edit(me, |m| m.released.insert(k.clone()))?;
+                    }
                     done.released.push((b.id, entry));
                 }
             }

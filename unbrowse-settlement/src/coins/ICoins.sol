@@ -37,6 +37,10 @@ interface ICoinSettlement {
 
     /// @notice The current epoch, counted in blocks (R1.28). Stake earns from the epoch after it is staked.
     function epoch() external view returns (uint64);
+
+    /// @notice The fetch contract Settlement sends route shares to. The bounties read a coin's steady price from it
+    ///         (`ICoinFetch.steadyPrice`), so a release by use is held to the bound a fetch's buy is.
+    function fetch() external view returns (ICoinFetch);
 }
 
 /// @title Route coins: one coin per entry and its curve (`coin.per-entry`, `coin.launch`, `coin.curve`)
@@ -283,6 +287,10 @@ interface ICoinFetch {
     /// @notice Anyone records the coin's time-weighted price anchor, which the fetch's drift bound reads.
     function poke(address coin) external;
 
+    /// @notice Whether the coin's price now is within `MAX_DRIFT_BPS` of both its time-weighted mean over the window and
+    ///         its settled price (the end of the block two before this one). False for a coin with no mean yet.
+    function steadyPrice(address coin) external view returns (bool);
+
     /// @notice A credited contributor takes what `coin.split`'s fallback owes it (pull).
     function withdraw() external returns (uint256 usdc);
 
@@ -348,8 +356,9 @@ interface ICoinBounties {
     function settle(uint256 id) external;
 
     /// @notice `coin.bounty-by-use`: after `settle`, anyone releases `entryId`'s share of bounty `id`, in proportion to
-    ///         the USDC its counting lines paid while the bounty was open. Once per entry. What does not fill at the
-    ///         limit is the poster's.
+    ///         the USDC its counting lines paid while the bounty was open. It buys only at a steady price
+    ///         (`ICoinFetch.steadyPrice`), else reverts and is tried later. What a call does not fill at the limit stays
+    ///         the entry's, for a later call; a share is the poster's only when its entry can no longer take it.
     function releaseByUse(uint256 id, bytes32 entryId) external returns (uint256 coins);
 
     /// @notice The poster takes back what is its own: what a confirmation did not fill, and after settlement what

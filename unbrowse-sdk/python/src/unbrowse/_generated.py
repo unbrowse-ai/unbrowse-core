@@ -1759,7 +1759,7 @@ class OwnerCommands:
         return self.command("bounty_refund", {"id": id})
 
     def bounty_release(self, id: int, entry: str) -> BountyDone:
-        """Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry."""
+        """Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release: it is never the poster's. Anyone may."""
         return self.command("bounty_release", {"id": id, "entry": entry})
 
     def bounty_settle(self, id: int) -> BountyDone:

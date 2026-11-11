@@ -4,13 +4,21 @@ pragma solidity 0.8.28;
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IUnbPool} from "../../../src/lean/IUnbPool.sol";
-import {ICoinSettlement} from "../../../src/coins/ICoins.sol";
+import {ICoinSettlement, ICoinFetch} from "../../../src/coins/ICoins.sol";
+import {SteadyStub} from "./CoinsMocks.sol";
 
 /// @notice Settlement as the Quint model's chain has it: entries with a credited lister, a site (the entry's route), a
 ///         price and a live flag; every wallet its own controller (the model's attacker wallets are three identities
 ///         the chain cannot link: its F5 "stands", `coin.check` passes unlinked wallets); epochs of a model day
 ///         (1,440 minutes, 86,400 s) counted from the replay's start.
 contract QuintSettlement is ICoinSettlement {
+    /// The fetch the bounties read a steady price from: a stub that says steady, until a test names the real one.
+    ICoinFetch public fetch = ICoinFetch(address(new SteadyStub()));
+
+    function setFetch(ICoinFetch f) external {
+        fetch = f;
+    }
+
     struct Entry {
         address contributor;
         bytes32 site;

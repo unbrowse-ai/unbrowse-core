@@ -191,7 +191,7 @@ park, so a fetch never pays the snipe tax. Events: `LinePaid`, `BuyParked`, `Buy
 | `confirm(uint256 id, bytes32 entryId, uint256 deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed after the post (ordered within the second), buys at once (`coin.bounty-no-slicing`): launches the coin with the bounty as its untaxed first buy, or buys on the curve the most coins whose average is within the limit. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open. |
 | `onCountingLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT` | `coin.bounty-by-use`: counts the line's USDC per (site, entry) and per site while a bounty for the site is open, unless the payer is the contributor's own party (one function, `_countsForUse`) |
 | `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the lower of the pool's steady quote and its mean (`IUnbPoolMean`), never more than the bounty; the rest becomes the poster's. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) |
-| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, once per entry, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve); what doesn't fill is the poster's |
+| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor or can no longer launch (audit round 3) |
 | `refund(uint256 id) → amount` | the poster | takes back what is its own (settling first if due); never a share use earned |
 | `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | anyone | |
 
@@ -217,7 +217,7 @@ site paid or escrowed, burn buffered), and in this order:
    `ICoinFetch.onLine(bytes32 entryId, address payer, uint256 usdc)`, with `FETCH_GAS + FETCH_GAS/16 + 500,000`
    (2,093,750 at the deployed `FETCH_GAS`).
 3. For every line, free failures included: `ICoinStakes.noteLine(bytes32 entryId, address payer, address server,
-   uint64 epoch, bool passed, bool counting)`, with `NOTE_GAS` (500,000) and the voucher's epoch; the server is the
+   uint64 epoch, bool passed, bool counting)`, with `NOTE_GAS` (1,400,000, twice the dearest note measured: audit round 3 L-1) and the voucher's epoch; the server is the
    line's first holder, or the payer when it names none.
 
 Each call gets its whole allowance or the claim reverts `LowGas`; a call that fails within it is caught (`LegFailed`),
@@ -318,6 +318,10 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 13. **Only Settlement writes checks**, so a bounty's grant is checked by the approving call's own line (the poster;
     the lister if it served it), not by the bounty contract. A bounty's "since posting" orders lines and posts within a
     second (audit round 2 L-1), where the model compares minutes.
+15. **What a release by use doesn't fill at the bounty's limit stays the entry's**, to be filled by a later release,
+    and the release buys only at a steady price (audit round 3 H-1, H-2). The model fills what it can at the price of
+    the moment and gives the rest back to the poster, which let a poster push the price over its own limit and take
+    back the share use had earned. Replay: `D_SHARE_KEPT`.
 14. **A line its contributor's own party paid counts for nothing** (Settlement's counting rule, R6.38): it checks nobody,
     moves no flag, adds no bounty use and opens no credit window. The model's `payLines` counts a line whenever its
     server isn't its payer.
@@ -348,6 +352,7 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 | `RealStackInvariants.t.sol` | every contract real (stakes, fetch, bounties, curve) with a mock Settlement and UNB pool |
 | `QuintCoinsTraces.t.sol` | the Quint model's traces replayed step by step (`QuintCoinsReplay.sol`) |
 | `audit2/*.t.sol` | audit round 2's findings as regression tests, its mutant killers and its state machine |
+| `audit3/*.t.sol` | audit round 3's findings as regression tests: release by use under a push, over a limit and in a snipe window; the dearest `noteLine` against `NOTE_GAS` |
 
 The deploy module's checks are tested with the whole set in `test/lean/DeployLean.t.sol`. Claims through Settlement and
 the real coin set are tested in `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` and
@@ -368,7 +373,7 @@ the real coin set are tested in `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `Cl
 | L-4 `DeployCoins.deploy` skips the live gate | fixed: the module has no entry of its own; `deployCoins` is internal and reached only through `DeployLean.runFrom`, which is held to a devnet and validates the inputs first | `DeployLean.t.sol: test_theDeployScriptRunsOnADevnetOnly`, `test_inputs_that_cannot_carry_the_set_are_refused` |
 | L-5 a far deadline keeps a site counting | fixed on the cost side: a line costs the same however many bounties are open, for however long; any `uint64` deadline reads its use | `BountyFarDeadline.t.sol` |
 | I-1 a 416-gas window reverts out of gas instead of parking | fixed: the claim keeps `PARK_GAS` beyond EIP-150's share | `FetchGasReserve.t.sol: test_gas_window_between_lowgas_and_success` |
-| I-2 `noteLine` and `stakeFor` cost up to ~700k cold | open, as designed: bounded by `MAX_LOTS`, paid by the claimer, the payer's own lots | |
+| I-2 `noteLine` and `stakeFor` cost up to ~700k cold | bounded by `MAX_LOTS`; `NOTE_GAS` was below it and is raised (audit round 3 L-1) | `audit3/NoteLineGas.t.sol` |
 | I-3 the v4 manager's identity unverified | removed with graduation | |
 | I-4 a sold-out coin blocks the fetch and bounties | removed with graduation (no sold-out state) | |
 | I-5 the pool's price record steps 1% a second | removed with graduation (the curve's record weighs a push undone in its second at nothing) | `test_observe_ignores_a_push_undone_at_the_same_timestamp` |
@@ -378,3 +383,28 @@ the real coin set are tested in `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `Cl
 | Mutation survivors RC07, RC26, CB13, CG10, CG15 | removed with graduation | |
 | Stack audit residuals: a permanently failing graduation, the v4 storage reader | removed with graduation | |
 | Stack audit residual: quote gas against outside LPs' ticks | remains for UNB's pool (`V4UnbPool` walks ticks): a fetch that can't quote within `FETCH_GAS` parks | |
+
+## Audit round 3 (`AUDIT-reaudit-round3.md`)
+
+A re-audit of round 2's fixes and of Settlement's claim path, from a fresh context, on 11 November 2026. It found
+reentrancy, the gas each claim leg is given, USDC accounting across Settlement, the fetch and the stakes, the stake
+books, the curve's rounding, the bounty ledger and the controller sets sound. Round 2's H-1, H-2, M-1, L-1, I-1 and
+I-6 are closed. Its own findings were all in `releaseByUse`, which anyone may call at a moment of their choosing and
+which bought at the price of that moment, plus one gas constant.
+
+| Finding | Outcome | Regression test |
+|---|---|---|
+| H-1 a market bounty's release by use is sandwiched in one transaction (23% of the share on the tested case) | fixed: the release buys only at a steady price, the bound a fetch's buy is held to | `audit3/ReleaseByUseGuard.t.sol: test_a_release_inside_a_push_is_refused` |
+| H-2 a poster pushes the price over its own limit, the release fills nothing and the share returns to it | fixed twice over: a pushed price is refused, and a share that doesn't fill stays the entry's | `test_a_poster_cannot_push_over_its_limit_and_take_the_share`, `test_a_share_that_fills_nothing_stays_the_entrys`, `test_a_part_filled_share_is_filled_again_later` |
+| M-1 a release inside a fresh coin's snipe window burns half the share as tax | fixed: a coin younger than the window has no mean, so the release waits | `test_a_release_inside_the_snipe_window_is_refused` |
+| L-1 `NOTE_GAS` (500,000) below the dearest `noteLine` (686,966), so that line's checks were dropped | fixed: 1,400,000 | `audit3/NoteLineGas.t.sol`, `test/lean/ClaimLegs.t.sol: test_note_gas_is_what_the_stakes_test_assumes` |
+| Round 2 L-5, partly closed: a 1-wei bounty with a far deadline adds about 50,000 to 70,000 gas to every counting line on its site | open, accepted: the cost is bounded and is the claimer's | |
+| V-1 a UNB pool that can't fill reads as "too small", so a payer's buy is paid to the contributor in USDC | open, to be validated against the real pool's liquidity before mainnet | |
+| I-1 a line's server is the payer's word, so "served by another party" constrains nothing | open, accepted: no loss to anyone else was found | |
+| I-2 a claim's fetch and `sendHeld` can be sandwiched within the 1% drift | open, accepted: bounded by the drift | |
+| I-3 one copied line reverts a pending claim batch | open, accepted: it wastes the claimer's gas and moves no money | |
+
+Left stricter than the model: an unfilled by-use share no longer returns to the poster (departure 15). A poster whose
+limit sits under the coin's price for good never gets that share back; it stays reserved for the entry.
+
+This round was made by the same model family as rounds 1 and 2. A review by a second model family is still to come.

@@ -280,13 +280,16 @@ pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
     Ok(BountyDone { tx, id })
 }
 
-/// Releases `entry`'s share of settled bounty `id` by use (`CoinBounties.releaseByUse`): anyone may, once per entry.
+/// Releases `entry`'s share of settled bounty `id` by use (`CoinBounties.releaseByUse`): anyone may. It buys only at a
+/// steady price (within the drift of the coin's mean and of its settled price, as a fetch's buy), so a call refused for
+/// that is one to make again later; and what the bounty's limit doesn't fill stays the entry's for a later call
+/// (`bounty_share_left`).
 pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
     let bt = CoinBounties::new(bounties_of(&d)?, &p);
     let call = bt.releaseByUse(U256::from(id), entry);
-    call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now: {e}"))?;
+    call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release buys only at a steady price and within the bounty's limit, and is tried again later): {e}"))?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let tx = send!(call, "releasing a bounty by use");
     log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use bought its coin")));
@@ -304,6 +307,15 @@ pub async fn bounty_refund(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
     let tx = send!(call, "taking back a bounty");
     log("Took back a bounty", "bounty", Some(unb_f(back)), &tx, Some(format!("#{id}: what no confirmation filled and no use reserved")));
     Ok(BountyDone { tx, id })
+}
+
+/// Whether a later release can still fill some of `entry`'s share of bounty `id`: what its releases so far left unfilled
+/// at the bounty's limit (`CoinBounties.shareLeftOf`).
+pub async fn bounty_share_left(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let left = CoinBounties::new(bounties_of(&d)?, &p).shareLeftOf(U256::from(id), entry).call().await.map_err(|e| e.to_string())?;
+    Ok(!left.is_zero())
 }
 
 /// The entries of the bounty's site this node knows of that a use counted for while it was open, by the USDC

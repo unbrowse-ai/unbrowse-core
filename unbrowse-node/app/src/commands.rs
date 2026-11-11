@@ -1236,7 +1236,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_release",
-        description: "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry.",
+        description: "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release: it is never the poster's. Anyone may.",
         input: || args(json!({ "id": bounty_id(), "entry": s() }), &["id", "entry"]),
         returns: || r("BountyDone"),
         sdk_ts: "bountyRelease",

@@ -134,7 +134,7 @@ deposit (pending withdrawals included), each domain's escrow, the burn buffer, a
 | `CLAIM_WINDOW` | 1 epoch | a voucher for epoch `e` is claimable in epochs `e` and `e + 1` |
 | split (private) | 65 / 30, and the remainder | `⌊0.65·p⌋` to the route (`fees.contributor`), `⌊0.30·p⌋` to the site (`fees.website`), the rest to the burn (`fees.burn`); `fees.server` and `fees.platform` are zero (R4.1, `decide.one-part-to-stake`) |
 | `COUNT_GAS` | 300,000 | the gas `CoinBounties.onCountingLine` gets for one entry and payer |
-| `NOTE_GAS` | 500,000 | the gas `CoinStakes.noteLine` gets for one line |
+| `NOTE_GAS` | 1,400,000 | the gas `CoinStakes.noteLine` gets for one line: twice the dearest note measured (audit round 3 L-1) |
 | `ROUTE_OVERHEAD` | 500,000 | what the route leg gets beyond the fetch's own buy allowance |
 | `BATCH_GAS` (private) | 450,000 | the gas a `burnBatch` caller is repaid for, whatever it used |
 | `BATCH_MARGIN_BPS` (private) | 1,000 (10%) | the margin over that gas (`fees.batch_margin`, R4.6) |
@@ -776,7 +776,7 @@ and `FETCH_GAS` 1,500,000, numbers `params.toml` does not have. Immutables `SETT
 | `confirm(id, entryId, deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, launches the coin or buys on its curve at once within the limit; `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster |
 | `onCountingLine(entryId, payer, usdc)` | Settlement only | `coin.bounty-by-use`: counts the USDC per entry and site while a bounty for the site is open, unless the payer is the contributor's own party |
 | `settle(id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid, in UNB at the lower of the pool's steady quote and its mean, never more than the bounty. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) |
-| `releaseByUse(id, entryId)` | anyone, after `settle`, once per entry | the entry's share in proportion to its lines' USDC |
+| `releaseByUse(id, entryId)` | anyone, after `settle` | the entry's share in proportion to its lines' USDC, bought only at a steady price (`CoinFetch.steadyPrice`, else `Unsteady`); what the limit doesn't fill stays the entry's for a later call (`shareLeftOf`), never the poster's |
 | `refund(id)` | the poster | takes back what is its own |
 | `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | view | |
 

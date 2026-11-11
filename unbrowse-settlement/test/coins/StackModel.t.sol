@@ -291,15 +291,19 @@ contract StackModelTest is StackBase {
         assertEq(grant, 5); // listerGrant
     }
 
-    /// The model's pump: A1 buys b1 with 8,000, lifting the price above the limit, so the release fills nothing and the
-    /// share goes back to the poster; A1 sells back, and the round trip costs it 161, more than ten times the lister's
-    /// grant of 5 that it denied, as the model's test asks.
+    /// The model's pump: A1 buys b1 with 8,000, lifting the price above the limit, so the release fills nothing. In the
+    /// model the share goes back to the poster; here it stays the entry's and the release is tried again later (audit
+    /// round 3 H-2), so the pump denies the lister nothing. A1 sells back, and the round trip costs it 161, as the
+    /// model's test has it.
     function test_model_settle_pump_report_pumped() public {
         uint256 id = _pumpSetup();
         _buy(A1, b1, 8000);
         bounties.settle(id);
-        assertEq(bounties.releaseByUse(id, B1), 0);
-        assertEq(bounties.refundableOf(id), 3000); // pumpedUsed 0: the share went back to the poster
+        uint256 refundable = bounties.refundableOf(id);
+        vm.expectRevert(CoinBounties.NothingFills.selector);
+        bounties.releaseByUse(id, B1);
+        assertEq(bounties.refundableOf(id), refundable); // the share did not go back to the poster
+        assertFalse(bounties.releasedFor(id, B1));
         _sellAll(A1, b1);
         uint256 pumpCost = 8000 - unb.balanceOf(A1);
         assertEq(pumpCost, 161); // pumpCost

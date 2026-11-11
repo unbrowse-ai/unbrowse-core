@@ -92,6 +92,9 @@ abstract contract QuintCoinsReplay is Test {
     /// @dev README departure 11: a release by use counts no line from the entry contributor's own party; the model
     ///      counts every wallet's. The trace stops when that changes what is released.
     string internal constant D_OWN_USE = "release by use skips the contributor's own lines";
+    /// @dev README departure 14 (audit round 3 H-2): what a release by use doesn't fill at the bounty's limit stays the
+    ///      entry's, for a later release; the model gives it back to the poster. The trace stops when a share is kept.
+    string internal constant D_SHARE_KEPT = "release by use keeps what the limit didn't fill for the entry";
     /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
     ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
     ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
@@ -498,10 +501,21 @@ abstract contract QuintCoinsReplay is Test {
         address poster = _wallet(s.who);
         uint256 held = unb.balanceOf(address(bounties));
         bounties.settle(id);
+        uint256 kept;
         for (uint256 j = 2; j < s.args.length; ++j) {
-            try bounties.releaseByUse(id, _entryId(uint256(s.args[j]))) returns (uint256 coins) {
+            bytes32 e = _entryId(uint256(s.args[j]));
+            uint256 reserved = bounties.bountyOf(id).amount;
+            try bounties.releaseByUse(id, e) returns (uint256 coins) {
                 if (coins > 0) released[id] = true;
-            } catch {}
+                kept += bounties.shareLeftOf(id, e);
+            } catch (bytes memory reason) {
+                // A share that fills nothing at the limit stays reserved for its entry (audit round 3 H-2).
+                if (bytes4(reason) == CoinBounties.NothingFills.selector) kept += reserved;
+            }
+        }
+        if (kept > 0) {
+            _stop(i, D_SHARE_KEPT, string.concat(" (UNB kept for the entries: ", vm.toString(kept), ")"));
+            return;
         }
         _refund(id, poster);
         uint256 used = held - unb.balanceOf(address(bounties)) - _refunded;

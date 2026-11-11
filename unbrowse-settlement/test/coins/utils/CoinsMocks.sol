@@ -3,11 +3,32 @@ pragma solidity 0.8.28;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ICoinSettlement} from "../../../src/coins/ICoins.sol";
+import {ICoinSettlement, ICoinFetch} from "../../../src/coins/ICoins.sol";
 
 /// @notice Settlement as the coins read it: entries with a contributor, a site and a live flag, controllers and an
 ///         epoch (by block, or by timestamp once `setEpochSeconds` is called, as the Quint model counts days).
+
+/// A fetch that answers only the steady-price question the bounties ask (`ICoinFetch.steadyPrice`): steady until told not.
+contract SteadyStub {
+    bool public unsteady;
+
+    function set(bool unsteady_) external {
+        unsteady = unsteady_;
+    }
+
+    function steadyPrice(address) external view returns (bool) {
+        return !unsteady;
+    }
+}
+
 contract MockSettlement is ICoinSettlement {
+    /// The fetch the bounties read a steady price from: a stub that says steady, until a test names the real one.
+    ICoinFetch public fetch = ICoinFetch(address(new SteadyStub()));
+
+    function setFetch(ICoinFetch f) external {
+        fetch = f;
+    }
+
     struct E {
         address contributor;
         bool live;

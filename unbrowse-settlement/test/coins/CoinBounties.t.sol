@@ -397,8 +397,12 @@ contract CoinBountiesTest is StackBase {
         _pay(E, alice, lister, 1);
         _warpBy(TERM);
         bounties.settle(id);
-        assertEq(bounties.releaseByUse(id, E), 0);
-        assertEq(bounties.refundableOf(id), 1);
+        uint256 refundable = bounties.refundableOf(id);
+        vm.expectRevert(CoinBounties.NothingFills.selector);
+        bounties.releaseByUse(id, E);
+        // The dust stays the entry's: it is not released and not the poster's (audit round 3 H-2).
+        assertFalse(bounties.releasedFor(id, E));
+        assertEq(bounties.refundableOf(id), refundable);
     }
 
     // ─────────────────────────────────────────────────────────────── refund

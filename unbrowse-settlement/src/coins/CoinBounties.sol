@@ -54,6 +54,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     /// @dev The USDC of the entries already released by use, so the last share takes the rounding.
     mapping(uint256 id => uint256) private _releasedUsdc;
     mapping(uint256 id => mapping(bytes32 entryId => bool)) public releasedFor;
+    /// @notice What is left of an entry's share by use after its releases so far: the entry's, filled by a later
+    ///         release, never the poster's (audit round 3 H-2).
+    mapping(uint256 id => mapping(bytes32 entryId => uint256)) public shareLeftOf;
     /// @dev The latest deadline of any bounty posted for a site: lines are counted only until then.
     mapping(bytes32 site => uint64) public openUntil;
     /// @dev An entry's use, by the site its lines were counted for: a bounty reads only its own site's (audit round 2
@@ -193,28 +196,48 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc ICoinBounties
+    /// @dev Audit round 3 (H-1, H-2, M-1). Anyone may call this at any moment, so it buys only at a price nobody can
+    ///      set for the call: the coin's price must be steady as a fetch's buy needs it (`ICoinFetch.steadyPrice`: within
+    ///      the drift of the window's mean and of the settled price), else it reverts `Unsteady` and is tried later. A
+    ///      coin younger than a window has no mean, so no release runs inside its snipe window. A share that use earned
+    ///      is never the poster's while its entry can still take it: what a call doesn't fill stays the entry's
+    ///      (`shareLeftOf`) and a later call fills more, and a call that fills nothing reverts `NothingFills`.
     function releaseByUse(uint256 id, bytes32 entryId) external nonReentrant returns (uint256 coins) {
         Bounty storage b = _bounties[id];
         if (!b.settled) revert NotSettled();
-        if (releasedFor[id][entryId]) revert AlreadyReleased();
-        // The entry's use on this bounty's site: over the site's entries these add up to `useUsdc` exactly (both traces
-        // are written together), so the shares below never pass the reserve and no release can block another.
-        uint256 used = _useOf(_entryUse[b.site][entryId], id, b);
-        if (used == 0) revert NoUse();
-        releasedFor[id][entryId] = true;
-        // Shares follow the USDC each entry's lines paid; counted cumulatively, the last share takes the rounding, so
-        // the shares add up to exactly what was reserved.
-        uint256 before = _releasedUsdc[id];
-        _releasedUsdc[id] = before + used;
-        uint256 share = Math.mulDiv(b.reserved, before + used, b.useUsdc) - Math.mulDiv(b.reserved, before, b.useUsdc);
-        b.amount -= share;
-        (address contributor, bytes32 site, bool live) = _entry(entryId);
-        uint256 spent;
-        // An entry that left the site, lost its contributor, or can't launch any more gives its share to the poster.
-        if (site == b.site && contributor != address(0) && (live || COINS.coinOf(entryId) != address(0))) {
-            (spent, coins) = _buyFill(id, entryId, contributor, b.poster, share, b.limitPrice);
+        uint256 share;
+        if (releasedFor[id][entryId]) {
+            share = shareLeftOf[id][entryId];
+            if (share == 0) revert AlreadyReleased();
+        } else {
+            // The entry's use on this bounty's site: over the site's entries these add up to `useUsdc` exactly (both
+            // traces are written together), so the shares below never pass the reserve and no release can block another.
+            uint256 used = _useOf(_entryUse[b.site][entryId], id, b);
+            if (used == 0) revert NoUse();
+            releasedFor[id][entryId] = true;
+            // Shares follow the USDC each entry's lines paid; counted cumulatively, the last share takes the rounding,
+            // so the shares add up to exactly what was reserved.
+            uint256 before = _releasedUsdc[id];
+            _releasedUsdc[id] = before + used;
+            share = Math.mulDiv(b.reserved, before + used, b.useUsdc) - Math.mulDiv(b.reserved, before, b.useUsdc);
         }
-        _refundable[id] += share - spent;
+        (address contributor, bytes32 site, bool live) = _entry(entryId);
+        address coin = COINS.coinOf(entryId);
+        // An entry that left the site, lost its contributor, or can't launch any more gives its share to the poster.
+        if (site != b.site || contributor == address(0) || !(live || coin != address(0))) {
+            shareLeftOf[id][entryId] = 0;
+            b.amount -= share;
+            _refundable[id] += share;
+            return 0;
+        }
+        // A coin that exists is bought only at a steady price. One not launched yet has no price to push: the release
+        // launches it, untaxed, at the curve's opening price.
+        if (coin != address(0) && !SETTLEMENT.fetch().steadyPrice(coin)) revert Unsteady();
+        uint256 spent;
+        (spent, coins) = _buyFill(id, entryId, contributor, b.poster, share, b.limitPrice);
+        if (spent == 0) revert NothingFills();
+        shareLeftOf[id][entryId] = share - spent;
+        b.amount -= spent;
     }
 
     /// @inheritdoc ICoinBounties

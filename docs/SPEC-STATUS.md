@@ -5,11 +5,34 @@ chapter. That copy is the route-coin specification, synced from `protocol/spec/`
 (`papers/sync.py check`), and its Annex A is held to the code's own constants by `papers/params_check.py`. The concept
 pages ([`concepts/`](concepts/papers.md)) explain the ideas, and each ends with what is in the code today.
 
-This page was rewritten on 11 November 2026, when the route-coin contracts replaced the earlier economy (the five-way
-split, the entry bond, the route pool, the fraud court and the bounty stakes). The rule-by-rule tables that stood here
-were checked against the earlier specification and went with it; they are in this repository's history. The rules have
-not yet been re-checked one by one against the new text, so a row below says what is built and names where, and
-doesn't claim every numbered rule of its chapter.
+This page and its two parts were rewritten on 11 November 2026, when the route-coin contracts replaced the earlier
+economy (the five-way split, the entry bond, the route pool, the fraud court and the bounty stakes). The table below is
+the summary by chapter; the parts check every rule against the code path that does it.
+
+| Part | Covers |
+|---|---|
+| [Part 1](spec-status/part-1.md) | Chapters 0 to 5: conventions, accounts and identity, routes and listings, calling and claims, fees and escrow, ranking |
+| [Part 2](spec-status/part-2.md) | Chapters 6 to 11: route coins, serving, bounties, supply, the constitution, launch. Then Annex A's parameters and the counts |
+
+Of the 256 rules, 137 are built, 31 partly, 30 differ, 19 are not built, 35 are not this repository's to build
+(launch, governance, definitions) and 4 could not be settled from the code. Of Annex A's 101 parameters, 60 match a
+constant in the code, 6 differ and 35 have nothing in the code yet. The gaps that matter most:
+
+- **No daily fee cap for a wallet** (R6.12, R3.6): the spec's limit on what a new wallet earns in a day is not built.
+- **The claim window is one epoch, a hard cutoff** (R3.28, `CLAIM_WINDOW`), where the spec says a voucher should be
+  claimed within two.
+- **A listing's credit is final after 7 epochs, not 14** (R2.18, `CREDIT_FINAL_EPOCHS`), and its window opens only after
+  5 USDC of paid use by others.
+- **A line counts against the contributor's fee as read at the claim**, not the listed price (R4.33), and lines paid by
+  the contributor's own party count for nothing.
+- **A website's opt-out through `robots.txt` is not enforced** (R4.32, R2.12): the checker exists and nothing calls it.
+- **Bounties release by use once, after the deadline**, at a steady price, and what a limit doesn't fill stays the
+  entry's; the spec releases a slice per line and returns the rest to the sponsor (`coin.bounty-by-use`).
+- **Coins a bounty buys for a lister are staked but not checked** (`coin.bounty-launch`), so they earn only after the
+  lister's own counting call.
+- **No rewards reserve contract** (R9.14, R9.15): the root poster pays its own gas.
+- **The coin contracts time by `block.timestamp`**, where the spec counts in blocks (R0.7), and the snipe tax is burned
+  at once instead of joining the burn buffer.
 
 | Chapter | Status | Where |
 |---|---|---|

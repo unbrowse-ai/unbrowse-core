@@ -186,7 +186,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         if (unbOut == 0) revert Refused(_spotQuote(usdcIn) == 0 ? Why.TooSmall : Why.Unsteady);
         (uint256 quoted,,,) = COINS.quoteBuy(coin, unbOut);
         if (quoted == 0) revert Refused(Why.TooSmall);
-        if (!_steadyPrice(coin)) revert Refused(Why.Drift);
+        if (!steadyPrice(coin)) revert Refused(Why.Drift);
         coins = _buyAndStake(coin, payer, _swap(usdcIn, unbOut));
     }
 
@@ -194,7 +194,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
 
     /// @notice The coin's time-weighted price over at least `WINDOW` seconds and the price now, or (0, price) when it
     ///         has no reference a window old yet. A fetch buys only when the price is within `MAX_DRIFT_BPS` of it, and
-    ///         of the settled price (`_steadyPrice`). The record is the curve's (`IRouteCoins.observe`).
+    ///         of the settled price (`steadyPrice`). The record is the curve's (`IRouteCoins.observe`).
     function referenceOf(address coin) public view returns (uint256 mean, uint256 spot) {
         spot = COINS.priceOf(coin);
         uint256 nowT = block.timestamp;
@@ -268,7 +268,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     ///      the drift from where it stood before them, whatever the mean says; and a fast move either way waits until
     ///      the mean has caught up. A coin younger than a window, or one nobody marked a window ago while it traded, has
     ///      no mean and waits.
-    function _steadyPrice(address coin) private view returns (bool) {
+    function steadyPrice(address coin) public view returns (bool) {
         (uint256 mean, uint256 spot) = referenceOf(coin);
         return _within(spot, mean) && _within(spot, COINS.settledPriceOf(coin));
     }
