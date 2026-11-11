@@ -224,7 +224,11 @@ A route over the bounds isn't asked about either: more than 12 requests, more th
 80 characters, a body over 400 characters, or a question over 6000 characters.
 
 A stranger's route reaches only the exact origins its graph names (`client::origins_of`), on its own site: a request
-anywhere else is refused before it is sent. A cookie of the owner's jar is attached only where both hold: the request's
+anywhere else is refused before it is sent. The rule travels with the call's transport (`replay::Within`, held by the
+call as `client::Held`), so every request of the call, the start page, the page fetched for another value and every
+address a redirect leads one to are checked against it before anything is sent there (`Fetch::fetch_within`): a hop to
+an origin the graph doesn't name, or a redirect whose answer replaces the owner's session, ends the fetch there with
+nothing sent on and nothing of the other address's answer handed back. A cookie of the owner's jar is attached only where both hold: the request's
 origin is one the route names, and the cookie's own reach covers the host. A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
 a session value or is answered with a cookie) isn't asked about.

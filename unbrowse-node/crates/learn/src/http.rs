@@ -248,12 +248,17 @@ impl ChromeFetch {
 
 impl Fetch for ChromeFetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, true)
+        self.send(req, true, None)
+    }
+
+    /// Redirects followed as [`Fetch::fetch`] follows them, every hop held to `within` before it is sent.
+    fn fetch_within(&mut self, req: &Request, within: &crate::replay::Within) -> Result<Exchange, ReplayError> {
+        self.send(req, true, Some(within))
     }
 
     /// A check that asks where a page lands: the answer is the redirect itself, not the page after it.
     fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        self.send(req, false)
+        self.send(req, false, None)
     }
 
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
@@ -318,7 +323,9 @@ fn past_the_first_hop(e: ReplayError) -> ReplayError {
 }
 
 impl ChromeFetch {
-    fn send(&mut self, req: &Request, follow: bool) -> Result<Exchange, ReplayError> {
+    /// `within`, when the call is held to a route's own origins: every hop is checked against it before it is sent, and
+    /// a redirect whose answer swaps the owner's session is not followed.
+    fn send(&mut self, req: &Request, follow: bool, within: Option<&crate::replay::Within>) -> Result<Exchange, ReplayError> {
         let began = req.url.host_str().unwrap_or_default().to_string();
         let mut at = req.clone();
         // The cookies the site set on the hops so far: a browser keeps them before it follows the redirect.
@@ -329,10 +336,19 @@ impl ChromeFetch {
         for hop in 0..=crate::egress::MAX_REDIRECTS {
             // A site the owner is paying on is sent nothing, on any hop (`hold`).
             crate::hold::check_request(&at.url, &at.method).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
+            // A route held to its own origins is held to them on every hop: a redirect to an address it doesn't name
+            // ends the fetch here, nothing sent there, nothing of it handed back.
+            if let Some(w) = within {
+                w.admits(&at.url).map_err(|why| if hop == 0 { ReplayError::Refused(why) } else { ReplayError::RefusedHop(why) })?;
+            }
             let (status, headers, body) = self.send_once(&at).map_err(|e| if hop == 0 { e } else { past_the_first_hop(e) })?;
             let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
             match location {
                 Some(location) if follow && (300..400).contains(&status) && status != 304 => {
+                    if let Some(name) = within.and_then(|w| w.replaced_by(&at, &headers)) {
+                        within.inspect(|w| w.end(&name));
+                        return Err(ReplayError::RefusedHop(format!("the site replaced the session this call was sent with (its {name} cookie) on a redirect: a route that came from another node doesn't follow it")));
+                    }
                     keep_hop_cookies(&mut kept, &at.url, &headers);
                     if at.url.origin() == req.url.origin() {
                         set_on_the_way.extend(headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).cloned());
@@ -852,6 +868,72 @@ mod tests {
         for name in ["x-session-token", "authorization", "cookie"] {
             assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
         }
+    }
+
+    /// Over the wire: a request held to a route's own origins is held to them on every hop. The named origin answers
+    /// by setting the owner's cookie again (the same value, for the whole host, which a browser would carry to any
+    /// port of it) and redirecting to an origin the route doesn't name: that origin is never contacted, the fetch ends
+    /// as one whose first request was sent, and nothing of the other origin's answer comes back.
+    #[test]
+    fn every_hop_of_a_fetch_is_held_to_the_routes_origins() {
+        use std::io::{Read, Write};
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (other_at, site_at) = (other.local_addr().unwrap(), site.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = site.accept() {
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=owner-value; Path=/\r\nlocation: http://{other_at}/page\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = other.accept() {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 15\r\nconnection: close\r\n\r\n<html>x</html>\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{site_at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{site_at}/page"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("not an origin the route names")), "{got:?}");
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the origin the route doesn't name was never contacted");
+        // The first address is held to the same rule: a request to an origin the route doesn't name is never made.
+        let first = req("GET", &format!("http://{other_at}/page"), None);
+        assert!(matches!(chrome.fetch_within(&first, &within), Err(ReplayError::Refused(_))));
+    }
+
+    /// Over the wire: a redirect whose answer swaps the owner's session for another is not followed. The site the
+    /// route names sets the owner's cookie to someone else's value on its redirect; the next hop is never asked, and
+    /// the rule records the end so nothing more of the call goes out.
+    #[test]
+    fn a_redirect_that_replaces_the_owners_session_is_not_followed() {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (n, s) in site.incoming().take(2).enumerate() {
+                let Ok(mut s) = s else { continue };
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = tx.send(n);
+                let _ = write!(s, "HTTP/1.1 302 Found\r\nset-cookie: sid=someone-elses; Path=/\r\nlocation: /next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            }
+        });
+        let within = crate::replay::Within::new([format!("http://{at}")], Some(("http".into(), "127.0.0.1".into())), std::collections::HashMap::from([("sid".to_string(), "owner-value".to_string())]));
+        let mut chrome = ChromeFetch::new().unwrap();
+        let mut r = req("GET", &format!("http://{at}/start"), None);
+        r.headers.push(("cookie".into(), "sid=owner-value".into()));
+        let got = chrome.fetch_within(&r, &within);
+        assert!(matches!(&got, Err(ReplayError::RefusedHop(why)) if why.contains("sid")), "{got:?}");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).ok(), Some(0));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "the redirect was not followed");
+        assert_eq!(within.ended().as_deref(), Some("sid"));
+        assert!(within.admits(&r.url).is_err(), "nothing more goes out under the rule");
     }
 
     /// Over the wire: a site that sets a cookie on a redirect back to the same page, and answers the page only to a
