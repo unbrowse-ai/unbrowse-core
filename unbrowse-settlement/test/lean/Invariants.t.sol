@@ -825,6 +825,104 @@ contract SettlementHandler is Test {
         _nextBlock();
     }
 
+    // ── the fraud paths (R6.16, R6.31 to R6.34)
+
+    /// Proofs a conviction opened against a route's backers and not yet settled: their routes and numbers.
+    bytes32[] internal _proofRoutes;
+    uint32[] internal _proofKs;
+    uint256 public convictions;
+    uint256 public settledProofs;
+    /// Moves what the route stakes hold to burn into Settlement's burn buffer at once, as any later collect would.
+    address public flusher = makeAddr("inv-flusher");
+
+    function _flush() private {
+        vm.prank(flusher);
+        try s.collectPool(entries[0]) {} catch {}
+    }
+
+    /// The court convicts a wallet of fraud on one of the routes (`FraudCourt.reveal` lands here): its whole bond, its
+    /// claims still vesting and its held USDC are forfeited, and a proof freezes the route's backers that checked it. The
+    /// fraudster is a holder, the seeder or the verifier: the contributors keep their own paths (leaving, relisting),
+    /// and any wallet may be a backer.
+    function convict(uint256 who, uint256 route) external {
+        address w = _staker(3 + who % 4);
+        RouteStakes st = s.stakes();
+        uint256 i = route % 3;
+        // A bond large enough to open a proof against the route's backers (`MIN_BACKING_BOND`), when it can still stake.
+        (,,,, bool left) = s.bondOf(w);
+        if (!left) {
+            uint256 x = 1_000e18; // RouteStakes.MIN_BACKING_BOND
+            unb.faucet(w, x);
+            vm.prank(w);
+            st.stakeOn(entries[i], x);
+        }
+        uint64 e = s.epoch();
+        vm.prank(address(st.court()));
+        (uint32 k,) = st.convict(w, entries[i], ids[i], e, e + 7);
+        convictions += 1;
+        if (k != 0) {
+            _proofRoutes.push(entries[i]);
+            _proofKs.push(k);
+            for (uint256 j; j < 7; ++j) {
+                st.register(entries[i], _staker(j), k);
+            }
+        }
+        _flush();
+    }
+
+    /// The court decides an open proof, spared or not, and anyone settles every backer it froze (`unfreeze`).
+    function settleProof(uint256 which, bool spared) external {
+        uint256 n = _proofKs.length;
+        if (n == 0) return;
+        uint256 p = which % n;
+        bytes32 r = _proofRoutes[p];
+        uint32 k = _proofKs[p];
+        RouteStakes st = s.stakes();
+        // The court decides only once the proof's vote is over (`FraudCourt.close`): its freeze has ended.
+        (, uint64 until,,,,) = st.proofOf(r, k);
+        if (s.epoch() < until) vm.roll(uint256(until) * EPOCH);
+        vm.prank(address(st.court()));
+        st.decide(r, k, spared);
+        for (uint256 j; j < 7; ++j) {
+            (uint256 frozen,,) = st.frozenOf(r, k, _staker(j));
+            if (frozen != 0) st.unfreeze(r, k, _staker(j));
+        }
+        _proofRoutes[p] = _proofRoutes[n - 1];
+        _proofKs[p] = _proofKs[n - 1];
+        _proofRoutes.pop();
+        _proofKs.pop();
+        settledProofs += 1;
+        _flush();
+    }
+
+    /// Anyone takes a convicted wallet's void record out of a route's books.
+    function clearVoid(uint256 who, uint256 route) external {
+        RouteStakes st = s.stakes();
+        try st.clearVoid(entries[route % 3], _staker(who % 7)) {} catch {}
+        _flush();
+    }
+
+    /// The USDC the open proofs hold of what their frozen backers had earned: still Settlement's, owed to them or to
+    /// the burn as the proof is settled.
+    function frozenUsdc() public view returns (uint256 sum) {
+        RouteStakes st = s.stakes();
+        for (uint256 p; p < _proofKs.length; ++p) {
+            for (uint256 j; j < 7; ++j) {
+                (, uint256 u,) = st.frozenOf(_proofRoutes[p], _proofKs[p], _staker(j));
+                sum += u;
+            }
+        }
+    }
+
+    /// Stake `w` has frozen by the proofs still open.
+    function _frozen(address w) private view returns (uint256 sum) {
+        RouteStakes st = s.stakes();
+        for (uint256 p; p < _proofKs.length; ++p) {
+            (uint256 f,,) = st.frozenOf(_proofRoutes[p], _proofKs[p], w);
+            sum += f;
+        }
+    }
+
     // ─────────────────────────────────────────── what the contract owes
 
     /// Every wallet's own UNB Settlement holds: its own stake, and what cooled out of the bond.
@@ -845,6 +943,7 @@ contract SettlementHandler is Test {
         sum += vb;
         sum += _earnedAndEscrowed();
         sum += pooled();
+        sum += frozenUsdc();
     }
 
     /// The USDC the route pools hold for their stakers, rounding dust included.
@@ -883,7 +982,9 @@ contract SettlementHandler is Test {
                 (uint256 staked,,) = st.stakeOf(i < 3 ? entries[i] : keccak256("unbrowse/entry/inv-skill"), _staker(k));
                 sum += staked;
             }
-            if (sum + st.cooling(_staker(k)) != assigned || sum > f) return true;
+            // Stake a proof froze stays assigned until it is settled; a wallet convicted since lost it with its bond.
+            uint256 open_ = sum + st.cooling(_staker(k));
+            if (open_ > assigned || assigned > open_ + _frozen(_staker(k)) || assigned > f) return true;
         }
         return false;
     }
@@ -928,7 +1029,7 @@ contract SettlementInvariants is Test {
         usdc.transferOwnership(address(h));
         h.open();
         targetContract(address(h));
-        bytes4[] memory acts = new bytes4[](28);
+        bytes4[] memory acts = new bytes4[](31);
         acts[0] = h.deposit.selector;
         acts[1] = h.requestWithdraw.selector;
         acts[2] = h.withdraw.selector;
@@ -957,6 +1058,9 @@ contract SettlementInvariants is Test {
         acts[25] = h.earnAndCollect.selector;
         acts[26] = h.failBurst.selector;
         acts[27] = h.stakeHeld.selector;
+        acts[28] = h.convict.selector;
+        acts[29] = h.settleProof.selector;
+        acts[30] = h.clearVoid.selector;
         targetSelector(FuzzSelector(address(h), acts));
     }
 
@@ -1069,6 +1173,9 @@ contract SettlementInvariants is Test {
         assertGt(h.failedCharged(), 0, "failures charged past the cap");
         assertGt(h.freeUnpaid(), 0, "free failures paid nothing");
         assertGt(h.skillLines(), 0, "skill lines");
+        // And the fraud paths ran: wallets were convicted, and proofs against backers were decided and settled.
+        assertGt(h.convictions(), 0, "convictions");
+        assertGt(h.settledProofs(), 0, "proofs settled");
     }
 }
 
