@@ -533,41 +533,12 @@ class DoResultPages(_DoResultPagesRequired, total=False):
     next: str
 
 
-class DomainProof(TypedDict):
-    domain: str
-    wallet: str
-    url: str
-    file: str
-    served: Optional[str]
-    unreachable: Optional[str]
-    deposit_usdc: float
-    request: Optional[int]
-    tx: Optional[str]
-    next: str
-
-
-class DomainRound(TypedDict):
-    id: int
-    recheck: bool
-    state: Literal["waiting", "drawn", "done", "none"]
-    witnesses: List[str]
-    committed: int
-    revealed: int
-    named: int
-    commit_end: int
-    reveal_end: int
-
-
 class DomainStatus(TypedDict):
     domain: str
     wallet: Optional[str]
-    proven_by: Literal["dnssec", "http", "none"]
     release_at: Optional[int]
     escrow_usdc: float
-    backlog_usdc: float
-    checking: bool
-    seasoned: bool
-    round: Optional[DomainRound]
+    note: Optional[str]
 
 
 class Earning(TypedDict):
@@ -1387,7 +1358,6 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     gas_budget_usdc_per_day: float
     check_rpc: Optional[str]
     claim_gas_share: float
-    witness: bool
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
@@ -1445,7 +1415,6 @@ class _SettingsRequired(TypedDict):
     max_gas_price_gwei: float
     gas_budget_usdc_per_day: float
     claim_gas_share: float
-    witness: bool
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
@@ -1987,12 +1956,8 @@ class OwnerCommands:
         """Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction."""
         return self.command("deposit", {"amount": amount})
 
-    def domain_prove_http(self, domain: str, send: Optional[bool] = None) -> DomainProof:
-        """A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain."""
-        return self.command("domain_prove_http", _args({"domain": domain}, send=send))
-
     def domain_status(self, domain: str) -> DomainStatus:
-        """Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round."""
+        """The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so."""
         return self.command("domain_status", {"domain": domain})
 
     def download_browser(self) -> Browsers:
