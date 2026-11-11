@@ -55,7 +55,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     mapping(uint256 id => mapping(bytes32 entryId => bool)) public releasedFor;
     /// @dev The latest deadline of any bounty posted for a site: lines are counted only until then.
     mapping(bytes32 site => uint64) public openUntil;
-    mapping(bytes32 entryId => Checkpoints.Trace208) private _entryUse;
+    /// @dev An entry's use, by the site its lines were counted for: a bounty reads only its own site's (audit round 2
+    ///      H-1: keyed by entry alone, an entry of another site, or one that moved in, released use the site never had).
+    mapping(bytes32 site => mapping(bytes32 entryId => Checkpoints.Trace208)) private _entryUse;
     mapping(bytes32 site => Checkpoints.Trace208) private _siteUse;
     /// @notice When a wallet's latest counting line on an entry was claimed, while a bounty for its site was open.
     mapping(bytes32 entryId => mapping(address payer => uint64)) public lastCounted;
@@ -168,7 +170,8 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         lastCounted[entryId][payer] = uint64(block.timestamp);
         if (usdc == 0 || !_countsForUse(payer, contributor)) return;
         uint48 t = SafeCast.toUint48(block.timestamp);
-        _entryUse[entryId].push(t, SafeCast.toUint208(_entryUse[entryId].latest() + usdc));
+        Checkpoints.Trace208 storage entryUse = _entryUse[site][entryId];
+        entryUse.push(t, SafeCast.toUint208(entryUse.latest() + usdc));
         _siteUse[site].push(t, SafeCast.toUint208(_siteUse[site].latest() + usdc));
     }
 
@@ -182,7 +185,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         Bounty storage b = _bounties[id];
         if (!b.settled) revert NotSettled();
         if (releasedFor[id][entryId]) revert AlreadyReleased();
-        uint256 used = _useOf(_entryUse[entryId], b);
+        // The entry's use on this bounty's site: over the site's entries these add up to `useUsdc` exactly (both traces
+        // are written together), so the shares below never pass the reserve and no release can block another.
+        uint256 used = _useOf(_entryUse[b.site][entryId], b);
         if (used == 0) revert NoUse();
         releasedFor[id][entryId] = true;
         // Shares follow the USDC each entry's lines paid; counted cumulatively, the last share takes the rounding, so
@@ -228,9 +233,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return _bounties.length;
     }
 
-    /// @notice The USDC counting lines on `entryId` paid while bounty `id` was open, as its release by use reads them.
+    /// @notice The USDC counting lines on `entryId` paid while bounty `id` was open, counted for the bounty's site, as its
+    ///         release by use reads them.
     function useOf(uint256 id, bytes32 entryId) external view returns (uint256) {
-        return _useOf(_entryUse[entryId], _bounties[id]);
+        Bounty storage b = _bounties[id];
+        return _useOf(_entryUse[b.site][entryId], b);
     }
 
     // ─────────────────────────────────────────────────────────────── internals
