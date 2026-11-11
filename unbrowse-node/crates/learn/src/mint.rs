@@ -1703,6 +1703,26 @@ mod tests {
         assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
     }
 
+    /// A walk keeps a bounded amount of body text in all, whatever each body's own cap allows: data-sized answers are
+    /// kept whole until the walk's total is spent, the one that crosses it is cut there, and those after it are recorded
+    /// with no body. (The browser core's own walk, `session::KeptBodies`, tested here because the core is built as this
+    /// workspace's dependency.)
+    #[test]
+    fn a_walks_kept_bodies_have_a_bound_in_all() {
+        use agent_browser_core::session::{KeptBodies, WALK_BODIES_CAP};
+        assert_eq!(KeptBodies::default().left(), WALK_BODIES_CAP);
+        let mut kept = KeptBodies::within(5_000_000);
+        let data = serde_json::json!({ "mimeType": "application/json" });
+        let answer = format!("[{}0]", "1,".repeat(1_000_000));
+        let body = |line: &serde_json::Value| line["body"].as_str().unwrap_or_default().len();
+        assert_eq!(body(&kept.line("1", &data, &answer)), answer.len(), "a data answer under the walk's total is kept whole");
+        assert_eq!(body(&kept.line("2", &data, &answer)), answer.len());
+        assert_eq!(body(&kept.line("3", &data, &answer)), 5_000_000 - 2 * answer.len(), "the one that crosses it is cut there");
+        let after = kept.line("4", &data, &answer);
+        assert_eq!((body(&after), after["requestId"].as_str()), (0, Some("4")), "after it, the answer is recorded with no body");
+        assert_eq!(kept.left(), 0);
+    }
+
     /// A seeded cookie is set as the browser that earned it had it: kept from the page's script unless it is known
     /// not to be HttpOnly, so a session cookie a walk starts with is never handed to the page's script because its
     /// record is older than HttpOnly was kept.

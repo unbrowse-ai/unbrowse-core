@@ -1602,6 +1602,8 @@ async fn walk_tab(
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
+    let mut kept_bodies = KeptBodies::default();
     // The session each logged request came from: its body is read on that session, not the page's.
     let mut request_sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
@@ -1746,7 +1748,7 @@ async fn walk_tab(
                                 } else {
                                     String::new()
                                 };
-                                log.write(response_line(&log_id, &resp, &body));
+                                log.write(kept_bodies.line(&log_id, &resp, &body));
                             }
                         }
                         // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
@@ -1813,7 +1815,7 @@ async fn walk_tab(
     if let Some(log) = log.as_mut() {
         for (request_id, resp) in awaiting_body.drain() {
             let body = response_body(&client, &session_id, &request_id).await;
-            log.write(response_line(&request_id, &resp, &body));
+            log.write(kept_bodies.line(&request_id, &resp, &body));
         }
     }
 
@@ -2206,15 +2208,64 @@ fn is_data(mime: &str, body: &str) -> bool {
     })
 }
 
+/// The most body text one walk keeps in all, in bytes, whatever each body's own cap allows: a page that draws answer
+/// after answer of data-sized bodies would otherwise grow the capture (and the memory that reads it back) without end.
+/// The same total the browser's own HAR recording keeps.
+pub const WALK_BODIES_CAP: usize = 128 * 1024 * 1024;
+
+/// What is left of a walk's [`WALK_BODIES_CAP`]: each body is kept up to its own cap (by what it is) and to no more
+/// than what is left, so however many answers a page draws, one walk's capture holds a bounded amount of body text.
+/// Once it is spent, a body is recorded empty; the request and its answer's status and headers still are.
+pub struct KeptBodies {
+    left: usize,
+}
+
+impl Default for KeptBodies {
+    fn default() -> Self {
+        Self::within(WALK_BODIES_CAP)
+    }
+}
+
+impl KeptBodies {
+    /// A walk's allowance of `total` bytes of body text.
+    pub fn within(total: usize) -> Self {
+        Self { left: total }
+    }
+
+    /// The bytes of body text the walk may still keep.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The capture's line for an answer, its body kept within its own cap and what is left of the walk's.
+    pub fn line(&mut self, request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+        let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+        let cap = if mime.starts_with("text/html") {
+            PAGE_BODY_CAP
+        } else if is_data(mime, body) {
+            DATA_BODY_CAP
+        } else {
+            BODY_CAP
+        };
+        let mut kept = String::new();
+        for c in body.chars().take(cap) {
+            if kept.len() + c.len_utf8() > self.left {
+                break;
+            }
+            kept.push(c);
+        }
+        self.left -= kept.len();
+        answer_line(request_id, resp, kept)
+    }
+}
+
+/// An answer's line with no walk's total to keep to: a body kept up to its own cap.
+#[cfg(test)]
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
-    let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
-    let cap = if mime.starts_with("text/html") {
-        PAGE_BODY_CAP
-    } else if is_data(mime, body) {
-        DATA_BODY_CAP
-    } else {
-        BODY_CAP
-    };
+    KeptBodies::within(usize::MAX).line(request_id, resp, body)
+}
+
+fn answer_line(request_id: &str, resp: &serde_json::Value, body: String) -> serde_json::Value {
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
@@ -2223,7 +2274,7 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "status": resp.get("status").cloned().unwrap_or_default(),
         "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
         "headers": resp.get("headers").cloned().unwrap_or_default(),
-        "body": body.chars().take(cap).collect::<String>(),
+        "body": body,
     })
 }
 
