@@ -137,10 +137,16 @@ retry. A remembered peer that leaves, or doesn't answer when asked again, gives 
 Reads are also bounded in time, so peers can't make the node hammer its RPC. The registry's answer about an identity
 (found, or nobody there) is kept 10 s (`REGISTRY_FRESH`), so peers naming one identity again and again, by retries,
 several nodes or fresh keys, cost one read. Reads for identities with no fresh answer come in a burst of 32, then one a
-second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello; past that a hello is left
-unjudged and asked again, as above. A failed read is never kept as an answer. Peers naming a new identity number each
-time can still use that allowance up, which delays new identities being admitted. It doesn't cut the node off from the
-RPC it pays and claims through.
+second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello. A failed read is never kept
+as an answer. Within that ceiling each source has its own share: a burst of 4, then one every 4 s
+(`SOURCE_READ_BURST`, `SOURCE_READS_PER_SECOND`). A source is the address a peer's connection came from (an IPv6 one
+by its /64), or the peer itself when it is relayed. Keys are free and addresses are not, so a machine minting peers
+counts once. One source holds at most 16 places in the queue (`SOURCE_WAITING`). The places and the reads go round the
+sources with a hello waiting: the next hello judged is the one whose source was served longest ago, so a hello that has
+to wait for a read keeps its place rather than being refused. One peer, or one machine, naming a fresh identity on
+every hello spends a quarter of the steady rate at most, and a hello from anywhere else is judged within about a second.
+Many machines churning at once share the reads with it in turn, so its wait grows with the number of machines, not with
+how fast they churn. None of this cuts the node off from the RPC it pays and claims through.
 
 What remains, accepted: peer keys cost nothing and the node sets no limit on connections, so an attacker can keep every
 read, every waiting place and every next-in-line place filled with its own peers. A new honest peer refused while all
@@ -302,6 +308,7 @@ listings and 256 KiB (`fit`), so an answer is never refused whole by its asker.
 | Time to make an answer | 10 s (`SERVE_TIMEOUT`). Past it the slot is given back and the asker hears nothing, rather than an empty answer that would count this node as a source with nothing |
 | Asker's wait | 15 s (`Net::fetch`, `Net::listings_from`) |
 | Own listings, as read from the chain | kept 60 s (`OWN_LISTINGS_FOR`). A stale copy answers at once while one background read refreshes it; only the first read ever waits. Listing or delisting clears it (`peers::listings_changed`) |
+| Others' listings a lookup checks against the chain | at most 128 a lookup and 64 kept, counted only over listings that pass every check needing no chain, taken in turn by provider (`listing::checked_found`). Each check's result, kept or refused, stands 30 s by the listing exactly as signed and proved (`CHECK_FRESH`), so searching again reads the chain once. New checks share one node-wide bound: 8 at once, a burst of 256, then 4 a second (`CHECKS_AT_ONCE`, `CHECK_BURST`, `CHECKS_PER_SECOND`); past it a listing is left out of that lookup, never kept unchecked. Paying for a use checks afresh |
 
 Any connected peer may ask, admitted or not, which is why the chain is read at most once a minute however many ask.
 
