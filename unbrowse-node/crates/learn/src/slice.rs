@@ -74,6 +74,26 @@ impl Slice {
     }
 }
 
+/// Where a stack frame sits in its script, as the offset a slice starts from. The browser counts a frame by line and
+/// column, both from zero, and the column in UTF-16 units; a script is sliced by bytes. A minified bundle is one
+/// line a megabyte long, so the column does the work. None when the script has no such place: the frame is of
+/// another version of the script than the one the walk kept.
+pub fn offset_at(body: &str, line: u32, column: u32) -> Option<usize> {
+    let mut start = 0;
+    for _ in 0..line {
+        start += body[start..].find('\n')? + 1;
+    }
+    let text = body[start..].split('\n').next().unwrap_or_default();
+    let mut units = 0u32;
+    for (at, c) in text.char_indices() {
+        if units >= column {
+            return Some(start + at);
+        }
+        units += c.len_utf16() as u32;
+    }
+    (units == column).then_some(start + text.len())
+}
+
 /// The code the write site at `producer` needs, followed from the names it uses.
 pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
     if let Some(slice) = parsed(scripts, producer) {
@@ -140,6 +160,7 @@ fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
             "scripts": scripts.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect::<Vec<_>>(),
             "script": producer.script,
             "at": producer.at,
+            "frame": producer.frame,
         });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
         let out = std::process::Command::new(&runtime)
@@ -572,7 +593,55 @@ mod tests {
     use super::*;
 
     fn producer(url: &str, at: usize) -> Producer {
-        Producer { script: url.into(), at }
+        Producer { script: url.into(), at, frame: false }
+    }
+
+    /// A frame is a line and a column, counted the browser's way: from zero, and a character outside the basic plane
+    /// as two. The offset is the byte a slice starts from. A frame past the end of its line is of another script.
+    #[test]
+    fn a_stack_frame_is_found_in_its_script_by_line_and_column() {
+        let body = "var a=1;\nvar s=\"caf\u{e9} \u{1F600}\";function send(){return fetch(u)}\nvar z=2;";
+        let at = offset_at(body, 1, 16).expect("a place on the second line");
+        assert!(body[at..].starts_with("function send"), "{:?}", &body[at..]);
+        assert_eq!(offset_at(body, 0, 0), Some(0));
+        assert!(body[offset_at(body, 2, 4).unwrap()..].starts_with("z=2"));
+        assert_eq!(offset_at(body, 2, 400), None, "no such column");
+        assert_eq!(offset_at(body, 9, 0), None, "no such line");
+    }
+
+    /// A module is parsed as a module: `import` and `export` are errors in a classic script, and a module read as one
+    /// fell to the text scanner. Read by the parser, the write site's own function is the slice's first piece and the
+    /// call it is made with is known.
+    #[test]
+    fn a_module_is_parsed_as_a_module() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let module = r#"import { md5 } from "./hash.js";
+export function tracker(n) { for (let i = 0; i < n; i++) { ping(i); } }
+export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.salt); };
+"#;
+        let hash = r#"export function md5(s) { return String(s.length); }"#;
+        let scripts = vec![("https://cdn.example/app.mjs", module), ("https://cdn.example/hash.js", hash)];
+        let slice = parsed(&scripts, &producer("https://cdn.example/app.mjs", module.find("x-sig").unwrap())).expect("the parser reads a module");
+        assert!(slice.pieces[0].src.starts_with("(req, ctx) =>"), "the write site's own function: {}", slice.pieces[0].src);
+        assert_eq!(slice.call.as_ref().map(|c| (c.request.as_str(), c.params.len())), Some(("req", 2)));
+        assert!(slice.text().contains("function md5"), "the hash it calls, from the other module: {}", slice.text());
+    }
+
+    /// A slice that starts at a frame of the stack is the function that frame is in, and what it reaches: the key is
+    /// spelled nowhere, so there is no write site to find, and the nearest write of some other key is not it.
+    #[test]
+    fn a_slice_from_a_stack_frame_is_the_function_that_sent_the_call() {
+        let app = r#"var names=["x","-s","ig"];function other(o){o.headers.accept="json"}function send(req){req.headers[names.join("")]=seal(req.body);return fetch(req.url,req)}"#;
+        let seal = r#"function seal(body){return "v1:"+body.length}"#;
+        let scripts = vec![("https://cdn.example/app.js", app), ("https://cdn.example/seal.js", seal)];
+        let at = offset_at(app, 0, app.find("return fetch").unwrap() as u32 + 7).expect("the frame's place");
+        let slice = of(&scripts, &Producer { script: "https://cdn.example/app.js".into(), at, frame: true });
+        let first = &slice.pieces[0].src;
+        assert!(first.starts_with("function send"), "{first}");
+        assert!(!first.contains("accept"), "not the write of another key nearby: {first}");
+        assert!(slice.text().contains("function seal"), "what the sender reaches: {}", slice.text());
     }
 
     /// The slice starts at the write site and follows the names it uses to their definitions, in this script or
@@ -628,7 +697,7 @@ mod tests {
         let site = r#"var i=function(t,e){var r=md5(t.body);t.headers["x-sig"]="sig-"+r}"#;
         let hash = r#"function md5(s){var h=0;for(var i=0;i<s.length;i++){h=(h*31+s.charCodeAt(i))|0}return h}"#;
         let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/hash.js", hash)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap(), frame: false };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
         let ctx = serde_json::json!({ "body": "ab", "url": "https://shop.example/api" });
         let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
@@ -646,14 +715,14 @@ mod tests {
         }
         let swapped = r#"var i=function(e,t){t.headers["x-sig"]="s"+t.body}"#;
         let scripts = vec![("https://cdn.example/app.js", swapped)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: swapped.find("x-sig").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: swapped.find("x-sig").unwrap(), frame: false };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
         let value = crate::sandbox::run_program(&program, &serde_json::json!({ "body": "ab" }), &serde_json::Value::Null, &Default::default()).expect("it runs");
         assert_eq!(value, "sab");
 
         let on_this = r#"var i=function(){var t=this;t.headers["x-sig"]="s"+t.body}"#;
         let scripts = vec![("https://cdn.example/app.js", on_this)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: on_this.find("x-sig").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: on_this.find("x-sig").unwrap(), frame: false };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
         let value = crate::sandbox::run_program(&program, &serde_json::json!({ "body": "ab" }), &serde_json::Value::Null, &Default::default()).expect("it runs");
         assert_eq!(value, "sab");
@@ -670,7 +739,7 @@ mod tests {
         let site = r#"var i=function(t,e){t.headers["x-sig"]=window.c_sign(t.body)}"#;
         let module = r#"function cSign(s){return "E"+s}"#;
         let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap(), frame: false };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
         let ctx = serde_json::json!({ "body": "ab" });
         let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
@@ -688,7 +757,7 @@ mod tests {
         let site = r#"var i=function(t,e){t.headers["x-sig"]=window.c_sign.toString(t.body)}"#;
         let module = r#"!function(){window.c_sign={toString:function(s){return "E"+s}}}()"#;
         let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("x-sig").unwrap(), frame: false };
         let program = assemble(&scripts, &producer, "x-sig").expect("a program");
         let ctx = serde_json::json!({ "body": "ab" });
         let value = crate::sandbox::run_program(&program, &ctx, &serde_json::Value::Null, &Default::default()).expect("it runs");
