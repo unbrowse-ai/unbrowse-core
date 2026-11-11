@@ -396,6 +396,12 @@ pub struct Route {
     /// default (`recipe::compile_with`), whatever the site said back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given: Vec<String>,
+    /// The owner's own browsing session gave the page at least one of the route's inputs (typed, selected, clicked),
+    /// as opposed to a value a caller named for a walk through the API, which is the caller's own word. Such a route is
+    /// listed only as one whose walk had a fragment is (`page_made`): what the page made from the owner's value (a code
+    /// wrapped in base64, sent under another name) can't be found by its text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_gave: bool,
     pub graph: Graph,
 }
 
@@ -633,6 +639,7 @@ impl Route {
             page_made: None,
             walk_without_fragment: false,
             given: Vec::new(),
+            session_gave: false,
             graph,
         })
     }

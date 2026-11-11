@@ -931,7 +931,8 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // A walk only loads the page: every call in it the page sent by itself.
     let history = history_of(&guard, walk, &w.url);
     let mut route = route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())?;
-    // The values the owner named for the walk are theirs: a shared route carries none of them.
+    // The values a caller named for the walk through the API: a shared route carries none of them as a default, but they
+    // are the caller's own word, not what the owner's browsing gave a page, so `session_gave` stays false.
     route.given = extra.iter().map(|(name, _)| name.trim().to_string()).filter(|n| !n.is_empty()).collect();
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
@@ -4092,6 +4093,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         page_made: None,
         walk_without_fragment: false,
         given: Vec::new(),
+        session_gave: false,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -4361,6 +4363,8 @@ fn learn_from_session(
     let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &session.probes, &[], None)?;
     // What the owner's session gave the page (typed, selected, or chosen by a click): a shared route carries none of it.
     route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
+    // The owner's own session gave them, not a caller's word: the route is held to the fragment guard's sources.
+    route.session_gave = !route.given.is_empty();
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }
@@ -5199,6 +5203,46 @@ mod tests {
                 Err(e) => println!("{since}..{until}: err {e}"),
             }
         }
+    }
+
+    /// A route an input of which the owner's own browsing session gave is held to the fragment guard's sources, whatever
+    /// its walk's addresses say: a code the owner typed that the page wraps in base64 and sends under another name can't
+    /// be found by its text, so the route isn't listed. A route whose input a caller named for the walk (their own
+    /// word) and whose constants the document explains still lists.
+    #[test]
+    fn a_route_carrying_what_the_owners_session_gave_is_held_to_the_guard() {
+        let start = "https://bank.example.com/start";
+        let learned = |body: &str| {
+            let page = walked("GET", start, r#"<html><head><script src="/app.js"></script></head><body>sign in</body></html>"#, true);
+            let mut app = walked("GET", "https://bank.example.com/app.js", "fetch('/api/exchange', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ v: btoa(code), q: q, mode: 'search' }) }).then((r) => r.results.map((x) => x.name));", false);
+            app.resource_type = Some("Script".into());
+            let mut call = walked("POST", "https://bank.example.com/api/exchange", r#"{"results":[{"name":"Lamps for reading"},{"name":"Desk lamps"}]}"#, false);
+            call.request_body = Some(body.into());
+            call.request_headers.push(("content-type".into(), "application/json".into()));
+            let trace = Trace { exchanges: vec![page, app, call], inputs: Vec::new() };
+            let mut route = route_of(&trace, 2, "exchange the code", start, true, &[], &[], Some(&[start.to_string()])).unwrap();
+            // However the learner kept the page's wrap of the owner's code, it is a constant here.
+            for f in route.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if f.loc == unbrowse_learn::slots::Loc::Json("/v".into()) {
+                    let value = match &f.class {
+                        unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } => value.clone(),
+                        _ => "QUJDMTIz".into(),
+                    };
+                    f.class = unbrowse_learn::Class::Constant { value, origin: None };
+                }
+            }
+            route.page_made = page_made(&route.graph, &trace, start);
+            route
+        };
+        let mut typed = learned(r#"{"v":"QUJDMTIz","mode":"search"}"#);
+        assert!(typed.walk_without_fragment, "the walk itself says nothing of a fragment");
+        typed.given = vec!["code".into()];
+        typed.session_gave = true;
+        assert!(crate::recipe::compile(&typed).is_err_and(|why| why.contains("body /v") && why.contains("owner's session")), "{:?}", crate::recipe::compile(&typed).err());
+        // A search term a caller named for the walk: their own word, and the document explains every constant.
+        let mut named = learned(r#"{"q":"lamps","mode":"search"}"#);
+        named.given = vec!["q".into()];
+        assert!(crate::recipe::compile(&named).is_ok(), "{:?}", crate::recipe::compile(&named).err());
     }
 
     /// The fragment guard is the walk's, not one address's: a walk that went on to an address with a fragment (a callback

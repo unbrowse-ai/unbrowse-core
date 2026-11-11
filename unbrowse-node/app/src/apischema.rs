@@ -299,6 +299,7 @@ pub fn types() -> Map<String, Value> {
                     "page_made": or_null(list(s())),
                     "walk_without_fragment": yes(),
                     "given": list(s()),
+                    "session_gave": yes(),
                     "graph": { "type": "object" } }),
                 &["id", "site", "what", "method", "path", "root", "inputs", "steps", "browser_assisted", "write", "provisional", "learned_at", "stats",
                     "listing", "yours", "graph"],

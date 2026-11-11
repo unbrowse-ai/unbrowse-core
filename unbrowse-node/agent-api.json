@@ -2505,6 +2505,9 @@
             "type": "string"
           }
         },
+        "session_gave": {
+          "type": "boolean"
+        },
         "graph": {
           "type": "object"
         }
