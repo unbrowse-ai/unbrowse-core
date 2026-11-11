@@ -1774,7 +1774,7 @@ const FORGET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// for what must never be on a command line.
 fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String> {
     let gate = gate(&format!("site:{site}"));
-    let _turn = take_turn(&gate, site)?;
+    let _turn = take_turn(&gate, site, format!("the node's own `{}`", cmd["action"].as_str().unwrap_or("request")))?;
     send_now(site, cmd, std::time::Duration::from_secs(60))
 }
 
@@ -1914,7 +1914,11 @@ fn in_tab(cmd: &mut Command, tab: Option<&str>) {
 }
 
 /// How long a command waits its turn at a site's browser, behind other sessions' commands, before saying it's busy.
-const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 90 });
+
+/// A turn held this long is written to the node's log with what held it, so a browser found busy can be traced to
+/// its holder afterwards.
+const LONG_TURN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the first command of a site's browser waits for a walk already working in the site's profile to end.
 const PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -1944,20 +1948,98 @@ fn hold(gate: &Mutex<()>, most: std::time::Duration) -> Option<std::sync::MutexG
     }
 }
 
-/// Waits this command's turn at `site`'s browser. The browser runs one command at a time; waiting here instead of
-/// at its socket keeps another session's long command from running out the time this one's answer is given.
-fn take_turn<'a>(gate: &'a Mutex<()>, site: &str) -> Result<std::sync::MutexGuard<'a, ()>, String> {
-    hold(gate, TURN_WAIT).ok_or_else(|| format!("{site}'s browser was busy with other sessions' commands for {} s: try again shortly", TURN_WAIT.as_secs()))
+/// What holds each site's browser now: the site, what holds it (said as a person reads it) and since when. Noted by
+/// [`take_turn`] and cleared when the turn ends, so a command that waits too long is told what it waited behind
+/// (issue #545: "busy with other sessions' commands" when no other session existed).
+static TURNS: Mutex<Vec<(String, String, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// A site's turn, held: given back when dropped, and what holds it noted until then.
+struct Turn<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
+    site: String,
+}
+
+impl Turn<'_> {
+    /// Says what the turn's holder is doing now.
+    fn doing(&self, what: String) {
+        if let Some(t) = TURNS.locked().iter_mut().find(|t| t.0 == self.site) {
+            t.1 = what;
+        }
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = TURNS.locked();
+        if let Some(at) = turns.iter().position(|t| t.0 == self.site) {
+            let (site, what, since) = turns.remove(at);
+            if since.elapsed() >= LONG_TURN {
+                eprintln!("browser: {what} held {site}'s browser for {} s", since.elapsed().as_secs());
+            }
+        }
+    }
+}
+
+/// What holds `site`'s browser and for how long, when a turn is noted for it.
+fn holder(site: &str) -> Option<String> {
+    TURNS.locked().iter().find(|t| t.0 == site).map(|(_, what, since)| format!("{what}, which has held it {} s", since.elapsed().as_secs()))
+}
+
+/// Waits this command's turn at `site`'s browser, for `what` (said as a person reads it). The browser runs one command
+/// at a time; waiting here instead of at its socket keeps another session's long command from running out the time
+/// this one's answer is given. A command that waits too long is told what holds the browser.
+fn take_turn<'a>(gate: &'a Mutex<()>, site: &str, what: String) -> Result<Turn<'a>, String> {
+    let Some(held) = hold(gate, TURN_WAIT) else {
+        let why = match holder(site) {
+            Some(h) => format!("{site}'s browser was busy for {} s with {h}: try again once it ends", TURN_WAIT.as_secs()),
+            None => format!("{site}'s browser was busy with another command for {} s: try again shortly", TURN_WAIT.as_secs()),
+        };
+        eprintln!("browser: {why}");
+        return Err(why);
+    };
+    let mut turns = TURNS.locked();
+    turns.retain(|t| t.0 != site);
+    turns.push((site.to_string(), what, std::time::Instant::now()));
+    Ok(Turn { _held: held, site: site.to_string() })
+}
+
+/// Whose command in `tab` of `site`'s browser is, said as a person reads it: an agent's session, the node healing a
+/// route, or the node itself (no tab).
+fn whose(site: &str, tab: Option<&str>) -> String {
+    let Some(tab) = tab else { return "the node itself".into() };
+    if tab == heal_tab() {
+        return "the node, healing a route".into();
+    }
+    let session = TABS.locked().iter().find(|h| h.site == site && h.tab == tab).map(|h| h.session.clone());
+    match session.as_deref().map(|s| s.split_once(':').unwrap_or(("", s))) {
+        Some((agent, "")) if !agent.is_empty() => format!("agent {agent}"),
+        Some(("", "")) => "a session".into(),
+        Some(("", name)) => format!("session \"{name}\""),
+        Some((agent, name)) => format!("agent {agent}'s session \"{name}\""),
+        None => "a new session".into(),
+    }
 }
 
 /// Runs one command of the browser CLI on `site`'s browser, in `tab`, in its turn. The first command, which starts the
 /// browser, waits for a walk working in the profile it opens (`hold_profile`): the profile opens in one browser at a
-/// time.
+/// time. The command ends when the CLI does, at the latest at its bound (`mint::most_for`), never when the browser or
+/// the daemon it left running lets go of its output (`mint::ran`).
 fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
     let gate = gate(&format!("site:{site}"));
-    let _turn = take_turn(&gate, site)?;
-    let _profile = (!running(site)).then(|| hold_profile(&launch_profile(site)));
-    cli(site, tab)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))
+    let verb = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
+    let what = format!("`{verb}` for {}", whose(site, tab));
+    let turn = take_turn(&gate, site, what.clone())?;
+    let _profile = (!running(site)).then(|| {
+        let profile = launch_profile(site);
+        if let Some(walk) = profile_holder(&profile) {
+            turn.doing(format!("{what}, waiting for {walk} to give the site's profile back"));
+        }
+        hold_profile(&profile, &what)
+    });
+    turn.doing(what.clone());
+    let mut cmd = cli(site, tab)?;
+    cmd.args(args);
+    unbrowse_learn::mint::ran(cmd, unbrowse_learn::mint::most_for(args)).map_err(|e| format!("the node's browser didn't run {what}: {e}"))
 }
 
 /// The profile `site`'s browser runs in, or starts in.
@@ -1965,22 +2047,27 @@ fn launch_profile(site: &str) -> PathBuf {
     PathBuf::from(&launch(&sockets(), &store::profiles_dir(), site)[1])
 }
 
-/// The profiles held now by a browser launched in them (`hold_profile`).
-static PROFILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The profiles held now by a browser launched in them (`hold_profile`), each with what holds it and since when.
+static PROFILES: Mutex<Vec<(PathBuf, String, std::time::Instant)>> = Mutex::new(Vec::new());
 static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
-/// Holds the profile at `profile` while a browser launched in it works: a walk (`learn::walk_as`), or a site's
-/// browser while it starts. Another that wants the profile waits for it (up to `PROFILE_WAIT`) instead of failing on
-/// the profile's lock, and goes ahead after that, as it would have.
-pub fn hold_profile(profile: &Path) -> ProfileHeld {
+/// Holds the profile at `profile` for `what` (said as a person reads it) while a browser launched in it works: a walk
+/// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it (up to
+/// `PROFILE_WAIT`) instead of failing on the profile's lock, and goes ahead after that, as it would have.
+pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     let since = std::time::Instant::now();
     let mut held = PROFILES.locked();
-    while held.iter().any(|p| p == profile) {
+    while held.iter().any(|p| p.0 == profile) {
         let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else { return ProfileHeld(None) };
         held = PROFILE_FREED.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
     }
-    held.push(profile.to_path_buf());
+    held.push((profile.to_path_buf(), what.to_string(), std::time::Instant::now()));
     ProfileHeld(Some(profile.to_path_buf()))
+}
+
+/// What holds the profile at `profile` and for how long, when something does.
+fn profile_holder(profile: &Path) -> Option<String> {
+    PROFILES.locked().iter().find(|p| p.0 == profile).map(|(_, what, since)| format!("{what} ({} s so far)", since.elapsed().as_secs()))
 }
 
 /// A profile held by [`hold_profile`], given back when dropped.
@@ -1990,7 +2077,7 @@ impl Drop for ProfileHeld {
     fn drop(&mut self) {
         if let Some(profile) = self.0.take() {
             let mut held = PROFILES.locked();
-            if let Some(at) = held.iter().position(|p| *p == profile) {
+            if let Some(at) = held.iter().position(|p| p.0 == profile) {
                 held.remove(at);
             }
             PROFILE_FREED.notify_all();
@@ -2641,23 +2728,56 @@ mod tests {
         assert!(super::site_for(&args(&["eval", "--timeout", "60000", "1"]), Some("a.example"), "").is_ok());
     }
 
+    /// A command that waits too long for a site's browser is told what holds it and for how long, never "other
+    /// sessions" when there are none (issue #545); the holder is forgotten when its turn ends.
+    #[test]
+    fn a_busy_browser_says_what_holds_it() {
+        let site = "turn-holder.example";
+        let gate = super::gate(&format!("site:{site}"));
+        let turn = super::take_turn(&gate, site, "`open` for agent 0".into()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let gate = super::gate(&format!("site:{site}"));
+            tx.send(super::take_turn(&gate, site, "`snapshot -i` for agent 0".into()).err()).unwrap();
+        });
+        let said = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().expect("the turn is held");
+        assert!(said.starts_with(&format!("{site}'s browser was busy for 1 s with `open` for agent 0, which has held it ")), "{said}");
+        assert!(!said.contains("other sessions"), "{said}");
+        turn.doing("`open` for agent 0, waiting for this node's walk of https://turn-holder.example/s (95 s so far) to give the site's profile back".into());
+        assert!(super::holder(site).unwrap().contains("waiting for this node's walk of https://turn-holder.example/s"));
+        drop(turn);
+        assert_eq!(super::holder(site), None, "forgotten once the turn ends");
+        assert!(super::take_turn(&gate, site, "`snapshot -i` for agent 0".into()).is_ok(), "and the next takes it at once");
+    }
+
+    /// What holds a profile is said with how long it has: the walk a starting browser waits for.
+    #[test]
+    fn a_held_profile_says_what_holds_it() {
+        let profile = std::env::temp_dir().join(format!("unbrowse-profile-holder-{}", std::process::id()));
+        assert_eq!(super::profile_holder(&profile), None);
+        let walk = super::hold_profile(&profile, "this node's walk of https://shop.example/search");
+        assert_eq!(super::profile_holder(&profile).as_deref(), Some("this node's walk of https://shop.example/search (0 s so far)"));
+        drop(walk);
+        assert_eq!(super::profile_holder(&profile), None);
+    }
+
     /// A browser that wants a profile another holds waits for it to be given back, instead of failing on the
     /// profile's lock; one held past the wait goes ahead as it would have.
     #[test]
     fn a_second_browser_waits_for_the_profile_instead_of_failing_on_its_lock() {
         let profile = std::env::temp_dir().join(format!("unbrowse-profile-hold-{}", std::process::id()));
-        let first = super::hold_profile(&profile);
+        let first = super::hold_profile(&profile, "a walk");
         let (tx, rx) = std::sync::mpsc::channel();
         let p2 = profile.clone();
         let second = std::thread::spawn(move || {
-            let held = super::hold_profile(&p2);
+            let held = super::hold_profile(&p2, "a walk");
             tx.send(held.0.is_some()).unwrap();
         });
         assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the second waits while the first holds it");
         drop(first);
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "and has it once given back");
         second.join().unwrap();
-        let other = super::hold_profile(&profile.join("other"));
+        let other = super::hold_profile(&profile.join("other"), "a walk");
         assert!(other.0.is_some(), "another profile is never held up");
     }
 
