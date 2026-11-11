@@ -61,17 +61,7 @@ contract DeployLean is Script {
         // The open values (R10.11) have no default: the deployer names each, and the constructors refuse zero.
         // `fraud.juror_stake` (R6.34): JUROR_STAKE, in UNB's smallest unit.
         RouteStakes stakes = new RouteStakes(next, EPOCH_BLOCKS, ISP1Verifier(verifier), program, vm.envUint("JUROR_STAKE"));
-        // `domain.deposit` and `domain.witness_fee` (R4.15, spec §85 item 6): DOMAIN_DEPOSIT and DOMAIN_WITNESS_FEE, in
-        // USDC's smallest unit; `domain.minority_loss` (spec §87): DOMAIN_MINORITY_LOSS_BPS, in basis points.
-        Domains domains = new Domains(
-            next,
-            ROOT_ANCHORS,
-            ESCROW_WAIT,
-            EPOCH_BLOCKS,
-            vm.envUint("DOMAIN_DEPOSIT"),
-            vm.envUint("DOMAIN_WITNESS_FEE"),
-            vm.envUint("DOMAIN_MINORITY_LOSS_BPS")
-        );
+        Domains domains = new Domains(next, ROOT_ANCHORS, ESCROW_WAIT, EPOCH_BLOCKS);
         address bounties = address(new Bounties(next, unb));
         settlement = new LeanSettlement(
             usdc, unb, EPOCH_BLOCKS, UNBOND_EPOCHS, msg.sender, pool,

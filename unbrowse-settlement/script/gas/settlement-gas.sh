@@ -57,13 +57,9 @@ EU=$(printf '%0*d' "$USDC_DECIMALS" 0)
 CENT=$(python3 -c "print(10**$USDC_DECIMALS // 100)"); CENT95=$(python3 -c "print(10**$USDC_DECIMALS * 95 // 10000)")
 SEED=1000000$E18
 SEED_USDC=1000000$EU
-# The open values (R10.11) the constructors refuse zero of, as the node's devnet stand-ins take them (`DEVNET_OPEN`):
-# `fraud.juror_stake` in whole UNB, `domain.deposit` and `domain.witness_fee` in whole USDC, `domain.minority_loss`
-# as a share of an answer deposit (0.25, in whole basis points). `chain deploy` takes each from the owner.
+# The open value (R10.11) the constructors refuse zero of, as the node's devnet stand-in takes it (`DEVNET_OPEN`):
+# `fraud.juror_stake` in whole UNB. `chain deploy` takes it from the owner.
 JUROR_STAKE=1000$E18
-DOMAIN_DEPOSIT=100$EU
-DOMAIN_WITNESS_FEE=1$EU
-DOMAIN_MINORITY_LOSS_BPS=2500
 
 row "== deploy (chain::deploy_as, as unbrowse-node chain deploy sends it) ==" ""
 USDC=$(create "deploy test USDC" USDC "constructor(uint8)" $USDC_DECIMALS)
@@ -83,7 +79,7 @@ VERIFIER=$(create "deploy the mock leak verifier" SP1MockVerifier)
 # next contract but three (bounties ship in every deployment: R8.11 decided, owner, 4 November 2026).
 NEXT=$(cast compute-address --nonce $(( $(cast nonce --rpc-url $RPC $A0) + 3 )) $A0 | awk '{print $NF}')
 STAKES=$(create "deploy RouteStakes (naming the contract after next)" RouteStakes "constructor(address,uint64,address,bytes32,uint256)" $NEXT $EPOCH $VERIFIER 0x$(printf '%064d' 0) $JUROR_STAKE)
-DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64,uint256,uint256,uint256)" $NEXT $ANCHORS 14 $EPOCH $DOMAIN_DEPOSIT $DOMAIN_WITNESS_FEE $DOMAIN_MINORITY_LOSS_BPS)
+DOMAINS=$(create "deploy Domains (and its DNSSEC verifier)" Domains "constructor(address,bytes,uint64,uint64)" $NEXT $ANCHORS 14 $EPOCH)
 BOUNTIES=$(create "deploy Bounties" Bounties "constructor(address,address)" $NEXT $UNB)
 SET=$(create "deploy LeanSettlement" LeanSettlement "constructor(address,address,uint64,uint64,address,address,address,address,address,address)" $USDC $UNB $EPOCH 30 $A0 $POOL 0x0000000000000000000000000000000000000000 $STAKES $DOMAINS $BOUNTIES)
 [ "$(echo $SET | tr A-F a-f)" = "$(echo $NEXT | tr A-F a-f)" ] || { echo "Settlement isn't where the route stakes expect it" >&2; exit 1; }
