@@ -27,8 +27,8 @@ pub(super) struct UseRecord {
     sent: std::collections::BTreeSet<(Address, Address)>,
     /// Each wallet whose USDC sends have been read, and up to which block.
     sends_read: std::collections::HashMap<Address, u64>,
-    /// Each domain's escrow claimant now, by its hash: the wallet its latest DNSSEC proof (`claimEscrow`, R4.14) or
-    /// HTTP binding (R4.15) names, gone once that binding is undone. What decides where reputation travels (R5.5).
+    /// Each domain's escrow claimant now, by its hash: the wallet its latest DNSSEC proof (`claimEscrow`, R4.14) names.
+    /// What decides where reputation travels (R5.5).
     claims: std::collections::HashMap<FixedBytes<32>, Address>,
 }
 
@@ -44,18 +44,12 @@ fn ended_at(listed: Mark, ends: impl Iterator<Item = Mark>, backs: &[Mark]) -> O
     ends.filter(|e| *e >= from).min()
 }
 
-/// One `Domains` event into the record's escrow claims (R4.14, R4.15, R5.5): a proof or a binding makes its wallet the
-/// domain's claimant, replacing any before it; an undone binding leaves the domain unclaimed. Events come in chain order.
+/// One `Domains` event into the record's escrow claims (R4.14, R5.5): a proof makes its wallet the domain's claimant,
+/// replacing any before it. Events come in chain order.
 fn record_domain_event(r: &mut UseRecord, log: &alloy::primitives::Log) {
     use alloy::sol_types::SolEvent;
     if let Ok(ev) = Domains::DomainProven::decode_log(log) {
         r.claims.insert(ev.domainHash, ev.wallet);
-    } else if let Ok(ev) = Domains::DomainBound::decode_log(log) {
-        r.claims.insert(ev.domainHash, ev.wallet);
-    } else if let Ok(ev) = Domains::Unbound::decode_log(log) {
-        if r.claims.get(&ev.domainHash) == Some(&ev.wallet) {
-            r.claims.remove(&ev.domainHash);
-        }
     }
 }
 
@@ -322,7 +316,7 @@ async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) 
     // Who claimed each domain's escrow (R5.5), from `Domains`, in chain order. A deployment made before `Domains`
     // existed has no claims.
     if d.domains != Address::ZERO {
-        let wanted = vec![Domains::DomainProven::SIGNATURE_HASH, Domains::DomainBound::SIGNATURE_HASH, Domains::Unbound::SIGNATURE_HASH];
+        let wanted = vec![Domains::DomainProven::SIGNATURE_HASH];
         let mut found = agreed_logs(p, alloy::rpc::types::Filter::new().address(d.domains).event_signature(wanted), from, to).await?;
         found.sort_by_key(|l| (l.block_number, l.log_index));
         for l in found {
@@ -438,26 +432,20 @@ mod tests {
         assert_eq!(r.failures, vec![crate::rank::reputation::Failure { entry: FixedBytes::repeat_byte(3), payer: Address::repeat_byte(1), epoch: 5 }]);
     }
 
-    /// A domain's escrow is claimed by the wallet its latest proof or binding names, and by nobody once that binding is
-    /// undone (R4.14, R4.15): what decides where a contributor's reputation travels (R5.5).
+    /// A domain's escrow is claimed by the wallet its latest DNSSEC proof names (R4.14): what decides where a
+    /// contributor's reputation travels (R5.5).
     #[test]
-    fn an_escrow_claimant_is_the_latest_proof_or_binding_until_unbound() {
+    fn an_escrow_claimant_is_the_latest_proof() {
         use alloy::sol_types::SolEvent;
         let at = Address::repeat_byte(7);
         let log = |data: alloy::primitives::LogData| alloy::primitives::Log { address: at, data };
         let (h, a, b) = (FixedBytes::repeat_byte(1), Address::repeat_byte(0xa), Address::repeat_byte(0xb));
-        let bound = |w| log(Domains::DomainBound { domainHash: h, domain: "shop.example".into(), wallet: w, releaseAt: 0, backlog: U256::ZERO }.encode_log_data());
         let proven = |w| log(Domains::DomainProven { domainHash: h, domain: "shop.example".into(), wallet: w, releaseAt: 0 }.encode_log_data());
-        let unbound = |w| log(Domains::Unbound { domainHash: h, wallet: w }.encode_log_data());
         let mut r = UseRecord::default();
-        record_domain_event(&mut r, &bound(a));
-        assert_eq!(r.claims.get(&h), Some(&a), "an HTTP binding claims it");
-        record_domain_event(&mut r, &unbound(a));
-        assert_eq!(r.claims.get(&h), None, "an undone binding leaves it unclaimed");
-        record_domain_event(&mut r, &bound(a));
+        assert_eq!(r.claims.get(&h), None, "unproven: unclaimed");
+        record_domain_event(&mut r, &proven(a));
+        assert_eq!(r.claims.get(&h), Some(&a), "a proof claims it");
         record_domain_event(&mut r, &proven(b));
-        assert_eq!(r.claims.get(&h), Some(&b), "a later proof replaces the binding");
-        record_domain_event(&mut r, &unbound(a));
-        assert_eq!(r.claims.get(&h), Some(&b), "undoing an old binding leaves the proof's claim");
+        assert_eq!(r.claims.get(&h), Some(&b), "a later proof replaces it");
     }
 }

@@ -302,39 +302,12 @@ export type DoResult =
       pending?: string[];
       next?: string;
     };
-export type DomainProof = {
-  domain: string;
-  wallet: string;
-  url: string;
-  file: string;
-  served: string | null;
-  unreachable: string | null;
-  deposit_usdc: number;
-  request: number | null;
-  tx: string | null;
-  next: string;
-};
-export type DomainRound = {
-  id: number;
-  recheck: boolean;
-  state: "waiting" | "drawn" | "done" | "none";
-  witnesses: string[];
-  committed: number;
-  revealed: number;
-  named: number;
-  commit_end: number;
-  reveal_end: number;
-};
 export type DomainStatus = {
   domain: string;
   wallet: string | null;
-  proven_by: "dnssec" | "http" | "none";
   release_at: number | null;
   escrow_usdc: number;
-  backlog_usdc: number;
-  checking: boolean;
-  seasoned: boolean;
-  round: DomainRound | null;
+  note: string | null;
 };
 export type Earning = { budget_unb: number; risk: string };
 export type Earnings = {
@@ -700,7 +673,6 @@ export type Settings = {
   gas_budget_usdc_per_day: number;
   check_rpc?: string | null;
   claim_gas_share: number;
-  witness: boolean;
   bounty_auto: boolean;
   keep_card_codes: boolean;
   accept_bearer: boolean;
@@ -1256,10 +1228,6 @@ export interface OwnerCommandTypes {
     args: { amount: number };
     result: string;
   };
-  domain_prove_http: {
-    args: { domain: string; send?: boolean };
-    result: DomainProof;
-  };
   domain_status: {
     args: { domain: string };
     result: DomainStatus;
@@ -1486,7 +1454,6 @@ export interface OwnerCommandTypes {
         gas_budget_usdc_per_day?: number;
         check_rpc?: string | null;
         claim_gas_share?: number;
-        witness?: boolean;
         bounty_auto?: boolean;
         keep_card_codes?: boolean;
         accept_bearer?: boolean;
@@ -1841,12 +1808,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"deposit">>("deposit", { amount });
   }
 
-  /** A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain. */
-  domainProveHttp(domain: string, send?: boolean): Promise<DomainProof> {
-    return this.command<OwnerResult<"domain_prove_http">>("domain_prove_http", { domain, send });
-  }
-
-  /** Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round. */
+  /** The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so. */
   domainStatus(domain: string): Promise<DomainStatus> {
     return this.command<OwnerResult<"domain_status">>("domain_status", { domain });
   }

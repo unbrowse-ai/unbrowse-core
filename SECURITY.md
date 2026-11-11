@@ -83,8 +83,8 @@ messages that carry it to the browser are not.
 Some owner commands run only once the owner says yes on this machine, whoever sent them (`commands::asks_the_owner`):
 `wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`
 (a new key with any cap), `save_settings` when it loosens anything `store::SPENDING` or `commands::raised_limits`
-names (the spending and gas limits, the deposit floor, the chain and the second RPC, listing per day, the witness and
-bounty switches, sharing more, serving kept routes, passkeys, bearer tokens, the canary channel), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
+names (the spending and gas limits, the deposit floor, the chain and the second RPC, listing per day, the
+bounty switch, sharing more, serving kept routes, passkeys, bearer tokens, the canary channel), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
 withdrawal to a linked wallet the node didn't seal (below), and, from a shell with the key in an OS keystore,
 `unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. A shell's command that writes
 settings is asked the same question the window's `save_settings` would ask, whichever command writes them: the rule is

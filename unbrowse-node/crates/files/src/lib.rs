@@ -269,15 +269,14 @@ const fn items(name: &'static str, file: &'static str) -> Format {
     Format { name, file, shape: Shape::Items, steps: V1 }
 }
 
-/// Settings version 2 turns off the two settings that put the owner's stake behind the node's own acts, witness duty
-/// and the bounty steps: nodes before the off default wrote both as on in every settings file, so a node that only
-/// upgraded kept them on (external security review round 4, 2026-11-05). Each is the owner's to turn on again.
+/// Settings version 2 turns off the bounty steps, which put the owner's stake behind the node's own acts: nodes before
+/// the off default wrote it as on in every settings file, so a node that only upgraded kept it on (external security
+/// review round 4, 2026-11-05). It is the owner's to turn on again. (The other setting this step turned off is gone:
+/// version 5 drops it.)
 fn risky_defaults_off(mut contents: Value) -> Result<Value, String> {
     let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
-    for k in ["witness", "bounty_auto"] {
-        if fields.contains_key(k) {
-            fields.insert(k.into(), Value::Bool(false));
-        }
+    if fields.contains_key("bounty_auto") {
+        fields.insert("bounty_auto".into(), Value::Bool(false));
     }
     Ok(contents)
 }
@@ -307,9 +306,22 @@ fn bearer_off_unless_asked(mut contents: Value) -> Result<Value, String> {
     Ok(contents)
 }
 
+/// Settings version 5 drops the setting for domain witness duty: the owner removed proving a domain by HTTP witnesses
+/// on 11 November 2026, so a domain is proven by DNSSEC only and the node has no such duty to turn on. Every other
+/// setting stays as the file had it.
+fn domain_witness_setting_dropped(mut contents: Value) -> Result<Value, String> {
+    let Some(fields) = contents.as_object_mut() else { return Err("settings is an object".into()) };
+    fields.remove("witness");
+    Ok(contents)
+}
+
 // The node's own records (`app/src/store.rs`).
-pub const SETTINGS: Format =
-    Format { name: "settings", file: "settings.json", shape: Shape::Fields, steps: &[as_it_was, risky_defaults_off, signed_requests_only, bearer_off_unless_asked] };
+pub const SETTINGS: Format = Format {
+    name: "settings",
+    file: "settings.json",
+    shape: Shape::Fields,
+    steps: &[as_it_was, risky_defaults_off, signed_requests_only, bearer_off_unless_asked, domain_witness_setting_dropped],
+};
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
@@ -380,8 +392,6 @@ pub const UNWITNESSED: Format = items("unwitnessed", "<chain>/unwitnessed.json")
 /// (`app/src/chain/claims.rs`, R8-CHAIN-2).
 pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json");
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
-/// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
-pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
 pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
@@ -457,7 +467,6 @@ pub const ALL: &[&Format] = &[
     &HEADER_CHAIN,
     &UNWITNESSED,
     &EPOCH_FLOOR,
-    &WITNESS,
     &BOUNTY_AUTO,
     &HANDED,
     &ERC8004,
@@ -621,16 +630,32 @@ mod tests {
         assert_eq!(JAR.decode(jar.to_string().as_bytes()).unwrap(), jar, "an old jar with a cookie named v reads as a jar");
     }
 
-    /// A settings file a node wrote before the off defaults reads with witness duty and the bounty steps off, whatever
-    /// it said; one this build wrote keeps the owner's choice. Nothing else in it changes.
+    /// A settings file a node wrote before the off defaults reads with the bounty steps off, whatever it said; one this
+    /// build wrote keeps the owner's choice. Nothing else in it changes.
     #[test]
-    fn an_upgraded_node_starts_with_witness_duty_and_bounty_steps_off() {
-        let old = json!({ "v": 1, "paused": false, "witness": true, "bounty_auto": true, "max_fetch_usdc": 0.5 });
+    fn an_upgraded_node_starts_with_bounty_steps_off() {
+        let old = json!({ "v": 1, "paused": false, "bounty_auto": true, "max_fetch_usdc": 0.5 });
         let read = SETTINGS.decode(old.to_string().as_bytes()).unwrap();
-        assert_eq!(read, json!({ "paused": false, "witness": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
+        assert_eq!(read, json!({ "paused": false, "bounty_auto": false, "max_fetch_usdc": 0.5 }));
         assert_eq!(SETTINGS.decode(br#"{"paused": true}"#).unwrap(), json!({ "paused": true }), "a setting a file never had stays unset");
-        let chosen = SETTINGS.to_vec(&json!({ "witness": true, "bounty_auto": true })).unwrap();
-        assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "witness": true, "bounty_auto": true }), "turned on again after the upgrade");
+        let chosen = SETTINGS.to_vec(&json!({ "bounty_auto": true })).unwrap();
+        assert_eq!(SETTINGS.decode(&chosen).unwrap(), json!({ "bounty_auto": true }), "turned on again after the upgrade");
+    }
+
+    /// The domain witness setting is gone with the duty: a file of any earlier version that has it, on or off, reads
+    /// without it, and every other setting in it reads as it would have.
+    #[test]
+    fn an_old_settings_file_reads_without_the_removed_domain_witness_setting() {
+        for v in 1..=4 {
+            let old = json!({ "v": v, "paused": true, "witness": true, "bounty_auto": false, "max_fetch_usdc": 0.5 });
+            assert_eq!(
+                SETTINGS.decode(old.to_string().as_bytes()).unwrap(),
+                json!({ "paused": true, "bounty_auto": false, "max_fetch_usdc": 0.5 }),
+                "version {v}"
+            );
+        }
+        let unversioned = json!({ "witness": false, "paused": false });
+        assert_eq!(SETTINGS.decode(unversioned.to_string().as_bytes()).unwrap(), json!({ "paused": false }));
     }
 
     /// An upgraded node takes signed requests only, as a new one does, unless its owner turns bearer tokens on: a file

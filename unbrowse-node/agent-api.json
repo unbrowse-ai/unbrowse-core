@@ -1660,121 +1660,6 @@
         }
       ]
     },
-    "DomainProof": {
-      "title": "DomainProof",
-      "type": "object",
-      "properties": {
-        "domain": {
-          "type": "string"
-        },
-        "wallet": {
-          "type": "string"
-        },
-        "url": {
-          "type": "string"
-        },
-        "file": {
-          "type": "string"
-        },
-        "served": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "unreachable": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "deposit_usdc": {
-          "type": "number"
-        },
-        "request": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "tx": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "next": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "domain",
-        "wallet",
-        "url",
-        "file",
-        "served",
-        "unreachable",
-        "deposit_usdc",
-        "request",
-        "tx",
-        "next"
-      ],
-      "additionalProperties": false
-    },
-    "DomainRound": {
-      "title": "DomainRound",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "recheck": {
-          "type": "boolean"
-        },
-        "state": {
-          "type": "string",
-          "enum": [
-            "waiting",
-            "drawn",
-            "done",
-            "none"
-          ]
-        },
-        "witnesses": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "committed": {
-          "type": "integer"
-        },
-        "revealed": {
-          "type": "integer"
-        },
-        "named": {
-          "type": "integer"
-        },
-        "commit_end": {
-          "type": "integer"
-        },
-        "reveal_end": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "id",
-        "recheck",
-        "state",
-        "witnesses",
-        "committed",
-        "revealed",
-        "named",
-        "commit_end",
-        "reveal_end"
-      ],
-      "additionalProperties": false
-    },
     "DomainStatus": {
       "title": "DomainStatus",
       "type": "object",
@@ -1788,14 +1673,6 @@
             "null"
           ]
         },
-        "proven_by": {
-          "type": "string",
-          "enum": [
-            "dnssec",
-            "http",
-            "none"
-          ]
-        },
         "release_at": {
           "type": [
             "integer",
@@ -1805,36 +1682,19 @@
         "escrow_usdc": {
           "type": "number"
         },
-        "backlog_usdc": {
-          "type": "number"
-        },
-        "checking": {
-          "type": "boolean"
-        },
-        "seasoned": {
-          "type": "boolean"
-        },
-        "round": {
-          "anyOf": [
-            {
-              "$ref": "#/types/DomainRound"
-            },
-            {
-              "type": "null"
-            }
+        "note": {
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
       "required": [
         "domain",
         "wallet",
-        "proven_by",
         "release_at",
         "escrow_usdc",
-        "backlog_usdc",
-        "checking",
-        "seasoned",
-        "round"
+        "note"
       ],
       "additionalProperties": false
     },
@@ -4376,9 +4236,6 @@
         "claim_gas_share": {
           "type": "number"
         },
-        "witness": {
-          "type": "boolean"
-        },
         "bounty_auto": {
           "type": "boolean"
         },
@@ -4423,7 +4280,6 @@
         "max_gas_price_gwei",
         "gas_budget_usdc_per_day",
         "claim_gas_share",
-        "witness",
         "bounty_auto",
         "keep_card_codes",
         "accept_bearer"
@@ -7292,33 +7148,8 @@
       }
     },
     {
-      "command": "domain_prove_http",
-      "description": "A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "domain": {
-            "type": "string"
-          },
-          "send": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "domain"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/DomainProof"
-      },
-      "sdk": {
-        "ts": "domainProveHttp",
-        "py": "domain_prove_http"
-      }
-    },
-    {
       "command": "domain_status",
-      "description": "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
+      "description": "The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so.",
       "input": {
         "type": "object",
         "properties": {
@@ -8550,9 +8381,6 @@
               },
               "claim_gas_share": {
                 "type": "number"
-              },
-              "witness": {
-                "type": "boolean"
               },
               "bounty_auto": {
                 "type": "boolean"

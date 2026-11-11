@@ -215,8 +215,8 @@ pub(super) async fn deploy_as(
     // A pool an earlier run seeded takes no seed again, so nothing is drawn for one.
     let seeded = pool_kept.is_some() && so_far.seeded;
     let seed_units = seed_units.filter(|_| !seeded);
-    // The open values, checked before anything is sent.
-    let (juror_stake, domain_deposit, witness_fee, minority_loss) = open.units(usdc_decimals)?;
+    // The open value, checked before anything is sent.
+    let juror_stake = open.units()?;
     if let Some((u, b)) = seed_units {
         if u.is_zero() || b.is_zero() {
             return Err("a pool is seeded with some of each token".into());
@@ -313,7 +313,7 @@ pub(super) async fn deploy_as(
     let program: FixedBytes<32> = LEAK_PROGRAM.trim().parse().map_err(|_| "the pinned leak program's key isn't 32 bytes of hex".to_string())?;
     let me = p.default_signer_address();
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
-    // The route stakes, the domain proofs (R4.14, R4.15) and the bounties (spec §80, §84) all name the Settlement this
+    // The route stakes, the domain proofs (R4.14) and the bounties (spec §80, §84) all name the Settlement this
     // key deploys after them, and Settlement's constructor refuses any that names another. Bounties ship in every
     // deployment (owner, 4 November 2026: R8.11 decided).
     let made_before = [still_there(&p, so_far.stakes).await?, still_there(&p, so_far.domains).await?, still_there(&p, so_far.bounties).await?];
@@ -338,7 +338,7 @@ pub(super) async fn deploy_as(
             let a = made(
                 "the domain proofs",
                 &crate::rpc::mined!(
-                    Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks, domain_deposit, witness_fee, minority_loss),
+                    Domains::deploy_builder(&p, next, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks),
                     "deploy the domain proofs"
                 ),
             )?;

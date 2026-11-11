@@ -676,12 +676,6 @@
           "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
           "scale": 10000,
           "note": "bps"
-        },
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant REPORTER_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps; the challenger's share of an overturned binding's witness stakes"
         }
       ]
     },
@@ -883,112 +877,6 @@
       ]
     },
     {
-      "key": "domain.witnesses",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant WITNESSES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.majority",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAJORITY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.stake",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant STAKE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps of the witness's pledge, its own counted stake at the request (answerDeposit)"
-        }
-      ]
-    },
-    {
-      "key": "domain.recheck",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant RECHECK = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "times the largest answer deposit the first witnesses still hold (_largestHeld)"
-        }
-      ]
-    },
-    {
-      "key": "domain.commit_window",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.commitEnd = uint64\\(block\\.number\\) \\+ epochBlocks;",
-          "scale": 1,
-          "note": "no literal: the window is one epochBlocks",
-          "implied": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.reveal_window",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "r\\.revealEnd = r\\.commitEnd \\+ epochBlocks;",
-          "scale": 1,
-          "note": "no literal: the window is one epochBlocks",
-          "implied": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.seasoning",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEASONING = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.seed_delay",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant SEED_DELAY = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.max_probes",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant MAX_PROBES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
-      "key": "domain.draw_history",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/Domains.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant HISTORY_BLOCKS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
       "key": "bounty.skip_min_declines",
       "sites": [
         {
@@ -1136,10 +1024,20 @@
     "supply.total": "live token on Arc mainnet; core's UNB.sol is a faucet test token with no supply constant",
     "vesting.lock_long": "launch lock: not in core code",
     "vesting.lock_short": "launch lock: not in core code",
-    "domain.deposit": "open (owner): Domains takes it as a constructor argument (deposit_, USDC, at least five fees); no default: chain deploy --domain-deposit, DeployLean DOMAIN_DEPOSIT env (required)",
-    "domain.witness_fee": "open (owner): Domains takes it as a constructor argument (witnessFee_, USDC, above zero; WITNESSES of them may not exceed the deposit); no default: chain deploy --witness-fee, DeployLean DOMAIN_WITNESS_FEE env (required)",
-    "domain.minority_loss": "open (owner): Domains takes it as a constructor argument (minorityLossBps_, basis points 1 to 10,000); no default: chain deploy --minority-loss (a share), DeployLean DOMAIN_MINORITY_LOSS_BPS env (required)",
-    "listing.credit_final": "OPEN in the papers (spec §84 item E, candidate 14 = claims.vest); the contract fixes 7"
+    "domain.deposit": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.witness_fee": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.minority_loss": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "listing.credit_final": "OPEN in the papers (spec §84 item E, candidate 14 = claims.vest); the contract fixes 7",
+    "domain.witnesses": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.majority": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.stake": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.recheck": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.commit_window": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.reveal_window": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.seasoning": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.seed_delay": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.max_probes": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it",
+    "domain.draw_history": "removed from core by the owner on 11 November 2026 with R4.15 (domain proof by HTTP witnesses): no value in code; the papers still list it"
   },
   "stale_in_code": []
 }
