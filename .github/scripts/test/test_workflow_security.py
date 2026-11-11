@@ -86,7 +86,9 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertNotRegex(text, r"(?m)^\s*pull_request(?:_[a-z_]+)?:", str(workflow))
             self.assertNotRegex(text, r"(?i)pull_request\.head|refs/pull/|github\.event\.pull_request\.head")
         qa = (ROOT / ".github/workflows/qa.yml").read_text()
-        self.assertIn("branches: [staging]", qa)
+        # Nightly and by hand on staging: no push starts it, and no pull request.
+        self.assertIn("schedule:", qa)
+        self.assertNotRegex(qa, r"(?m)^  push:")
         self.assertNotIn("pull_request:", qa)
         polish = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
         self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", polish)
