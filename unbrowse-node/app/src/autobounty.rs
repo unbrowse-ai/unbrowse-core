@@ -91,6 +91,10 @@ pub struct Memory {
     /// The releases the owner gave its word to, by the same key, until the stake is released or the report answered.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub named: BTreeMap<String, Naming>,
+    /// The releases and declines the owner said no to, by the same key, and when: none is asked again for
+    /// [`REFUSED_FOR`] seconds, a restart between included.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refused: BTreeMap<String, u64>,
 }
 
 fn route_key(route: &str, intent: &FixedBytes<32>) -> String {
@@ -685,14 +689,23 @@ fn release_question(a: &Agent, id: u64, rid: u64, does: bool) -> Result<String, 
 }
 
 /// The releases and declines the owner refused, by (bounty, report), and when: none is asked again for
-/// [`REFUSED_FOR`] seconds, by any agent. The owner's own `bounty` commands still run whenever they are sent.
+/// [`REFUSED_FOR`] seconds, by any agent. The owner's own `bounty` commands still run whenever they are sent. Kept in
+/// the owner's bounty memory too (`Memory::refused`), so a restart keeps them; this copy is what the node knew while it
+/// runs, so a file deleted meanwhile takes no no away.
 static REFUSED: Mutex<BTreeMap<(u64, u64), u64>> = Mutex::new(BTreeMap::new());
 const REFUSED_FOR: u64 = 24 * 60 * 60;
 
-/// Forgets every refusal, so a test can have the owner answer again at once.
+/// Forgets what this process knew of refusals, as a restart does.
 #[cfg(test)]
-pub(crate) fn forget_refusals() {
+pub(crate) fn forget_refusals_in_memory() {
     REFUSED.lock().unwrap().clear();
+}
+
+/// Forgets every refusal, kept or known, so a test can have the owner answer again at once.
+#[cfg(test)]
+pub(crate) fn forget_refusals(me: Address) {
+    forget_refusals_in_memory();
+    edit(me, |m| m.refused.clear()).unwrap();
 }
 
 /// Whether an `unbrowse_judge` call answers a bounty ask rather than judging a route's answer for a page.
@@ -721,7 +734,11 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     let rid = args.get("report").and_then(Value::as_u64);
     // A release or a decline is asked of this agent only, and is the owner's to allow: the stake is the owner's.
     if let (None, Some(id), Some(rid)) = (intent, id, rid) {
-        if let Some(at) = REFUSED.locked().get(&(id, rid)).copied().filter(|at| store::now() < at + REFUSED_FOR) {
+        // The owner's earlier no is read from the memory as the file holds it, strictly: one that doesn't read asks
+        // nothing, never as if they had said nothing.
+        let kept = load(me).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("the owner's earlier answers on bounties can't be read ({e}), so nothing was asked or kept")))?;
+        let known = REFUSED.locked().get(&(id, rid)).copied();
+        if let Some(at) = known.into_iter().chain(kept.refused.get(&report_key(id, rid)).copied()).max().filter(|at| store::now() < at + REFUSED_FOR) {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("your owner said no to this answer on report {rid} of bounty {id} {} minutes ago: the node won't ask them again for a day, so nothing was kept", store::now().saturating_sub(at) / 60),
@@ -729,9 +746,16 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         }
         let question = release_question(a, id, rid, does)?;
         if let Err(e) = crate::owner_dialog::ask(node.key().ok(), question).await {
-            // A no, or no answer, holds for a day: an agent can't keep raising the question until the owner gives in.
-            REFUSED.locked().insert((id, rid), store::now());
-            return Err((StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e})")));
+            // A no, or no answer, holds for a day, a restart included: an agent can't keep raising the question until
+            // the owner gives in.
+            let at = store::now();
+            REFUSED.locked().insert((id, rid), at);
+            let written = edit(me, |m| {
+                m.refused.retain(|_, when| at < *when + REFUSED_FOR);
+                m.refused.insert(report_key(id, rid), at);
+            });
+            let unwritten = written.err().map(|w| format!("; their no couldn't be written down ({w}), so it holds only until the node restarts")).unwrap_or_default();
+            return Err((StatusCode::FORBIDDEN, format!("your owner didn't allow it, so nothing was kept ({e}){unwritten}")));
         }
         ASKED.locked().remove(&(a.index, id, rid));
     }
