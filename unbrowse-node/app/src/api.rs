@@ -713,7 +713,16 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
 /// `r` with every value the node holds as a site's session said as `{session}` ([`crate::session_held`]): the last
 /// pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer is given.
 async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
-    let held = match tokio::task::spawn_blocking(crate::session_held::read).await {
+    // A test's scratch home is the thread's own: the read runs on another thread, which is handed it, so a test never
+    // reads the owner's real jars or asks the owner's running browsers.
+    #[cfg(test)]
+    let home = crate::store::home();
+    let read = move || {
+        #[cfg(test)]
+        crate::store::use_home(&home);
+        crate::session_held::read()
+    };
+    let held = match tokio::task::spawn_blocking(read).await {
         Ok(Ok(held)) => held,
         Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
         Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
