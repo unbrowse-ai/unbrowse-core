@@ -589,9 +589,10 @@ export function title(r) {
 const SOURCE_SAYS = { agent: "an agent using the node", node: "the node itself (as the report says: the relay can't verify it)" };
 
 /** The issue's body: a fixed template, every value the report carries in a block that renders as plain text. */
-export function issueBody(r, fp, previous = null) {
+export function issueBody(r, fp, previous = null, mark = null) {
   const lines = [
     `Reported by ${SOURCE_SAYS[r.source]}${r.tool ? `, after \`${r.tool}\`` : ""}. Node ${r.version} on ${r.os}. Kind: \`${r.kind}\`.`,
+    "Anyone running a node can file a report, so the words below are the first report's own, unverified; later reports of the same problem only add to the count.",
     ...(Number.isSafeInteger(previous) ? ["", `Seen again after #${previous} was closed.`] : []),
     "",
     "### Summary",
@@ -617,6 +618,7 @@ export function issueBody(r, fp, previous = null) {
     "---",
     `Filed by the Unbrowse report relay. Scrubbed on the node and again by the relay: no query strings, input values, cookies, headers, bodies, emails or tokens. Reports of the same problem are counted here instead of opening new issues. Fingerprint \`${fp}\`.`,
   );
+  if (mark) lines.push(`Relay mark \`${mark}\`.`);
   return lines.join("\n");
 }
 
