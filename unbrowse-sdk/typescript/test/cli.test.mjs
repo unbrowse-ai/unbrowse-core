@@ -8,7 +8,7 @@ import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir, newestApp, appVersion, trustedApp, teamOf, pinnedTeam } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir, newestApp, appVersion, trustedApp, teamOf, pinnedTeam, namedApp, uncheckedApp } from "../dist/cli.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -128,20 +128,72 @@ function fakeApp() {
   return { app, bin, said };
 }
 
-test("the programs run from inside the app the package brings", () => {
-  const { app, bin, said } = fakeApp();
-  const env = { ...process.env, UNBROWSE_APP: app };
+/** The environment for running the command with no programs to find but those a test names: none on PATH. */
+function bare(extra) {
+  const env = { ...process.env, PATH: "", ...extra };
   delete env.UNBROWSE_BIN;
-  process.env.UNBROWSE_APP = app;
+  delete env.UNBROWSE_APP;
+  delete env.UNBROWSE_UNCHECKED_APP;
+  return { ...env, ...extra };
+}
+
+test("the programs run from inside the app, an unchecked one only by the loud opt-in that says so on every run", () => {
+  const { app, bin, said } = fakeApp();
+  process.env.UNBROWSE_UNCHECKED_APP = app;
   try {
     assert.equal(appBundle(), app);
     assert.equal(binDir(), bin);
   } finally {
+    delete process.env.UNBROWSE_UNCHECKED_APP;
+  }
+  for (let i = 0; i < 2; i++) {
+    const r = spawnSync(process.execPath, [cli, "whoami"], { env: bare({ UNBROWSE_UNCHECKED_APP: app }) });
+    assert.equal(r.status, 3, r.stderr.toString());
+    assert.equal(readFileSync(said, "utf8").trim(), "unb whoami");
+    assert.match(r.stderr.toString(), /WARNING: signature checks are OFF/, "said on every run");
+    assert.ok(r.stderr.toString().includes(app));
+  }
+  // Its value must be the app's own absolute path: a switch, or a path that is no app, turns nothing off.
+  for (const value of ["1", "true", "Unbrowse.app", join(tmpdir(), "no-such", "Unbrowse.app")]) {
+    assert.equal(uncheckedApp({ UNBROWSE_UNCHECKED_APP: value }).app, undefined, value);
+    assert.match(uncheckedApp({ UNBROWSE_UNCHECKED_APP: value }).said, /ignoring it/);
+  }
+  assert.deepEqual(uncheckedApp({}), {});
+});
+
+test("an app UNBROWSE_APP names is held to the vendor's team like any app found elsewhere", () => {
+  const { app, said } = fakeApp();
+  // Unsigned, named by an inherited variable: it doesn't run, and nothing it carries is run in its place.
+  process.env.UNBROWSE_APP = app;
+  try {
+    assert.equal(appBundle(), undefined);
+  } finally {
     delete process.env.UNBROWSE_APP;
   }
-  const r = spawnSync(process.execPath, [cli, "whoami"], { env });
-  assert.equal(r.status, 3, r.stderr.toString());
-  assert.equal(readFileSync(said, "utf8").trim(), "unb whoami");
+  const r = spawnSync(process.execPath, [cli, "whoami"], { env: bare({ UNBROWSE_APP: app }) });
+  assert.notEqual(r.status, 3);
+  assert.ok(!existsSync(said), "the named app's programs never ran");
+  assert.match(r.stderr.toString(), /isn't run/);
+  assert.match(r.stderr.toString(), /UNBROWSE_UNCHECKED_APP=<its absolute path>/, "the way to run one's own build is named, and is loud");
+  assert.doesNotMatch(r.stderr.toString(), /set UNBROWSE_APP/);
+
+  const own = fakeApp(), ours = fakeApp(), planted = fakeApp();
+  const teams = new Map([[ours.app, "OURTEAM123"], [planted.app, "OTHERTEAM1"]]);
+  const team = (a) => teams.get(a);
+  // The pinned team: only an app it signed runs.
+  assert.equal(namedApp(ours.app, undefined, "OURTEAM123", team), ours.app);
+  assert.equal(namedApp(planted.app, undefined, "OURTEAM123", team), undefined);
+  assert.equal(namedApp(app, undefined, "OURTEAM123", team), undefined, "unsigned");
+  // Nothing pinned: the package app's team, and with no signed package app, no team, so none runs.
+  assert.equal(namedApp(planted.app, own.app, undefined, team), undefined);
+  assert.equal(namedApp(ours.app, own.app, undefined, team), undefined);
+  teams.set(own.app, "OURTEAM123");
+  assert.equal(namedApp(ours.app, own.app, undefined, team), ours.app);
+  assert.equal(namedApp(planted.app, own.app, undefined, team), undefined);
+  // The package's own app, named, is the package's: trusted as the package is.
+  teams.delete(own.app);
+  assert.equal(namedApp(own.app, own.app, undefined, team), own.app);
+  assert.equal(namedApp(join(tmpdir(), "no-such", "Unbrowse.app"), own.app, "OURTEAM123", team), undefined);
 });
 
 test("the newest app wins over the one the platform package brought", () => {

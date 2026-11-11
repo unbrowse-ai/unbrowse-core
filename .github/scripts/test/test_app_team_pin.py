@@ -72,6 +72,9 @@ class AppTeamPin(unittest.TestCase):
         self.assertIn('npm pkg set "unbrowseAppTeam=$team"', text)
         self.assertIn("the Mac apps name two teams", text)
         self.assertIn("some name no team", text)
+        # The wheels carry the same pin, for the Python CLI's own check.
+        self.assertIn('printf \'%s\\n\' "$team" > "$py/src/unbrowse/app-team"', text)
+        self.assertIn('"src/unbrowse/app-team"', (ROOT / "unbrowse-sdk" / "python" / "pyproject.toml").read_text())
         signing = (SCRIPTS / "package-macos.sh").read_text()
         self.assertIn('codesign -dv "$app"', signing)
         self.assertIn(".team", signing)

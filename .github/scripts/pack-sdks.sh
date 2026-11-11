@@ -69,8 +69,11 @@ cp "$out/manifest.json" "$ts/"
 
 # PyPI: the client for any Python 3, then a wheel for each machine with its programs in it.
 py=$root/unbrowse-sdk/python
-rm -rf "$py/src/unbrowse/skill" "$py/src/unbrowse/Unbrowse.app" "$py/src/unbrowse/bin"
+rm -rf "$py/src/unbrowse/skill" "$py/src/unbrowse/Unbrowse.app" "$py/src/unbrowse/bin" "$py/src/unbrowse/app-team"
 cp -R "$root/skills/unbrowse" "$py/src/unbrowse/skill"
+# The same pin as the npm package's `unbrowseAppTeam`: the Python CLI runs an Unbrowse.app found outside the package
+# only when this team signed it (unbrowse-sdk/python/src/unbrowse/cli.py, trusted_app).
+[ -z "$team" ] || printf '%s\n' "$team" > "$py/src/unbrowse/app-team"
 # PyPI's versions are PEP 440's: a release candidate's 13.19.0-rc.7 is 13.19.0rc7, a staging build's 13.20.0-staging.9
 # is 13.20.0.dev9.
 case $version in

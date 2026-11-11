@@ -370,11 +370,11 @@
    ]
   },
   "FixedDNSSEC": {
-   "size": 8786,
-   "sha256": "7d9c0db6ed06ef790909d67c163923b6b33bfd56f1f37eb5162b0b1fcc85dedd",
+   "size": 8801,
+   "sha256": "19f84504b6f5c7815a4e30b758e7a602859b1ad6455cfa1092095770b0c39a5f",
    "blank": [
     [
-     8733,
+     8748,
      53
     ]
    ]
