@@ -456,8 +456,10 @@ Arc's gas. Nobody is sent USDC to spend.
 **What the node signs, and what bounds it** (security re-audit, 10 November 2026):
 
 - **Allowances.** A token allowance goes only to one of the deployment's own contracts that pull tokens (Settlement,
-  its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
-  (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
+  its domain proofs, its bounties), at the addresses the network file names, once Settlement on the chain names the
+  same ones and the deployment check has verified their code (`chain::network::named_by_file`, `conform::check`). An
+  RPC's word alone never chooses one: a file that names a contract Settlement doesn't is refused whole, and a
+  contract the file doesn't name isn't used. It is for exactly what the one write pulls (a stake, a
   bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
   pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
   Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
