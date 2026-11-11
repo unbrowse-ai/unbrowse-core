@@ -58,12 +58,16 @@ impl Held {
                 continue;
             }
             let long = v.chars().count() >= ANYWHERE;
-            for (f, within) in unbrowse_learn::trace::written_forms(&v) {
-                let to = if long || within { &mut anywhere } else { &mut whole };
-                if f.chars().count() >= SHORTEST && !to.contains(&f) {
-                    to.push(f);
+            for (f, within) in unbrowse_learn::trace::Written::of(&v).forms() {
+                let to = if long || *within { &mut anywhere } else { &mut whole };
+                if f.chars().count() >= SHORTEST {
+                    to.push(f.clone());
                 }
             }
+        }
+        for list in [&mut anywhere, &mut whole] {
+            list.sort_unstable();
+            list.dedup();
         }
         let build = |p: &[String], kind: MatchKind| (!p.is_empty()).then(|| AhoCorasick::builder().match_kind(kind).build(p).ok()).flatten();
         Held { anywhere: build(&anywhere, MatchKind::LeftmostLongest), whole: build(&whole, MatchKind::Standard) }
@@ -116,13 +120,34 @@ impl Held {
 
 /// The session values the node holds now ([`Held`]). Fails closed: a running browser whose cookies can't be read
 /// can't be hidden, so the answer isn't given.
-pub(crate) fn read() -> Result<Held, String> {
+pub(crate) fn read() -> Result<std::sync::Arc<Held>, String> {
     let mut values = jar_values();
     values.extend(route_values());
     values.extend(NOTED.locked().iter().cloned());
     values.extend(crate::browse::session_cookies()?);
-    Ok(Held::of(values))
+    // The same values as last time are masked by the same finder: building one for every form of every value, to the
+    // reader's depth, is the cost, and it is paid when what the node holds changes.
+    values.sort_unstable();
+    values.dedup();
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        values.hash(&mut h);
+        h.finish()
+    };
+    let mut last = LAST.locked();
+    if let Some((k, held)) = last.as_ref() {
+        if *k == key {
+            return Ok(held.clone());
+        }
+    }
+    let held = std::sync::Arc::new(Held::of(values));
+    *last = Some((key, held.clone()));
+    Ok(held)
 }
+
+/// The finder [`read`] built last, by the values it was built for.
+static LAST: Mutex<Option<(u64, std::sync::Arc<Held>)>> = Mutex::new(None);
 
 /// Every value of every jar the node keeps: `<name>.json` (name to value) and `<name>.json.only` (name to a value and
 /// how long it lasts). The jar's other files say where and how a cookie goes, never a value.

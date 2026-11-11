@@ -583,6 +583,16 @@ fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
     assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
     let shared = crate::recipe::compile_with(&r, false).expect_err("not listed");
     assert!(shared.contains("still appears"), "{shared}");
+    // Twice: the reader applies its own forms to its own output.
+    let twice = base64::engine::general_purpose::STANDARD.encode(&b64);
+    let mut r2 = r.clone();
+    r2.id = "in-body-b64-twice".into();
+    r2.graph.steps[0].fields[1].class = unbrowse_learn::Class::Constant { value: twice.clone(), origin: None };
+    r2.graph.steps[0].body = Some(unbrowse_learn::Body::Json { template: json!({ "t": twice }), types: Default::default() });
+    let refused = r2.callable_by_an_agent().expect_err("twice-base64 in a body constant");
+    assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
+    let shared = crate::recipe::compile_with(&r2, false).expect_err("and it isn't listed");
+    assert!(shared.contains("still appears"), "{shared}");
     // What the signing sandbox runs with.
     let plain = || {
         let mut r = owners_route("kept", 1, private, json!([step_of("GET", "https://shop.example/api/cases?q={q}", json!([input]))]));
