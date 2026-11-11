@@ -595,8 +595,23 @@ it.
 
 ## Results
 
-**The full `check.sh` run on this model is pending.** It takes hours on a laptop. Until it runs, the runs below are
-the evidence. All were on 11 November 2026 with Quint 0.33.1 (simulator backend rust), one at a time.
+**The whole of `check.sh` has run on this model**, on 11 November 2026 with Quint 0.33.1 (simulator backend rust),
+at `SAMPLES=2000 STEPS=20` (the script's default is 10,000 runs of 25 steps, which has not been run on this model).
+Every run gave the verdict the script expects:
+
+| Section | Runs | Result |
+|---|---|---|
+| 1. `all_invariants` on ten modules, 2,000 runs of 20 steps, seed `0x1` | 10 | ok on all ten |
+| 2. Each finding invariant on six modules ([the expected results](#the-invariants)) | 60 | 17 ok and 43 violations, each as expected |
+| 3. Reachability witnesses (10,000 runs of 30 steps) | 40 | 37 reached; the three that must not be on `coins_current` (a graduation, a fraud proof, a slash) are not |
+| 4. Scenario tests on eight modules | 8 sets | 21 of 21 passing on each |
+| 5. `all_invariants` on the four bond and slashing designs, then the six griefing invariants on all five ([step 3](#step-3-the-invariants-under-a-b-c-b-and-c)), then the `g_` tests | 34 and 5 sets | 11 ok and 23 violations, each as expected; 12 of 12 passing on each |
+
+Three runs of section 5 failed to start when the machine's disk filled (`no_exit_is_lengthened_by_anothers_act` on
+`coins_stake_slash_on_reports`; `no_honest_wallet_is_slashed` on `coins_current` and `coins_lister_bond`). Each was run
+again by itself with the script's own arguments and gave the expected verdict: a violation, ok and ok.
+
+The separate runs below were made earlier the same day, one at a time.
 
 - `quint typecheck coins.qnt`: ok.
 - `all_invariants`, 2,000 runs of 20 steps, seed `0x1`: **ok on all eighteen modules.** Seconds per run:
@@ -622,10 +637,6 @@ the evidence. All were on 11 November 2026 with Quint 0.33.1 (simulator backend 
 | `coins_stake_slash` | `g_` | 12 of 12 | 12 |
 | `coins_bond_on_reports` | `g_` | 12 of 12 | 14 |
 | `coins_stake_slash_on_reports` | `g_` | 12 of 12 | 14 |
-
-What the full run adds: `all_invariants` at 10,000 runs of 25 steps on ten modules; each finding invariant on six
-modules ([the expected results](#the-invariants)); the witnesses; and the six griefing invariants on the five bond and
-slashing designs ([step 3](#step-3-the-invariants-under-a-b-c-b-and-c)). The table goes here when it has run.
 
 ## Lewis's decisions of 9 November
 
