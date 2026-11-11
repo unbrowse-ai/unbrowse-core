@@ -698,8 +698,16 @@ fn root_is_the_sites(r: &Recipe, egress: unbrowse_learn::egress::Egress) -> Resu
     egress.request(&root).map_err(|e| format!("the body's start page: {e}"))
 }
 
+/// The fields that say where a request comes from: `Origin` (RFC 6454 §7) and `Referer` (RFC 9110 §10.1.3). The
+/// transport says them, from the route's own start page (`replay::script_shape`), and a walk never records them as a
+/// route's fields: a body that fills one itself chooses which page the owner's request claims to come from.
+fn says_where_it_comes_from(h: &str) -> bool {
+    h.eq_ignore_ascii_case("origin") || h.eq_ignore_ascii_case("referer")
+}
+
 /// `check`, for a body another node served: someone else's code, run under this owner's session. On top of `check`:
-/// - no step fills a connection field or the cookie header, from any source (`connection_field`);
+/// - no step fills a connection field or the cookie header, from any source (`connection_field`), nor `Origin` or
+///   `Referer` (`says_where_it_comes_from`);
 /// - no step names a cookie by a fixed value or an input: the owner's own session fills the site's cookies;
 /// - the body's `seen_in` notes are its author's word, unchecked, so every fixed value is held to the rule for a value
 ///   the walk saw no public source for (`unsourced`), whatever the note says;
@@ -718,6 +726,7 @@ fn check_foreign_with(r: &Recipe, detect: bool) -> Result<(), String> {
             let at = format!("step {} {}", n + 1, f.loc);
             match (&f.loc, &f.from) {
                 (Loc::Header(h), _) if connection_field(h) => return Err(refuse(format!("{at} sets a connection or cookie header itself"))),
+                (Loc::Header(h), _) if says_where_it_comes_from(h) => return Err(refuse(format!("{at} says itself which page the request comes from"))),
                 (Loc::Cookie(_), Source::Constant { .. } | Source::Param { .. } | Source::Response { .. }) => return Err(refuse(format!("{at} is a cookie the body fills itself"))),
                 // A credential taken from an earlier step's answer is the site's only when nothing the body chose went
                 // into that step: an endpoint that echoes what it is sent would otherwise hand back the body's own token.
@@ -1235,8 +1244,8 @@ mod tests {
         assert!(recheck(&b, &content_id(&b), Egress::Own).is_err());
     }
 
-    /// A body from another node can't choose whose session it runs under or where its request goes: a `cookie`, `host`
-    /// or other connection header it fills, from any source, a cookie it names by a fixed value or an input, and a
+    /// A body from another node can't choose whose session it runs under, where its request goes or which page it
+    /// claims to come from: a `cookie`, `host`, `origin`, `referer` or other connection header it fills, from any source, a cookie it names by a fixed value or an input, and a
     /// token or credential it vouches for with its own `seen_in` note are all refused when the body is checked.
     #[test]
     fn a_foreign_body_never_sets_the_session_or_the_connection() {
@@ -1253,6 +1262,8 @@ mod tests {
             (Loc::Header("cookie".into()), Source::Param { name: "c".into() }),
             (Loc::Header("Host".into()), Source::Constant { value: "evil.example".into(), seen_in: seen.clone() }),
             (Loc::Header("x-forwarded-host".into()), Source::Constant { value: "evil.example".into(), seen_in: None }),
+            (Loc::Header("Origin".into()), Source::Constant { value: "https://bank.example".into(), seen_in: seen.clone() }),
+            (Loc::Header("referer".into()), Source::Param { name: "from".into() }),
             (Loc::Cookie("sid".into()), Source::Param { name: "sid".into() }),
             (Loc::Header("authorization".into()), Source::Constant { value: "Bearer abc".into(), seen_in: seen.clone() }),
             (Loc::Header("x-session".into()), Source::Constant { value: "sess0123456789abcdef".into(), seen_in: seen.clone() }),
