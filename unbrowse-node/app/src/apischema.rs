@@ -315,19 +315,8 @@ pub fn types() -> Map<String, Value> {
         ),
         ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int() }))),
         (
-            "DomainProof",
-            all(json!({ "domain": s(), "wallet": s(), "url": s(), "file": s(), "served": s_null(), "unreachable": s_null(), "deposit_usdc": num(),
-                "request": int_null(), "tx": s_null(), "next": s() })),
-        ),
-        (
-            "DomainRound",
-            all(json!({ "id": int(), "recheck": yes(), "state": one_of(&["waiting", "drawn", "done", "none"]), "witnesses": list(s()), "committed": int(),
-                "revealed": int(), "named": int(), "commit_end": int(), "reveal_end": int() })),
-        ),
-        (
             "DomainStatus",
-            all(json!({ "domain": s(), "wallet": s_null(), "proven_by": one_of(&["dnssec", "http", "none"]), "release_at": int_null(), "escrow_usdc": num(),
-                "backlog_usdc": num(), "checking": yes(), "seasoned": yes(), "round": or_null(r("DomainRound")) })),
+            all(json!({ "domain": s(), "wallet": s_null(), "release_at": int_null(), "escrow_usdc": num(), "note": s_null() })),
         ),
         (
             "OwnerCallResult",
@@ -502,7 +491,7 @@ pub fn settings(taking: bool) -> Value {
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "serve_kept": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
         "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_bps": { "type": "integer" }, "coin_complete_others": yes,
-        "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
+        "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     if taking {
         return open(props, &["map_while_browsing", "hold_routes", "signed_in_calls", "paused", "api_port", "storage_gb", "excluded"]);

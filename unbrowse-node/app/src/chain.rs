@@ -50,9 +50,8 @@ sol!(
     "contracts/LeanSettlement.json"
 );
 sol!(
-    /// Where domains are proven, by DNSSEC or by HTTP witnesses (R4.14, R4.15), their escrow released and their site
-    /// policy kept (R4.17): deployed first, naming the Settlement deployed after the coin contracts
-    /// (`LeanSettlement.domains()`). A witness's pledge is UNB it locks here (`lock`, `unlock`).
+    /// Where domains are proven by DNSSEC (R4.14), their escrow released and their site policy kept (R4.17):
+    /// deployed first, naming the Settlement deployed after the coin contracts (`LeanSettlement.domains()`).
     #[sol(rpc)]
     #[allow(clippy::too_many_arguments)]
     Domains,
@@ -169,50 +168,29 @@ pub const EPOCH: u64 = 86_400;
 /// A devnet's epoch, in blocks. Anvil mines a block per write, so it takes more writes than a test makes to cross one
 /// by chance, and few enough that `advance_day` mines it in a moment and Anvil's saved state stays small.
 pub(crate) const DEVNET_EPOCH_BLOCKS: u64 = 14_400;
-/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): `domain.deposit` and
-/// `domain.witness_fee` (R4.15, spec §85 item 6), in whole USDC; and `domain.minority_loss` (spec §87), a share of an
-/// answer deposit. None has a default: `chain deploy` takes each from the owner (`--domain-deposit`, `--witness-fee`,
-/// `--minority-loss`), and the contracts refuse zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OpenValues {
-    pub domain_deposit: f64,
-    pub witness_fee: f64,
-    pub minority_loss: f64,
-}
+/// The values the papers leave OPEN (owner) that the contracts take at deployment (R10.11): none any more. The domain
+/// witnesses' deposit, fee and minority loss went with the witnesses (owner, 11 November 2026), and the juror stake
+/// with the fraud court, so `chain deploy` asks for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenValues {}
 
 impl OpenValues {
-    /// The values as the constructors take them: USDC (of `usdc_decimals`) in smallest units, the share in basis
-    /// points. Each must be above zero, the share at most 1 in whole basis points, and five fees at most the deposit, as
-    /// the contracts check, so a deploy is refused before anything is sent.
-    pub(crate) fn units(&self, usdc_decimals: u8) -> Result<(U256, U256, U256), String> {
-        let deposit = amounts::units(self.domain_deposit, usdc_decimals, Round::Down);
-        let fee = amounts::units(self.witness_fee, usdc_decimals, Round::Down);
-        let bps = self.minority_loss * 10_000.0;
-        if deposit.is_zero() || fee.is_zero() {
-            return Err("--domain-deposit and --witness-fee (domain.deposit, domain.witness_fee) must each be some USDC above zero".into());
-        }
-        if fee.saturating_mul(U256::from(5u8)) > deposit {
-            return Err("--domain-deposit must cover the five witnesses' fees (5 × --witness-fee)".into());
-        }
-        if !((1.0..=10_000.0).contains(&bps) && bps.fract() == 0.0) {
-            return Err("--minority-loss (domain.minority_loss) is a share above 0 and at most 1, in whole basis points (0.0001)".into());
-        }
-        Ok((deposit, fee, U256::from(bps as u64)))
+    /// Nothing to check: there is no open value left.
+    pub(crate) fn units(&self) -> Result<(), String> {
+        Ok(())
     }
 }
 
-/// The devnet's own stand-ins for the open values: the node's private test chain needs some to deploy itself, and these
-/// are never a live network's (`chain deploy` takes the owner's). Not protocol values.
-pub(crate) const DEVNET_OPEN: OpenValues = OpenValues { domain_deposit: 100.0, witness_fee: 1.0, minority_loss: 0.25 };
+/// The devnet's stand-in for the open values: there are none.
+pub(crate) const DEVNET_OPEN: OpenValues = OpenValues {};
 /// How many epochs after a domain's wallet is proven its escrow is released to it (`escrow.wait`), unless the deploy
-/// names another (`escrow_wait`), and an HTTP binding's challenge window (R4.14, R4.15); two weeks gives a
+/// names another (`escrow_wait`) (R4.14); two weeks gives a
 /// domain's real owner time to notice a hijacked record and prove a newer one before any USDC moves.
 pub const ESCROW_WAIT: u64 = 14;
 
 /// The escrow wait a deploy gives Settlement (R4.14, `escrow.wait`): what the network's file names
 /// (`escrow_wait`), else `UNBROWSE_ESCROW_WAIT`, else `ESCROW_WAIT`. It is a constructor argument, fixed for the
-/// deployment's life, so choosing another means a new deployment. It is also how long an HTTP binding's shares are
-/// held before they are paid (R4.15).
+/// deployment's life, so choosing another means a new deployment.
 pub fn escrow_wait(file: Option<u64>) -> Result<u64, String> {
     let w = match file {
         Some(w) => w,
@@ -255,7 +233,7 @@ fn outlasts_a_deployment(name: &str) -> bool {
 }
 
 /// Makes `d` the deployment `dir()` holds the state of, recording it in `deployment.json`, on the devnet and on a live
-/// network alike. A deployment restarts the chain's counts: bounty ids, witness rounds and the epochs of a line all
+/// network alike. A deployment restarts the chain's counts: bounty ids and the epochs of a line all
 /// start over under the same names, and a record of the last one would be read as this one's: a receipt line already
 /// paid by the last Settlement, signed again into this one's voucher, would be paid again. So state from another
 /// deployment goes to `before-<settlement>-<time>/`, kept for the owner and read by nothing. A folder with no record
@@ -411,12 +389,11 @@ pub struct Deployment {
     /// deployment made before it existed.
     #[serde(default)]
     pub dnssec: Address,
-    /// Where domains are proven and their escrow released (`LeanSettlement.domains()`, R4.14, R4.15); zero in a
+    /// Where domains are proven and their escrow released (`LeanSettlement.domains()`, R4.14); zero in a
     /// deployment made before it existed.
     #[serde(default)]
     pub domains: Address,
-    /// The epochs a proven domain waits before its escrow is released, and an HTTP binding's challenge window
-    /// (`Domains.escrowWait()`).
+    /// The epochs a proven domain waits before its escrow is released (`Domains.escrowWait()`).
     #[serde(default)]
     pub escrow_wait: u64,
     /// One epoch, in this chain's blocks (`LeanSettlement.epochBlocks()`, R1.28): the unit of every rule that says when

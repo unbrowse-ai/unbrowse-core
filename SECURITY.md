@@ -83,8 +83,8 @@ messages that carry it to the browser are not.
 Some owner commands run only once the owner says yes on this machine, whoever sent them (`commands::asks_the_owner`):
 `wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`
 (a new key with any cap), `save_settings` when it loosens anything `store::SPENDING` or `commands::raised_limits`
-names (the spending and gas limits, the deposit floor, the chain and the second RPC, listing per day, the witness and
-bounty switches, sharing more, serving kept routes, passkeys, bearer tokens, the canary channel), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
+names (the spending and gas limits, the deposit floor, the chain and the second RPC, listing per day, the
+bounty switch, sharing more, serving kept routes, passkeys, bearer tokens, the canary channel), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
 withdrawal to a linked wallet the node didn't seal (below), and, from a shell with the key in an OS keystore,
 `unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. A shell's command that writes
 settings is asked the same question the window's `save_settings` would ask, whichever command writes them: the rule is
@@ -202,6 +202,12 @@ the sha512 the manifest names. So a compromised registry, mirror or certificate 
 install one. Every read from the registry is size-bounded, a package unpacks to files and folders only (a link or a
 path outside its folder is refused), and an older signed manifest never lowers the network's `min_version` the node
 kept. A build from source never updates itself. More: [docs/guides/updates.md](docs/guides/updates.md).
+
+On a Mac the `unbrowse` command runs the Unbrowse.app its platform package brought, or a newer one installed in
+Applications only when that one's signature checks and names the vendor's Apple Team ID: the one the release pinned in
+the package (`unbrowseAppTeam`, read back from the signing job's own signature), else the package app's own. Signed by
+somebody is not identity: with no pinned team and no signed app from the package, no app found elsewhere runs, and the
+command says so (`UNBROWSE_APP` runs one on the owner's word).
 
 ### What isn't defended
 

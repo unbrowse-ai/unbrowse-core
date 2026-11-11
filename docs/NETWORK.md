@@ -137,10 +137,16 @@ retry. A remembered peer that leaves, or doesn't answer when asked again, gives 
 Reads are also bounded in time, so peers can't make the node hammer its RPC. The registry's answer about an identity
 (found, or nobody there) is kept 10 s (`REGISTRY_FRESH`), so peers naming one identity again and again, by retries,
 several nodes or fresh keys, cost one read. Reads for identities with no fresh answer come in a burst of 32, then one a
-second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello; past that a hello is left
-unjudged and asked again, as above. A failed read is never kept as an answer. Peers naming a new identity number each
-time can still use that allowance up, which delays new identities being admitted. It doesn't cut the node off from the
-RPC it pays and claims through.
+second (`REGISTRY_READ_BURST`, `REGISTRY_READS_PER_SECOND`), however many peers say hello. A failed read is never kept
+as an answer. Within that ceiling each source has its own share: a burst of 4, then one every 4 s
+(`SOURCE_READ_BURST`, `SOURCE_READS_PER_SECOND`). A source is the address a peer's connection came from (an IPv6 one
+by its /64), or the peer itself when it is relayed. Keys are free and addresses are not, so a machine minting peers
+counts once. One source holds at most 16 places in the queue (`SOURCE_WAITING`). The places and the reads go round the
+sources with a hello waiting: the next hello judged is the one whose source was served longest ago, so a hello that has
+to wait for a read keeps its place rather than being refused. One peer, or one machine, naming a fresh identity on
+every hello spends a quarter of the steady rate at most, and a hello from anywhere else is judged within about a second.
+Many machines churning at once share the reads with it in turn, so its wait grows with the number of machines, not with
+how fast they churn. None of this cuts the node off from the RPC it pays and claims through.
 
 What remains, accepted: peer keys cost nothing and the node sets no limit on connections, so an attacker can keep every
 read, every waiting place and every next-in-line place filled with its own peers. A new honest peer refused while all
@@ -302,6 +308,7 @@ listings and 256 KiB (`fit`), so an answer is never refused whole by its asker.
 | Time to make an answer | 10 s (`SERVE_TIMEOUT`). Past it the slot is given back and the asker hears nothing, rather than an empty answer that would count this node as a source with nothing |
 | Asker's wait | 15 s (`Net::fetch`, `Net::listings_from`) |
 | Own listings, as read from the chain | kept 60 s (`OWN_LISTINGS_FOR`). A stale copy answers at once while one background read refreshes it; only the first read ever waits. Listing or delisting clears it (`peers::listings_changed`) |
+| Others' listings a lookup checks against the chain | at most 128 a lookup and 64 kept, counted only over listings that pass every check needing no chain, taken in turn by provider (`listing::checked_found`). Each check's result, kept or refused, stands 30 s by the listing exactly as signed and proved (`CHECK_FRESH`), so searching again reads the chain once. New checks share one node-wide bound: 8 at once, a burst of 256, then 4 a second (`CHECKS_AT_ONCE`, `CHECK_BURST`, `CHECKS_PER_SECOND`); past it a listing is left out of that lookup, never kept unchecked. Paying for a use checks afresh |
 
 Any connected peer may ask, admitted or not, which is why the chain is read at most once a minute however many ask.
 
@@ -543,8 +550,7 @@ Off the network the node, whether or not it joined before (`link::on_network`):
 The switch keeps what the node shares on the machine; it doesn't stop the node's chain work. That is the owner's rule
 (audit TRUST-03.6, `chain_pass_runs`): off the network the chain pass runs as it does on it, whenever the identity is
 unlocked. It claims what agents paid before their window closes, keeps the stake `autostake` put on the routes it
-uses, finishes the domain rounds that drew its wallet as a witness (`witness`; a commit never revealed loses its fee
-and can burn the requester's deposit) and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
+uses and tops up its deposit (`top_up`). Each of those is a write from the node's own wallet to the chain, so
 off the network the node still sends to the chain, and to nothing else of the network. Settings says so beside the
 switch.
 
@@ -750,36 +756,10 @@ Tests: `crates/net/tests/changes.rs`, and on Anvil the five-node test
 (`share::tests::a_route_body_travels_between_nodes_and_runs_on_the_caller`), where a notice alone leaves a kept copy
 running and the contributor's delist makes the keeper drop its copy within a second.
 
-## 16. Domain witnesses
+## 16. Domain proofs
 
-A node is also a witness for domains that prove themselves by HTTP (R4.15; `app/src/witness.rs`, `Domains.sol`). This
-runs over the chain and plain HTTPS, never the swarm: a witness learns of requests from `Domains.rounds` and
-`roundOf`, not from peers.
-
-- **Who.** A node whose wallet's own stake counts (R6.27) enlists itself (`Domains.enlist(pledge, routes)`), pledging
-  all of that stake on the routes it counts on, and stays on the list while the `witness` setting is on (off by default since the external security review round 3, 2026-11-04: the owner turns it on with `unbrowse-node domain witness on`).
-  The draw weighs a witness by its pledge and its answer deposit is 10% of it (spec §85 item 6). The pass enlists
-  again when it must or gains much: its pledge is more than counts, the stake it enlisted with is about to lapse and
-  its checks renewed it, or what counts has doubled; each enlisting passes it over for requests already made, so it
-  doesn't re-pledge on every change. Turned off (`unbrowse-node domain witness off`), it takes itself off
-  (`unenlist`). Answers it already gave keep their deposits until they settle or season. Its answer deposits come
-  from the wallet's own UNB, not its bond, so the pass keeps `Domains` allowed to take one answer deposit and no more
-  (an `approve` of exactly that, set again once a commit spent it); a draw passes over a wallet that couldn't post one.
-  Off the list, the allowance goes back to nothing. Witnessing never touches the bond.
-- **Each pass** (`witness::pass`, in the background loop): it reads the rounds made since its last pass, at most 32, and
-  each open round it is part of. For a round that drew its wallet it fetches the domain's file once, commits to the
-  wallet the file names (or to none) within the first epoch, posting its answer deposit and showing the routes its stake
-  counts on, and reveals in the second; once a binding has seasoned (90 epochs) it takes its answer deposit back (`release`). The requester's node draws its round once the seed block is mined and settles
-  it once every answer is in or the reveal epoch is over; any other enlisted node does only once the round has stalled,
-  64 blocks past its seed block or an hour past its reveal epoch, so the witnesses don't race to send one write. Each write is
-  tried as a call first, so a round another node already moved on costs no gas. What it committed to is kept in
-  `<chain>/witness-<wallet>.json` until the round ends; the salt is its own signature over the round, so it needs no
-  keeping.
-- **The fetch.** `https://<domain>/.well-known/unbrowse-escrow`, under the rule a body another contributor listed runs
-  under (`Egress::Foreign`): HTTPS only, a name the public DNS answers for, every address it resolves to public, no
-  redirect followed, a 10 s timeout, at most 4 KiB read. At most 8 files a pass, and one per domain. The file names a
-  wallet by a line `wallet=0x` and 40 hex digits; a file naming two wallets names none, and so does any answer but a
-  2xx. A site that can't be reached, or a fetch refused, is no answer at all: the witness commits nothing, loses
-  nothing and isn't paid.
-- **The owner's side.** `unbrowse-node domain prove-http <domain>` prints the file and checks it is served;
-  `--send` sends the request and puts it among the node's own rounds, which its pass draws and settles like any other.
+A domain's wallet is proven by DNSSEC only (R4.14, `Domains.claimEscrow`): a TXT record `wallet=0x…` at
+`_unbrowse.<domain>` in a signed zone, submitted by anyone with its chain. This runs over the chain alone, never the
+swarm. A domain without DNSSEC can't be proven: its site share waits in escrow until it has DNSSEC and a proof is
+submitted. `unbrowse-node domain status <domain>` shows the proven wallet, when the escrow is released, and the escrow,
+and for an unproven domain a `note` that says this.

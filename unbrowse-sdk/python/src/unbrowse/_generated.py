@@ -487,41 +487,12 @@ class DoResultPages(_DoResultPagesRequired, total=False):
     next: str
 
 
-class DomainProof(TypedDict):
-    domain: str
-    wallet: str
-    url: str
-    file: str
-    served: Optional[str]
-    unreachable: Optional[str]
-    deposit_usdc: float
-    request: Optional[int]
-    tx: Optional[str]
-    next: str
-
-
-class DomainRound(TypedDict):
-    id: int
-    recheck: bool
-    state: Literal["waiting", "drawn", "done", "none"]
-    witnesses: List[str]
-    committed: int
-    revealed: int
-    named: int
-    commit_end: int
-    reveal_end: int
-
-
 class DomainStatus(TypedDict):
     domain: str
     wallet: Optional[str]
-    proven_by: Literal["dnssec", "http", "none"]
     release_at: Optional[int]
     escrow_usdc: float
-    backlog_usdc: float
-    checking: bool
-    seasoned: bool
-    round: Optional[DomainRound]
+    note: Optional[str]
 
 
 class Earnings(TypedDict):
@@ -1326,7 +1297,6 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     gas_budget_usdc_per_day: float
     check_rpc: Optional[str]
     claim_gas_share: float
-    witness: bool
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
@@ -1384,7 +1354,6 @@ class _SettingsRequired(TypedDict):
     max_gas_price_gwei: float
     gas_budget_usdc_per_day: float
     claim_gas_share: float
-    witness: bool
     bounty_auto: bool
     keep_card_codes: bool
     accept_bearer: bool
@@ -1925,16 +1894,8 @@ class OwnerCommands:
         """Moves USDC from the wallet into the agents' deposit in Settlement, answering the transaction."""
         return self.command("deposit", {"amount": amount})
 
-    def domain_prove_http(self, domain: str, send: Optional[bool] = None) -> DomainProof:
-        """A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain."""
-        return self.command("domain_prove_http", _args({"domain": domain}, send=send))
-
-    def domain_recheck(self, domain: str) -> str:
-        """Pays for a re-check of the HTTP witness binding of one of the owner's domains (R4.15 step 5), before the binding seasons: fresh witnesses fetch the file again, and a binding they don't confirm is overturned. It deposits UNB (RECHECK times the largest answer deposit the first witnesses still hold) and the re-check's witness fees in USDC, both approved exactly to the domain proofs and never sent twice; what the witnesses don't take comes back at the settle. The node only tells the owner when a binding took one of its domains; it never spends on a re-check by itself."""
-        return self.command("domain_recheck", {"domain": domain})
-
     def domain_status(self, domain: str) -> DomainStatus:
-        """Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round."""
+        """The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so."""
         return self.command("domain_status", {"domain": domain})
 
     def download_browser(self) -> Browsers:
@@ -2196,11 +2157,3 @@ class OwnerCommands:
     def withdraw(self) -> str:
         """Completes a withdrawal whose two epochs have passed, answering the transaction."""
         return self.command("withdraw")
-
-    def witness_lock(self, unb: float) -> str:
-        """Locks `unb` of the wallet's UNB in the domain proofs as its witness pledge: the witness duty (Settings, `witness`) pledges all of it, and only an answer deposit of it is ever at risk. Approved exactly to the domain proofs, never sent twice."""
-        return self.command("witness_lock", {"unb": unb})
-
-    def witness_unlock(self, unb: float) -> str:
-        """Asks `unb` of the wallet's witness pledge back: it leaves every draw requested from now on, and the node withdraws it to the wallet on its regular pass once the domain proofs' wait (`UNLOCK_BLOCKS`, past every round already requested) is over. Refused past what is locked and not already asked back."""
-        return self.command("witness_unlock", {"unb": unb})
