@@ -592,6 +592,12 @@ impl Claim {
     /// Adds, for each entry its lines pay that no claim has credited yet, the signed listing this node holds for it:
     /// its own, or the one it fetched the body under (`listing::held_listing`). An entry it holds none for is left as
     /// it is, and a line on it is refused (`UnknownEntry`) like any line the chain won't pay.
+    ///
+    /// A line pays whoever the chain credits its entry to when it is claimed. So for an entry already credited, the
+    /// claim carries the earliest listing of the body this node holds when it comes before the credited one
+    /// (`listing::earlier_held`): a copy credited first is moved off in the same call, and the line pays the listing
+    /// the chain orders first, never the copy (R2.18). Once the credit is final the chain skips it, and it costs only
+    /// its calldata.
     pub(super) async fn showing(mut self, chain: &Chain, p: &impl Provider, d: &Deployment) -> Result<Claim, String> {
         let s = LeanSettlement::new(d.settlement, p);
         let mut seen = std::collections::BTreeSet::new();
@@ -599,10 +605,13 @@ impl Claim {
             if !seen.insert(l.entryId) {
                 continue;
             }
-            if s.entry(l.entryId).call().await.map_err(|e| e.to_string())?.contributor != Address::ZERO {
-                continue;
-            }
-            let Some(held) = crate::listing::held_listing(chain, l.entryId) else { continue };
+            let held = if s.entry(l.entryId).call().await.map_err(|e| e.to_string())?.contributor != Address::ZERO {
+                let (_, block, leaf) = super::place_of(chain, l.entryId).await?;
+                crate::listing::earlier_held(chain, l.entryId, (block, leaf)).await
+            } else {
+                crate::listing::held_listing(chain, l.entryId)
+            };
+            let Some(held) = held else { continue };
             self.shown.push(held.shown()?);
             self.terms.push(Bytes::from(held.listing.terms_bytes()));
         }
