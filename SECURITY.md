@@ -228,14 +228,29 @@ owner's own account.
   (`eval`, a wait on a function) runs in an isolated world of its own (`unbrowse-browser/cli/src/native/agent_world.js`),
   installed in every frame before any agent code, where `document.cookie` and the page's storage say every value as
   `{session}` before the script can change it, writes to them are refused, and IndexedDB, the caches, the Cookie Store
-  API, workers, service workers and new windows aren't there; the script sees the page's DOM, not the page's JavaScript
-  variables. What that world can't stop: the page's own code and its server can change a cookie (split it, reverse it,
-  encode it) and put the result in the page, where the agent then reads it, and only the answer's mask, which reads a
-  value whole and as base64 but not every transform, stands between; and a `javascript:` address the agent's script
-  gives the page's own `location` (which no world can wrap) runs in the page's own world, where the real cookie is, so
-  what that code writes into the page is held only by the same mask. The world refuses every other way to hand code to
-  the page's world: a `script` element, an `on…` attribute, a `javascript:` address in any attribute or address
-  property, HTML parsed from a string, `srcdoc`, a `blob:` address of its own making, XSLT and `execCommand`.
+  API, workers, service workers, new windows and the Navigation API aren't there; the script sees the page's DOM, not
+  the page's JavaScript variables. Code reaches the page's own world, where the real cookie is, by two ways only:
+  - **the page's own code and server**, which can read the cookie, change it (split it, reverse it, encode it) and put
+    the result in the page or send it over the network; what lands in the page meets only the answer's mask, which
+    reads a value whole and in the forms it knows but not every transform, and what is sent over the network meets
+    nothing of the node's;
+  - **a `javascript:` address the agent's script assigns to the page's own `location`** (`location = …`,
+    `location.href`, `assign`, `replace`, on this window or a frame's), which is unforgeable, so no world can wrap it:
+    that code runs in the page's own world, and what it writes into the page or sends over the network is held only as
+    above.
+
+  Every other way is closed. The agent's world refuses a script address (`javascript:` or `vbscript:`, read as the
+  browser reads one: spaces, tabs, newlines and control characters dropped, any case) anywhere in any text its script
+  writes through any property of any interface it has (an HTML or SVG link, an animated string's `baseVal`, a form's
+  `action`, a refresh's content, an animation's values) or through `setAttribute`, and a value is made text once, so the
+  text checked is the text written; it refuses a `script` element, an `on…` attribute, attribute nodes, HTML parsed
+  from a string, `srcdoc`, a `blob:` address of its own making, XSLT and `execCommand`. And neither the agent's script
+  (an element's `click()`, an event it dispatches, a form it submits) nor any command the browser takes (`click`,
+  `dblclick`, `check`, `uncheck`, `press` on the focused element, a newline `type`d into a field) activates an element
+  whose link or form would navigate to a script address the page holds, unless that address is a literal no-op
+  (`javascript:void(0)`, `javascript:;`, `javascript:`), which runs nothing and leaves the page's own handlers to act
+  (`agent_world.rs`, `runs_script_address`). The cost: a link or form whose address is code (an old site's
+  `javascript:__doPostBack(…)`) can't be activated by an agent at all; the owner can, from the window.
 - **A token a site shows in an answer that nothing in the walk ever sent back is, to the node, just page content.**
 - **Masking every agent answer costs a read of what the node holds, and can refuse an answer.** Each answer to an agent
   reads every jar and route record and asks every running site browser for its cookies, all at once and within 10 s; a

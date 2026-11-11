@@ -7300,7 +7300,9 @@ fn session_route(_method: &str, path: &str) -> (u16, String, String) {
     let page = "<!doctype html><title>t</title><link rel=icon href='data:,'><script>\
         localStorage.setItem('authState', 'St0rageSessionToken55'); window.appState = 'the page';\
         document.title = document.cookie.indexOf('ScriptReadableSession77') >= 0 ? 'sees its cookie' : 'blind';\
-        </script><p id=p>app</p>"
+        </script><p id=p>app</p><a id=js href=\"javascript:document.title='ran'\">run</a>\
+        <a id=noop href=\"javascript:void(0)\" onclick=\"document.title='noop clicked'\">noop</a>\
+        <form id=f action=\"javascript:document.title='submitted'\"><input id=q name=q><button id=go>go</button></form>"
         .to_string();
     match path {
         "/" => (200, "Set-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\nSet-Cookie: pref=ScriptReadableSession77; Path=/\r\n".into(), page),
@@ -7341,6 +7343,41 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         let resp = execute_command(&json!({ "id": "r", "action": "evaluate", "script": script }), &mut state).await;
         assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
     }
+    // No script address is written from this world, by any property or attribute, however it is spelled.
+    for script in [
+        "(() => { const a = document.createElementNS('http://www.w3.org/2000/svg', 'a'); a.href.baseVal = 'javascript:document.title=1'; return 1; })()",
+        "(() => { const a = document.createElementNS('http://www.w3.org/2000/svg', 'a'); a.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', ' \\u0001JaVa\\tScRiPt:document.title=1'); return 1; })()",
+        "(() => { const m = document.createElement('meta'); m.content = '0;url=javascript:document.title=1'; return 1; })()",
+        "(() => { const v = document.createElementNS('http://www.w3.org/2000/svg', 'animate'); v.setAttribute('values', 'x;javascript:document.title=1'); return 1; })()",
+        "(() => { document.getElementById('f').action = 'javascript:document.title=1'; return 1; })()",
+        "(() => { const a = document.createElement('a'); a.setAttribute('href', { toString: (() => { let n = 0; return () => n++ ? 'https://ok.example/' : 'javascript:document.title=1'; })() }); return 1; })()",
+        // What the page holds, activated by the script itself.
+        "document.getElementById('js').click()",
+        "document.getElementById('js').dispatchEvent(new MouseEvent('click', { bubbles: true }))",
+        "document.getElementById('f').requestSubmit()",
+        "document.getElementById('f').submit()",
+        "typeof navigation",
+    ] {
+        let resp = execute_command(&json!({ "id": "a", "action": "evaluate", "script": script }), &mut state).await;
+        assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
+    }
+    // A text that changes between reads is read once, and that text is what is written.
+    let resp = execute_command(&json!({ "id": "b", "action": "evaluate", "script": "(() => { const b = document.createElement('base'); b.href = { toString: (() => { let n = 0; return () => n++ ? 'javascript:document.title=1' : 'https://ok.example/'; })() }; return b.getAttribute('href'); })()" }), &mut state).await;
+    assert_eq!(said(&resp), json!("https://ok.example/"), "{resp}");
+    // The browser's own commands never activate a script address the page holds either; a literal no-op is clicked.
+    for (command, refused) in [
+        (json!({ "id": "c1", "action": "click", "selector": "#js" }), true),
+        (json!({ "id": "c2", "action": "click", "selector": "#go" }), true),
+        (json!({ "id": "c3", "action": "type", "selector": "#q", "text": "x\n" }), true),
+        (json!({ "id": "c4", "action": "focus", "selector": "#js" }), false),
+        (json!({ "id": "c5", "action": "press", "key": "Enter" }), true),
+        (json!({ "id": "c6", "action": "click", "selector": "#noop" }), false),
+    ] {
+        let resp = execute_command(&command, &mut state).await;
+        assert_eq!(resp.to_string().contains("script address"), refused, "{command}: {resp}");
+    }
+    let resp = execute_command(&json!({ "id": "t", "action": "page_evaluate", "script": "document.title" }), &mut state).await;
+    assert_eq!(said(&resp), json!("noop clicked"), "only the no-op ran, by the page's own handler");
     // A wait on a function, and a function waited for, read the same world.
     let resp = execute_command(&json!({ "id": "w", "action": "wait", "function": "document.cookie.indexOf('pref={session}') >= 0", "timeout": 2000 }), &mut state).await;
     assert_success(&resp);
