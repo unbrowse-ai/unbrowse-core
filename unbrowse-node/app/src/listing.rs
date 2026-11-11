@@ -45,7 +45,7 @@ mod typed {
 
 /// How a listing is priced: by the contributor's detail fee on Settlement, one fee for every entry it lists, read at
 /// call time, and never under `amount`, the listed price, in USDC's smallest unit as a decimal string: the least a use
-/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`FraudCourt.priceOf`),
+/// pays, and what a check is held to (R6.29). The contract reads it from the terms in full (`Listings.priceOf`),
 /// which canonical JSON puts first in the price object. A listing with no amount, from before, lists no price a check
 /// can be held to, and its terms hash as they always did.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,7 +332,7 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
 /// Who a node lists as, and the key it signs with (R2.14, R1.12, R7.22): the identity of the wallet the owner confirmed
 /// for it (`link::confirmed`), so every node under one wallet lists, serves and earns under the wallet's one identity,
 /// its reputation, bond and payouts the wallet's (R6.1); else, with no wallet linked, its own. A listing is signed by
-/// the identity's wallet's own key, never a key the wallet granted (issue #184, `FraudCourt.signedFor`): a node that
+/// the identity's wallet's own key, never a key the wallet granted (issue #184, `Listings.signedFor`): a node that
 /// holds that key signs as it lists, and one that doesn't keeps the listing until the owner's wallet signs it
 /// (`to_sign`, `sign_waiting`), as the wallet sends its own grants (`owner_nodes`).
 pub struct Lister {
@@ -452,7 +452,7 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     let contributor = key;
     let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
     // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
-    // `FraudCourt.signedFor`): a key the wallet granted signs no listing (issue #184).
+    // `Listings.signedFor`): a key the wallet granted signs no listing (issue #184).
     if signer != key {
         return Err("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into());
     }
@@ -839,14 +839,6 @@ pub fn remember(chain: &chain::Chain, p: &Proven) {
     }
 }
 
-/// An entry of route `key` (`chain::route_key`) whose signed listing this node read and kept, the newest version: what
-/// a verifier checks a route it stakes on through, once the listings it read this run are gone (a restart). Every
-/// entry is a body's (`Listings.entryIdOf`), so the route key itself names none.
-pub fn known_entry_on(d: &chain::Deployment, key: FixedBytes<32>) -> Option<FixedBytes<32>> {
-    let all: std::collections::BTreeMap<String, Proven> = store::read_json(&known_path(d), &unbrowse_files::KNOWN_LISTINGS);
-    all.values().filter(|p| chain::route_key(&p.listing.route_id).ok() == Some(key)).max_by_key(|p| p.listing.version).map(|p| p.listing.entry())
-}
-
 /// The signed listing this node holds for `entry`: its own newest listing of the body, else one it read and kept.
 pub fn held_listing(chain: &chain::Chain, entry: FixedBytes<32>) -> Option<Proven> {
     held_listing_at(&chain.deployed().ok()?, entry)
@@ -1166,38 +1158,6 @@ mod tests {
     fn proven_alone(l: SignedListing, d: &Eip712Domain) -> Proven {
         let leaf = l.leaf(d);
         Proven { listing: l, leaf, root: leaf, index: 0, proof: vec![] }
-    }
-
-    /// A verifier checks a route it stakes on through an entry of it whose listing this node read and kept: the newest
-    /// version's, found again after a restart, and none for a route it read nothing of (the route key names no entry,
-    /// since every entry is a body's).
-    #[test]
-    fn a_kept_listing_names_the_entry_a_staked_route_is_checked_through() {
-        let home = store::scratch_home("known-entry");
-        let dep = chain::Deployment { chain_id: 31337, settlement: Address::repeat_byte(0x11), ..Default::default() };
-        let d = chain::domain(&dep);
-        let key = PrivateKeySigner::random();
-        let route = chain::route_key("a1b2c3").unwrap();
-        assert_eq!(known_entry_on(&dep, route), None, "nothing read yet");
-        let mut all = std::collections::BTreeMap::new();
-        for (v, body) in [(1u64, "ab"), (2, "cd")] {
-            let mut l = listing(v);
-            l.content_id = format!("sha256:{}", body.repeat(32));
-            let p = proven_alone(l.signed(&key, &d).unwrap(), &d);
-            all.insert(format!("{:#x}", p.listing.entry()), p);
-        }
-        let mut other = listing(1);
-        other.route_id = "ffeedd".into();
-        other.content_id = format!("sha256:{}", "ef".repeat(32));
-        let other = proven_alone(other.signed(&key, &d).unwrap(), &d);
-        all.insert(format!("{:#x}", other.listing.entry()), other.clone());
-        store::write_json(&known_path(&dep), &unbrowse_files::KNOWN_LISTINGS, &all).unwrap();
-        let newest = chain::content_entry_id(&format!("sha256:{}", "cd".repeat(32)));
-        assert_eq!(known_entry_on(&dep, route), Some(newest), "the newest version's body");
-        assert_ne!(known_entry_on(&dep, route), Some(route));
-        assert_eq!(known_entry_on(&dep, chain::route_key("ffeedd").unwrap()), Some(other.listing.entry()));
-        assert_eq!(known_entry_on(&dep, chain::route_key("000000").unwrap()), None);
-        let _ = std::fs::remove_dir_all(home);
     }
 
     /// A signed listing checks against its contributor's key; changing any field it carries, or checking it on another

@@ -17,7 +17,8 @@ pub struct NetworkFile {
     /// The block nodes read ERC-8004 registrations from: no Unbrowse identity was registered before it.
     #[serde(default)]
     pub registry_from: Option<u64>,
-    /// UNB and Settlement, once someone deployed them; `null` until then.
+    /// UNB, Settlement and the route-coin contracts (`coins`, the object `script/DeployCoins.s.sol` prints), once
+    /// someone deployed them; `null` until then.
     #[serde(default)]
     pub deployment: Option<Deployment>,
     /// Contracts already on the network that `chain deploy` uses instead of deploying a stand-in.
@@ -36,8 +37,9 @@ pub struct NetworkFile {
 
 /// The network's own USDC, UNB and UNB/USDC pool, when they exist: `chain deploy` builds Settlement on them instead of
 /// deploying the test ones. Each left `null` is deployed as the stand-in. A pool fixes the pair it trades, so a token
-/// left out is read from a named pool, and one named must be the pool's. `platform` is who Settlement pays the platform
-/// share (`platform_of`).
+/// left out is read from a named pool, and one named must be the pool's. `fee_recipient` is who the curves' trade fee
+/// accrues to (`fee_recipient_of`), and `pool_manager` the chain's own Uniswap v4 PoolManager graduated coins' pools live
+/// in (`arc.v4-poolmanager`); both are named on the operator's machine, never in a shipped file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Existing {
     #[serde(default)]
@@ -48,7 +50,9 @@ pub struct Existing {
     pub pool: Option<Address>,
     /// A shipped file leaves it out, and only a deploy reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platform: Option<Address>,
+    pub fee_recipient: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_manager: Option<Address>,
 }
 
 /// The owner's own copy of a network's file, read over the one the build ships.
@@ -68,10 +72,17 @@ pub fn existing_var(net: &arc::Network, what: &str) -> String {
     format!("UNBROWSE_{}_{}", net.name.to_uppercase().replace('-', "_"), what.to_uppercase())
 }
 
-/// `f` with its `existing` USDC, UNB, pool and platform taken from the owner's variables where they are set (`existing_var`).
+/// `f` with its `existing` USDC, UNB, pool, fee recipient and PoolManager taken from the owner's variables where they are
+/// set (`existing_var`).
 /// A value that isn't an address is refused, so a typo never deploys a test token in its place.
 pub(super) fn named_by_env(mut f: NetworkFile, net: &arc::Network, var: impl Fn(&str) -> Option<String>) -> Result<NetworkFile, String> {
-    for (what, slot) in [("usdc", &mut f.existing.usdc), ("unb", &mut f.existing.unb), ("pool", &mut f.existing.pool), ("platform", &mut f.existing.platform)] {
+    for (what, slot) in [
+        ("usdc", &mut f.existing.usdc),
+        ("unb", &mut f.existing.unb),
+        ("pool", &mut f.existing.pool),
+        ("fee_recipient", &mut f.existing.fee_recipient),
+        ("pool_manager", &mut f.existing.pool_manager),
+    ] {
         let name = existing_var(net, what);
         if let Some(v) = var(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             *slot = Some(v.parse::<Address>().map_err(|_| format!("{name} is set to {v:?}, which isn't an address"))?);
@@ -210,9 +221,7 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     // The chain's word, not the file's: what the file records of the code says nothing of what runs there.
     let verified = conform::check(p, net, d).await?;
     // The contracts a write goes to are the ones checked here, kept for the run, never read from the RPC again.
-    pin_fixed(d.settlement, "stakes", verified.stakes);
     pin_fixed(d.settlement, "listings", verified.listings);
-    pin_fixed(d.settlement, "court", verified.court);
     // Every amount on it is counted in its USDC's decimals, so they are the token's own word, not the file's: a file
     // written by hand, or before they were recorded, may say none or other ones.
     let usdc_decimals = USDC::new(d.usdc, p).decimals().call().await.map_err(|e| Missing::Unreachable(format!("reading Settlement's USDC on {}: {e}", net.name)))?;
@@ -233,6 +242,6 @@ pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment
     if Some(epoch_blocks_read) != epoch_blocks {
         return Err(Missing::Absent(format!("Settlement on {} counts epochs of {epoch_blocks_read} blocks, and its network file says {epoch_blocks:?}; update the network file", net.name)));
     }
-    // The bounties are Settlement's word too (a file written before they shipped names none), as `check` verified it.
-    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, bounties: verified.bounties, ..d.clone() })
+    // The coin contracts are Settlement's word, as `check` verified it, never the file's.
+    Ok(Deployment { usdc_decimals, dnssec, domains, escrow_wait, epoch_blocks: epoch_blocks_read, coins: verified.coins, ..d.clone() })
 }

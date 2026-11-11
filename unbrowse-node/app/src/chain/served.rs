@@ -662,45 +662,6 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     Ok(Paid { tx, claimed, settled, unwitnessed, gone, set_aside, failed })
 }
 
-/// Withdraws every earning that has vested (§33: earnings vest before they can be drawn), paying it out in USDC.
-/// Earnings still vesting stay in the contract, where a fraud proof can still claw them back.
-/// Withdraws vested earnings, and with `to` (the owner's linked wallet) sends them on there in the same write: earnings
-/// never wait at the node's address (`rpc::batch`: one transaction where the chain can make one).
-pub async fn withdraw_vested_to(chain: &Chain, keys: &(dyn KeyStore + Sync), to: Option<Address>) -> Result<Option<String>, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = as_signer(owner_signer(keys)?).await?;
-    let s = LeanSettlement::new(d.settlement, &p);
-    let vested = s.vestedOf(me).call().await.map_err(|e| e.to_string())?;
-    if vested.is_zero() {
-        return Ok(None);
-    }
-    let tx = paid_out(&p, &d, Bytes::from(alloy::sol_types::SolCall::abi_encode(&LeanSettlement::withdrawVestedCall {})), vested, to, "withdrawing vested earnings").await?;
-    // Kept from `top_up` until it is sent on (`send_usdc`). The payout went either way, so a book that can't be written
-    // is said and fails nothing.
-    if to.is_none() {
-        if let Err(e) = note_paid_out(vested, U256::ZERO) {
-            eprintln!("withdraw: couldn't note what stays at the node's address: {e}");
-        }
-    }
-    store::log_activity(&Activity {
-        at: store::now(),
-        who: "Node".into(),
-        site: "Settlement".into(),
-        what: if to.is_some() { "Withdrew vested earnings to your wallet".into() } else { "Withdrew vested earnings".into() },
-        kind: "claim".into(),
-        result: "done".into(),
-        ms: None,
-        unb: Some(d.usdc_f(vested)),
-        tx: Some(tx.clone()),
-        note: Some(match to {
-            Some(w) => format!("Paid in USDC from earnings that cleared the §33 vesting window, to {w:#x}"),
-            None => "Paid in USDC from earnings that cleared the §33 vesting window".into(),
-        }),
-    });
-    Ok(Some(tx))
-}
-
 /// Settlement's payout `call` to the node's address, and with `to`, `amount` of it sent on to `to` in the same batch.
 pub(super) async fn paid_out(
     p: &(impl Provider + WalletProvider<Wallet = crate::rpc::NodeWallet> + Clone),

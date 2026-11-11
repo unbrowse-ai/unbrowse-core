@@ -1558,16 +1558,6 @@ pub(crate) mod tests {
         assert_ne!(crate::chain::usdc_domain_for(testnet, usdc), crate::chain::usdc_domain_for(mainnet, usdc));
     }
 
-    /// The digest the owner's key signs to link its checks is made from values the node holds, so it names the chain
-    /// and the route stakes the node runs on, and an RPC can't hand it another hash to sign.
-    #[test]
-    fn the_root_key_signs_no_digest_an_rpc_hands_it() {
-        let (stakes, me) = (Address::repeat_byte(0x57), Address::repeat_byte(0x01));
-        let d = crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, stakes, me, me);
-        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_MAINNET.chain_id, stakes, me, me), "another chain");
-        assert_ne!(d, crate::chain::payer_digest(crate::arc::ARC_TESTNET.chain_id, Address::repeat_byte(0x58), me, me), "other stakes");
-    }
-
     /// A write that left the node may still land, and says so, so nobody tells the owner the chain refused it.
     #[test]
     fn a_write_that_may_still_land_says_so() {
@@ -1722,20 +1712,19 @@ pub(crate) mod tests {
         (home, n)
     }
 
-    /// Owner-key writes made at once (the claim loop, an owner's command, the address republish) each take a nonce of
-    /// their own: none fails because another took its nonce.
+    /// Owner-key writes made at once (the claim loop, an owner's command, a root posted) each take a nonce of their own:
+    /// none fails because another took its nonce.
     #[tokio::test]
     #[ignore = "needs Anvil"]
     async fn owner_key_writes_never_share_a_nonce() {
         let _one = testchain::one_at_a_time().await;
         let (home, n) = devnet("nonce").await;
         let keys = n.keys.as_ref();
-        let entry = |i: u8| format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(i));
         for round in 0..10u8 {
             let (a, b, c) = futures_util::future::join3(
                 chain::set_fee(&n.chain, keys, 0.1 + f64::from(round), None),
                 chain::set_fee(&n.chain, keys, 0.2 + f64::from(round), None),
-                chain::hold_entry(&n.chain, keys, &entry(round + 1), true),
+                chain::post_root(&n.chain, keys, alloy::primitives::FixedBytes::<32>::from(alloy::primitives::U256::from(round + 1))),
             )
             .await;
             assert!(a.is_ok() && b.is_ok() && c.is_ok(), "round {round}: {a:?} {b:?} {c:?}");

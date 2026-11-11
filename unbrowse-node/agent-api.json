@@ -4,7 +4,6 @@
   "local": {
     "default_port": 7788,
     "call_wait_secs": 330,
-    "bounty_unit_unb": 1000,
     "node_proof": {
       "method": "GET",
       "path": "/v1/node/proof",
@@ -315,70 +314,6 @@
       ],
       "additionalProperties": false
     },
-    "Backed": {
-      "title": "Backed",
-      "type": "object",
-      "properties": {
-        "route": {
-          "type": "string"
-        },
-        "entries": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "staked": {
-          "type": "number"
-        },
-        "counts": {
-          "type": "boolean"
-        },
-        "lapse": {
-          "type": "integer"
-        },
-        "cooling": {
-          "type": "number"
-        },
-        "by_use": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "route",
-        "entries",
-        "staked",
-        "counts",
-        "lapse",
-        "cooling",
-        "by_use"
-      ],
-      "additionalProperties": false
-    },
-    "Backing": {
-      "title": "Backing",
-      "type": "object",
-      "properties": {
-        "budget": {
-          "type": "number"
-        },
-        "risk": {
-          "type": "string"
-        },
-        "routes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/types/Backed"
-          }
-        }
-      },
-      "required": [
-        "budget",
-        "risk",
-        "routes"
-      ],
-      "additionalProperties": false
-    },
     "BoardRow": {
       "title": "BoardRow",
       "type": "object",
@@ -415,36 +350,19 @@
         "answered": {
           "type": "object",
           "properties": {
-            "route_id": {
-              "type": "string"
-            },
-            "intent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "bounty": {
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             },
-            "report": {
-              "type": [
-                "integer",
-                "null"
-              ]
+            "entry": {
+              "type": "string"
             },
             "does": {
               "type": "boolean"
             }
           },
           "required": [
-            "route_id",
-            "intent_id",
             "bounty",
-            "report",
+            "entry",
             "does"
           ],
           "additionalProperties": false
@@ -463,87 +381,36 @@
       "title": "BountyAsks",
       "type": "object",
       "properties": {
-        "judge": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "route_id": {
-                "type": "string"
-              },
-              "intent_id": {
-                "type": "string"
-              },
-              "intent": {
-                "type": "string"
-              },
-              "open_unb": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "route_id",
-              "intent_id",
-              "intent",
-              "open_unb"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "release": {
+        "confirm": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
               "bounty": {
                 "type": "integer"
-              },
-              "report": {
-                "type": "integer"
-              },
-              "intent": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "bounty",
-              "report",
-              "intent"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "owed": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "bounty": {
-                "type": "integer"
-              },
-              "report": {
-                "type": "integer"
-              },
-              "intent": {
-                "type": "string"
               },
               "entry": {
                 "type": "string"
               },
-              "answer_by": {
-                "type": "integer"
+              "site": {
+                "type": "string"
               },
-              "epochs_left": {
-                "type": "integer"
+              "amount_unb": {
+                "type": "number"
+              },
+              "limit_unb": {
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "required": [
               "bounty",
-              "report",
-              "intent",
               "entry",
-              "answer_by",
-              "epochs_left"
+              "site",
+              "amount_unb",
+              "limit_unb"
             ],
             "additionalProperties": false
           }
@@ -553,9 +420,7 @@
         }
       },
       "required": [
-        "judge",
-        "release",
-        "owed",
+        "confirm",
         "next"
       ],
       "additionalProperties": false
@@ -577,79 +442,16 @@
       "title": "BountyDone",
       "type": "object",
       "properties": {
+        "tx": {
+          "type": "string"
+        },
         "id": {
           "type": "integer"
-        },
-        "did": {
-          "type": "string",
-          "enum": [
-            "posted",
-            "reported",
-            "named",
-            "declined",
-            "withdraw_requested",
-            "withdrawn"
-          ]
-        },
-        "txs": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "note": {
-          "type": "string"
         }
       },
       "required": [
-        "id",
-        "did",
-        "txs",
-        "note"
-      ],
-      "additionalProperties": false
-    },
-    "BountyReport": {
-      "title": "BountyReport",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "integer"
-        },
-        "entry": {
-          "type": "string"
-        },
-        "builder": {
-          "type": "string"
-        },
-        "at": {
-          "type": "integer"
-        },
-        "respond_by": {
-          "type": "integer"
-        },
-        "status": {
-          "type": "string",
-          "enum": [
-            "live",
-            "declined",
-            "void",
-            "answered",
-            "released"
-          ]
-        },
-        "late": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id",
-        "entry",
-        "builder",
-        "at",
-        "respond_by",
-        "status",
-        "late"
+        "tx",
+        "id"
       ],
       "additionalProperties": false
     },
@@ -660,110 +462,69 @@
         "id": {
           "type": "integer"
         },
-        "intent": {
-          "type": "string"
-        },
-        "intent_id": {
-          "type": "string"
-        },
         "poster": {
           "type": "string"
         },
         "mine": {
           "type": "boolean"
         },
-        "state": {
-          "type": "string",
-          "enum": [
-            "none",
-            "open",
-            "released",
-            "withdrawn",
-            "burned"
-          ]
+        "site": {
+          "type": "string"
+        },
+        "site_name": {
+          "type": "string"
         },
         "amount": {
           "type": "number"
         },
-        "open_on_intent": {
+        "limit_price": {
           "type": "number"
         },
-        "since": {
+        "posted_at": {
           "type": "integer"
         },
-        "epoch": {
+        "deadline": {
           "type": "integer"
         },
-        "withdraw": {
-          "type": "string",
-          "enum": [
-            "none",
-            "waiting",
-            "blocked",
-            "ready",
-            "closed"
-          ]
-        },
-        "exit_at": {
-          "type": "integer"
-        },
-        "unanswered": {
-          "type": "integer"
-        },
-        "silence_deadline": {
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "burnable": {
+        "confirmed": {
           "type": "boolean"
         },
-        "reports": {
-          "type": "array",
-          "items": {
-            "$ref": "#/types/BountyReport"
-          }
+        "settled": {
+          "type": "boolean"
         },
-        "entry": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "reserved": {
+          "type": "number"
         },
-        "route": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "use_usdc": {
+          "type": "number"
         },
-        "builder": {
-          "type": [
-            "string",
-            "null"
+        "refundable": {
+          "type": "number"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "to settle",
+            "confirmed",
+            "settled"
           ]
         }
       },
       "required": [
         "id",
-        "intent",
-        "intent_id",
         "poster",
         "mine",
-        "state",
+        "site",
         "amount",
-        "open_on_intent",
-        "since",
-        "epoch",
-        "withdraw",
-        "exit_at",
-        "unanswered",
-        "silence_deadline",
-        "burnable",
-        "reports",
-        "entry",
-        "route",
-        "builder"
+        "posted_at",
+        "deadline",
+        "confirmed",
+        "settled",
+        "reserved",
+        "use_usdc",
+        "refundable",
+        "state"
       ],
       "additionalProperties": false
     },
@@ -1060,107 +821,6 @@
       ],
       "additionalProperties": false
     },
-    "Candidate": {
-      "title": "Candidate",
-      "type": "object",
-      "properties": {
-        "route": {
-          "type": "string"
-        },
-        "entries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/types/CandidateEntry"
-          }
-        },
-        "counted": {
-          "type": "number"
-        },
-        "inflow": {
-          "type": "number"
-        },
-        "net_per_unb": {
-          "type": "number"
-        },
-        "check_price": {
-          "type": "number"
-        },
-        "staked": {
-          "type": "number"
-        },
-        "picked": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "route",
-        "entries",
-        "counted",
-        "inflow",
-        "net_per_unb",
-        "check_price",
-        "staked",
-        "picked"
-      ],
-      "additionalProperties": false
-    },
-    "CandidateEntry": {
-      "title": "CandidateEntry",
-      "type": "object",
-      "properties": {
-        "entry": {
-          "type": "string"
-        },
-        "contributor": {
-          "type": "string"
-        },
-        "fee": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "entry",
-        "contributor",
-        "fee"
-      ],
-      "additionalProperties": false
-    },
-    "Candidates": {
-      "title": "Candidates",
-      "type": "object",
-      "properties": {
-        "budget": {
-          "type": "number"
-        },
-        "stake": {
-          "type": "number"
-        },
-        "check_budget": {
-          "type": "number"
-        },
-        "check_spent": {
-          "type": "number"
-        },
-        "risk": {
-          "type": "string"
-        },
-        "routes": {
-          "type": "array",
-          "items": {
-            "$ref": "#/types/Candidate"
-          }
-        }
-      },
-      "required": [
-        "budget",
-        "stake",
-        "check_budget",
-        "check_spent",
-        "risk",
-        "routes"
-      ],
-      "additionalProperties": false
-    },
     "Card": {
       "title": "Card",
       "type": "object",
@@ -1371,31 +1031,105 @@
       ],
       "additionalProperties": false
     },
-    "Checked": {
-      "title": "Checked",
+    "CoinDone": {
+      "title": "CoinDone",
       "type": "object",
       "properties": {
-        "route": {
+        "tx": {
+          "type": "string"
+        },
+        "coin": {
           "type": "string"
         },
         "entry": {
           "type": "string"
         },
-        "claim": {
+        "amount": {
           "type": [
-            "string",
+            "number",
             "null"
           ]
-        },
-        "stake": {
-          "$ref": "#/types/RouteStake"
         }
       },
       "required": [
-        "route",
+        "tx",
+        "coin",
         "entry",
-        "claim",
-        "stake"
+        "amount"
+      ],
+      "additionalProperties": false
+    },
+    "CoinLot": {
+      "title": "CoinLot",
+      "type": "object",
+      "properties": {
+        "delay": {
+          "type": "integer"
+        },
+        "earning": {
+          "type": "number"
+        },
+        "pending": {
+          "type": "number"
+        },
+        "unstaking": {
+          "type": "number"
+        },
+        "ready_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "delay",
+        "earning",
+        "pending",
+        "unstaking",
+        "ready_at"
+      ],
+      "additionalProperties": false
+    },
+    "Coins": {
+      "title": "Coins",
+      "type": "object",
+      "properties": {
+        "route_coins": {
+          "type": "string"
+        },
+        "route_coin_implementation": {
+          "type": "string"
+        },
+        "coin_stakes": {
+          "type": "string"
+        },
+        "coin_fetch": {
+          "type": "string"
+        },
+        "coin_bounties": {
+          "type": "string"
+        },
+        "coin_graduation": {
+          "type": "string"
+        },
+        "coin_init_guard_hook": {
+          "type": "string"
+        },
+        "pool_manager": {
+          "type": "string"
+        },
+        "hook_salt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "route_coins",
+        "route_coin_implementation",
+        "coin_stakes",
+        "coin_fetch",
+        "coin_bounties",
+        "coin_graduation",
+        "coin_init_guard_hook",
+        "pool_manager",
+        "hook_salt"
       ],
       "additionalProperties": false
     },
@@ -1456,15 +1190,8 @@
         "escrow_wait": {
           "type": "integer"
         },
-        "bounties": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "coins": {
+          "$ref": "#/types/Coins"
         },
         "chain_id": {
           "type": "integer"
@@ -1485,7 +1212,7 @@
         "dnssec",
         "domains",
         "escrow_wait",
-        "bounties",
+        "coins",
         "chain_id",
         "block",
         "code"
@@ -1838,49 +1565,36 @@
       ],
       "additionalProperties": false
     },
-    "Earning": {
-      "title": "Earning",
-      "type": "object",
-      "properties": {
-        "budget_unb": {
-          "type": "number"
-        },
-        "risk": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "budget_unb",
-        "risk"
-      ],
-      "additionalProperties": false
-    },
     "Earnings": {
       "title": "Earnings",
       "type": "object",
       "properties": {
-        "routes": {
+        "staking": {
           "$ref": "#/types/EarningsLine"
         },
-        "serving": {
+        "contributor": {
           "$ref": "#/types/EarningsLine"
         },
-        "verifying": {
-          "$ref": "#/types/EarningsLine"
-        },
-        "vesting": {
+        "pool_fees_unb": {
           "type": "number"
         },
-        "withdrawable": {
+        "pool_fees_coins": {
+          "type": "number"
+        },
+        "routes_paid": {
+          "type": "number"
+        },
+        "to_claim": {
           "type": "number"
         }
       },
       "required": [
-        "routes",
-        "serving",
-        "verifying",
-        "vesting",
-        "withdrawable"
+        "staking",
+        "contributor",
+        "pool_fees_unb",
+        "pool_fees_coins",
+        "routes_paid",
+        "to_claim"
       ],
       "additionalProperties": false
     },
@@ -1891,33 +1605,17 @@
         "earned": {
           "type": "number"
         },
-        "vesting": {
+        "claimed": {
           "type": "number"
         },
-        "withdrawable": {
-          "type": "number"
-        },
-        "withdrawn": {
-          "type": "number"
-        },
-        "to_bond": {
-          "type": "number"
-        },
-        "uncollected": {
-          "type": "number"
-        },
-        "held": {
+        "to_claim": {
           "type": "number"
         }
       },
       "required": [
         "earned",
-        "vesting",
-        "withdrawable",
-        "withdrawn",
-        "to_bond",
-        "uncollected",
-        "held"
+        "claimed",
+        "to_claim"
       ],
       "additionalProperties": false
     },
@@ -2030,23 +1728,6 @@
         "more",
         "more_total",
         "whole"
-      ],
-      "additionalProperties": false
-    },
-    "FraudCommitted": {
-      "title": "FraudCommitted",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "pair": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "tx",
-        "pair"
       ],
       "additionalProperties": false
     },
@@ -2419,6 +2100,104 @@
       ],
       "additionalProperties": false
     },
+    "Holding": {
+      "title": "Holding",
+      "type": "object",
+      "properties": {
+        "coin": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "trading",
+            "sold out",
+            "graduated",
+            "not launched"
+          ]
+        },
+        "held": {
+          "type": "number"
+        },
+        "lots": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/CoinLot"
+          }
+        },
+        "owed_usdc": {
+          "type": "number"
+        },
+        "owed_unb": {
+          "type": "number"
+        },
+        "owed_coins": {
+          "type": "number"
+        },
+        "parked_usdc": {
+          "type": "number"
+        },
+        "checked": {
+          "type": "boolean"
+        },
+        "latest_passed": {
+          "type": "boolean"
+        },
+        "price": {
+          "type": "number"
+        },
+        "value_unb": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "coin",
+        "entry",
+        "state",
+        "held",
+        "lots",
+        "owed_usdc",
+        "owed_unb",
+        "owed_coins",
+        "parked_usdc",
+        "checked",
+        "latest_passed",
+        "price",
+        "value_unb"
+      ],
+      "additionalProperties": false
+    },
+    "Holdings": {
+      "title": "Holdings",
+      "type": "object",
+      "properties": {
+        "wallet": {
+          "type": "string"
+        },
+        "coins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/Holding"
+          }
+        },
+        "owed_as_contributor_usdc": {
+          "type": "number"
+        },
+        "fetch_delay": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "wallet",
+        "coins",
+        "owed_as_contributor_usdc",
+        "fetch_delay"
+      ],
+      "additionalProperties": false
+    },
     "Identity": {
       "title": "Identity",
       "type": "object",
@@ -2716,23 +2495,6 @@
       ],
       "additionalProperties": false
     },
-    "LeftNetwork": {
-      "title": "LeftNetwork",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "back_at": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "tx",
-        "back_at"
-      ],
-      "additionalProperties": false
-    },
     "LinkMessage": {
       "title": "LinkMessage",
       "type": "object",
@@ -2999,18 +2761,10 @@
           "properties": {
             "available": {
               "type": "string"
-            },
-            "on_hold": {
-              "type": "string"
-            },
-            "security_hold": {
-              "type": "string"
             }
           },
           "required": [
-            "available",
-            "on_hold",
-            "security_hold"
+            "available"
           ],
           "additionalProperties": false
         }
@@ -3537,68 +3291,6 @@
       ],
       "additionalProperties": false
     },
-    "ProofListing": {
-      "title": "ProofListing",
-      "type": "object",
-      "properties": {
-        "routeId": {
-          "type": "string"
-        },
-        "site": {
-          "type": "string"
-        },
-        "contentId": {
-          "type": "string"
-        },
-        "agentId": {
-          "type": "string"
-        },
-        "version": {
-          "type": "integer"
-        },
-        "supersedes": {
-          "type": "string"
-        },
-        "terms": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "routeId",
-        "site",
-        "contentId",
-        "agentId",
-        "version",
-        "supersedes",
-        "terms"
-      ],
-      "additionalProperties": false
-    },
-    "ProofListings": {
-      "title": "ProofListings",
-      "type": "object",
-      "properties": {
-        "a": {
-          "$ref": "#/types/ProofListing"
-        },
-        "sig_a": {
-          "type": "string"
-        },
-        "b": {
-          "$ref": "#/types/ProofListing"
-        },
-        "sig_b": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "a",
-        "sig_a",
-        "b",
-        "sig_b"
-      ],
-      "additionalProperties": false
-    },
     "ReportContents": {
       "title": "ReportContents",
       "type": "object",
@@ -3992,22 +3684,19 @@
         "held": {
           "type": "boolean"
         },
+        "coin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "staked": {
           "type": "number"
         },
-        "stake_counts": {
-          "type": "boolean"
-        },
-        "pool_earned": {
+        "held_coins": {
           "type": "number"
         },
-        "last_check": {
-          "type": "integer"
-        },
-        "lapse": {
-          "type": "integer"
-        },
-        "cooling": {
+        "rank": {
           "type": "number"
         }
       },
@@ -4017,12 +3706,10 @@
         "live",
         "fee",
         "held",
+        "coin",
         "staked",
-        "stake_counts",
-        "pool_earned",
-        "last_check",
-        "lapse",
-        "cooling"
+        "held_coins",
+        "rank"
       ],
       "additionalProperties": false
     },
@@ -4149,50 +3836,6 @@
         "name",
         "default",
         "secret"
-      ],
-      "additionalProperties": false
-    },
-    "RouteStake": {
-      "title": "RouteStake",
-      "type": "object",
-      "properties": {
-        "staked": {
-          "type": "number"
-        },
-        "counts": {
-          "type": "boolean"
-        },
-        "earned": {
-          "type": "number"
-        },
-        "last_check": {
-          "type": "integer"
-        },
-        "lapse": {
-          "type": "integer"
-        },
-        "checked": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "cooling": {
-          "type": "number"
-        },
-        "cool_until": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "staked",
-        "counts",
-        "earned",
-        "last_check",
-        "lapse",
-        "checked",
-        "cooling",
-        "cool_until"
       ],
       "additionalProperties": false
     },
@@ -4352,11 +3995,11 @@
         "deposit_floor_usdc": {
           "type": "number"
         },
-        "auto_stake_unb": {
+        "coin_dev_buy_unb": {
           "type": "number"
         },
-        "check_budget_usdc": {
-          "type": "number"
+        "coin_complete_others": {
+          "type": "boolean"
         },
         "gas_reserve_usdc": {
           "type": "number"
@@ -4417,8 +4060,8 @@
         "chain",
         "max_fetch_usdc",
         "deposit_floor_usdc",
-        "auto_stake_unb",
-        "check_budget_usdc",
+        "coin_dev_buy_unb",
+        "coin_complete_others",
         "gas_reserve_usdc",
         "max_gas_price_gwei",
         "gas_budget_usdc_per_day",
@@ -5024,57 +4667,6 @@
       ],
       "additionalProperties": false
     },
-    "Verified": {
-      "title": "Verified",
-      "type": "object",
-      "properties": {
-        "route": {
-          "type": "string"
-        },
-        "entry": {
-          "type": "string"
-        },
-        "staked": {
-          "type": "number"
-        },
-        "stake_tx": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "check": {},
-        "note": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "route",
-        "entry",
-        "staked",
-        "stake_tx",
-        "check",
-        "note"
-      ],
-      "additionalProperties": false
-    },
-    "VoteCommitted": {
-      "title": "VoteCommitted",
-      "type": "object",
-      "properties": {
-        "tx": {
-          "type": "string"
-        },
-        "salt": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "tx",
-        "salt"
-      ],
-      "additionalProperties": false
-    },
     "Wallet": {
       "title": "Wallet",
       "type": "object",
@@ -5118,34 +4710,13 @@
         "withdraw_epoch": {
           "type": "integer"
         },
-        "bond": {
-          "type": "number"
-        },
-        "bond_cooling": {
-          "type": "number"
-        },
-        "bond_free": {
-          "type": "number"
-        },
-        "bond_left": {
-          "type": "boolean"
-        },
-        "marked_until": {
-          "type": "integer"
-        },
-        "marks": {
-          "type": "integer"
-        },
         "earned": {
           "type": "object",
           "properties": {
             "entries": {
               "type": "number"
             },
-            "holding": {
-              "type": "number"
-            },
-            "pool": {
+            "staking": {
               "type": "number"
             },
             "lines": {
@@ -5163,17 +4734,13 @@
           },
           "required": [
             "entries",
-            "holding",
-            "pool",
+            "staking",
             "lines",
             "by_day"
           ],
           "additionalProperties": false
         },
-        "vesting": {
-          "type": "number"
-        },
-        "vested": {
+        "to_claim": {
           "type": "number"
         },
         "fee": {
@@ -5200,15 +4767,8 @@
         "deposit",
         "pending_withdrawal",
         "withdraw_epoch",
-        "bond",
-        "bond_cooling",
-        "bond_free",
-        "bond_left",
-        "marked_until",
-        "marks",
         "earned",
-        "vesting",
-        "vested",
+        "to_claim",
         "fee",
         "pricing",
         "split"
@@ -6061,7 +5621,7 @@
     },
     {
       "tool": "unbrowse_judge",
-      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec §88): when a call's result.bounties asks, answer in a call of its own: intent (an intent_id from bounties.judge) with verdict right when this route does that intent, and the node reports it for the bounty; or bounty and report (from bounties.release, in the reply to your own call to the reported entry) with verdict right when the answer you got from it does your owner's bounty, or wrong when it doesn't: the node asks your owner, and releases the bounty to the builder or declines the report only on their yes. Never call a reported entry only to answer: calls are paid. Each is asked once.",
+      "description": "Tell the node what you saw in a route's answer, so its next answers are right: you read the answer against your goal, and the node keeps what you say rather than guess it from words. verdict wrong with url and why: the route's answer doesn't do that page (an empty list, another thing, suggestions instead of results, a tab you didn't want); unbrowse_do for that page then passes the route over and learns the page afresh, or opens it for your hands, and the call your steps send becomes the route. what: your words for what the answer really is, when it isn't what the route is named for (\"get Carousell search suggestions\"); the route goes by them from then on, so a goal in its old words stops finding it. A route listed on the network keeps its listing's name. verdict right with fields: those paths are the answer (from result.fields), and later calls hand them back by default; right with url takes back an earlier wrong for that page. writes true: calling it changes the site (a GET that unsubscribes or adds to a cart), so it is held as a write. Judge what you checked, once per route and page: what you searched is yours, not the page, so a verdict on one search holds for every value the route takes there. Bounties (spec ch. 8): when a call's result.bounties.confirm asks, answer in a call of its own with bounty and entry (as it names them): verdict right when the answer you got from that entry does your owner's bounty, and the node asks your owner, confirming the bounty (it buys that entry's coin) only on their yes; wrong when it doesn't, and you won't be asked about that entry again. Never call an entry only to answer: calls are paid. Each is asked once.",
       "method": "POST",
       "path": "/v1/routes/{id}/judge",
       "renamed": [
@@ -6072,9 +5632,8 @@
       ],
       "args": [
         "bounty",
+        "entry",
         "fields",
-        "intent",
-        "report",
         "route_id",
         "url",
         "verdict",
@@ -6128,17 +5687,13 @@
             "type": "boolean",
             "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."
           },
-          "intent": {
-            "type": "string",
-            "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."
-          },
           "bounty": {
             "type": "integer",
-            "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."
+            "description": "Your owner's bounty, from result.bounties.confirm, with entry: verdict right says that entry's answer does it, wrong that it doesn't; the node confirms only on your owner's yes."
           },
-          "report": {
-            "type": "integer",
-            "description": "The report on that bounty, with bounty."
+          "entry": {
+            "type": "string",
+            "description": "The entry that bounty ask named, with bounty."
           }
         },
         "required": [
@@ -6155,72 +5710,6 @@
             "$ref": "#/types/BountyAnswer"
           }
         ]
-      }
-    },
-    {
-      "tool": "unbrowse_verify_candidates",
-      "description": "Routes you could verify to earn from their pools (spec §74), only when the owner turned on Earn from routes I use: every listed route of another identity's, ranked by what a UNB point staked there can expect from the route's pool over the next 4 days, less one check fetch at the cheapest entry's fee (net_per_unb). Each lists its live entries: you pick the one you check through, and you answer for it, since a fraud proof on that entry can take this stake and mark the owner's account (risk). Then call unbrowse_verify.",
-      "method": "GET",
-      "path": "/v1/verify",
-      "renamed": [],
-      "args": [],
-      "required": [],
-      "sdk": [
-        "candidates"
-      ],
-      "cli": "verify-candidates",
-      "input": {
-        "type": "object",
-        "properties": {}
-      },
-      "returns": {
-        "$ref": "#/types/Candidates"
-      }
-    },
-    {
-      "tool": "unbrowse_verify",
-      "description": "Stake amount UNB of the owner's security hold on a route and check it through the entry you pick (one from unbrowse_verify_candidates): the node pays one fetch of that entry at its fee, within the owner's check budget a day, activating the stake to earn from the route's pool without repeated check timers. amount 0 takes the stake off (it cools 30 days). The stake shares the owner's Earn from routes I use budget with stake by use. You answer for the entry: a fraud proof on it can take this stake and mark the owner's account.",
-      "method": "POST",
-      "path": "/v1/verify",
-      "renamed": [],
-      "args": [
-        "amount",
-        "entry",
-        "route"
-      ],
-      "required": [
-        "route",
-        "entry",
-        "amount"
-      ],
-      "sdk": [
-        "verify"
-      ],
-      "cli": "verify",
-      "input": {
-        "type": "object",
-        "properties": {
-          "route": {
-            "type": "string",
-            "description": "The route's key, from unbrowse_verify_candidates."
-          },
-          "entry": {
-            "type": "string",
-            "description": "The entry to check through: one of the route's entries listed there."
-          },
-          "amount": {
-            "type": "number",
-            "description": "UNB to have staked on the route; 0 takes it off."
-          }
-        },
-        "required": [
-          "route",
-          "entry",
-          "amount"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/Verified"
       }
     },
     {
@@ -6540,22 +6029,6 @@
       }
     },
     {
-      "command": "backing",
-      "description": "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
-      "input": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "returns": {
-        "$ref": "#/types/Backing"
-      },
-      "sdk": {
-        "ts": "backing",
-        "py": "backing"
-      }
-    },
-    {
       "command": "board",
       "description": "The contributors' leaderboard, from the chain's own logs.",
       "input": {
@@ -6576,7 +6049,7 @@
     },
     {
       "command": "bounty_auto",
-      "description": "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+      "description": "Whether the node takes the bounty steps for the owner, off until the owner turns them on: it asks the owner's agent, in the reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty; on the agent's yes and then the owner's own, it confirms the bounty once that call's line is claimed. Either way it settles the owner's bounties past their deadline, takes back what is the owner's, and releases by use the shares of entries the owner lists. `on` sets it; null only reads it. The other bounty commands work either way.",
       "input": {
         "type": "object",
         "properties": {
@@ -6598,8 +6071,8 @@
       }
     },
     {
-      "command": "bounty_decline",
-      "description": "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
+      "command": "bounty_confirm",
+      "description": "Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it launches or buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, with nothing spent. Never sent twice.",
       "input": {
         "type": "object",
         "properties": {
@@ -6607,28 +6080,26 @@
             "type": "integer",
             "minimum": 1
           },
-          "report": {
-            "type": [
-              "integer",
-              "null"
-            ]
+          "entry": {
+            "type": "string"
           }
         },
         "required": [
-          "id"
+          "id",
+          "entry"
         ]
       },
       "returns": {
         "$ref": "#/types/BountyDone"
       },
       "sdk": {
-        "ts": "bountyDecline",
-        "py": "bounty_decline"
+        "ts": "bountyConfirm",
+        "py": "bounty_confirm"
       }
     },
     {
       "command": "bounty_list",
-      "description": "Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
+      "description": "Every bounty on the network, newest first, each with its site, amount, limit, deadline, state (open, to settle, confirmed, settled), what use reserved and what its poster may take back; `mine` keeps the owner's own.",
       "input": {
         "type": "object",
         "properties": {
@@ -6654,19 +6125,31 @@
     },
     {
       "command": "bounty_post",
-      "description": "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
+      "description": "Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which launches or buys that entry's coin, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land.",
       "input": {
         "type": "object",
         "properties": {
-          "intent": {
+          "site": {
             "type": "string"
           },
           "amount": {
             "type": "number"
+          },
+          "limit": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "days": {
+            "type": [
+              "number",
+              "null"
+            ]
           }
         },
         "required": [
-          "intent",
+          "site",
           "amount"
         ]
       },
@@ -6679,8 +6162,31 @@
       }
     },
     {
-      "command": "bounty_report",
-      "description": "Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake.",
+      "command": "bounty_refund",
+      "description": "Takes back what is the owner's of one of its bounties: what a confirmation didn't fill, and after its deadline (settling it first) what nobody's use reserved.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/BountyDone"
+      },
+      "sdk": {
+        "ts": "bountyRefund",
+        "py": "bounty_refund"
+      }
+    },
+    {
+      "command": "bounty_release",
+      "description": "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry.",
       "input": {
         "type": "object",
         "properties": {
@@ -6688,26 +6194,49 @@
             "type": "integer",
             "minimum": 1
           },
-          "route": {
+          "entry": {
             "type": "string"
           }
         },
         "required": [
           "id",
-          "route"
+          "entry"
         ]
       },
       "returns": {
         "$ref": "#/types/BountyDone"
       },
       "sdk": {
-        "ts": "bountyReport",
-        "py": "bounty_report"
+        "ts": "bountyRelease",
+        "py": "bounty_release"
+      }
+    },
+    {
+      "command": "bounty_settle",
+      "description": "After a bounty's deadline, fixes what its site's use by others releases (at most 5% of the USDC their counting lines paid while it was open, never more than the bounty); the rest becomes the poster's. Anyone may.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/BountyDone"
+      },
+      "sdk": {
+        "ts": "bountySettle",
+        "py": "bounty_settle"
       }
     },
     {
       "command": "bounty_show",
-      "description": "One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
+      "description": "One bounty: its site, amount, limit, deadline, state, what use reserved and what its poster may take back.",
       "input": {
         "type": "object",
         "properties": {
@@ -6726,57 +6255,6 @@
       "sdk": {
         "ts": "bountyShow",
         "py": "bounty_show"
-      }
-    },
-    {
-      "command": "bounty_verify",
-      "description": "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "report": {
-            "type": "integer",
-            "minimum": 1
-          }
-        },
-        "required": [
-          "id",
-          "report"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/BountyDone"
-      },
-      "sdk": {
-        "ts": "bountyVerify",
-        "py": "bounty_verify"
-      }
-    },
-    {
-      "command": "bounty_withdraw",
-      "description": "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "integer",
-            "minimum": 1
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/BountyDone"
-      },
-      "sdk": {
-        "ts": "bountyWithdraw",
-        "py": "bounty_withdraw"
       }
     },
     {
@@ -6944,37 +6422,6 @@
       }
     },
     {
-      "command": "check_route",
-      "description": "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "inputs": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "additionalProperties": {
-              "type": "string"
-            }
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/Checked"
-      },
-      "sdk": {
-        "ts": "checkRoute",
-        "py": "check_route"
-      }
-    },
-    {
       "command": "checkout_holds",
       "description": "The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. While any checkout is held, the node also calls no route of any method on any site, runs no agent command in any page of any site but close and the tab's address and title, pauses the agent's other open pages, and its browsers reach only the held hosts (the checkout's own browser reaches any). Each with the hosts held (at most 8 besides the site; `more` counts those it named past them), since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told.",
       "input": {
@@ -7098,8 +6545,307 @@
       }
     },
     {
+      "command": "coin_buy",
+      "description": "Buys an entry's coin with `unb` of the wallet's UNB, on its curve or in its pool once graduated, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "unb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "unb"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinBuy",
+        "py": "coin_buy"
+      }
+    },
+    {
+      "command": "coin_claim",
+      "description": "Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinClaim",
+        "py": "coin_claim"
+      }
+    },
+    {
+      "command": "coin_dev_buy",
+      "description": "The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "unb": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "unb": {
+            "type": "number"
+          }
+        }
+      },
+      "sdk": {
+        "ts": "coinDevBuy",
+        "py": "coin_dev_buy"
+      }
+    },
+    {
+      "command": "coin_fetch_delay",
+      "description": "The exit delay, in seconds, the coins a paid fetch (or a bounty) buys for this wallet are staked with (`coin.fetch-stakes`); with `delay` it sets it on the chain, null only reads it. 24 hours until set.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "delay": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "type": "object",
+        "properties": {
+          "delay": {
+            "type": "integer"
+          },
+          "tx": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "sdk": {
+        "ts": "coinFetchDelay",
+        "py": "coin_fetch_delay"
+      }
+    },
+    {
+      "command": "coin_holdings",
+      "description": "What the wallet holds in route coins, per coin: its entry, the coin's state, unstaked coins, each staked lot (exit delay, earning, pending, asked back and when ready), what its stake earned to claim, USDC a fetch paid whose buy is parked, whether the wallet checked the entry and its latest paid call passed (both needed for its stake to earn and count), and the coin's price; the route shares the fetch owes it as a contributor, and the exit delay its fetches stake with.",
+      "input": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/Holdings"
+      },
+      "sdk": {
+        "ts": "coinHoldings",
+        "py": "coin_holdings"
+      }
+    },
+    {
+      "command": "coin_launch",
+      "description": "Launches the route coin of an entry this wallet is credited with (its id, `entry`), with its first buy of `unb` UNB from the wallet, untaxed, for the wallet: only the entry's credited contributor may. Never sent twice while one may still land.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "unb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "unb"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinLaunch",
+        "py": "coin_launch"
+      }
+    },
+    {
+      "command": "coin_rank",
+      "description": "Entries' ranks as this node computes them from the chain (`rank.score`: the square root of their counted stake's collateral value times their coin's time-weighted market cap, in UNB; 0 is no rank), with the counted stake, collateral, market cap and price each was valued at. A pick goes to entries in proportion to their rank, keeping 5% of reads for entries with none.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "entries"
+        ]
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object"
+        }
+      },
+      "sdk": {
+        "ts": "coinRank",
+        "py": "coin_rank"
+      }
+    },
+    {
+      "command": "coin_sell",
+      "description": "Sells `coins` of the wallet's unstaked coins of an entry, for at least the quote now less 1% (staked coins are asked back first, coin_unstake). Only the owner's word sells a coin.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinSell",
+        "py": "coin_sell"
+      }
+    },
+    {
+      "command": "coin_stake",
+      "description": "Stakes `coins` of the wallet's unstaked coins of an entry in its lot of exit `delay` seconds (null: 24 hours, `route_coin.unstake_delay`). They earn from the next epoch close once the wallet has checked the entry, and count in the entry's rank by their delay while the wallet's own latest paid call on it passed.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "coins": {
+            "type": "number"
+          },
+          "delay": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "required": [
+          "entry",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinStake",
+        "py": "coin_stake"
+      }
+    },
+    {
+      "command": "coin_unstake",
+      "description": "Asks `coins` back from the wallet's lot of exit `delay` seconds in an entry's coin: they stop earning and counting at once, and coin_withdraw takes them back after that lot's delay.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "delay": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "coins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "entry",
+          "delay",
+          "coins"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinUnstake",
+        "py": "coin_unstake"
+      }
+    },
+    {
+      "command": "coin_withdraw",
+      "description": "Takes back the coins asked back from the wallet's lot of exit `delay` seconds in an entry's coin, once ready.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "type": "string"
+          },
+          "delay": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "entry",
+          "delay"
+        ]
+      },
+      "returns": {
+        "$ref": "#/types/CoinDone"
+      },
+      "sdk": {
+        "ts": "coinWithdraw",
+        "py": "coin_withdraw"
+      }
+    },
+    {
       "command": "collect_earnings",
-      "description": "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
+      "description": "Takes everything waiting for the wallet: each route coin's stake earnings (USDC, and UNB and coins from a graduated pool's fees) and the route shares the fetch owes it as a contributor. Answers the transactions.",
       "input": {
         "type": "object",
         "properties": {},
@@ -7114,28 +6860,6 @@
       "sdk": {
         "ts": "collectEarnings",
         "py": "collect_earnings"
-      }
-    },
-    {
-      "command": "collect_pool",
-      "description": "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "collectPool",
-        "py": "collect_pool"
       }
     },
     {
@@ -7313,6 +7037,28 @@
       }
     },
     {
+      "command": "domain_recheck",
+      "description": "Pays for a re-check of the HTTP witness binding of one of the owner's domains (R4.15 step 5), before the binding seasons: fresh witnesses fetch the file again, and a binding they don't confirm is overturned. It deposits UNB (RECHECK times the largest answer deposit the first witnesses still hold) and the re-check's witness fees in USDC, both approved exactly to the domain proofs and never sent twice; what the witnesses don't take comes back at the settle. The node only tells the owner when a binding took one of its domains; it never spends on a re-check by itself.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "sdk": {
+        "ts": "domainRecheck",
+        "py": "domain_recheck"
+      }
+    },
+    {
       "command": "domain_status",
       "description": "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
       "input": {
@@ -7351,36 +7097,8 @@
       }
     },
     {
-      "command": "earn_from_use",
-      "description": "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "on": {
-            "type": "boolean"
-          },
-          "budget_unb": {
-            "type": [
-              "number",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "on"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/Earning"
-      },
-      "sdk": {
-        "ts": "earnFromUse",
-        "py": "earn_from_use"
-      }
-    },
-    {
       "command": "earnings",
-      "description": "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+      "description": "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the UNB and coins graduated pools' fees paid its stake; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
       "input": {
         "type": "object",
         "properties": {},
@@ -7459,76 +7177,6 @@
       "sdk": {
         "ts": "forgetSession",
         "py": "forget_session"
-      }
-    },
-    {
-      "command": "fraud_close",
-      "description": "Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "pair",
-          "id"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "fraudClose",
-        "py": "fraud_close"
-      }
-    },
-    {
-      "command": "fraud_commit",
-      "description": "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "proof": {
-            "$ref": "#/types/ProofListings"
-          }
-        },
-        "required": [
-          "proof"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/FraudCommitted"
-      },
-      "sdk": {
-        "ts": "fraudCommit",
-        "py": "fraud_commit"
-      }
-    },
-    {
-      "command": "fraud_reveal",
-      "description": "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "proof": {
-            "$ref": "#/types/ProofListings"
-          }
-        },
-        "required": [
-          "proof"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "fraudReveal",
-        "py": "fraud_reveal"
       }
     },
     {
@@ -7674,32 +7322,6 @@
       }
     },
     {
-      "command": "hold_route",
-      "description": "Says on the chain that this node holds a route, or no longer does.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "on": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "id",
-          "on"
-        ]
-      },
-      "returns": {
-        "type": "null"
-      },
-      "sdk": {
-        "ts": "holdRoute",
-        "py": "hold_route"
-      }
-    },
-    {
       "command": "identity",
       "description": "This node's own address, the key that signs its writes and pays their gas, and whether this run made it.",
       "input": {
@@ -7767,22 +7389,6 @@
       "sdk": {
         "ts": "keepCardCodes",
         "py": "keep_card_codes"
-      }
-    },
-    {
-      "command": "leave",
-      "description": "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first.",
-      "input": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "returns": {
-        "$ref": "#/types/LeftNetwork"
-      },
-      "sdk": {
-        "ts": "leave",
-        "py": "leave"
       }
     },
     {
@@ -7934,32 +7540,6 @@
       "sdk": {
         "ts": "listingsToSign",
         "py": "listings_to_sign"
-      }
-    },
-    {
-      "command": "mark_broken",
-      "description": "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "version": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "id",
-          "version"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "markBroken",
-        "py": "mark_broken"
       }
     },
     {
@@ -8182,50 +7762,6 @@
       }
     },
     {
-      "command": "register_backers",
-      "description": "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "type": "integer"
-      },
-      "sdk": {
-        "ts": "registerBackers",
-        "py": "register_backers"
-      }
-    },
-    {
-      "command": "release_route",
-      "description": "Frees stake taken off a route once it has cooled, answering the transaction.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "releaseRoute",
-        "py": "release_route"
-      }
-    },
-    {
       "command": "report_discard",
       "description": "Drops an agent's waiting bug report unsent.",
       "input": {
@@ -8380,7 +7916,7 @@
     },
     {
       "command": "routes_on_chain",
-      "description": "What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it.",
+      "description": "What the chain says of each kept route: whether it is listed and live, its fee, whether this node holds it to serve, its entry's route coin, the owner's coins of it (staked and unstaked), and the entry's rank.",
       "input": {
         "type": "object",
         "properties": {},
@@ -8523,11 +8059,11 @@
               "deposit_floor_usdc": {
                 "type": "number"
               },
-              "auto_stake_unb": {
+              "coin_dev_buy_unb": {
                 "type": "number"
               },
-              "check_budget_usdc": {
-                "type": "number"
+              "coin_complete_others": {
+                "type": "boolean"
               },
               "gas_reserve_usdc": {
                 "type": "number"
@@ -8730,32 +8266,6 @@
       }
     },
     {
-      "command": "stake_route",
-      "description": "Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "id",
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "stakeRoute",
-        "py": "stake_route"
-      }
-    },
-    {
       "command": "terms_text",
       "description": "The terms of service and privacy policy this node asks its owner to acknowledge, as they are written.",
       "input": {
@@ -8769,22 +8279,6 @@
       "sdk": {
         "ts": "termsText",
         "py": "terms_text"
-      }
-    },
-    {
-      "command": "unbond",
-      "description": "Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it.",
-      "input": {
-        "type": "object",
-        "properties": {},
-        "required": []
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "unbond",
-        "py": "unbond"
       }
     },
     {
@@ -8803,32 +8297,6 @@
       "sdk": {
         "ts": "unlink",
         "py": "unlink"
-      }
-    },
-    {
-      "command": "unstake_route",
-      "description": "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "amount": {
-            "type": "number"
-          }
-        },
-        "required": [
-          "id",
-          "amount"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "unstakeRoute",
-        "py": "unstake_route"
       }
     },
     {
@@ -9053,62 +8521,6 @@
       }
     },
     {
-      "command": "vote_commit",
-      "description": "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "accidental": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "pair",
-          "accidental"
-        ]
-      },
-      "returns": {
-        "$ref": "#/types/VoteCommitted"
-      },
-      "sdk": {
-        "ts": "voteCommit",
-        "py": "vote_commit"
-      }
-    },
-    {
-      "command": "vote_reveal",
-      "description": "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
-      "input": {
-        "type": "object",
-        "properties": {
-          "pair": {
-            "type": "string"
-          },
-          "accidental": {
-            "type": "boolean"
-          },
-          "salt": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "pair",
-          "accidental",
-          "salt"
-        ]
-      },
-      "returns": {
-        "type": "string"
-      },
-      "sdk": {
-        "ts": "voteReveal",
-        "py": "vote_reveal"
-      }
-    },
-    {
       "command": "wallet",
       "description": "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
       "input": {
@@ -9285,19 +8697,47 @@
       }
     },
     {
-      "command": "withdraw_vested",
-      "description": "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
+      "command": "witness_lock",
+      "description": "Locks `unb` of the wallet's UNB in the domain proofs as its witness pledge: the witness duty (Settings, `witness`) pledges all of it, and only an answer deposit of it is ever at risk. Approved exactly to the domain proofs, never sent twice.",
       "input": {
         "type": "object",
-        "properties": {},
-        "required": []
+        "properties": {
+          "unb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "unb"
+        ]
       },
       "returns": {
         "type": "string"
       },
       "sdk": {
-        "ts": "withdrawVested",
-        "py": "withdraw_vested"
+        "ts": "witnessLock",
+        "py": "witness_lock"
+      }
+    },
+    {
+      "command": "witness_unlock",
+      "description": "Unlocks `unb` of the wallet's witness pledge back to it; refused while a round it is seated in still runs.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "unb": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "unb"
+        ]
+      },
+      "returns": {
+        "type": "string"
+      },
+      "sdk": {
+        "ts": "witnessUnlock",
+        "py": "witness_unlock"
       }
     }
   ]

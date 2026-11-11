@@ -520,10 +520,12 @@ mod tests {
     fn a_tower_never_pays_more_gas_than_the_lines_pay_out() {
         let lines = vec![line(1, 1, 0, 5)];
         let usdc = |x: U256| x.to::<u64>() as f64 * 0.01;
-        // One line paying 0.01 USDC: a claim of it takes about 329,000 gas by the model (314,665 measured), which fits
-        // at 25 gwei (0.008) and not at 40 (0.013).
-        assert!(worth(&lines, 25_000_000_000, usdc));
-        assert!(!worth(&lines, 40_000_000_000, usdc));
+        // One line paying 0.01 USDC: a claim of it takes `CLAIM_GAS.of(1, 1)` by the model, which fits at a price a
+        // tenth under the one where its gas is the 0.01 and not at a price a tenth over.
+        let gas = chain::CLAIM_GAS.of(1, 1) as f64;
+        let even = 0.01e18 / gas;
+        assert!(worth(&lines, (even * 0.9) as u128, usdc));
+        assert!(!worth(&lines, (even * 1.1) as u128, usdc));
     }
 
     // ---- on a local chain ----
@@ -659,7 +661,8 @@ mod tests {
             }
             panic!("b never met c");
         });
-        let vesting = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().vesting });
+        // What a is owed: its entry has no coin, so each line's route share is owed to it as its contributor.
+        let vesting = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().to_claim });
         // b's deposit in Settlement, in USDC units, read through c: b may have gone by then.
         let deposit = || {
             c.on(move |n| async move {
@@ -709,8 +712,8 @@ mod tests {
         assert!(reverted.is_err(), "the contract refuses it: the proof doesn't take the changed line to the signed root");
         b.leave();
         let ((b_deposit, d), a_mid) = (deposit(), vesting(&a));
-        // a lists, so half of each claim of its is withheld and staked on the route (R6.9): 0.075 of each 0.15 vests.
-        assert!((a_mid - a_before - 3.0 * 0.075).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
+        // 65% of each 0.25 is the route's, owed to a as the contributor of an entry with no coin (`coin.split`).
+        assert!((a_mid - a_before - 3.0 * 0.1625).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
         // The payer's turn and the server's pass: the tower waits.
         let length = chain::DEVNET_EPOCH_BLOCKS;
@@ -726,10 +729,9 @@ mod tests {
         assert!(c.watching().is_empty(), "the claimed lines and the spent ones are let go");
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Now).await.unwrap() }).is_none(), "nothing is claimed twice");
 
-        // a's two shares of the two lines: vesting, less any part withheld into its bond, which has a higher target
-        // two epochs on.
+        // a's route shares of the two lines.
         let a_after = vesting(&a);
-        assert!(a_after > a_mid && a_after - a_mid <= 2.0 * 0.075 + 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
+        assert!((a_after - a_mid - 2.0 * 0.1625).abs() < 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
         let claimed = c.on(move |n| async move {
             let d = n.chain.deployed().unwrap();
             let p = ProviderBuilder::new().connect_http(chain::url());
