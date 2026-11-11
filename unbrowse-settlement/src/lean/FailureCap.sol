@@ -32,11 +32,8 @@ interface IControllers {
 ///      the payer's controller (`LeanSettlement.controllerOf`). And past the `ρ·N` failures every payer has free, a
 ///      failure is free only while the window's free failed lines, by value, stay within `FAIL_VALUE_BPS` of the paid
 ///      lines' value: a payer that pads `n` with one-unit lines to its own entry at a zero fee buys nothing, and one
-///      that pays a wallet the chain can't link loses at least what of each line never comes back to it, which
-///      `FAIL_VALUE_BPS` bounds what it may fail free by (10%, set when that loss was the platform's and the burn's 5%
-///      each; under the 65 / 30 / 5 split the site's 30% and the burn's 5% leave the payer, so the bound is the owner's to
-///      confirm). The views (`failFree`, `chargeableFailures`) read the count rule
-///      alone; the value rule only ever charges more.
+///      that pays a wallet the chain can't link may fail free no more than it can never get back (`FAIL_VALUE_BPS`).
+///      The views (`failFree`, `chargeableFailures`) read the count rule alone; the value rule only ever charges more.
 contract FailureCap {
     /// @notice ρ in basis points: the share of its lines a payer may fail for free (`refund.max_fail_rate`, R10.11).
     uint256 public constant FAIL_RATE_BPS = 2500;
@@ -49,10 +46,12 @@ contract FailureCap {
     ///         (Settlement's `CLAIM_WINDOW` + 1).
     uint64 public constant FAIL_OPEN = 2;
     /// @notice Past the `ρ·N` floor, the most of its paid lines' value a payer's free failed lines may come to over the
-    ///         window, in basis points (OPEN, owner-tunable; 10%, set as the least a payer then lost paying an entry of its
-    ///         own through a wallet the chain can't link, the platform's 5% and the burn's 5%; under the 65 / 30 / 5 split
-    ///         that loss is the site's and the burn's, and the value is the owner's to confirm).
-    uint256 public constant FAIL_VALUE_BPS = 1_000;
+    ///         window, in basis points: 5% (owner, `decide.fail-value-five`). The cap must not exceed what a
+    ///         self-dealing payer can never get back. A payer that pays its own route through wallets the chain can't
+    ///         link, on a site it owns, gets back the route's 65% and the site's 30% and loses only the 5% burn: at 10% it
+    ///         would buy 10 of free failed fetches for every 5 burned; at 5% the allowance costs what it is worth (the
+    ///         same rule as the bounties' 5% use cap).
+    uint256 public constant FAIL_VALUE_BPS = 500;
 
     /// @notice One stream's (payer, agent, voucher epoch) failed lines: the most any of its claimed vouchers signed, and
     ///         how many were claimed. The stream counts the higher.

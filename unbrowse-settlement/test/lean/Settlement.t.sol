@@ -681,11 +681,11 @@ contract LeanSettlementTest is LeanStack {
 
     /// Paid use counts by what it paid (10 November 2026). Forty one-unit lines to another wallet's entry at a zero fee
     /// raise the count's cap to ten, but past the floor's five a failure is free only while the free failures' value
-    /// stays within `FAIL_VALUE_BPS` (10%) of the paid lines': forty units pay for no 10-USDC failure, so the sixth is
-    /// charged. A payer padding through a wallet the chain can't link loses at least 10% of what it pays, which is all
-    /// the cap then lets it fail free.
+    /// stays within `FAIL_VALUE_BPS` (5%) of the paid lines': forty units pay for no 10-USDC failure, so the sixth is
+    /// charged. A payer padding through a wallet the chain can't link loses at least the 5% burn of what it pays, which
+    /// is all the cap then lets it fail free.
     function test_freeFailure_paidUseCountsByWhatItPaid() public {
-        assertEq(s.failures().FAIL_VALUE_BPS(), 1_000);
+        assertEq(s.failures().FAIL_VALUE_BPS(), 500);
         address w = _named("an unlinked wallet");
         bytes32 cheap = _id("an entry at no fee");
         _list(w, cheap, DOMAIN, 0);
@@ -702,6 +702,35 @@ contract LeanSettlementTest is LeanStack {
         uint256 before = s.claimedOf(payer, agent, e0 + 2);
         _claim(x, 5);
         assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "but forty units pay for no 10-USDC failure");
+    }
+
+    /// The value cap is what a self-dealer can never get back (owner, `decide.fail-value-five`). A payer paying its own
+    /// route through a wallet the chain can't link, on a site it owns, gets the route's 65% and the site's 30% back and
+    /// loses only the 5% burn; past the floor every payer has, its free failed value is at most 5 per 100 of its counted
+    /// paid value: exactly what it burned. Here 100 USDC of paid use burns 5 USDC, and past the floor's five free
+    /// failures exactly 5 USDC more of failures go free; the next is charged. (At 10% it would fail 10 free for 5 burned.)
+    function test_freeFailure_aSelfDealerFailsFreeNoMoreThanItBurns() public {
+        assertEq(s.failures().FAIL_VALUE_BPS(), 500);
+        address w = _named("the payer's unlinked wallet");
+        bytes32 own = _id("an entry of the payer's own, through another wallet");
+        _list(w, own, DOMAIN, usd(1 ether));
+        uint256 burned = s.burnBuffer();
+        Signed memory pay = _streamOn(own, agentPk, e0, 100, 100, usd(1 ether));
+        _claimRange(pay, 0, 100);
+        burned = s.burnBuffer() - burned;
+        assertEq(burned, usd(5 ether), "100 USDC of counted paid use burns 5");
+        assertEq(coinFetch.owedOf(w), usd(65 ether), "the route's 65 comes back to the payer's own wallet");
+        _warpEpochs(2);
+        (uint256 lines,,) = _failCounts(e0 + 2);
+        assertEq(lines, 100, "counted: the chain can't link the wallet");
+        Signed memory x = _streamOn(ENTRY_A, agentPk, e0 + 2, 12, 0, usd(1 ether));
+        assertEq(_chargeable(x.v), 0, "the count alone would let 25 fail free");
+        for (uint256 i; i < 10; ++i) {
+            _expectFree(x, i); // the floor's five, then five of one USDC: 5 per 100 of the paid value, what it burned
+        }
+        uint256 before = s.claimedOf(payer, agent, e0 + 2);
+        _claim(x, 10);
+        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(1 ether), "the sixth USDC past the floor is charged");
     }
 
     /// A line count the payer signs buys nothing (issue #180, CHAIN-11): a voucher of nothing saying a billion lines,
