@@ -69,6 +69,52 @@ class PublishedArtifactsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "extra"):
                 module.verify(root, __import__("json").dumps(expected))
 
+    def test_every_file_a_release_publishes_is_one_a_job_recorded(self):
+        # The GitHub release publishes disk images, archives, browser programs and the sdist beside the packages. Each
+        # must be byte for byte what the job that made it recorded, and nothing unrecorded may ride along.
+        import json
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            programs, sdks, published = root / "programs", root / "sdks", root / "published"
+            for folder in (programs, sdks, published):
+                folder.mkdir()
+            made = {
+                programs: {"Unbrowse-13.20.0-macos-arm64.dmg": b"signed disk image", "agent-browser-linux-x64": b"browser"},
+                sdks: {"unbrowse-13.20.0.tgz": b"npm package", "unbrowse-13.20.0.tar.gz": b"sdist", "manifest.json": b"{}"},
+            }
+            for folder, files in made.items():
+                for name, contents in files.items():
+                    (folder / name).write_bytes(contents)
+                    (published / name).write_bytes(contents)
+            recorded = [json.dumps(module.file_hashes([programs])), json.dumps(module.file_hashes([sdks]))]
+            module.verify_files(published, recorded)
+
+            # A disk image swapped after the job that made it, though it is no package the inventory names.
+            (published / "Unbrowse-13.20.0-macos-arm64.dmg").write_bytes(b"replaced by a later job")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                module.verify_files(published, recorded)
+            (published / "Unbrowse-13.20.0-macos-arm64.dmg").write_bytes(b"signed disk image")
+
+            # A file no job recorded.
+            (published / "agent-browser-darwin-arm64").write_bytes(b"unrecorded")
+            with self.assertRaisesRegex(ValueError, "extra"):
+                module.verify_files(published, recorded)
+            (published / "agent-browser-darwin-arm64").unlink()
+
+            # A file recorded twice with different bytes, or a map that is empty (a job that never ran), proves nothing.
+            with self.assertRaisesRegex(ValueError, "two different hashes"):
+                module.verify_files(published, [*recorded, json.dumps({"manifest.json": "0" * 64})])
+            with self.assertRaisesRegex(ValueError, "empty"):
+                module.verify_files(published, [*recorded, "{}"])
+            with self.assertRaises(json.JSONDecodeError):
+                module.verify_files(published, [*recorded, ""])
+
+            # A link is not a recorded file.
+            (published / "link").symlink_to(published / "manifest.json")
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                module.verify_files(published, recorded)
+
 
 if __name__ == "__main__":
     unittest.main()

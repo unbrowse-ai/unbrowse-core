@@ -128,6 +128,14 @@ nothing is published.
 | `npm` | `ubuntu-24.04` (trusted publishing needs GitHub's own runners), environment `release` | each `@unbrowse/<platform>`, then `unbrowse`, under the ref's dist-tag, then `@unbrowse/updates` (`npm-publish.sh`); a version npm has with the same bytes is skipped, so a rerun finishes the job, and one it has with other bytes fails the run |
 | `release` | `blacksmith-2vcpu-ubuntu-2404` | a tag's alone, last, once npm has everything: `gh release create v$VERSION --verify-tag --latest`, with `SHA256SUMS` and stable-named dmgs (`releases/latest/download/Unbrowse-macos-<arch>.dmg`) |
 
+**Every published file is the one its job made.** The job that makes a file records its SHA-256 as a job output, which
+no later job can change (`artifact-hashes.py record-files`): `platforms` records each program archive, disk image and
+browser program before `sdks` runs any third-party build code, `sdks` records every file it hands on (the sdist and the
+manifest too), and `pack-updates` records `@unbrowse/updates`. `npm` and `release` publish a folder only when its files
+are exactly those, byte for byte (`verify-files`); an artifact replaced in between, or a file nobody recorded, stops the
+run. Packages are also checked against the release-signed inventory (`verify-artifact-manifest.mjs`), and the Python
+build tools are installed from hashes (`.github/scripts/requirements-release.txt`, `pip --require-hashes`).
+
 **When a run stops part way.** The GitHub release is the last thing a run makes, so it never names a release npm
 doesn't have, and the run is red.
 
