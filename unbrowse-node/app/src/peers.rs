@@ -151,8 +151,8 @@ impl ServedListings {
         // delisted is withdrawn between nodes by no longer being spread, whether or not a claim ever credited it
         // (R2.16). The chain has a say only once a claim has credited the body's entry: it must still be this wallet's
         // and live. Before that, a listing spreads with no entry on the chain at all (R2.15).
-        let listed: std::collections::HashSet<String> =
-            store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id).collect();
+        // And only while each would still be listed today (`share::listed_today`).
+        let listed: std::collections::HashSet<String> = store::load_routes().into_iter().filter(crate::share::listed_today).map(|r| r.id).collect();
         let book = listing::load_book(&self.0.chain);
         let posted_at = |root: FixedBytes<32>| book.roots.iter().find(|r| r.root == root).map(|r| r.block).unwrap_or(0);
         let mut current: Vec<listing::Proven> = book.current().into_iter().filter(|p| listed.contains(&p.listing.route_id)).collect();
@@ -521,7 +521,7 @@ pub async fn start_serving<B: unbrowse_net::Bodies>(node: Arc<Node>, bodies: Arc
     let kept = announces_kept(&store::load_settings());
     let sites: std::collections::BTreeSet<String> = store::load_routes()
         .iter()
-        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || (r.fetched.is_some() && kept))
+        .filter(|r| crate::share::listed_today(r) || (r.fetched.is_some() && kept))
         .filter_map(|r| unbrowse_net::site_of(&r.site))
         .collect();
     tokio::spawn(async move {
