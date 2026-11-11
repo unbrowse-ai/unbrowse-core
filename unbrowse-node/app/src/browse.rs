@@ -2022,7 +2022,8 @@ fn whose(site: &str, tab: Option<&str>) -> String {
 
 /// Runs one command of the browser CLI on `site`'s browser, in `tab`, in its turn. The first command, which starts the
 /// browser, waits for a walk working in the profile it opens (`hold_profile`): the profile opens in one browser at a
-/// time.
+/// time. The command ends when the CLI does, at the latest at its bound (`mint::most_for`), never when the browser or
+/// the daemon it left running lets go of its output (`mint::ran`).
 fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> Result<std::process::Output, String> {
     let gate = gate(&format!("site:{site}"));
     let verb = args.first().map(|a| a.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
@@ -2036,7 +2037,9 @@ fn run<S: AsRef<std::ffi::OsStr>>(site: &str, tab: Option<&str>, args: &[S]) -> 
         hold_profile(&profile, &what)
     });
     turn.doing(what.clone());
-    cli(site, tab)?.args(args).output().map_err(|e| format!("the node's browser didn't start: {e}"))
+    let mut cmd = cli(site, tab)?;
+    cmd.args(args);
+    unbrowse_learn::mint::ran(cmd, unbrowse_learn::mint::most_for(args)).map_err(|e| format!("the node's browser didn't run {what}: {e}"))
 }
 
 /// The profile `site`'s browser runs in, or starts in.
