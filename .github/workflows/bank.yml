@@ -8,7 +8,9 @@
 # The agent reads pages anyone can write, so its job holds what QA's does: a read-only token kept off the disk, no shell,
 # no web of its own, and a report scrubbed before it leaves.
 #
-# On a pull request the result is also a comment there, one that each later run rewrites. A second job posts it: the
+# A pull request runs it when someone gives it the `bank` label, never on each push: the agent's part spends the Claude
+# subscription's weekly allowance, and a day of pushes once spent all of it. The result is then also a comment there,
+# one that each later run rewrites; for a later commit, take the label off and put it back. A second job posts it: the
 # job the agent ran in never holds a token that can write.
 name: Bank
 
@@ -17,16 +19,12 @@ on:
     - cron: '17 19 * * *'
   workflow_dispatch:
   pull_request:
-    paths:
-      - .github/workflows/bank.yml
-      - .github/qa/writes.md
-      - test-banks/popular-sites/run_bank.py
-      - test-banks/popular-sites/regression.json
-      - test-banks/popular-sites/scratch-node.sh
-      - .github/scripts/claude-credential.sh
+    types: [labeled]
 
+# Another label put on the pull request starts a run of this workflow that does nothing: in a group of its own, so it
+# never cancels the bank that is running.
 concurrency:
-  group: bank-${{ github.ref }}
+  group: bank-${{ github.ref }}-${{ github.event.label.name || 'run' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -34,6 +32,7 @@ permissions: {}
 jobs:
   bank:
     name: Lundy bank
+    if: github.event_name != 'pull_request' || github.event.label.name == 'bank'
     runs-on: blacksmith-6vcpu-macos-latest
     timeout-minutes: 150
     permissions:
@@ -202,7 +201,7 @@ jobs:
   report:
     name: Lundy bank report
     needs: bank
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name == 'pull_request' && github.event.label.name == 'bank'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       pull-requests: write
