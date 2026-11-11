@@ -41,8 +41,7 @@ In the design every passed route fetch splits in USDC three ways (R4.1):
 
 The node that served the body and the platform take nothing from a fee. Fees are USDC, never UNB. The split is a
 constant of the contracts: changing it takes a new deployment. See [Payments and UNB](payments-and-unb.md) for route
-coins; the rule names are those of the current spec, `protocol/spec/` in unbrowse-papers. The copies in
-[`papers/`](../../papers/README.md) are the earlier draft until unbrowse-papers PR 105 merges.
+coins; the rule names are those of the specification ([`papers/protocol.md`](../../papers/protocol.md)).
 
 ## One wallet, many nodes
 

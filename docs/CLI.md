@@ -64,32 +64,49 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 |---|---|
 | `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool and block, or that Settlement isn't deployed. Reads no chain |
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
-| `chain deploy --juror-stake <unb> [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). `--juror-stake` is the value the papers leave OPEN (owner), fixed for the deployment's life and required, with no default: `fraud.juror_stake`, in whole UNB; a missing or zero one is refused before anything is sent (`chain::OpenValues`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+| `chain deploy [--pool <usdc> <unb>]` | On a live chain only: deploys the domain proofs, the four route-coin contracts and Settlement, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`), and writes the network file. Nothing is left to name at deployment: every number is the spec's. `--pool` seeds a stand-in pool with that much of each token; a deploy that would stand one up beside a network's own token without it is refused ([OPERATIONS.md](OPERATIONS.md)) |
 
 ### bounty
 
-Bounties (spec §80, `Bounties.sol`): UNB staked on a route that doesn't exist yet, released only by the poster's
-own passed paid call to a route a builder reports for it. Every command is **running node**: it sends a `bounty_*` owner
-command (§6), and the node signs with its own key, paying the gas; nothing is written by hand. On a network whose
-Settlement names no bounties (`LeanSettlement.bounties()` zero, the default deployment) each says so and sends nothing.
+Bounties (spec ch. 8, `CoinBounties.sol`): a limit order in UNB for a site's routes. The poster releases it by
+confirming an entry of the site after its own paid call on that entry passed and was claimed; after the deadline, use
+of the site by others releases a bounded part, and the rest is the poster's to take back. Every command is **running
+node**: it sends a `bounty_*` owner command (§6), and the node signs with its own key, paying the gas.
 
 | Command | What it does and prints |
 |---|---|
-| `bounty post <intent…> <amount>` | Stakes `amount` UNB from the node's wallet on the intent (the words before it, `"index facebook"`), approving the bounties for exactly that amount first, and taking back whatever the post didn't pull (`bounty_post`). The amount is a whole number of 1,000 UNB (`2000`, `20,000`); anything else is refused here, exit 2, before the node is asked. No fee, no deadline. Prints the stake's id, that each report must be answered within 30 epochs, and the transaction |
-| `bounty report <bounty id> <route>` | Reports a route this node lists (its id, or an entry id `0x…` of the wallet's) against that stake, as the answer to its intent (`bounty_report`). Refused for a route not listed yet, a stake that isn't open, or a stake this wallet already holds a live report on. Prints the report's id |
-| `bounty verify <bounty id> <report id>` | The owner's word to release its open stake on that live report (`bounty_verify`): the node's next passed paid call from the owner's wallet to the report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed (spec §84). Nothing is sent now. A body this node keeps is fetched and paid for again for that call, and the node claims the named line itself. Half goes to the builder (5% of the stake burned and 5% to the platform from that half); the rest stays the owner's stake on the route (`unstake_route` takes it off). Refused for a report that isn't live (a declined report never releases) |
-| `bounty decline <bounty id> [report id]` | Declines the report named, or with none, every live report on the stake in one batch decline (`bounty_decline`): one transaction, free, final, public, and it stops those reports' silence burn |
-| `bounty withdraw <bounty id>` | The first time asks to withdraw (`requestWithdraw`) and prints the epoch it can be done from (30 epochs on); run again then, it takes the UNB back. Refused while a report filed before the ask is unanswered by a batch decline, saying so; reports filed after the ask don't hold it |
-| `bounty list [--mine] [--json]` | Every stake on the network, newest first (`--mine`: the owner's own), each with its amount, state, reports, silence deadline and withdrawal (`bounty_list`) |
-| `bounty show <bounty id> [--json]` | One stake (`bounty_show`): `--json` prints the `BountyView` record |
-| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (spec §88, `bounty_auto`), off until you turn it on: it reports a route it lists when your agent says the route does an open bounty's intent (skipping an intent whose open stakes all belong to posters with at least 3 declines that are at least 80% of the reports they answered); it releases your bounty when your agent makes a passed paid call to a reported entry and says its answer does the intent, and you allow it in the node's own question, once that call is claimed; it declines a report your agent says doesn't, on your yes too (only the agent the reply asked can answer, after its own call to that entry); it lists an unanswered report with 3 epochs of its window left in your agent's replies (`result.bounties.owed`, never as something to call) and the activity log; and at the window's last epoch it declines what is still unanswered, after trying any release your agent approved, so the stake never burns by silence. `off` stops all of it; the commands above work either way. With no argument it prints the state, which `bounty list` also prints first. The window's Settings has the same switch (Answer bounties for me) |
+| `bounty post <site> <amount> [--limit <unb>] [--days <n>]` | Posts `amount` UNB from the node's wallet for `site` (`example.com`), approving the bounties for exactly that amount first (`bounty_post`). `--limit` is the most it pays a coin, fees and tax included (none: buys at market); open 30 days unless `--days` names another. Never sent twice while one may still land |
+| `bounty confirm <bounty id> <entry>` | Confirms one of the owner's bounties for an entry of its site (`bounty_confirm`): it launches the entry's coin, or buys it, within the limit, half staked for the entry's contributor and half for the owner. Refused, with nothing spent, until the owner's own paid call on that entry passed and was claimed since posting |
+| `bounty settle <bounty id>` | After the deadline, fixes what use by others released (`bounty_settle`): at most 5% of the USDC their counting lines paid while it was open, never more than the bounty. Anyone may |
+| `bounty release <bounty id> <entry>` | Releases an entry's share of a settled bounty by use (`bounty_release`): buys the entry's coin within the limit, in proportion to the USDC its lines paid. Anyone may, once per entry |
+| `bounty refund <bounty id>` | Takes back what is the owner's (`bounty_refund`): what a confirmation didn't fill, and after settling what nobody's use reserved |
+| `bounty list [--mine] [--json]` | Every bounty on the network, newest first (`--mine`: the owner's own), each with its site, amount, limit, deadline, state, what use reserved and what its poster may take back (`bounty_list`) |
+| `bounty show <bounty id> [--json]` | One bounty (`bounty_show`) |
+| `bounty auto [on\|off]` | Whether the node takes the bounty steps for you (`bounty_auto`), off until you turn it on: it asks your agent, in the reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty, and on the agent's yes and then your own it confirms once that call's line is claimed. On or off, it settles your bounties past their deadline and takes back what is yours |
 
-What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties`
-(`BountyAsks`: `judge`, `release`, `owed`, `next`), and the agent answers with `unbrowse_judge`: `intent` with verdict
-`right` or `wrong` for a route, or `bounty` and `report` for one of the owner's stakes (`unb judge <route> right
---bounty 4 --report 2`). Each is asked once: the node keeps what the agent said in
-`~/.unbrowse/<chain>/bounty-auto-<wallet>.json`. On a network whose Settlement names no bounties the node does none of
-this and says nothing.
+What the node asks its agent rides on a passed `unbrowse_do` or `unbrowse_call` result as `result.bounties.confirm`
+(the bounty, the entry, the site, the amount and the limit), and the agent answers with `unbrowse_judge`, naming the
+`bounty` and the `entry` (`unb judge <route> right --bounty 4 --entry 0x…`). Each is asked once: the node keeps what
+the agent and the owner said in `~/.unbrowse/<chain>/bounty-auto-<wallet>.json`.
+
+### coin
+
+Route coins (spec ch. 6, `RouteCoins.sol`, `CoinStakes.sol`): each credited entry can have one coin, sold on a curve
+against UNB. A paid fetch buys the entry's coin for its payer and stakes it without any of these commands; they are for
+an owner who trades or stakes by hand. Every command is **running node**, and only the owner's word buys or sells.
+
+| Command | What it does and prints |
+|---|---|
+| `coin`, `coin list` | What the wallet holds, per coin (`coin_holdings`): its entry, unstaked coins, each staked lot (exit delay, earning, pending, asked back and when ready), what its stake earned to claim, USDC a fetch paid whose buy is held, whether the wallet checked the entry, and the coin's price |
+| `coin launch <entry> <unb>` | Launches the coin of an entry this wallet is credited with, with its first buy of `unb` UNB, untaxed (`coin_launch`). Only the entry's credited contributor may |
+| `coin buy <entry> <unb>` | Buys an entry's coin with `unb` UNB on its curve, for at least its quote now less 1% (`coin_buy`). The coins arrive unstaked |
+| `coin sell <entry> <coins>` | Sells unstaked coins for at least the quote now less 1% (`coin_sell`); staked coins are asked back first |
+| `coin stake <entry> <coins> [<delay s>]` | Stakes unstaked coins in the lot of that exit delay, 24 hours unless named (`coin_stake`). They earn from the next epoch close once the wallet has checked the entry |
+| `coin unstake <entry> <delay s> <coins>` | Asks coins back from that lot (`coin_unstake`): they stop earning and counting at once |
+| `coin withdraw <entry> <delay s>` | Takes back the coins asked back from that lot, once its delay has passed (`coin_withdraw`) |
+| `coin claim <entry>` | Claims what the wallet's stake in the coin earned from fetches, in USDC (`coin_claim`) |
+| `coin delay [<s>]` | The exit delay the coins a paid fetch buys for this wallet are staked with (`coin_fetch_delay`); with a number it sets it on the chain. 24 hours until set |
+| `coin dev-buy [<basis points>]` | The listing's first buy (`coin_dev_buy`): when an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB and stakes the coins for the owner. 100 (1%) by default; 0 turns it off. Raising it past the default is asked in the owner's dialog |
 
 ### domain
 
@@ -103,14 +120,6 @@ this and says nothing.
 |---|---|
 | `max-fetch` | The most the node pays to fetch one route another contributor lists (`max_fetch_usdc`, 0.05 USDC by default) |
 | `max-fetch <usdc>` | Sets it, zero or more; at once. 0 uses only free routes and the node's own, which are always free to its own agents |
-
-### auto-stake
-
-| Command | What it does and prints |
-|---|---|
-| `auto-stake` | Earn from routes I use (`auto_stake_unb`, spec §74): the most UNB of the bond the node stakes on the routes its agents pay for or pick; off (0) by default |
-| `auto-stake on <unb>`, `auto-stake <unb>` | Turns it on with that budget, above 0 (`earn_from_use`). `auto-stake on` with no budget is refused, naming the budget: it starts at 0 and the node never picks one (spec §76.1 item 3). Turning it on prints the risk first: a fraud proof on an entry the agents checked through can take that stake and mark the wallet. From the next epoch close the node stakes by paid use |
-| `auto-stake off`, `auto-stake 0` | Turns it off: the stake comes off at the next close, and cools |
 
 ### network
 
@@ -263,7 +272,7 @@ password is the window's alone.
 | `nodes` | One wallet owning several nodes (spec §76.1 item 1.7): the owner's wallet, its deposit, and every agent key it granted, this node's marked (`owner_nodes`). A granted key only pays: each node signs its listings with its own wallet's key (issue #184) |
 | `nodes renew` | Renews the owner's wallet's grants to this node's keys in one step before they run out (`wallet_renew`, spec §76.2 item 3): opens the sign-in page in its renewal mode, which sends them all from the wallet, and prints the same calls as `cast send` lines. Each runs to its key's expiry, 30 days on; the node never asks for a grant without one. `nodes` says when one is due |
 | `money` | The balance in dollars, what agents can spend, what starts the node ("Add $X to start"), each agent's daily limit and what it spent today, earnings, and the page that adds funds (`money`) |
-| `earnings` | What the wallet earned, by where it came from (`earnings`): from your routes, serving and verifying, each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake |
+| `earnings` | What the wallet earned, by where it came from, in USDC (`earnings`): from staking route coins and as a contributor, each claimed and still to take, and the route share its entries' lines sent to their coins. Claims are paid whole: nothing vests |
 | `nodes grant` | The calls the owner's wallet sends so this node's agent keys pay from its deposit, one `authorizeAgent` each at the key's cap and expiry, as `cast send` lines (`wallet_grant`). The node can't send them: a grant is the wallet's own. Once the chain has them the node names the wallet as payer, from the next voucher epoch a key hasn't begun |
 
 ---
@@ -276,7 +285,7 @@ password is the window's alone.
 |---|---|
 | `unbrowse app` | Opens the window, which starts the node when none is running |
 | `unbrowse start` | `unbrowse-node`: runs the node without the window. It serves agents at once and stays off the peer network, saying so, until `unbrowse terms accept` |
-| `unbrowse agent`, `auto-stake`, `chain`, `bounty`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
+| `unbrowse agent`, `chain`, `bounty`, `coin`, `max-fetch`, `network`, `passkey`, `reports`, `restart`, `session`, `share`, `sign-in`, `telemetry`, `terms`, `update`, `vault`, `wallet` … | `unbrowse-node <the same>` (`NODE_COMMANDS`) |
 | `unbrowse skill [dir]` | Puts the agent skill in `dir` (default `~/.claude/skills/unbrowse`). A global npm install does it by itself when Claude Code is there |
 | `unbrowse where` | Where the programs are (`UNBROWSE_BIN`, the app, the platform package, or `PATH`) |
 | `unbrowse <anything else>` | `unb <the same>` (§4) |
@@ -338,8 +347,6 @@ and both SDKs read that file, so a primitive added fails them until each surface
 | `POST /v1/routes/{id}/call` `{inputs}` | `unbrowse_call` | `call` | Calls a route, or another contributor's entry by id, with inputs |
 | `GET /v1/logins` | `unbrowse_logins` | `logins` | The vault's logins and cards, by reference only |
 | `GET /v1/whoami` | `unbrowse_whoami` | `whoami` | The agent's identity |
-| `GET /v1/verify` | `unbrowse_verify_candidates` | `verify-candidates` | With Earn from routes I use on: listed routes ranked by expected pool take per UNB over the next window, less one check, each with its entries |
-| `POST /v1/verify` `{route, entry, amount}` | `unbrowse_verify` | `verify` | Stakes `amount` UNB of the owner's bond on a route and checks it through the entry the agent picks, within the budget and the check budget an epoch; 0 takes it off |
 | `POST /v1/routes/{id}/judge` `{verdict, url?, why?, what?, fields?}` | `unbrowse_judge` | `judge` | What the agent saw in a route's answer, kept on the route (`judged`): `wrong` with `url` and `why` sets it aside for that page, so `do` learns the page afresh or opens it for hands (and a learn that finds the same call opens it); `what` renames it, except a route listed on the network; `fields` become its default fields, never chosen again by the node; `right` with `url` takes back a wrong. A learn of the same call keeps all of it. Each judgment is in the owner's activity |
 | `POST /v1/report` `{kind, summary, expected, got, route_id?, goal?, url?, tool?, error?}` | `unbrowse_report` | `report` | Reports a problem with Unbrowse itself (`kind`: `wrong_data`, `false_success`, `failed`, `slow`, `confusing`, `other`). The node scrubs it, adds the route's shape and the agent's last error, and sends it to the relay, which files it as a public issue on unbrowse-ai/unbrowse (`app/src/report.rs`; the root README's [Bug reports](../README.md#bug-reports)). An agent's report waits for the owner to read and send it in their window (`report_send`, asked in the node's dialog with the text shown): the reply's `report` is `waiting_for_owner`, `off` or `refused`, with what was scrubbed and the report as it would be filed |
 
@@ -368,7 +375,7 @@ JPEG. An unknown command is refused.
 
 Some run only on the owner's yes, asked by the node itself whoever sends them: `wallet_phrase`, `vault_reveal`,
 `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`, `link_wallet`, `wallet_send`, and `save_settings`
-when it raises `max_fetch_usdc` or `check_budget_usdc` (`commands::asks_the_owner`). A withdrawal to a linked wallet
+when it lets the node spend more (`commands::asks_the_owner`, `store::SPENDING`). A withdrawal to a linked wallet
 the node didn't seal asks too (SECURITY.md, "Linking a wallet"). The node opens a
 dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 
@@ -380,7 +387,7 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `link_wallet` | `{owner, nonce, signature}` | Signs the owner in with what their wallet signed |
 | `link_start` | | Opens the `/link` page in the owner's browser, to link a wallet (optional) ([ONBOARDING.md §2](ONBOARDING.md#2-linking-a-wallet-optional)) |
 | `unlink` | | Forgets the owner's signature. The wallet's grants to this node's keys stay on the chain until they run out or the wallet revokes them: only the wallet can |
-| `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, and `earnings` (`available`, `on_hold` in USDC, `security_hold` in UNB). Every sum a decimal string |
+| `money` | | The Money screen: `balance`, `available_to_spend`, `needed_to_start` (the smallest top-up that starts the node: registration, deposit floor and network fees, less what it holds), `add_funds_url` (`{site}/fund/#node=…&chain=…&min=…&nonce=…`), `payments` (`test`, `open`, `not_open`, `offline`, `starting`), `parts`, each agent's `daily_limit`, `spent_today` and `pays_from`, `earnings` (`available`: the route shares ready to take, in USDC) and `first_buys`. Every sum a decimal string |
 | `add_funds` | | Opens the page that adds funds in the owner's browser; answers `url` and `opened` |
 | `funding` | | On a live chain: what the key lacks for gas, what its identity needs once (`identity_usdc`), its deposit and what to send (`fund_usdc`), and Arc's CCTP and Gateway contracts for USDC from another chain (`other_chains`) |
 | `share_status` | | What `share` prints, as JSON (`autolist::view`) |
@@ -416,60 +423,48 @@ dialog, or on a node with no screen waits on the owner passphrase (`confirm`).
 | `confirm` | `{id, passphrase}` | Allows a waiting question with the owner passphrase, or refuses it with none; 3 wrong refuse it, 5 wrong in a row lock all for 15 minutes. `unbrowse-node confirm` sends it from the terminal |
 | `wallet_export` | `passphrase` | An encrypted backup of the node's key (`address`, `backup`: keystore JSON) |
 | `wallet_import` | `backup`, `passphrase` | Restores the key the backup holds, keeping the one it replaces |
-| `earn_from_use` | `on`, `budget_unb` | Earn from routes I use: on with a budget above 0, or off; on without one is refused by name |
 | `agent_set_cap` | `index`, `cap_usdc` | An agent key's cap an epoch, kept at renewal |
 | `wallet_grant` | | What the owner's wallet sends so this node's keys pay from its deposit |
 | `wallet_send` | `{to, amount}` | Sends USDC from the node's address to `to`, on the owner's yes: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the top-up leaves out of the deposit. Where USDC is the gas, keeps what a full claim batch needs |
 | `owner_nodes` | | The owner's wallet, its deposit, every key it granted, and `renew_by` when a grant runs out within a week |
 | `wallet_renew` | | Renews the wallet's grants in one step: the page's url, whether it opened, and the calls |
-| `earnings` | | Earnings by source: `routes`, `serving`, `verifying`, each `earned`, `vesting`, `withdrawable`, `withdrawn`, `to_bond`, `uncollected`, `held`; and the wallet's `vesting` and `withdrawable` |
-| `collect_earnings` | | Collects every route pool with something to collect; the transactions |
 | `wallet_restore` | `{words}` | Restores the root key from them |
 | `chain_status` | | Whether the chain is up, its error, RPC, network and deployment |
-| `wallet` | | Balances, deposit, bond, vesting |
 | `faucet` | `{amount}` | Mints test tokens: only the token's owner, so a devnet's |
 | `deposit` | `{amount}` | Deposits Settlement USDC |
 | `request_withdraw` | `{amount}` | Asks to withdraw; it waits 2 epochs |
 | `withdraw` | | Withdraws what is due |
-| `withdraw_vested` | | Withdraws vested earnings |
-| `stake_route` | `{id, amount}` | Stakes UNB on any route (the built economy; the route-coin design replaces the bond and the route pool with a coin per route and is not built, see [MONEY.md](MONEY.md)): its own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake (spec §85); it earns from the route's pool from the epoch after this node checks it, and keeps earning until it is taken off (spec §91). The node's verifier checks the routes it stakes on |
-| `unstake_route` | `{id, amount}` | Takes stake off a route at once; it cools for 30 epochs, still reachable by a fraud proof about the route |
-| `release_route` | `{id}` | Frees stake that has cooled |
-| `check_route` | `{id}` | Checks a staked route now: a paid fetch of another identity's entry, claimed by this node at once |
-| `collect_pool` | `{id}` | Collects what the stake on a route earned; it vests, or is burned while the wallet is marked |
-| `backing` | | The routes and entries this wallet backs with stake, which the node staked by its agents' use or pick, the budget, and the risk |
-| `fraud_commit` | `{proof}` | Commits to a fraud proof (two listings one key signed for one route and version, with different bodies); answers the case's pair id |
-| `fraud_reveal` | `{proof}` | Reveals it from the next epoch: convicts the signer and freezes its route's backers for the 7-epoch vote |
-| `register_backers` | `{id}` | Freezes every backer of a route an open proof reaches |
-| `fraud_close` | `{pair, id}` | Closes a case after its vote and settles the route's frozen backers |
-| `mark_broken` | `{id, version}` | Marks a version of this node's route broken, sparing backers of a later proof on it |
-| `vote_commit` | `{pair, accidental}` | A juror's committed vote; answers the salt |
-| `vote_reveal` | `{pair, accidental, salt}` | Reveals it in the vote's last epoch |
-
-After `fraud_commit` and `vote_commit` the node needs no more commands: each pass (`chain::cases_pass`) reveals the proof
-once its delay is over, registers the route's backers while the vote runs, closes the case and settles the backers, and
-reveals the vote in its one epoch. It keeps what those steps need in `court.json`, written before the transaction is sent.
-It also settles this wallet's own frozen stake once a vote is over, closing the case if nobody has. The commands above
-stay for doing a step by hand, and `fraud_close` can be called again to take up backers it couldn't settle.
-| `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
+| `wallet` |  | The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split. |
+| `earnings` |  | What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests. |
+| `collect_earnings` |  | Takes everything waiting for the wallet: each route coin's stake earnings in USDC and the route shares the fetch owes it as a contributor. Answers the transactions. |
+| `coin_holdings` |  | What the wallet holds in route coins, per coin: its entry, the coin's state, unstaked coins, each staked lot (exit delay, earning, pending, asked back and when ready), what its stake earned to claim, USDC a fetch paid whose buy is parked, whether the wallet checked the entry and its latest paid call passed (both needed for its stake to earn and count), and the coin's price; the route shares the fetch owes it as a contributor, and the exit delay its fetches stake with. |
+| `coin_launch` | `{entry, unb}` | Launches the route coin of an entry this wallet is credited with (its id, `entry`), with its first buy of `unb` UNB from the wallet, untaxed, for the wallet: only the entry's credited contributor may. Never sent twice while one may still land. |
+| `coin_dev_buy` | `{bps}` | The listing's first buy: once an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB at that moment, in basis points, and stakes the coins for the owner (`decide.dev-buy-default-on`). 100 (1%) by default; 0 turns it off. A wallet with no UNB, or too little for the curve to sell anything, launches nothing, and the route still lists. With `bps` it sets it (raising it past the default is asked in the owner's dialog: it spends UNB by itself); null only reads it. |
+| `coin_buy` | `{entry, unb}` | Buys an entry's coin with `unb` of the wallet's UNB, on its curve, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`). |
+| `coin_sell` | `{entry, coins}` | Sells `coins` of the wallet's unstaked coins of an entry, for at least the quote now less 1% (staked coins are asked back first, coin_unstake). Only the owner's word sells a coin. |
+| `coin_stake` | `{entry, coins, delay}` | Stakes `coins` of the wallet's unstaked coins of an entry in its lot of exit `delay` seconds (null: 24 hours, `route_coin.unstake_delay`). They earn from the next epoch close once the wallet has checked the entry, and count in the entry's rank by their delay while the wallet's own latest paid call on it passed. |
+| `coin_unstake` | `{entry, delay, coins}` | Asks `coins` back from the wallet's lot of exit `delay` seconds in an entry's coin: they stop earning and counting at once, and coin_withdraw takes them back after that lot's delay. |
+| `coin_withdraw` | `{entry, delay}` | Takes back the coins asked back from the wallet's lot of exit `delay` seconds in an entry's coin, once ready. |
+| `coin_claim` | `{entry}` | Claims what the wallet's stake in an entry's coin earned from fetches, in USDC. |
+| `coin_fetch_delay` | `{delay}` | The exit delay, in seconds, the coins a paid fetch (or a bounty) buys for this wallet are staked with (`coin.fetch-stakes`); with `delay` it sets it on the chain, null only reads it. 24 hours until set. |
+| `coin_rank` | `{entries}` | Entries' ranks as this node computes them from the chain (`rank.score`: the square root of their counted stake's collateral value times their coin's time-weighted market cap, in UNB; 0 is no rank), with the counted stake, collateral, market cap and price each was valued at. A pick goes to entries in proportion to their rank, keeping 5% of reads for entries with none. |
 | `domain_status` | `{domain}` | The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow; for an unproven domain, a `note` that only DNSSEC proves one |
 | `advance_day` | | Devnet only: mines an epoch of blocks, its clock moving with them |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
 | `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
 | `delist_route` | `{id}` | Delists one, and keeps it off |
-| `hold_route` | `{id, on}` | Holds or releases a route on chain |
-| `routes_on_chain` | | Each route's listing, fee, hold and this node's stake as the chain has them |
+| `routes_on_chain` | | What the chain says of each kept route: whether it is listed and live, its fee, whether this node holds it to serve, its entry's route coin, the owner's coins of it (staked and unstaked), and the entry's rank |
 | `agents_spend` | | Each agent's spend this epoch against its cap |
 | `claim_now` | | Claims every line at once, the lines it holds as a watchtower for other payers included |
 | `board` | | The leaderboard |
-| `bounty_post` | `{intent, amount}` | Stakes UNB (a whole number of 1,000) on an intent no route answers yet; answers a `BountyDone` with the stake's id |
-| `bounty_report` | `{id, route}` | Reports a route this node lists, or an entry id of the wallet's, for a stake's intent |
-| `bounty_verify` | `{id, report}` | Releases one of the owner's open stakes on the report named, with the owner's own claimed, passed paid call to its entry |
-| `bounty_decline` | `{id, report?}` | Declines through one report (it and every one before it), or every report counted |
-| `bounty_withdraw` | `{id}` | Asks to withdraw an open stake, or takes it back once the 30 epochs have passed and no counted report is undeclined |
-| `bounty_list` | `{mine?}` | Every stake as a `BountyView`: amount, state, reports, `silence_deadline`, `burnable`, `withdraw` (`none`, `waiting`, `blocked`, `ready`, `closed`) and `exit_at` |
-| `bounty_show` | `{id}` | One `BountyView` |
-| `bounty_auto` | `{on?}` | Whether the node takes the bounty steps for the owner (spec §88): `on` sets it, null reads it; answers `{on}` |
+| `bounty_post` | `{site, amount, limit, days}` | Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which launches or buys that entry's coin, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land. |
+| `bounty_confirm` | `{id, entry}` | Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it launches or buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, with nothing spent. Never sent twice. |
+| `bounty_settle` | `{id}` | After a bounty's deadline, fixes what its site's use by others releases (at most 5% of the USDC their counting lines paid while it was open, never more than the bounty); the rest becomes the poster's. Anyone may. |
+| `bounty_release` | `{id, entry}` | Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry. |
+| `bounty_refund` | `{id}` | Takes back what is the owner's of one of its bounties: what a confirmation didn't fill, and after its deadline (settling it first) what nobody's use reserved. |
+| `bounty_list` | `{mine}` | Every bounty on the network, newest first, each with its site, amount, limit, deadline, state (open, to settle, confirmed, settled), what use reserved and what its poster may take back; `mine` keeps the owner's own. |
+| `bounty_show` | `{id}` | One bounty: its site, amount, limit, deadline, state, what use reserved and what its poster may take back. |
+| `bounty_auto` | `{on}` | Whether the node takes the bounty steps for the owner, off until the owner turns them on: it asks the owner's agent, in the reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty; on the agent's yes and then the owner's own, it confirms the bounty once that call's line is claimed. Either way it settles the owner's bounties past their deadline, takes back what is the owner's, and releases by use the shares of entries the owner lists. `on` sets it; null only reads it. The other bounty commands work either way. |
 | `hands` | | Pages the owner can take |
 | `hands_watch` | `{site}` | Starts the live picture of a site's page |
 | `hands_stop` | | Stops it |
@@ -482,6 +477,23 @@ stay for doing a step by hand, and `fraud_close` can be called again to take up 
 | `update_status` | | The running and newest versions, the channel, and any halt |
 | `update_now` | | `update`: checks now and restarts into a newer release |
 | `restart` | | `restart` |
+| `accept_terms` | `{keep_off}` | Records that the owner was shown the current terms, and their answer on the network: `keep_off` keeps the node off it, else it joins. Answers the settings as kept. |
+| `card_limit` | `{card, site, per_payment, per_day}` | Stores per-payment and per-day limits for a card on one site. Card fills and route calls currently always ask because the node cannot bind a checkout amount and currency to the outgoing charge. A per_payment of 0 removes the stored limit. |
+| `card_limits` |  | Stored per-payment and per-day limits for each card and site, and what was counted today. Unknown or unbound charge amounts are never counted as within a limit. |
+| `chain_kept` |  | The writes the node signed that must not go twice (a deposit, a stake, a bounty post, a registration, a USDC send) whose fate it can't prove yet, each with whether what it would change reads otherwise than before, as the node's RPC reads it (a hint, never a proof). Each stays until its block proves it landed or didn't, or you let it go with chain_kept_release. |
+| `chain_kept_release` | `{key}` | Forgets one kept write (by its key, from chain_kept) after you have checked on the chain that it never landed, so the node may send it again. Always asked in your own dialog: a write let go that may still land can be paid twice. |
+| `checkout_holds` |  | The sites held for a card checkout: from the moment the owner is asked about a card for a site until they say the checkout is finished or dismissed, no agent command reaches the site, nor any host the checkout names (its frames, its forms' actions, what its pages submitted to), and no route, heal or shared route of the node is sent there. While any checkout is held, the node also calls no route of any method on any site, runs no agent command in any page of any site but close and the tab's address and title, pauses the agent's other open pages, and its browsers reach only the held hosts (the checkout's own browser reaches any). Each with the hosts held (at most 8 besides the site; `more` counts those it named past them), since when, when the owner is next reminded (once a day: time never ends a hold), and what the owner should be told. |
+| `checkout_release` | `{site, how}` | The owner says a held checkout is finished or dismissed (site `*`: every one), and agents may act on the site again. Only the owner ends a hold: asked in the node's own dialog, never by an agent. |
+| `entries` | `{site}` | Every route listed on the chain with its live entries, the default first and unverified ones tagged, ranked by this node from the chain's own record. `site` keeps one site's. |
+| `keep_card_codes` | `{on}` | Whether the vault keeps card security codes (#185), off until the owner turns it on. Card rules (PCI DSS) forbid keeping a code after a payment is authorised, even encrypted. Off, a card is kept with no code and a checkout asks the owner to type it; on, a card added from then on keeps its code, and an agent pays with it where a checkout asks, a route call too. Turning it on asks the owner first; turning it off forgets every kept code at once. `on` sets it; null only reads it. Answers whether it is on and the cards whose code it just forgot. |
+| `listing_sign` | `{id, signature}` | Hands the node the owner's wallet's signature of a listing listings_to_sign names, by its id. The node takes only the wallet's own signature, never an agent key's or anyone else's, then puts the listing under a root and spreads it under the wallet's identity. Signing sends no transaction. |
+| `listings_to_sign` |  | The listings this node keeps for the owner's wallet to sign. A node linked to the owner's wallet lists under the wallet's one identity, and only the wallet's own key signs a listing, never an agent key (issue #184), so a node that doesn't hold that key asks the owner to sign each one. Each is said in plain words and given as the EIP-712 typed data the wallet signs (eth_signTypedData_v4). Empty when the node lists under its own wallet. |
+| `open_link` | `{link, ask_network}` | What an unbrowse:// link names: a site's routes, or one route. Calls nothing and pays nothing. A link can come from any page, so by default only this node's own routes are shown and the peer network is asked nothing; `ask_network`, sent when the owner clicks for more, also shows the routes the network lists and the chain proves. |
+| `report_discard` | `{fingerprint}` | Drops an agent's waiting bug report unsent. |
+| `report_send` | `{fingerprint}` | Sends an agent's waiting bug report, as it waits, to be filed as a public issue: asked in the node's own dialog, which shows the report's text. |
+| `reports_waiting` |  | The bug reports agents wrote that wait for the owner: each with its fingerprint, when it was written, and what it would be filed with as a public issue. Nothing an agent writes is sent until the owner sends it. |
+| `share_approve` |  | The owner has looked at the routes waiting to be shared and lets the first listing go now, rather than a day after the node told them (R2.8). |
+| `terms_text` |  | The terms of service and privacy policy this node asks its owner to acknowledge, as they are written. |
 
 ---
 

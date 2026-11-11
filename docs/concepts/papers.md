@@ -2,9 +2,8 @@
 
 The thinking behind Unbrowse is written down in full in the unbrowse-papers repository, and copied into this
 repository's [`papers/`](../../papers/README.md). The design changed on 10 November 2026 to **route coins**: each listed
-route body has its own coin, traded against UNB, and every passed fetch buys that coin for its payer and stakes it. The
-copies in `papers/` are the earlier drafts, from before route coins, until unbrowse-papers PR 105 merges; a CI check
-keeps them byte copies of the papers repository, so they change only then. The links below open those copies.
+route body has its own coin, traded against UNB, and every passed fetch buys that coin for its payer and stakes it. A CI check
+keeps the copies in `papers/` byte copies of the papers repository. The links below open those copies.
 
 | Paper | Read it for, in the current design |
 | --- | --- |
