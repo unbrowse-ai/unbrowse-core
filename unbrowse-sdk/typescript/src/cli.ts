@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 
@@ -130,29 +130,89 @@ function installedApps(): string[] {
 }
 
 /**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, or a newer one installed in
- * Applications signed by the vendor's team (`trustedApp`). `undefined` when there is none.
+ * The app `UNBROWSE_APP` names, held to the same rule as one installed elsewhere (`trustedApp`): it runs when it is the
+ * package's own app, or its signature checks and names the vendor's team (the pinned one, else the package app's).
+ * An environment variable is inherited by everything started from the shell that set it, so naming an app is not
+ * vouching for it. `undefined` when it isn't there or doesn't hold.
+ */
+export function namedApp(
+  named: string,
+  own: string | undefined,
+  pinned: string | undefined,
+  team: (app: string) => string | undefined = teamOf,
+): string | undefined {
+  const app = newestApp([named]);
+  if (app === undefined) return undefined;
+  if (own !== undefined && resolve(app) === resolve(own)) return app;
+  const vendor = pinned ?? (own === undefined ? undefined : team(own));
+  return vendor !== undefined && team(app) === vendor ? app : undefined;
+}
+
+/**
+ * The variable that runs an app with its signature unchecked: a build of one's own, which no team signed. Its value
+ * must be the app's absolute path, nothing else, and every run says on stderr that signature checks are off
+ * (`uncheckedWarning`), so it can't be on without the owner seeing it.
+ */
+export const UNCHECKED_APP = "UNBROWSE_UNCHECKED_APP";
+
+/**
+ * The app `UNBROWSE_UNCHECKED_APP` names, run with no signature check, and what to say about it on every run; or, when
+ * the value isn't an app's absolute path, no app and why it was ignored. Both `undefined` when it isn't set.
+ */
+export function uncheckedApp(env: NodeJS.ProcessEnv = process.env): { app?: string; said?: string } {
+  const named = env[UNCHECKED_APP];
+  if (!named) return {};
+  const app = isAbsolute(named) ? newestApp([named]) : undefined;
+  if (app === undefined) {
+    return { said: `unbrowse: ${UNCHECKED_APP} is set to "${named}", which isn't the absolute path of an Unbrowse app; ignoring it.` };
+  }
+  return {
+    app,
+    said:
+      `unbrowse: WARNING: signature checks are OFF. Running ${app} because ${UNCHECKED_APP} names it: nothing checked ` +
+      `who built or signed it. Unset ${UNCHECKED_APP} unless you put it there for a build of your own.`,
+  };
+}
+
+/** What to say on stderr on every run while `UNBROWSE_UNCHECKED_APP` is set; empty otherwise. */
+export function uncheckedWarning(env: NodeJS.ProcessEnv = process.env): string {
+  return uncheckedApp(env).said ?? "";
+}
+
+/**
+ * The Unbrowse app, on a Mac: the one `UNBROWSE_UNCHECKED_APP` names, unchecked and said so; else the one
+ * `UNBROWSE_APP` names when it holds to the vendor's team (`namedApp`), and none if it doesn't; else the one the
+ * platform package brings, or a newer one installed in Applications signed by the vendor's team (`trustedApp`).
+ * `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
+  const unchecked = uncheckedApp().app;
+  if (unchecked !== undefined) return unchecked;
   const env = process.env.UNBROWSE_APP;
   if (!env && process.platform !== "darwin") return undefined;
-  if (env) return newestApp([env]);
   const pkg = platformDir();
   const own = pkg === undefined ? undefined : newestApp([join(pkg, "Unbrowse.app")]);
+  if (env) return namedApp(env, own, pinnedTeam());
   return trustedApp(own, installedApps(), pinnedTeam());
 }
 
 /**
- * Why an installed app wasn't run, when one is there and none is: this package names no team to hold it to. Empty
- * otherwise.
+ * Why an app that is there wasn't run, when none is: this package names no team to hold it to, or it isn't that team's.
+ * Empty otherwise.
  */
 export function passedOver(): string {
-  if (process.env.UNBROWSE_APP || process.platform !== "darwin" || appBundle() !== undefined) return "";
-  const found = newestApp(installedApps());
+  if (uncheckedApp().app !== undefined || appBundle() !== undefined) return "";
+  const env = process.env.UNBROWSE_APP;
+  if (!env && process.platform !== "darwin") return "";
+  const found = env ? newestApp([env]) : newestApp(installedApps());
   if (found === undefined) return "";
-  return pinnedTeam() === undefined
-    ? ` ${found} is there, but this package names no signing team to check it against, so it isn't run; set UNBROWSE_APP=${found} to run it on your own word.`
-    : ` ${found} is there, but it isn't signed by the team this package names, so it isn't run.`;
+  const why = pinnedTeam() === undefined
+    ? `this package names no signing team to check it against`
+    : `it isn't signed by the team this package names`;
+  return (
+    ` ${found} is there, but ${why}, so it isn't run. For a build of your own that no team signed, ` +
+    `${UNCHECKED_APP}=<its absolute path> runs it with signature checks off, and says so on every run.`
+  );
 }
 
 /**
@@ -337,6 +397,9 @@ function main(args: string[]): number {
 // Run as the command (npm links it, so the path is followed), not when imported.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
+  // Every run, whatever the command: an unchecked app is never on quietly.
+  const unchecked = uncheckedWarning();
+  if (unchecked) console.error(unchecked);
   if (args[0] === "mcp" && args.includes("--agent")) {
     // An agent named, not its token: `unb mcp --agent` reads the owner's grant for it as it starts.
     process.exit(run("unb", args));
