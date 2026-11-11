@@ -2169,6 +2169,12 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 
 /// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
 /// route's answer, so they are left out rather than decoded.
+///
+/// What is bounded and what isn't: the walk keeps at most each body's own cap and [`WALK_BODIES_CAP`] in all
+/// ([`KeptBodies`]), so the capture written to disk and read back is bounded. The body asked for here is not: it comes
+/// whole from the browser, as large as whatever the browser itself kept of the answer, and is held in memory until
+/// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
+/// single answer the browser already holds bounds this read, and the node does not.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
     client
         .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
