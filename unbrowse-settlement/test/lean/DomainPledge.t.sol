@@ -12,7 +12,7 @@ import {TestZone} from "./fixtures/TestZone.sol";
 /// weighs it as it stood at the request, whatever it does after. Its answer deposits are taken from the lock at
 /// `commit`, with no approval. The draw is seeded by the hashes of the sixteen blocks of a window, so no single block
 /// chosen in advance decides it.
-contract DomainPledgeTest is WitnessBase {
+abstract contract DomainPledgeBase is WitnessBase {
     /// A wallet holding `amount` UNB, approved to Domains for it, on no list.
     function _holder(string memory name, uint256 amount) internal returns (address w) {
         w = _wallet(name);
@@ -35,6 +35,11 @@ contract DomainPledgeTest is WitnessBase {
         }
     }
 
+}
+
+/// Locking, unlocking and the weight history. (The suite is two contracts: one test contract of all of it outgrows what
+/// solc's via-IR assembler can lay out, "Tag too large for reserved space".)
+contract DomainPledgeTest is DomainPledgeBase {
     // ─────────────────────────────────────────── lock, requestUnlock, withdrawUnlocked
 
     /// `lock` pulls exactly the UNB it is asked for into Domains; `requestUnlock` moves nothing, but marks it leaving
@@ -266,6 +271,10 @@ contract DomainPledgeTest is WitnessBase {
         }
     }
 
+}
+
+/// The seed window, eligibility fixed at the request, the unlock delay, and answer deposits from the lock.
+contract DomainPledgeDrawTest is DomainPledgeBase {
     // ─────────────────────────────────────────── the seed window
 
     /// No draw until every block of the window is mined: the seed block and the fifteen after it.
