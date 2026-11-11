@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
 import {Merkle} from "../utils/Merkle.sol";
@@ -51,6 +51,7 @@ contract ClaimsHandler is Test {
     uint256 public burnedOut; // burn buffer swapped or repaid by `burnBatch`
     uint256 public replaysPaid; // replays of a claimed batch that went through (must stay 0)
     uint256 public claims;
+    uint256 public legFailures; // coin calls that failed inside a claim (must stay 0 with the real set)
     mapping(bytes32 => uint256) internal _total;
     mapping(bytes32 => uint64) internal _lines;
     mapping(bytes32 => uint64) internal _passed;
@@ -120,8 +121,13 @@ contract ClaimsHandler is Test {
     function _send(address payer, bytes memory data, LeanSettlement.Line[] memory ls) internal {
         uint256 before = _balance(payer);
         uint256 held = usdc.balanceOf(address(s));
+        vm.recordLogs();
         (bool ok,) = address(s).call(data);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
         if (!ok) return; // a deposit too small or a cap: the claim reverts whole
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == address(s) && logs[i].topics[0] == LeanSettlement.LegFailed.selector) ++legFailures;
+        }
         uint256 paid = before - _balance(payer);
         charged += paid;
         routeOut += held - usdc.balanceOf(address(s));
@@ -416,6 +422,12 @@ contract ClaimsInvariantsTest is LeanClaims {
 
     function _owedTo(address coin, address w) internal view returns (uint256 u) {
         (u,,) = coinStakes.owedOf(coin, w);
+    }
+
+    /// The real coin contracts never fail inside a claim: every count, route share and note lands.
+    function invariant_no_leg_of_the_real_set_fails() public view {
+        assertEq(h.legFailures(), 0);
+        assertEq(s.heldRoute(), 0);
     }
 
     function invariant_no_line_is_paid_twice() public view {
