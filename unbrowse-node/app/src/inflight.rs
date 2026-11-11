@@ -334,7 +334,7 @@ pub async fn pass<P: Provider>(p: &P) {
 }
 
 /// `call` as a signed transaction of `me`'s, filled as the node's provider fills every write: the next nonce by the
-/// RPC's pending count, its own gas estimate and its fee estimate.
+/// RPC's pending count, its own gas estimate with `rpc::NEXT_BLOCK_GAS` over it, and its fee estimate.
 async fn signed<P, D>(call: &alloy::contract::CallBuilder<P, D>, me: Address, wallet: &NodeWallet) -> Result<(TxEnvelope, rpc::Priced), String>
 where
     P: Provider + Clone,
@@ -346,7 +346,7 @@ where
     // The chain the node runs on, which the RPC must agree it is (`rpc::same_chain`), never only its word.
     tx.chain_id = Some(rpc::same_chain(p, wallet.chain()).await?);
     tx.nonce = Some(p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?);
-    let gas = p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?;
+    let gas = p.estimate_gas(tx.clone()).await.map_err(|e| e.to_string())?.saturating_add(rpc::NEXT_BLOCK_GAS);
     let priced = rpc::priced(p, gas).await?;
     tx.gas = Some(priced.gas);
     tx.max_fee_per_gas = Some(priced.max_fee);
