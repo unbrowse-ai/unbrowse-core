@@ -227,6 +227,13 @@ owner's own account.
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace
   it ([MONEY.md](docs/MONEY.md)).
+- **A GET that changes something is repeated while the node learns.** A route is checked against the site before it
+  is kept: the node calls a newly learned read route as the walk called it, and again with a word nobody searches for,
+  to see whether its answer hears the caller (`learn::hears`), and a trial calls it to see that the site answers
+  (`learn::mint_trial`). These calls go with the owner's session for the site. A route is read or write by its method
+  (`ledger::writes`): every `GET` and `HEAD` is a read, and writes are never repeated at learn time. A site that
+  changes state on a `GET` (an unsubscribe link, a one-click confirm) therefore sees that `GET` again, once or twice,
+  while the node learns the page. The node's own routes only: a route another node listed is never probed this way.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the
