@@ -445,35 +445,64 @@ pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -
 /// holds the body's entry, it must be credited to this listing's contributor, live and for the site it names: a reader
 /// holds to the chain's credit, the earliest listing shown, and a listing that is really earlier moves it by [`contest`].
 pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String> {
-    let d = chain.deployed()?;
+    judge(chain, p).await.map_err(Refused::said)
+}
+
+/// Why a listing wasn't kept: a rule turned it away, from the listing itself or from what the chain answered, which
+/// the same listing would meet again; or a read went unanswered (the RPC failed, timed out or reverted), which says
+/// nothing about the listing and may go otherwise when read again.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refused {
+    Rule(String),
+    Unread(String),
+}
+
+impl Refused {
+    pub fn said(self) -> String {
+        match self {
+            Refused::Rule(s) | Refused::Unread(s) => s,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    /// What the listing's own checks say is a rule.
+    fn from(s: String) -> Refused {
+        Refused::Rule(s)
+    }
+}
+
+/// [`verify`], with each refusal told apart by whether a rule made it or a read failed to answer.
+async fn judge(chain: &chain::Chain, p: &Proven) -> Result<Verified, Refused> {
+    let d = chain.deployed().map_err(Refused::Unread)?;
     let domain = chain::domain(&d);
     let signer = p.listing.signer(&domain)?;
     // What needs no chain first, then the reads that turn a forged listing away soonest, so one costs a single read.
     p.check(&domain, signer)?;
-    let key = identity_key(chain, &p.listing.agent_id).await?;
+    let key = identity_key(chain, &p.listing.agent_id).await.map_err(Refused::Unread)?;
     let contributor = key;
     // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
     // `Listings.signedFor`): a key the wallet granted signs no listing (issue #184).
     if signer != key {
-        return Err("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into());
+        return Err(Refused::Rule("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into()));
     }
-    let root_block = chain::root_block(chain, p.root).await?;
+    let root_block = chain::root_block(chain, p.root).await.map_err(Refused::Unread)?;
     if root_block == 0 {
-        return Err("the listing is in no posted root".into());
+        return Err(Refused::Rule("the listing is in no posted root".into()));
     }
-    let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
+    let entry = chain::entry_by_hash(chain, p.listing.entry()).await.map_err(Refused::Unread)?;
     let credited = match entry {
         None => false,
         Some((by, entry)) => {
             if by != contributor {
-                return Err("the body's entry is credited to another contributor's listing".into());
+                return Err(Refused::Rule("the body's entry is credited to another contributor's listing".into()));
             }
             if !entry.live {
-                return Err("the entry is delisted".into());
+                return Err(Refused::Rule("the entry is delisted".into()));
             }
             let site = if p.listing.is_skill() { FixedBytes::ZERO } else { chain::domain_hash(&p.listing.site) };
             if entry.domain_hash != site {
-                return Err("the entry is for another site".into());
+                return Err(Refused::Rule("the entry is for another site".into()));
             }
             true
         }
@@ -481,14 +510,15 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     if !credited {
         sut_reachable!("a listing no claim has shown yet was read and kept", &serde_json::json!({ "content": p.listing.content_id }));
     }
-    let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
+    let (fee, fee_units) = price(chain, contributor, &p.listing).await.map_err(Refused::Unread)?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
 }
 
-/// How long a lookup's chain check of one listing stands, whatever it found (kept, refused, or the chain unread): long
+/// How long a lookup's chain check of one listing stands when it found an answer (kept, or refused by a rule): long
 /// enough that searching again and again reads the chain once for the same listings, short enough that a listing a
-/// claim has since credited, delisted or repriced reads as it is now soon after. Paying for a use checks afresh
-/// (`share::listing_of`), never from here.
+/// claim has since credited, delisted or repriced reads as it is now soon after. A check whose read went unanswered is
+/// never kept: it said nothing about the listing, so a failing RPC can't leave an honest listing out of lookups past
+/// the failure. Paying for a use checks afresh (`share::listing_of`), never from here.
 const CHECK_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 /// Checks remembered, at most.
 const CHECKS_REMEMBERED: usize = 4096;
@@ -556,11 +586,13 @@ impl ChainChecks {
     }
 
     /// The listing `key` names, checked by `run` unless a check of it is fresh. A new check waits for a place among
-    /// those at once and needs the allowance; with none left the listing is left out, and that is not remembered.
+    /// those at once and needs the allowance; with none left the listing is left out, and that is not remembered. What
+    /// the check found is remembered only if it answered (kept, or refused by a rule): one whose read failed is checked
+    /// again by the next lookup that finds the listing, within the allowance.
     pub async fn check<F, Fut>(&self, key: FixedBytes<32>, run: F) -> Result<Verified, String>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Verified, String>>,
+        Fut: std::future::Future<Output = Result<Verified, Refused>>,
     {
         if let Some(found) = self.found(key, std::time::Instant::now()) {
             return found;
@@ -573,7 +605,10 @@ impl ChainChecks {
         if !self.spend(std::time::Instant::now()) {
             return Err("the node has checked as many listings against the chain as it may for now".into());
         }
-        let found = run().await;
+        let found = match run().await {
+            Err(Refused::Unread(said)) => return Err(said),
+            found => found.map_err(Refused::said),
+        };
         self.keep(key, found.clone(), std::time::Instant::now());
         found
     }
@@ -592,10 +627,10 @@ pub fn check_key(domain: &Eip712Domain, p: &Proven) -> FixedBytes<32> {
 }
 
 /// [`verify`] for a listing a lookup read from peers, through the node's `ChainChecks`: a listing checked lately is
-/// answered from that check, accepted or refused, and new checks share one node-wide bound.
+/// answered from that check, accepted or refused by a rule, and new checks share one node-wide bound.
 pub async fn verify_found(chain: &chain::Chain, p: Proven) -> Result<Verified, String> {
     let key = check_key(&chain::domain(&chain.deployed()?), &p);
-    CHAIN_CHECKS.check(key, || async move { verify(chain, &p).await }).await
+    CHAIN_CHECKS.check(key, || async move { judge(chain, &p).await }).await
 }
 
 /// Listings one lookup keeps, at most: counted over those that check, so a listing that doesn't takes no place.
@@ -1381,7 +1416,7 @@ mod tests {
                 let key = check_key(&d, &p);
                 checks.check(key, || async {
                     reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Err::<Verified, _>("the listing is in no posted root".to_string())
+                    Err::<Verified, _>(Refused::Rule("the listing is in no posted root".to_string()))
                 })
             })
         };
@@ -1418,7 +1453,7 @@ mod tests {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            Err::<Verified, _>("the entry is delisted".to_string())
+            Err::<Verified, _>(Refused::Rule("the entry is delisted".to_string()))
         };
         let lookups = (0..16).map(|_| {
             let found: Vec<_> = (0..20).map(|n| on_wire(&proven_alone(listing(2 + n).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
@@ -1435,6 +1470,46 @@ mod tests {
         assert!(checks.check(key, run).await.unwrap_err().contains("as many listings"));
         *checks.allowance.locked() = None;
         assert!(checks.check(key, run).await.unwrap_err().contains("delisted"));
+    }
+
+    /// A chain check whose read failed to answer is never remembered: the next lookup that finds the listing checks it
+    /// again (within the allowance), so an honest listing checked while the RPC failed is kept once it answers. A
+    /// refusal a rule made is remembered for the window, as an acceptance is.
+    #[tokio::test]
+    async fn a_failed_chain_read_is_not_remembered_but_a_rules_refusal_is() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let checks = ChainChecks::new(CHECK_FRESH, CHECKS_AT_ONCE, 1e9, 1e9);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let honest = proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d);
+        let key = check_key(&d, &honest);
+        let rpc_up = std::sync::atomic::AtomicBool::new(false);
+        let run = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !rpc_up.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Refused::Unread("error sending request: connection reset".into()));
+            }
+            let contributor = honest.listing.signer(&d).unwrap();
+            Ok(Verified { proven: honest.clone(), contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+        };
+        assert!(checks.check(key, run).await.unwrap_err().contains("connection reset"));
+        assert!(checks.check(key, run).await.is_err(), "still failing");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2, "a failed read is read again, not answered from memory");
+        assert!(checks.done.locked().is_empty(), "nothing remembered");
+        rpc_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(checks.check(key, run).await.is_ok(), "kept as soon as the chain answers");
+        assert!(checks.check(key, run).await.is_ok());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "an acceptance is remembered");
+
+        // A rule's refusal stands for the window.
+        let refused = proven_alone(listing(2).signed(&PrivateKeySigner::random(), &d).unwrap(), &d);
+        let key = check_key(&d, &refused);
+        let rule = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<Verified, _>(Refused::Rule("the entry is delisted".into()))
+        };
+        assert!(checks.check(key, rule).await.unwrap_err().contains("delisted"));
+        assert!(checks.check(key, rule).await.unwrap_err().contains("delisted"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 4, "a rule's refusal is remembered");
     }
 
     fn on_wire(p: &Proven) -> unbrowse_net::Listing {

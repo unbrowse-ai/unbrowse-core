@@ -62,6 +62,7 @@ A variable wins over its setting where both exist. The ones an owner meets:
 | `UNBROWSE_BROWSER` | the browser to walk and browse in |
 | `UNBROWSE_REGISTRY` | the registry updates are read from |
 | `UNBROWSE_NODE`, `UNBROWSE_AGENT_TOKEN` | where `unb` and the SDKs reach the node, and the agent's token |
-| `UNBROWSE_BIN`, `UNBROWSE_APP` | where `unbrowse` finds the programs or the Mac app |
+| `UNBROWSE_BIN`, `UNBROWSE_APP` | where `unbrowse` finds the programs or the Mac app (an app named runs only when signed by the vendor's team) |
+| `UNBROWSE_UNCHECKED_APP` | the absolute path of a Mac app to run with signature checks off (a build of one's own); every run warns |
 
 Every variable, and the build flags behind the defaults: [CLI.md §7 and §8](../CLI.md#7-environment-variables).
