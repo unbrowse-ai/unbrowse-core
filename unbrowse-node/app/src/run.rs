@@ -48,6 +48,10 @@ pub struct CallResult {
     /// browserless work is judged by: a warm route should answer with this false.
     #[serde(default)]
     pub browser: bool,
+    /// What the call fell back on and why, in order (`RouteClient::fell_back`): said in the reply's notes, so a route
+    /// that answers only through a fallback says so each time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fell_back: Vec<String>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -191,6 +195,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut foreign_minted = false;
     // Whether the call opened a browser at all, for any route: the browserless measure.
     let mut browser_used = false;
+    let mut fell_back: Vec<String> = Vec::new();
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
@@ -268,6 +273,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
         browser_used = client.used_browser();
+        fell_back = client.fell_back();
         foreign_minted = !own && browser_used;
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         healed = client.healed().cloned();
@@ -370,7 +376,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back })
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -720,7 +726,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new() };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
