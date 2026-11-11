@@ -566,10 +566,32 @@ impl HopCookie {
     fn goes_to(&self, url: &url::Url) -> bool {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         let host_ok = if self.host_only { host == self.domain } else { host == self.domain || host.ends_with(&format!(".{}", self.domain)) };
-        let path = url.path();
-        let path_ok = path == self.path || (path.starts_with(&self.path) && (self.path.ends_with('/') || path[self.path.len()..].starts_with('/')));
-        host_ok && path_ok && (!self.secure || url.scheme() == "https")
+        host_ok && path_matches(&self.path, url.path()) && (!self.secure || url.scheme() == "https")
     }
+}
+
+/// Whether a cookie set for `cookie_path` goes with a request for `path` (RFC 6265 §5.1.4): the same path, or one under
+/// it, `/api` reaching `/api/x` and never `/apix`.
+pub fn path_matches(cookie_path: &str, path: &str) -> bool {
+    path == cookie_path || (path.starts_with(cookie_path) && (cookie_path.ends_with('/') || path[cookie_path.len()..].starts_with('/')))
+}
+
+/// The path a `Set-Cookie` line sends its cookie to, as a browser reads it (RFC 6265 §5.2.4, §5.1.4): its own `Path`
+/// when that starts with `/`, else the folder of the address that set it.
+pub fn cookie_path(line: &str, set_at: &url::Url) -> String {
+    let said = line.split(';').skip(1).find_map(|a| {
+        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+        k.eq_ignore_ascii_case("path").then(|| v.to_string())
+    });
+    match said.filter(|p| p.starts_with('/')) {
+        Some(p) => p,
+        None => set_at.path().rsplit_once('/').map(|(d, _)| d).filter(|d| !d.is_empty()).unwrap_or("/").to_string(),
+    }
+}
+
+/// Whether a `Set-Cookie` line keeps its cookie from a page's script (`HttpOnly`).
+pub fn cookie_http_only(line: &str) -> bool {
+    line.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("httponly"))
 }
 
 /// Whether a Set-Cookie date (`Thu, 01 Jan 1970 00:00:00 GMT`) is in a year already over: a site deleting a cookie

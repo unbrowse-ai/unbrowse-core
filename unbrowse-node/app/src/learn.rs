@@ -330,6 +330,9 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     })?;
     if !jar.cookies.is_empty() {
         walked_into_jar(&host, jar.cookies.iter().chain(jar.tokens.iter()).map(|(k, v)| (k.clone(), v.clone())).collect(), jar.domains.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        // What the walk's browser knew of each cookie beyond its value (its path, whether it is HttpOnly), beside the
+        // jar: a call sends each where the browser would, and a page's script is shown only what it would see.
+        unbrowse_learn::client::note_cookie_facts(&store::jars_dir(), &host, &jar.facts);
     }
     // What the page had in front of it when its scripts signed (its storages): kept beside the session, so a route
     // learned here signs the same way without a browser (`sandbox::Storage`). A walk that read neither leaves no file.
@@ -3369,10 +3372,12 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
     let jar_path = store::jar_path(host);
     let old: std::collections::BTreeMap<String, String> = store::read_json(&jar_path, &unbrowse_files::JAR);
     let stays = walk_cant_see(host, &old);
-    let held = crate::browse::cookies(site);
+    let answer = crate::browse::cookies_answer(site);
+    let held = unbrowse_learn::mint::cookies_of(&answer);
     let jar = unbrowse_learn::mint::jar_with(old, &held, host, &stays);
     if !jar.is_empty() {
         let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
+        unbrowse_learn::client::note_cookie_facts(&store::jars_dir(), host, &unbrowse_learn::mint::facts_of(&answer, host));
         // The browser is the truth for cookies, and for how far each goes: the reach of a cookie it holds set for
         // the site's domain is rewritten beside the jar with it, so a call sends each cookie where this browser
         // would — down the site, while a cookie set for the one host stays the jar's word alone. A browser holding

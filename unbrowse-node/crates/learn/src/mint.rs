@@ -50,12 +50,18 @@ pub fn harvest_capture(raw: &str) -> MintedSession {
         if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
             continue;
         }
+        let set_at = o.pointer("/entry/request/url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok());
         for h in o.pointer("/entry/response/headers").and_then(|h| h.as_array()).into_iter().flatten() {
             if h.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("set-cookie")).unwrap_or(false) {
                 if let Some(value) = h.get("value").and_then(|v| v.as_str()) {
                     if let Some((name, val)) = value.split_once('=') {
                         if let Some(end) = val.find(';') {
                             session.cookies.insert(name.trim().to_string(), val[..end].to_string());
+                            // The path it goes to and whether a page's script may read it, as the line said.
+                            if let Some(at) = &set_at {
+                                let facts = agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, at), http_only: crate::http::cookie_http_only(value) };
+                                session.facts.insert(name.trim().to_string(), facts);
+                            }
                             // The line's own `Domain` says how far the cookie goes, kept beside its value so a call
                             // later sends it where this walk's browser did.
                             if let Some(domain) = agent_browser_core::session::set_cookie_domain(value) {
@@ -749,6 +755,7 @@ impl BrowserMint {
                 session.cookies.entry(k).or_insert(v);
             }
             session.domains.extend(scopes_of(&cookies_of(&jar), host));
+            session.facts.extend(facts_of(&jar, host));
         }
         match trace {
             Ok(trace) => Sighting { trace, session },
@@ -766,6 +773,23 @@ pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
     list.iter()
         .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["value"].as_str()?.to_string(), c["domain"].as_str().unwrap_or_default().to_string())))
         .filter(|(k, _, _)| !k.is_empty())
+        .collect()
+}
+
+/// What the browser's `--json cookies get` answer says of each cookie it would send to `host` beyond its value: the
+/// path it goes to and whether it is HttpOnly. A cookie the answer says neither of is left out: it is then one whose
+/// script access isn't known, which a page's script is never shown.
+pub fn facts_of(answer: &str, host: &str) -> std::collections::HashMap<String, agent_browser_core::session::CookieFacts> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter(|c| sent_to(c["domain"].as_str().unwrap_or_default(), host))
+        .filter_map(|c| {
+            let name = c["name"].as_str().filter(|n| !n.is_empty())?.to_string();
+            let http_only = c["httpOnly"].as_bool()?;
+            let path = c["path"].as_str().filter(|p| p.starts_with('/')).unwrap_or("/").to_string();
+            Some((name, agent_browser_core::session::CookieFacts { path, http_only }))
+        })
         .collect()
 }
 
@@ -1267,6 +1291,7 @@ impl BrowserMint {
             let host = url.host_str().unwrap_or_default();
             session.cookies.extend(cookies_sent_to(&jar, host));
             session.domains.extend(scopes_of(&cookies_of(&jar), host));
+            session.facts.extend(facts_of(&jar, host));
         }
         // What the page kept for its own code, as the walk left it: a signing bridge boots the page's scripts again
         // with it in front of them.
@@ -1667,6 +1692,27 @@ mod tests {
         assert_eq!(jar.keys().collect::<Vec<_>>(), ["csrf-token", "pref", "session"]);
         assert_eq!(jar["session"], "s2");
         assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
+    }
+
+    /// What the browser knows of each cookie beyond its value is read from its own answer and from the lines the walk
+    /// saw: the path, and whether a page's script may read it. A cookie the browser says nothing of HttpOnly about is
+    /// left out, so it reads as unknown, which a page's script is never shown.
+    #[test]
+    fn a_walk_records_each_cookies_path_and_httponly() {
+        let answer = r#"{"data":{"cookies":[
+            {"name":"sid","value":"s","domain":"shop.test","path":"/","httpOnly":true},
+            {"name":"pref","value":"p","domain":".shop.test","path":"/app","httpOnly":false},
+            {"name":"vague","value":"v","domain":"shop.test"},
+            {"name":"theirs","value":"t","domain":"other.test","path":"/","httpOnly":false}]}}"#;
+        let facts = facts_of(answer, "shop.test");
+        assert_eq!((facts["sid"].http_only, facts["pref"].http_only, facts["pref"].path.as_str()), (true, false, "/app"));
+        assert!(!facts.contains_key("vague") && !facts.contains_key("theirs"));
+        let line = serde_json::json!({"type": "exchange", "entry": {
+            "request": {"url": "https://shop.test/account/login"},
+            "response": {"headers": [{"name": "set-cookie", "value": "sess=1; Secure; HttpOnly"}, {"name": "set-cookie", "value": "flag=on; Path=/"}]}}});
+        let session = harvest_capture(&line.to_string());
+        assert_eq!((session.facts["sess"].http_only, session.facts["sess"].path.as_str()), (true, "/account"));
+        assert_eq!((session.facts["flag"].http_only, session.facts["flag"].path.as_str()), (false, "/"));
     }
 
     /// A cookie a parent host set for itself alone is never a subdomain's: only a cookie set for the domain (a
