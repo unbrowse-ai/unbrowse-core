@@ -234,6 +234,15 @@ owner's own account.
   (`ledger::writes`): every `GET` and `HEAD` is a read, and writes are never repeated at learn time. A site that
   changes state on a `GET` (an unsubscribe link, a one-click confirm) therefore sees that `GET` again, once or twice,
   while the node learns the page. The node's own routes only: a route another node listed is never probed this way.
+- **What a walk with a fragment can share.** A route is listed under the rule in SHARING.md only when its walk shows
+  it was never at an address with a fragment, or every text it carries is found in what the site served before any
+  of the walk's page code ran. That costs: every route learned before walks recorded their addresses, every route a
+  browsing session taught (its capture records no addresses), and every route a heal rebuilt needs a fresh walk to be
+  listed; a walk at a page with an ad or a sign-in frame whose address has a fragment is held to the rule; and a
+  hash-routed or signed-in page (one whose first document runs code of its own, or came with a cookie) rarely
+  explains its constants, so most such routes stay on the owner's node. What it does not cover: state the site's
+  pages left in the walk's browser profile on an earlier walk (local storage, a cookie the jar didn't keep) that this
+  walk's page code reads and sends: such a value has no address of this walk to be found at.
 - **One answer's size while a walk reads it.** A walk keeps at most each body's own cap and 128 MiB of body text in
   all (`session::KeptBodies`), so what a walk records and reads back is bounded. Each body is still read whole from the
   browser before it is cut (`session::response_body`), so one very large answer the browser itself kept is held in the

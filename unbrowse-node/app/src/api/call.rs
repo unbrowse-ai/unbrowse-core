@@ -622,7 +622,7 @@ mod tests {
         });
         let route: store::Route = serde_json::from_value(json!({
             "id": "order", "site": "127.0.0.1", "what": "order a lamp", "method": "GET", "path": "/order",
-            "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}/order"), "needs_browser": false, "fields": [] }] }
         }))
         .unwrap();

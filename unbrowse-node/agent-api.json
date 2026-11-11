@@ -2483,6 +2483,22 @@
         "share": {
           "type": "boolean"
         },
+        "page_made": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "walk_without_fragment": {
+          "type": "boolean"
+        },
         "graph": {
           "type": "object"
         }

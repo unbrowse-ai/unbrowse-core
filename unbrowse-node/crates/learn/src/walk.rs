@@ -33,6 +33,50 @@ pub fn trace_from_walk(capture_dir: &Path, session: &str) -> Option<Trace> {
     Trace::from_har(&har.to_string(), vec![]).ok()
 }
 
+/// Every address the walk's browser was at, fragment and all, in order: each navigation of the page and each move within
+/// it (a hash change, a history push), as the capture recorded them (`agent_browser_core::session::page_address`). None
+/// when the capture doesn't record addresses (a capture from before it did, or one made another way): such a walk can't
+/// say it was never at an address with a fragment.
+pub fn addresses_from_walk(capture_dir: &Path, session: &str) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(capture_dir.join(format!("{session}.jsonl"))).ok()?;
+    let mut recorded = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("addresses") => recorded |= v.get("recorded").and_then(|r| r.as_bool()).unwrap_or(false),
+            Some("address") => out.extend(v.get("url").and_then(|u| u.as_str()).map(String::from)),
+            _ => {}
+        }
+    }
+    recorded.then_some(out)
+}
+
+#[cfg(test)]
+mod addresses_tests {
+    /// A walk's capture records every address its browser was at, fragment and all: a navigation of any frame (its
+    /// fragment reported apart), the page's own and one inside it, and a move within a document. A capture that doesn't record
+    /// addresses says nothing, which is not the same as a walk that was at none with a fragment.
+    #[test]
+    fn a_walk_records_every_address_its_page_was_at() {
+        use agent_browser_core::session::page_address;
+        let nav = serde_json::json!({ "params": { "frame": { "id": "F1", "url": "https://bank.example.com/callback", "urlFragment": "#code=7391" } } });
+        assert_eq!(page_address("Page.frameNavigated", &nav).as_deref(), Some("https://bank.example.com/callback#code=7391"));
+        let child = serde_json::json!({ "params": { "frame": { "id": "F2", "parentId": "F1", "url": "https://login.example.net/frame", "urlFragment": "#t=ab12" } } });
+        assert_eq!(page_address("Page.frameNavigated", &child).as_deref(), Some("https://login.example.net/frame#t=ab12"), "a frame inside the page is an address too");
+        let hash = serde_json::json!({ "params": { "frameId": "F1", "url": "https://bank.example.com/app#/reset/ab12" } });
+        assert_eq!(page_address("Page.navigatedWithinDocument", &hash).as_deref(), Some("https://bank.example.com/app#/reset/ab12"));
+        assert_eq!(page_address("Network.requestWillBeSent", &hash), None);
+        let dir = std::env::temp_dir().join(format!("unbrowse-addresses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("w.jsonl"), "{\"type\":\"addresses\",\"recorded\":true}\n{\"type\":\"address\",\"url\":\"https://a.example/#x\"}\n").unwrap();
+        std::fs::write(dir.join("old.jsonl"), "{\"type\":\"mint\",\"url\":\"https://a.example/\"}\n").unwrap();
+        assert_eq!(super::addresses_from_walk(&dir, "w"), Some(vec!["https://a.example/#x".to_string()]));
+        assert_eq!(super::addresses_from_walk(&dir, "old"), None, "a capture that doesn't record addresses can't say");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What the page's own code built when it signed (`UNBROWSE_SIGN_PROBE=1`): each header the probe saw, its value, the
 /// call, and the string the page's code hashed just before. Empty when the walk didn't probe.
 pub fn probes_from_walk(capture_dir: &Path, session: &str) -> Vec<crate::trace::Probe> {

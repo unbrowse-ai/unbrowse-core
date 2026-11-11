@@ -586,7 +586,7 @@ mod tests {
         let mut r: Route = serde_json::from_value(serde_json::json!({
             "id": id, "site": site, "what": "search items", "method": "GET", "path": "/api/items",
             "root": format!("https://{site}/"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1,
-            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/items?q={{q}}"),
                 "needs_browser": false, "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
         }))

@@ -1583,6 +1583,9 @@ async fn walk_tab(
             "url": opts.url,
             "t": now_secs(),
         }));
+        // This capture records every address the page was at (`address` lines, below): a reader can tell a walk that
+        // was never at an address with a fragment from one whose capture can't say.
+        log.write(serde_json::json!({ "type": "addresses", "recorded": true, "t": now_secs() }));
     }
     // Wait for the door, not for the clock: a challenge page runs its own
     // script and reloads when it passes, so a fixed wait harvests the
@@ -1687,6 +1690,10 @@ async fn walk_tab(
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         if let Some(child) = v.pointer("/params/sessionId").and_then(|x| x.as_str()) {
                             let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                            // An out-of-process frame says where it navigates only once asked to: every address the
+                            // walk's browser was at is recorded, a frame's included. A worker has no such domain and
+                            // refuses, which changes nothing.
+                            let _ = client.send_command("Page.enable", Some(serde_json::json!({})), Some(child)).await;
                             // A worker waits at its first line until it is told to run: without this it never calls.
                             let _ = client
                                 .send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child))
@@ -1748,6 +1755,13 @@ async fn walk_tab(
                         let log_id = if event_session == *session_id { request_id.clone() } else { format!("{event_session}:{request_id}") };
                         if method == "Network.requestWillBeSent" {
                             request_sessions.insert(log_id.clone(), event_session.clone());
+                        }
+                        // Every address the page itself was at, fragment and all: a navigation of the main frame
+                        // (its address and the fragment Chrome reports apart), and a move within the document (a
+                        // hash change, a history push). A request's own address never carries its fragment, so
+                        // these lines are the only record of what the page's code could read from `location.hash`.
+                        if let Some(url) = page_address(method, &v) {
+                            log.write(serde_json::json!({ "type": "address", "t": now_secs(), "url": url }));
                         }
                         if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
@@ -2178,6 +2192,23 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The address a frame of the walk is at after a DevTools event, when the event moved it: `Page.frameNavigated` (its
+/// `url` and the `urlFragment` Chrome reports apart), or `Page.navigatedWithinDocument` (a hash change or a history push
+/// or replace, whose `url` is whole). Every frame counts, the page's own and every frame inside it: each is an address
+/// the walk's browser was at, and its own code can read its own fragment.
+pub fn page_address(method: &str, event: &serde_json::Value) -> Option<String> {
+    match method {
+        "Page.frameNavigated" => {
+            let frame = event.pointer("/params/frame")?;
+            let url = frame.get("url").and_then(|u| u.as_str())?;
+            let fragment = frame.get("urlFragment").and_then(|f| f.as_str()).unwrap_or_default();
+            Some(format!("{url}{fragment}"))
+        }
+        "Page.navigatedWithinDocument" => event.pointer("/params/url").and_then(|u| u.as_str()).map(String::from),
+        _ => None,
+    }
 }
 
 /// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
