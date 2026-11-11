@@ -379,13 +379,6 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
     });
 }
 
-/// The ways a page may say back a value the node typed (`trace::written_forms`, the one list of how a value may be
-/// written): a second line, behind the rule that no script runs where a secret may sit ([`no_script_near_a_login`]),
-/// since a script can always say it some other way.
-pub(crate) fn said_forms(value: &str) -> Vec<String> {
-    unbrowse_learn::trace::written_forms(value).into_iter().map(|(f, _)| f).collect()
-}
-
 /// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
 /// is filled there: a page can show a login's password itself (a demo site's hint, an account page), and nothing the
 /// browser says back shows one to the agent, filled or not (QA check 5). Kept in memory only.
@@ -427,8 +420,9 @@ pub(crate) fn know(site: &str, secret: &str, name: &str) {
 /// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
 /// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
 fn unsaid(site: &str, text: String) -> String {
-    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)));
-    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
+    let said = |t: String, password: &str, name: &str| unbrowse_learn::trace::Written::of(password).replace_all(&t, name);
+    let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said(t, password, name));
+    KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said(t, password, name))
 }
 
 /// A page's address as the place a secret was typed: without its fragment, which the page or a link can change

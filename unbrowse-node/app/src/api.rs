@@ -177,14 +177,9 @@ pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: 
         match v {
             Value::String(t) => {
                 for (name, value) in own {
-                    // Every way a page or a site says a value back as text (`browse::said_forms`): as itself, as an address
-                    // carries it, as JSON or markup escapes it, as base64.
-                    let forms = crate::browse::said_forms(value);
-                    for f in forms.iter().filter(|f| !f.is_empty()) {
-                        if t.contains(f.as_str()) {
-                            *t = t.replace(f.as_str(), &format!("{{{name}}}"));
-                        }
-                    }
+                    // Every way a page or a site says a value back as text (`trace::Written`): as itself, as an address
+                    // carries it, as JSON or markup escapes it, as base64, and those again, three layers deep.
+                    *t = unbrowse_learn::trace::Written::of(value).replace_all(t, &format!("{{{name}}}"));
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(|i| walk(i, own)),
