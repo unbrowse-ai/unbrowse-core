@@ -34,7 +34,7 @@ page) holds:
 |---|---|
 | `site`, `method`, `endpoint` | the host and the target step's method and URL template |
 | `root` | the page the flow starts from, walked again when the site drifts, without its query or fragment |
-| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type. Version 2 adds `optional`, the page's own `default` for one, and on a call that needs no session the `options` the page offers |
+| `params` | what the caller supplies, each with its name, whether it is a secret, and its JSON type. Version 2 adds `optional`, the page's own `default` for one, and on a call that needs no session the `options` the page offers. A secret never has a default. A value the walked address carried only in its fragment never reached a server there, and never leaves the node with a shared route: read from the owner's own walked address at the sharing boundary (`recipe::compile_with`, `fragment_only`), whatever the site answered and however short, it goes out as an input the caller fills with no default, and a body in which it still appears anywhere, matched whole, isn't listed. The owner's own copy may keep a fragment search term as its default, since it came from the owner's address bar and stays on this machine; one the walk sends where a credential goes (a cookie, a header that isn't the browser's own) or that the site is sent and never says back is a secret on the owner's copy too (`trace::fragment_credential`), its walked value kept nowhere (`learn::withhold_secrets`). A value the page may have made from what the fragment held (two of its values joined, one wrapped in base64 or a token) can't be found by its text, so on such a route every constant needs a source the fragment couldn't have shaped: the page's own document, what that document names by address, the walked address outside its fragment, or the browser's own navigation and the headers a script can't set. A constant with none (`learn::page_made`), or a route learned before this was read, isn't listed |
 | `session` | the kind of session the call needs: `none`, `cookie` or `bearer`. The caller's own session supplies it |
 | `response` | the target's response shape: field names and types, no values |
 | `write`, `browser_assisted` | whether a step changes state on the site; whether a value only page code computes |
@@ -224,8 +224,24 @@ A route over the bounds isn't asked about either: more than 12 requests, more th
 80 characters, a body over 400 characters, or a question over 6000 characters.
 
 A stranger's route reaches only the exact origins its graph names (`client::origins_of`), on its own site: a request
-anywhere else is refused before it is sent. A cookie of the owner's jar is attached only where both hold: the request's
-origin is one the route names, and the cookie's own reach covers the host. A sibling subdomain, which may be someone
+anywhere else is refused before it is sent. The rule travels with the call's transport (`replay::Within`, held by the
+call as `client::Held`), so every request of the call, the start page, the page fetched for another value and every
+address a redirect leads one to are checked against it before anything is sent there (`Fetch::fetch_within`): a hop to
+an origin the graph doesn't name, or a redirect whose answer replaces the owner's session, ends the fetch there with
+nothing sent on and nothing of the other address's answer handed back. A cookie of the owner's jar is attached only where both hold: the request's
+origin is one the route names, and a browser would send the cookie there (`client::Sent::goes_to`): its host, or a host
+its recorded `Domain` reaches; a path its recorded `Path` covers; unexpired; over HTTPS. That holds for a cookie a step
+names by its own field too: where it wouldn't go, it is taken off the request. The jar keeps each cookie's path and
+whether it is HttpOnly beside it (`jars/<host>.json.meta`), as the walk's browser reported them or as the line that set
+it said; a cookie whose path was never recorded goes as a root-path cookie. A page's script the node runs (the signing
+sandbox, a door's own page) reads in `document.cookie` only what a browser shows a script on that page: the cookies that
+go with a request to it and are known not to be HttpOnly (`client::Runner::page_cookies`). The page's own code asks, through the
+node, only the origins the route's graph names, redirects included, as every step of the call does
+(`client::Runner::page_asks`); a sibling host of the site is refused with nothing sent. A door's own page that a call computes instead of opening a browser (`client::RouteClient::compute_the_door`) is held to the same rules: its scripts and calls go through the call's `Within`, carry only the cookies a browser would send them and this call may carry, its script reads only cookies known not to be HttpOnly, and what it earns joins the jar through the checks an answer's cookies meet, never replacing the owner's session. A cookie whose HttpOnly was
+never recorded (a jar from before it was kept) is treated as HttpOnly: kept from the script. What was once known hidden stays hidden for that value: a site setting the same value again without HttpOnly, or a browser saying so, leaves it hidden (`client::kept_from_script`); a new value takes its own line's word, as a browser does. Such a cookie is also set HttpOnly when a walk's
+browser is seeded with it (`session::seed_params`). When lines for one name disagree (two paths, two domains, one
+HttpOnly and one not), the jar keeps one value under the name and the most restrictive of their facts: HttpOnly if any
+said so, the narrowest path, and host-only if any was (`mint::tighter`). A sibling subdomain, which may be someone
 else's, gets nothing. A route that could use no session (the owner holds none for its site, and none of its steps names
 a session value or is answered with a cookie) isn't asked about.
 

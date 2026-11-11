@@ -384,6 +384,23 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         return Err(refuse("a socket's opening frames can't be told apart from the session that sent them"));
     }
     let target = route.graph.steps.last().ok_or_else(|| refuse("it has no target step"))?;
+    // What the walked address carried only in its fragment never reached the site in an address: the owner's own
+    // browser held it (a search term, a code, a token a sign-in handed the page). Read from the owner's own address,
+    // never from anything the site answered, none of it leaves with a shared route: no default, and nowhere else.
+    let withheld = fragment_only(&route.root);
+    // A value the page may have made from what the fragment held (two of its values joined, one wrapped) can't be found
+    // by its text: a constant the walk shows no source for but the page's own code isn't shared on such a route, and a
+    // route never read for them isn't either (`learn::page_made`).
+    if !withheld.is_empty() {
+        match &route.page_made {
+            None => return Err(refuse("its page's address carried values in its fragment, and the route was learned before what its page made from them was read: walk the page again")),
+            Some(made) if !made.is_empty() => {
+                return Err(refuse(format!("{} sends a value the walk shows no source for but the page's own code, on a page whose address carried values in its fragment: what the fragment held never leaves this node", made[0])))
+            }
+            Some(_) => {}
+        }
+    }
+    let fragment_input = |name: &str, default: Option<&String>| withheld.iter().any(|(k, v)| k == name || default.is_some_and(|d| d == v));
     let templates: HashMap<usize, String> = route.graph.steps.iter().map(|s| (s.exchange, s.url.clone())).collect();
     // Every concrete value taken out, so nothing of it can be left anywhere else in the body.
     let mut removed: Vec<(String, String)> = Vec::new();
@@ -405,11 +422,13 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
             let from = match &f.class {
                 // An optional input's default is the page's own value, held to what a constant is held to.
                 Class::Input { name, secret: false, default, optional: true } => {
-                    if let Some(d) = default {
+                    // A default the walk's fragment gave is the owner's, not the page's: the caller supplies it.
+                    let default = default.clone().filter(|_| !fragment_input(name, default.as_ref()));
+                    if let Some(d) = &default {
                         unsourced(&at, &f.loc, d, detect)?;
                     }
                     add_param(name, false, type_at(step, &f.loc));
-                    optional.insert(name.clone(), default.clone());
+                    optional.insert(name.clone(), default);
                     Source::Param { name: name.clone() }
                 }
                 Class::Input { name, secret, default, .. } => {
@@ -536,7 +555,28 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     if let Some((_, at)) = removed.iter().find(|(v, _)| v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str()))) {
         return Err(refuse(format!("the value at {at} is personal and still appears elsewhere in the route")));
     }
+    // And a value the fragment carried appears nowhere at all, whatever its length: the body isn't listed rather than
+    // trusting that a short one is a coincidence. Its format name is the only text not the route's own.
+    let mut sent = without_shapes(&recipe);
+    if let Some(m) = sent.as_object_mut() {
+        m.remove("format");
+    }
+    let sent = String::from_utf8(canonical_json(&sent)).unwrap_or_default();
+    if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_whole(&sent, v)) {
+        return Err(refuse(format!("the value the walked address carried in its fragment for {name} still appears in the route: what the fragment held never leaves this node")));
+    }
     Ok(recipe)
+}
+
+/// The pairs `root` (the owner's walked address) carried only in its fragment, never in its query: what never reached
+/// the site in an address. A name the route already asks for by name (`{name}`) holds no walked value.
+fn fragment_only(root: &str) -> Vec<(String, String)> {
+    let Ok(u) = url::Url::parse(root) else { return Vec::new() };
+    let query: Vec<String> = u.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    unbrowse_learn::trace::fragment_pairs(&u)
+        .into_iter()
+        .filter(|(k, v)| !query.contains(k) && !v.is_empty() && !(v.starts_with('{') && v.ends_with('}')))
+        .collect()
 }
 
 /// The recipe as JSON with its response shapes (`response`, each step's `response_shape`) taken out: the part of it a
@@ -1396,6 +1436,11 @@ mod tests {
     }
 
     impl Fetch for Site {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.borrow_mut().push(req.clone());
             let body = match req.url.path() {

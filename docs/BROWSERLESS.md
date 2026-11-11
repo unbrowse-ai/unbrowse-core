@@ -130,7 +130,7 @@ A wall is often the transport and headers, not a token.
   *Still open*: the measured header order/casing against a TLS echo page.
 - Verify header order and casing against the browser with a TLS/HTTP echo page (`UNBROWSE_TLS_DEBUG`), the same way
   the JA4 is measured.
-- Cookies already go out longest-path-first, oldest-first, with expiry; keep the metadata in the jar.
+- Cookies already go out longest-path-first, oldest-first, with expiry, and only to a path their recorded `Path` covers; the jar keeps each cookie's path and HttpOnly beside it (`.json.meta`), from the walk's browser and the lines that set them.
 - **Exit:** every plain `403` in the test bank either disappears or is a recorded door; no `403` caused by a shape
   difference from the minting browser.
 

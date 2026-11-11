@@ -132,7 +132,10 @@ and a peer that came while they held every place is next (`Lookups`). Up to 256 
 that a hello is left unjudged and asked again, as above, and the peer is remembered as next in line: the first 64 so
 refused (`NEXT_IN_LINE`), while they stay connected. When a remembered peer's hello comes back it waits at the front,
 ahead of every hello not remembered, even past the 256, so peers that keep arriving can't refuse it again on every
-retry. A remembered peer that leaves, or doesn't answer when asked again, gives its place up.
+retry. At most its kind's share of the 64 wait at the front at once: one that comes back while they do stays
+remembered and comes in as they are judged, so the queue never holds more than 256 and 64. A turn remembered for a
+direct connection is not one for a relayed connection, nor the reverse. A remembered peer that leaves, or doesn't
+answer when asked again, gives its place up.
 
 Reads are also bounded in time, so peers can't make the node hammer its RPC. The registry's answer about an identity
 (found, or nobody there) is kept 10 s (`REGISTRY_FRESH`), so peers naming one identity again and again, by retries,

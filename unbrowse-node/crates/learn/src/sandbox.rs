@@ -2590,7 +2590,9 @@ fn refused(why: &str) -> serde_json::Value {
 
 /// Whether the page's own code may have the node fetch `url`: the page's own site, over HTTPS, at an address on the
 /// public internet (the transport checks the address it connects to, every redirect hop of it). The node's own
-/// machine, its network and another site are never the page's to reach, whoever's route it is.
+/// machine, its network and another site are never the page's to reach, whoever's route it is. This is the loosest
+/// bound: the node's bridge holds a route that came from another node to the exact origins its graph names
+/// (`client::Runner::page_asks`).
 fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
     crate::egress::Egress::Foreign.request(url)?;
     let page = page.ok_or("the run has no page")?;
@@ -2603,7 +2605,7 @@ fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
 
 /// A header a browser never lets a page's script set (Fetch §2.2.2, forbidden request-header names): the transport,
 /// the cookie jar and the browser fill them, and the page's word on them is not taken.
-fn forbidden_header(name: &str) -> bool {
+pub fn forbidden_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.starts_with("proxy-")
         || n.starts_with("sec-")
@@ -3407,6 +3409,45 @@ mod tests {
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example.com/search"));
         assert!(signed.modules.iter().any(|m| m.ends_with("/producer.js")), "the chunk is traced: {:?}", signed.modules);
+    }
+
+    /// A chunk bigger than the line's own buffer arrives whole: a page's entry bundle is megabytes, and one cut short
+    /// reads to the page as a failed import, so it never reaches the call it signs.
+    #[test]
+    fn a_chunk_bigger_than_the_lines_buffer_arrives_whole() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example.com/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.js');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example.com/api/search", Some("{}"));
+        let chunk = format!("/* {} */ self.sign = function (v) {{ return 'sig-' + v; }};", "x".repeat(4 * 1024 * 1024));
+        let mut net = |r: &Request, _: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some(chunk.clone()),
+                    response_mime: "text/javascript".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
     }
 
 

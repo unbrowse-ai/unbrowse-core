@@ -325,6 +325,11 @@ mod tests {
     }
 
     impl<F: FnMut(&Request) -> (u16, Vec<(String, String)>, String)> Fetch for Site<F> {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.push(req.clone());
             let (status, response_headers, body) = (self.answer)(req);

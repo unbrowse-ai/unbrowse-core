@@ -39,6 +39,19 @@ pub struct MintedSession {
     /// samples the environment computes the values the browser did, not a generic shim's.
     #[serde(default)]
     pub fingerprint: Option<serde_json::Value>,
+    /// Cookie name -> what the browser knew of it beyond its value and domain: the path it goes to and whether a page's
+    /// script may read it. A cookie with no entry here is one whose path and script access weren't seen: a caller sends
+    /// it as a root-path cookie and never shows it to a page's script.
+    #[serde(default)]
+    pub facts: HashMap<String, CookieFacts>,
+}
+
+/// What a browser knows of a cookie beyond its value: the path it is sent to and whether it is HttpOnly (sent with
+/// requests, never shown to a page's script).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CookieFacts {
+    pub path: String,
+    pub http_only: bool,
 }
 
 impl MintedSession {
@@ -52,6 +65,7 @@ impl MintedSession {
         self.cookies.extend(other.cookies);
         self.tokens.extend(other.tokens);
         self.domains.extend(other.domains);
+        self.facts.extend(other.facts);
         self.local_storage.extend(other.local_storage);
         self.session_storage.extend(other.session_storage);
     }
@@ -91,8 +105,27 @@ mod tests {
         assert!(big.len() > BODY_CAP);
         let line = response_line("1", &serde_json::json!({ "mimeType": "application/json", "url": "https://x.example/api", "status": 200 }), &big);
         assert!(serde_json::from_str::<serde_json::Value>(line["body"].as_str().unwrap()).is_ok(), "the answer parses");
-        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &big);
+        let script = format!("(function () {{ var d = {big}; }})();");
+        let js = response_line("2", &serde_json::json!({ "mimeType": "application/javascript" }), &script);
         assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
+    }
+
+    /// Data is data under any type: a stream's one long event, JSON behind a guard and JSON inside a callback are kept
+    /// whole like a JSON answer, since each cut short parses as nothing.
+    #[test]
+    fn an_answer_is_kept_whole_whatever_type_it_is_sent_as() {
+        let big = serde_json::json!({ "results": (0..60_000).map(|i| serde_json::json!({ "id": i, "title": format!("item {i}") })).collect::<Vec<_>>() }).to_string();
+        assert!(big.len() > BODY_CAP);
+        for (mime, body) in [
+            ("text/event-stream", format!("data:{big}\n\n")),
+            ("text/plain", format!("data: {big}\n\n")),
+            ("text/javascript", format!(")]}}'\n{big}")),
+            ("application/javascript", format!("cb7({big});")),
+            ("text/plain", big.clone()),
+        ] {
+            let line = response_line("1", &serde_json::json!({ "mimeType": mime, "url": "https://x.example/api?callback=cb7", "status": 200 }), &body);
+            assert_eq!(line["body"].as_str().unwrap().len(), body.len(), "{mime}: kept whole");
+        }
     }
 
     #[test]
@@ -162,13 +195,13 @@ mod tests {
     /// said.
     #[test]
     fn a_walk_starts_with_the_session_where_the_site_set_it() {
-        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None };
-        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()) };
+        let host = SeedCookie { name: "JSESSIONID".into(), value: "a1".into(), domain: None, ..Default::default() };
+        let site = SeedCookie { name: "pref".into(), value: "b2".into(), domain: Some(".site.example".into()), path: Some("/app".into()), http_only: Some(false) };
         assert_eq!(
             seed_params(&[host, site], "https://bank.site.example/overview.htm"),
             serde_json::json!({ "cookies": [
-                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/" },
-                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/" },
+                { "name": "JSESSIONID", "value": "a1", "url": "https://bank.site.example/overview.htm", "path": "/", "httpOnly": true },
+                { "name": "pref", "value": "b2", "domain": ".site.example", "path": "/app", "httpOnly": false },
             ] })
         );
     }
@@ -606,20 +639,39 @@ pub struct MintOptions {
 }
 
 /// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
+/// It is set as the browser that earned it had it: on its `path` (the root when none was recorded), and kept from the
+/// page's script unless it is known not to be HttpOnly (`http_only` of `Some(false)`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedCookie {
     pub name: String,
     pub value: String,
     pub domain: Option<String>,
+    pub path: Option<String>,
+    pub http_only: Option<bool>,
+}
+
+impl SeedCookie {
+    /// Whether a page's script may read it: only when it is known not to be HttpOnly.
+    pub fn shown_to_script(&self) -> bool {
+        self.http_only == Some(false)
+    }
+
+    /// The path it goes to: the one recorded, or the root.
+    pub fn path(&self) -> &str {
+        self.path.as_deref().filter(|p| p.starts_with('/')).unwrap_or("/")
+    }
 }
 
 /// The cookies as `Network.setCookies` takes them, for a walk of `url`.
 pub fn seed_params(cookies: &[SeedCookie], url: &str) -> serde_json::Value {
     let list: Vec<serde_json::Value> = cookies
         .iter()
-        .map(|c| match &c.domain {
-            Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": "/" }),
-            None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": "/" }),
+        .map(|c| {
+            let http_only = !c.shown_to_script();
+            match &c.domain {
+                Some(domain) => serde_json::json!({ "name": c.name, "value": c.value, "domain": domain, "path": c.path(), "httpOnly": http_only }),
+                None => serde_json::json!({ "name": c.name, "value": c.value, "url": url, "path": c.path(), "httpOnly": http_only }),
+            }
         })
         .collect();
     serde_json::json!({ "cookies": list })
@@ -1550,6 +1602,8 @@ async fn walk_tab(
     }
 
     let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    // The body text this walk keeps, in all (`WALK_BODIES_CAP`).
+    let mut kept_bodies = KeptBodies::default();
     // The session each logged request came from: its body is read on that session, not the page's.
     let mut request_sessions: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
@@ -1694,7 +1748,7 @@ async fn walk_tab(
                                 } else {
                                     String::new()
                                 };
-                                log.write(response_line(&log_id, &resp, &body));
+                                log.write(kept_bodies.line(&log_id, &resp, &body));
                             }
                         }
                         // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
@@ -1761,7 +1815,7 @@ async fn walk_tab(
     if let Some(log) = log.as_mut() {
         for (request_id, resp) in awaiting_body.drain() {
             let body = response_body(&client, &session_id, &request_id).await;
-            log.write(response_line(&request_id, &resp, &body));
+            log.write(kept_bodies.line(&request_id, &resp, &body));
         }
     }
 
@@ -2115,6 +2169,12 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 
 /// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
 /// route's answer, so they are left out rather than decoded.
+///
+/// What is bounded and what isn't: the walk keeps at most each body's own cap and [`WALK_BODIES_CAP`] in all
+/// ([`KeptBodies`]), so the capture written to disk and read back is bounded. The body asked for here is not: it comes
+/// whole from the browser, as large as whatever the browser itself kept of the answer, and is held in memory until
+/// `KeptBodies` cuts it. The walk passes the browser no buffer limit (`Network.enable`'s `maxResourceBufferSize`), so a
+/// single answer the browser already holds bounds this read, and the node does not.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
     client
         .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
@@ -2134,15 +2194,84 @@ const PAGE_BODY_CAP: usize = 4_000_000;
 const DATA_BODY_CAP: usize = 16_000_000;
 const BODY_CAP: usize = 1_000_000;
 
+/// Whether a body is data a route may hand back, read from what it is and not only from what its type says: JSON by
+/// its type or its first character, a stream of events (`text/event-stream`, `data:` lines), JSON behind a guard
+/// (`)]}'`), or JSON inside a call of a short name (`cb({…})`). A site sends its answers under whatever type its
+/// framework sets, and one cut at a script's allowance parses as nothing: a flight search streamed as one event of
+/// more than a megabyte was dropped from the walk's candidates whenever the list ran long.
+fn is_data(mime: &str, body: &str) -> bool {
+    if mime.contains("json") || mime.contains("event-stream") {
+        return true;
+    }
+    let head: String = body.trim_start().chars().take(96).collect();
+    if head.starts_with(['{', '[']) || head.starts_with("data:") || head.starts_with("event:") || head.starts_with(")]}'") {
+        return true;
+    }
+    // A callback's name, then the JSON it is handed: `cb7({`, `jQuery1234_5678([`.
+    head.split_once('(').is_some_and(|(name, rest)| {
+        let name = name.trim();
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')) && rest.trim_start().starts_with(['{', '['])
+    })
+}
+
+/// The most body text one walk keeps in all, in bytes, whatever each body's own cap allows: a page that draws answer
+/// after answer of data-sized bodies would otherwise grow the capture (and the memory that reads it back) without end.
+/// The same total the browser's own HAR recording keeps.
+pub const WALK_BODIES_CAP: usize = 128 * 1024 * 1024;
+
+/// What is left of a walk's [`WALK_BODIES_CAP`]: each body is kept up to its own cap (by what it is) and to no more
+/// than what is left, so however many answers a page draws, one walk's capture holds a bounded amount of body text.
+/// Once it is spent, a body is recorded empty; the request and its answer's status and headers still are.
+pub struct KeptBodies {
+    left: usize,
+}
+
+impl Default for KeptBodies {
+    fn default() -> Self {
+        Self::within(WALK_BODIES_CAP)
+    }
+}
+
+impl KeptBodies {
+    /// A walk's allowance of `total` bytes of body text.
+    pub fn within(total: usize) -> Self {
+        Self { left: total }
+    }
+
+    /// The bytes of body text the walk may still keep.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The capture's line for an answer, its body kept within its own cap and what is left of the walk's.
+    pub fn line(&mut self, request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
+        let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
+        let cap = if mime.starts_with("text/html") {
+            PAGE_BODY_CAP
+        } else if is_data(mime, body) {
+            DATA_BODY_CAP
+        } else {
+            BODY_CAP
+        };
+        let mut kept = String::new();
+        for c in body.chars().take(cap) {
+            if kept.len() + c.len_utf8() > self.left {
+                break;
+            }
+            kept.push(c);
+        }
+        self.left -= kept.len();
+        answer_line(request_id, resp, kept)
+    }
+}
+
+/// An answer's line with no walk's total to keep to: a body kept up to its own cap.
+#[cfg(test)]
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
-    let mime = resp.get("mimeType").and_then(|m| m.as_str()).unwrap_or_default();
-    let cap = if mime.starts_with("text/html") {
-        PAGE_BODY_CAP
-    } else if mime.contains("json") {
-        DATA_BODY_CAP
-    } else {
-        BODY_CAP
-    };
+    KeptBodies::within(usize::MAX).line(request_id, resp, body)
+}
+
+fn answer_line(request_id: &str, resp: &serde_json::Value, body: String) -> serde_json::Value {
     serde_json::json!({
         "type": "response",
         "t": now_secs(),
@@ -2151,7 +2280,7 @@ fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serd
         "status": resp.get("status").cloned().unwrap_or_default(),
         "mimeType": resp.pointer("/mimeType").cloned().unwrap_or_default(),
         "headers": resp.get("headers").cloned().unwrap_or_default(),
-        "body": body.chars().take(cap).collect::<String>(),
+        "body": body,
     })
 }
 

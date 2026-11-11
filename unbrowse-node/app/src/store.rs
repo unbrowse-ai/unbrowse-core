@@ -104,6 +104,9 @@ pub fn scratch_home(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("scratch home");
     use_home(&dir);
+    // A scratch home keeps checkout holds on disk, sealed: every test with one seals with the same key, whichever
+    // runs first or alone.
+    crate::payhold::seal_for_tests();
     dir
 }
 
@@ -371,7 +374,36 @@ pub struct Route {
     /// from the words.
     #[serde(default, skip_serializing_if = "Judged::is_empty")]
     pub judged: Judged,
+    /// What the site said when it was asked whether the route's answer changes with what the caller sends
+    /// (`learn::hears`): the pick is the learner's proposal, and this is the site's word on it.
+    #[serde(default, skip_serializing_if = "Heard::is_unasked")]
+    pub heard: Heard,
+    /// For a route whose walked address carried values only in its fragment: the constants it sends that the walk
+    /// shows no source for other than the page's own code (`learn::page_made`), by where each goes. None when no such
+    /// reading was made (a route with no fragment-only values, or one learned before it was). This node's own record:
+    /// a route with any, or one never read, isn't listed (`recipe::compile_with`), since the page may have made them
+    /// from what the fragment held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_made: Option<Vec<String>>,
     pub graph: Graph,
+}
+
+/// The site's word on whether a route hears its caller (`learn::hears`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The site was asked: the route was called once more with a value nobody would send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probed: bool,
+    /// The inputs whose value changed nothing in the answer: the route answers its own page whatever they say, so an
+    /// ask for another value is never answered by it (`goal::unreached`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deaf: Vec<String>,
+}
+
+impl Heard {
+    pub fn is_unasked(&self) -> bool {
+        *self == Heard::default()
+    }
 }
 
 /// What agents judged of a route (`unbrowse_judge`).
@@ -586,6 +618,8 @@ impl Route {
             share: None,
             fields: Vec::new(),
             judged: Judged::default(),
+            heard: Heard::default(),
+            page_made: None,
             graph,
         })
     }

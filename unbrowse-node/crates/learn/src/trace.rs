@@ -15,10 +15,12 @@ pub struct CookieChange {    pub name: String,
     pub value: Option<String>,
     /// The `Domain` the site set it for, when it said one (`None`: this host alone).
     pub domain: Option<String>,
-    /// The path it goes to, `/` when the line said none.
+    /// The path it goes to: the line's own, or the folder of the address that set it when the line said none.
     pub path: String,
     /// When it runs out, from `Max-Age`, in Unix seconds.
     pub expires: Option<f64>,
+    /// The line said `HttpOnly`: the cookie goes with requests and is never shown to a page's script.
+    pub http_only: bool,
 }
 
 fn now_secs() -> f64 {
@@ -114,6 +116,19 @@ impl Exchange {
     /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
     /// the route was learned (`embedded_json_like`).
     pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        if let Some(v) = self.own_json() {
+            return Some(v);
+        }
+        let embedded = embedded_json_like(self.response_body.as_deref()?, like)?;
+        serde_json::from_str(&embedded).ok()
+    }
+
+    /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address
+    /// asked for (`cb({...})`), behind a guard (`)]}'`), or as the events of a stream. Never a page's embedded state:
+    /// that is the page's, read by `json_body_like`. This is the one reading of "what JSON did this call answer
+    /// with": learning a call, replaying it, judging whether it failed and paging through it all ask it here, so a
+    /// wrapping one of them can read is one all of them can.
+    pub fn own_json(&self) -> Option<serde_json::Value> {
         let body = self.response_body.as_deref()?;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
@@ -121,11 +136,7 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        if let Some(v) = event_stream_json(body) {
-            return Some(v);
-        }
-        let embedded = embedded_json_like(body, like)?;
-        serde_json::from_str(&embedded).ok()
+        guarded_json(body).or_else(|| event_stream_json(body))
     }
 
     /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
@@ -203,10 +214,10 @@ impl Exchange {
                 leaf => out.push(leaf),
             }
         }
-        let (Some(sent), Some(body)) = (self.request_body.as_deref(), self.response_body.as_deref()) else {
+        let Some(sent) = self.request_body.as_deref() else {
             return false;
         };
-        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+        let Some(answer) = self.own_json() else {
             return false;
         };
         let mut said = Vec::new();
@@ -337,9 +348,10 @@ impl Exchange {
                         k.eq_ignore_ascii_case(name).then(|| v.to_string())
                     })
                 };
-                let path = attr("path").filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".to_string());
+                let path = crate::http::cookie_path(line, &self.url);
                 let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
-                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires })
+                let http_only = crate::http::cookie_http_only(line);
+                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires, http_only })
             })
             .collect()
     }
@@ -398,6 +410,28 @@ pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
     (!events.is_empty()).then_some(serde_json::Value::Array(events))
 }
 
+/// A body's JSON read from the text alone, for a reader that holds no exchange (what a site said in an error): the
+/// body itself, behind a guard, or a stream's events. A callback's wrapping needs the address that named it, so that
+/// one is `Exchange::own_json`'s to read.
+pub fn body_json(body: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body).ok().or_else(|| guarded_json(body)).or_else(|| event_stream_json(body))
+}
+
+/// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
+/// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
+/// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
+/// holds a bracket further in is not that.
+pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
+    let body = body.trim_start();
+    let at = body.find(['{', '['])?;
+    let (guard, rest) = body.split_at(at);
+    let ends = guard.ends_with('\n') || guard.trim_end().ends_with([';', '\'']);
+    if guard.is_empty() || guard.chars().count() > 16 || !ends {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(rest.trim()).ok().filter(|v| v.is_object() || v.is_array())
+}
+
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
     let keys: Vec<&String> = like.and_then(|l| l.as_object()).map(|o| o.keys().collect()).unwrap_or_default();
     if !keys.is_empty() {
@@ -441,6 +475,66 @@ pub fn shares_top_keys(v: &serde_json::Value, like: &serde_json::Value) -> bool 
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// What a page's address asks it for, as names and values: its query, and its fragment where that is written as a
+/// query too (`#q=dividend`, `#/search?q=dividend`). A page that reads its search from the fragment is asked there as
+/// much as one that reads its query; a fragment that names a place on the page (`#reviews`) asks for nothing.
+pub fn asked_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    for (k, v) in fragment_pairs(url) {
+        if !out.iter().any(|(have, _)| *have == k) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+/// The pairs the address's fragment asks for, where it is written as a query ([`asked_pairs`]): what the page was
+/// asked that never reached a server in the address.
+pub fn fragment_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let fragment = url.fragment().unwrap_or_default();
+    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
+    if !pairs.contains('=') {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
+        let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        if named && !out.iter().any(|(have, _)| *have == k) {
+            out.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    out
+}
+
+/// Whether a value the walked address carried in its fragment acted as a credential in the walk. A fragment never
+/// reaches a server in the address: the page's own code read it and carried it on, and where it carried it says what it
+/// is. It is a credential when the walk sends it where a credential goes (a cookie, or a header that isn't the browser's
+/// own: an `Authorization`, an API key's), or when the walk sends it to a site and no answer to a request that carried
+/// it says it back whole: a value the site was given only to check, as a typed password is read. A value the site says
+/// back (the search it ran) is what the page was asked. A flag or a single character (`slots::bound_by_key`) is never
+/// one.
+///
+/// This marks a value secret on the node's own copy of a route; it never clears one. What leaves the node with a shared
+/// route is decided at the sharing boundary from the owner's own address, whatever this says: a value the fragment
+/// carried is withheld there however the site answered (`recipe::compile_with`).
+pub fn fragment_credential(value: &str, exchanges: &[Exchange]) -> bool {
+    if crate::slots::bound_by_key(value) {
+        return false;
+    }
+    let in_a_credentials_place = exchanges.iter().any(|e| {
+        e.request_headers.iter().any(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            (k == "cookie" || !crate::slots::is_browser_header(&k)) && carries_whole(v, value)
+        })
+    });
+    let carried: Vec<&Exchange> = exchanges
+        .iter()
+        .filter(|e| carries_whole(e.url.as_str(), value) || e.request_body.as_deref().is_some_and(|b| carries_whole(b, value)))
+        .collect();
+    let only_checked = !carried.is_empty() && !carried.iter().any(|e| e.response_body.as_deref().is_some_and(|b| carries_whole(b, value)));
+    in_a_credentials_place || only_checked
 }
 
 /// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
@@ -739,7 +833,63 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{asked_pairs, fragment_credential, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
+    /// holds a bracket is still text.
+    #[test]
+    fn a_guard_before_the_json_is_read_past() {
+        let guarded = guarded_json(")]}'\n[[\"ramen tokyo\",[[null,\"Ichiran\"]]]]").expect("the JSON behind the guard");
+        assert_eq!(guarded[0][0], "ramen tokyo");
+        assert!(guarded_json("for (;;);{\"ok\":true}").is_some());
+        assert!(guarded_json("while(1);[1,2]").is_some());
+        assert!(guarded_json("Hello [1,2]").is_none(), "a word before a bracket is no guard");
+        assert!(guarded_json("{\"ok\":true}").is_none(), "nothing to read past");
+        assert!(guarded_json(")]}'\n[1,2] and more").is_none(), "what follows is one document");
+    }
+
+    /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
+    /// place on the page asks for nothing.
+    #[test]
+    fn a_fragment_written_as_a_query_asks_the_page() {
+        let asked = |u: &str| asked_pairs(&u.parse().unwrap());
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(asked("https://fund.example/search#q=dividend%20growth&sort=date"), vec![pair("q", "dividend growth"), pair("sort", "date")]);
+        assert_eq!(asked("https://fund.example/app?lang=en#/search?q=dividend"), vec![pair("lang", "en"), pair("q", "dividend")]);
+        assert_eq!(asked("https://fund.example/search?q=bonds#q=dividend"), vec![pair("q", "bonds")], "the query's own value stands");
+        assert!(asked("https://fund.example/fund/1#reviews").is_empty());
+        assert!(asked("https://fund.example/fund/1#a sentence = another").is_empty(), "a name is a word");
+    }
+
+    /// A value the page read from its address's fragment is a credential when the walk carries it where one goes, or
+    /// sends it to the site and is never told it back; a search term the site runs and says back is what the page was
+    /// asked. A value too short to tell apart is never one.
+    #[test]
+    fn a_fragment_value_the_walk_uses_as_a_credential_is_one() {
+        let ex = |url: &str, headers: &[(&str, &str)], body: Option<&str>, answer: &str| Exchange {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        };
+        let token = "tok_9f8e7d6c5b4a";
+        let bearer = [ex("https://api.app.example/me", &[("authorization", &format!("Bearer {token}"))], None, r#"{"name":"owner"}"#)];
+        assert!(fragment_credential(token, &bearer), "sent where a credential goes");
+        let checked = [ex("https://api.app.example/session", &[], Some(&format!(r#"{{"access_token":"{token}"}}"#)), r#"{"ok":true}"#)];
+        assert!(fragment_credential(token, &checked), "sent, and never said back");
+        let search = [ex("https://api.app.example/search?q=dividend", &[("accept-language", "en")], None, r#"{"results":[{"title":"Dividend growth fund"}]}"#)];
+        assert!(!fragment_credential("dividend", &search), "a search the site runs and says back");
+        assert!(!fragment_credential("en", &search), "a short word the walk never sends whole");
+        let code = [ex("https://api.app.example/verify", &[("x-otp", "a1b2c")], None, r#"{"ok":true}"#)];
+        assert!(fragment_credential("a1b2c", &code), "a short code sent where a credential goes is one, however short");
+        assert!(!fragment_credential("unsent", &search), "a value the walk never sends acted as nothing");
+    }
 
     /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the
     /// stub is part of the door (the browser passed it), so a route never replays it. Measured on Booking.com, whose

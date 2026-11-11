@@ -374,6 +374,11 @@ impl Waiting {
     }
 }
 
+/// Held by a test that starts, ends or reads a sign-in: the sign-in under way is one for the whole process, so another
+/// test's would end this one's.
+#[cfg(test)]
+pub(crate) static SIGN_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
     WAITING.locked()
 }
@@ -723,8 +728,7 @@ mod tests {
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
 
-    /// Held by a test that waits on the relay: the sign-in under way is one for the whole process.
-    static RELAY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use super::SIGN_IN_TESTS as RELAY_TESTS;
 
     fn signed(owner: &PrivateKeySigner, node: &str, nonce: &str) -> String {
         let sig = owner.sign_message_sync(message(node, &owner.address().to_string(), nonce).as_bytes()).unwrap();

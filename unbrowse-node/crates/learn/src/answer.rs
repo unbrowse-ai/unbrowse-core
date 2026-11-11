@@ -12,7 +12,7 @@ use crate::trace::Exchange;
 /// start of its body.
 pub fn site_said(body: &str) -> String {
     let body = body.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    if let Some(v) = crate::trace::body_json(body) {
         if let Some(m) = message_in(&v) {
             return cut(&m, 300);
         }
@@ -84,12 +84,27 @@ fn holds(v: &Value) -> bool {
     }
 }
 
+/// Whether a value is a failure code: a constant in capitals that opens with the word (`FAIL_SYS_TOKEN_EMPTY`,
+/// `ERROR_RATE_LIMITED`, `ERR_BAD_REQUEST`), alone or before what it means (`FAIL_SYS_TOKEN_EMPTY::the token is empty`).
+/// A sentence that mentions failing, or a record's `failed`, is not a code.
+fn failure_code(s: &str) -> bool {
+    let code = s.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or_default();
+    code.len() >= 6
+        && code.contains('_')
+        && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && ["FAIL", "ERR"].iter().any(|w| code.starts_with(w))
+}
+
 /// Whether a member says the request failed: an error member that holds something, an outcome member of the
-/// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, or `success`/`ok` set
-/// false. A record's own `status: failed` (a job that failed) is the record, not the request failing.
+/// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, `success`/`ok` set
+/// false, or, under any name, a failure code or a list of nothing but them (`failure_code`). A record's own
+/// `status: failed` (a job that failed) is the record, not the request failing.
 fn says_failed(k: &str, v: &Value) -> bool {
     if error_key(k) {
         return holds(v);
+    }
+    if v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(failure_code))) {
+        return true;
     }
     let k = k.to_ascii_lowercase();
     match v {
@@ -128,15 +143,13 @@ pub fn said_failure(body: &Value) -> Option<String> {
     let others = || o.iter().filter(|(k, _)| !failed.iter().any(|(f, _)| f == k));
     let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty()));
     let said_besides = others().filter(|(k, v)| !about_the_request(k, v)).count();
-    if data || said_besides > 2 {
+    // A failure code is the site's own explicit word: beside it, with no data, the plain values that ride along (the
+    // API's name, its version, a trace id) are the envelope every answer of that gateway wears, however many there are.
+    let coded = failed.iter().any(|(_, v)| v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(failure_code))));
+    if data || (said_besides > 2 && !coded) {
         return None;
     }
     Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)))
-}
-
-/// The body as JSON, when the body itself is JSON (not a page's embedded state).
-fn own_json(body: &str) -> Option<Value> {
-    serde_json::from_str(body.trim()).ok()
 }
 
 /// Why a recorded exchange can't be a route's answer, read from the exchange alone: the site refused it (4xx, 5xx),
@@ -163,7 +176,9 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
             return Some(format!("the site answered {} with nothing", e.status));
         }
     }
-    if let Some(v) = own_json(body) {
+    // The answer's JSON in whatever the site wrapped it in (`Exchange::own_json`): a failure says so in the same words
+    // inside a callback, behind a guard or as a stream's event.
+    if let Some(v) = e.own_json() {
         if crate::verify::challenge_response(&e.url, &v) {
             return Some("it is the site's challenge, not its data".into());
         }
@@ -176,7 +191,7 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
 
 /// Whether the answer is the site's challenge, read from its own JSON.
 pub fn a_challenge(e: &Exchange) -> bool {
-    own_json(e.response_body.as_deref().unwrap_or_default()).is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
+    e.own_json().is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
 }
 
 /// The page's own address as a page that sends the reader back to it would carry it: host and path, as read.
@@ -317,6 +332,12 @@ mod tests {
         assert!(said_failure(&keyless).is_some_and(|m| m.contains("valid auth key")));
         let graphql = json!({ "data": null, "errors": [{ "message": "Cannot query field" }] });
         assert_eq!(said_failure(&graphql).as_deref(), Some("Cannot query field"));
+        // A gateway that answers 200 with its outcome as a list of codes, under a name of its own, and an empty data
+        // member: the code says it failed (a search kept as a route answered "the token is empty" to every call).
+        let coded = json!({ "api": "shop.search.recommend", "data": {}, "ret": ["FAIL_SYS_TOKEN_EMPTY::the token is empty"], "traceId": "d74c5c5217943804162331588e6264", "v": "1.0" });
+        assert!(said_failure(&coded).is_some(), "{:?}", said_failure(&coded));
+        assert!(said_failure(&json!({ "api": "shop.search.recommend", "data": { "items": [1] }, "ret": ["SUCCESS::ok"], "v": "1.0" })).is_none());
+        assert!(said_failure(&json!({ "note": "the build failed to start", "name": "nightly" })).is_none(), "a sentence is not a code");
         // Data beside an error is a partial answer, and an error member that holds nothing is no error.
         assert!(said_failure(&json!({ "data": { "items": [1] }, "errors": [{ "message": "one field failed" }] })).is_none());
         assert!(said_failure(&json!({ "error": null, "results": [] })).is_none());
@@ -325,6 +346,16 @@ mod tests {
         // A record whose own status is a failure, or that keeps an error field among its own, is the record.
         assert!(said_failure(&json!({ "id": 7, "status": "failed", "name": "nightly build" })).is_none());
         assert!(said_failure(&json!({ "id": 7, "error": "compile failed", "name": "nightly", "started": "2026-10-01", "ended": "2026-10-01" })).is_none());
+    }
+
+    /// An answer wrapped in the name its address asked for is read like any other: a failure inside it is no answer.
+    #[test]
+    fn a_failure_wrapped_in_its_callback_is_no_answer() {
+        let body = r#"cb7({"api":"shop.search.recommend","data":{},"ret":["FAIL_SYS_TOKEN_EMPTY::the token is empty"],"v":"1.0"})"#;
+        let failed = ex("GET", "https://api.shop.example/h5/search/1.0/?callback=cb7&q=flask", 200, body);
+        assert!(not_an_answer(&failed, false).is_some_and(|w| w.contains("says it failed")), "{:?}", not_an_answer(&failed, false));
+        let fine = ex("GET", "https://api.shop.example/h5/search/1.0/?callback=cb7&q=flask", 200, r#"cb7({"data":{"items":[{"name":"flask"}]},"ret":["SUCCESS::ok"]})"#);
+        assert!(not_an_answer(&fine, false).is_none());
     }
 
     /// A site's error page opens with its menus, far past where a message is cut. Its headings say what it is, so they

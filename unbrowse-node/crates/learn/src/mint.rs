@@ -45,21 +45,47 @@ fn at_a_door(ab: &dyn Fn(&[&str]) -> Result<String, MintError>, asked: &url::Url
 /// leaf or a query parameter under a widget's name.
 pub fn harvest_capture(raw: &str) -> MintedSession {
     let mut session = MintedSession::default();
+    // The (domain, path) each name was set for: a line for the same pair is the cookie set again, and one for another
+    // pair is a second cookie under the name, which the session's one entry can't tell apart (`tighter`).
+    let mut set_for: std::collections::HashMap<String, std::collections::HashSet<(Option<String>, String)>> = std::collections::HashMap::new();
     for line in raw.lines() {
         let Ok(o) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if o.get("type").and_then(|t| t.as_str()) != Some("exchange") {
             continue;
         }
+        let set_at = o.pointer("/entry/request/url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok());
         for h in o.pointer("/entry/response/headers").and_then(|h| h.as_array()).into_iter().flatten() {
             if h.get("name").and_then(|n| n.as_str()).map(|n| n.eq_ignore_ascii_case("set-cookie")).unwrap_or(false) {
                 if let Some(value) = h.get("value").and_then(|v| v.as_str()) {
                     if let Some((name, val)) = value.split_once('=') {
                         if let Some(end) = val.find(';') {
-                            session.cookies.insert(name.trim().to_string(), val[..end].to_string());
+                            let name = name.trim().to_string();
+                            session.cookies.insert(name.clone(), val[..end].to_string());
+                            let domain = agent_browser_core::session::set_cookie_domain(value);
+                            let path = set_at.as_ref().map(|at| crate::http::cookie_path(value, at)).unwrap_or_else(|| "/".into());
+                            let pairs = set_for.entry(name.clone()).or_default();
+                            let another = !pairs.is_empty() && !pairs.contains(&(domain.clone(), path.clone()));
+                            pairs.insert((domain.clone(), path.clone()));
+                            // The path it goes to and whether a page's script may read it, as the line said.
+                            if set_at.is_some() {
+                                let facts = agent_browser_core::session::CookieFacts { path, http_only: crate::http::cookie_http_only(value) };
+                                let kept = match session.facts.get(&name).filter(|_| another) {
+                                    Some(old) => tighter(old, &facts),
+                                    None => facts,
+                                };
+                                session.facts.insert(name.clone(), kept);
+                            }
                             // The line's own `Domain` says how far the cookie goes, kept beside its value so a call
-                            // later sends it where this walk's browser did.
-                            if let Some(domain) = agent_browser_core::session::set_cookie_domain(value) {
-                                session.domains.insert(name.trim().to_string(), domain);
+                            // later sends it where this walk's browser did. A second cookie under the name set for
+                            // one host alone keeps the name to that host.
+                            match domain {
+                                Some(d) if !(another && !session.domains.contains_key(&name)) => {
+                                    session.domains.insert(name, d);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    session.domains.remove(&name);
+                                }
                             }
                         }
                     }
@@ -196,35 +222,74 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
 const CLI_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Runs a bridge command and reads its output, ending it at `wait`: a command that never returns must not hold the
-/// call. Its output goes to a file rather than a pipe, so a command that says a lot is not held by a full pipe either.
-/// `None` when it didn't finish or couldn't be started.
-fn bounded(mut cmd: Command, wait: std::time::Duration) -> Option<String> {
+/// call. `None` when it didn't finish or couldn't be started.
+fn bounded(cmd: Command, wait: std::time::Duration) -> Option<String> {
+    ran(cmd, wait).ok().map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The longest one command of the browser program runs, past which it is stopped. Its own waits end well inside this:
+/// the browser's launch (30 s), the program's daemon starting, and the answer to the command itself (its own timeout,
+/// else 40 s: `agent_browser_core::connection::read_timeout_for`). A command given a longer timeout of its own is
+/// given that much more (`most_for`).
+pub const PROGRAM_MOST: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How long `args`, a command of the browser program, may run: [`PROGRAM_MOST`], and the time the command asks for
+/// itself on top (an `eval --timeout <ms>`, a `wait <ms>`).
+pub fn most_for<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::time::Duration {
+    let words: Vec<String> = args.iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect();
+    let ms = |w: Option<&String>| w.and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+    let asked = words.iter().enumerate().map(|(i, w)| if w == "--timeout" || (w == "wait" && i == 0) { ms(words.get(i + 1)) } else { 0 }).max().unwrap_or(0);
+    PROGRAM_MOST + std::time::Duration::from_millis(asked)
+}
+
+/// Runs the browser program (or any command) to its end and reads what it said, stopping it at `most`. What it says
+/// goes to files, never to pipes: the program leaves processes running after it exits (its daemon, the browser), and
+/// one holding a pipe's write end keeps a read of the pipe waiting until that process exits, not the command.
+/// `Command::output` reads to the pipes' end, so it waited on the daemon. On Windows a process inherits every handle
+/// its parent may pass on, so the daemon the program starts holds the program's output, and a command that started
+/// the browser never ended (issue #545: the site's browser held "busy" for minutes after a `do`). Waiting for the
+/// command's own exit, and reading files, ends with the command on every system.
+pub fn ran(mut cmd: Command, most: std::time::Duration) -> Result<std::process::Output, String> {
     use std::process::Stdio;
-    // In the node's own scratch folder, made new: a name someone else made first is never written through.
-    let dir = unbrowse_files::private::scratch().ok()?;
-    let path = dir.join(format!("unbrowse-bridge-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()));
-    let mut open = std::fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    let said = open.open(&path).ok()?;
-    cmd.stdout(Stdio::from(said.try_clone().ok()?)).stderr(Stdio::null()).stdin(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let deadline = std::time::Instant::now() + wait;
-    let done = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // In the node's own scratch folder, each file made new and the owner's alone: a name someone else made first (a
+    // link planted in a shared temp folder) is never written through, and what the program said is never read by
+    // another user.
+    let dir = unbrowse_files::private::scratch().map_err(|e| format!("the node's scratch folder: {e}"))?;
+    let file = |what: &str| dir.join(format!("unbrowse-program-{}-{n}.{what}", std::process::id()));
+    let (out_path, err_path) = (file("out"), file("err"));
+    let fresh = |p: &std::path::Path| -> std::io::Result<std::fs::File> {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        open.open(p)
+    };
+    let made = (|| -> std::io::Result<std::process::Child> {
+        let (out, err) = (fresh(&out_path)?, fresh(&err_path)?);
+        cmd.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).spawn()
+    })();
+    let ended = made.map_err(|e| e.to_string()).and_then(|mut child| {
+        let deadline = std::time::Instant::now() + most;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("it was still running after {} s, and was stopped", most.as_secs()));
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
-    };
-    let out = std::fs::read_to_string(&path).ok();
-    let _ = std::fs::remove_file(&path);
-    done.then_some(out).flatten()
+    });
+    let read = |p: &std::path::Path| std::fs::read(p).unwrap_or_default();
+    let (stdout, stderr) = (read(&out_path), read(&err_path));
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Ok(std::process::Output { status: ended?, stdout, stderr })
 }
 
 /// The CLI for a session, launching the chosen browser when it has to start one. The launch (the browser and its
@@ -392,7 +457,8 @@ impl BrowserMint {
     /// Closes the browser this mint's session opened through the program, once nothing more will run in it.
     pub(crate) fn close(&self) {
         if let Ok(mut cmd) = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref()) {
-            let _ = cmd.arg("close").output();
+            cmd.arg("close");
+            let _ = ran(cmd, most_for(&["close"]));
         }
     }
 
@@ -665,11 +731,9 @@ impl BrowserMint {
         }
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
-            let out = cli(&self.browser, &self.session, profile.as_deref())?
-                .args(args)
-                .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
-                .output()
-                .map_err(|e| MintError::Browser(format!("{e}")))?;
+            let mut cmd = cli(&self.browser, &self.session, profile.as_deref())?;
+            cmd.args(args).env("UNBROWSE_CAPTURE_DIR", &self.capture_dir);
+            let out = ran(cmd, most_for(args)).map_err(MintError::Browser)?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         let asked = url::Url::parse(root).map_err(|e| MintError::Browser(format!("{root}: {e}")))?;
@@ -711,6 +775,7 @@ impl BrowserMint {
                 session.cookies.entry(k).or_insert(v);
             }
             session.domains.extend(scopes_of(&cookies_of(&jar), host));
+            session.facts.extend(facts_of(&jar, host));
         }
         match trace {
             Ok(trace) => Sighting { trace, session },
@@ -729,6 +794,31 @@ pub fn cookies_of(answer: &str) -> Vec<(String, String, String)> {
         .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["value"].as_str()?.to_string(), c["domain"].as_str().unwrap_or_default().to_string())))
         .filter(|(k, _, _)| !k.is_empty())
         .collect()
+}
+
+/// What the browser's `--json cookies get` answer says of each cookie it would send to `host` beyond its value: the
+/// path it goes to and whether it is HttpOnly. A cookie the answer says neither of is left out: it is then one whose
+/// script access isn't known, which a page's script is never shown.
+pub fn facts_of(answer: &str, host: &str) -> std::collections::HashMap<String, agent_browser_core::session::CookieFacts> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    let list = v.pointer("/data/cookies").or_else(|| v.get("cookies")).and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    list.iter()
+        .filter(|c| sent_to(c["domain"].as_str().unwrap_or_default(), host))
+        .filter_map(|c| {
+            let name = c["name"].as_str().filter(|n| !n.is_empty())?.to_string();
+            let http_only = c["httpOnly"].as_bool()?;
+            let path = c["path"].as_str().filter(|p| p.starts_with('/')).unwrap_or("/").to_string();
+            Some((name, agent_browser_core::session::CookieFacts { path, http_only }))
+        })
+        // Two cookies the browser holds under one name keep the more restrictive of their facts (`tighter`).
+        .fold(std::collections::HashMap::new(), |mut all, (name, f)| {
+            let kept = match all.get(&name) {
+                Some(old) => tighter(old, &f),
+                None => f,
+            };
+            all.insert(name, kept);
+            all
+        })
 }
 
 /// Whether the browser sends a cookie it holds under `domain` (as DevTools reports it) to `host`. A cookie set with a
@@ -753,11 +843,23 @@ pub fn cookies_sent_to(answer: &str, host: &str) -> Vec<(String, String)> {
 /// them with the leading dot), so a caller can keep the `Domain` beside the jar's value and send the cookie where
 /// this browser would — down the site, as far as the domain goes. A cookie set for one host alone is left out: its
 /// host is the whole of its reach, and the jar alone says where it goes.
+///
+/// Two cookies under one name the browser would both send to `host`, one of them for that host alone, keep the name to
+/// the host: the jar holds one entry per name and takes the narrower reach.
 pub fn scopes_of(held: &[(String, String, String)], host: &str) -> std::collections::HashMap<String, String> {
+    let host_only: std::collections::HashSet<&String> = held.iter().filter(|(_, _, d)| !d.starts_with('.') && sent_to(d, host)).map(|(k, _, _)| k).collect();
     held.iter()
-        .filter(|(_, _, d)| d.starts_with('.') && sent_to(d, host))
+        .filter(|(k, _, d)| d.starts_with('.') && sent_to(d, host) && !host_only.contains(k))
         .map(|(k, _, d)| (k.clone(), d.to_ascii_lowercase()))
         .collect()
+}
+
+/// The facts the jar keeps when two cookies of one name collapse into its one entry (two paths, two domains, one
+/// HttpOnly and one not): the more restrictive of each. HttpOnly if either is, and the narrower path (the longer one:
+/// a request under it is under both). Which value the entry holds the browser's own order decides; what it may reach
+/// and who may read it is never wider than either cookie's.
+pub fn tighter(a: &agent_browser_core::session::CookieFacts, b: &agent_browser_core::session::CookieFacts) -> agent_browser_core::session::CookieFacts {
+    agent_browser_core::session::CookieFacts { path: if b.path.len() > a.path.len() { b.path.clone() } else { a.path.clone() }, http_only: a.http_only || b.http_only }
 }
 
 /// A host's jar with the browser's cookies in it. The browser is the truth for cookies: those it would send to the
@@ -962,7 +1064,7 @@ fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
 
 /// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
 /// (`Max-Age=0`) is not a clearance.
-fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
+pub(crate) fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
     let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
     let (name, value) = pair.split_once('=')?;
     let name = name.trim();
@@ -982,7 +1084,7 @@ fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
 /// needs the browser, the agent or the owner; running its scripts in a sandbox earns nothing and must not pretend to. A
 /// person's act is shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no
 /// vendor is named, because the frame is the page's evidence.
-fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
+pub(crate) fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
     let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
     if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
         return true;
@@ -1036,11 +1138,7 @@ impl BrowserMint {
         }
         let fingerprint = door_fingerprint(page);
         let site = url.host_str().unwrap_or_default().to_string();
-        let seed: Vec<(String, String, Option<String>)> = self
-            .seed
-            .iter()
-            .map(|c| (c.name.clone(), c.value.clone(), c.domain.clone()))
-            .collect();
+        let seed = self.seed.clone();
         let ua = page.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_default();
         // The challenge page's own calls go where a page of the site may send them and nowhere else: over a transport
         // held to the rule for code that isn't the node's (HTTPS, a public address checked where it connects, every
@@ -1066,57 +1164,10 @@ impl BrowserMint {
         at: &str,
         fingerprint: &serde_json::Value,
         site: &str,
-        seed: &[(String, String, Option<String>)],
-        mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
+        seed: &[agent_browser_core::session::SeedCookie],
+        fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
     ) -> Option<MintedSession> {
-        let jar = seed.to_vec();
-        let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
-            jar.iter()
-                .filter(|(_, _, domain)| match domain {
-                    Some(d) => sent_to(d, host),
-                    None => host.eq_ignore_ascii_case(site),
-                })
-                .map(|(k, v, _)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
-        let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
-        let mut net = |req: &crate::replay::Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
-            let mut req = req.clone();
-            let host = req.url.host_str().unwrap_or_default().to_string();
-            if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
-                let cookies = cookie_header(&jar, &host);
-                if !cookies.is_empty() {
-                    req.headers.push(("cookie".to_string(), cookies));
-                }
-            }
-            let ex = fetch(&req, until)?;
-            // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
-            let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
-            for (name, value) in ex.response_headers.iter().filter(|_| own) {
-                if name.eq_ignore_ascii_case("set-cookie") {
-                    if let Some(c) = set_cookie(value) {
-                        if !earned.iter().any(|(k, _, _)| k == &c.0) {
-                            earned.push(c);
-                        }
-                    }
-                }
-            }
-            Ok(ex)
-        };
-        let seed_header = cookie_header(&jar, site);
-        let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
-        // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
-        // none is trusted until the site's next answer accepts it.
-        for (name, value) in run.cookies {
-            if !earned.iter().any(|(k, _, _)| k == &name) {
-                earned.push((name, value, None));
-            }
-        }
-        if earned.is_empty() {
-            eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
-            return None;
-        }
+        let (earned, facts) = earned_at_the_door(page_url, html, bundle, at, fingerprint, site, seed, fetch)?;
         let mut session = MintedSession::default();
         for (name, value, domain) in earned {
             if let Some(old) = self.seed.iter().find(|c| c.name == name) {
@@ -1125,6 +1176,9 @@ impl BrowserMint {
                 }
             }
             session.cookies.insert(name.clone(), value);
+            if let Some(f) = facts.get(&name) {
+                session.facts.insert(name.clone(), f.clone());
+            }
             if let Some(domain) = domain {
                 session.domains.insert(name, domain);
             }
@@ -1135,6 +1189,89 @@ impl BrowserMint {
         eprintln!("   [door] {page_url} earned {} cookie(s) from its own page: {:?}", session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
         Some(session)
     }
+}
+
+/// What a door's own page earns when its scripts run: the cookies its calls' answers set and the ones it writes
+/// itself, as (name, value, domain), with what each line said of its path and HttpOnly. This is the browser's renewal,
+/// computed: the page is the producer, it runs in the sandbox with the session it is given (`seed`), its calls go out
+/// through `fetch`, and the site's next answer is what says whether they pass. One function, for the walk that first
+/// meets a door and the call that meets it again.
+///
+/// The seed goes as a browser sends it: a request carries the seed's cookies whose host or domain and path cover it, and
+/// the page's own `document.cookie` holds only those known not to be HttpOnly. A cookie is earned only from the door's
+/// own site: another host's answer sets nothing here. None when the page issued nothing: the door is not one a script
+/// alone opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn earned_at_the_door(
+    page_url: &url::Url,
+    html: &str,
+    bundle: &crate::sandbox::Bundle,
+    at: &str,
+    fingerprint: &serde_json::Value,
+    site: &str,
+    seed: &[agent_browser_core::session::SeedCookie],
+    mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
+) -> Option<(Vec<(String, String, Option<String>)>, std::collections::HashMap<String, agent_browser_core::session::CookieFacts>)> {
+    // The seed's cookies that go with a request to `url`, as a browser sends them: its host, or a host its domain
+    // reaches, on a path it covers.
+    let goes = |c: &agent_browser_core::session::SeedCookie, url: &url::Url| {
+        let host = url.host_str().unwrap_or_default();
+        let reaches = match &c.domain {
+            Some(d) => sent_to(d, host),
+            None => host.eq_ignore_ascii_case(site),
+        };
+        // Never in the clear: the seed keeps no Secure flag, so every cookie of it is held to one.
+        reaches && crate::http::path_matches(c.path(), url.path()) && crate::client::secure_context(url)
+    };
+    let cookie_header = |url: &url::Url| -> String { seed.iter().filter(|c| goes(c, url)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ") };
+    let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut facts: std::collections::HashMap<String, agent_browser_core::session::CookieFacts> = std::collections::HashMap::new();
+    let mut net = |req: &crate::replay::Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+        let mut req = req.clone();
+        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            let cookies = cookie_header(&req.url);
+            if !cookies.is_empty() {
+                req.headers.push(("cookie".to_string(), cookies));
+            }
+        }
+        let ex = fetch(&req, until)?;
+        // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
+        let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
+        for (name, value) in ex.response_headers.iter().filter(|_| own) {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                if let Some(c) = set_cookie(value) {
+                    if !earned.iter().any(|(k, _, _)| k == &c.0) {
+                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value) });
+                        earned.push(c);
+                    }
+                }
+            }
+        }
+        Ok(ex)
+    };
+    // The page's own `document.cookie` is what a browser shows its script there: the seed's cookies that go to the
+    // page, and of those only the ones known not to be HttpOnly.
+    let seed_header = url::Url::parse(at)
+        .map(|at| seed.iter().filter(|c| c.shown_to_script() && goes(c, &at)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
+    let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
+    // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
+    // none is trusted until the site's next answer accepts it.
+    for (name, value) in run.cookies {
+        if !earned.iter().any(|(k, _, _)| k == &name) {
+            // The page's own script wrote it, so its script may read it.
+            facts.insert(name.clone(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false });
+            earned.push((name, value, None));
+        }
+    }
+    if earned.is_empty() {
+        eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
+        return None;
+    }
+    Some((earned, facts))
+}
+
+impl BrowserMint {
 
     /// The in-process mint, and the page's own door pass when the site challenges: a clearance the page earned is put
     /// into the browser and the jar, and the walk is asked again. The site's answer decides; a challenge it still
@@ -1146,10 +1283,13 @@ impl BrowserMint {
                 let Some(clearance) = self.door_clearance(url) else { return Err(first) };
                 let kept = self.seed.clone();
                 for (name, value) in &clearance.cookies {
+                    let facts = clearance.facts.get(name);
                     self.seed.push(agent_browser_core::session::SeedCookie {
                         name: name.clone(),
                         value: value.clone(),
                         domain: clearance.domains.get(name).cloned(),
+                        path: facts.map(|f| f.path.clone()),
+                        http_only: facts.map(|f| f.http_only),
                     });
                 }
                 let retried = self.mint_in_process(url);
@@ -1190,11 +1330,9 @@ impl BrowserMint {
         let ab = |args: &[&str]| -> Result<String, MintError> {
             // A persistent profile accumulates the site's cookies, history and
             // reputation, so a later mint's front door opens easier.
-            let out = cli(&self.browser, &self.session, profile.as_deref())?
-                .args(args)
-                .env("UNBROWSE_CAPTURE_DIR", &self.capture_dir)
-                .output()
-                .map_err(|e| MintError::Browser(format!("{e}")))?;
+            let mut cmd = cli(&self.browser, &self.session, profile.as_deref())?;
+            cmd.args(args).env("UNBROWSE_CAPTURE_DIR", &self.capture_dir);
+            let out = ran(cmd, most_for(args)).map_err(MintError::Browser)?;
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         };
         ab(&["close"])?;
@@ -1231,6 +1369,7 @@ impl BrowserMint {
             let host = url.host_str().unwrap_or_default();
             session.cookies.extend(cookies_sent_to(&jar, host));
             session.domains.extend(scopes_of(&cookies_of(&jar), host));
+            session.facts.extend(facts_of(&jar, host));
         }
         // What the page kept for its own code, as the walk left it: a signing bridge boots the page's scripts again
         // with it in front of them.
@@ -1254,6 +1393,49 @@ mod tests {
         assert!(cmd.get_envs().any(|(k, v)| k == "AGENT_BROWSER_CDP" && v.is_some_and(|v| v == secret)));
     }
     use super::*;
+
+    /// The browser program starts a daemon that outlives the command and can hold what the command writes to (on
+    /// Windows, by inheriting it: issue #545). The command ends when the program does, with what it said, never when
+    /// the process it left behind lets go. `Command::output`, which the node used, waited for that process instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_leaves_a_process_holding_its_output_ends_when_it_does() {
+        let leaves = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 3 & echo opened"]);
+            cmd
+        };
+        let started = std::time::Instant::now();
+        let out = ran(leaves(), std::time::Duration::from_secs(30)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "ended with the program: {:?}", started.elapsed());
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "opened");
+        let started = std::time::Instant::now();
+        let piped = leaves().output().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(3), "output() waits for the process left behind");
+        assert_eq!(String::from_utf8_lossy(&piped.stdout).trim(), "opened");
+    }
+
+    /// A program that never ends is stopped at its bound, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_never_ends_is_stopped_at_its_bound() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let why = ran(cmd, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(why.contains("still running after 1 s, and was stopped"), "{why}");
+    }
+
+    /// A command that asks for more time than the program's own waits gets it on top of the bound.
+    #[test]
+    fn a_command_that_asks_for_time_is_given_it_on_top_of_the_bound() {
+        assert_eq!(most_for(&["open", "https://shop.example/"]), PROGRAM_MOST);
+        assert_eq!(most_for(&["eval", "--timeout", "60000", "await slow()"]), PROGRAM_MOST + std::time::Duration::from_secs(60));
+        assert_eq!(most_for(&["wait", "5000"]), PROGRAM_MOST + std::time::Duration::from_secs(5));
+        assert_eq!(most_for(&["fill", "@e1", "wait"]), PROGRAM_MOST, "a word typed is not a wait");
+    }
 
     /// A door at the walk's own address: its status is 200, and only the page says what it is.
     #[cfg(unix)]
@@ -1588,6 +1770,77 @@ mod tests {
         assert_eq!(jar.keys().collect::<Vec<_>>(), ["csrf-token", "pref", "session"]);
         assert_eq!(jar["session"], "s2");
         assert_eq!(jar_with(old.clone(), &[], "www.shop.example", &tokens), old);
+    }
+
+    /// A walk keeps a bounded amount of body text in all, whatever each body's own cap allows: data-sized answers are
+    /// kept whole until the walk's total is spent, the one that crosses it is cut there, and those after it are recorded
+    /// with no body. (The browser core's own walk, `session::KeptBodies`, tested here because the core is built as this
+    /// workspace's dependency.)
+    #[test]
+    fn a_walks_kept_bodies_have_a_bound_in_all() {
+        use agent_browser_core::session::{KeptBodies, WALK_BODIES_CAP};
+        assert_eq!(KeptBodies::default().left(), WALK_BODIES_CAP);
+        let mut kept = KeptBodies::within(5_000_000);
+        let data = serde_json::json!({ "mimeType": "application/json" });
+        let answer = format!("[{}0]", "1,".repeat(1_000_000));
+        let body = |line: &serde_json::Value| line["body"].as_str().unwrap_or_default().len();
+        assert_eq!(body(&kept.line("1", &data, &answer)), answer.len(), "a data answer under the walk's total is kept whole");
+        assert_eq!(body(&kept.line("2", &data, &answer)), answer.len());
+        assert_eq!(body(&kept.line("3", &data, &answer)), 5_000_000 - 2 * answer.len(), "the one that crosses it is cut there");
+        let after = kept.line("4", &data, &answer);
+        assert_eq!((body(&after), after["requestId"].as_str()), (0, Some("4")), "after it, the answer is recorded with no body");
+        assert_eq!(kept.left(), 0);
+    }
+
+    /// A seeded cookie is set as the browser that earned it had it: kept from the page's script unless it is known
+    /// not to be HttpOnly, so a session cookie a walk starts with is never handed to the page's script because its
+    /// record is older than HttpOnly was kept.
+    #[test]
+    fn a_seeded_cookie_is_kept_from_script_unless_known_otherwise() {
+        let set = |http_only: Option<bool>| agent_browser_core::session::seed_params(&[SeedCookie { name: "sid".into(), value: "s".into(), http_only, ..Default::default() }], "https://shop.example/")["cookies"][0]["httpOnly"].clone();
+        assert_eq!(set(None), serde_json::json!(true), "unknown is HttpOnly");
+        assert_eq!(set(Some(true)), serde_json::json!(true));
+        assert_eq!(set(Some(false)), serde_json::json!(false));
+    }
+
+    /// Two cookies of one name collapse into the jar's one entry with the tighter of their facts, whether the browser
+    /// holds both or the walk saw both lines: HttpOnly if either is, the narrower path, and the host alone if either was.
+    #[test]
+    fn two_cookies_of_one_name_collapse_to_the_tighter_facts() {
+        let answer = r#"{"data":{"cookies":[
+            {"name":"pair","value":"b","domain":"shop.test","path":"/admin","httpOnly":true},
+            {"name":"pair","value":"a","domain":".shop.test","path":"/","httpOnly":false}]}}"#;
+        let facts = facts_of(answer, "shop.test");
+        assert_eq!((facts["pair"].http_only, facts["pair"].path.as_str()), (true, "/admin"));
+        assert!(!scopes_of(&cookies_of(answer), "shop.test").contains_key("pair"), "the host alone, as one of them was");
+        let line = |set: &str| serde_json::json!({"type": "exchange", "entry": {"request": {"url": "https://shop.test/"}, "response": {"headers": [{"name": "set-cookie", "value": set}]}}}).to_string();
+        let session = harvest_capture(&[line("pair=b; Path=/admin; HttpOnly"), line("pair=a; Path=/; Domain=.shop.test")].join("\n"));
+        assert_eq!((session.facts["pair"].http_only, session.facts["pair"].path.as_str()), (true, "/admin"));
+        assert!(!session.domains.contains_key("pair"));
+        // The same cookie set again is that cookie, not a second one: its newer line stands.
+        let again = harvest_capture(&[line("one=a; Path=/; HttpOnly"), line("one=b; Path=/")].join("\n"));
+        assert!(!again.facts["one"].http_only);
+    }
+
+    /// What the browser knows of each cookie beyond its value is read from its own answer and from the lines the walk
+    /// saw: the path, and whether a page's script may read it. A cookie the browser says nothing of HttpOnly about is
+    /// left out, so it reads as unknown, which a page's script is never shown.
+    #[test]
+    fn a_walk_records_each_cookies_path_and_httponly() {
+        let answer = r#"{"data":{"cookies":[
+            {"name":"sid","value":"s","domain":"shop.test","path":"/","httpOnly":true},
+            {"name":"pref","value":"p","domain":".shop.test","path":"/app","httpOnly":false},
+            {"name":"vague","value":"v","domain":"shop.test"},
+            {"name":"theirs","value":"t","domain":"other.test","path":"/","httpOnly":false}]}}"#;
+        let facts = facts_of(answer, "shop.test");
+        assert_eq!((facts["sid"].http_only, facts["pref"].http_only, facts["pref"].path.as_str()), (true, false, "/app"));
+        assert!(!facts.contains_key("vague") && !facts.contains_key("theirs"));
+        let line = serde_json::json!({"type": "exchange", "entry": {
+            "request": {"url": "https://shop.test/account/login"},
+            "response": {"headers": [{"name": "set-cookie", "value": "sess=1; Secure; HttpOnly"}, {"name": "set-cookie", "value": "flag=on; Path=/"}]}}});
+        let session = harvest_capture(&line.to_string());
+        assert_eq!((session.facts["sess"].http_only, session.facts["sess"].path.as_str()), (true, "/account"));
+        assert_eq!((session.facts["flag"].http_only, session.facts["flag"].path.as_str()), (false, "/"));
     }
 
     /// A cookie a parent host set for itself alone is never a subdomain's: only a cookie set for the domain (a
