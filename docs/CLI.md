@@ -362,10 +362,11 @@ shown as a default, to any agent key the owner has made: the route doesn't recor
 
 Nor is what the node holds as a site's session. Every answer to an agent, whatever primitive gave it, crosses one last
 pass (`api::run_primitive`, `session_held`) that says `{session}` wherever a value of any jar, a cookie of a running
-site browser's own cookie store (HttpOnly ones included), a cookie or credential a route carries, or a session value a
-walk's capture held, stood, however it is written: a page's text, a snapshot, `eval document.cookie`, a walk's list of
+site browser's own cookie store (HttpOnly ones included), a page storage value kept beside a jar, a cookie or credential
+a route carries, or a session value a walk's capture held (a value an answer delivered that a later request sent back
+included), stood, however it is written: a page's text, a snapshot, `eval document.cookie`, a walk's list of
 calls, an error. A flag or a value under 4 characters is left alone, and one under 12 is matched only as a whole word.
-When a running browser's cookies can't be read the answer isn't given (503). A script or a page that changes a cookie
+The running browsers are asked at once, within 10 s; when one can't be read the answer isn't given (503). A script or a page that changes a cookie
 before showing it isn't caught: SECURITY.md, "What isn't defended".
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and

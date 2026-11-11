@@ -5,18 +5,20 @@
 //! value the node holds as a session stood.
 //!
 //! What counts, read when the answer is made:
-//! - every value in every jar the node keeps (`jars/`): the cookies, the header tokens and the storage values the
-//!   learner marked as the session's (`graph::session_headers`, `graph::session_storage`), and the cookies an import
-//!   left in the jar alone;
+//! - every value in every jar the node keeps (`jars/`): the cookies, the header tokens, the storage values the
+//!   learner marked as the session's (`graph::session_headers`, `graph::session_storage`), the cookies an import left in
+//!   the jar alone, and every value of the page storage kept beside a jar (`.json.storage`), marked or not;
 //! - every cookie the cookie store of each running site browser holds, HttpOnly or not, for any domain
 //!   (`browse::session_cookies`): a superset of the site's own registrable domain;
 //! - a cookie, or a value in HTTP's own credential fields, a route carries as a fixed value;
-//! - what each walk's capture sent and was set as a session ([`note_trace`]): its `Cookie` and `Set-Cookie` values,
-//!   its credential fields, and a token-shaped value in any other header, kept in memory, since a walk's browser may
-//!   have closed before its answer goes out.
+//! - what each walk's capture held as its session ([`note_trace`]), read by the learner's own rule
+//!   (`provenance::session_values`): its cookies, every value an answer of the walk delivered that a later request sent
+//!   back in any position (a login answer's token sent on in a header, an address or a body), its credential fields,
+//!   and a token-shaped value in any other header; kept in memory, since a walk's browser may have closed before its
+//!   answer goes out.
 //!
-//! A value is masked whole however it is written (`browse::said_forms`: as itself, percent- or form-encoded, as JSON
-//! or markup escapes it, as base64). A flag or a value shorter than [`SHORTEST`] carries nothing that signs anyone in
+//! A value is masked whole however it is written (`trace::written_forms`, the one list of it: as itself, percent- or
+//! form-encoded, as JSON or markup escapes it, as base64). A flag or a value shorter than [`SHORTEST`] carries nothing that signs anyone in
 //! and would turn up everywhere, so it is left alone; one shorter than [`ANYWHERE`] is matched only as a whole word, so
 //! a short cookie (`theme=dark`) doesn't take a word out of every page.
 
@@ -136,6 +138,11 @@ fn jar_values() -> Vec<String> {
         } else if name.ends_with(".json.only") {
             let only: std::collections::BTreeMap<String, crate::store::JarOnly> = crate::store::read_json(&path, &unbrowse_files::JAR);
             out.extend(only.into_values().map(|o| o.value));
+        } else if name.ends_with(".json.storage") {
+            // What the page kept in its storage when the session was minted, marked as the session's or not: a token a
+            // page keeps in `localStorage` is held there, whatever the learner made of it.
+            let kept: unbrowse_learn::sandbox::Storage = crate::store::read_json(&path, &unbrowse_files::JAR);
+            out.extend(kept.local.into_values().chain(kept.session.into_values()));
         }
     }
     out
@@ -156,26 +163,22 @@ fn route_values() -> Vec<String> {
         .collect()
 }
 
-/// Notes what a walk's capture sent and was set as the session, for [`read`]: each `Cookie` value it sent and each
-/// `Set-Cookie` value it was given, what sat in HTTP's credential fields (the token alone too, after its scheme), and a
-/// token-shaped value of any other request header but HTTP's representation fields (`recipe::session_shaped`).
+/// Notes what a walk's capture held as the session, for [`read`]: the learner's own reading of it
+/// (`provenance::session_values`: each cookie sent or set, and each value an answer delivered that a later request
+/// sent back), what sat in HTTP's credential fields (the token alone too, after its scheme), and a token-shaped value of
+/// any other request header but HTTP's representation fields (`recipe::session_shaped`).
 pub(crate) fn note_trace(trace: &unbrowse_learn::Trace) {
-    let mut found: Vec<String> = Vec::new();
+    // The learner's own reading of what the walk held as its session (`provenance::session_values`): its cookies, and
+    // every value an answer of the walk delivered that a later request sent back, in any position.
+    let mut found = unbrowse_learn::provenance::session_values(trace);
+    // And what sat in a header no answer explains: HTTP's credential fields, and a token-shaped value elsewhere.
     for ex in &trace.exchanges {
         for (k, v) in &ex.request_headers {
-            if k.eq_ignore_ascii_case("cookie") {
-                found.extend(v.split(';').filter_map(|p| p.split_once('=')).map(|(_, v)| v.trim().to_string()));
-            } else if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
+            if crate::recipe::credential_field(&unbrowse_learn::slots::Loc::Header(k.to_ascii_lowercase())) {
                 found.push(v.trim().to_string());
                 found.extend(v.trim().split_once(' ').map(|(_, t)| t.trim().to_string()));
-            } else if crate::recipe::session_shaped(k, v) {
+            } else if !k.eq_ignore_ascii_case("cookie") && crate::recipe::session_shaped(k, v) {
                 found.push(v.trim().to_string());
-            }
-        }
-        for (k, v) in &ex.response_headers {
-            if k.eq_ignore_ascii_case("set-cookie") {
-                // A header may hold several lines joined by a newline, as the capture writes them.
-                found.extend(v.lines().filter_map(|l| l.split(';').next()?.split_once('=')).map(|(_, v)| v.trim().to_string()));
             }
         }
     }
