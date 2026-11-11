@@ -839,7 +839,7 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
     Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
 }
 
-/// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines on one entry take about 3.1 million gas, well
+/// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines on one entry take about 3.2 million gas, well
 /// under a block, so a backlog is paid in several transactions rather than never.
 pub const CLAIM_BATCH: usize = 40;
 
@@ -872,13 +872,13 @@ impl ClaimGas {
 
 /// The node's claim gas model: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above it).
-/// Measured 11 November 2026 (stage B, before the coin contracts' audit fixes), each leg buying against the fetch's
-/// price anchors: 1, 2, 5, 10, 20 and 40 lines on one entry took 484,488, 537,845, 729,494, 1,050,426, 1,712,384 and
-/// 3,027,390 gas, and 10 lines on ten entries 3,475,396; the model is 1.01 to 1.05 times each, `call` rounded up past
-/// the 5,500 gas one line's claim varied by between runs. The devnet swaps through the stand-in pool: on a network
-/// whose Settlement swaps through the v4 adapter a leg takes more (Settlement's own burn batch, 74,000 more), which the
-/// claim's sending limit covers (`gas::swap_limit`) and this model doesn't.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 160_000, line: 66_500, earner: 270_000 };
+/// Measured 11 November 2026 on the final contracts (no graduation, the audit fixes in), each leg buying against the
+/// fetch's price anchors: 1, 2, 5, 10, 20 and 40 lines on one entry took 491,587, 557,953, 769,072, 1,105,522,
+/// 1,810,428 and 3,213,837 gas, and 10 lines on ten entries 3,583,964; the model is 1.00 to 1.02 times each, `call`
+/// rounded up past the 5,500 gas one line's claim varied by between runs. The devnet swaps through the stand-in pool:
+/// on a network whose Settlement swaps through the v4 adapter a leg takes more (Settlement's own burn batch, 74,000
+/// more), which the claim's sending limit covers (`gas::swap_limit`) and this model doesn't.
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 155_000, line: 70_000, earner: 275_000 };
 
 /// The (entry, payer) legs the lines make at most: each entry once. A claim the node sends carries one payer's lines
 /// (one voucher stream), and lines of several payers on one entry make one leg each, so an owed claim of many payers is
