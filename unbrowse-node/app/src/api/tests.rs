@@ -425,6 +425,33 @@ fn an_eval_of_document_cookie_never_hands_an_agent_the_session() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// What the node can't read of what it holds as the session can't be hidden, so the answer isn't given: a jar that is
+/// there and won't parse, and a browser folder that is there and can't be listed. No jar folder and no browser folder
+/// is nothing held, and the answer goes.
+#[test]
+fn a_session_the_node_cannot_read_refuses_the_answer() {
+    let home = store::scratch_home("session-unread");
+    let (rt, node, agent) = agent_node(&home);
+    let _ = std::fs::remove_dir_all(store::jars_dir());
+    assert_eq!(heard_by_an_agent(&rt, &node, &agent, json!("plain words")), "\"plain words\"", "nothing held, the answer goes");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    std::fs::write(store::jar_path("shop.example"), b"{ not a jar").unwrap();
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!("plain words"));
+    assert!(heard.contains("can't keep the session it holds out of this answer"), "{heard}");
+    std::fs::remove_file(store::jar_path("shop.example")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let browsers = store::home().join("browser");
+        std::fs::create_dir_all(&browsers).unwrap();
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let heard = heard_by_an_agent(&rt, &node, &agent, json!("plain words"));
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(heard.contains("couldn't list its running browsers"), "{heard}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A walk's capture holds the cookies the walk's browser sent: a page that reflects one into the address of a call it
 /// makes puts it in the list of calls the walk answers with (`unbrowse_walk`'s candidates), and that list says
 /// `{session}` there, even after the walk's browser has gone and its jar holds nothing.

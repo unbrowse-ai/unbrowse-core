@@ -131,8 +131,28 @@ pub fn session_values(trace: &Trace) -> Vec<String> {
     let mut patterns: Vec<&str> = sent.iter().map(|(_, p, _)| p.as_str()).collect();
     patterns.sort_unstable();
     patterns.dedup();
-    let Ok(finder) = aho_corasick::AhoCorasick::new(&patterns) else { return out };
-    // The first answer each value stood in, whole.
+    let first = sightings(trace, &patterns, aho_corasick::AhoCorasick::new(&patterns).ok());
+    for (i, word, value) in &sent {
+        let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
+        if first[n].is_some_and(|j| j < *i) {
+            put(word);
+            put(value);
+        }
+    }
+    out
+}
+
+/// The first answer of `trace` each of `patterns` stood in, whole: headers (but `Set-Cookie`, read as cookies) and the
+/// first [`ANSWER_SCAN_MOST`] bytes of each body, in one pass with `finder`. Should the finder for them not have built
+/// (it can refuse a set past its own limits), each pattern is looked for on its own instead: slower, never a scan that
+/// found nothing because it didn't run.
+fn sightings(trace: &Trace, patterns: &[&str], finder: Option<aho_corasick::AhoCorasick>) -> Vec<Option<usize>> {
+    let found = |text: &str| -> Vec<(usize, usize, usize)> {
+        match &finder {
+            Some(f) => f.find_overlapping_iter(text).map(|m| (m.pattern().as_usize(), m.start(), m.end())).collect(),
+            None => patterns.iter().enumerate().flat_map(|(n, p)| text.match_indices(p).map(move |(at, _)| (n, at, at + p.len()))).collect(),
+        }
+    };
     let mut first: Vec<Option<usize>> = vec![None; patterns.len()];
     let whole = |text: &str, s: usize, e: usize| {
         !text[..s].chars().next_back().is_some_and(char::is_alphanumeric) && !text[e..].chars().next().is_some_and(char::is_alphanumeric)
@@ -145,22 +165,15 @@ pub fn session_values(trace: &Trace) -> Vec<String> {
         }
         let texts = ex.response_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")).map(|(_, v)| v.as_str()).chain([&body[..end]]);
         for text in texts {
-            for m in finder.find_overlapping_iter(text) {
-                let at = &mut first[m.pattern().as_usize()];
-                if at.is_none() && whole(text, m.start(), m.end()) {
+            for (n, s, e) in found(text) {
+                let at = &mut first[n];
+                if at.is_none() && whole(text, s, e) {
                     *at = Some(j);
                 }
             }
         }
     }
-    for (i, word, value) in &sent {
-        let Ok(n) = patterns.binary_search(&word.as_str()) else { continue };
-        if first[n].is_some_and(|j| j < *i) {
-            put(word);
-            put(value);
-        }
-    }
-    out
+    first
 }
 
 /// Finds the response before exchange `before` that holds `value`, either exactly or
@@ -493,6 +506,24 @@ mod tests {
         assert!(!held.iter().any(|h| h.contains("me@example.com")), "what the walk typed: {held:?}");
     }
     use crate::trace::Exchange;
+
+    /// The pass over every answer gives the same sightings with its finder or without one: a finder that couldn't be
+    /// built is a slower scan, never one that found nothing.
+    #[test]
+    fn a_scan_whose_finder_did_not_build_still_reads_every_answer() {
+        let token = "scr1ptTokenK8m2n4p6q8";
+        let trace = Trace {
+            exchanges: vec![
+                exchange("GET", "https://shop.example/static/user.js", &[], None, &format!("window.__u = {{ t: \"{token}\" }};")),
+                exchange("POST", "https://shop.example/api/cart", &[], Some(&format!(r#"{{"t":"{token}"}}"#)), "{}"),
+            ],
+            inputs: Vec::new(),
+        };
+        let patterns = [token, "nowhereAtAll123"];
+        let with = sightings(&trace, &patterns, aho_corasick::AhoCorasick::new(patterns).ok());
+        assert_eq!(with, vec![Some(0), None]);
+        assert_eq!(sightings(&trace, &patterns, None), with);
+    }
 
     /// An asset is an answer: a token a personalised script delivered that the page later sent back, in a body, is the
     /// session's, as one an API delivered is. A script read past [`ANSWER_SCAN_MOST`] isn't read for one.

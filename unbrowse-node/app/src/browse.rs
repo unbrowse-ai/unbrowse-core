@@ -2577,9 +2577,16 @@ pub fn cookies_answer(site: &str) -> String {
 /// asked at once, and all of them within [`ASK_WAIT`]: one that answers at its door but whose cookies aren't read by
 /// then fails the whole, since its session can't be hidden.
 pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
-    let Ok(dir) = std::fs::read_dir(sockets()) else { return Ok(Vec::new()) };
-    let doors: Vec<PathBuf> = dir
-        .flatten()
+    // No browser folder is no browser running; one that is there and can't be read may hold running browsers whose
+    // sessions can't be hidden.
+    let dir = match std::fs::read_dir(sockets()) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("the node couldn't list its running browsers ({e}), so it can't keep their sessions out of this answer")),
+    };
+    let entries: Vec<std::fs::DirEntry> = dir.collect::<Result<_, _>>().map_err(|e| format!("the node couldn't list its running browsers ({e}), so it can't keep their sessions out of this answer"))?;
+    let doors: Vec<PathBuf> = entries
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" }) && answers(p))
         .collect();
