@@ -21,7 +21,7 @@ const streams = [];
 let server;
 let base;
 
-let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used", coin_dev_buy_unb: 0, coin_complete_others: false };
+let settings = { map_while_browsing: true, hold_routes: false, signed_in_calls: true, paused: false, api_port: 7788, storage_gb: 4, excluded: [], share_routes: "used", coin_dev_buy_bps: 100, coin_complete_others: false };
 const ENTRY = `0x${"ab".repeat(32)}`;
 // A CoinDone, as the node answers each coin write: no chain behind it.
 const coinDone = (a) => ({ tx: "0xcoin", coin: "0xC", entry: a.entry, amount: a.unb ?? a.coins ?? null });
@@ -100,7 +100,7 @@ const COMMANDS = {
   coin_withdraw: coinDone,
   coin_claim: coinDone,
   coin_fetch_delay: (a) => ({ delay: a.delay ?? 86400, tx: a.delay ? "0xdelay" : null }),
-  coin_dev_buy: (a) => ({ unb: a.unb ?? 0 }),
+  coin_dev_buy: (a) => ({ bps: a.bps ?? 100 }),
   coin_rank: (a) => Object.fromEntries(a.entries.map((e) => [e, { rank: 12.5, staked: 60, collateral: 30, market_cap: 5.2, price: 0.5 }])),
 };
 
@@ -556,10 +556,10 @@ test("each coin method posts its command with the arguments the node takes", asy
   assert.deepEqual(last().body, {}, "null only reads it");
   assert.equal((await o.coinFetchDelay(3600)).tx, "0xdelay");
   assert.deepEqual(last().body, { delay: 3600 });
-  assert.deepEqual(await o.coinDevBuy(), { unb: 0 });
+  assert.deepEqual(await o.coinDevBuy(), { bps: 100 }, "on at 1% by default");
   assert.deepEqual(last().body, {});
   await o.coinDevBuy(0);
-  assert.deepEqual(last().body, { unb: 0 }, "0 turns it off, and is sent");
+  assert.deepEqual(last().body, { bps: 0 }, "0 turns it off, and is sent");
   assert.equal((await o.coinRank([ENTRY]))[ENTRY].rank, 12.5);
   assert.deepEqual([last().url, last().body], ["/owner/coin_rank", { entries: [ENTRY] }]);
 });

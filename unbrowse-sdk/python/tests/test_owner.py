@@ -25,7 +25,7 @@ NODE = {"token": TOKEN}
 SEEN = []
 MANIFEST = Path(__file__).resolve().parents[3] / "unbrowse-node" / "agent-api.json"
 
-SETTINGS = {"map_while_browsing": True, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": 7788, "storage_gb": 4, "excluded": [], "share_routes": "used", "coin_dev_buy_unb": 0, "coin_complete_others": False}
+SETTINGS = {"map_while_browsing": True, "hold_routes": False, "signed_in_calls": True, "paused": False, "api_port": 7788, "storage_gb": 4, "excluded": [], "share_routes": "used", "coin_dev_buy_bps": 100, "coin_complete_others": False}
 ENTRY = "0x" + "ab" * 32
 
 
@@ -74,7 +74,7 @@ COMMANDS = {
     "coin_withdraw": _coin_done,
     "coin_claim": _coin_done,
     "coin_fetch_delay": lambda a: {"delay": a.get("delay") or 86400, "tx": "0xdelay" if a.get("delay") else None},
-    "coin_dev_buy": lambda a: {"unb": a.get("unb") or 0},
+    "coin_dev_buy": lambda a: {"bps": 100 if a.get("bps") is None else a["bps"]},
     "coin_rank": lambda a: {e: {"rank": 12.5, "staked": 60.0, "collateral": 30.0, "market_cap": 5.2, "price": 0.5} for e in a["entries"]},
     "earnings": lambda a: {
         "staking": {"earned": 1.5, "claimed": 1.0, "to_claim": 0.5}, "contributor": {"earned": 0.4, "claimed": 0.0, "to_claim": 0.4},
@@ -233,10 +233,10 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(last()["body"], {}, "null only reads it")
         self.assertEqual(o.coin_fetch_delay(3600)["tx"], "0xdelay")
         self.assertEqual(last()["body"], {"delay": 3600})
-        self.assertEqual(o.coin_dev_buy(), {"unb": 0})
+        self.assertEqual(o.coin_dev_buy(), {"bps": 100}, "on at 1% by default")
         self.assertEqual(last()["body"], {})
         o.coin_dev_buy(0)
-        self.assertEqual(last()["body"], {"unb": 0}, "0 turns it off, and is sent")
+        self.assertEqual(last()["body"], {"bps": 0}, "0 turns it off, and is sent")
         self.assertEqual(o.coin_rank([ENTRY])[ENTRY]["rank"], 12.5)
         self.assertEqual((last()["url"], last()["body"]), ("/owner/coin_rank", {"entries": [ENTRY]}))
 
