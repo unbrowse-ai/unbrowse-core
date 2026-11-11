@@ -2198,7 +2198,7 @@ contract LeanSettlementTest is LeanStack {
         assertEq(s.nextBurnEpoch(), s.epoch() + 1);
     }
 
-    /// The caller is repaid from the buffer for a fixed BATCH_GAS (250,000) at the base fee, plus the 10% batch margin
+    /// The caller is repaid from the buffer for a fixed BATCH_GAS (450,000) at the base fee, plus the 10% batch margin
     /// (`fees.batch_margin`), whatever gas it sent or spent; and that covers what a batch takes. A claim no longer
     /// swaps, so the batch here meets the pool cold, as a batch sent as its own transaction does.
     function test_burnBatchRepaysItsCallerGasPlusTheMargin() public {
@@ -2210,16 +2210,16 @@ contract LeanSettlementTest is LeanStack {
         uint256 g = gasleft();
         (uint256 usdcIn,, uint256 reimbursed) = s.burnBatch();
         g -= gasleft();
-        assertEq(reimbursed, 250_000 * baseFee * 11 / 10 / perUnit, "BATCH_GAS at the base fee, plus 10%");
+        assertEq(reimbursed, 450_000 * baseFee * 11 / 10 / perUnit, "BATCH_GAS at the base fee, plus 10%");
         assertEq(usdc.balanceOf(submitter), reimbursed, "paid to the caller");
         assertEq(usdcIn + reimbursed + s.burnBuffer(), usd(0.5 ether), "out of the buffer");
-        assertLt(g + 21_000, 250_000, "a batch through this pool, with its transaction, takes less than it is repaid for");
+        assertLt(g + 21_000, 450_000, "a batch through this pool, with its transaction, takes less than it is repaid for");
     }
 
     /// A buffer no bigger than the repayment is refused, so nothing is swapped from what the caller is owed.
     function test_aBufferTooSmallToRepayTheBatchWaits() public {
         _claimOneLine(ENTRY_A, 0, usd(10 ether), usd(10 ether)); // half a USDC to burn
-        vm.fee(4_000 gwei); // 250,000 gas at this base fee, plus 10%, is 1.1 USDC
+        vm.fee(4_000 gwei); // 450,000 gas at this base fee, plus 10%, is 1.98 USDC
         vm.expectRevert(LeanSettlement.ZeroAmount.selector);
         s.burnBatch();
         assertEq(s.burnBuffer(), usd(0.5 ether));
@@ -2530,11 +2530,15 @@ contract LeanSettlementTest is LeanStack {
         (,,,,,,,, ws,,,,,) = dm.roundOf(id);
     }
 
-    /// Mines the round's seed block with `hash` and draws, calling `draw` until the round has its witnesses or ends.
+    /// Mines the round's seed window (`Domains.SEED_BLOCKS` blocks from its seed block) with hashes made from `hash`,
+    /// and draws, calling `draw` until the round has its witnesses or ends.
     function _draw(uint256 id, bytes32 hash) internal {
         uint64 b = _seedBlock(id);
-        vm.roll(b + 1);
-        vm.setBlockhash(b, hash);
+        uint64 n = dm.SEED_BLOCKS();
+        vm.roll(b + n);
+        for (uint64 i; i < n; ++i) {
+            vm.setBlockhash(b + i, keccak256(abi.encode(hash, i)));
+        }
         _drawAll(id);
     }
 
@@ -3065,40 +3069,50 @@ contract LeanSettlementTest is LeanStack {
         assertEq(w, address(0));
     }
 
-    /// A witness answers from its locked pledge (R4.15 item 2). One that takes it out before the draw is passed over,
-    /// so it never holds a seat it can't answer from; one drawn can't take it out while its round may still need its
-    /// answer (`seatedUntil`).
-    function test_http_aWitnessThatUnlockedCannotAnswer() public {
+    /// A witness answers from its locked pledge (R4.15 item 2), as it stood at the request. One that asked for its UNB
+    /// back before the request is passed over; one that asks after it is drawn as at the request, answers from its
+    /// lock, and its UNB can't leave before the wait (`UNLOCK_BLOCKS`) that outlasts the round's commit.
+    function test_http_aWitnessAnswersFromItsPledgeAsItStoodAtTheRequest() public {
         address[] memory ws = _enlist(6);
-        uint256 id = _request(DOMAIN, siteWallet, claimant);
         vm.prank(ws[0]);
-        dm.unlock(PLEDGE);
+        dm.requestUnlock(PLEDGE);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
         _draw(id, keccak256("short"));
         address[5] memory drawn = _witnessesOf(id);
         for (uint256 i; i < 5; ++i) {
-            assertTrue(drawn[i] != address(0) && drawn[i] != ws[0], "its pledge out: passed over");
+            assertTrue(drawn[i] != address(0) && drawn[i] != ws[0], "its pledge leaving: passed over");
         }
         vm.prank(ws[0]);
         vm.expectRevert(Domains.NotAWitness.selector);
         dm.commit(id, bytes32(uint256(1)));
         vm.prank(drawn[0]);
-        vm.expectRevert(Domains.Seated.selector);
-        dm.unlock(PLEDGE);
-        assertEq(dm.pledgedOf(drawn[0]), PLEDGE, "a drawn witness's pledge stays");
+        dm.requestUnlock(PLEDGE);
+        vm.prank(drawn[0]);
+        vm.expectRevert(Domains.TooEarly.selector);
+        dm.withdrawUnlocked();
         bytes32 c = dm.commitment(id, drawn[0], siteWallet, bytes32("s"));
         vm.prank(drawn[0]);
         dm.commit(id, c);
+        assertEq(dm.pledgedOf(drawn[0]), PLEDGE - PLEDGE * 1_000 / 10_000, "the answer deposit came out of its lock");
     }
 
-    /// A wallet that hasn't the answer deposit at hand isn't drawn: it couldn't answer.
-    function test_http_aWitnessWithoutItsAnswerDepositIsNotDrawn() public {
+    /// The answer deposit comes from the lock: a witness that holds no UNB of its own and approved nothing is still
+    /// drawn, and commits.
+    function test_http_aWitnessAnswersFromItsLockWithoutAnApproval() public {
         address[] memory ws = _enlist(5);
-        vm.prank(ws[0]);
-        unb.approve(address(dm), 0);
+        for (uint256 i; i < 5; ++i) {
+            vm.startPrank(ws[i]);
+            unb.approve(address(dm), 0);
+            unb.transfer(address(0xdead), unb.balanceOf(ws[i]));
+            vm.stopPrank();
+        }
         uint256 id = _request(DOMAIN, siteWallet, claimant);
-        _draw(id, keccak256("no deposit"));
-        assertEq(uint256(_outcome(id)), uint256(Domains.State.Done), "four can't make five: the request ends");
-        assertEq(usdc.balanceOf(claimant), _deposit_());
+        _draw(id, keccak256("no deposit at hand"));
+        address[5] memory drawn = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            vm.prank(drawn[i]);
+            dm.commit(id, dm.commitment(id, drawn[i], siteWallet, bytes32("s")));
+        }
     }
 
     function test_http_sharesEarnedAfterTheBindingArePaidToItsWalletOnceTheWindowPasses() public {
