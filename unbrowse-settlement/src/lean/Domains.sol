@@ -15,8 +15,7 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///         it as lines are claimed. The proven wallet sets the domain's site policy (R4.17).
 ///
 ///         A domain whose zone isn't signed can't be proven: its owner enables DNSSEC to claim, and its site share
-///         accrues in escrow until then. The HTTP witnesses that once proved such a domain are gone (owner's decision,
-///         2026-11-11): see the package's MIGRATION.md.
+///         accrues in escrow until then.
 ///
 /// @dev   Deployed just before Settlement, naming the address Settlement will have; Settlement's constructor checks it.
 ///        Settlement is immutable and has no admin, and neither has this: every rule is fixed at deployment (R10.3).

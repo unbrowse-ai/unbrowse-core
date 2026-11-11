@@ -26,7 +26,7 @@ import {DeployCoins} from "./DeployCoins.s.sol";
 ///
 ///         The key's nonce is checked before each, so a transaction sent in between fails the run instead of wiring the
 ///         set to an address nobody holds; after it, every link and the absence of any owner, admin, pause or upgrade
-///         path are checked. There is no graduation and no coin pool (dropped 11 November 2026).
+///         path are checked.
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
 ///   names its contributor by wallet. COINS_FEE_RECIPIENT names who the curves' 1% trade fee accrues to (brief Q3,

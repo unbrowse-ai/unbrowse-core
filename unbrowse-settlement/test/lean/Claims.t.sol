@@ -292,11 +292,11 @@ contract ClaimsTest is LeanClaims {
 }
 
 /// @notice The model's `pays_report` (`spec/coins/coins.qnt`), replayed through the real Settlement and the real coin
-///         contracts at the model's numbers: supply 1,000,000, all of it on the curve (no graduation, the model's
-///         `GRADUATION = false`, `coins_no_graduation`, which `coins_current` becomes), virtual UNB 3,000, a no-fee UNB
-///         pool of 100,000 against 100,000, lines of 100. One block is one model minute and an epoch 1,440 of them.
+///         contracts at the model's numbers (`coins_current`): supply 1,000,000, all of it on the curve, virtual UNB
+///         3,000, a no-fee UNB pool of 100,000 against 100,000, lines of 100. One block is one model minute and an
+///         epoch 1,440 of them.
 ///         Every expected number was read from the model on 11 Nov 2026 (Quint 0.33.1) with
-///         `echo pays_report | quint -r coins.qnt::coins_no_graduation`, and `owedOn(w1|w2, "b1", "U")` for U's.
+///         `echo pays_report | quint -r coins.qnt::coins_current`, and `owedOn(w1|w2, "b1", "U")` for U's.
 ///         The claim is Settlement's own, with the site's 30 and the burn's 5 of each line staying in Settlement.
 contract ClaimsModelTest is LeanStack {
     uint64 internal constant EPOCH_MIN = 1440;

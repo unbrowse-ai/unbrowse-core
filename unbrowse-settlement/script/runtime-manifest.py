@@ -20,7 +20,7 @@ MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
 # Every contract a shared deployment is made of: the node's name for it, then forge's source file and contract name.
 # Listings and FailureCap are made by Settlement's constructor, FixedDNSSEC by Domains', RouteCoin (the implementation
 # every coin is a clone of) by RouteCoins'. ListingTerms is an internal library, compiled into Listings, with no address
-# of its own. There is no graduation (dropped 11 November 2026).
+# of its own.
 CONTRACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Listings": ("Listings.sol", "Listings"),

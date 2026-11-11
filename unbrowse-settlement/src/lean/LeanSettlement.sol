@@ -43,7 +43,8 @@ interface IBurnable {
 ///      buys the coin for the payer, staked; with no coin yet, it is owed to the credited contributor, `coin.split`),
 ///      the website's share `⌊0.30·p⌋` accrues to its domain's escrow or is paid to the wallet `domains` names, and the
 ///      remainder, at least one unit of any positive price, joins the burn buffer (R4.2, R4.6). There is no bond, no
-///      withholding, no vesting, no platform or server share and no forfeit (`bond.none`, `fraud.none`).
+///      withholding, no platform or server share and no forfeit (`bond.none`, `fraud.none`): every share is paid
+///      when its line is claimed.
 ///
 ///      A claim settles its own books first: the line is spent, the deposit debited, the site paid or escrowed and the
 ///      burn buffered. Only then does it call the coin contracts, in this order: `CoinBounties.onCountingLine` and

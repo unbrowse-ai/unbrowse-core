@@ -20,7 +20,7 @@ NODE = HERE.parent / "unbrowse-node/app/contracts"
 
 # Every artifact the node embeds: its file in app/contracts/, then forge's source file and contract name.
 # The coin contracts are listed in the order a deployment makes them (script/DeployLean.s.sol): Domains, RouteCoins,
-# CoinStakes, CoinFetch, CoinBounties, then LeanSettlement. (No graduation: dropped 11 November 2026.)
+# CoinStakes, CoinFetch, CoinBounties, then LeanSettlement.
 ARTIFACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Domains": ("Domains.sol", "Domains"),
