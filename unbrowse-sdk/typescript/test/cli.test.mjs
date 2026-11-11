@@ -8,7 +8,7 @@ import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { route, platformPackage, appBundle, binDir, newestApp, appVersion, trustedApp, teamOf } from "../dist/cli.js";
+import { route, platformPackage, appBundle, binDir, newestApp, appVersion, trustedApp, teamOf, pinnedTeam } from "../dist/cli.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -165,17 +165,48 @@ test("an app found elsewhere runs instead of the package's only when its signatu
   const teams = new Map([[own.app, "OURTEAM"], [ours.app, "OURTEAM"], [planted.app, "OTHERTEAM"]]);
   const team = (a) => teams.get(a);
   // A newer app signed by the package app's team is an update the owner installed: it runs.
-  assert.equal(trustedApp(own.app, [ours.app], team), ours.app);
+  assert.equal(trustedApp(own.app, [ours.app], undefined, team), ours.app);
   // One that says a higher version and is another team's, or unsigned, never runs in the package's app's place.
-  assert.equal(trustedApp(own.app, [planted.app, unsigned.app], team), own.app);
+  assert.equal(trustedApp(own.app, [planted.app, unsigned.app], undefined, team), own.app);
   // A package app that isn't signed (a build of one's own) has no team: only it runs.
   teams.delete(own.app);
-  assert.equal(trustedApp(own.app, [ours.app, planted.app], team), own.app);
-  // No app from the package: an installed one runs once signed, never an unsigned one.
-  assert.equal(trustedApp(undefined, [unsigned.app], team), undefined);
-  assert.equal(trustedApp(undefined, [unsigned.app, ours.app], team), ours.app);
+  assert.equal(trustedApp(own.app, [ours.app, planted.app], undefined, team), own.app);
   // A folder with no signature has no team, wherever this runs.
   assert.equal(teamOf(unsigned.app), undefined);
+});
+
+test("an app signed by somebody is not the vendor's: with no pinned team none found elsewhere runs", () => {
+  const plist = (v) => `<?xml version="1.0"?><plist><dict><key>CFBundleShortVersionString</key><string>${v}</string></dict></plist>`;
+  const ours = fakeApp(), planted = fakeApp(), unsigned = fakeApp();
+  for (const a of [ours, planted, unsigned]) writeFileSync(join(a.app, "Contents", "Info.plist"), plist("99.0.0"));
+  const teams = new Map([[ours.app, "OURTEAM123"], [planted.app, "OTHERTEAM1"]]);
+  const team = (a) => teams.get(a);
+  // No app from the package and no pinned team: a validly signed app of any team, ours included, does not run.
+  assert.equal(trustedApp(undefined, [planted.app], undefined, team), undefined);
+  assert.equal(trustedApp(undefined, [ours.app, planted.app, unsigned.app], undefined, team), undefined);
+  // With the vendor's team pinned, only an app signed by that team runs; another team's never, whatever it says.
+  assert.equal(trustedApp(undefined, [planted.app, unsigned.app], "OURTEAM123", team), undefined);
+  assert.equal(trustedApp(undefined, [planted.app, ours.app], "OURTEAM123", team), ours.app);
+  // The pin holds over the package app's own team when both are there.
+  const own = fakeApp();
+  writeFileSync(join(own.app, "Contents", "Info.plist"), plist("13.0.0"));
+  teams.set(own.app, "OTHERTEAM1");
+  assert.equal(trustedApp(own.app, [planted.app], "OURTEAM123", team), own.app);
+  assert.equal(trustedApp(own.app, [ours.app], "OURTEAM123", team), ours.app);
+});
+
+test("the pinned team is read from the package's own metadata, and only a Team ID counts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "unbrowse-pkg-"));
+  const pkg = join(dir, "package.json");
+  writeFileSync(pkg, JSON.stringify({ name: "unbrowse", unbrowseAppTeam: "ABCDE12345" }));
+  assert.equal(pinnedTeam(pkg), "ABCDE12345");
+  for (const bad of ["", "not a team", "abcde12345", 1234567890, null]) {
+    writeFileSync(pkg, JSON.stringify({ name: "unbrowse", unbrowseAppTeam: bad }));
+    assert.equal(pinnedTeam(pkg), undefined);
+  }
+  writeFileSync(pkg, JSON.stringify({ name: "unbrowse" }));
+  assert.equal(pinnedTeam(pkg), undefined);
+  assert.equal(pinnedTeam(join(dir, "none.json")), undefined);
 });
 
 test("unbrowse app says plainly when there's no app to open", () => {

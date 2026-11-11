@@ -414,7 +414,15 @@ jobs:
           npm ci --ignore-scripts --prefix .github/tools/npm
           echo "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Pack unbrowse
-        run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
+        env:
+          NOTARIZED: ${{ vars.MACOS_NOTARIZED }}
+        run: |
+          sh .github/scripts/pack-sdks.sh "$VERSION" dist
+          # A release signed with the Developer ID pins its Team ID in `unbrowse`: the CLI runs an Unbrowse.app found
+          # outside the package only when it is signed by that team, and with none pinned runs none.
+          if [ "$NOTARIZED" = true ]; then
+            tar -xzOf "dist/unbrowse-$VERSION.tgz" package/package.json | grep -Eq '"unbrowseAppTeam": "[A-Z0-9]{10}"' || { echo "::error::unbrowse pins no Mac signing team"; exit 1; }
+          fi
       - name: Record built package hashes
         id: hashes
         run: |
