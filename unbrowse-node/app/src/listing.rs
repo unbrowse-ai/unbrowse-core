@@ -590,6 +590,12 @@ impl Book {
         routes.into_iter().filter_map(|r| self.proven(self.latest(r)?)).collect()
     }
 
+    /// Every listing of this node's own once its root is posted, superseded or not: a body an older version listed is
+    /// still paid under its entry, and a copy of it is still a copy (`contest`).
+    pub fn every_proven(&self) -> Vec<Proven> {
+        self.listings.iter().filter_map(|k| self.proven(k)).collect()
+    }
+
     /// A kept listing with its place and proof, from its root's leaf list.
     pub fn proven(&self, k: &Kept) -> Option<Proven> {
         if !k.signed() {
@@ -619,12 +625,36 @@ pub(crate) fn contests(by: Address, me: Address, mine: (u64, u64), credited: (u6
     by != Address::ZERO && by != me && mine < credited
 }
 
+/// The earliest of `held`, listings of one body at their places in the chain's order, that comes before the listing the
+/// chain credits the body to at `credited` (`Listings._offer`): the one a claim carries so that the claim pays the
+/// earliest listing it can show, never a later copy credited first. `None` when none comes before.
+pub(crate) fn earliest_before(held: Vec<(Proven, (u64, u64))>, credited: (u64, u64)) -> Option<Proven> {
+    held.into_iter().filter(|(_, at)| at.0 != 0 && (credited.0 == 0 || *at < credited)).min_by_key(|(_, at)| *at).map(|(p, _)| p)
+}
+
+/// Of the listings of `entry` this node holds, its own or read from others, the earliest that comes before the listing
+/// the chain credits it to at `credited` (`earliest_before`). A listing whose root can't be read is passed over.
+pub async fn earlier_held(chain: &chain::Chain, entry: FixedBytes<32>, credited: (u64, u64)) -> Option<Proven> {
+    let d = chain.deployed().ok()?;
+    let own = load_book(chain).every_proven().into_iter().filter(|p| p.listing.entry() == entry);
+    let mut held = Vec::new();
+    for p in own.chain(known_of(&d, entry)) {
+        if let Ok(block) = chain::root_block(chain, p.root).await {
+            let at = (block, p.index);
+            held.push((p, at));
+        }
+    }
+    earliest_before(held, credited)
+}
+
 /// Takes back the credit of every body of this node's that the chain credits to a later listing, a copy someone showed
-/// first (R2.18, `Listings.correctCredit`). A copy paid for a window of `CREDIT_FINAL_EPOCHS` becomes final, and readers
-/// hold to the chain's credit, so nothing but this brings the original back. The moves it made.
+/// first (R2.18, `Listings.correctCredit`): every listing of its own, the versions it superseded with the newest, since
+/// a body an older version listed is still paid under its entry. A copy paid for a window of `CREDIT_FINAL_EPOCHS`
+/// becomes final, and readers hold to the chain's credit, so nothing but this, or a claim that carries the earlier
+/// listing (`chain::Claim::showing`), brings the original back. The moves it made.
 /// One listing's failure is that listing's: every other is still looked at, and the failures are said together.
 pub async fn contest(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
-    contest_each(load_book(chain).current(), |p| async move {
+    contest_each(load_book(chain).every_proven(), |p| async move {
         let (by, block, leaf) = chain::place_of(chain, p.listing.entry()).await?;
         let me = identity_key(chain, &p.listing.agent_id).await?;
         let mine = (chain::root_block(chain, p.root).await?, p.index);
@@ -1086,6 +1116,47 @@ mod tests {
         assert_eq!(*looked.lock().unwrap(), vec!["broken", "copied", "own"], "every listing was looked at");
         let e = r.unwrap_err();
         assert!(e.starts_with("1 credit(s) taken back") && e.contains("broken"), "{e}");
+    }
+
+    /// A line pays whoever the chain credits its body to when it is claimed, so a claim on a body a later copy was
+    /// credited first carries the earliest listing the claimant holds that the chain orders before the copy, and the
+    /// claim moves the credit back as it pays (R2.18). A listing at or after the credited place, or in no posted root,
+    /// is never carried.
+    #[test]
+    fn a_claim_on_a_body_a_later_copy_holds_carries_the_earlier_listing() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let at = |v: u64| proven_alone(listing(v), &d);
+        let copy = (12, 0);
+        let held = vec![(at(1), (10, 3)), (at(2), (10, 1)), (at(3), (13, 0)), (at(4), (0, 0))];
+        assert_eq!(earliest_before(held.clone(), copy).map(|p| p.listing.version), Some(2), "the earliest held before the copy");
+        assert_eq!(earliest_before(vec![(at(1), (12, 0))], copy).map(|p| p.listing.version), None, "the credited listing itself");
+        assert_eq!(earliest_before(vec![(at(1), (12, 4))], copy).map(|p| p.listing.version), None, "a later leaf of the same root");
+        assert_eq!(earliest_before(vec![(at(1), (12, 4))], (12, 7)).map(|p| p.listing.version), Some(1), "an earlier leaf of one root");
+        assert_eq!(earliest_before(vec![(at(4), (0, 0))], copy).map(|p| p.listing.version), None, "in no posted root");
+        assert_eq!(earliest_before(Vec::new(), copy).map(|p| p.listing.version), None);
+    }
+
+    /// The node contests a copy of every body it listed, not only each route's newest version: a superseded version's
+    /// body is still paid under its own entry, and a copy of it credited first would go final unwatched.
+    #[test]
+    fn every_listing_of_its_own_is_contested_not_only_the_newest() {
+        let key = PrivateKeySigner::random();
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let mut book = Book::default();
+        for v in 1..=2u64 {
+            let mut l = listing(v);
+            l.content_id = format!("sha256:{v:064x}");
+            let l = l.signed(&key, &d).unwrap();
+            let leaf = l.leaf(&d);
+            book.listings.push(Kept { listing: l, leaf, root: None });
+        }
+        let leaves: Vec<_> = book.listings.iter().map(|k| k.leaf).collect();
+        let (root, _) = positional(&leaves);
+        book.listings.iter_mut().for_each(|k| k.root = Some(root));
+        book.roots.push(Posted { root, leaves, block: 9, tx: "0x".into() });
+        assert_eq!(book.current().len(), 1, "one route, served at its newest version");
+        let contested: Vec<u64> = book.every_proven().iter().map(|p| p.listing.version).collect();
+        assert_eq!(contested, vec![1, 2], "both bodies are watched for copies");
     }
 
     fn wallets() -> (Address, Address, Address) {
