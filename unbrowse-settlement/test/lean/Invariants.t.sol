@@ -331,7 +331,7 @@ contract SettlementHandler is Test {
         uint256 amt = x.ls[spare].amount;
         (uint256 freed, uint256 fv, uint256 pv) = _modelValue(e);
         bool pastFloor = freed * 10_000 >= 2500 * 20;
-        bool valueCharges = pastFloor && (fv + amt) * 10_000 > 1_000 * pv;
+        bool valueCharges = pastFloor && (fv + amt) * 10_000 > 500 * pv; // 5% (decide.fail-value-five)
         uint256 was = s.claimedOf(payer, x.v.agent, e);
         this.claimFor(x.v, x.sig, x.ls, x.leaves, one, 1);
         bool chargedNow = s.claimedOf(payer, x.v.agent, e) != was;

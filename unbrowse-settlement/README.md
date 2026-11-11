@@ -6,8 +6,8 @@ with the voucher and a Merkle proof, paid from the payer's deposit at once. Each
 route's share flows into the entry's route coin, the site's share goes to its domain's escrow (or to the wallet that
 domain has proven), and the burn's share joins a buffer that buys UNB and burns it, at most once an epoch. Domains are
 proven by DNSSEC or by drawn HTTP witnesses. Each entry's route coin is a fixed-supply ERC-20 on a bonding curve against
-UNB, staked by its holders, bought for payers by their own claimed lines, offered as bounties, and graduated into a
-Uniswap v4 pool when its curve sells out.
+UNB that holds its whole supply and never sells out, staked by its holders, bought for payers by their own claimed
+lines, and offered as bounties.
 
 No contract of the set (Settlement with its `Listings` and `FailureCap`, `Domains` with its DNSSEC verifier, the pool
 adapters and the coin contracts) has an owner, an admin, a pause or an upgrade path. Every address and number is fixed
@@ -50,7 +50,7 @@ Where the money goes from a node's side is in [docs/MONEY.md](../docs/MONEY.md);
 
 | Contract | File | What it is | Deployed by |
 |---|---|---|---|
-| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys and vouchers, claims and the 65 / 30 / 5 split, entries and listing roots, each domain's escrow, the burn buffer and its batch, route shares held after a failed coin call | the deployer, last of the set (nonce n+6) |
+| `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys and vouchers, claims and the 65 / 30 / 5 split, entries and listing roots, each domain's escrow, the burn buffer and its batch, route shares held after a failed coin call | the deployer, last of the set (nonce n+5) |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol), with the library [`src/lean/ListingTerms.sol`](src/lean/ListingTerms.sol) | signed listings shown at first claim: checks each against its contributor's identity and its place in a posted root, and credits its content to the earliest shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed | `LeanSettlement`'s constructor |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25) | `LeanSettlement`'s constructor |
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the escrow's one release, site policy (R4.17) | the deployer, first of the set (nonce n), naming Settlement |
@@ -61,20 +61,18 @@ Where the money goes from a node's side is in [docs/MONEY.md](../docs/MONEY.md);
 | `Twap` | [`src/lean/Twap.sol`](src/lean/Twap.sol) | a library: the price averaged over a window of blocks | inlined into `UnbPool` and `V4UnbPool` |
 | `UNB` | [`src/lean/UNB.sol`](src/lean/UNB.sol) | a test UNB with an owner-only faucet | `DeployLean`; the node unless the network names a UNB |
 | `USDC` | [`src/lean/USDC.sol`](src/lean/USDC.sol) | a devnet USDC with an owner-only faucet, its decimals set at deploy, and EIP-3009 `receiveWithAuthorization` | `DeployLean`; the node unless the network names a USDC |
-| `RouteCoins` | [`src/coins/RouteCoins.sol`](src/coins/RouteCoins.sol) | the factory, every coin's curve, and the door to a graduated coin's pool | the deployer (nonce n+1) |
+| `RouteCoins` | [`src/coins/RouteCoins.sol`](src/coins/RouteCoins.sol) | the factory and every coin's curve | the deployer (nonce n+1) |
 | `RouteCoin` | [`src/coins/RouteCoin.sol`](src/coins/RouteCoin.sol) | one entry's coin: OpenZeppelin `ERC20`, cloned per entry | the implementation by `RouteCoins`' constructor; each coin as a clone by `launch` |
 | `CoinStakes` | [`src/coins/CoinStakes.sol`](src/coins/CoinStakes.sol) | staked coins in lots, checks, the latest-passed flag, and what stake is paid | the deployer (nonce n+2) |
 | `CoinFetch` | [`src/coins/CoinFetch.sol`](src/coins/CoinFetch.sol) | what a claimed line's route share does: pays earlier stake, then buys the coin for the payer | the deployer (nonce n+3) |
 | `CoinBounties` | [`src/coins/CoinBounties.sol`](src/coins/CoinBounties.sol) | bounties as limit orders, released by the poster's confirmation or by use | the deployer (nonce n+4) |
-| `CoinGraduation` | [`src/coins/CoinGraduation.sol`](src/coins/CoinGraduation.sol) | a sold-out curve's full-range v4 pool, locked for good; trades and fees in it | the deployer (nonce n+5) |
-| `CoinInitGuardHook` | [`src/coins/CoinInitGuardHook.sol`](src/coins/CoinInitGuardHook.sol) | the v4 hook that lets only graduation open a coin's pool | `CoinGraduation`'s constructor, at a mined CREATE2 salt |
 | `CoinMath` | [`src/coins/CoinMath.sol`](src/coins/CoinMath.sol) | a library: the curve's arithmetic, Clank's quotes fed the deployment's numbers | inlined into `RouteCoins` and `CoinBounties` |
 | `ICoins` | [`src/coins/ICoins.sol`](src/coins/ICoins.sol) | the coin interfaces, and `ICoinSettlement`, the Settlement views the coin contracts read | interfaces |
 
 The deployer is `script/DeployLean.s.sol` on a local devnet and `unbrowse-node chain deploy` on a network (section 10).
-v4-core's `PoolManager` is not part of the set: a network uses the PoolManager its chain already runs, and a devnet
-deploys one from `lib/v4-core`, built alone (`FOUNDRY_PROFILE=v4`) because it is BUSL-1.1 and only for tests and
-private devnets.
+The coin set has no graduation (section 9). This file describes the set without it; the coin builder is removing the
+graduation code from the coin contracts on its own branch, and until that lands `src/coins/` still holds it, unused by
+the deployment.
 
 ```mermaid
 flowchart LR
@@ -93,8 +91,6 @@ flowchart LR
     FE -->|"USDC for UNB"| P["UNB/USDC pool<br/>(IUnbPool)"]
     FE -->|"buy"| RC["RouteCoins"]
     S -->|"burnBatch: USDC for UNB"| P
-    RC -->|"seed"| G["CoinGraduation"]
-    G -->|"addPoolFees"| ST
 ```
 
 ---
@@ -150,9 +146,11 @@ deposit (pending withdrawals included), each domain's escrow, the burn buffer, a
 | `VOUCHER_TYPEHASH` | `Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)` | what an agent key signs |
 
 `BATCH_GAS` is a little over what one batch takes with every account cold, the transaction's own 21,000 included:
-401,656 through the v4 adapter (`V4UnbPool.t.sol: test_aBurnBatchsGasThroughThePool`) and 327,547 through the stand-in
-pool (`Settlement.t.sol: test_burnBatchRepaysItsCallerGasPlusTheMargin`, which asserts it stays under 450,000). The
-earlier 250,000 was measured on a warm pool and under-repaid the caller of a batch sent as its own transaction.
+401,656 through the v4 adapter and 327,547 through the stand-in pool (`Settlement.t.sol:
+test_burnBatchRepaysItsCallerGasPlusTheMargin`, which asserts it stays under 450,000). The v4 figure was measured on a
+v4 pool built locally (`V4UnbPool.t.sol: test_aBurnBatchsGasThroughThePool`), a suite that now runs only on a fork of
+the network UNB trades on. The earlier 250,000 was measured on a warm pool and under-repaid the caller of a batch sent
+as its own transaction.
 
 ### State
 
@@ -354,6 +352,10 @@ escrowed, burn buffered) does Settlement call the coin contracts, in this order:
    `NOTE_GAS`, where `server` is the line's first holder, or the payer when it names none (`coin.check`,
    `rank.counted-stake`).
 
+Each call into the coin contracts is made from one internal function, so a change to a coin interface touches one
+place in Settlement: `_countUse` (`onCountingLine`), `_payRoute` and `sendRoute` (`onLine`), and `_noteLine`
+(`noteLine`).
+
 **The rule every call follows.** Before each call Settlement requires `gasleft() ≥ g + g/32`, where `g` is the call's
 allowance, or the whole claim reverts `LowGas`. The call is then sent with exactly `g`, which EIP-150's 1/64 holdback
 always leaves room for. So nobody can send a claim that starves a call to change what it does, and a gas estimate, which
@@ -380,9 +382,9 @@ the payer earn from the next epoch (`coin.stake`), so a payer is never paid by i
 
 | Part | Gas |
 |---|---|
-| the call | 275,691 |
+| the call | 275,670 |
 | each line | 62,569 |
-| each (entry, payer) pair | 278,740 |
+| each (entry, payer) pair | 279,145 |
 
 The least gas limit one line succeeds at is about 2.38 million (2,384,661 in that test; 2,713,976 for two lines on two
 entries), far above what it uses, because each coin call's floor must be available when it is reached, the route leg's
@@ -454,13 +456,19 @@ lines, charged failed lines, and the free ones and their value. No tokens.
 | `FAIL_MIN_LINES` | 20 | N, `refund.min_lines`: a fresh payer fails free at most ρ·N = 5 times |
 | `FAIL_WINDOW` | 30 epochs | `refund.window`, the voucher's own included |
 | `FAIL_OPEN` | 2 | the window's last epochs whose paid lines aren't counted in `n` (the voucher's own and the one before, `CLAIM_WINDOW` + 1), so a failed line costs the same whenever in its window it is claimed |
-| `FAIL_VALUE_BPS` | 1,000 (10%) | past the ρ·N floor, a failure is free only while the window's free failures, by value, stay within this share of the counted paid lines' value |
+| `FAIL_VALUE_BPS` | 500 (5%) | past the ρ·N floor, a failure is free only while the window's free failures, by value, stay within this share of the counted paid lines' value (`decide.fail-value-five`) |
 
 `n` counts a passed line only when it paid at least its contributor's fee and its contributor is neither the payer,
 nor the voucher's key, nor of the payer's controller (`controllerOf`), so a voucher's signed `lines` buys nothing and
 nor do lines a payer pays itself. `f` is, stream by stream, the higher of the failed lines its vouchers signed and the
 failed lines claimed under it, so a failure the counts left out counts once a server claims it (R4.21). Counts saturate
 rather than revert, so no count a payer signs makes a passed line unclaimable.
+
+**Why 5%.** The value cap must not exceed what a self-dealing payer can never get back. A payer that pays its own route
+through wallets the chain can't link, on a site it owns, gets back the route's 65% and the site's 30% and loses only the
+burn's 5%. At 10% it would buy 10 of free failed fetches for every 5 it burned; at 5% the allowance costs what it is
+worth. It is the same rule as the bounties' 5% use cap (`route_coin.bounty_use_cap`). It was 1,000 (10%), set when the
+platform's 5% was a loss too.
 
 | Function | Who may call | What it does |
 |---|---|---|
@@ -608,11 +616,15 @@ and the fetch's. They only ever buy UNB with an exact amount of USDC.
 **`IUnbPool`**: `usdc()`, `unb()`, `reserveUsdc()`, `quoteUnbOut(usdcIn)`, `quoteUsdcIn(unbOut)`,
 `steadyReserveUsdc()`, `steadyQuoteUnbOut(usdcIn)`, `swapUsdcForUnb(usdcIn, minUnbOut, to)`. Settlement sizes and
 guards its swap with the steady views; `CoinFetch` buys at no less than `steadyQuoteUnbOut` and reads `quoteUnbOut`
-only to tell a part too small to buy from an unsteady pool; `CoinBounties` converts a released share at the steady
-quote. `steadyQuoteUnbOut` is zero when the price now gives a buyer of UNB less than the pool's mean over its window by
-more than its `MAX_DRIFT_BPS`, or when there is no mean yet; `steadyReserveUsdc` is the reserve as it stood in an
-earlier block, or now if that is less. So a transaction that moves the pool first can neither push the price the
-contracts buy at nor raise how much they buy.
+only to tell a part too small to buy from an unsteady pool. `steadyQuoteUnbOut` is zero when the price now gives a
+buyer of UNB less than the pool's mean over its window by more than its `MAX_DRIFT_BPS`, or when there is no mean yet;
+`steadyReserveUsdc` is the reserve as it stood in an earlier block, or now if that is less. So a transaction that moves
+the pool first can neither push the price the contracts buy at nor raise how much they buy.
+
+Both pools here also answer **`meanQuoteUnbOut(usdcIn)`**, outside `IUnbPool`: the UNB `usdcIn` buys at the pool's
+mean price over its window, with no fee and no price impact, and zero while there is no mean. The coin bounties read it,
+through `IUnbPoolMean`, to value their use cap once the coin builder's change lands; until then `CoinBounties` converts
+a released share at the steady quote.
 
 **`UnbPool`**, the stand-in: a constant-product pool of UNB against USDC. `constructor(usdc, unb)` refuses a zero
 address (`ZeroAddress`) and one token for both (`SameToken`). Reserves are counted, never read from balances.
@@ -631,14 +643,15 @@ address (`ZeroAddress`) and one token for both (`SameToken`). Reserves are count
 | `addLiquidity(usdcMax, unbMax, minShares, to)` | anyone | adds at the current ratio; the first deposit sets the price and starts the mean |
 | `removeLiquidity(shares, minUsdc, minUnb, to)` | a share holder | pays out its part of both reserves, fees included |
 | `swapUsdcForUnb(usdcIn, minUnbOut, to)`, `swapUnbForUsdc(unbIn, minUsdcOut, to)` | anyone | exact-in swaps |
-| `quoteUnbOut`, `quoteUsdcIn`, `quoteUsdcOut`, `steadyQuoteUnbOut`, `steadyReserveUsdc`, `meanPrice`, `startOfBlock`, `reserveUsdc`, `reserveUnb`, `usdc`, `unb` | view | |
+| `quoteUnbOut`, `quoteUsdcIn`, `quoteUsdcOut`, `steadyQuoteUnbOut`, `steadyReserveUsdc`, `meanPrice`, `meanQuoteUnbOut`, `startOfBlock`, `reserveUsdc`, `reserveUnb`, `usdc`, `unb` | view | |
 
 Events: `LiquidityAdded(provider, to, usdcIn, unbIn, shares)`, `LiquidityRemoved(provider, to, usdcOut, unbOut,
 shares)`, `Swapped(trader, to, usdcForUnb, amountIn, amountOut)`, and the share token's.
 
-**`V4UnbPool`**, `IUnbPool` over a UNB/USDC pool in a Uniswap v4 PoolManager (`arc.unb`). The swap runs through the
-manager's `unlock`; the quotes step v4's own swap math (`src/lean/v4/`, vendored from v4-core under MIT) over the pool's
-ticks, read with `extsload`, so a quote is what the swap pays at the same state. It holds nothing between calls.
+**`V4UnbPool`**, `IUnbPool` over UNB's own UNB/USDC pool in the chain's Uniswap v4 PoolManager (`arc.unb`). The swap
+runs through the manager's `unlock`; the quotes step v4's own swap math (`src/lean/v4/`, vendored from v4-core under
+MIT) over the pool's ticks, read with `extsload`, so a quote is what the swap pays at the same state. It holds nothing
+between calls.
 
 `constructor(manager, key, usdc, inFeeBps, lpFee)`: `manager` and `usdc` not zero, neither currency zero
 (`ZeroAddress`); one currency is `usdc` (`NotInPool`); `inFeeBps` below 10,000 and `lpFee` below 1,000,000 pips
@@ -651,7 +664,7 @@ pool's hook takes of a buy's USDC, rounded up) and `lpFee`. Constants `MAX_DRIFT
 | `swapUsdcForUnb(usdcIn, minUnbOut, to)` | anyone | exact USDC in, through `unlock`; the swap must take all of it (`PartialFill`) |
 | `unlockCallback(data)` | the PoolManager only (`NotManager`) | the swap inside the unlock |
 | `poke()` | anyone | samples the pool's price and liquidity; a swap does too, and the node pokes when `sampleDue` |
-| `quoteUnbOut`, `quoteUsdcIn`, `steadyQuoteUnbOut`, `steadyReserveUsdc`, `reserveUsdc` (the depth `L·√P` or `L/√P`), `meanPrice`, `seenBefore`, `sampleDue`, `poolKey`, `usdc`, `unb` | view | |
+| `quoteUnbOut`, `quoteUsdcIn`, `steadyQuoteUnbOut`, `steadyReserveUsdc`, `reserveUsdc` (the depth `L·√P` or `L/√P`), `meanPrice`, `meanQuoteUnbOut`, `seenBefore`, `sampleDue`, `poolKey`, `usdc`, `unb` | view | |
 
 Event: `Seen_(sqrtP, liquidity)` at each sample.
 
@@ -689,39 +702,40 @@ that names a token is used as it is. Each has an owner-only faucet, so neither b
 
 ## 9. The route-coin contracts
 
-The full reference is [`src/coins/README.md`](src/coins/README.md): every function, the coin's states, the sold-out
-rules, the numbers and their accepted ranges, the model tests, the audit round 1 table, the brief's 25 items, and the
-14 places the contracts depart from the spec or the Quint model (`spec/coins/coins.qnt`). This section is its summary.
-Amounts: USDC in its own units; UNB and coins in 18 decimals; prices in UNB per coin scaled by 1e18. Epochs are
-Settlement's; the snipe window, exit delays and price windows are in seconds. Every contract is ownerless, every number
-a constructor immutable, every payout pulled, and every entry point that moves tokens behind
-`ReentrancyGuardTransient`.
+The full reference is [`src/coins/README.md`](src/coins/README.md): every function, the numbers and their accepted
+ranges, the model tests, the audit tables, and where the contracts depart from the spec or the Quint model
+(`spec/coins/coins.qnt`). This section is its summary. Amounts: USDC in its own units; UNB and coins in 18 decimals;
+prices in UNB per coin scaled by 1e18. Epochs are Settlement's; the snipe window, exit delays and price windows are in
+seconds. Every contract is ownerless, every number a constructor immutable, every payout pulled, and every entry point
+that moves tokens behind `ReentrancyGuardTransient`.
+
+**Graduation was dropped** (owner, 11 November 2026). It was inherited from the launcher design, and its reason went
+with the decisions that coins never expire and are never refunded (`coin.no-expiry`). The model holds without it: every
+invariant and scenario passes, and the fix still overtakes at its sixth fetch. Dropping it removed the largest contract
+of the coin set and its only Uniswap v4 dependency. The whole supply now sits on the curve, nothing is held back, and
+the curve is the coin's market for good. This section describes the set without it; the coin builder is removing the
+graduation code from the coin contracts on its own branch.
 
 ### RouteCoins and RouteCoin
 
-**Holds** each curve's real UNB and its coins (held-back ones included), and the trade fees accrued to `FEE_RECIPIENT`,
-all counted, never read from balances. A coin's states: `None`, `Trading`, `SoldOut`, `Graduated`; no expiry and no
-refund (`coin.no-expiry`).
+**Holds** each curve's real UNB and its coins, and the trade fees accrued to `FEE_RECIPIENT`, all counted, never read
+from balances. A coin is `None` before its launch and `Trading` from then on, for good: with the whole supply on the
+curve it never sells out. There is no expiry and no refund (`coin.no-expiry`).
 
 | Function | Who | What |
 |---|---|---|
-| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor, or `CoinBounties` | `coin.launch`: deploys the coin at `predict(entryId)` once graduation says its terminal reserves can seed a pool (`NotSeedable`), mints the supply to the curve, and makes the first buy, free of the snipe tax |
-| `buy(coin, unbIn, minCoins, deadline, to)`, `sell(coin, coinsIn, minUnbOut, deadline, to)` | anyone, with its own tokens | curve trades paying the trade fee and, on a buy within the snipe window, the snipe tax (burned); a graduated coin trades in its pool; a sold-out coin retries graduation first |
-| `graduate(coin)` | anyone | `coin.graduate`; pays the caller nothing |
-| `graduateFromTrade(coin)` | this contract only | graduation as a trade tries it |
+| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor, or `CoinBounties` | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
+| `buy(coin, unbIn, minCoins, deadline, to)`, `sell(coin, coinsIn, minUnbOut, deadline, to)` | anyone, with its own tokens | curve trades with a deadline and a minimum (CL-03), paying the trade fee and, on a buy within the snipe window, the snipe tax (burned) |
 | `withdrawFees()` | anyone, for itself | the trade fees accrued to it |
 | `predict`, `coinOf`, `entryOf`, `stateOf`, `curveOf`, `quoteBuy`, `quoteUnbForCoins`, `quoteSell`, `snipeTaxBps`, `priceOf`, `observe`, `lastTradeAt`, `feesOf` | view | where a coin is, its state and reserves, quotes, and `rank.score`'s time-weighted price record |
 
-Events: `Launched`, `Bought`, `Sold`, `SoldOut`, `Graduated`, `GraduationFailed`, `Reopened`, `FeesWithdrawn`.
+Events: `Launched`, `Bought`, `Sold`, `FeesWithdrawn`.
 
-`constructor(Config)`: `unb`, `settlement`, `bounties`, `feeRecipient` not zero; curve share in (50%, 100%]; supply and
-virtual UNB in (0, 2^128); trade fee in [1, 1,000] bps; snipe start at most 9,000 bps with fee plus tax under 10,000;
-snipe window at most a day, zero exactly when the tax is; graduation zero exactly when nothing is held back; graduation
-gas in [300,000, 10,000,000], or zero with no graduation (`BadConfig`, `ZeroAddress`). Deployed at `route_coin.*`:
-supply 1e9 coins, curve share 0.78, virtual UNB 30M, trade fee 1%, snipe start 50% over 300 s; and graduation gas
-700,000.
-Immutables: `UNB`, `SETTLEMENT`, `BOUNTIES`, `FEE_RECIPIENT`, `GRADUATION`, `GRADUATION_GAS`, `IMPLEMENTATION`,
-`SUPPLY`, `HELD`, `VIRTUAL_UNB`, `VIRTUAL_COINS`, `TERMINAL_UNB`, `TRADE_FEE_BPS`, `SNIPE_START_BPS`, `SNIPE_WINDOW`.
+`constructor(Config)`: `unb`, `settlement`, `bounties`, `feeRecipient` not zero (`ZeroAddress`); supply and virtual UNB
+in (0, 2^128); trade fee in [1, 1,000] bps; snipe start at most 9,000 bps with fee plus tax under 10,000; snipe window
+at most a day, zero exactly when the tax is (`BadConfig`). Deployed at `route_coin.*`: supply 1e9 coins, all of them on
+the curve, virtual UNB 30M, trade fee 1%, snipe start 50% over 300 s. Immutables: `UNB`, `SETTLEMENT`, `BOUNTIES`,
+`FEE_RECIPIENT`, `IMPLEMENTATION`, `SUPPLY`, `VIRTUAL_UNB`, `TRADE_FEE_BPS`, `SNIPE_START_BPS`, `SNIPE_WINDOW`.
 
 `RouteCoin` is OpenZeppelin's `ERC20` unchanged, cloned at `CREATE2(RouteCoins, salt = entryId)` with the entry id as
 its one immutable argument (`build.oz-erc20`). `initialize(supply)`, by its `FACTORY` once, mints the whole supply to
@@ -731,8 +745,7 @@ owner.
 
 ### CoinStakes
 
-**Holds** staked and unstaking coins; USDC paid to stake and not yet claimed, plus rounding dust; pool fees in UNB and
-coins owed to stake, or waiting while nobody earns.
+**Holds** staked and unstaking coins, and USDC paid to stake and not yet claimed, plus rounding dust.
 
 | Function | Who | What |
 |---|---|---|
@@ -743,15 +756,14 @@ coins owed to stake, or waiting while nobody earns.
 | `noteLine(entryId, payer, server, epoch, passed, counting)` | Settlement only | `rank.counted-stake` and `coin.check` (section 3) |
 | `reportFailed(entryId)` | anyone | clears its own latest-passed flag, nothing else |
 | `payHolders(coin, routeShare)` | anyone, its own USDC | `coin.fetch-pays`: takes `⌊routeShare · e / SUPPLY⌋`, `e` the staked, checked coins earning now, into the coin's running sum |
-| `addPoolFees(coin, unb, coins)` | `CoinGraduation` only | a graduated pool's fees for the coin's earning stake |
-| `claim(coin)` | anyone, for itself | `coin.claims`: pays what its stake was paid, at once |
-| `lotsOf`, `checked`, `latestPassed`, `totalStaked`, `earningOf`, `owedOf`, `fetchDelayOf`, `waitingOf` | view | what a client ranks with |
+| `claim(coin)` | anyone, for itself | `coin.claims`: pays the USDC its stake was paid, at once |
+| `lotsOf`, `checked`, `latestPassed`, `totalStaked`, `earningOf`, `owedOf`, `fetchDelayOf` | view | what a client ranks with |
 
-Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`, `LineNoted`, `HoldersPaid`,
-`PoolFeesAdded`, `Claimed`. `constructor(coins, usdc, settlement, fetch, defaultDelay)`: addresses not zero, USDC has
-code, `defaultDelay` in (0, 2^32 − 1] s (`BadDelay`), `RouteCoins` names this Settlement, `fetch` is neither
-`RouteCoins` nor its bounties (`NotWired`). Deployed with `DEFAULT_DELAY` 86,400 s (`route_coin.unstake_delay`).
-Immutables `COINS`, `USDC`, `UNB`, `SETTLEMENT`, `FETCH`, `BOUNTIES`, `GRADUATION`, `SUPPLY`, `DEFAULT_DELAY`.
+Events: `Staked`, `UnstakeRequested`, `Withdrawn`, `FetchDelaySet`, `Checked`, `LineNoted`, `HoldersPaid`, `Claimed`.
+`constructor(coins, usdc, settlement, fetch, defaultDelay)`: addresses not zero, USDC has code, `defaultDelay` in
+(0, 2^32 − 1] s (`BadDelay`), `RouteCoins` names this Settlement, `fetch` is neither `RouteCoins` nor its bounties
+(`NotWired`). Deployed with `DEFAULT_DELAY` 86,400 s (`route_coin.unstake_delay`). Immutables `COINS`, `USDC`,
+`SETTLEMENT`, `FETCH`, `BOUNTIES`, `SUPPLY`, `DEFAULT_DELAY`.
 
 ### CoinFetch
 
@@ -759,7 +771,7 @@ Immutables `COINS`, `USDC`, `UNB`, `SETTLEMENT`, `FETCH`, `BOUNTIES`, `GRADUATIO
 
 | Function | Who | What |
 |---|---|---|
-| `onLine(entryId, payer, usdc)` | Settlement only, after sending `usdc` | pays earlier stake (`payHolders`), then, as one self-call with `FETCH_GAS`, swaps the rest to UNB at no less than the steady quote, buys the coin at no fewer coins than its quote, and stakes them for `payer`. A buy that can't run now parks; no coin, or too small a part, is owed to the credited contributor (`coin.split`). Reverts only `LowGas` or `NotFunded` |
+| `onLine(entryId, payer, usdc)` | Settlement only, after sending `usdc` | pays earlier stake (`payHolders`), then, as one self-call with `FETCH_GAS`, swaps the rest to UNB at no less than the steady quote, buys the coin on its curve at no fewer coins than its quote, and stakes them for `payer`. A buy that can't run now parks; no coin, or too small a part, is owed to the credited contributor (`coin.split`). Reverts only `LowGas` or `NotFunded` |
 | `completeBuy(coin, payer)` | anyone | finishes a parked buy, staked for `payer`; the caller gets nothing |
 | `poke(coin)` | anyone | marks the coin's price record for the drift bound |
 | `withdraw()` | a contributor, for itself | takes what `coin.split` owes it, at once |
@@ -780,9 +792,9 @@ and `FETCH_GAS` 1,500,000, numbers `params.toml` does not have. Immutables `SETT
 | Function | Who | What |
 |---|---|---|
 | `post(site, amount, limitPrice, deadline)` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin, fees and tax included; zero for market |
-| `confirm(id, entryId, deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, launches the coin or buys at once within the limit; `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster |
+| `confirm(id, entryId, deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, launches the coin or buys on its curve at once within the limit; `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster |
 | `onCountingLine(entryId, payer, usdc)` | Settlement only | `coin.bounty-by-use`: counts the USDC per entry and site while a bounty for the site is open, unless the payer is the contributor's own party |
-| `settle(id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid, in UNB at the steady quote, never more than the bounty |
+| `settle(id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid, in UNB, never more than the bounty |
 | `releaseByUse(id, entryId)` | anyone, after `settle`, once per entry | the entry's share in proportion to its lines' USDC |
 | `refund(id)` | the poster | takes back what is its own |
 | `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | view | |
@@ -794,72 +806,40 @@ useCapBps)`: addresses not zero; the pool's UNB is `RouteCoins`' (`BadConfig`); 
 500 (`route_coin.bounty_use_cap`). Immutables `COINS`, `STAKES`, `SETTLEMENT`, `POOL`, `UNB`, `LISTER_SHARE_BPS`,
 `USE_CAP_BPS`.
 
-### CoinGraduation and CoinInitGuardHook
+### Nothing vests
 
-**Holds** each graduated coin's full-range position, inside the PoolManager and owned by this contract, which has no
-code path that removes it; seeding dust; collected fees `CoinStakes` has not taken yet.
-
-| Function | Who | What |
-|---|---|---|
-| `seed(coin, unbAmount, coinAmount)` | `RouteCoins` only, once per coin | opens the coin's pool at the curve's last price and adds both as one locked full-range position |
-| `collectFees(coin)` | anyone | takes the position's fees and has `CoinStakes` pull them; if that fails they wait for the next collection |
-| `buy(...)`, `sell(...)` | anyone, its own tokens | exact-in trades in the pool with a minimum and a deadline |
-| `poke(coin)` | anyone | samples the pool's price for `observe` |
-| `unlockCallback(data)` | the PoolManager, inside this contract's own unlock | |
-| `keyOf`, `poolIdOf`, `positionId`, `liquidityOf`, `seededOf`, `recordOf`, `parkedOf`, `priceOf`, `observe`, `quoteBuy`, `quoteSell`, `preflight`, `seedable`, `terminalReserves` | view | |
-
-Events: `Seeded`, `FeesCollected`, `FeesPaid`, `FeesHeld`, `PoolBought`, `PoolSold`. `constructor(Config)`: the
-PoolManager, `RouteCoins` and `CoinStakes` not zero and with code (`NoCode`); the PoolManager answers `extsload`;
-`RouteCoins.GRADUATION` and `CoinStakes.GRADUATION` are itself and `CoinStakes.COINS` is `RouteCoins` (`NotWired`); LP
-fee below 1,000,000 pips (no dynamic fee), tick spacing within v4's bounds, `OBSERVE_STEP_BPS` in (0, 10,000]
-(`BadConfig`); the curve's terminal reserves can seed a pool in both token orders. Deployed at a 1% LP fee (10,000
-pips), tick spacing 200 and `OBSERVE_STEP_BPS` 100. Immutables `POOL_MANAGER`, `ROUTE_COINS`, `STAKES`, `UNB`, `HOOK`,
-`LP_FEE`, `TICK_SPACING`, `TICK_LOWER`, `TICK_UPPER`, `MAX_LIQUIDITY_PER_TICK`, `VIRTUAL_UNB`, `VIRTUAL_COINS`,
-`OBSERVE_STEP_BPS`.
-
-`CoinInitGuardHook` has one entry point, `beforeInitialize`, which answers only the PoolManager (`NotPoolManager`) and
-refuses every pool opener but graduation (`NotGraduation`). Its address carries that one permission bit (`FLAGS`,
-`1 << 13`); its constructor, `constructor(poolManager)`, refuses a zero manager (`ZeroAddress`) and reverts at any other
-address (`WrongAddressFlags`). Immutables `POOL_MANAGER`, and `GRADUATION`, the contract that deployed it.
-
-### Nothing Settlement pays vests
-
-Nothing Settlement still pays has ever vested: the site share goes to its escrow under `escrow.wait` (R4.13, R4.14) or
-to its proven wallet, and the burn share goes to the buffer. The two payments that used to vest, the contributor share
-and the server share, are now staker USDC (`CoinStakes.claim`) and the `coin.split` fallback to the credited contributor
-(`CoinFetch.withdraw`). Both pay at once. Whether they should be held for `claims.vest` is the owner's open question,
-`open.claims-vest`.
+Nothing in this set vests (owner, `decide.no-claims-vest`). The site share goes to its escrow under `escrow.wait`
+(R4.13, R4.14) or to its proven wallet, and the burn share to the buffer. The route share's two payouts,
+`CoinStakes.claim` (staker USDC) and `CoinFetch.withdraw` (the `coin.split` fallback to the credited contributor), pay
+at once. Vesting existed so that a fraud forfeit could reach claims still waiting; there is no forfeit and no bond
+(`fraud.none`, `bond.none`), so there is nothing for a wait to protect.
 
 ---
 
 ## 10. Deployment
 
-The set is deployed from one key with nothing sent between its seven creations. Every contract names the Settlement
-predicted at n+6, and Settlement, deployed last, checks that each names it back (`NotWired`). A transaction sent in
+The set is deployed from one key with nothing sent between its six creations. Every contract names the Settlement
+predicted at n+5, and Settlement, deployed last, checks that each names it back (`NotWired`). A transaction sent in
 between moves every later address and fails the next check.
 
 | Nonce | Contract | Names | Checks at construction |
 |---|---|---|---|
-| n | `Domains` | Settlement (n+6); makes `FixedDNSSEC` | its own numbers: settlement not zero, epoch, witness fee and minority loss not zero, minority loss at most 10,000 bps, five witness fees within the deposit |
-| n+1 | `RouteCoins` | `CoinBounties` (n+4), `CoinGraduation` (n+5), Settlement (n+6), the fee recipient, UNB; makes the `RouteCoin` implementation | every number in its bounds; graduation can't be checked yet, so a launch asks it (`NotSeedable`) |
-| n+2 | `CoinStakes` | `CoinFetch` (n+3), Settlement; reads its bounties, graduation, supply and UNB from `RouteCoins` | `RouteCoins` names its Settlement; its fetch is neither `RouteCoins` nor the bounties; USDC has code; the default delay in bounds |
+| n | `Domains` | Settlement (n+5); makes `FixedDNSSEC` | its own numbers: settlement not zero, epoch, witness fee and minority loss not zero, minority loss at most 10,000 bps, five witness fees within the deposit |
+| n+1 | `RouteCoins` | `CoinBounties` (n+4), Settlement (n+5), the fee recipient, UNB; makes the `RouteCoin` implementation | every number in its bounds; the whole supply on the curve |
+| n+2 | `CoinStakes` | `CoinFetch` (n+3), Settlement; reads its bounties and supply from `RouteCoins` | `RouteCoins` names its Settlement; its fetch is neither `RouteCoins` nor the bounties; USDC has code; the default delay in bounds |
 | n+3 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes` names it as its fetch; `CoinStakes` and `RouteCoins` read the same Settlement and USDC; the pool trades this USDC against this UNB |
 | n+4 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins` and `CoinStakes` name it as their bounties; `CoinStakes` reads this `RouteCoins`; `RouteCoins` names this Settlement |
-| n+5 | `CoinGraduation` | the PoolManager, `RouteCoins`, `CoinStakes`; makes `CoinInitGuardHook` at the mined salt | `RouteCoins` and `CoinStakes` name it as their graduation; the PoolManager answers `extsload`; the terminal reserves can seed a pool |
-| n+6 | `LeanSettlement` | `Domains`, `CoinFetch`, `CoinStakes`, `CoinBounties`, the pool; makes `Listings` and `FailureCap` | `Domains` names it with its epoch length; the fetch, stakes, bounties and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB |
-
-The hook's salt is mined so that `CREATE2(CoinGraduation, salt, CoinInitGuardHook(manager))` lands on an address whose
-14 permission bits are exactly `beforeInitialize` (`DeployCoins.mineHookSalt`, about 2^14 tries).
+| n+5 | `LeanSettlement` | `Domains`, `CoinFetch`, `CoinStakes`, `CoinBounties`, the pool; makes `Listings` and `FailureCap` | `Domains` names it with its epoch length; the fetch, stakes, bounties and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB |
 
 **`script/DeployLean.s.sol`** is the one deployment script, for a local devnet (it inherits `DeployCoins.s.sol`, a
-module with the coin set's numbers, `planCoins`, `mineHookSalt`, `check` and `noAdmin`). It refuses any chain but 31337
-(Anvil, Hardhat) and 1337 (geth's dev mode), whatever else is named, because it deploys test tokens with open faucets
-and a stand-in pool. It deploys, in nine transactions, the test USDC (18 decimals), the test UNB, an `UnbPool` seeded
-with 1,000,000 of each, and v4-core's PoolManager from `out/v4` (run `FOUNDRY_PROFILE=v4 forge build` first); then the
-seven contracts above, checking the key's nonce before each (`_expectNonce`). Afterwards it checks every link, the
-hook's permission bits, that a sample coin's pool would seed, that the DNSSEC verifier's owner is zero, and that no
-contract of the set answers an owner, admin, role, pause or proxy view, dispatches a function that moves such a power,
-or keeps an ERC-1967 slot (`check`, `checkLean`, `noAdmin`). Its epoch is 86,400 blocks and its `escrowWait` 14.
+module with the coin set's numbers, `planCoins`, `check` and `noAdmin`). It refuses any chain but 31337 (Anvil,
+Hardhat) and 1337 (geth's dev mode), whatever else is named, because it deploys test tokens with open faucets and a
+stand-in pool. A fresh deployer sends 8 transactions before the set: the test USDC (18 decimals), the test UNB and an
+`UnbPool`, two faucet mints, two approvals, and the pool's seed of 1,000,000 of each. Then it deploys the six contracts
+above, checking the key's nonce before each (`_expectNonce`). Afterwards it checks every link, that `RouteCoins` holds
+nothing back, that the DNSSEC verifier's owner is zero, and that no contract of the set answers an owner, admin, role,
+pause or proxy view, dispatches a function that moves such a power, or keeps an ERC-1967 slot (`check`, `checkLean`,
+`noAdmin`). Its epoch is 86,400 blocks and its `escrowWait` 14.
 
 | Environment | Required | What |
 |---|---|---|
@@ -871,15 +851,14 @@ or keeps an ERC-1967 slot (`check`, `checkLean`, `noAdmin`). Its epoch is 86,400
 
 ```sh
 cd unbrowse-settlement
-FOUNDRY_PROFILE=v4 forge build && forge build
+forge build
 DOMAIN_DEPOSIT=… DOMAIN_WITNESS_FEE=… DOMAIN_MINORITY_LOSS_BPS=… \
   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --private-key <anvil key>
 ```
 
 **A live network** is deployed by the node, `unbrowse-node chain deploy` (`chain::deploy_as`), in the same order, on
-the network's own USDC and UNB, its pool or the `V4UnbPool` adapter over UNB's v4 pool, and the PoolManager the chain
-already runs. It takes the open values as flags and refuses zero; [docs/OPERATIONS.md](../docs/OPERATIONS.md) has the
-steps.
+the network's own USDC and UNB, and its pool or the `V4UnbPool` adapter over UNB's v4 pool. It takes the open values
+as flags and refuses zero; [docs/OPERATIONS.md](../docs/OPERATIONS.md) has the steps.
 
 ---
 
@@ -946,10 +925,12 @@ it held the credit, and none is held back).
 
 | Suite | Invariants |
 |---|---|
-| `RouteCoinsInvariants.t.sol` | `invariant_unb_is_conserved`, `invariant_coin_supply_is_fixed`, `invariant_every_curve_can_pay_its_holders`, `invariant_the_curve_product_never_falls`, `invariant_no_stranger_lowers_anothers_holdings`, `invariant_a_sold_out_curve_holds_only_the_held_back_coins` |
-| `StackInvariants.t.sol` (mock graduation) | `invariant_the_fetch_holds_only_what_it_owes`, `invariant_usdc_is_conserved`, `invariant_stakes_hold_what_they_owe_plus_dust`, `invariant_coin_supply_is_fixed_and_stakes_hold_theircoinList`, `invariant_bounties_hold_exactly_what_they_owe`, `invariant_every_curve_can_pay_its_holders`, `invariant_no_holding_falls_by_anothers_act`, `invariant_no_exit_is_lengthened_by_anothers_act` |
-| `RealStackInvariants.t.sol` (every contract real, a mock Settlement) | the same, plus `invariant_the_lp_lock_is_never_withdrawn` and `invariant_nothing_leaves_but_the_strangers_own` |
-| `GraduationInvariants.t.sol` | `invariant_the_locked_liquidity_never_falls`, `invariant_the_pool_keeps_at_least_the_seeded_liquidity`, `invariant_every_collected_fee_is_paid_or_held`, `invariant_no_attack_lands_and_the_record_never_falls`, `invariant_the_coin_supply_is_fixed` |
+| `RouteCoinsInvariants.t.sol` | `invariant_unb_is_conserved`, `invariant_coin_supply_is_fixed`, `invariant_every_curve_can_pay_its_holders`, `invariant_the_curve_product_never_falls`, `invariant_no_stranger_lowers_anothers_holdings` |
+| `StackInvariants.t.sol` | `invariant_the_fetch_holds_only_what_it_owes`, `invariant_usdc_is_conserved`, `invariant_stakes_hold_what_they_owe_plus_dust`, `invariant_coin_supply_is_fixed_and_stakes_hold_theircoinList`, `invariant_bounties_hold_exactly_what_they_owe`, `invariant_every_curve_can_pay_its_holders`, `invariant_no_holding_falls_by_anothers_act`, `invariant_no_exit_is_lengthened_by_anothers_act` |
+| `RealStackInvariants.t.sol` (every coin contract real, a mock Settlement) | the same, plus `invariant_nothing_leaves_but_the_strangers_own` |
+
+The coin suites change with the coin builder's removal of graduation; [`src/coins/README.md`](src/coins/README.md) has
+their final list.
 
 **The claim's legs** (`test/lean/ClaimLegs.t.sol`, against `HostileCoins`, a coin set that misbehaves on purpose):
 `test_no_leg_failing_any_way_stops_the_claim`, `test_a_held_route_share_is_sent_on_by_anyone_once_its_leg_works`,
@@ -963,13 +944,11 @@ it held the credit, and none is held back).
 ## 12. Building, testing and measuring gas
 
 Foundry 1.8.5, solc 0.8.28, `via_ir`, the optimizer at 200 runs and the `cancun` EVM ([`foundry.toml`](foundry.toml)).
-v4-core's PoolManager pins solc 0.8.26 and is built alone in the `v4` profile, into `out/v4`. Build it first: the
-graduation, real-stack, claims and deployment suites, `DeployLean` and both artifact scripts read it from there.
+Building is `forge build` alone: nothing in the set needs a second profile.
 
 ```sh
 cd unbrowse-settlement
-FOUNDRY_PROFILE=v4 forge build                 # v4-core's PoolManager into out/v4 (tests and devnets only)
-forge build                                    # everything else (via_ir: minutes cold)
+forge build                                    # via_ir: minutes cold
 forge test                                     # every suite
 forge test --match-path 'test/lean/*'          # Settlement, Listings, Domains, the pools, the claims, the deployment
 forge test --match-path 'test/coins/*'         # the coin contracts
@@ -979,20 +958,21 @@ forge build --sizes
 ```
 
 The fork suites in `V4UnbPool.t.sol` (`V4UnbPoolForkTest`, `SettlementOnV4ForkTest`) run against Arc mainnet's UNB pool
-when `UNBROWSE_ARC_MAINNET_RPC` and its companions are set, and skip otherwise; `SettlementOnV4LocalTest` runs the same
-Settlement bodies on a local v4 pool.
+when `UNBROWSE_ARC_MAINNET_RPC` and its companions are set, and skip otherwise. Settlement on a v4 pool runs only there;
+its local suite went with graduation. The adapter's own checks (`V4UnbPoolTest`, `V4QuoteGasTest`) run against
+stand-in managers.
 
 | Suite | Covers |
 |---|---|
 | `test/lean/Settlement.t.sol` (`LeanSettlementTest`, `LeanSettlementSixDecimalTest`) | every Settlement function, the split and its rounding, the free-failure cap, the burn batch and the pool's failure modes (`BrokenPool`), escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, and HTTP witnesses (`test_http_*`) |
-| `test/lean/Claims.t.sol` | claims through the real coin set: the split buying the coin, the `coin.split` fallback, calls summed per entry and payer, checks, failed lines, the gas, and the model's `pays_report` through Settlement (`ClaimsModelTest`) |
+| `test/lean/Claims.t.sol` | claims through the real coin set: the split buying the coin, the `coin.split` fallback, calls summed per entry and payer, checks, failed lines, the gas, and the model's `pays_report` through Settlement (`ClaimsModelTest`, on the no-graduation model `coins_no_graduation`: coins1 129,498, coins2 83,549, listerPaid 58 and 58, firstPayerPaidBySecond 83, paid1 68, paid2 152) |
 | `test/lean/ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` | the coin calls against a hostile set, and the claim's invariants on the real set |
 | `test/lean/Listings.t.sol`, `ListingsInvariants.t.sol`, `Granted.t.sol` | crediting, correction windows, identities, pins, the price parser against the old court's (`OldCourtPrice`), the node's listing vectors (`ListingVectorsTest`), and keys a wallet granted |
 | `test/lean/DomainWitnesses.t.sol`, `DomainPledge.t.sol`, `DomainsInvariants.t.sol` | the witness rules, the lock and its unlock wait, weights fixed at the request, the 16-hash seed |
 | `test/lean/EntryLiveness.t.sol`, `SettlementAttacks.t.sol`, `DepositWithAuthorization.t.sol`, `test/regression/*` | relisting events, a line for nothing checking nobody, EIP-3009 deposits, and a blacklisted fetch never stopping a claim |
-| `test/lean/Pool.t.sol`, `V4UnbPool.t.sol` | the stand-in pool; the v4 adapter's quotes against its swaps, its gas, and Settlement on a v4 pool |
+| `test/lean/Pool.t.sol`, `V4UnbPool.t.sol` | the stand-in pool; the v4 adapter's quotes against its swaps, its gas, and Settlement on a v4 pool (on a fork) |
 | `test/lean/Invariants.t.sol` | section 11 |
-| `test/lean/DeployLean.t.sol` | the deployment: a whole run, an unplanned transaction at each step caught by the nonce check or refused by the next constructor, the open values, the admin probe, the hook salt, and the deployed set working end to end |
+| `test/lean/DeployLean.t.sol` | the deployment: a whole run, an unplanned transaction at each step caught by the nonce check or refused by the next constructor, the open values, the admin probe, and the deployed set working end to end |
 | `test/coins/*` | the coin contracts (`src/coins/README.md`, "Tests") |
 
 Each `*SixDecimal*` contract inherits every test of the 18-decimal one and only overrides the decimals.
@@ -1007,7 +987,7 @@ the Internet in March 2019 from the root's KSK-2017 to `_ens.ethlab.xyz`.
 
 | Contract | Runtime | Initcode | Runtime margin |
 |---|---|---|---|
-| `LeanSettlement` | 16,918 | 34,137 | 7,658 |
+| `LeanSettlement` | 16,961 | 34,180 | 7,615 |
 | `Domains` | 23,430 | 37,574 | 1,146 |
 | `Listings` | 10,214 | 10,435 | 14,362 |
 | `FailureCap` | 3,111 | 3,252 | 21,465 |
@@ -1017,10 +997,11 @@ the Internet in March 2019 from the root's KSK-2017 to `_ens.ethlab.xyz`.
 | `CoinStakes` | 11,032 | 12,435 | 13,544 |
 | `CoinFetch` | 8,606 | 11,118 | 15,970 |
 | `CoinBounties` | 12,057 | 14,206 | 12,519 |
-| `CoinGraduation` | 20,509 | 26,942 | 4,067 |
-| `CoinInitGuardHook` | 506 | 715 | 24,070 |
-| `UnbPool` | 6,323 | 7,419 | 18,253 |
-| `V4UnbPool` | 11,358 | 13,847 | 13,218 |
+| `UnbPool` | 6,467 | 7,563 | 18,109 |
+| `V4UnbPool` | 11,410 | 13,899 | 13,166 |
+
+The coin contracts' sizes are this branch's, built before the coin builder's removal of graduation lands; they will
+shrink with it.
 
 `LeanSettlement` was 24,367 bytes, 209 under EIP-170, before stage B removed the bond, the withholding, the vesting and
 the old shares. `Listings` and `FailureCap` are inside its initcode.
@@ -1030,7 +1011,7 @@ their own Anvil and print every receipt's `gasUsed`; run them from the repositor
 
 | Script | Chain | What it measures |
 |---|---|---|
-| `bash unbrowse-settlement/script/gas/settlement-gas.sh` | local Anvil on port 8599 (`PORT` overrides), base fee 20 gwei | builds both profiles, deploys the set with `DeployLean` and prints each creation's gas, then each write in the shape the node sends it: fees and roots; a deposit and an agent key; `showAndClaim` and claims with no coin (owed to the lister); a launch, a stake, claims that buy the coin, check the lister and pay earlier stake; a failed line past the cap; delist and relist; `CoinStakes.claim`, `CoinFetch.withdraw`, unstaking and withdrawals; `burnBatch`; and liquidity in and out of the pool |
+| `bash unbrowse-settlement/script/gas/settlement-gas.sh` | local Anvil on port 8599 (`PORT` overrides), base fee 20 gwei | builds, deploys the set with `DeployLean` and prints each creation's gas, then each write in the shape the node sends it: fees and roots; a deposit and an agent key; `showAndClaim` and claims with no coin (owed to the lister); a launch, a stake, claims that buy the coin, check the lister and pay earlier stake; a failed line past the cap; delist and relist; `CoinStakes.claim`, `CoinFetch.withdraw`, unstaking and withdrawals; `burnBatch`; and liquidity in and out of the pool |
 | `bash unbrowse-settlement/script/gas/identity-gas.sh` | local Anvil forking Arc testnet, port 8598 | the ERC-8004 identity writes, against the real registry's code |
 
 The fork only reads code and state from Arc testnet's public RPC; every transaction goes to the local fork.
@@ -1041,12 +1022,10 @@ The fork only reads code and state from Arc testnet's public RPC; every transact
 
 The node doesn't compile Solidity. It embeds the forge artifacts of the contracts it deploys and calls, in
 [`unbrowse-node/app/contracts/`](../unbrowse-node/app/contracts): `LeanSettlement`, `Domains`, `RouteCoins`,
-`CoinStakes`, `CoinFetch`, `CoinBounties`, `CoinGraduation`, `CoinInitGuardHook` (whose creation code the hook's salt is
-mined against), `UNB`, `USDC`, `UnbPool` and `V4UnbPool`. `chain/` turns each into typed bindings with alloy's `sol!`.
-The PoolManager is never copied there (BUSL-1.1): a devnet deploy reads a developer's build
-(`UNBROWSE_DEVNET_V4_ARTIFACT`), a live network names its chain's.
+`CoinStakes`, `CoinFetch`, `CoinBounties`, `UNB`, `USDC`, `UnbPool` and `V4UnbPool`. `chain/` turns each into typed
+bindings with alloy's `sol!`.
 
-`app/contracts/runtime.json` records, for each contract a deployment is made of (the twelve above less the test
+`app/contracts/runtime.json` records, for each contract a deployment is made of (the ten above less the test
 tokens, plus `Listings`, `FailureCap`, `FixedDNSSEC` and `RouteCoin`), its code's size, what to blank (its immutables
 and the compiler's metadata) and the SHA-256 of the rest. From the Settlement a network file names, the node walks every
 contract of the deployment as the chain names them, and refuses one whose code isn't this build's or whose links and
@@ -1056,14 +1035,14 @@ changing a comment doesn't, since only the metadata moves.
 After changing a contract, rebuild and regenerate both, in this order:
 
 ```sh
-python3 unbrowse-settlement/script/artifacts.py --build          # FOUNDRY_PROFILE=v4 forge build, forge build, then copy
-python3 unbrowse-settlement/script/runtime-manifest.py --build   # the same builds, then write runtime.json
+python3 unbrowse-settlement/script/artifacts.py --build          # forge build, then copy
+python3 unbrowse-settlement/script/runtime-manifest.py --build   # forge build, then write runtime.json
 ```
 
-Without `--build` each uses the build already in `out/` (and refuses to run without `out/v4`). With `--check` each
-writes nothing and fails, naming every artifact whose ABI or code (metadata aside) differs from the build, or every
-contract whose record doesn't match. CI's settlement job runs both checks after its tests; it must run
-`FOUNDRY_PROFILE=v4 forge build` before `forge test`.
+Without `--build` each uses the build already in `out/`. With `--check` each writes nothing and fails, naming every
+artifact whose ABI or code (metadata aside) differs from the build, or every contract whose record doesn't match. CI's
+settlement job runs both checks after its tests, and needs no v4 build step for this package once the coin builder's
+removal of graduation lands.
 
 ---
 
@@ -1071,8 +1050,6 @@ contract whose record doesn't match. CI's settlement job runs both checks after 
 
 **Open for the owner:**
 
-- **`open.claims-vest`.** Nothing vests (section 9): `CoinStakes.claim` and `CoinFetch.withdraw` pay at once. Whether
-  they should hold each payment for `claims.vest` (14 epochs) is open.
 - **`open.witness-backing`.** What backs a witness's pledge now that route bonds are gone. The contract uses UNB locked
   in `Domains` (`lock`, `requestUnlock`, `withdrawUnlocked`, `pledgedOf`), the brief's option (a); who qualifies as a
   witness is open with it. The challenger's share of an overturn, `REPORTER_BPS` 25%, is open alongside (spec R4.15's
@@ -1084,14 +1061,8 @@ contract whose record doesn't match. CI's settlement job runs both checks after 
   the deployer.
 - **The seed's last block.** The proposer of a draw's sixteenth block can pick among variants of its own block
   (section 6). Closing it needs a randomness beacon or a commitment from a party other than the proposer.
-- **The PoolManager's licence for the node.** v4-core's PoolManager is BUSL-1.1; it is built here only for tests and
-  private devnets and the node carries no copy. Whether the node's devnet use of a developer's build, and any wider use,
-  is within the licence is the owner's to confirm.
-- **`FailureCap.FAIL_VALUE_BPS`.** Its 10% was set as the platform's 5% and the burn's 5% that a payer paying its own
-  entry through an unlinked wallet would lose. Under 65 / 30 / 5 there is no platform share, so that reasoning no longer
-  holds; the value is the owner's to revisit.
-- **`open.graduation`** (whether graduation stays) and **`open.licences`** (checking every adapted Clank file's SPDX
-  header before mainnet). The coin contracts' other open points are in [`src/coins/README.md`](src/coins/README.md).
+- **`open.licences`**: checking every adapted Clank file's SPDX header before mainnet. The coin contracts' other open
+  points are in [`src/coins/README.md`](src/coins/README.md).
 
 **Not built:**
 
@@ -1119,8 +1090,6 @@ contract whose record doesn't match. CI's settlement job runs both checks after 
 
 [Apache-2.0](../LICENSE). `lib/` vendors, each with its own licence file and, for the vendored-by-hand ones, an
 `UPSTREAM` naming the commit and each file's hash: forge-std (MIT or Apache-2.0), OpenZeppelin Contracts (MIT), ENS's
-DNSSEC oracle (`lib/ens-contracts`, MIT), ENS's Buffer library (`lib/ensdomains-buffer`, BSD-2-Clause), Clank's curve
-arithmetic (`lib/clank`, MIT), Uniswap v4-core (`lib/v4-core`: MIT for the interfaces, types and libraries the coin
-contracts import; BUSL-1.1 for the PoolManager and the libraries only it uses, built only for tests and private
-devnets), and solmate's `Owned` (`lib/solmate`, MIT, for the PoolManager only). `src/lean/v4/` holds v4-core's swap math,
-vendored under MIT ([`src/lean/v4/LICENSE`](src/lean/v4/LICENSE)).
+DNSSEC oracle (`lib/ens-contracts`, MIT), ENS's Buffer library (`lib/ensdomains-buffer`, BSD-2-Clause) and Clank's
+curve arithmetic (`lib/clank`, MIT). `src/lean/v4/` holds the parts of Uniswap v4-core's swap math `V4UnbPool` quotes
+with, vendored under MIT ([`src/lean/v4/LICENSE`](src/lean/v4/LICENSE)).

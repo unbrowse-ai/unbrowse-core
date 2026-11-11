@@ -19,7 +19,7 @@ now is in [README.md](README.md).
 
 | Removed | What it was | Rule |
 |---|---|---|
-| `Bond` (library) | the bond arithmetic: withholding, vesting, the route pool's split and running sum | `bond.none` |
+| `Bond` (library) | the bond arithmetic: withholding, the wait on earnings, the route pool's split and running sum | `bond.none` |
 | `RouteStakes` | stake on routes, checks, each route's pool, convictions, frozen backers and marks | `bond.none`, `coin.stake` |
 | `RoutePool` (library) | the route pools' books, the warm-up, cooling and the backing freeze | `bond.none`, `coin.stake` |
 | `FraudCourt` | committed fraud proofs, `markBroken`, the jurors' vote, fresh-payer checks | `fraud.none`; its listing pieces (`signedFor`, `pinKey`, `pin`, `pinned`, `listedPrice` and the price parser) moved unchanged to `Listings` and the `ListingTerms` library |
@@ -29,6 +29,14 @@ now is in [README.md](README.md).
 | `script/drive/LeakLine.s.sol` | drove a leak proof's line on a devnet | `fraud.none` |
 | `script/README-coins.md` | the standalone coin deployment's notes | `DeployCoins.s.sol` is now a module of `DeployLean.s.sol` |
 
+**Graduation was dropped** (owner, 11 November 2026). A coin's curve no longer sells out into a Uniswap v4 pool: the
+whole supply sits on the curve, nothing is held back, and the curve is the coin's market for good. Graduation was
+inherited from the launcher design, and its reason went with the decisions that coins never expire and are never
+refunded (`coin.no-expiry`). The model holds without it: every invariant and scenario passes, and the fix still
+overtakes at its sixth fetch. Dropping it removed the largest contract of the coin set and its only Uniswap v4
+dependency, and with it the package's second build profile. The coin builder is removing the graduation code from the
+coin contracts on its own branch.
+
 ## In Settlement
 
 - **The platform and server shares** (`decide.one-part-to-stake`: `fees.platform` and `fees.server` are zero). The
@@ -37,27 +45,29 @@ now is in [README.md](README.md).
   its server, which `CoinStakes.noteLine` compares with the payer (`coin.check`).
 - **The skill split** (`skills.none`): the 90 / 5 / 5 split of a line on an entry whose listing named no site, and
   `SKILL_AUTHOR_PCT`. A listing that names no site is now refused (`Listings.NoSite`).
-- **Withholding, vesting and forfeits** (`bond.none`, `fraud.none`). Gone: the bond (`topUp`, `leave`, `unbond`,
-  `bondOf`, `filledOf`), withholding into it (`stakeHeld`, `heldOn`), vesting (`VEST_EPOCHS`, `withdrawVested`,
-  `vestedOf`, `vestingOf`), route pools (`entryRoute`, `collectPool`, `entriesOn`), forfeits (`forfeit`), the bounty and
-  break hooks (`bounty`, `holdBreakRisk`, `BOUNTY_GAS`), `REPORTER_BPS`, `POOL_GAS` and the `unbondEpochs`, `stakes` and
-  `bounties` immutables; and the events `Joined`, `BondFilled`, `BondWithheld`, `WithholdHeld`, `HeldStaked`, `Left`,
-  `Unbonded`, `Released`, `Vesting`, `PoolCollected`, `Forfeited` and `VestedWithdrawn`.
-- **Nothing Settlement still pays has ever vested.** The site share goes to its escrow under `escrow.wait` (R4.13,
-  R4.14) or to its proven wallet, and the burn share to the buffer. The two payments that used to vest, the contributor
-  share and the server share, are now staker USDC (`CoinStakes.claim`) and the `coin.split` fallback to the credited
-  contributor (`CoinFetch.withdraw`). Both pay at once. Whether they should be held for `claims.vest` is the owner's
-  open question, `open.claims-vest`.
+- **Withholding, the wait on earnings, and forfeits** (`bond.none`, `fraud.none`). Gone: the bond (`topUp`, `leave`,
+  `unbond`, `bondOf`, `filledOf`), withholding into it (`stakeHeld`, `heldOn`), the wait an earner's share sat out before
+  it could be withdrawn, with its constant, its withdrawal and its two views, route pools (`entryRoute`, `collectPool`,
+  `entriesOn`), forfeits (`forfeit`), the bounty and break hooks (`bounty`, `holdBreakRisk`, `BOUNTY_GAS`),
+  `REPORTER_BPS`, `POOL_GAS` and the `unbondEpochs`, `stakes` and `bounties` immutables; and the events `Joined`,
+  `BondFilled`, `BondWithheld`, `WithholdHeld`, `HeldStaked`, `Left`, `Unbonded`, `Released`, `Vesting`,
+  `PoolCollected`, `Forfeited` and `VestedWithdrawn`.
+- **Nothing vests** (owner, `decide.no-claims-vest`). The site share goes to its escrow under `escrow.wait` (R4.13,
+  R4.14) or to its proven wallet, and the burn share to the buffer. The route share's two payouts, staker USDC
+  (`CoinStakes.claim`) and the `coin.split` fallback to the credited contributor (`CoinFetch.withdraw`), pay at once.
+  The wait existed so that a fraud forfeit could reach earnings not yet paid out; with no forfeit and no bond there is
+  nothing for it to protect.
 - **What came in.** The constructor is `(usdc, unb, epochBlocks, pool, identity, domains, fetch, coinStakes,
   coinBounties)` (it was `(usdc, unb, epochBlocks, unbondEpochs, platform, pool, identity, stakes, domains, bounties)`),
   and a pool is now required (`ZeroAddress`). A claim calls `CoinBounties.onCountingLine`, `CoinFetch.onLine` and
   `CoinStakes.noteLine`, each with its whole gas or `LowGas` (`COUNT_GAS`, the route leg's, `NOTE_GAS`,
-  `ROUTE_OVERHEAD`); a route share whose call failed waits (`routeHeld`, `heldRoute`) for `sendHeld`, and the events
-  `LegFailed` and `HeldSent` report both. `creditEntry` takes no route. `poolBuy(usdcMax)` takes one argument: the only
+  `ROUTE_OVERHEAD`), each made from one internal function (`_countUse`, `_payRoute` with `sendRoute`, `_noteLine`); a
+  route share whose call failed waits (`routeHeld`, `heldRoute`) for `sendHeld`, and the events `LegFailed` and
+  `HeldSent` report both. `creditEntry` takes no route. `poolBuy(usdcMax)` takes one argument: the only
   swap left is the burn batch's. `BATCH_GAS` rose from 250,000 to 450,000: measured cold, a batch takes 401,656 through
   the v4 adapter and 327,547 through the stand-in pool, each with the transaction's 21,000, so 250,000 under-repaid the
   caller.
-- **Size.** `LeanSettlement` was 24,367 bytes of runtime, 209 under EIP-170; it is 16,918, with 7,658 to spare.
+- **Size.** `LeanSettlement` was 24,367 bytes of runtime, 209 under EIP-170; it is 16,961, with 7,615 to spare.
 
 ## In Domains
 
@@ -97,16 +107,15 @@ every old test is in the port notes, `route-coin-build-notes/stage-b-port-*.md`.
 
 | Suites | Before | After | Same name | Renamed | Added | Removed |
 |---|---|---|---|---|---|---|
-| `Settlement.t.sol`, `SettlementAttacks.t.sol`, `EntryLiveness.t.sol`, `DepositWithAuthorization.t.sol`, `test/regression/*` | 229 | 168 | 151 | 15 | 2 | 63 |
+| `Settlement.t.sol`, `SettlementAttacks.t.sol`, `EntryLiveness.t.sol`, `DepositWithAuthorization.t.sol`, `test/regression/*` | 229 | 169 | 149 | 17 | 3 | 63 |
 | `Listings.t.sol`, `ListingsInvariants.t.sol`, `Granted.t.sol` | 71 | 57 | 32 | 3, one split in two | 21 | 36 |
 | `Invariants.t.sol` (run on 18 and 6 decimals) | 14 | 15 | 6 | 3 | 6 | 5 |
 | `DomainWitnesses.t.sol`, `DomainsInvariants.t.sol`, `DomainPledge.t.sol` (new) | 12 | 42 | 10 | 2 | 30 | 0 |
-| `V4UnbPool.t.sol` | 25 | 26 | 24 | 0 | 2 | 1 |
-| `Pool.t.sol` | 9 | 9 | 9 | 0 | 0 | 0 |
-| `DeployLean.t.sol`, with `test/coins/DeployCoins.t.sol` folded in | 19 | 20 | 15 | 0 | 5 | 4 |
+| `V4UnbPool.t.sol` | 25 | 27 | 24 | 0 | 3 | 1 |
+| `Pool.t.sol` | 9 | 10 | 9 | 0 | 1 | 0 |
+| `DeployLean.t.sol`, with `test/coins/DeployCoins.t.sol` folded in | 19 | 17 | 12 | 0 | 5 | 7 |
 | `Claims.t.sol`, `ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` (new) | 0 | 23 | 0 | 0 | 23 | 0 |
 | 14 suites deleted with their contracts | 182 | 0 | 0 | 0 | 0 | 182 |
-| `test/coins/*` (19 suites) | unchanged | | | | | |
 
 **Removed, by reason.**
 
@@ -119,8 +128,11 @@ every old test is in the port notes, `route-coin-build-notes/stage-b-port-*.md`.
   (`bond.none`), and the serving share (`decide.one-part-to-stake`).
 - `V4UnbPool.t.sol`'s 1: the withheld half staked through the pool (`bond.none`), replaced by a claim's route share
   buying the coin through the pool.
-- `DeployLean.t.sol`'s 4: the leak verifier (`fraud.none`), and the standalone coin script's named PoolManager, its
-  input checks and its live-chain flags, which went with it.
+- `DeployLean.t.sol`'s 7: the leak verifier (`fraud.none`); the standalone coin script's 3, its input checks and
+  live-chain flags, which went with it; and the graduation step's 3 (the hook's salt, and a transaction caught and
+  refused after `CoinBounties`, where graduation came next), dropped with graduation.
+- The coin suites (`test/coins/*`) are the coin builder's: it removes the graduation suites on its own branch, so their
+  counts are in its report.
 - The 14 deleted suites (182 tests): `bond.none` and `coin.stake` 62 (`Bond` 15, `RoutePool` 18, `EarlyWeight` 11,
   `StakeRecord` 5, `VoidRecord` 7, `Withholding` 6); the old bounties, `coin.bounty-*`, 97 (`Bounties` 49,
   `BountiesAttacks` 15, `Breaks` 33); `fraud.none` 23 (`Leak` 11, `LeakGroth16` 4, `CourtAttacks` 3, `SelfConviction` 3,
@@ -134,7 +146,8 @@ deposit, and that a payer and its key are one controller. In Domains, the lock a
 the request and the 16-hash seed (`DomainPledge.t.sol`, 18). The deployment suite catches an unplanned transaction at
 the two new steps (after `Domains`, before Settlement), shows the open values have no default, and runs the whole set
 end to end through the real Settlement. The new claims suites run claims through the real coin set and against a
-hostile one. `V4UnbPool.t.sol` measures a cold burn batch for `BATCH_GAS` and runs Settlement on a local v4 pool.
+hostile one. `V4UnbPool.t.sol` measures a cold burn batch for `BATCH_GAS` and runs Settlement on a v4 pool; it does so
+only on a fork now, since its local suite went with graduation.
 
 Two Settlement witness tests were renamed after the port, when answer deposits moved to the lock (`a7a23804f`):
 `test_http_aWitnessAnswersFromItsPledgeAsItStoodAtTheRequest` and
@@ -143,26 +156,19 @@ Two Settlement witness tests were renamed after the port, when answer deposits m
 ## What a node or client must change
 
 - **The artifacts.** The node embeds `LeanSettlement`, `Domains`, `RouteCoins`, `CoinStakes`, `CoinFetch`,
-  `CoinBounties`, `CoinGraduation`, `CoinInitGuardHook`, `UNB`, `USDC`, `UnbPool` and `V4UnbPool`; `RouteStakes`,
-  `Bounties` and the leak verifiers are gone. `app/contracts/runtime.json` covers those less the test tokens, plus
+  `CoinBounties`, `UNB`, `USDC`, `UnbPool` and `V4UnbPool`; `RouteStakes`, `Bounties`, the leak verifiers and the
+  graduation contracts are gone. `app/contracts/runtime.json` covers those less the test tokens, plus
   `Listings`, `FailureCap`, `FixedDNSSEC` and `RouteCoin`.
 - **The ABIs.** Settlement's constructor and claim path (above); earnings are pulled from `CoinFetch.withdraw` and
-  `CoinStakes.claim`, not `withdrawVested`; a held route share is sent on with `sendHeld`. `Domains`' witness calls
+  `CoinStakes.claim`; a held route share is sent on with `sendHeld`. `Domains`' witness calls
   (`lock`, `enlist(pledge)`, `commit(id, commitment)`, `requestUnlock`, `withdrawUnlocked`, `weightAt`, the four-value
   `witnessOf`), and a draw from `seedBlock + 16`. `Listings.creditEntry` and the moved court functions.
-- **The deploy order.** `Domains` at n, `RouteCoins` n+1, `CoinStakes` n+2, `CoinFetch` n+3, `CoinBounties` n+4,
-  `CoinGraduation` n+5, `LeanSettlement` n+6. Every contract names the Settlement predicted at n+6, which checks that
-  each names it back (`NotWired`). The hook's salt is mined as `DeployCoins.mineHookSalt` mines it.
-- **The generated files.** After `FOUNDRY_PROFILE=v4 forge build && forge build`, regenerate
-  `unbrowse-node/app/contracts/*.json` with `python3 unbrowse-settlement/script/artifacts.py --build` and
-  `unbrowse-node/app/contracts/runtime.json` with `python3 unbrowse-settlement/script/runtime-manifest.py --build`. At
-  this commit both `--check`s fail for `LeanSettlement` (its code: `BATCH_GAS`) and `Domains` (its ABI and code: the
-  lock, the seed and the weights).
-- **CI.** The settlement job in `.github/workflows/ci.yml` must run `FOUNDRY_PROFILE=v4 forge build` before
-  `forge test`: the graduation, claims and deployment suites and both artifact scripts read the PoolManager from
-  `out/v4`.
-- **Gas.** The node sends `burnBatch` with `chain::BURN_BATCH_GAS` 400,000, below `BATCH_GAS` (450,000) and below a cold
-  batch through the v4 adapter (401,656); it should send at least `BATCH_GAS`. Its claim gas model
-  (`chain::CLAIM_GAS`, marked provisional) should take the measured figures: 275,691 a call, 62,569 a line and 278,740
-  an (entry, payer) pair, execution gas without the transaction's 21,000 or calldata; a one-line claim needs a limit of
-  about 2.38 million for the coin calls' floors.
+- **The deploy order.** `Domains` at n, `RouteCoins` n+1 (naming `CoinBounties` at n+4 and Settlement at n+5),
+  `CoinStakes` n+2, `CoinFetch` n+3, `CoinBounties` n+4, `LeanSettlement` n+5. Every contract names the Settlement
+  predicted at n+5, which checks that each names it back (`NotWired`). A fresh devnet deployer sends 8 transactions
+  before the set.
+- **The generated files.** After `forge build`, regenerate `unbrowse-node/app/contracts/*.json` with
+  `python3 unbrowse-settlement/script/artifacts.py --build` and `unbrowse-node/app/contracts/runtime.json` with
+  `python3 unbrowse-settlement/script/runtime-manifest.py --build`. Both `--build`s run `forge build` alone.
+- **CI.** The settlement job in `.github/workflows/ci.yml` needs no v4 build step for this package once the coin
+  builder's removal of graduation lands.
