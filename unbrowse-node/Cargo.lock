@@ -7682,6 +7682,7 @@ name = "unbrowse-learn"
 version = "0.1.0"
 dependencies = [
  "agent-browser-core",
+ "aho-corasick",
  "axum",
  "base64 0.22.1",
  "dirs",
