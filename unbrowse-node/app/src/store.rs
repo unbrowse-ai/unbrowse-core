@@ -104,6 +104,9 @@ pub fn scratch_home(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("scratch home");
     use_home(&dir);
+    // A scratch home keeps checkout holds on disk, sealed: every test with one seals with the same key, whichever
+    // runs first or alone.
+    crate::payhold::seal_for_tests();
     dir
 }
 
