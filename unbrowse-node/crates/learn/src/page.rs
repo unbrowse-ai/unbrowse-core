@@ -426,6 +426,21 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether a document runs code of its own while it is parsed: a `<script>` with code in it (not one that only names a
+/// file, and not a block of data such as JSON), or an attribute that is a handler (`onload=`). Such code can run before
+/// anything the document names is fetched, so nothing fetched after it is known to be the parser's.
+pub fn runs_code_as_parsed(document: &str) -> bool {
+    let doc = scraper::Html::parse_document(document);
+    let Ok(scripts) = scraper::Selector::parse("script") else { return true };
+    let code = doc.select(&scripts).any(|s| {
+        let kind = s.value().attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        let runs = kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript");
+        runs && s.value().attr("src").is_none() && !s.text().collect::<String>().trim().is_empty()
+    });
+    let Ok(all) = scraper::Selector::parse("*") else { return true };
+    code || doc.select(&all).any(|e| e.value().attrs().any(|(name, _)| name.len() > 2 && name.to_ascii_lowercase().starts_with("on")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

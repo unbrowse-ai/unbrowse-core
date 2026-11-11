@@ -388,14 +388,16 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // browser held it (a search term, a code, a token a sign-in handed the page). Read from the owner's own address,
     // never from anything the site answered, none of it leaves with a shared route: no default, and nowhere else.
     let withheld = fragment_only(&route.root);
-    // A value the page may have made from what the fragment held (two of its values joined, one wrapped) can't be found
-    // by its text: a constant the walk shows no source for but the page's own code isn't shared on such a route, and a
-    // route never read for them isn't either (`learn::page_made`).
-    if !withheld.is_empty() {
+    // A walked address with a fragment, of any shape: what the page's code made from it (a piece cut out, two joined,
+    // one wrapped) can't be found by its text, so a constant no source the page's code couldn't have shaped explains
+    // isn't shared, and a route never read for them isn't either (`learn::page_made`). Keyed on the fragment being
+    // there, never on what it parses as.
+    let fragment = url::Url::parse(&route.root).ok().and_then(|u| u.fragment().map(String::from)).filter(|f| !f.is_empty());
+    if fragment.is_some() {
         match &route.page_made {
-            None => return Err(refuse("its page's address carried values in its fragment, and the route was learned before what its page made from them was read: walk the page again")),
+            None => return Err(refuse("its page's address has a fragment, and the route was learned before what its page made from it was read: walk the page again")),
             Some(made) if !made.is_empty() => {
-                return Err(refuse(format!("{} sends a value the walk shows no source for but the page's own code, on a page whose address carried values in its fragment: what the fragment held never leaves this node", made[0])))
+                return Err(refuse(format!("{} sends a value nothing the site served before the page's code ran explains, on a page whose address has a fragment: what the fragment held never leaves this node", made[0])))
             }
             Some(_) => {}
         }
@@ -552,7 +554,10 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
     // names the fields it searches, `"story_text"`, gets back records keyed `story_text`), and nothing in them is sent.
     let text = String::from_utf8(canonical_json(&without_shapes(&recipe))).unwrap_or_default();
     let decoded = percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned();
-    if let Some((_, at)) = removed.iter().find(|(v, _)| v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str()))) {
+    // On a page whose address has a fragment, what was taken out may be what the fragment held, however short: it must
+    // be gone whole, whatever its length.
+    let gone_whole = |v: &str| fragment.is_some() && !v.is_empty() && (unbrowse_learn::trace::carries_whole(&text, v) || unbrowse_learn::trace::carries_whole(&decoded, v));
+    if let Some((_, at)) = removed.iter().find(|(v, _)| gone_whole(v) || (v.len() >= MIN_TRACEABLE && (text.contains(v.as_str()) || decoded.contains(v.as_str())))) {
         return Err(refuse(format!("the value at {at} is personal and still appears elsewhere in the route")));
     }
     // And a value the fragment carried appears nowhere at all, whatever its length: the body isn't listed rather than
@@ -562,6 +567,10 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
         m.remove("format");
     }
     let sent = String::from_utf8(canonical_json(&sent)).unwrap_or_default();
+    let whole = fragment.iter().flat_map(|f| [f.clone(), percent_encoding::percent_decode_str(f).decode_utf8_lossy().into_owned()]);
+    if whole.filter(|f| !f.trim_start_matches(['#', '/', '!', '?']).is_empty()).any(|f| unbrowse_learn::trace::carries_whole(&sent, f.trim_start_matches(['#', '/', '!', '?']))) {
+        return Err(refuse("the walked address's fragment still appears in the route: what the fragment held never leaves this node"));
+    }
     if let Some((name, _)) = withheld.iter().find(|(_, v)| unbrowse_learn::trace::carries_whole(&sent, v)) {
         return Err(refuse(format!("the value the walked address carried in its fragment for {name} still appears in the route: what the fragment held never leaves this node")));
     }
