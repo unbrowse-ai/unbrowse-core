@@ -819,7 +819,10 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, counts
         // for no bounty and is none of the payer's paid lines (R4.20, R4.33). The fee is read now, at the claim: a line
         // signed before a raise doesn't count (docs/MONEY.md §7, a known gap; raise fees with notice).
-        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor];
+        // A line its contributor's own party paid (`controllerOf`) moves money between one party's pockets: it is paid,
+        // but counts for nothing either: no check, no flag, no bounty use, no credit window (R6.38).
+        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor]
+            && controllerOf(v.payer) != controllerOf(contributor);
         // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
         // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap; it is
         // still noted (a failed line clears its payer's latest-passed flag).
@@ -848,11 +851,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         // the rounding dust, so the shares always sum to the price exactly (R4.2).
         uint256 route = amount * ROUTE_PCT / 100;
         o.burn += amount - site - route;
-        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18).
-        if (counts && !e.used && v.payer != contributor) {
-            e.used = true;
-            listings.creditPaid(line.entryId);
-        }
+        // Paid use by other identities, however it is claimed, opens its credit's window once it adds up to the sum
+        // `Listings` sets, not the contributor's own fee (R2.18).
+        if (counts && !e.used) e.used = listings.creditPaid(line.entryId, amount);
         o.counting[i] = counts;
         _owe(line.entryId, v.payer, route, counts ? amount : 0, o);
 

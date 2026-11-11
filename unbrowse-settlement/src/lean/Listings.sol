@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {LeanSettlement} from "./LeanSettlement.sol";
 import {ListingTerms} from "./ListingTerms.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
@@ -93,6 +94,17 @@ contract Listings {
     uint64 public constant CREDIT_FINAL_EPOCHS = 7;
 
     mapping(bytes32 => Place) private _place;
+
+    /// @notice Whole USDC of paid use, by payers other than the contributor's own party, that opens a content's window
+    ///         (R2.18). The contributor sets its own fee, so a fee is no bar to it: a copier that set a fee of one unit
+    ///         and paid it from a second wallet would start its own clock for nothing (Argus M21). This sum is the
+    ///         protocol's, and a copier paying it to itself through a wallet the chain can't link loses at least the
+    ///         burn's 5% of it, and the site's 30% unless it owns the site. A wallet the chain can't link still opens
+    ///         the window at that price: the original's node contests within `CREDIT_FINAL_EPOCHS` of it.
+    uint256 public constant CREDIT_OPEN_USDC = 5;
+
+    /// @notice Paid use counted towards opening a content's window, in USDC's units, until it opens.
+    mapping(bytes32 => uint256) public paidUse;
     /// @notice Signatures found valid for their wallet when pinned (`pin`), by `pinKey(wallet, digest, sig)`: a smart
     ///         account's listing stays its own when it later rotates its key or changes its ERC-1271 logic.
     mapping(bytes32 => bool) public pinned;
@@ -144,15 +156,23 @@ contract Listings {
         _offer(shown, true);
     }
 
-    /// @notice Only Settlement, at the first claim of a line that uses entry `id`: passed, paying at least its
-    ///         contributor's fee and more than nothing, and paid by another payer than the contributor (a counting line,
-    ///         R4.33). A line of nothing, or one a copier pays itself, costs it nothing and starts no
-    ///         clock (external security review round 3, 2026-11-04). Opens the content's window, if nothing has. The fee
-    ///         is the one at the claim, so a line signed before a raise credits nothing (docs/MONEY.md §7, a known gap).
-    function creditPaid(bytes32 id) external {
+    /// @notice Only Settlement, at a claim of a counting line that uses entry `id` (R4.33): passed, paying at least its
+    ///         contributor's fee and more than nothing, and paid by a payer not of the contributor's party
+    ///         (`LeanSettlement.controllerOf`). A line of nothing, or one a contributor pays itself, starts no clock
+    ///         (external security review round 3, 2026-11-04). Such lines add up their `amount`, and the content's window
+    ///         opens, if nothing has opened it, once they reach `CREDIT_OPEN_USDC` whole USDC: a sum the copier doesn't
+    ///         set. Returns whether it is open now, so Settlement stops asking. The fee is the one at the claim, so a
+    ///         line signed before a raise counts nothing (docs/MONEY.md §7, a known gap).
+    function creditPaid(bytes32 id, uint256 amount) external returns (bool) {
         if (msg.sender != address(settlement)) revert NotCredited();
         Place storage p = _place[id];
-        if (p.since == 0) p.since = settlement.epoch() + 1;
+        if (p.since == 0) {
+            uint256 paid = paidUse[id] + amount;
+            paidUse[id] = paid;
+            if (paid < CREDIT_OPEN_USDC * 10 ** IERC20Metadata(address(settlement.usdc())).decimals()) return false;
+            p.since = settlement.epoch() + 1;
+        }
+        return true;
     }
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
