@@ -768,6 +768,28 @@ Found while measuring.
   named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
   (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
 
+- **A wallet the chain can't link to an entry's contributor is another identity** (accepted; external audit
+  a0ed3f4c, NEW items and N11). The contracts tell one party from another only by the agent keys that signed for a
+  payer (`LeanSettlement.controllerOf`). So:
+  - A contributor that pays its own entry through such a wallet has those lines counted as the route's paid use
+    (R6.38): it fades the early weight of earned stake staked on the route later, and stakes the contributor's
+    withheld half early. It costs the line's platform, site and burn shares and the holders' part, each time. Paid by
+    the contributor itself or a key linked to it, a line adds no paid use (`RouteStakes.line`,
+    `test_a_self_paid_line_adds_no_paid_use_and_stakes_at_par`).
+  - A bounty posted from such a wallet and won by the builder stakes the builder's part at par, never early
+    (`LeanSettlement.bounty`, `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`): a self-dealt bounty
+    buys no weight above its UNB, and costs the burn and platform shares.
+  - A break report on an entry that really is broken can be voided by its contributor through such a wallet: the void
+    needs a passed counting line on the entry that was claimed (a paid call), and burns of the voider's own UNB as much
+    as it burns of the reporter's risk (`Breaks.voidBreak`, `VOID_MATCH_BPS`). A report holds 1% of the reporter's
+    exit stake from filing, so holding an entry's one report slot with a false report costs that if anyone voids it.
+- **On public evidence the first commitment takes the reporter's share.** Two conflicting signed listings may be seen
+  by anyone who receives them. Whoever commits to them first (`FraudCourt.commit`) takes the reporter's 25% when it
+  reveals; a copy of a reveal, or a commitment made after the case opened, takes nothing
+  (`test_fraud_theFirstValidCommitmentWinsTheShare`, `test_fraud_a_commitment_made_after_the_case_opened_takes_no_share`).
+  A fraudster that commits to its own evidence before publishing it still loses its whole bond and gets the 25%
+  back as reporter: it loses 75%, and its backers lose at most that much in all (`BACKING_CAP_BPS`).
+
 ---
 
 ## 8. How the numbers were measured
