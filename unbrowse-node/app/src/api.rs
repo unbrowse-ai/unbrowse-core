@@ -657,16 +657,17 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let r = (p.run)(node, a, args.clone()).await;
-    // What the node holds as a site's session is never said to an agent, whatever the answer is made of: a page, a
-    // script's result, a walk's calls, a route's answer, an error (`session_held`). Read now, and the answer not given
-    // when it can't be read.
-    let mut r = unsaid_session(r).await;
-    // What the node asks the agent about bounties, beside a passed call's answer (spec ch. 8).
+    let mut r = (p.run)(node, a, args.clone()).await;
+    // What the node asks the agent about bounties, beside a passed call's answer (spec ch. 8). Added before the mask
+    // below: an ask names a site and an entry as a listing wrote them, so it crosses the mask like the rest.
     if let Ok(v) = &mut r {
         let me = node.key().ok().and_then(|k| chain::owner_address(k).ok());
         crate::autobounty::attach(p.tool, &args, a.index, me, v);
     }
+    // What the node holds as a site's session is never said to an agent, whatever the answer is made of: a page, a
+    // script's result, a walk's calls, a route's answer, an error (`session_held`). Read now, and the answer not given
+    // when it can't be read. Nothing touches the answer after this.
+    let r = unsaid_session(r).await;
     if let Some(t) = telemetry::tool(counted_as) {
         telemetry::tool_call(t, started.elapsed(), &r);
     }
