@@ -270,7 +270,10 @@ owner's own account.
   A line that ends a cookie ends it everywhere the node keeps cookies: by `Max-Age`, or by an `Expires` already past,
   read as a browser reads the date (RFC 6265 §5.1.1, `http::cookie_date`), Max-Age winning where a line has both. And
   when the walk's browser is asked what it holds, its answer is the judge: a cookie the walk saw set that the browser
-  no longer holds leaves the jar, even when it holds nothing for the host.
+  no longer holds leaves the jar, even when it holds nothing for the host. Only a well-formed answer is a judgment
+  (`mint::browser_cookie_list`): a query that failed, timed out or answered in another shape is asked again, up to
+  three times, and a walk that still has no answer fails plainly; a heal then changes none of the jar's cookies. No
+  cookie is ever kept on the capture's word alone.
 
 ### References
 
