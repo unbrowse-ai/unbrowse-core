@@ -326,6 +326,10 @@ contract RouteStakes {
         // The leaker's entries on a route a leak proof took down are paid nothing, so the whole claim fails and the
         // payer is charged nothing (R6.36).
         if (takenDown[takedownKey(contributor, route)]) revert TakenDown();
+        // A line its contributor paid, itself or through a key the chain links to it, moves money between one party's
+        // pockets: it is no paid use of the route (R6.38). Counted, it would fade the early weight of the route's other
+        // builders, and buy the payer's own withheld half the early weight, for the platform and burn shares.
+        if (used != 0 && settlement.controllerOf(payer) == settlement.controllerOf(contributor)) used = 0;
         took = _book.line(route, p, contributor, payer, entry, used, epoch());
         if (took != 0) emit Pooled(route, took);
         _setSource(route, contributor, used);
