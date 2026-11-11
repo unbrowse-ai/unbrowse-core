@@ -61,6 +61,7 @@ never to broken.
 
 **Built.**
 
+- **Route coins are built.** The contracts are in [`unbrowse-settlement/src/coins/`](../../unbrowse-settlement/src/coins/README.md) (the coin, its curve, staking, the fetch path and bounties), Settlement pays the 65 / 30 / 5 split and calls them on every claimed line, and the node trades, stakes, claims and ranks through them (`unbrowse-node/app/src/chain/coins.rs`, `rank/coin.rs`). The earlier economy (entry bond, route pool, fraud court, HTTP domain witnesses) is removed. Nothing is deployed yet: Arc mainnet has no deployment, and the earlier Arc testnet contracts are no longer supported.
 - The body: `recipe::of_route` compiles a route into `unbrowse.recipe/1` (or `/2` when it has optional inputs or a next page), refusing rather than scrubbing a route that
   would carry anything of the session; `recipe::check` runs on both sides; `recipe::content_id` is `sha256:` over
   canonical JSON. [SHARING.md §1](../SHARING.md#1-routes-as-recipes).
@@ -77,14 +78,6 @@ never to broken.
 
 **Differs from the design.**
 
-- **Listing writes to the chain.** The spec makes listing free and off chain: nothing written, nothing locked (R2.15).
-  The code writes an entry on Settlement (`listEntry`, with its domain and description) as well as a root, about 0.004
-  USDC of gas a route, paid by the node ([MONEY.md §2](../MONEY.md#2-every-action-that-needs-funds)).
-  Listing itself locks nothing, but the contracts still run the earlier economy: a wallet that lists owes an entry
-  bond in UNB, filled by withholding half of each of its claims (`Bond.sol` `WITHHOLD_BPS`, `LeanSettlement.sol`
-  `_withhold`). No coin is launched for an entry: route coins are specified and modelled
-  ([`unbrowse-settlement/spec/coins/`](../../unbrowse-settlement/spec/coins/README.md)), not built. See
-  [Payments and UNB](payments-and-unb.md#in-the-code-today).
 - **An entry is one contributor's route, not a route identity.** The spec names a route by `H(d ∥ m ∥ u ∥ σ)`, so
   every contributor's entry for the same endpoint competes under one id (R2.3). The code's entry id is
   `keccak256("unbrowse/entry/" ‖ route id)` (`chain::entry_id`), and a route id is the node's own (from its walk). So
