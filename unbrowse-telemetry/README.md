@@ -82,7 +82,11 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   its title and the rest in a fixed template where every value sits in a code block (no markdown, link or mention
   renders). Later reports bump its count and add a "seen again" comment, at most once a day, that holds only the
   count: nothing a sender wrote. A problem whose issue was closed opens a new issue that names the old one. If D1 loses
-  a new issue's number, the next day's report finds it by its fingerprint (GitHub's search) before opening another.
+  a new issue's number, the next day's report finds it (GitHub's search) before opening another: only an issue the
+  relay opened counts, one carrying its label and its mark (an HMAC of the fingerprint under the relay's own token,
+  which nobody else can make), and of those the first. The fingerprint is public and anyone can open an issue here, so
+  an issue someone else opened with the fingerprint in it, or a copy of the relay's, is never taken for the problem's.
+  Rotating `GITHUB_TOKEN` changes the mark: an issue whose number D1 lost before a rotation is opened once more.
 - **Limits.** 20 reports and 5 new issues a signer a day, 30 new issues and 100 comments a day from everyone, so a
   flood can't bury the repository and one node can't spend the day. A report key costs nothing to make, so the daily
   caps still hold for everyone, and the edge rate limit below slows one address. D1 keeps today's counts under
@@ -90,6 +94,13 @@ site's own name (`*.atlassian.net`, `[internal]`, `[ip]`), and a route's or page
   The install id limits nothing.
 - **Source.** A report that says `source: "node"` is labelled as unverified in its issue: the relay can't tell a node
   from anyone else.
+- **What the signature proves, and what it doesn't.** A signature proves that one key sent a report, so limits hold
+  per key; it does not prove the sender runs a real node, since a key costs nothing and nodes are anonymous by design
+  (a report names no one). So anyone can file a report, as anyone can open an issue in the public repository, and the
+  first report of a problem writes its issue's words. The issue says so ("the words below are the first report's own,
+  unverified"), later reports of the problem only add to its count and never its text, and the daily caps bound how
+  many issues anyone can open. What no sender can do is make the relay adopt, comment on or count toward an issue the
+  relay didn't open.
 - **What D1 keeps** (`report_issues`, `report_limits` in [schema.sql](schema.sql)): each fingerprint's issue, kind,
   count and days, and today's counts. Never a report's text, which lives only in the public issue; never the install
   id itself, a report key, the caller's IP address or another header.

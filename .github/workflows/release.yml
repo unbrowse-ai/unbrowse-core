@@ -283,13 +283,16 @@ jobs:
           if-no-files-found: error
 
   # Each machine's package and the manifest of their hashes. No secret: what runs here (setup-node, the packing
-  # scripts) never shares a runner with a signing key.
+  # scripts) never shares a runner with a signing key. It also records the hash of every program archive and browser
+  # program the GitHub release will publish, as a job output: this job runs nothing from a package registry, and it runs
+  # before `sdks` installs and runs third-party build code, which could otherwise replace those artifacts unseen.
   platforms:
     permissions:
       contents: read
     name: Machine packages
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
+      programs: ${{ steps.programs.outputs.programs }}
     needs: [version, programs, mac-sign]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -305,6 +308,14 @@ jobs:
           pattern: programs-*
           path: programs
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: browser-*
+          path: browser
+          merge-multiple: true
+      - name: Record the program archives and browser programs the release publishes
+        id: programs
+        run: python3 -I .github/scripts/artifact-hashes.py record-files programs browser --key programs --github-output "$GITHUB_OUTPUT"
       - name: Pack each machine's programs
         run: |
           sh .github/scripts/pack-platforms.sh "$VERSION" programs dist
@@ -372,6 +383,7 @@ jobs:
     name: unbrowse packages
     outputs:
       hashes: ${{ steps.hashes.outputs.hashes }}
+      files: ${{ steps.hashes.outputs.files }}
     needs: [version, platforms, sign-manifest]
     if: needs.version.outputs.version != ''
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -405,7 +417,9 @@ jobs:
         run: sh .github/scripts/pack-sdks.sh "$VERSION" dist
       - name: Record built package hashes
         id: hashes
-        run: python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
+        run: |
+          python3 -I .github/scripts/artifact-hashes.py record dist --github-output "$GITHUB_OUTPUT"
+          python3 -I .github/scripts/artifact-hashes.py record-files dist --key files --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdks
@@ -566,6 +580,8 @@ jobs:
       contents: read
     name: Package signed update metadata
     needs: [version, sign-updates, cosign-updates, sdks]
+    outputs:
+      updates: ${{ steps.updates.outputs.updates }}
     if: always() && needs.version.outputs.version != '' && needs.version.outputs.channel != 'staging' && needs.sdks.result == 'success' && needs.sign-updates.result == 'success' && (needs.cosign-updates.result == 'success' || needs.cosign-updates.result == 'skipped')
     runs-on: ubuntu-24.04
     steps:
@@ -593,6 +609,9 @@ jobs:
           mkdir -p updates
           cd "$RUNNER_TEMP/updates"
           "$GITHUB_WORKSPACE/.github/tools/npm/node_modules/.bin/npm" pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/updates" >/dev/null
+      - name: Record the metadata package's hash
+        id: updates
+        run: python3 -I .github/scripts/artifact-hashes.py record-files updates --key updates --github-output "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: updates
@@ -642,10 +661,15 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           HASHES: ${{ needs.sdks.outputs.hashes }}
           PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
+          FILES: ${{ needs.sdks.outputs.files }}
+          PROGRAMS: ${{ needs.platforms.outputs.programs }}
         run: |
           python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
           python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
           node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
+          # Every file the release publishes (disk images, archives, browser programs, the sdist, the manifest) is
+          # exactly one the job that made it recorded, byte for byte.
+          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES" --expected "$PROGRAMS"
       - name: Include the signed package inventory in the release
         run: cp release-artifacts/release-artifacts.json dist/release-artifacts.json
       - name: Tag and publish
@@ -760,12 +784,17 @@ jobs:
       - name: Verify every published package against the build output
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          CHANNEL: ${{ needs.version.outputs.channel }}
           HASHES: ${{ needs.sdks.outputs.hashes }}
           PLATFORM_HASHES: ${{ needs.platforms.outputs.hashes }}
+          FILES: ${{ needs.sdks.outputs.files }}
+          UPDATES: ${{ needs.pack-updates.outputs.updates }}
         run: |
           python3 -I .github/scripts/artifact-hashes.py verify-subset dist --expected "$PLATFORM_HASHES"
           python3 -I .github/scripts/artifact-hashes.py verify dist --expected "$HASHES"
           node .github/scripts/verify-artifact-manifest.mjs dist "$VERSION" "$HASHES" unbrowse-node/app/src/update.rs release-artifacts/release-artifacts.json
+          python3 -I .github/scripts/artifact-hashes.py verify-files dist --expected "$FILES"
+          [ "$CHANNEL" = staging ] || python3 -I .github/scripts/artifact-hashes.py verify-files updates --expected "$UPDATES"
       # No registry-url: with one, setup-node writes an .npmrc whose token is a placeholder, and when npm's OIDC exchange
       # fails npm publishes with that placeholder and npm answers 404, which hides why. Without it npm says it couldn't
       # authenticate.
