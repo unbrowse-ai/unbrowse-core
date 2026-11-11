@@ -391,6 +391,11 @@ pub struct Route {
     /// read, one a heal rebuilt): such a route is listed only as one whose walk had a fragment is (`page_made`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub walk_without_fragment: bool,
+    /// The inputs whose walked value the owner's own session gave the page (typed, selected, or chosen by a click), by
+    /// name. This node's own record: a shared route carries none of those values, not even as an optional input's
+    /// default (`recipe::compile_with`), whatever the site said back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
     pub graph: Graph,
 }
 
@@ -627,6 +632,7 @@ impl Route {
             heard: Heard::default(),
             page_made: None,
             walk_without_fragment: false,
+            given: Vec::new(),
             graph,
         })
     }

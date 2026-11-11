@@ -931,6 +931,8 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // A walk only loads the page: every call in it the page sent by itself.
     let history = history_of(&guard, walk, &w.url);
     let mut route = route_of(&trace, index, what, &w.url, true, &w.probes, &history, w.addresses.as_deref())?;
+    // The values the owner named for the walk are theirs: a shared route carries none of them.
+    route.given = extra.iter().map(|(name, _)| name.trim().to_string()).filter(|n| !n.is_empty()).collect();
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
     mint_walked_cookies(&mut route, &trace);
@@ -4089,6 +4091,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         heard: Default::default(),
         page_made: None,
         walk_without_fragment: false,
+        given: Vec::new(),
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -4356,6 +4359,8 @@ fn learn_from_session(
     // A browsing session's capture says what was asked, not every address its page was at: it is read as a walk that
     // may have been at an address with a fragment.
     let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, false, &session.probes, &[], None)?;
+    // What the owner's session gave the page (typed, selected, or chosen by a click): a shared route carries none of it.
+    route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
     if goal.is_none_or(|g| g.trim().is_empty()) {
         route.what = name_of(target, route.write);
     }

@@ -798,6 +798,7 @@ class KeptRoute(_KeptRouteRequired, total=False):
     share: bool
     page_made: Optional[List[str]]
     walk_without_fragment: bool
+    given: List[str]
 
 
 class KeptRouteInput(TypedDict):

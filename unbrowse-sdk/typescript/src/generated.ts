@@ -412,6 +412,7 @@ export type KeptRoute = {
   share?: boolean;
   page_made?: string[] | null;
   walk_without_fragment?: boolean;
+  given?: string[];
   graph: Record<string, unknown>;
 };
 export type KeptRouteInput = { name: string; secret: boolean; default: string | null };
