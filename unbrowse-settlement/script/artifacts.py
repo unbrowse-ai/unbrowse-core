@@ -30,6 +30,9 @@ ARTIFACTS = {
     "CoinFetch": ("CoinFetch.sol", "CoinFetch"),
     "CoinBounties": ("CoinBounties.sol", "CoinBounties"),
     "CoinGraduation": ("CoinGraduation.sol", "CoinGraduation"),
+    # Not deployed on its own (CoinGraduation's constructor makes it), but its creation code is what the hook's CREATE2
+    # salt is mined against, as script/DeployCoins.s.sol `mineHookSalt` does.
+    "CoinInitGuardHook": ("CoinInitGuardHook.sol", "CoinInitGuardHook"),
     "UNB": ("UNB.sol", "UNB"),
     "USDC": ("USDC.sol", "USDC"),
     "UnbPool": ("Pool.sol", "UnbPool"),
