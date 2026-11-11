@@ -66,7 +66,7 @@ own passkeys page; the site accepts it until then. A credential is sealed in `pa
 key derived from the root key and bound to its entry (`crates/core/src/sealed.rs`); it is never written in the
 clear, logged, shown to an agent or sent to a peer. It goes only to the virtual authenticator the node attaches to
 the browser's pages, and Chrome signs only for a page on the passkey's own site. A credential a site makes when no
-enrolment is waiting (no owner sign-in in the last ten minutes, no `passkey enrol`) is refused. Every sign-in with one is an
+enrolment is waiting (no owner sign-in in the last ten minutes, no `passkey enrol`) is refused. An owner sign-in is a hand-over (`ask_owner`) the owner ends with Done after typing a password or a code there by hand; a hand-over where they only clicked or solved a check arms nothing (`browse::owner_signed_in_since`). Every sign-in with one is an
 activity line. No agent script runs on a site the vault holds a passkey for, or while the owner enrols one
 (`passkey::holds_scripts`): a script in the page could have the authenticator, which needs no one present, sign a
 challenge of its own and carry the assertion off the node. A passkey is used only when the site's own page asks for

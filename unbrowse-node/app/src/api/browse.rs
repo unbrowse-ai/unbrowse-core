@@ -481,6 +481,9 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         Some(note) => format!("{why}. {note} Done says the checkout is finished and gives the site back to the agent; Can't do it keeps it held until you dismiss it."),
         None => why,
     };
+    // What the owner had typed by hand on the site before the hand-over: a passkey is kept after it only if they typed
+    // a secret during it, their own sign-in.
+    let typed_before = crate::browse::owner_secrets_typed(&on);
     let answer = crate::hands::ask_alone(&on, Some(&tab), &why, &a.name, wait, |ask| {
         events.tell("hands", &json!({ "kind": "ask", "site": ask.site, "ask": ask }));
         events.emit("activity", ());
@@ -493,8 +496,11 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
     // This is the one place an enrolment arms itself, because it is the one sign-in that is the owner's own act. A
     // vault login an *agent* filled arms nothing (`passkey::signed_in`): a passkey signs in as the owner with no
     // password and no second factor, so an agent that could make one would hold a credential stronger than its key.
+    // And a Done is a sign-in only when the owner typed a secret during the hand-over (a password, a code): an agent
+    // can ask the owner for anything (a click, a check to solve), and the page it gets back must not keep the next
+    // passkey the agent has the site make.
     if answer == crate::hands::Answer::Done {
-        if let Ok(keys) = node.key() {
+        if let (true, Ok(keys)) = (crate::browse::owner_signed_in_since(&on, typed_before), node.key()) {
             crate::passkey::signed_in(crate::passkey::SignIn::Owner, &on, keys);
         }
         // The owner's own "done" on a held checkout's hand-off says it is finished: the one release besides their

@@ -1010,6 +1010,22 @@ pub(crate) fn secrets_of(site: &str) -> Vec<(String, String)> {
     out
 }
 
+/// How many secrets the owner has typed by hand on each site this run ([`owner_typed`]): a hand-over in which the
+/// count grew was one where the owner signed in or answered a code themselves (`owner_signed_in_since`).
+static OWNER_SECRETS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// How many secrets the owner has typed by hand on `site` this run, for [`owner_signed_in_since`].
+pub fn owner_secrets_typed(site: &str) -> u64 {
+    OWNER_SECRETS.locked().iter().find(|(s, _)| s == site).map_or(0, |(_, n)| *n)
+}
+
+/// Whether the owner typed a secret by hand on `site` since [`owner_secrets_typed`] read `before`: their own sign-in
+/// (a password, a code) on the page they were handed. A hand-over where they only clicked, solved a check or looked
+/// is not one, and neither is a page an agent filled from the vault.
+pub fn owner_signed_in_since(site: &str, before: u64) -> bool {
+    owner_secrets_typed(site) > before
+}
+
 /// Something the owner typed by hand into a secret field of `site`'s page (`hands`): said as `[typed by the owner]`
 /// in everything the browser returns to an agent, and no agent script runs on that page while it may hold it.
 pub fn owner_typed(site: &str, secret: &str, page: &str) {
@@ -1020,6 +1036,13 @@ pub fn owner_typed(site: &str, secret: &str, page: &str) {
     // A password the node filled from the vault keeps its login's name.
     if filled.iter().any(|(s, p, name, _)| s == site && p == secret && name.starts_with("vault:")) {
         return;
+    }
+    {
+        let mut typed = OWNER_SECRETS.locked();
+        match typed.iter_mut().find(|(s, _)| s == site) {
+            Some((_, n)) => *n += 1,
+            None => typed.push((site.to_string(), 1)),
+        }
     }
     filled.retain(|(s, p, ..)| !(s == site && p == secret));
     filled.push((site.to_string(), secret.to_string(), crate::hands::BY_OWNER.to_string(), page.to_string()));
@@ -3877,6 +3900,24 @@ mod tests {
         assert_eq!(unscripted_for_a_card(site, "1:pay"), Err(SCRIPTED_FOR_A_CARD.to_string()));
         assert!(unscripted_for_a_card(site, "1:other").is_ok(), "another tab, no script in it");
         SCRIPTED.locked().retain(|(s, _)| s != site);
+    }
+
+    /// Only the owner's own typing of a secret counts as their sign-in: a vault password the node filled, typed back,
+    /// or nothing typed at all, is not.
+    #[test]
+    fn only_a_secret_the_owner_typed_counts_as_their_sign_in() {
+        let site = "handsign.example";
+        let before = owner_secrets_typed(site);
+        assert!(!owner_signed_in_since(site, before), "nothing typed");
+        FILLED.locked().push((site.into(), "Vault-Pass-31".into(), "vault:handsign.example:me".into(), "https://handsign.example/login".into()));
+        owner_typed(site, "Vault-Pass-31", "https://handsign.example/login");
+        assert!(!owner_signed_in_since(site, before), "the vault's own password, filled by the node");
+        owner_typed(site, "", "https://handsign.example/login");
+        assert!(!owner_signed_in_since(site, before), "nothing");
+        owner_typed(site, "Owner-Pass-88", "https://handsign.example/login");
+        assert!(owner_signed_in_since(site, before), "the owner's own password");
+        assert!(!owner_signed_in_since("elsewhere.example", owner_secrets_typed("elsewhere.example")), "another site");
+        FILLED.locked().retain(|(s, ..)| s != site);
     }
 
     /// No vault secret goes into a tab an agent's script ran in since it opened: the script could have left a listener
