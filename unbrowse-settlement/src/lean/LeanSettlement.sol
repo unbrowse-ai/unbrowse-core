@@ -176,10 +176,12 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice The margin m over the gas a `burnBatch` caller is repaid (R4.6, `fees.batch_margin`, 10%): W = g·(1 + m).
     ///         It is the one repayment of gas left; there is no relayer (spec §79).
     uint256 private constant BATCH_MARGIN_BPS = 1000;
-    /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the
-    ///         stand-in pool, the transaction's own 21,000 included. Fixed, so a caller can't raise it by spending more;
+    /// @notice The gas a `burnBatch` is repaid for, whatever it used: a little over what one takes through the v4
+    ///         adapter (`V4UnbPool`) with every account cold, the transaction's own 21,000 included (measured 401,656;
+    ///         327,547 through the stand-in pool; `test_aBurnBatchsGasThroughThePool`,
+    ///         `test_burnBatchRepaysItsCallerGasPlusTheMargin`). Fixed, so a caller can't raise it by spending more;
     ///         priced at the base fee, which a caller can't set either (R1.7).
-    uint256 private constant BATCH_GAS = 250_000;
+    uint256 private constant BATCH_GAS = 450_000;
 
     /// @notice The gas `CoinBounties.onCountingLine` gets for one entry and payer: about twice its most on cold storage.
     uint256 public constant COUNT_GAS = 300_000;
