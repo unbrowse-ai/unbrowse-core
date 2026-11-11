@@ -362,6 +362,142 @@ fn owners_route(id: &str, port: u16, private: &str, steps: Value) -> store::Rout
     r
 }
 
+/// A primitive that answers with what `args` says a page, a script or a walk gave back (`answer`), or fails with it
+/// (`fail`): every primitive's answer crosses `run_primitive`, so this stands for any of them.
+fn saying_primitive() -> &'static Primitive {
+    Box::leak(Box::new(Primitive {
+        tool: "unbrowse_test_says",
+        method: "POST",
+        path: "/v1/test/says",
+        renamed: &[],
+        description: "",
+        schema: || json!({ "type": "object" }),
+        returns: || json!({}),
+        sdk: &[],
+        cli: "",
+        run: |_, _, args| {
+            Box::pin(async move {
+                match args.get("fail").and_then(Value::as_str) {
+                    Some(e) => Err((StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+                    None => Ok(args["answer"].clone()),
+                }
+            })
+        },
+    }))
+}
+
+/// What an agent hears from `run_primitive` when a page, a script or a walk gave back `answer` (or failed with it).
+fn heard_by_an_agent(rt: &tokio::runtime::Runtime, node: &Arc<Node>, agent: &Agent, answer: Value) -> String {
+    let args = match &answer {
+        Value::Object(m) if m.contains_key("fail") => answer.clone(),
+        _ => json!({ "answer": answer }),
+    };
+    match rt.block_on(run_primitive(saying_primitive(), node, agent, args, "unbrowse_test_says")) {
+        Ok(v) => v.to_string(),
+        Err((_, e)) => e,
+    }
+}
+
+/// What the node holds as the site's session in its jar (a cookie, a header token) never reaches an agent: not as a
+/// script's answer to `document.cookie`, not where a page prints it, not percent-encoded in an address or as base64,
+/// not in an error. What the agent reads is `{session}` there; the rest of the answer stands.
+#[test]
+fn an_eval_of_document_cookie_never_hands_an_agent_the_session() {
+    let home = store::scratch_home("session-eval");
+    let (rt, node, agent) = agent_node(&home);
+    let (sid, token) = ("Zq9xSessionCookie4471", "eyJhbGciOiJIUzI1NiJ9.c2Vzc2lvbg.sig42");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    store::write_json(&store::jar_path("shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), sid.to_string()), ("authorization".to_string(), format!("Bearer {token}"))])).unwrap();
+    store::write_json(&store::jar_path("api.shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("tok".to_string(), token.to_string())])).unwrap();
+    use base64::Engine;
+    for (what, answer) in [
+        ("eval document.cookie", json!(format!("sid={sid}; theme=dark"))),
+        ("a page that prints it", json!({ "text": format!("Signed in. Debug: session {sid}, token {token}") })),
+        ("an address", json!({ "url": format!("https://shop.example/r?s={}", percent_encoding::utf8_percent_encode(sid, percent_encoding::NON_ALPHANUMERIC)) })),
+        ("base64", json!(base64::engine::general_purpose::STANDARD.encode(format!("sid={sid}")))),
+        ("an error", json!({ "fail": format!("the page answered 401 for token {token}") })),
+    ] {
+        let heard = heard_by_an_agent(&rt, &node, &agent, answer);
+        assert!(!heard.contains(sid) && !heard.contains(token) && !heard.contains("Zq9x"), "{what}: {heard}");
+        assert!(heard.contains("{session}"), "{what}: {heard}");
+    }
+    assert!(heard_by_an_agent(&rt, &node, &agent, json!("theme=dark")).contains("theme=dark"), "what isn't the session stands");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A walk's capture holds the cookies the walk's browser sent: a page that reflects one into the address of a call it
+/// makes puts it in the list of calls the walk answers with (`unbrowse_walk`'s candidates), and that list says
+/// `{session}` there, even after the walk's browser has gone and its jar holds nothing.
+#[test]
+fn a_candidate_path_never_carries_the_session_to_an_agent() {
+    let home = store::scratch_home("session-walk");
+    let (rt, node, agent) = agent_node(&home);
+    let sid = "HttpOnlyWalkSession9931";
+    let ex = |url: &str, cookie: Option<&str>, set: Option<&str>| unbrowse_learn::trace::Exchange {
+        method: "GET".into(),
+        url: url.parse().unwrap(),
+        request_headers: cookie.map(|c| vec![("Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        request_body: None,
+        status: 200,
+        response_headers: set.map(|c| vec![("Set-Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        response_body: Some("{}".into()),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    };
+    let trace = unbrowse_learn::Trace {
+        exchanges: vec![ex("https://shop.example/", None, Some(&format!("sid={sid}; Path=/; HttpOnly"))), ex(&format!("https://shop.example/api/echo?s={sid}"), Some(&format!("sid={sid}; lang=en")), None)],
+        inputs: Vec::new(),
+    };
+    crate::session_held::note_trace(&trace);
+    let candidates = json!({ "walk": "w1", "candidates": [{ "index": 1, "method": "GET", "host": "shop.example", "path": format!("/api/echo?s={sid}") }] });
+    let heard = heard_by_an_agent(&rt, &node, &agent, candidates);
+    assert!(!heard.contains(sid) && heard.contains("/api/echo?s={session}"), "{heard}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The site's session, read from the browser's own cookie store as the answer is made, never reaches an agent through
+/// the node's browser: not as a script's answer to `document.cookie` (the cookie the page's script may read), and not
+/// where the server reflects the cookies it was sent into the page, the HttpOnly one included. Driven against the
+/// node's real browser program and a public echo service (the node's browser never reaches this machine, its own
+/// addresses included): `UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app a_signed_in_page_never_hands
+/// -- --ignored`.
+#[test]
+#[ignore = "drives the node's browser and needs the network: UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app a_signed_in_page_never_hands -- --ignored"]
+fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
+    // A short home: a browser's socket path has a length limit the temp folder's own path would pass.
+    let _ = store::scratch_home("session-browse-live");
+    let home = std::path::PathBuf::from(format!("/tmp/ub{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::use_home(&home);
+    let (rt, node, agent) = agent_node(&home);
+    let (sid, pref) = (format!("HttpOnlyLiveSession{}x", store::now()), format!("ScriptReadableSession{}y", store::now()));
+    let browse = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap();
+    let say = |steps: &[&str]| {
+        let args = json!({ "do": steps, "session": "live" });
+        match rt.block_on(run_primitive(browse, &node, &agent, args, "unbrowse_browse")) {
+            Ok(v) => v.to_string(),
+            Err((_, e)) => e,
+        }
+    };
+    // The site sets one HttpOnly cookie and one its page's script may read, and then says back every cookie it is sent.
+    let set = say(&["open", &format!("https://httpbin.org/response-headers?Set-Cookie=sid%3D{sid}%3B%20Path%3D%2F%3B%20HttpOnly")]);
+    assert!(!set.contains("rror"), "{set}");
+    let reflected = say(&["open", &format!("https://httpbin.org/cookies/set?pref={pref}")]);
+    assert!(!reflected.contains(&sid) && !reflected.contains(&pref), "the page that opened: {reflected}");
+    let eval = say(&["eval", "document.cookie"]);
+    assert!(eval.contains("pref=") && !eval.contains(&pref) && eval.contains("{session}"), "eval document.cookie: {eval}");
+    let page = say(&["get", "text", "body"]);
+    assert!(page.contains("cookies") && !page.contains(&sid) && !page.contains(&pref) && page.contains("{session}"), "the reflected page: {page}");
+    let snapshot = say(&["snapshot"]);
+    assert!(!snapshot.contains(&sid) && !snapshot.contains(&pref), "the snapshot: {snapshot}");
+    let html = say(&["eval", "document.documentElement.outerHTML"]);
+    assert!(!html.contains(&sid) && !html.contains(&pref), "the page's markup: {html}");
+    let _ = say(&["close"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
 /// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
 /// itself it hears back as it was.
@@ -370,7 +506,8 @@ fn an_agents_call_never_hears_the_owners_value_back() {
     let home = store::scratch_home("owners-own-call");
     let (rt, node, agent) = agent_node(&home);
     let private = "case-4471-private";
-    let (port, _) = hearing_site(json!({ "recent": private, "title": "a case" }).to_string());
+    use base64::Engine;
+    let (port, _) = hearing_site(json!({ "recent": private, "encoded": base64::engine::general_purpose::STANDARD.encode(private), "title": "a case" }).to_string());
     store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
     owners_route("owners-call", port, private, json!([
         step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
@@ -386,7 +523,7 @@ fn an_agents_call_never_hears_the_owners_value_back() {
     };
     let heard = call(HashMap::from([("q".to_string(), "desk lamps".to_string())]));
     assert!(heard.contains("a case"), "the call was answered: {heard}");
-    assert!(!heard.contains(private) && heard.contains("{q}"), "{heard}");
+    assert!(!heard.contains(private) && !heard.contains(&base64::engine::general_purpose::STANDARD.encode(private)) && heard.contains("{q}"), "{heard}");
     // An agent that sent the value itself hears it as the site said it.
     let mine = call(HashMap::from([("q".to_string(), private.to_string())]));
     assert!(mine.contains(private), "{mine}");

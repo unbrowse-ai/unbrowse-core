@@ -249,7 +249,7 @@ pub(crate) fn promote(url: &mut String, body: &mut Option<Body>, loc: &Loc, valu
 }
 
 /// HTTP's own credential fields (RFC 9110 §11.6.2, §11.7.2): whatever sits in them is a credential, whoever set it.
-fn credential_field(loc: &Loc) -> bool {
+pub(crate) fn credential_field(loc: &Loc) -> bool {
     matches!(loc, Loc::Header(h) if h.eq_ignore_ascii_case("authorization") || h.eq_ignore_ascii_case("proxy-authorization"))
 }
 
@@ -257,6 +257,12 @@ fn credential_field(loc: &Loc) -> bool {
 /// saw no public source for came from the contributor's own session or storage.
 fn token_shaped(v: &str) -> bool {
     v.len() >= 16 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic()) && !v.chars().any(char::is_whitespace)
+}
+
+/// Whether a request header's value is shaped like a session's: token-shaped ([`token_shaped`]) in a field that isn't
+/// one of HTTP's representation fields, whose values are never credentials.
+pub(crate) fn session_shaped(header: &str, value: &str) -> bool {
+    token_shaped(value.trim()) && !representation_field(header)
 }
 
 /// HTTP's representation and negotiation fields (RFC 9110 §8.3 to §8.6, §12.5): their values are media types, codings,

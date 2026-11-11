@@ -177,7 +177,9 @@ pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: 
         match v {
             Value::String(t) => {
                 for (name, value) in own {
-                    let forms = [value.clone(), url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(), percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()];
+                    // Every way a page or a site says a value back as text (`browse::said_forms`): as itself, as an address
+                    // carries it, as JSON or markup escapes it, as base64.
+                    let forms = crate::browse::said_forms(value);
                     for f in forms.iter().filter(|f| !f.is_empty()) {
                         if t.contains(f.as_str()) {
                             *t = t.replace(f.as_str(), &format!("{{{name}}}"));
@@ -691,7 +693,11 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
     }
     let started = std::time::Instant::now();
-    let mut r = (p.run)(node, a, args.clone()).await;
+    let r = (p.run)(node, a, args.clone()).await;
+    // What the node holds as a site's session is never said to an agent, whatever the answer is made of: a page, a
+    // script's result, a walk's calls, a route's answer, an error (`session_held`). Read now, and the answer not given
+    // when it can't be read.
+    let mut r = unsaid_session(r).await;
     // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
     if let Ok(v) = &mut r {
         crate::autobounty::attach(p.tool, &args, a.index, v);
@@ -707,6 +713,20 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
         }
     }
     r
+}
+
+/// `r` with every value the node holds as a site's session said as `{session}` ([`crate::session_held`]): the last
+/// pass every answer to an agent crosses, over HTTP or MCP. When what the node holds can't be read, no answer is given.
+async fn unsaid_session(r: Result<Value, Fail>) -> Result<Value, Fail> {
+    let held = match tokio::task::spawn_blocking(crate::session_held::read).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(why)) => return Err((StatusCode::SERVICE_UNAVAILABLE, why)),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    };
+    match r {
+        Ok(v) => Ok(held.value(v)),
+        Err((code, e)) => Err((code, held.text(&e))),
+    }
 }
 
 /// The HTTP side of a primitive: the path's values, the query and the JSON body, merged under the tool's argument
@@ -746,7 +766,7 @@ pub(crate) const ERRORS: &[(&str, u16, &str, &str)] = &[
     ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
     ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
     ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
-    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, waiting for Keychain access, or unable to read the sessions it holds to keep them out of an answer"),
     ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
     ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
 ];

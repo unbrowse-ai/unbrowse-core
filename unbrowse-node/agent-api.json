@@ -102,7 +102,7 @@
       "code": "unavailable",
       "status": 503,
       "class": "NodeUnavailableError",
-      "means": "the node is paused by its owner, or waiting for Keychain access"
+      "means": "the node is paused by its owner, waiting for Keychain access, or unable to read the sessions it holds to keep them out of an answer"
     },
     {
       "code": "unreachable",

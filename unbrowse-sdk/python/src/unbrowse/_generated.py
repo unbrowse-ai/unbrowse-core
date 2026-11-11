@@ -31,7 +31,7 @@ ERRORS: Tuple[Tuple[str, int, str, str], ...] = (
     ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
     ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
     ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
-    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
+    ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, waiting for Keychain access, or unable to read the sessions it holds to keep them out of an answer"),
     ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
     ("timeout", 0, "NodeTimeoutError", "the node didn't answer in time"),
 )

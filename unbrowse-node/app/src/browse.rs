@@ -2221,18 +2221,23 @@ fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String>
 /// One request to a site's browser over its socket now, waiting up to `wait` for its answer: for the node's own
 /// housekeeping (a secret to forget, the browser's tabs and DevTools address), which never waits its turn behind
 /// the agents' commands. A browser busy with one answers these without waiting for it. Never launches a browser.
-fn send_now(site: &str, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
+fn send_now(site: &str, cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
+    send_at(&door(site), cmd, wait)
+}
+
+/// [`send_now`] to the browser answering at the door file `door`.
+fn send_at(door: &Path, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader, Write};
     cmd["noLaunch"] = serde_json::json!(true);
     let not_running = || "open the login page first: the site's browser isn't running".to_string();
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(door(site)).map_err(|_| not_running())?;
+    let mut stream = std::os::unix::net::UnixStream::connect(door).map_err(|_| not_running())?;
     #[cfg(windows)]
     let mut stream = {
-        let port: u16 = std::fs::read_to_string(door(site)).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
+        let port: u16 = std::fs::read_to_string(door).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
         // A loopback port is anyone's on the machine: the browser's daemon takes a command only with the key it wrote,
         // owner-only, beside its port file.
-        let key = std::fs::read_to_string(door(site).with_extension("key")).map_err(|_| not_running())?;
+        let key = std::fs::read_to_string(door.with_extension("key")).map_err(|_| not_running())?;
         cmd["doorKey"] = serde_json::json!(key.trim());
         std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
     };
@@ -2626,6 +2631,42 @@ pub fn cookies_answer(site: &str) -> String {
     }
     let Ok(out) = run(site, None, &["--json", "cookies", "get"]) else { return String::new() };
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Every cookie value the cookie store of each of the node's running site browsers holds, HttpOnly or not, whatever
+/// its domain: what the node holds as the sites' sessions, read now (`session_held`). The browser's own store is asked
+/// (`Storage.getCookies` at its DevTools address), not a page, which holds only what it can send. A browser that
+/// answers at its door but whose cookies can't be read fails the whole: its session can't be hidden.
+pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
+    let Ok(dir) = std::fs::read_dir(sockets()) else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for e in dir.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some(if cfg!(windows) { "port" } else { "sock" }) || !answers(&path) {
+            continue;
+        }
+        let unread = |e: String| format!("the node couldn't read what a running browser holds as a site's session ({e}), so it can't keep it out of this answer");
+        let data = send_at(&path, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).map_err(unread)?;
+        let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| unread("no DevTools address".into()))?.to_string();
+        out.extend(cookie_values_at(&ws).map_err(unread)?);
+    }
+    Ok(out)
+}
+
+/// The value of every cookie the browser at the DevTools address `ws` holds (`Storage.getCookies`), asked on a thread
+/// of its own so a caller inside the node's runtime can wait for it.
+pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
+    let ws = ws.to_string();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
+            let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
+            Ok(said["cookies"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str().map(String::from)).collect())
+        })
+    })
+    .join()
+    .map_err(|_| "the read stopped".to_string())?
 }
 
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
