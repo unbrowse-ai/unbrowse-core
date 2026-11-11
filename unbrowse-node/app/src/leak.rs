@@ -342,7 +342,7 @@ mod tests {
         let step = json!({ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [field],
                            "needs_browser": false, "response_shape": { "items": [{ "id": "number" }] } });
         let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "steps": [step], "provisional": false })).unwrap();
-        store::Route::from_graph("r1".into(), "search items".into(), "https://shop.example/".into(), graph).unwrap()
+        store::Route { walk_without_fragment: true, ..store::Route::from_graph("r1".into(), "search items".into(), "https://shop.example/".into(), graph).unwrap() }
     }
 
     fn public_origin() -> Value {

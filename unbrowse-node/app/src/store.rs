@@ -385,6 +385,23 @@ pub struct Route {
     /// from what the fragment held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_made: Option<Vec<String>>,
+    /// The walk this route was learned from shows it was never at an address with a fragment (`learn::walk_without_fragment`):
+    /// its own address had none, its capture recorded every address its browser was at and none had one, and no
+    /// redirect named one. False for a walk that can't say (a browsing session's capture, a route learned before this was
+    /// read, one a heal rebuilt): such a route is listed only as one whose walk had a fragment is (`page_made`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub walk_without_fragment: bool,
+    /// The inputs whose walked value the owner's own session gave the page (typed, selected, or chosen by a click), by
+    /// name. This node's own record: a shared route carries none of those values, not even as an optional input's
+    /// default (`recipe::compile_with`), whatever the site said back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<String>,
+    /// The owner's own browsing session gave the page at least one of the route's inputs (typed, selected, clicked),
+    /// as opposed to a value a caller named for a walk through the API, which is the caller's own word. Such a route is
+    /// listed only as one whose walk had a fragment is (`page_made`): what the page made from the owner's value (a code
+    /// wrapped in base64, sent under another name) can't be found by its text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_gave: bool,
     pub graph: Graph,
 }
 
@@ -620,6 +637,9 @@ impl Route {
             judged: Judged::default(),
             heard: Heard::default(),
             page_made: None,
+            walk_without_fragment: false,
+            given: Vec::new(),
+            session_gave: false,
             graph,
         })
     }
@@ -1858,7 +1878,7 @@ mod private_tests {
             .collect();
         serde_json::from_value(serde_json::json!({
             "id": "r1", "site": site, "what": "x", "method": "GET", "path": "/", "root": root, "inputs": [], "steps": steps.len(),
-            "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": steps, "provisional": false }
         }))
         .expect("a route")
@@ -1873,7 +1893,7 @@ mod private_tests {
             "id": "r1", "site": "foodnetwork.com", "what": "x", "method": "GET",
             "path": "/search/{path[1]}", "root": "https://www.foodnetwork.com/search/chicken-",
             "inputs": [{ "name": "search", "secret": false, "default": "chicken-" }],
-            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.foodnetwork.com/search/{path[1]}", "fields": [], "needs_browser": false }], "provisional": false }
         }))
         .expect("a route");
@@ -2051,7 +2071,7 @@ mod route_record_tests {
     fn route(id: &str) -> Route {
         serde_json::from_value(serde_json::json!({
             "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "write": false,
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap()

@@ -426,8 +426,46 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether a document runs code of its own while it is parsed: a `<script>` with code in it (not one that only names a
+/// file, and not a block of data such as JSON), an attribute that is a handler (`onload=`), a frame written inline
+/// (`srcdoc`), or an address that is code (`javascript:`). Such code can run before
+/// anything the document names is fetched, so nothing fetched after it is known to be the parser's.
+pub fn runs_code_as_parsed(document: &str) -> bool {
+    let doc = scraper::Html::parse_document(document);
+    let Ok(scripts) = scraper::Selector::parse("script") else { return true };
+    let code = doc.select(&scripts).any(|s| {
+        let kind = s.value().attr("type").unwrap_or_default().trim().to_ascii_lowercase();
+        let runs = kind.is_empty() || kind == "module" || kind.contains("javascript") || kind.contains("ecmascript");
+        runs && s.value().attr("src").is_none() && !s.text().collect::<String>().trim().is_empty()
+    });
+    let Ok(all) = scraper::Selector::parse("*") else { return true };
+    // A handler (`onload=`), a frame whose document is written inline (`srcdoc`, which may hold code of its own), or an
+    // address that is code (`javascript:`) runs code too.
+    code || doc.select(&all).any(|e| {
+        e.value().attrs().any(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            (name.len() > 2 && name.starts_with("on")) || name == "srcdoc" || value.trim_start().to_ascii_lowercase().starts_with("javascript:")
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A document runs code as it is parsed when it holds code of its own in any form: a script with code in it, a
+    /// handler, a frame written inline, an address that is code. One that only names its scripts, or holds data, doesn't.
+    #[test]
+    fn a_document_that_holds_code_of_its_own_runs_it_as_it_is_parsed() {
+        assert!(!runs_code_as_parsed(r#"<html><head><script src="/app.js"></script><script type="application/json">{"a":1}</script></head><body></body></html>"#));
+        for code in [
+            "<script>var t = location.hash;</script>",
+            r#"<body onload="go()"></body>"#,
+            r#"<iframe srcdoc="<script>parent.x = location.hash</script>"></iframe>"#,
+            r#"<iframe src="javascript:parent.go()"></iframe>"#,
+        ] {
+            assert!(runs_code_as_parsed(&format!("<html><body>{code}</body></html>")), "{code}");
+        }
+    }
     use super::*;
 
     /// A page's main region is the one that holds its content, whatever is named like one: a "skip to main content"

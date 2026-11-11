@@ -1595,7 +1595,7 @@ mod tests {
         crate::testchain::sign_in(&node);
         let route = json!({
             "id": "r", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/",
-            "inputs": [], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
             "local": false, "share": true, "stats": { "calls": 3, "passed": 3 },
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items", "needs_browser": false, "fields": [] }] }
         });
@@ -1687,7 +1687,7 @@ mod tests {
         for id in ["kept", "dropped"] {
             let route: store::Route = serde_json::from_value(json!({
                 "id": id, "site": "a.example", "what": "Search items", "method": "GET", "path": "/api/items", "root": "https://a.example/?q=lamps",
-                "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "write": false,
+                "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
                 "provisional": false, "learned_at": 1,
                 "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://a.example/api/items?q={q}",
                     "needs_browser": false, "response_shape": { "items": [] },

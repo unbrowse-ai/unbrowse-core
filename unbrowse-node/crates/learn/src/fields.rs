@@ -33,6 +33,10 @@ pub struct Field {
     /// and the records are in a list inside it.
     #[serde(skip)]
     pub sole: bool,
+    /// The most records one list of its kind was seen holding (the list the field sits in): what repeats most is
+    /// what the answer lists.
+    #[serde(skip)]
+    pub most: usize,
 }
 
 /// Asks for the whole answer, in a call's `fields`.
@@ -62,7 +66,7 @@ const NAMES: [&str; 9] = ["name", "title", "symbol", "ticker", "slug", "label", 
 /// Every field of `answer`, by path, in the order the answer gives them.
 pub fn paths(answer: &Value) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
-    walk(answer, "", 0, false, &mut out);
+    walk(answer, "", 0, 0, &mut out);
     out
 }
 
@@ -100,26 +104,26 @@ fn keyed_records(map: &Map<String, Value>) -> bool {
     alike * 5 >= records.len() * 4
 }
 
-/// `sole` says the list `prefix` sits in holds one record here.
-fn walk(v: &Value, prefix: &str, depth: usize, sole: bool, out: &mut Vec<Field>) {
+/// `held` is how many records the list `prefix` sits in holds here (0 outside any list).
+fn walk(v: &Value, prefix: &str, depth: usize, held: usize, out: &mut Vec<Field>) {
     if out.len() >= MOST_PATHS {
         return;
     }
     if depth > 12 {
-        note(out, prefix, v, sole);
+        note(out, prefix, v, held);
         return;
     }
     match v {
         Value::Object(map) if keyed_records(map) => {
             let each = format!("{prefix}{{}}");
             for r in map.values().take(RECORDS_READ) {
-                walk(r, &each, depth + 1, false, out);
+                walk(r, &each, depth + 1, map.len(), out);
             }
         }
-        Value::Object(map) if map.is_empty() => note(out, prefix, v, sole),
+        Value::Object(map) if map.is_empty() => note(out, prefix, v, held),
         Value::Object(map) => {
             for (k, x) in map {
-                walk(x, &join(prefix, &field_key(k)), depth + 1, sole, out);
+                walk(x, &join(prefix, &field_key(k)), depth + 1, held, out);
             }
         }
         Value::Array(items) if items.iter().any(|i| i.is_object() || i.is_array()) => {
@@ -127,16 +131,17 @@ fn walk(v: &Value, prefix: &str, depth: usize, sole: bool, out: &mut Vec<Field>)
             // What the list holds of records: a `null` beside one object is still one record.
             let records = items.iter().filter(|i| i.is_object() || i.is_array()).count();
             for i in items.iter().take(RECORDS_READ) {
-                walk(i, &each, depth + 1, records == 1, out);
+                walk(i, &each, depth + 1, records, out);
             }
         }
-        _ => note(out, prefix, v, sole),
+        _ => note(out, prefix, v, held),
     }
 }
 
 /// One value at `path`: a new field, or a better sighting of one already seen (a value where the first record had
 /// none).
-fn note(out: &mut Vec<Field>, path: &str, v: &Value, sole: bool) {
+fn note(out: &mut Vec<Field>, path: &str, v: &Value, held: usize) {
+    let sole = held == 1;
     let path = if path.is_empty() { "." } else { path };
     let (kind, example) = kind_of(v);
     let asking = v.as_str().filter(|s| s.contains('?') && !s.contains(char::is_whitespace)).map(String::from);
@@ -148,10 +153,14 @@ fn note(out: &mut Vec<Field>, path: &str, v: &Value, sole: bool) {
             f.asking = asking;
             f.whole = whole;
             f.sole &= sole;
+            f.most = f.most.max(held);
         }
         // Seen again in a list of several, the list is one of records.
-        Some(f) => f.sole &= sole,
-        None => out.push(Field { path: path.to_string(), kind, example, asking, whole, sole }),
+        Some(f) => {
+            f.sole &= sole;
+            f.most = f.most.max(held);
+        }
+        None => out.push(Field { path: path.to_string(), kind, example, asking, whole, sole, most: held }),
     }
 }
 
@@ -316,7 +325,29 @@ fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
         seen.0 += 1;
         seen.1 &= f.sole;
     }
+    // What an answer lists is what repeats most and says most: a list is weighed by how many records one of it holds,
+    // times all its records hold, parts included (a flight's legs and fares are the flight's). A flight with two legs
+    // is then no rival to the two hundred flights, and a page's three zones none to the twenty products in one of
+    // them. Counted by its own fields alone, a record whose fields mostly sit in its parts lost to one of those parts,
+    // and a call handed back legs with no flight and no fare.
+    let most = |l: &str| fields.iter().filter(|f| records_of(&f.path) == l).map(|f| f.most).max().unwrap_or(0);
+    let several: Vec<&str> = by_list.iter().filter(|(l, (_, sole))| !l.is_empty() && !*sole).map(|(l, _)| *l).collect();
+    let held = |l: &str| by_list.iter().filter(|(m, _)| m.starts_with(l)).map(|(_, (n, _))| *n).sum::<usize>();
+    if let Some(best) = several.iter().copied().filter(|l| held(l) >= 3).max_by_key(|l| (most(l) * held(l), std::cmp::Reverse(l.len()))) {
+        return Some(best);
+    }
     by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
+}
+
+/// The words of a key that say its number is what the thing costs.
+const COSTS: [&str; 5] = ["price", "fare", "cost", "amount", "fee"];
+
+/// Whether a field is a price: text that shows an amount of money, or a number whose own key names one
+/// (`totalPrice`, `fare`, `amount`), as an API hands a price over without its currency sign.
+fn priced(f: &Field) -> bool {
+    let figure = f.kind == "number" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
+    // By its own key: a discount or a tax kept under `price` is a part of the price, not the price.
+    f.kind == "money" || (figure && name_words(leaf(&f.path)).iter().any(|w| COSTS.contains(&singular(w))))
 }
 
 /// How deep a field sits in its record: the keys between the record and it (`items[].title` is 1, `items[].price.label.title` 3).
@@ -443,9 +474,11 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     // what it costs, whether or not the goal's words name a price (a search of homes handed back each home's title and
     // rating, and no price). The record's own, shallowest one; a goal that names a price has already kept its own.
     if let Some(list) = main_list {
-        let priced = |p: &str| p.starts_with(list) && usable.iter().any(|f| f.path == p && f.kind == "money");
-        if !keep.is_empty() && !keep.iter().any(|p| priced(p)) {
-            if let Some(f) = usable.iter().filter(|f| records_of(&f.path) == list && f.kind == "money").min_by_key(|f| depth_in(&f.path)) {
+        let has_price = |p: &str| p.starts_with(list) && usable.iter().any(|f| f.path == p && priced(f));
+        if !keep.is_empty() && !keep.iter().any(|p| has_price(p)) {
+            // The record's own price, or its parts' when the record keeps it in one (a flight's fare under its
+            // policies): the one fewest keys down from the record.
+            if let Some(f) = usable.iter().filter(|f| f.path.starts_with(list) && priced(f)).min_by_key(|f| keys(&f.path[list.len()..]).len()) {
                 keep.push(&f.path);
             }
         }
@@ -520,7 +553,8 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             0
         } else if amount(f) && words.any(|w| names(&f.path, w)) {
             1
-        } else if looked {
+        } else if looked || (main_list.is_some_and(|l| f.path.starts_with(l)) && priced(f)) {
+            // A look the goal asked for, or what a record costs (`priced`): beside its name, ahead of the rest.
             2
         } else if NAMES.iter().any(|n| name_words(leaf(&f.path)).last().is_some_and(|w| w == n)) {
             3
@@ -528,8 +562,10 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             4
         }
     };
-    // Beside the answer's records, what sits outside them comes last: it fills what room is left.
-    let aside = |f: &Field| main_list.is_some() && records_of(&f.path).is_empty();
+    // Beside the answer's records, what sits outside them comes last: it fills what room is left. Outside means
+    // outside the main list, whether in no list at all or in another one (a search's cities and airports beside its
+    // flights): a goal's word in their keys filled every place before the records were reached.
+    let aside = |f: &Field| main_list.is_some_and(|l| !f.path.starts_with(l));
     // Of a rank, a record's own fields before its parts' (`title` before `priceBox.heading.title`).
     let mut ranked: Vec<(bool, usize, usize, usize, &str)> =
         fields.iter().enumerate().filter(|(_, f)| keep.contains(&f.path.as_str())).map(|(i, f)| (aside(f), rank(f), depth_in(&f.path), i, f.path.as_str())).collect();
@@ -1000,6 +1036,35 @@ mod tests {
         assert!(!chosen.iter().any(|p| p.contains("32f73a0b5eb00a55")), "no request's id in a path: {chosen:?}");
         let later = project(&state("9c1d4e77aa015b02", "Osaka"), &chosen);
         assert!(later.to_string().contains("Hotel Osaka 3"), "{later}");
+    }
+
+    /// A record is the outermost thing that repeats, and what its parts hold is the record's: a flight whose fields
+    /// mostly sit in its legs and its fares is still the record, and comes back with a fare a number under a key that
+    /// names a price says, as an API hands one over with no currency sign.
+    #[test]
+    fn a_list_inside_a_record_is_a_part_of_it() {
+        let flight = |i: usize| serde_json::json!({
+            "id": format!("it-{i}"),
+            "legs": [{ "flightNo": format!("CX{}", 500 + i), "depart": "2027-06-01 02:35:00", "arrive": "2027-06-01 06:30:00", "from": "PEK", "to": "HKG", "aircraft": "A350", "meal": "yes", "cabin": "Y" },
+                     { "flightNo": format!("CX{}", 700 + i), "depart": "2027-06-01 08:00:00", "arrive": "2027-06-01 12:00:00", "from": "HKG", "to": "SIN", "aircraft": "A330", "meal": "yes", "cabin": "Y" }],
+            "policies": [{ "policyId": format!("p-{i}"), "price": { "totalPrice": 196 + i, "tax": 98.9 } }]
+        });
+        let answer = serde_json::json!([{ "head": { "transactionID": "t1" }, "cityList": [{ "name": "Beijing", "cityId": 1 }, { "name": "Singapore", "cityId": 73 }], "itineraryList": (0..12).map(flight).collect::<Vec<_>>() }]);
+        let d = defaults(&paths(&answer), "search flights from a city", &["bjs".into()]);
+        assert!(d.iter().any(|p| p == "[].itineraryList[].policies[].price.totalPrice"), "the fare: {d:?}");
+        assert!(d.iter().any(|p| p.starts_with("[].itineraryList[].legs[]")), "what the flight is: {d:?}");
+    }
+
+    /// What repeats most is what the answer lists: a page laid out as a few zones, one of which holds the twenty
+    /// products, answers with the products, not with its zones.
+    #[test]
+    fn the_list_that_repeats_most_is_the_answers() {
+        let item = |i: usize| serde_json::json!({ "title": format!("Towel set {i}"), "brand": "Casaluna", "summary": { "price": { "current": format!("${}.00", 10 + i) }, "rating": 4.5, "reviews": 120 + i } });
+        let zone = |name: &str, items: Vec<Value>| serde_json::json!({ "zone_id": name, "layout": "grid", "theme": "light", "modules": [{ "slot": "main", "kind": "list", "items": items }] });
+        let answer = serde_json::json!({ "zones": [zone("header", vec![]), zone("results", (0..20).map(item).collect()), zone("footer", vec![])] });
+        let d = defaults(&paths(&answer), "search products", &["towels".into()]);
+        assert!(d.iter().any(|p| p == "zones[].modules[].items[].title"), "{d:?}");
+        assert!(d.first().is_some_and(|p| p.starts_with("zones[].modules[].items[]")), "the products lead: {d:?}");
     }
 
     /// A record with a price comes back with it, whatever the goal's words: its own price, the shallowest, once.

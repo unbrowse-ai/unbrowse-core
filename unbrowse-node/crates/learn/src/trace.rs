@@ -23,10 +23,6 @@ pub struct CookieChange {    pub name: String,
     pub http_only: bool,
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
 /// The page a route was learned on, as the walk saw it: the last main document on `host`'s site, its head kept whole
 /// (a signing bundle reads a `<meta>` or a `<script>` from it). Capped: a route travels to other nodes, and a page's
 /// state blob can be megabytes. None when the walk saw no such document.
@@ -342,14 +338,8 @@ impl Exchange {
             .filter_map(|(_, line)| {
                 let (k, v) = line.split(';').next()?.trim().split_once('=')?;
                 let value = (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string());
-                let attr = |name: &str| {
-                    line.split(';').skip(1).find_map(|a| {
-                        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
-                        k.eq_ignore_ascii_case(name).then(|| v.to_string())
-                    })
-                };
                 let path = crate::http::cookie_path(line, &self.url);
-                let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
+                let expires = crate::http::cookie_expiry(line);
                 let http_only = crate::http::cookie_http_only(line);
                 Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires, http_only })
             })

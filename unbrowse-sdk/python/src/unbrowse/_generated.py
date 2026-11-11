@@ -763,6 +763,10 @@ class KeptRoute(_KeptRouteRequired, total=False):
     socket: Dict[str, Any]
     fetched: FetchedFrom
     share: bool
+    page_made: Optional[List[str]]
+    walk_without_fragment: bool
+    given: List[str]
+    session_gave: bool
 
 
 class KeptRouteInput(TypedDict):

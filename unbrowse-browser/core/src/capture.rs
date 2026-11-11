@@ -57,6 +57,8 @@ pub struct CaptureLog {
     /// The file that says this log replaces a secret with its name (`<session>.redacts`), written when the first one is
     /// named, before it is written anywhere: a later process resumes the log only with the sealed list of them.
     redacts: PathBuf,
+    /// A line failed to reach the file: the log is no longer a whole record of what it was given.
+    failed: bool,
 }
 
 impl CaptureLog {
@@ -141,7 +143,7 @@ impl CaptureLog {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts };
+        let log = Self { file, pending: Vec::new(), secrets, named, count, path, kept, sealer, redacts, failed: false };
         // What an older log settled as it opened is named in the file from now on: marked as any secret named here is.
         // One the rewrite couldn't take out is still in the file, and the next open finds it there again.
         if replaced_now {
@@ -206,7 +208,14 @@ impl CaptureLog {
             scrub_line(&mut line, &self.secrets);
         }
         self.follow_a_rewrite();
-        let _ = writeln!(self.file, "{line}");
+        if writeln!(self.file, "{line}").is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Whether a line failed to reach the file since the log was opened: then it is not a whole record.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// A rewrite puts a new file in the log's place, and another process can have the log open: the daemon and a walk
