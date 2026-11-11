@@ -2,7 +2,7 @@
 //! most one separator (a space, a dash or a dot) between two, whose Luhn check digit is right. Every payment card
 //! number carries that check (ISO/IEC 7812), so no issuer, brand or range is named here.
 //!
-//! This is not a pattern of `unbrowse-detector/1`: the pinned set is what a verifier and the leak prover read, and a new
+//! This is not a pattern of `unbrowse-detector/1`: the pinned set is what a verifier reads, and a new
 //! pattern there is a new version. It is what the publishing node refuses before it lists a body (`recipe::leaks`), so
 //! a card number a walk captured never leaves this machine in a recipe.
 

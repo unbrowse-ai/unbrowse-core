@@ -1081,7 +1081,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "witness_unlock",
-        description: "Unlocks `unb` of the wallet's witness pledge back to it; refused while a round it is seated in still runs.",
+        description: "Asks `unb` of the wallet's witness pledge back: it leaves every draw requested from now on, and the node withdraws it to the wallet on its regular pass once the domain proofs' wait (`UNLOCK_BLOCKS`, past every round already requested) is over. Refused past what is locked and not already asked back.",
         input: || args(json!({ "unb": num() }), &["unb"]),
         returns: tx,
         sdk_ts: "witnessUnlock",

@@ -6,8 +6,11 @@
 //!   pledge (`lock`, the owner command `witness_lock`; `open.witness-backing` answered by a pledge of the witness's own
 //!   UNB), it enlists as a witness, pledging all of it (R4.15 item 2): the draw weighs it by that pledge. For each
 //!   request that drew it, it fetches the file once, commits to the wallet it names (or to none) within the round's
-//!   first epoch, posting an answer deposit of `domain.stake` of its pledge from the wallet's own UNB, and reveals it in
-//!   the second. A pledge can't be unlocked while a round it is seated in runs (`seatedUntil`). The requester's node draws and settles the round;
+//!   first epoch, its answer deposit (`domain.stake` of its weight at the request) taken from the UNB it locked, and
+//!   reveals it in the second, so the duty sets no allowance. UNB the owner asks back (`witness_unlock`,
+//!   `Domains.requestUnlock`) leaves every draw requested after at once, and the duty withdraws it to the wallet once
+//!   Domains' wait is over (`withdrawUnlocked`). The requester's node draws and settles the round, once the whole seed
+//!   window (`SEED_BLOCKS`) is mined;
 //!   any witness does once the requester has left it stalled (`STALLED_BLOCKS`, `stalled_past_reveal`). The duty takes its
 //!   answer deposits back once a binding has seasoned, when nothing can overturn it any more. It fetches public hosts only, over HTTPS, with no redirect followed
 //!   (R2.12's rule, `Egress::Foreign`), at most `FETCHES_PER_PASS` files a pass and one per domain, and reads at most
@@ -211,13 +214,6 @@ fn round_let_go(state: u8, held: u8, bit: u8) -> bool {
     state == DONE && held & bit == 0
 }
 
-/// Whether a witness sets the allowance its answer deposit is drawn by: when it is `on` and `listed` (enlisted, or
-/// wrote this pass), and only where the commit that spends it may be signed (`may_commit`, `rpc::once_allowed`),
-/// checked before the allowance as a stake's and a bounty's are. Otherwise the allowance is taken back.
-fn allows_deposit(on: bool, listed: bool, may_commit: bool) -> bool {
-    on && listed && may_commit
-}
-
 /// A drawn round's next step for a node: `bit` is its witness bit, zero when it wasn't drawn; `mine` whether it asked
 /// for the round. A witness past its commit window has no answer left to give, so nothing of its own holds the round up:
 /// it settles a stalled round like any other witness, and a round with a silent seat doesn't stay drawn for good. `now`
@@ -251,9 +247,10 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
 
     let w = dm.witnessOf(me).call().await.map_err(e)?;
     let mut enlisted = w.on;
-    // What it pledges is the UNB the owner locked in Domains, all of it (`witness_lock`).
+    // What it pledges is the UNB the owner locked in Domains and hasn't asked back, all of it (`witness_lock`).
+    let leaving = dm.leaving(me).call().await.map_err(e)?;
     if on {
-        let pledged = dm.pledgedOf(me).call().await.map_err(e)?;
+        let pledged = dm.pledgedOf(me).call().await.map_err(e)?.saturating_sub(leaving);
         let usable = !dm.answerDeposit(pledged).call().await.map_err(e)?.is_zero();
         if usable && repledge(w.on, w.pledge, pledged) && try_send!(dm.enlist(pledged), "enlisting as a domain witness") {
             enlisted = true;
@@ -267,19 +264,12 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
         writes += 1;
     }
 
-    // Its answer deposits come from the wallet's own UNB, which Domains may take when it commits: a draw passes over a
-    // wallet that hasn't allowed one. The allowance is one answer deposit, no more, set again each pass a commit spent
-    // it; off the list, it goes back to nothing, so no allowance outlives the duty it was for. An answer deposit is
-    // money the commit moves, held like a stake's: where such a write can't be signed (`rpc::once_allowed`), no
-    // allowance is set for it and no commit goes, while reveals, settles and releases (which only give back) go on.
+    // Its answer deposits come out of what it locked, so Domains needs no allowance of the wallet's UNB for them; one an
+    // older node set for that is taken back. An answer deposit is still money a commit moves, held like a stake's:
+    // where such a write can't be signed (`rpc::once_allowed`), no commit goes, while reveals, settles and releases
+    // (which only give back) go on.
     let may_commit = crate::rpc::once_allowed().is_ok();
-    if allows_deposit(on, enlisted || writes > 0, may_commit) {
-        let pledge = dm.witnessOf(me).call().await.map_err(e)?.pledge;
-        let deposit = dm.answerDeposit(pledge).call().await.map_err(e)?;
-        chain::approve(&p, d, d.domains, d.unb, me, deposit).await?;
-    } else {
-        chain::take_back_allowance(&p, d.domains, d.unb, me).await?;
-    }
+    chain::take_back_allowance(&p, d.domains, d.unb, me).await?;
     let _one = DUTY.lock().await;
     let _file = store::hold_money_file(&duty_path(me), store::MONEY_LOCK_WAIT)?;
     let mut duty = load(me);
@@ -297,6 +287,20 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     let head = read.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.ok_or("no head block")?;
     let number = head.header.number;
     let stalled_after = stalled_past_reveal(d.blocks_per_epoch());
+    // UNB the owner asked back comes to the wallet once Domains' wait is over: the owner's word, carried out on the pass.
+    if !leaving.is_zero() && withdraw_due(number, dm.leavesAt(me).call().await.map_err(e)?) {
+        let call = dm.withdrawUnlocked();
+        if call.call().await.is_ok() {
+            let r = crate::rpc::mined!(call, "withdrawing UNB asked back from the witness pledge");
+            if !r.status() {
+                return Err("withdrawing UNB asked back from the witness pledge was reverted".into());
+            }
+            writes += 1;
+            let tx = format!("{:#x}", r.transaction_hash);
+            chain::log("Withdrew the UNB you asked back from your domain witness pledge", "witness", Some(chain::unb_f(leaving)), &tx, None);
+        }
+    }
+    let seed_window = dm.SEED_BLOCKS().call().await.map_err(e)?;
     let mut fetched = BTreeSet::new();
     let mut still = Vec::new();
     // `duty.open` stands until the pass is over: an answer is written to the file mid-pass, with every round still in it.
@@ -309,7 +313,7 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
         let rid = U256::from(id);
         match state {
             WAITING => {
-                let due = (mine && number > r.seedBlock) || (enlisted && number > r.seedBlock + STALLED_BLOCKS);
+                let due = draw_due(mine, enlisted, number, r.seedBlock, seed_window);
                 if due && try_send!(dm.draw(rid), "drawing a domain request's witnesses") {
                     writes += 1;
                 }
@@ -396,15 +400,28 @@ pub async fn tick(keys: &(dyn KeyStore + Sync), d: &Deployment, on: bool) -> Res
     Ok(writes)
 }
 
-/// Whether the duty enlists again, pledging `pledged`, the UNB the owner locked: when it isn't on the list; when its
-/// pledge is more than is locked, since a draw would pass over it and it couldn't commit; or when what is locked has
-/// doubled. Each enlisting passes the wallet over for requests already made (R4.15 item 2), so the duty doesn't
-/// re-pledge on every change. A client choice, as every node's duty is.
+/// Whether the duty enlists again, pledging `pledged`, the UNB the owner locked and hasn't asked back: when it isn't on
+/// the list, or when that has doubled. A pledge above what stays locked costs nothing: a draw weighs the wallet at the
+/// smaller (`Domains.weightAt`), so the answer deposits each commit takes from the lock need no new enlisting. A client
+/// choice, as every node's duty is.
 pub(crate) fn repledge(on: bool, pledge: U256, pledged: U256) -> bool {
     if pledged.is_zero() {
         return false;
     }
-    !on || pledged < pledge || pledged >= pledge * U256::from(2u8)
+    !on || pledged >= pledge * U256::from(2u8)
+}
+
+/// Whether a round still waiting for its draw is drawn by this node at block `now`: the whole seed window from `seed`
+/// (`window` blocks, `Domains.SEED_BLOCKS`) must be mined, as `draw` refuses before. Its requester (`mine`) draws as soon
+/// as it can; an `enlisted` witness only once it has stalled `STALLED_BLOCKS` past that.
+fn draw_due(mine: bool, enlisted: bool, now: u64, seed: u64, window: u64) -> bool {
+    let ready = seed.saturating_add(window);
+    (mine && now >= ready) || (enlisted && now >= ready.saturating_add(STALLED_BLOCKS))
+}
+
+/// Whether UNB asked back from the pledge may be withdrawn at block `now`: from `Domains.leavesAt` on.
+fn withdraw_due(now: u64, leaves_at: u64) -> bool {
+    leaves_at != 0 && now >= leaves_at
 }
 
 /// Locks `unb` of the owner's UNB in Domains as its witness pledge (`Domains.lock`): approved exactly to the deployment's
@@ -449,20 +466,28 @@ pub async fn lock(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), unb: f64)
     Ok(tx)
 }
 
-/// Unlocks `unb` of the owner's witness pledge back to its wallet (`Domains.unlock`): refused while a round it is
-/// seated in runs.
+/// Asks `unb` of the owner's witness pledge back (`Domains.requestUnlock`): it weighs in no draw requested from now on,
+/// and the duty withdraws it to the wallet on its pass once Domains' wait (`UNLOCK_BLOCKS`, past every round requested
+/// before) is over. Asking again moves the wait for all of it. Asking twice asks for twice as much, which Domains
+/// refuses past what is locked, so a resend can't take more than the owner asked for and is not kept as one that must
+/// not go twice.
 pub async fn unlock(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), unb: f64) -> Result<String, String> {
+    if !(unb > 0.0) || !unb.is_finite() {
+        return Err("ask back some UNB above zero".into());
+    }
     let d = chain_.deployed()?;
     let p = chain::as_signer(chain::owner_signer(keys)?).await?;
     let dm = Domains::new(d.domains, &p);
-    let call = dm.unlock(chain::unb_units(unb));
-    call.call().await.map_err(|e| format!("that much can't be unlocked now (more than is locked, or a round it is seated in still runs): {e}"))?;
-    let r = crate::rpc::mined!(call, "unlocking a witness pledge");
+    let call = dm.requestUnlock(chain::unb_units(unb));
+    call.call().await.map_err(|e| format!("that much can't be asked back (more than is locked and not already asked back): {e}"))?;
+    let r = crate::rpc::mined!(call, "asking UNB back from a witness pledge");
     if !r.status() {
-        return Err("unlocking the pledge was reverted".into());
+        return Err("asking the pledge back was reverted".into());
     }
     let tx = format!("{:#x}", r.transaction_hash);
-    chain::log("Unlocked UNB from your domain witness pledge", "witness", Some(unb), &tx, None);
+    let wait = dm.UNLOCK_BLOCKS().call().await.map(|b| b.to::<u64>()).unwrap_or(0);
+    let note = format!("It leaves the draws now; the node withdraws it to your wallet on its pass {wait} blocks from now (Domains' wait, past every round already requested)");
+    chain::log("Asked UNB back from your domain witness pledge", "witness", Some(unb), &tx, Some(note));
     Ok(tx)
 }
 
@@ -512,21 +537,21 @@ async fn watch_own(p: &impl Provider, d: &Deployment, me: Address, duty: &mut Du
     Ok(changed)
 }
 
-/// What a re-check of `domain`'s binding deposits at most, in UNB and USDC: `RECHECK` times the largest answer deposit
-/// a first witness still holds, bounded by each such witness's largest pledge (its capacity, which only grows), and the
+/// What a re-check of `domain`'s binding deposits, in UNB and USDC, as `Domains.recheck` reckons it: `RECHECK` times
+/// the largest answer deposit a first witness still holds (of its weight at the request, `depositsOf`), and the
 /// re-check's witnesses' fees.
 async fn recheck_cost(p: &impl Provider, d: &Deployment, domain: &str) -> Result<(U256, U256), String> {
     let dm = Domains::new(d.domains, p);
     let e = |e: alloy::contract::Error| e.to_string();
     let b = dm.bindingOf(domain.to_string()).call().await.map_err(e)?;
     let r = dm.roundOf(U256::from(b.round)).call().await.map_err(e)?;
+    let weights = dm.depositsOf(U256::from(b.round)).call().await.map_err(e)?.pledges;
     let mut most = U256::ZERO;
-    for (i, w) in r.witnesses.iter().enumerate() {
-        if r.held & (1 << i) == 0 || w.is_zero() {
+    for (i, weight) in weights.iter().enumerate() {
+        if r.held & (1 << i) == 0 {
             continue;
         }
-        let cap = dm.witnessOf(*w).call().await.map_err(e)?.capacity;
-        most = most.max(dm.answerDeposit(cap).call().await.map_err(e)?);
+        most = most.max(dm.answerDeposit(U256::from(*weight)).call().await.map_err(e)?);
     }
     let unb = dm.RECHECK().call().await.map_err(e)? * most;
     let usdc = dm.witnessFee().call().await.map_err(e)? * dm.WITNESSES().call().await.map_err(e)?;
@@ -537,10 +562,13 @@ async fn recheck_cost(p: &impl Provider, d: &Deployment, domain: &str) -> Result
 /// word. The UNB deposit and the USDC fees are approved to the deployment's domain proofs for at most what the re-check
 /// can take (`recheck_cost`), taken back after, and the write is never sent twice while one may still land.
 pub async fn recheck(node: &Node, domain: &str) -> Result<String, String> {
+    recheck_on(&node.chain, node.key()?, domain).await
+}
+
+async fn recheck_on(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), domain: &str) -> Result<String, String> {
     use crate::inflight::{self, Settled};
-    let d = node.chain.deployed()?;
+    let d = chain_.deployed()?;
     let domain = canonical(domain)?;
-    let keys = node.key()?;
     let signer = chain::owner_signer(keys)?;
     let me = signer.address();
     let p = chain::as_signer(signer).await?;
@@ -893,13 +921,21 @@ pub(crate) mod tests {
         assert!(!round_let_go(DONE - 1, 0, 1), "not done");
     }
 
+    /// A round is drawn only once its whole seed window is mined (`Domains.draw` refuses before): at once by its
+    /// requester, and by another enlisted witness only once it has stalled. UNB asked back is withdrawn from
+    /// `leavesAt` on, and never before anything was asked back.
     #[test]
-    fn a_witness_allows_no_deposit_where_its_commit_cant_be_signed() {
-        assert!(allows_deposit(true, true, true));
-        assert!(!allows_deposit(true, true, false), "a commit that can't be signed sets no allowance");
-        assert!(!allows_deposit(false, true, true), "off duty");
-        assert!(!allows_deposit(true, false, true), "not on the list");
-        assert!(crate::rpc::may_write(false, false, crate::rpc::Signs::Once).is_err(), "the gate stakes and bounties pass refuses one RPC over the network");
+    fn a_draw_waits_for_the_seed_window_and_a_withdrawal_for_its_wait() {
+        let (seed, window) = (100, 16);
+        assert!(!draw_due(true, true, 115, seed, window), "a hash of the window not mined yet");
+        assert!(draw_due(true, false, 116, seed, window), "the requester, once the window is mined");
+        assert!(!draw_due(false, true, 116, seed, window), "another witness leaves it to the requester");
+        assert!(draw_due(false, true, 116 + STALLED_BLOCKS, seed, window), "until it has stalled");
+        assert!(!draw_due(false, false, u64::MAX, seed, window), "a node neither asking nor enlisted never draws");
+        assert!(!withdraw_due(500, 0), "nothing asked back");
+        assert!(!withdraw_due(499, 500));
+        assert!(withdraw_due(500, 500));
+        assert!(crate::rpc::may_write(false, false, crate::rpc::Signs::Once).is_err(), "the gate a commit's answer deposit passes refuses one RPC over the network");
     }
 
     #[test]
@@ -954,8 +990,8 @@ pub(crate) mod tests {
         let u = |x: u64| U256::from(x);
         assert!(repledge(false, u(0), u(10)), "off the list, with UNB locked");
         assert!(!repledge(false, u(0), u(0)), "nothing locked: no witness");
-        assert!(repledge(true, u(10), u(8)), "pledged more than is locked");
-        assert!(!repledge(true, u(10), u(12)), "a little more locked: kept, the draws already made still find it");
+        assert!(!repledge(true, u(10), u(8)), "less locked than pledged, as after a commit: a draw weighs the smaller");
+        assert!(!repledge(true, u(10), u(12)), "a little more locked: kept");
         assert!(repledge(true, u(10), u(20)), "doubled");
     }
 
@@ -1049,9 +1085,8 @@ pub(crate) mod tests {
         crate::apischema::check(&schema("DomainProof"), &serde_json::to_value(&sent).unwrap(), &types).unwrap();
         let id = sent.request.expect("the request's round");
         let p = ProviderBuilder::new().connect_http(url());
-        for _ in 0..10 {
-            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
-        }
+        // Past the seed window (`SEED_DELAY` and `SEED_BLOCKS` after the request), so the requester's node can draw.
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(30u64),)).await.unwrap();
         // The passes: the owner's node draws, each witness fetches and commits, then reveals, and the owner's node
         // settles.
         for _ in 0..4 {
@@ -1071,13 +1106,17 @@ pub(crate) mod tests {
         assert!(dm.bindingOf("shop.example".into()).call().await.unwrap().http);
         let fee = dm.witnessFee().call().await.unwrap();
         assert_eq!(usdc.balanceOf(site_addr).call().await.unwrap(), held_before - fee * U256::from(5), "the USDC deposit back, less five fees");
+        let unb = UNB::new(d.unb, &read);
         let mut pledges = Vec::new();
         for w in &ws {
             let a = owner_address(w).unwrap();
             let stake = dm.answerDeposit(dm.witnessOf(a).call().await.unwrap().pledge).call().await.unwrap();
             assert!(!stake.is_zero());
             assert_eq!(dm.locked(a).call().await.unwrap(), stake, "its answer deposit, a share of its pledge, held until the binding seasons");
-            pledges.push(dm.pledgedOf(a).call().await.unwrap());
+            let pledged = dm.pledgedOf(a).call().await.unwrap();
+            assert_eq!(pledged, unb_units(50_000.0) - stake, "taken from what it locked");
+            assert_eq!(unb.allowance(a, d.domains).call().await.unwrap(), U256::ZERO, "no allowance: the deposit comes from the lock");
+            pledges.push((pledged, stake, unb.balanceOf(a).call().await.unwrap()));
         }
 
         // A line claimed on the domain during the window is held in its escrow; after the window it is released to
@@ -1118,18 +1157,31 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(usdc.balanceOf(site_addr).call().await.unwrap() - usdc_before, d.fee_units(0.3), "the site's 30%, paid to its bound wallet");
-        // Once the binding seasons, the witnesses' passes take their answer deposits back; their pledges never moved.
+        // Once the binding seasons, the witnesses' passes take their answer deposits back, to their wallets.
         let seasoning = dm.SEASONING().call().await.unwrap();
         chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, seasoning).await.unwrap();
-        for (w, pledged) in ws.iter().zip(pledges) {
+        for (w, (pledged, stake, held)) in ws.iter().zip(pledges.iter().copied()) {
             let a = owner_address(w).unwrap();
             tick(w, &d, true).await.unwrap();
             assert_eq!(dm.locked(a).call().await.unwrap(), U256::ZERO, "its deposit back once the binding seasons");
-            assert_eq!(dm.pledgedOf(a).call().await.unwrap(), pledged, "witnessing never touches the pledge");
+            assert_eq!(unb.balanceOf(a).call().await.unwrap(), held + stake, "paid to the wallet");
+            assert_eq!(dm.pledgedOf(a).call().await.unwrap(), pledged, "the rest of the lock never moved");
         }
-        // The pledge comes back once no round seats it.
-        unlock(&chain, &ws[0], 50_000.0).await.expect("unlocked");
-        assert_eq!(dm.pledgedOf(owner_address(&ws[0]).unwrap()).call().await.unwrap(), U256::ZERO);
+        // UNB asked back leaves the draws at once and comes to the wallet on the pass after Domains' wait.
+        let (w0, a0) = (&ws[0], owner_address(&ws[0]).unwrap());
+        let (pledged, _, _) = pledges[0];
+        let before = unb.balanceOf(a0).call().await.unwrap();
+        assert!(unlock(&chain, w0, unb_f(pledged) * 2.0).await.is_err(), "no more than is locked");
+        unlock(&chain, w0, unb_f(pledged)).await.expect("asked back");
+        assert_eq!(dm.leaving(a0).call().await.unwrap(), pledged);
+        tick(w0, &d, true).await.unwrap();
+        assert_eq!(dm.pledgedOf(a0).call().await.unwrap(), pledged, "not before the wait");
+        assert!(!dm.witnessOf(a0).call().await.unwrap().on, "nothing left to pledge: the duty took it off the list");
+        let wait = dm.UNLOCK_BLOCKS().call().await.unwrap().to::<u64>();
+        chain::mine_epochs(&p, chain::DEVNET_EPOCH_BLOCKS, wait.div_ceil(chain::DEVNET_EPOCH_BLOCKS)).await.unwrap();
+        tick(w0, &d, true).await.unwrap();
+        assert_eq!(dm.pledgedOf(a0).call().await.unwrap(), U256::ZERO);
+        assert_eq!(unb.balanceOf(a0).call().await.unwrap(), before + pledged, "withdrawn to the wallet");
         *ORIGIN.locked() = None;
     }
 
@@ -1157,9 +1209,8 @@ pub(crate) mod tests {
         faucet(chain, &site, 10_000.0).await.unwrap();
         request(chain, &site, name).await.unwrap();
         let p = ProviderBuilder::new().connect_http(url());
-        for _ in 0..10 {
-            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
-        }
+        // Past the seed window (`SEED_DELAY` and `SEED_BLOCKS` after the request), so the requester's node can draw.
+        let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from(30u64),)).await.unwrap();
         for _ in 0..4 {
             tick(&site, d, false).await.unwrap();
             for w in &ws {
@@ -1168,6 +1219,42 @@ pub(crate) mod tests {
         }
         assert_eq!(Domains::new(d.domains, &read).siteOf(name.into()).call().await.unwrap().wallet, owner_address(&site).unwrap());
         site
+    }
+
+    /// A domain witnesses bound to another wallet is re-checked on the owner's word (`domain_recheck`): the node pays
+    /// exactly what `Domains.recheck` takes, `RECHECK` times the largest answer deposit still held and the fresh
+    /// witnesses' fees, approved for that and taken back after, and a second re-check while one runs is refused before
+    /// anything is sent. `cargo test -p unbrowse-node-app a_binding_to_another_wallet_is_re_checked -- --ignored`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_binding_to_another_wallet_is_re_checked_on_the_owners_word() {
+        use crate::chain::*;
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("recheck-anvil");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let chain = Chain::default();
+        let d = chain.start().await.expect("chain").expect("the devnet's contracts");
+        let read = ProviderBuilder::new().connect_http(url());
+        let dm = Domains::new(d.domains, &read);
+        let _taker = bound_on_devnet(&chain, &d, "taken.example").await;
+        let owner = unbrowse_core::MemoryStore::default();
+        unbrowse_core::load_or_create(&owner).unwrap();
+        let me = owner_address(&owner).unwrap();
+        faucet(&chain, &owner, 1_000_000.0).await.unwrap();
+        let (unb, usdc) = (UNB::new(d.unb, &read), USDC::new(d.usdc, &read));
+        let (unb_before, usdc_before) = (unb.balanceOf(me).call().await.unwrap(), usdc.balanceOf(me).call().await.unwrap());
+        let (want_unb, want_usdc) = recheck_cost(&read, &d, "taken.example").await.unwrap();
+        assert!(!want_unb.is_zero() && !want_usdc.is_zero());
+        recheck_on(&chain, &owner, "Taken.Example").await.expect("re-checked");
+        let b = dm.bindingOf("taken.example".into()).call().await.unwrap();
+        assert!(b.checking, "a re-check is under way");
+        assert_eq!(unb_before - unb.balanceOf(me).call().await.unwrap(), want_unb, "exactly the UNB deposit the contract takes");
+        assert_eq!(usdc_before - usdc.balanceOf(me).call().await.unwrap(), want_usdc, "and the fresh witnesses' fees");
+        assert_eq!(unb.allowance(me, d.domains).call().await.unwrap(), U256::ZERO, "no allowance left");
+        assert_eq!(usdc.allowance(me, d.domains).call().await.unwrap(), U256::ZERO);
+        let again = recheck_on(&chain, &owner, "taken.example").await.unwrap_err();
+        assert!(again.contains("already under way"), "{again}");
+        *ORIGIN.locked() = None;
     }
 
     /// The node honours a site's own policy as the chain has it (R4.17, R2.27 (b)), read at most once an epoch: an
