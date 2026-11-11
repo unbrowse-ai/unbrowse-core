@@ -1294,15 +1294,19 @@ impl Lookups {
         if self.waiting.iter().filter(|(_, s, _)| *s == source).count() >= SOURCE_WAITING {
             return Offer::Full;
         }
-        if let Some(i) = self.next_in_line.iter().position(|(p, _)| *p == peer) {
-            // Remembered when it was refused: it waits ahead of every hello not remembered.
-            self.next_in_line.remove(i);
-            self.waiting.insert(self.ahead, (peer, source, claim));
-            self.ahead += 1;
-            return Offer::Waiting;
-        }
         let (places, remembered) = source.places();
         let relayed = source.relayed();
+        if let Some(i) = self.next_in_line.iter().position(|(p, _)| *p == peer) {
+            let (_, was_relayed) = self.next_in_line.remove(i).expect("just found");
+            if was_relayed == relayed {
+                // Remembered when it was refused: it waits ahead of every hello not remembered.
+                self.waiting.insert(self.ahead, (peer, source, claim));
+                self.ahead += 1;
+                return Offer::Waiting;
+            }
+            // It was remembered as the other kind: that turn was in the other kind's share, and coming back another
+            // way doesn't carry it into this one's. It is a newcomer here.
+        }
         if self.waiting.iter().filter(|(_, s, _)| s.relayed() == relayed).count() >= places {
             if self.next_in_line.iter().filter(|(_, r)| *r == relayed).count() < remembered {
                 self.next_in_line.push_back((peer, relayed));
@@ -3065,6 +3069,35 @@ mod tests {
         let behind = PeerId::random();
         assert_eq!(lookups.offer(behind, Source::of(&through(PeerId::random(), behind)), claim(8)), Offer::Waiting);
         assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE, "the node's ceiling holds");
+    }
+
+    /// A turn remembered for one kind of connection is a turn in that kind's share. A peer refused directly that comes
+    /// back through a relay (or the reverse) is a newcomer among the relayed: it can't enter their full share ahead of
+    /// them, and the memory of its refusal is spent.
+    #[test]
+    fn a_remembered_turn_never_crosses_into_the_other_kinds_places() {
+        let claim = |n: usize| Claim { identity: format!("{n}"), index: 0 };
+        let mut lookups = Lookups::default();
+        while lookups.offer(PeerId::random(), alone(PeerId::random()), claim(1)) == Offer::Waiting {}
+        let relays: Vec<Source> = (0..RELAYED_WAITING / SOURCE_WAITING).map(|_| Source::Relayed(Some(PeerId::random()))).collect();
+        for source in relays.iter().cycle().take(RELAYED_WAITING) {
+            assert_eq!(lookups.offer(PeerId::random(), *source, claim(2)), Offer::Waiting);
+        }
+        let waiting = lookups.waiting.len();
+        // Refused directly and remembered, with the direct share full.
+        let switcher = PeerId::random();
+        assert_eq!(lookups.offer(switcher, alone(switcher), claim(3)), Offer::Full);
+        assert!(lookups.next_in_line.contains(&(switcher, false)));
+        // Back through a relay nobody has used, while the relayed share is full: no place, and no turn ahead.
+        assert_eq!(lookups.offer(switcher, Source::Relayed(Some(PeerId::random())), claim(3)), Offer::Full);
+        assert_eq!(lookups.waiting.len(), waiting, "the relayed share holds what it held");
+        assert_eq!(lookups.ahead, 0);
+        assert!(!lookups.next_in_line.contains(&(switcher, false)), "the direct turn is spent");
+        // The same way it was refused, a remembered peer still waits at the front.
+        let patient = PeerId::random();
+        assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Full);
+        assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Waiting);
+        assert_eq!(lookups.waiting[0].0, patient);
     }
 
     /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
