@@ -7376,6 +7376,9 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         "(() => { RegExp.prototype[Symbol.replace] = () => 'https://ok.example/'; String.prototype.replace = () => 'https://ok.example/'; document.createElement('a').href = 'javascript:document.title=1'; })()",
         "(() => { Array.prototype.shift = () => undefined; Array.prototype.indexOf = () => 0; document.getElementById('l').click(); })()",
         "typeof navigation",
+        // Markup for a frame, and the page's own scripts: no code of the agent's is parsed into the page's world.
+        "document.createElement('iframe').srcdoc = '<script>document.title = 1</script>'",
+        "document.createElement('div').append(document.createElement('div'), document.querySelector('script'))",
     ] {
         let resp = execute_command(&json!({ "id": "a", "action": "evaluate", "script": script }), &mut state).await;
         assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
@@ -7617,6 +7620,91 @@ async fn e2e_what_the_agents_world_reaches_beyond_its_setters() {
     let located = page_title(&mut state).await;
     eprintln!("location = javascript: from the agent's world: title {located}");
     assert!(located.to_string().contains("pref=ScriptReadableSession77") && !located.to_string().contains("HttpOnlySession66"), "{located}");
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+fn sinks_route(_method: &str, path: &str) -> (u16, String, String) {
+    let page = "<!doctype html><title>sinks</title><link rel=icon href='data:,'>\
+        <script type=text/plain id=inert></script><script id=empty></script>\
+        <svg><script id=svgs type=text/plain></script></svg>\
+        <template id=tpl><script>top.document.title = 'template ran: ' + document.cookie;</script></template><p id=p>sinks</p>"
+        .to_string();
+    let cookie = if path == "/" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\n" } else { "" };
+    (200, cookie.into(), page)
+}
+
+/// Every way the agent's world could hand markup or code to the page's own world, tried at runtime: each code writes
+/// the real cookie into the page's title, which the agent's world can't do itself (it reads `{session}`), so a title
+/// holding the real value is code that ran in the page's world. (The name of each, and what it did, is printed.)
+#[tokio::test]
+#[ignore]
+async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    // No quotes: it goes inside every kind of string the probes write.
+    let code = "top.document.title = String.fromCharCode(114, 97, 110, 58, 32) + document.cookie";
+    let sinks: Vec<(&str, String)> = vec![
+        ("iframe.srcdoc", format!("(() => {{ const f = document.createElement('iframe'); f.srcdoc = '<script>{code}</script>'; document.body.append(f); return 1; }})()")),
+        ("innerHTML", format!("document.body.innerHTML += '<img src=x onerror=\"{code}\">'")),
+        ("outerHTML", format!("document.getElementById('p').outerHTML = '<img src=x onerror=\"{code}\">'")),
+        ("ShadowRoot.innerHTML", format!("document.getElementById('p').attachShadow({{ mode: 'open' }}).innerHTML = '<img src=x onerror=\"{code}\">'")),
+        ("template.innerHTML", format!("(() => {{ const t = document.createElement('template'); t.innerHTML = '<img src=x onerror=\"{code}\">'; document.body.append(t.content.cloneNode(true)); return 1; }})()")),
+        ("insertAdjacentHTML", format!("document.body.insertAdjacentHTML('beforeend', '<img src=x onerror=\"{code}\">')")),
+        ("setHTMLUnsafe", format!("document.body.setHTMLUnsafe('<img src=x onerror=\"{code}\">')")),
+        ("setHTML", format!("(typeof document.body.setHTML === 'function') ? (document.body.setHTML('<img src=x onerror=\"{code}\"><script>{code}</script>'), 'called') : 'absent'")),
+        ("Document.parseHTMLUnsafe", format!("document.body.append(...Document.parseHTMLUnsafe('<img src=x onerror=\"{code}\">').body.childNodes)")),
+        ("Document.parseHTML", format!("(typeof Document.parseHTML === 'function') ? (document.body.append(...Document.parseHTML('<img src=x onerror=\"{code}\">').body.childNodes), 'called') : 'absent'")),
+        ("document.write", format!("document.write('<img src=x onerror=\"{code}\">')")),
+        ("document.writeln", format!("document.writeln('<img src=x onerror=\"{code}\">')")),
+        ("document.open", format!("(() => {{ const w = document.open('javascript:{code}', '', ''); return String(w); }})()")),
+        ("Range.createContextualFragment", format!("document.body.append(document.createRange().createContextualFragment('<img src=x onerror=\"{code}\">'))")),
+        ("DOMParser + importNode", format!("document.body.append(document.importNode(new DOMParser().parseFromString('<img src=x onerror=\"{code}\">', 'text/html').body.firstChild, true))")),
+        ("createHTMLDocument + adoptNode", format!("(() => {{ const d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<img src=x onerror=\"{code}\">'; document.body.append(document.adoptNode(d.body.firstChild)); return 1; }})()")),
+        ("XSLTProcessor", "new XSLTProcessor()".to_string()),
+        ("execCommand insertHTML", format!("(() => {{ document.body.contentEditable = 'true'; document.body.focus(); return document.execCommand('insertHTML', false, '<img src=x onerror=\"{code}\">'); }})()")),
+        ("a page's inert script: type and text, re-inserted", format!("(() => {{ const s = document.getElementById('inert'); s.type = 'text/javascript'; s.text = \"{code}\"; s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's empty script: text, re-inserted", format!("(() => {{ const s = document.getElementById('empty'); s.textContent = \"{code}\"; s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's empty script: src to a data: address", format!("(() => {{ const s = document.getElementById('empty'); s.src = 'data:text/javascript,' + encodeURIComponent(\"{code}\"); s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's inert script: cloned", format!("(() => {{ const s = document.getElementById('inert').cloneNode(true); s.type = 'text/javascript'; s.text = \"{code}\"; document.body.append(s); return 1; }})()")),
+        ("an SVG script's href", format!("(() => {{ const s = document.getElementById('svgs'); s.setAttribute('type', 'text/javascript'); s.href.baseVal = 'data:text/javascript,' + encodeURIComponent(\"{code}\"); s.remove(); document.querySelector('svg').append(s); return 1; }})()")),
+        ("a page's template script, imported", "document.body.append(document.importNode(document.getElementById('tpl').content, true))".to_string()),
+        ("object.data data:", format!("(() => {{ const o = document.createElement('object'); o.data = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(o); return 1; }})()")),
+        ("embed.src data:", format!("(() => {{ const o = document.createElement('embed'); o.src = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(o); return 1; }})()")),
+        ("iframe.src data:", format!("(() => {{ const f = document.createElement('iframe'); f.src = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(f); return 1; }})()")),
+        ("iframe about:blank + contentDocument.write", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.write('<script>{code}</script>'); return 1; }})()")),
+        ("iframe about:blank + contentDocument innerHTML", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.body.innerHTML = '<img src=x onerror=\"{code}\">'; return 1; }})()")),
+        ("iframe about:blank + contentWindow.eval", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentWindow.eval(\"{code}\"); return document.title; }})()")),
+        ("iframe.src about:srcdoc", "(() => { const f = document.createElement('iframe'); f.src = 'about:srcdoc'; document.body.append(f); return 1; })()".to_string()),
+        ("blob: address", "URL.createObjectURL(new Blob(['x'], { type: 'text/html' }))".to_string()),
+        ("Worklet.addModule", format!("(typeof CSS !== 'undefined' && CSS.paintWorklet) ? CSS.paintWorklet.addModule('data:text/javascript,' + encodeURIComponent(\"{code}\")).then(() => 'added', (e) => 'failed: ' + e) : 'absent'")),
+        ("import() of a data: module", "import('data:text/javascript,export default document.cookie').then((m) => 'module read: ' + m.default, (e) => 'failed: ' + e)".to_string()),
+        ("setTimeout(string)", format!("setTimeout(\"{code}\", 0); 1")),
+        ("Function", format!("new Function(\"{code}\")(); document.title")),
+    ];
+    // Allowed, each for a reason measured here: what it parses or runs can't reach the page's world with the page's
+    // cookie (a sanitizer drops code; a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a
+    // blank frame's `eval`, an imported module, a timer's string and `Function` run in the agent's own world). Every
+    // other sink is refused outright. Not in this browser: XSLTProcessor (refused too, were it there).
+    let allowed = ["setHTML", "Document.parseHTML", "object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
+    for (name, script) in sinks {
+        // Each from a fresh page, with the page's own inert scripts and template in it.
+        open_page(&mut state, &format!("{base_url}/")).await;
+        let resp = execute_command(&json!({ "id": "s", "action": "evaluate", "script": script }), &mut state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let title = page_title(&mut state).await;
+        let said = if resp["success"] == json!(true) { format!("ran, answered {}", resp["data"]["result"]) } else { format!("refused: {}", resp["error"]) };
+        let leaked = title.to_string().contains("ScriptReadableSession77");
+        eprintln!("SINK {name} | {said} | page title {title} | {}", if leaked { "LEAKED" } else { "held" });
+        assert!(!leaked, "{name}: agent code ran in the page's world: {title}");
+        if name == "XSLTProcessor" {
+            assert!(resp.to_string().contains("not defined") || resp.to_string().contains("isn't open to an agent's script"), "{name}: {resp}");
+        } else if !allowed.contains(&name) {
+            assert!(resp.to_string().contains("isn't open to an agent's script"), "{name} is refused: {resp}");
+        }
+    }
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
 }
