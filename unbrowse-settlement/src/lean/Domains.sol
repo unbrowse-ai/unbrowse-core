@@ -176,6 +176,7 @@ contract Domains is ReentrancyGuard {
         uint64 seedBlock;
         uint32 tickets;
         uint128 weight;
+        bytes32 seed;
         address by;
         uint64 commitEnd;
         State state;
@@ -717,15 +718,22 @@ contract Domains is ReentrancyGuard {
     ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester; and its
     ///         controller (`LeanSettlement.controllerOf`) is none of theirs and holds no seat already drawn. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
     ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
-    ///         with its deposit returned. A seed block whose hash is gone ends it with the deposit burned, so drawing
+    ///         with its deposit returned. The first call reads the seed and the round keeps it, so later calls never
+    ///         lose it; a seed block whose hash is gone by the first call ends it with the deposit burned, so drawing
     ///         late never re-rolls the seed.
     function draw(uint256 id) external nonReentrant {
         Round storage r = _rounds[id];
         if (r.state != State.Waiting) revert Closed();
         if (block.number <= r.seedBlock) revert TooEarly();
-        bytes32 seed = _hashOf(r.seedBlock);
-        if (seed == 0) return _end(id, r, Outcome.Expired);
-        seed = keccak256(abi.encode(seed, id));
+        // The seed is read once, at the first call, and kept: a draw that takes several calls never loses it to the
+        // block hash's history, and never burns its deposit for being slow (Argus N11).
+        bytes32 seed = r.seed;
+        if (seed == 0) {
+            seed = _hashOf(r.seedBlock);
+            if (seed == 0) return _end(id, r, Outcome.Expired);
+            seed = keccak256(abi.encode(seed, id));
+            r.seed = seed;
+        }
         // A re-check draws none of the first witnesses, nor the wallet's first requester.
         address[WITNESSES] memory first;
         address firstBy;

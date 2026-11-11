@@ -4236,6 +4236,35 @@ contract LeanSettlementTest is Test {
         }
     }
 
+    /// Argus N11: a draw that takes several calls reads its seed once, at its first call, and keeps it. Past the block
+    /// hash's history the next calls still draw from it: the round is drawn, never ended Expired with its deposit burned
+    /// for being slow, and its witnesses are the ones the seed gave.
+    function test_http_aDrawThatTakesSeveralCallsKeepsItsSeedPastTheHashHistory() public {
+        address[] memory whale = _enlistWith(1, 2_000 ether);
+        _enlistWith(6, 10 ether);
+        vm.prank(whale[0]);
+        unb.approve(address(dm), 0);
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        uint64 b = _seedBlock(id);
+        vm.roll(b + 1);
+        vm.setBlockhash(b, keccak256("dead weight"));
+        uint256 snap = vm.snapshotState();
+        _drawAll(id);
+        address[5] memory prompt = _witnessesOf(id);
+        vm.revertToState(snap);
+        dm.draw(id);
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Waiting), "one call's probes weren't enough");
+        uint256 buffer = s.burnBuffer();
+        vm.roll(b + 8192 + 256); // the seed block's hash is gone from both histories
+        _drawAll(id);
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "drawn, not expired");
+        assertEq(s.burnBuffer(), buffer, "nothing burned");
+        address[5] memory slow = _witnessesOf(id);
+        for (uint256 i; i < 5; ++i) {
+            assertEq(slow[i], prompt[i], "the seed's own witnesses");
+        }
+    }
+
     /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
     /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
     function test_http_theClaimerCannotPickItsWitnesses() public {
