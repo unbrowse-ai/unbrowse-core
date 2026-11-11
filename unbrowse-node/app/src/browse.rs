@@ -594,6 +594,19 @@ fn may_have_run(unsure: bool, marks: &[String], scope: Scope, page_of: impl Fn(&
 /// What the owner and the asking agent are told when a page an agent's script ran in would be handed to the owner.
 pub(crate) const SCRIPTED_FOR_THE_OWNER: &str = "an agent script ran in this tab since it opened, and what it left on the page could read what the owner types there: the node hands no such page to the owner. Close this tab (close), open the page again, and ask the owner before running any script";
 
+/// What the owner and the asking agent are told when a checkout an agent's script ran in would be shown for a card.
+pub(crate) const SCRIPTED_FOR_A_CARD: &str = "an agent script ran in this tab since it opened, and it could have changed what the checkout shows the owner (its total, its items, the shop's name): the node asks the owner about a card on no such page. Close this tab (close), open the checkout again, and ask for the card before running any script";
+
+/// Refuses to show the owner `tab`'s page on `site` to approve a card when an agent's script may have run there: the
+/// owner reads the amount and the order on the page itself, since the node can't vouch for them, and a script could
+/// have redrawn them. The same check a hand-over to the owner makes ([`SCRIPTED_FOR_THE_OWNER`]), for the same page.
+pub(crate) fn unscripted_for_a_card(site: &str, tab: &str) -> Result<(), String> {
+    match script_may_have_run(site, Scope::Tab(tab)) {
+        true => Err(SCRIPTED_FOR_A_CARD.to_string()),
+        false => Ok(()),
+    }
+}
+
 /// How many pages `site`'s browser has open that no session's tab names (popups a tab opened): `None` when it can't
 /// say, or isn't running.
 fn unnamed_pages(site: &str) -> Option<usize> {
@@ -3852,6 +3865,18 @@ mod tests {
             assert!(no_script_near_a_login(site, "1:t", &args(read)).is_ok(), "{read:?}");
         }
         FILLED.locked().retain(|(s, ..)| s != site);
+    }
+
+    /// A checkout page an agent's script ran in is never shown to the owner for a card: what they read there (the
+    /// total, the order) the script could have drawn. Another tab of the site, untouched, still may be.
+    #[test]
+    fn no_card_is_asked_for_on_a_page_an_agent_script_ran_in() {
+        let site = "scriptedpay.example";
+        assert!(unscripted_for_a_card(site, "1:pay").is_ok());
+        mark_scripted(site, "1:pay");
+        assert_eq!(unscripted_for_a_card(site, "1:pay"), Err(SCRIPTED_FOR_A_CARD.to_string()));
+        assert!(unscripted_for_a_card(site, "1:other").is_ok(), "another tab, no script in it");
+        SCRIPTED.locked().retain(|(s, _)| s != site);
     }
 
     /// No vault secret goes into a tab an agent's script ran in since it opened: the script could have left a listener
