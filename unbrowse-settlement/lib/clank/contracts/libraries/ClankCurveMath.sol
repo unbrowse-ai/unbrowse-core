@@ -8,43 +8,7 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 /// @dev Rounding deliberately favours protocol solvency: outputs round down while required
 /// inputs and fees round up.
 library ClankCurveMath {
-    error GraduationQuoteTooLarge();
-
     uint256 internal constant BPS = 10_000;
-    uint256 internal constant MAX_GRADUATION_QUOTE = uint256(uint128(type(int128).max));
-    uint256 internal constant TOKEN_SUPPLY = 1_000_000_000 ether;
-    uint256 internal constant MIGRATION_TOKENS = 220_000_000 ether;
-    uint256 internal constant SOLD_TOKENS = TOKEN_SUPPLY - MIGRATION_TOKENS;
-    uint256 internal constant ALLOCATION_DIFFERENCE = SOLD_TOKENS - MIGRATION_TOKENS;
-    // U = L^2 / (A - L). Round down by less than one token base unit.
-    uint256 internal constant VIRTUAL_TOKENS = MIGRATION_TOKENS * MIGRATION_TOKENS / ALLOCATION_DIFFERENCE;
-    // Absolute full-range V4 seed boundary for the fixed allocation at tick spacing 1 with the token sorted first.
-    // The boundary leaves no rounding headroom: intermediate trades near it may revert when their projected terminal
-    // liquidity exceeds V4's per-tick cap. We deliberately retain the theoretical maximum for initial configuration
-    // and rely on the curve's per-trade graduation validation to ensure every accepted state remains migratable.
-    uint256 internal constant MAX_PHANTOM_QUOTE = 65_662_411_597_810_441_635_668_862_687_492_298_262;
-
-    /// @notice Required net quote threshold for the fixed 780M/220M allocation.
-    /// @dev Quote inputs are bounded to uint128 by callers; multiplication cannot overflow.
-    function graduationThreshold(uint256 phantomQuote) internal pure returns (uint256) {
-        return Math.mulDiv(phantomQuote, ALLOCATION_DIFFERENCE, MIGRATION_TOKENS);
-    }
-
-    /// @notice Quote required to sell the allocation in one trade, including integer rounding.
-    function minimumTerminalQuote(uint256 phantomQuote) internal pure returns (uint256) {
-        return requiredBuyInput(phantomQuote, TOKEN_SUPPLY + VIRTUAL_TOKENS, SOLD_TOKENS);
-    }
-
-    /// @notice Rejects trades whose rounded reserves would exceed V4's signed quote limit at graduation.
-    function validateGraduationQuote(uint256 realQuote, uint256 realTokens, uint256 phantomQuote)
-        internal
-        pure
-        returns (uint256 terminalQuote)
-    {
-        terminalQuote = realQuote
-            + requiredBuyInput(realQuote + phantomQuote, realTokens + VIRTUAL_TOKENS, realTokens - MIGRATION_TOKENS);
-        if (terminalQuote > MAX_GRADUATION_QUOTE) revert GraduationQuoteTooLarge();
-    }
 
     /// @notice Calculates a fee included in a gross amount.
     /// @param grossAmount Total amount including the fee.

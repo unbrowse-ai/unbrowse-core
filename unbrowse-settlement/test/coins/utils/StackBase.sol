@@ -8,12 +8,12 @@ import {RouteCoins} from "../../../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../../src/coins/CoinBounties.sol";
-import {ICoinGraduation, ICoinSettlement, ICoinStakes} from "../../../src/coins/ICoins.sol";
-import {MockGraduation, MockSettlement} from "./CoinsMocks.sol";
+import {ICoinSettlement, ICoinStakes} from "../../../src/coins/ICoins.sol";
+import {MockSettlement} from "./CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./StackMocks.sol";
 
 /// @notice The four coin contracts wired as a deployment wires them (each later one checks it is the one named), over a
-///         burnable test UNB, a 6-decimal USDC, a mock Settlement, a mock graduation and a mock UNB pool. `_pay` plays
+///         burnable test UNB, a 6-decimal USDC, a mock Settlement and a mock UNB pool. `_pay` plays
 ///         Settlement's claim of a counting passed line in the order stage B should keep (`src/coins/README.md`):
 ///         `CoinBounties.onCountingLine`, then the route share to `CoinFetch.onLine`, then `CoinStakes.noteLine`.
 abstract contract StackBase is Test {
@@ -37,7 +37,6 @@ abstract contract StackBase is Test {
     UNB internal unb;
     MockUSDC internal usdc;
     MockSettlement internal settlement;
-    MockGraduation internal graduation;
     MockUnbPool internal pool;
     RouteCoins internal rc;
     CoinStakes internal stakes;
@@ -76,7 +75,6 @@ abstract contract StackBase is Test {
         unb = new UNB();
         usdc = new MockUSDC();
         settlement = new MockSettlement();
-        graduation = new MockGraduation();
         pool = new MockUnbPool(IERC20(address(usdc)), IERC20(address(unb)));
         minted = 0;
         uint256 n = vm.getNonce(address(this));
@@ -88,10 +86,7 @@ abstract contract StackBase is Test {
                 settlement: ICoinSettlement(address(settlement)),
                 bounties: bountiesAt,
                 feeRecipient: platform,
-                graduation: ICoinGraduation(address(graduation)),
-                graduationGas: 700_000, // measured need 446,215
                 supply: s.supply,
-                curveShareBps: 7800,
                 virtualUnb: s.virtualUnb,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
@@ -105,7 +100,6 @@ abstract contract StackBase is Test {
         bounties = new CoinBounties(rc, stakes, settlement, pool, LISTER_SHARE_BPS, USE_CAP_BPS);
         assertEq(address(fetch), fetchAt);
         assertEq(address(bounties), bountiesAt);
-        graduation.wire(address(rc), IERC20(address(unb)));
         _mintUnb(address(pool), s.poolUnb);
         usdc.mint(address(pool), s.poolUsdc);
         pool.seed(s.poolUsdc, s.poolUnb);
@@ -213,7 +207,7 @@ abstract contract StackBase is Test {
     }
 
     function _owedUsdc(address coin, address who) internal view returns (uint256 u) {
-        (u,,) = stakes.owedOf(coin, who);
+        u = stakes.owedOf(coin, who);
     }
 
     function _lot(address coin, address who, uint64 delay) internal view returns (ICoinStakes.Lot memory l) {

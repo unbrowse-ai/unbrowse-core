@@ -9,12 +9,12 @@ import {CoinStakes} from "../../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../../src/coins/CoinBounties.sol";
 import {CoinState, ICoinStakes, ICoinBounties} from "../../../src/coins/ICoins.sol";
-import {MockGraduation, MockSettlement} from "../utils/CoinsMocks.sol";
+import {MockSettlement} from "../utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "../utils/StackMocks.sol";
 import {StackBase} from "../utils/StackBase.sol";
 
 /// @notice Audit round 2 (skills): a state machine over the whole mock stack that mixes what the existing handlers keep
-///         apart: two sites, a graduation that can be broken (sold out -> reopen -> refill loops), parked fetches
+///         apart: two sites, curves pushed as far as buys take them, parked fetches
 ///         completed in any order, pool fees with nobody earning, unstake/withdraw across epoch boundaries, and every
 ///         bounty step on either site's entries. Each property is checked against ghost books the contracts never see.
 contract PSMHandler is Test {
@@ -25,7 +25,6 @@ contract PSMHandler is Test {
     UNB public unb;
     MockUSDC public usdc;
     MockSettlement public settlement;
-    MockGraduation public graduation;
     MockUnbPool public pool;
 
     address[] public actors;
@@ -58,11 +57,10 @@ contract PSMHandler is Test {
         UNB unb_,
         MockUSDC usdc_,
         MockSettlement settlement_,
-        MockGraduation graduation_,
         MockUnbPool pool_
     ) external {
         (rc, stakes, fetch, bounties, unb, usdc) = (rc_, stakes_, fetch_, bounties_, unb_, usdc_);
-        (settlement, graduation, pool) = (settlement_, graduation_, pool_);
+        (settlement, pool) = (settlement_, pool_);
         for (uint256 i; i < actors.length; ++i) {
             vm.startPrank(actors[i]);
             unb.approve(address(rc), type(uint256).max);
@@ -92,24 +90,17 @@ contract PSMHandler is Test {
         unb.transfer(who, amount);
     }
 
-    // ─────────────────────────────────────────────── the curve and graduation
+    // ─────────────────────────────────────────────── the curve
     function buy(uint256 a, uint256 c, uint256 amount) external {
         (address coin,) = _coin(c);
         if (coin == address(0)) return;
         address who = _actor(a);
         amount = bound(amount, 1, 4000);
         _give(who, amount);
-        CoinState before = rc.stateOf(coin);
         vm.prank(who);
         try rc.buy(coin, amount, 0, block.timestamp, who) {
             _hit("buy");
-            CoinState s = rc.stateOf(coin);
-            if (s == CoinState.SoldOut) _hit("fill-left-soldout");
-            if (before == CoinState.SoldOut && s == CoinState.Graduated) _hit("buy-graduated-soldout");
-            if (before == CoinState.Graduated) _hit("pool-buy");
-        } catch {
-            if (before == CoinState.SoldOut) _hit("buy-into-soldout-refused");
-        }
+        } catch {}
     }
 
     function sell(uint256 a, uint256 c, uint256 frac) external {
@@ -120,27 +111,12 @@ contract PSMHandler is Test {
         if (bal == 0) return;
         uint256 n = bal * bound(frac, 1, 100) / 100;
         if (n == 0) return;
-        CoinState before = rc.stateOf(coin);
         vm.startPrank(who);
         IERC20(coin).approve(address(rc), n);
         try rc.sell(coin, n, 0, block.timestamp, who) {
             _hit("sell");
-            if (before == CoinState.SoldOut && rc.stateOf(coin) == CoinState.Trading) _hit("reopened");
         } catch {}
         vm.stopPrank();
-    }
-
-    function breakGraduation(bool broken) external {
-        graduation.setMode(broken ? MockGraduation.Mode.Revert : MockGraduation.Mode.Ok);
-        if (broken) _hit("graduation-broken");
-    }
-
-    function graduate(uint256 c) external {
-        (address coin,) = _coin(c);
-        if (coin == address(0)) return;
-        try rc.graduate(coin) {
-            _hit("graduated");
-        } catch {}
     }
 
     // ─────────────────────────────────────────────── staking
@@ -275,16 +251,6 @@ contract PSMHandler is Test {
         try fetch.withdraw() {
             _hit("owed-taken");
         } catch {}
-    }
-
-    function poolFees(uint256 c, uint256 amount) external {
-        (address coin,) = _coin(c);
-        if (coin == address(0) || rc.stateOf(coin) != CoinState.Graduated) return;
-        amount = bound(amount, 1, 500);
-        unb.transfer(address(graduation), amount);
-        if (stakes.earningOf(coin) == 0) _hit("fees-nobody-earning");
-        else _hit("fees-earning");
-        graduation.payFees(address(stakes), coin, amount, 0);
     }
 
     // ─────────────────────────────────────────────── bounties
@@ -425,22 +391,14 @@ contract PSMHandler is Test {
     }
 
     function report() external view {
-        string[28] memory keys = [
+        string[19] memory keys = [
             "moved",
             "unstake-pending",
             "unstake-earning",
-            "fees-earning",
             "released",
             "confirmed",
             "buy",
-            "fill-left-soldout",
-            "buy-graduated-soldout",
-            "pool-buy",
-            "buy-into-soldout-refused",
             "sell",
-            "reopened",
-            "graduation-broken",
-            "graduated",
             "stake",
             "unstake",
             "unstake-epoch>0",
@@ -450,7 +408,6 @@ contract PSMHandler is Test {
             "parked",
             "completed",
             "completed-by-other",
-            "fees-nobody-earning",
             "released-cross-site",
             "epoch-crossed",
             "settled"
@@ -487,7 +444,7 @@ contract PropertyStateMachineTest is StackBase {
         _list(entries[1], listers[0], keccak256("site-A"));
         _list(entries[2], listers[1], keccak256("site-B"));
         h = new PSMHandler(this, actors, listers, entries);
-        h.wire(rc, stakes, fetch, bounties, unb, usdc, settlement, graduation, pool);
+        h.wire(rc, stakes, fetch, bounties, unb, usdc, settlement, pool);
         _mintUnb(address(h), 1e15);
         // Two coins launched; the second entry of site A launches through a bounty confirmation.
         address c0 = _launch(listers[0], entries[0], 300);
@@ -503,29 +460,26 @@ contract PropertyStateMachineTest is StackBase {
         vm.stopPrank();
         _warpBy(10 minutes);
         targetContract(address(h));
-        bytes4[] memory sel = new bytes4[](22);
+        bytes4[] memory sel = new bytes4[](19);
         sel[0] = h.buy.selector;
         sel[1] = h.sell.selector;
-        sel[2] = h.breakGraduation.selector;
-        sel[3] = h.graduate.selector;
-        sel[4] = h.stake.selector;
-        sel[5] = h.unstake.selector;
-        sel[6] = h.withdraw.selector;
-        sel[7] = h.claim.selector;
-        sel[8] = h.setFetchDelay.selector;
-        sel[9] = h.pay.selector;
-        sel[10] = h.complete.selector;
-        sel[11] = h.takeOwed.selector;
-        sel[12] = h.poolFees.selector;
-        sel[13] = h.post.selector;
-        sel[14] = h.confirm.selector;
-        sel[15] = h.settle.selector;
-        sel[16] = h.release.selector;
-        sel[17] = h.refund.selector;
-        sel[18] = h.wait.selector;
-        sel[19] = h.pay.selector; // lines twice as often
-        sel[20] = h.probeReleases.selector;
-        sel[21] = h.move.selector;
+        sel[2] = h.stake.selector;
+        sel[3] = h.unstake.selector;
+        sel[4] = h.withdraw.selector;
+        sel[5] = h.claim.selector;
+        sel[6] = h.setFetchDelay.selector;
+        sel[7] = h.pay.selector;
+        sel[8] = h.complete.selector;
+        sel[9] = h.takeOwed.selector;
+        sel[10] = h.post.selector;
+        sel[11] = h.confirm.selector;
+        sel[12] = h.settle.selector;
+        sel[13] = h.release.selector;
+        sel[14] = h.refund.selector;
+        sel[15] = h.wait.selector;
+        sel[16] = h.pay.selector; // lines twice as often
+        sel[17] = h.probeReleases.selector;
+        sel[18] = h.move.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
@@ -554,20 +508,13 @@ contract PropertyStateMachineTest is StackBase {
     function invariant_stakes_solvent_per_token() public view {
         address[] memory cs = _coins();
         uint256 usdcOwed;
-        uint256 unbOwed;
         for (uint256 i; i < 3; ++i) {
             address c = cs[i];
             if (c == address(0)) continue;
             uint256 coinsOwed;
-            (uint256 wu, uint256 wc) = stakes.waitingOf(c);
-            unbOwed += wu;
-            coinsOwed += wc;
             for (uint256 a; a < actors.length + 2; ++a) {
                 address w = a < actors.length ? actors[a] : listers[a - actors.length];
-                (uint256 u, uint256 n, uint256 k) = stakes.owedOf(c, w);
-                usdcOwed += u;
-                unbOwed += n;
-                coinsOwed += k;
+                usdcOwed += stakes.owedOf(c, w);
                 ICoinStakes.Lot[] memory lots = stakes.lotsOf(c, w);
                 for (uint256 j; j < lots.length; ++j) {
                     coinsOwed += lots[j].earning + lots[j].pending + lots[j].unstaking;
@@ -576,7 +523,6 @@ contract PropertyStateMachineTest is StackBase {
             assertGe(IERC20(c).balanceOf(address(stakes)), coinsOwed, "stakes short of coins");
         }
         assertGe(usdc.balanceOf(address(stakes)), usdcOwed, "stakes short of USDC");
-        assertGe(unb.balanceOf(address(stakes)), unbOwed, "stakes short of UNB");
     }
 
     /// @notice The book's earning total is exactly the checked wallets' earning coins (rolled as the views roll them),
@@ -613,17 +559,17 @@ contract PropertyStateMachineTest is StackBase {
         assertEq(unb.balanceOf(address(bounties)), sum, "bounties UNB != amount + refundable");
     }
 
-    /// @notice The curve holds at least every Trading or SoldOut curve's counted reserves plus the fees it owes.
+    /// @notice The curve holds at least every curve's counted reserves plus the fees it owes, and never runs out.
     function invariant_curve_holds_its_reserves() public view {
         address[] memory cs = _coins();
         uint256 unbNeeded = rc.feesOf(platform);
         for (uint256 i; i < 3; ++i) {
             if (cs[i] == address(0)) continue;
             (CoinState s,, uint256 u, uint256 c) = rc.curveOf(cs[i]);
-            if (s == CoinState.Trading || s == CoinState.SoldOut) {
-                assertGe(IERC20(cs[i]).balanceOf(address(rc)), c, "curve short of coins");
-                unbNeeded += u;
-            }
+            assertEq(uint8(s), uint8(CoinState.Trading));
+            assertGt(c, 0, "the curve never runs out");
+            assertGe(IERC20(cs[i]).balanceOf(address(rc)), c, "curve short of coins");
+            unbNeeded += u;
         }
         assertGe(unb.balanceOf(address(rc)), unbNeeded, "curve short of UNB");
     }

@@ -6,10 +6,9 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {RouteCoin} from "../../src/coins/RouteCoin.sol";
-import {CoinState} from "../../src/coins/ICoins.sol";
 import {TestUNB} from "../utils/TestUNB.sol";
 import {CoinsBase} from "./utils/CoinsBase.sol";
-import {FeeOnTransferUNB, MockGraduation, ReentrantUNB, SilentReceiver} from "./utils/CoinsMocks.sol";
+import {FeeOnTransferUNB, ReentrantUNB, SilentReceiver} from "./utils/CoinsMocks.sol";
 
 /// @notice An attacker's own factory: clones RouteCoin's implementation at the same salt and arguments.
 contract SquatFactory {
@@ -18,7 +17,7 @@ contract SquatFactory {
     }
 }
 
-/// @notice Brief Part 3 items 5, 7, 10 and 15, and the paths around graduation (items 2 and 8), against `RouteCoins`.
+/// @notice Brief Part 3 items 5, 7, 10, 15 and 23 against `RouteCoins`.
 contract RouteCoinsAttacksTest is CoinsBase {
     // ─────────────────────────────────────────────────────────────── item 5: reentrancy
 
@@ -26,10 +25,9 @@ contract RouteCoinsAttacksTest is CoinsBase {
     /// behind one transient lock.
     function test_reentry_through_the_token_is_refused_everywhere() public {
         ReentrantUNB r = new ReentrantUNB();
-        RouteCoins.Config memory c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        RouteCoins.Config memory c = _config(SUPPLY, VIRTUAL_UNB);
         c.unb = IERC20(address(r));
         rc = new RouteCoins(c);
-        graduation.wire(address(rc), IERC20(address(r)));
         r.mint(lister, 1_000_000 ether);
         r.mint(address(r), 1_000_000 ether); // the token's own funds, to re-enter with
         vm.prank(lister);
@@ -39,13 +37,11 @@ contract RouteCoinsAttacksTest is CoinsBase {
         vm.prank(address(r));
         r.approve(address(rc), type(uint256).max);
 
-        bytes[] memory calls = new bytes[](6);
+        bytes[] memory calls = new bytes[](4);
         calls[0] = abi.encodeCall(RouteCoins.buy, (coin, 1 ether, 0, type(uint256).max, address(r)));
         calls[1] = abi.encodeCall(RouteCoins.sell, (coin, 1 ether, 0, type(uint256).max, address(r)));
         calls[2] = abi.encodeCall(RouteCoins.launch, (ENTRY2, 1 ether, 0, type(uint256).max, address(r)));
-        calls[3] = abi.encodeCall(RouteCoins.graduate, (coin));
-        calls[4] = abi.encodeCall(RouteCoins.withdrawFees, ());
-        calls[5] = abi.encodeCall(RouteCoins.graduateFromTrade, (coin));
+        calls[3] = abi.encodeCall(RouteCoins.withdrawFees, ());
 
         // In a buy: the pull of UNB calls back.
         r.arm(address(rc), calls);
@@ -59,28 +55,13 @@ contract RouteCoinsAttacksTest is CoinsBase {
         vm.stopPrank();
 
         assertEq(r.succeeded(), 0);
-        assertEq(r.errorCount(), 12);
-        for (uint256 i; i < 12; ++i) {
-            bytes4 expected = i % 6 == 5
-                ? RouteCoins.NotSelf.selector
-                : ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector;
-            assertEq(bytes4(r.errors(i)), expected);
+        assertEq(r.errorCount(), 8);
+        for (uint256 i; i < 8; ++i) {
+            assertEq(bytes4(r.errors(i)), ReentrancyGuardTransient.ReentrancyGuardReentrantCall.selector);
         }
     }
 
-    /// A graduation contract that tries to re-enter during `seed` is refused; the buy stands and nothing moved.
-    function test_a_graduation_that_re_enters_is_refused() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        graduation.setMode(MockGraduation.Mode.Reenter);
-        _buy(alice, coin, _fillAmount(coin));
-        assertFalse(graduation.reentered());
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut));
-        assertEq(IERC20(coin).balanceOf(address(graduation)), 0);
-        vm.expectRevert(MockGraduation.Refused.selector); // the public retry holds the lock too
-        rc.graduate(coin);
-    }
-
-    /// Route coins have no transfer hook: a contract receives them without being called.
+    /// Route coins have no transfer callback: a contract receives them without being called.
     function test_coins_reach_a_contract_without_calling_it() public {
         (address coin,) = _launch(lister, ENTRY, 1000 ether);
         SilentReceiver s = new SilentReceiver();
@@ -94,7 +75,7 @@ contract RouteCoinsAttacksTest is CoinsBase {
 
     function test_a_fee_on_transfer_unb_is_refused_on_the_first_pull() public {
         FeeOnTransferUNB f = new FeeOnTransferUNB();
-        RouteCoins.Config memory c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        RouteCoins.Config memory c = _config(SUPPLY, VIRTUAL_UNB);
         c.unb = IERC20(address(f));
         rc = new RouteCoins(c);
         f.mint(lister, 1000 ether);
@@ -108,8 +89,8 @@ contract RouteCoinsAttacksTest is CoinsBase {
 
     // ─────────────────────────────────────────────────────────────── item 7: donations
 
-    /// UNB and coins sent to `RouteCoins` unasked change no quote, no reserve, no price, no sale cap, and not what
-    /// graduation seeds: reserves are counted, never read from balances.
+    /// UNB and coins sent to `RouteCoins` unasked change no quote, no reserve, no price and no sale cap: reserves are
+    /// counted, never read from balances.
     function test_donations_change_nothing() public {
         (address coin, uint256 coins) = _launch(lister, ENTRY, 100_000 ether);
         _warpBy(SNIPE_WINDOW);
@@ -117,7 +98,7 @@ contract RouteCoinsAttacksTest is CoinsBase {
         (uint256 qb,,,) = rc.quoteBuy(coin, 5000 ether);
         (uint256 qs,) = rc.quoteSell(coin, coins / 2);
         uint256 p0 = rc.priceOf(coin);
-        uint256 fill0 = rc.quoteUnbForCoins(coin, c0 - rc.HELD());
+        uint256 need0 = rc.quoteUnbForCoins(coin, c0 / 2);
 
         _fund(stranger, 50_000_000 ether);
         vm.prank(stranger);
@@ -133,15 +114,15 @@ contract RouteCoinsAttacksTest is CoinsBase {
         (uint256 qs1,) = rc.quoteSell(coin, coins / 2);
         assertEq(qs1, qs);
         assertEq(rc.priceOf(coin), p0);
-        assertEq(rc.quoteUnbForCoins(coin, c0 - rc.HELD()), fill0);
+        assertEq(rc.quoteUnbForCoins(coin, c0 / 2), need0);
 
-        (, uint256 used, uint256 fee, uint256 tax) = rc.quoteBuy(coin, fill0);
-        _buy(alice, coin, fill0);
-        assertEq(graduation.seededUnb(coin), u0 + used - fee - tax);
-        assertEq(graduation.seededCoins(coin), rc.HELD());
+        (, uint256 used, uint256 fee, uint256 tax) = rc.quoteBuy(coin, 5000 ether);
+        assertEq(_buy(alice, coin, 5000 ether), qb);
+        (uint256 u2, uint256 c2) = _reserves(coin);
+        assertEq(u2, u0 + used - fee - tax);
         // The donations stay where they were sent, nobody's.
-        assertEq(unb.balanceOf(address(rc)), rc.feesOf(platform) + 50_000_000 ether);
-        assertEq(IERC20(coin).balanceOf(address(rc)), coins / 2);
+        assertEq(unb.balanceOf(address(rc)), u2 + rc.feesOf(platform) + 50_000_000 ether);
+        assertEq(IERC20(coin).balanceOf(address(rc)), c2 + coins / 2);
     }
 
     // ─────────────────────────────────────────────────────────────── item 15: CREATE2 squatting and front-running
@@ -199,41 +180,11 @@ contract RouteCoinsAttacksTest is CoinsBase {
         assertEq(u, 990 ether);
     }
 
-    // ─────────────────────────────────────────────────────────────── items 2 and 8: forcing graduation
-
-    /// Filling the curve buys every coin left at the curve's own price and nothing more: graduation pays its caller
-    /// nothing, and the filler cannot sell back into the curve to unwind (the pool's side is the graduation stage's).
-    function test_a_forced_fill_gains_nothing_from_graduation() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _warpBy(SNIPE_WINDOW);
-        uint256 fill = _fillAmount(coin);
-        (uint256 q, uint256 used,,) = rc.quoteBuy(coin, fill);
-        graduation.setMode(MockGraduation.Mode.Revert);
-        _fund(alice, fill);
-        vm.prank(alice);
-        uint256 out = rc.buy(coin, fill, 0, _now(), alice);
-        assertEq(out, q);
-        assertEq(unb.balanceOf(alice), fill - used);
-
-        graduation.setMode(MockGraduation.Mode.Ok);
-        uint256 unbBefore = unb.balanceOf(alice);
-        vm.prank(alice);
-        rc.graduate(coin);
-        assertEq(unb.balanceOf(alice), unbBefore);
-        assertEq(IERC20(coin).balanceOf(alice), out);
-        // Brief Part 3 item 2: unwinding in the pool at once returns less than the fill cost: the forced fill nets < 0.
-        vm.startPrank(alice);
-        IERC20(coin).approve(address(rc), out);
-        uint256 back = rc.sell(coin, out, 0, _now(), alice);
-        vm.stopPrank();
-        assertLt(back, used);
-    }
-
     // ─────────────────────────────────────────────────────────────── the snipe tax with a UNB that cannot burn
 
     function test_a_unb_without_burn_sends_the_tax_to_the_dead_address() public {
         TestUNB plain = new TestUNB(1_000_000 ether);
-        RouteCoins.Config memory c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        RouteCoins.Config memory c = _config(SUPPLY, VIRTUAL_UNB);
         c.unb = IERC20(address(plain));
         rc = new RouteCoins(c);
         plain.transfer(lister, 1000 ether);

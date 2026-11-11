@@ -5,9 +5,8 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Errors} from "@openzeppelin/contracts/interfaces/IERC6093.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {RouteCoin} from "../../src/coins/RouteCoin.sol";
-import {CoinState, ICoinGraduation, ICoinSettlement, IRouteCoins} from "../../src/coins/ICoins.sol";
+import {CoinState, ICoinSettlement, IRouteCoins} from "../../src/coins/ICoins.sol";
 import {CoinsBase} from "./utils/CoinsBase.sol";
-import {MockGraduation} from "./utils/CoinsMocks.sol";
 
 /// @notice Every function of `RouteCoins` and `RouteCoin`, and every revert.
 contract RouteCoinsTest is CoinsBase {
@@ -15,9 +14,6 @@ contract RouteCoinsTest is CoinsBase {
 
     function test_constructor_fixes_the_spec_numbers() public view {
         assertEq(rc.SUPPLY(), SUPPLY);
-        assertEq(rc.HELD(), 220_000_000 ether);
-        // HELD² / (SUPPLY − 2·HELD) = 2.2e26² / 5.6e26, floored.
-        assertEq(rc.VIRTUAL_COINS(), 86_428_571_428_571_428_571_428_571);
         assertEq(rc.VIRTUAL_UNB(), VIRTUAL_UNB);
         assertEq(rc.TRADE_FEE_BPS(), 100);
         assertEq(rc.SNIPE_START_BPS(), 5000);
@@ -26,63 +22,63 @@ contract RouteCoinsTest is CoinsBase {
         assertEq(address(rc.SETTLEMENT()), address(settlement));
         assertEq(rc.BOUNTIES(), bounties);
         assertEq(rc.FEE_RECIPIENT(), platform);
-        assertEq(address(rc.GRADUATION()), address(graduation));
-        assertEq(rc.GRADUATION_GAS(), GRADUATION_GAS);
         assertEq(RouteCoin(rc.IMPLEMENTATION()).FACTORY(), address(rc));
     }
 
     function test_constructor_refuses_zero_addresses() public {
-        RouteCoins.Config memory c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        RouteCoins.Config memory c = _config(SUPPLY, VIRTUAL_UNB);
         c.unb = IERC20(address(0));
         _expectBadDeploy(c, RouteCoins.ZeroAddress.selector);
-        c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        c = _config(SUPPLY, VIRTUAL_UNB);
         c.settlement = ICoinSettlement(address(0));
         _expectBadDeploy(c, RouteCoins.ZeroAddress.selector);
-        c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        c = _config(SUPPLY, VIRTUAL_UNB);
         c.bounties = address(0);
         _expectBadDeploy(c, RouteCoins.ZeroAddress.selector);
-        c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        c = _config(SUPPLY, VIRTUAL_UNB);
         c.feeRecipient = address(0);
         _expectBadDeploy(c, RouteCoins.ZeroAddress.selector);
     }
 
     function test_constructor_refuses_bad_numbers() public {
-        _expectBadDeploy(_config(SUPPLY, 5000, VIRTUAL_UNB), RouteCoins.BadConfig.selector); // holds back half
-        _expectBadDeploy(_config(SUPPLY, 10_001, VIRTUAL_UNB), RouteCoins.BadConfig.selector);
-        _expectBadDeploy(_config(0, CURVE_SHARE_BPS, VIRTUAL_UNB), RouteCoins.BadConfig.selector);
-        _expectBadDeploy(
-            _config(uint256(type(uint128).max) + 1, CURVE_SHARE_BPS, VIRTUAL_UNB), RouteCoins.BadConfig.selector
-        );
-        _expectBadDeploy(_config(SUPPLY, CURVE_SHARE_BPS, 0), RouteCoins.BadConfig.selector);
-        _expectBadDeploy(
-            _config(SUPPLY, CURVE_SHARE_BPS, uint256(type(uint128).max) + 1), RouteCoins.BadConfig.selector
-        );
-        RouteCoins.Config memory c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        _expectBadDeploy(_config(0, VIRTUAL_UNB), RouteCoins.BadConfig.selector);
+        _expectBadDeploy(_config(uint256(type(uint128).max) + 1, VIRTUAL_UNB), RouteCoins.BadConfig.selector);
+        _expectBadDeploy(_config(SUPPLY, 0), RouteCoins.BadConfig.selector);
+        _expectBadDeploy(_config(SUPPLY, uint256(type(uint128).max) + 1), RouteCoins.BadConfig.selector);
+        RouteCoins.Config memory c = _config(SUPPLY, VIRTUAL_UNB);
         c.snipeStartBps = 9900; // fee + tax would take every unit of a buy
         _expectBadDeploy(c, RouteCoins.BadConfig.selector);
-        c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
-        c.graduation = ICoinGraduation(address(0)); // coins held back with nowhere to graduate
+        c = _config(SUPPLY, VIRTUAL_UNB);
+        c.tradeFeeBps = 0;
         _expectBadDeploy(c, RouteCoins.BadConfig.selector);
-        c = _config(SUPPLY, 10_000, VIRTUAL_UNB); // nothing held back, yet a graduation named
-        _expectBadDeploy(c, RouteCoins.BadConfig.selector);
-        c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
-        c.graduationGas = 0;
+        c = _config(SUPPLY, VIRTUAL_UNB);
+        c.snipeWindow = 0; // a tax with no window to fall over
         _expectBadDeploy(c, RouteCoins.BadConfig.selector);
     }
 
-    function test_a_curve_that_holds_nothing_back_needs_no_graduation_and_never_sells_out() public {
-        RouteCoins.Config memory c = _config(SUPPLY, 10_000, VIRTUAL_UNB);
-        c.graduation = ICoinGraduation(address(0));
-        c.graduationGas = 0;
-        rc = new RouteCoins(c);
-        vm.prank(lister);
-        unb.approve(address(rc), type(uint256).max);
-        assertEq(rc.HELD(), 0);
-        assertEq(rc.VIRTUAL_COINS(), 0);
+    // ─────────────────────────────────────────────────────────────── the top of the curve
+
+    /// @notice The whole supply is on the curve and there are no virtual coins, so a buy gets
+    ///         `⌊net·coins/(unb + virtualUnb + net)⌋`, always fewer than the coins left: the most UNB one trade takes,
+    ///         after as much UNB as exists has bought, still leaves coins on the curve, takes all its UNB (there is no
+    ///         rest to refund), and the coin trades on. The model's `quoteBuy` with no holdback is the same rule.
+    function test_the_curve_never_runs_out_a_buy_of_any_size_leaves_coins_on_it() public {
         (address coin,) = _launch(lister, ENTRY, 1_000_000_000 ether); // as much UNB as exists
+        uint256 most = rc.MAX_AMOUNT();
+        uint256 got = _buy(alice, coin, most);
+        (uint256 u, uint256 c) = _reserves(coin);
+        assertGt(c, 0, "coins left on the curve");
+        assertEq(unb.balanceOf(alice), 0, "all of it taken, nothing to refund");
         assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Trading));
-        (, uint256 coins) = _reserves(coin);
-        assertGt(coins, 0);
+        assertEq(rc.quoteUnbForCoins(coin, c), type(uint256).max, "the last coin is never for sale");
+        assertLe(u, unb.balanceOf(address(rc)));
+        // So high a price buys nothing for a million UNB; sold back, the coin trades on.
+        _fund(bob, 1_000_000 ether);
+        vm.prank(bob);
+        vm.expectRevert(RouteCoins.NothingBought.selector);
+        rc.buy(coin, 1_000_000 ether, 0, _now(), bob);
+        assertGt(_sell(alice, coin, got), 0);
+        assertGt(_buy(bob, coin, 1_000_000 ether), 0, "and it trades on");
     }
 
     // ─────────────────────────────────────────────────────────────── launch
@@ -93,7 +89,7 @@ contract RouteCoinsTest is CoinsBase {
         // 1% fee rounded up, the net floored into the opening reserves, no tax.
         uint256 fee = 3000 ether;
         uint256 net = 297_000 ether;
-        uint256 expected = net * (SUPPLY + rc.VIRTUAL_COINS()) / (VIRTUAL_UNB + net);
+        uint256 expected = net * SUPPLY / (VIRTUAL_UNB + net);
         _fund(lister, 300_000 ether);
         vm.expectEmit(true, true, true, true, address(rc));
         emit IRouteCoins.Launched(ENTRY, predicted, lister);
@@ -178,7 +174,7 @@ contract RouteCoinsTest is CoinsBase {
         rc.launch(ENTRY, 1000 ether, 0, _now(), address(0));
         vm.expectRevert(RouteCoins.NothingBought.selector); // one wei nets nothing after the fee: no coin without a buy
         rc.launch(ENTRY, 1, 0, _now(), lister);
-        uint256 out = 1000 ether * 9900 / 10_000 * (SUPPLY + rc.VIRTUAL_COINS()) / (VIRTUAL_UNB + 990 ether);
+        uint256 out = 1000 ether * 9900 / 10_000 * SUPPLY / (VIRTUAL_UNB + 990 ether);
         vm.expectRevert(abi.encodeWithSelector(RouteCoins.Slippage.selector, out, out + 1));
         rc.launch(ENTRY, 1000 ether, out + 1, _now(), lister);
         vm.stopPrank();
@@ -303,168 +299,6 @@ contract RouteCoinsTest is CoinsBase {
         rc.buy(coin, 1000 ether, 0, _now(), stranger);
     }
 
-    // ─────────────────────────────────────────────────────────────── selling out and graduation
-
-    function test_the_filling_buy_takes_only_the_unb_it_needs_and_graduates() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _warpBy(SNIPE_WINDOW);
-        (, uint256 c0) = _reserves(coin);
-        uint256 sellable = c0 - rc.HELD();
-        uint256 offer = 1_000_000_000 ether;
-        (uint256 q, uint256 used, uint256 fee,) = rc.quoteBuy(coin, offer);
-        assertEq(q, sellable);
-        assertLt(used, offer);
-        assertEq(used, rc.quoteUnbForCoins(coin, sellable));
-        _fund(alice, offer);
-        vm.expectEmit(true, false, false, false, address(rc));
-        emit IRouteCoins.SoldOut(coin);
-        vm.prank(alice);
-        // The least is a price: scaled to the UNB used, so a full-size floor still fills.
-        uint256 out = rc.buy(coin, offer, sellable * offer / used, _now(), alice);
-        assertEq(out, sellable);
-        assertEq(unb.balanceOf(alice), offer - used); // the rest never left
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-        (uint256 u, uint256 c) = _reserves(coin);
-        assertEq(u, 0);
-        assertEq(c, 0);
-        assertEq(graduation.seededCoins(coin), rc.HELD());
-        assertEq(graduation.seededUnb(coin), 1000 ether - 10 ether + used - fee);
-        assertEq(unb.balanceOf(address(graduation)), graduation.seededUnb(coin));
-        assertEq(IERC20(coin).balanceOf(address(graduation)), rc.HELD());
-        assertEq(IERC20(coin).balanceOf(address(rc)), 0);
-        assertEq(unb.balanceOf(address(rc)), rc.feesOf(platform)); // only the fees stay behind
-    }
-
-    function test_the_curve_terminal_price_is_the_pools_opening_price() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _buy(alice, coin, _fillAmount(coin));
-        (uint256 ur, uint256 cr) = (graduation.seededUnb(coin) + VIRTUAL_UNB, rc.HELD() + rc.VIRTUAL_COINS());
-        uint256 curveLast = ur * 1e18 / cr;
-        uint256 poolFirst = graduation.priceOf(coin);
-        assertApproxEqRel(curveLast, poolFirst, 1e6); // within a millionth of a percent: rounding only
-        assertEq(rc.priceOf(coin), poolFirst); // a graduated coin's price is its pool's
-    }
-
-    function test_a_graduation_that_fails_leaves_the_buy_standing_and_anyone_retries() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        graduation.setMode(MockGraduation.Mode.Revert);
-        uint256 fill = _fillAmount(coin);
-        _fund(alice, fill);
-        vm.expectEmit(true, false, false, false, address(rc));
-        emit IRouteCoins.GraduationFailed(coin);
-        vm.prank(alice);
-        uint256 out = rc.buy(coin, fill, 0, _now(), alice);
-        assertEq(IERC20(coin).balanceOf(alice), out);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut));
-        (uint256 u, uint256 c) = _reserves(coin);
-        assertEq(c, rc.HELD());
-        assertEq(IERC20(coin).balanceOf(address(rc)), rc.HELD()); // the failed try unwound its transfers
-        assertEq(unb.balanceOf(address(graduation)), 0);
-
-        // Sold out: a buy retries graduation, which still fails, and has nothing on the curve to buy.
-        _fund(bob, 1 ether);
-        vm.prank(bob);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.SoldOut));
-        rc.buy(coin, 1 ether, 0, _now(), bob);
-        assertEq(rc.quoteUnbForCoins(coin, 1), type(uint256).max);
-        // A sale retries graduation too; a sale of dust pays nothing either way, and is refused before it reopens.
-        vm.prank(alice);
-        vm.expectRevert(RouteCoins.NothingSold.selector);
-        rc.sell(coin, 1, 0, _now(), alice);
-
-        vm.expectRevert(MockGraduation.Refused.selector);
-        rc.graduate(coin);
-        graduation.setMode(MockGraduation.Mode.Ok);
-        uint256 strangerUnb = unb.balanceOf(stranger);
-        vm.prank(stranger);
-        rc.graduate(coin);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-        assertEq(graduation.seededUnb(coin), u);
-        assertEq(unb.balanceOf(stranger), strangerUnb); // graduation pays its caller nothing
-        assertEq(IERC20(coin).balanceOf(stranger), 0);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.Graduated));
-        rc.graduate(coin);
-    }
-
-    function test_a_graduation_that_burns_its_gas_leaves_the_buy_standing() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        graduation.setMode(MockGraduation.Mode.Spin);
-        _buy(alice, coin, _fillAmount(coin));
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut));
-    }
-
-    /// Brief Part 3 items 8 and 24: a filling buy without gas for graduation is refused whole, never half-applied.
-    function test_a_filling_buy_without_gas_for_graduation_reverts_low_gas() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        uint256 fill = _fillAmount(coin);
-        _fund(alice, fill);
-        vm.prank(alice);
-        vm.expectRevert(RouteCoins.LowGas.selector);
-        rc.buy{gas: GRADUATION_GAS}(coin, fill, 0, _now(), alice);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Trading));
-        assertEq(unb.balanceOf(alice), fill);
-    }
-
-    function test_graduate_refuses_a_trading_coin_and_graduate_from_buy_refuses_callers() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.Trading));
-        rc.graduate(coin);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.None));
-        rc.graduate(address(0xBEEF));
-        vm.prank(stranger);
-        vm.expectRevert(RouteCoins.NotSelf.selector);
-        rc.graduateFromTrade(coin);
-    }
-
-    /// Audit Medium 2: a graduated coin's buy and sale go to its pool through the same calls, with the minimum and the
-    /// deadline forwarded, no curve fee or tax, and no allowance left behind.
-    function test_a_graduated_coin_trades_in_its_pool_through_buy_and_sell() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _buy(alice, coin, _fillAmount(coin));
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-        uint256 fees0 = rc.feesOf(platform);
-        (uint256 q, uint256 used, uint256 fee, uint256 tax) = rc.quoteBuy(coin, 1000 ether);
-        assertEq(q, graduation.quoteBuy(coin, 1000 ether));
-        assertEq(used, 1000 ether);
-        assertEq(fee + tax, 0);
-        _fund(bob, 1000 ether);
-        vm.prank(bob);
-        vm.expectRevert(MockGraduation.Slippage.selector);
-        rc.buy(coin, 1000 ether, q + 1, _now(), bob); // the minimum goes through
-        vm.prank(bob);
-        vm.expectRevert(RouteCoins.PastDeadline.selector);
-        rc.buy(coin, 1000 ether, q, _now() - 1, bob);
-        vm.expectEmit(true, true, true, true, address(rc));
-        emit IRouteCoins.Bought(coin, bob, bob, 1000 ether, q, 0, 0, 0, 0);
-        vm.prank(bob);
-        assertEq(rc.buy(coin, 1000 ether, q, _now(), bob), q);
-        assertEq(IERC20(coin).balanceOf(bob), q);
-        assertEq(rc.feesOf(platform), fees0); // no curve fee on a pool trade
-        assertEq(unb.allowance(address(rc), address(graduation)), 0);
-        assertEq(unb.balanceOf(address(rc)), fees0); // nothing stays behind
-
-        (uint256 s,) = rc.quoteSell(coin, q);
-        assertEq(s, graduation.quoteSell(coin, q));
-        vm.startPrank(bob);
-        IERC20(coin).approve(address(rc), q);
-        assertEq(rc.sell(coin, q, s, _now(), bob), s);
-        vm.stopPrank();
-        assertEq(unb.balanceOf(bob), s);
-        assertEq(IERC20(coin).allowance(address(rc), address(graduation)), 0);
-        assertEq(rc.snipeTaxBps(coin), 0);
-        assertEq(rc.lastTradeAt(coin), _now());
-    }
-
-    function test_a_launch_buy_that_sells_the_curve_out_graduates_at_launch() public {
-        _fund(lister, 1_000_000_000 ether);
-        vm.prank(lister);
-        (address coin, uint256 out) = rc.launch(ENTRY, 1_000_000_000 ether, 0, _now(), lister);
-        assertEq(out, SUPPLY - rc.HELD());
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-    }
-
-    // ─────────────────────────────────────────────────────────────── sell
-
     function test_sell_pays_the_quote_less_the_fee() public {
         (address coin, uint256 coins) = _launch(lister, ENTRY, 100_000 ether);
         _warpBy(1 hours);
@@ -550,8 +384,8 @@ contract RouteCoinsTest is CoinsBase {
         (address coin,) = _launch(lister, ENTRY, 1000 ether);
         (, uint256 c) = _reserves(coin);
         assertEq(rc.quoteUnbForCoins(coin, 0), type(uint256).max);
-        assertEq(rc.quoteUnbForCoins(coin, c - rc.HELD() + 1), type(uint256).max);
-        assertLt(rc.quoteUnbForCoins(coin, c - rc.HELD()), type(uint256).max);
+        assertEq(rc.quoteUnbForCoins(coin, c), type(uint256).max); // the last coin is never for sale
+        assertLt(rc.quoteUnbForCoins(coin, c - 1), type(uint256).max);
     }
 
     function test_the_price_rises_with_buys_and_falls_with_sales() public {
@@ -589,15 +423,6 @@ contract RouteCoinsTest is CoinsBase {
         uint256 p = rc.priceOf(coin); // a hair above the start: the round trip's fees stayed in the curve
         _warpBy(600);
         assertEq(rc.observe(coin), before + p * 600);
-    }
-
-    function test_a_graduated_coin_observes_through_its_pool() public {
-        (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _warpBy(10);
-        _buy(alice, coin, _fillAmount(coin));
-        uint256 atGraduation = rc.observe(coin);
-        _warpBy(10);
-        assertEq(rc.observe(coin), atGraduation + graduation.priceOf(coin) * 10);
     }
 
     // ─────────────────────────────────────────────────────────────── helpers

@@ -2573,16 +2573,16 @@ module coins {
 
 /// The design with Lewis's decisions of 10 Nov 2026: the first fetch buys the coin and stakes it for the payer, a
 /// bounty is a limit order, stakers choose their exit delay, the rank reads a one-day price average and no identity
-/// weight. Graduation, coins keyed by content identifier,
-/// no default dev buy, no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
+/// weight. No graduation (11 Nov 2026: the curve is the permanent market, no holdback, no pool), coins keyed by content
+/// identifier, no default dev buy, no fraud proofs. The traces under test/coins/fixtures/quint come from this module.
 module coins_current {
-  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 
-/// The fork's §102 item 1: the curve is the permanent market; no holdback, no pool.
-module coins_no_graduation {
-  import coins(GRADUATION = false, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
+/// `coins_current` with graduation (`coin.graduate`), the design until 11 Nov 2026, kept as a comparison.
+module coins_graduation {
+  import coins(GRADUATION = true, KEY_BY_ROUTE = false, DEV_BUY_DEFAULT = false, FRAUD_PROOFS = false,
     BOUNTY_DEV_BUY = false, NET = 1000, FETCH_BUYS = true, BOUNTY_LIMIT = true, CHOSEN_EXIT = true, RANK_WINDOW = 1440, FETCH_STAKES = true, NO_WEIGHT = true, FETCH_PAYS = true, BOND = 0, SLASH = "none", SLASH_ON_REPORTS = false).*
 }
 

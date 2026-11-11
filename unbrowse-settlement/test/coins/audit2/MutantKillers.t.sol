@@ -4,26 +4,18 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {StackBase} from "../utils/StackBase.sol";
 import {RouteCoins} from "../../../src/coins/RouteCoins.sol";
-import {CoinState, ICoinGraduation, ICoinSettlement} from "../../../src/coins/ICoins.sol";
+import {ICoinSettlement} from "../../../src/coins/ICoins.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {MockUnbPool} from "../utils/StackMocks.sol";
 import {CoinStakes} from "../../../src/coins/CoinStakes.sol";
+import {CoinFetch} from "../../../src/coins/CoinFetch.sol";
+import {CoinBounties} from "../../../src/coins/CoinBounties.sol";
+import {MockUSDC} from "../utils/StackMocks.sol";
+import {FeeOnTransferUNB} from "../utils/CoinsMocks.sol";
 
-/// @dev A graduation that says yes and records the gas its `seed` was given.
-contract GasProbeGraduation {
-    uint256 public gasAtSeed;
-
-    function seedable(address, uint256, uint256) external pure returns (bool) {
-        return true;
-    }
-
-    function seed(address, uint256, uint256) external {
-        gasAtSeed = gasleft();
-    }
-}
-
-/// @notice Audit round 2 (skills): one test per real surviving mutant of the manual campaign. Each passes on the
-///         unmodified source and fails on its mutant.
+/// @notice Audit round 2 (skills): one test per real surviving mutant of the manual campaign that still applies (RC07,
+///         RC26, CB13 and CG10 were in code removed on 11 November 2026). Each passes on the unmodified source and fails on
+///         its mutant.
 contract MutantKillersTest is StackBase {
     bytes32 private constant E = keccak256("entry");
     address private lister = makeAddr("lister");
@@ -39,26 +31,6 @@ contract MutantKillersTest is StackBase {
         _warpBy(1 hours); // past the snipe window
     }
 
-    /// Kills RC07 (`least` on the filling buy rounded down): the filling buy's `minCoins` is a price, scaled to the UNB
-    /// used and rounded UP, so a minimum a hair above what the used UNB buys is refused.
-    function test_RC07_filling_buy_minimum_scales_rounding_up() public {
-        (,,, uint256 c) = rc.curveOf(coin);
-        uint256 s = c - rc.HELD();
-        uint256 used = rc.quoteUnbForCoins(coin, s);
-        uint256 unbIn = 2 * used + 1;
-        uint256 minCoins = s * unbIn / used + 1; // minCoins·used/unbIn is in (s, s+1)
-        assertGt(minCoins * used % unbIn, 0, "pick a non-integer scaled minimum");
-        _fundUnb(alice, unbIn);
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(RouteCoins.Slippage.selector, s, s + 1));
-        rc.buy(coin, unbIn, minCoins, _now(), alice);
-        // One coin-wei less of minimum and the same buy fills, at exactly `used`.
-        vm.prank(alice);
-        uint256 out = rc.buy(coin, unbIn, s * unbIn / used, _now(), alice);
-        assertEq(out, s);
-        assertEq(unb.balanceOf(alice), unbIn - used);
-    }
-
     /// Kills RC28 (no upper bound on the snipe start): 9,001 bps with a 1% fee passes `fee + start < BPS` but is above
     /// `MAX_SNIPE_START_BPS` and must be refused.
     function test_RC28_snipe_start_above_its_bound_is_refused() public {
@@ -67,10 +39,7 @@ contract MutantKillersTest is StackBase {
             settlement: ICoinSettlement(address(settlement)),
             bounties: address(bounties),
             feeRecipient: platform,
-            graduation: ICoinGraduation(address(graduation)),
-            graduationGas: 700_000,
             supply: 1_000_000_000 ether,
-            curveShareBps: 7800,
             virtualUnb: 30_000_000 ether,
             tradeFeeBps: 100,
             snipeStartBps: 9001,
@@ -82,54 +51,38 @@ contract MutantKillersTest is StackBase {
         new RouteCoins(cfg); // the bound itself is accepted
     }
 
-    /// Kills RC26 (no EIP-150 headroom): at the least gas with which a filling buy succeeds, the graduation try must
-    /// still have been given all of GRADUATION_GAS, exactly as with plenty of gas, so nobody can starve it.
-    function test_RC26_the_graduation_try_always_gets_its_whole_gas() public {
-        GasProbeGraduation probe = new GasProbeGraduation();
-        RouteCoins rc2 = new RouteCoins(
+    /// Kills CB15 (`post` accepting a short delivery): a UNB that keeps part of every transfer delivers less than the
+    ///         amount posted, and the post is refused rather than booking UNB the contract does not hold.
+    function test_CB15_a_post_that_delivers_short_is_refused() public {
+        FeeOnTransferUNB f = new FeeOnTransferUNB();
+        MockUSDC u = new MockUSDC();
+        MockUnbPool p = new MockUnbPool(IERC20(address(u)), IERC20(address(f)));
+        uint256 n = vm.getNonce(address(this));
+        address fetchAt = vm.computeCreateAddress(address(this), n + 2);
+        address bountiesAt = vm.computeCreateAddress(address(this), n + 3);
+        RouteCoins r = new RouteCoins(
             RouteCoins.Config({
-                unb: IERC20(address(unb)),
+                unb: IERC20(address(f)),
                 settlement: ICoinSettlement(address(settlement)),
-                bounties: address(bounties),
+                bounties: bountiesAt,
                 feeRecipient: platform,
-                graduation: ICoinGraduation(address(probe)),
-                graduationGas: 700_000,
                 supply: 1_000_000_000 ether,
-                curveShareBps: 7800,
                 virtualUnb: 30_000_000 ether,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
                 snipeWindow: 5 minutes
             })
         );
-        bytes32 e2 = keccak256("entry-2");
-        settlement.setEntry(e2, address(this), true);
-        _mintUnb(address(this), 200_000_000 ether);
-        unb.approve(address(rc2), type(uint256).max);
-        (address c2,) = rc2.launch(e2, 1_000_000 ether, 0, _now(), address(this));
-        _warpBy(1 hours);
-        uint256 fill = rc2.quoteUnbForCoins(c2, IERC20(c2).balanceOf(address(rc2)) - rc2.HELD());
-        bytes memory call = abi.encodeCall(rc2.buy, (c2, fill, 0, _now(), address(this)));
-        uint256 snap = vm.snapshotState();
-        (bool ok,) = address(rc2).call{gas: 5_000_000}(call);
-        assertTrue(ok);
-        assertEq(uint8(rc2.stateOf(c2)), uint8(CoinState.Graduated));
-        uint256 full = probe.gasAtSeed();
-        vm.revertToState(snap);
-        uint256 lo = 300_000;
-        uint256 hi = 5_000_000;
-        while (lo + 1 < hi) {
-            uint256 mid = (lo + hi) / 2;
-            uint256 s2 = vm.snapshotState();
-            (bool ok2,) = address(rc2).call{gas: mid}(call);
-            bool graduated = ok2 && rc2.stateOf(c2) == CoinState.Graduated;
-            vm.revertToState(s2);
-            if (graduated) hi = mid;
-            else lo = mid;
-        }
-        (ok,) = address(rc2).call{gas: hi}(call);
-        assertTrue(ok);
-        assertEq(probe.gasAtSeed(), full, "the try ran with less than GRADUATION_GAS");
+        CoinStakes s = new CoinStakes(r, IERC20(address(u)), settlement, fetchAt, 1 days);
+        new CoinFetch(CoinFetch.Config(settlement, r, s, p, IERC20(address(u)), 1_500_000, 100, 15 minutes));
+        CoinBounties b = new CoinBounties(r, s, settlement, p, 5000, 500);
+        f.mint(alice, 1000 ether);
+        vm.startPrank(alice);
+        f.approve(address(b), type(uint256).max);
+        vm.expectRevert(abi.encodeWithSelector(CoinBounties.UnbNotReceived.selector, 1000 ether, 990 ether));
+        b.post(keccak256("site.example"), 1000 ether, 0, uint64(_now() + 1 days));
+        vm.stopPrank();
+        assertEq(b.bountyCount(), 0);
     }
 
     /// Kills CF11 (the fetch's swap not checking the pool took exactly `usdcIn`): a pool that hands some USDC back

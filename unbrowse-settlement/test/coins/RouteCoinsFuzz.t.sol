@@ -7,7 +7,7 @@ import {CoinsBase} from "./utils/CoinsBase.sol";
 
 /// @notice Fuzzed properties of one curve step at the spec's numbers (brief Part 3 item 1: rounding favours the curve).
 contract RouteCoinsFuzzTest is CoinsBase {
-    uint256 private constant MAX_IN = 200_000_000 ether; // more than fills a curve from any state
+    uint256 private constant MAX_IN = 200_000_000 ether; // several times the virtual UNB
 
     address private coin;
 
@@ -17,8 +17,7 @@ contract RouteCoinsFuzzTest is CoinsBase {
         (coin,) = _launch(lister, ENTRY, launchIn);
         _warpBy(bound(dt, 0, 2 * SNIPE_WINDOW));
         preIn = bound(preIn, 0, 50_000_000 ether);
-        if (preIn >= 1 ether && rc.stateOf(coin) == CoinState.Trading) _buy(bob, coin, preIn);
-        vm.assume(rc.stateOf(coin) == CoinState.Trading);
+        if (preIn >= 1 ether) _buy(bob, coin, preIn);
     }
 
     function testFuzz_a_buy_raises_the_price(uint256 launchIn, uint256 preIn, uint256 dt, uint256 unbIn) public {
@@ -27,7 +26,7 @@ contract RouteCoinsFuzzTest is CoinsBase {
         uint256 p0 = rc.priceOf(coin);
         (uint256 k0) = _k();
         _buy(alice, coin, unbIn);
-        if (rc.stateOf(coin) != CoinState.Trading) return; // graduated: priced by the pool from here
+        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Trading)); // the curve never runs out
         assertGt(rc.priceOf(coin), p0);
         assertGe(_k(), k0);
     }
@@ -51,7 +50,6 @@ contract RouteCoinsFuzzTest is CoinsBase {
         unbIn = bound(unbIn, 1 ether, MAX_IN);
         (, uint256 used,,) = rc.quoteBuy(coin, unbIn);
         uint256 got = _buy(alice, coin, unbIn);
-        vm.assume(rc.stateOf(coin) == CoinState.Trading); // a filled curve trades no more on it
         uint256 back = _sell(alice, coin, got);
         assertLt(back, used);
     }
@@ -96,7 +94,8 @@ contract RouteCoinsFuzzTest is CoinsBase {
     ) public {
         _at(launchIn, preIn, dt);
         (, uint256 c) = _reserves(coin);
-        uint256 n = bound(want, 1, c - rc.HELD());
+        // Up to half the curve: the coins near its top cost more UNB than one trade may offer (2^128).
+        uint256 n = bound(want, 1, c / 2);
         uint256 g = rc.quoteUnbForCoins(coin, n);
         (uint256 out,,,) = rc.quoteBuy(coin, g);
         assertGe(out, n);
@@ -122,9 +121,7 @@ contract RouteCoinsFuzzTest is CoinsBase {
         unbIn = bound(unbIn, 1 ether, 50_000_000 ether);
         uint256 fee = (unbIn * TRADE_FEE_BPS + 9999) / 10_000;
         uint256 net = unbIn * (10_000 - TRADE_FEE_BPS) / 10_000;
-        uint256 cr = SUPPLY + rc.VIRTUAL_COINS();
-        uint256 expected = net * cr / (VIRTUAL_UNB + net);
-        if (expected > SUPPLY - rc.HELD()) return; // a launch that fills: covered in the unit tests
+        uint256 expected = net * SUPPLY / (VIRTUAL_UNB + net);
         (, uint256 out) = _launch(lister, ENTRY, unbIn);
         assertEq(out, expected);
         assertEq(rc.feesOf(platform), fee);

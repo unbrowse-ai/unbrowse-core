@@ -477,20 +477,20 @@ minutes.
 
 | Module | `GRADUATION` | `KEY_BY_ROUTE` | `DEV_BUY_DEFAULT` | `FRAUD_PROOFS` | `BOUNTY_DEV_BUY` | `NET` | `FETCH_BUYS` | `FETCH_STAKES` | `FETCH_PAYS` | `BOUNTY_LIMIT` | `CHOSEN_EXIT` | `RANK_WINDOW` | `NO_WEIGHT` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `coins_current` | on | off | off | off | off | 1,000 | on | on | on | on | on | 1,440 | on |
-| `coins_no_graduation` | off | · | · | · | · | · | · | · | · | · | · | · | · |
-| `coins_route_key` | · | on | · | · | · | · | · | · | · | · | · | · | · |
-| `coins_dev_buy` | · | · | on | · | · | · | · | · | · | · | · | · | · |
-| `coins_fraud_proofs` | · | · | · | on | · | · | · | · | · | · | · | · | · |
-| `coins_bounty_dev_buy` | · | · | · | · | on | · | · | · | · | · | · | · | · |
-| `coins_small_net` | · | · | · | · | · | 10 | · | · | · | · | · | · | · |
-| `coins_alone` | · | · | · | · | · | 0 | · | · | · | · | · | · | · |
-| `coins_fetch_unstaked` | · | · | · | · | · | · | · | off | · | · | · | · | · |
-| `coins_all_buy` | · | · | · | · | · | · | · | · | off | · | · | · | · |
-| `coins_weighted` | · | · | · | · | · | · | · | · | · | · | · | · | off |
-| `coins_weighted_small` | · | · | · | · | · | 10 | · | · | · | · | · | · | off |
-| `coins_before` | · | · | · | · | · | · | off | off | off | off | off | 4,320 | off |
-| `coins_before_small` | · | · | · | · | · | 10 | off | off | off | off | off | 4,320 | off |
+| `coins_current` | off | off | off | off | off | 1,000 | on | on | on | on | on | 1,440 | on |
+| `coins_graduation` | on | · | · | · | · | · | · | · | · | · | · | · | · |
+| `coins_route_key` | on | on | · | · | · | · | · | · | · | · | · | · | · |
+| `coins_dev_buy` | on | · | on | · | · | · | · | · | · | · | · | · | · |
+| `coins_fraud_proofs` | on | · | · | on | · | · | · | · | · | · | · | · | · |
+| `coins_bounty_dev_buy` | on | · | · | · | on | · | · | · | · | · | · | · | · |
+| `coins_small_net` | on | · | · | · | · | 10 | · | · | · | · | · | · | · |
+| `coins_alone` | on | · | · | · | · | 0 | · | · | · | · | · | · | · |
+| `coins_fetch_unstaked` | on | · | · | · | · | · | · | off | · | · | · | · | · |
+| `coins_all_buy` | on | · | · | · | · | · | · | · | off | · | · | · | · |
+| `coins_weighted` | on | · | · | · | · | · | · | · | · | · | · | · | off |
+| `coins_weighted_small` | on | · | · | · | · | 10 | · | · | · | · | · | · | off |
+| `coins_before` | on | · | · | · | · | · | off | off | off | off | off | 4,320 | off |
+| `coins_before_small` | on | · | · | · | · | 10 | off | off | off | off | off | 4,320 | off |
 
 The four modules of 11 November that add a bond or slashing (`BOND`, `SLASH`, `SLASH_ON_REPORTS`; off everywhere
 above) are in [their own table](#the-modules).
@@ -556,14 +556,15 @@ rule was changed to make anything pass.
 | `a_stayer_cant_keep_a_broken_route_on_top` | 72 hours after a break, a broken entry doesn't outrank a working one for the same route | holds in sampling; **fails** in a scenario (F13). Not in `check.sh` |
 
 The witnesses each say a path is never taken, and each is violated, so each path is reached: a launch, a bounty launch,
-a bounty buying a trading coin, a snipe, a sale, a graduation, a pool trade, pool fees collected, an unstake withdrawn,
+a bounty buying a trading coin, a snipe, a sale, an unstake withdrawn,
 a failed paid call, a known break landing, a fetch that buys, a pick by rank, an exploration pick, a pick after a failed
 call, counted rank, one and two weighted attacker wallets, Sybil feedback that counts, a sale lowering a broken route's
 rank, a broken route ranked beside a working one, an exact copy, a near copy outranking its original, a near copy's
-coin, a refunded bounty and a bounty released by use, all in `coins_current`. Holders paid, a holder's claim and a
+coin, a refunded bounty and a bounty released by use, all in `coins_current`; a graduation, a pool trade and pool fees
+collected in `coins_graduation`. Holders paid, a holder's claim and a
 bounty buying locked launch coins are 9 Nov paths and are reached in `coins_before`; a dev buy in `coins_dev_buy`; a
-fraud proof in `coins_fraud_proofs`. Two stay unreached, as they should: no graduation in `coins_no_graduation`, and no
-fraud proof in `coins_current`.
+fraud proof in `coins_fraud_proofs`. Two stay unreached, as they should: no graduation and no fraud proof in
+`coins_current`.
 
 Sampling now reaches a broken entry ranked beside a working one for the same route, since the pick became an action.
 It still doesn't break `a_stayer_cant_keep_a_broken_route_on_top`: 10,000 samples of 30 steps on `coins_current` with
@@ -577,7 +578,7 @@ hours. The scenario under F13 breaks it.
 rows are at 2,000 samples of 20 steps, seed `0x1`. An expected violation is searched for at 10,000 samples of 30 steps
 under up to ten seeds, stopping at the first that finds it; every one here was found at seed `0x5`.
 
-**`all_invariants`:** ok on `coins_current`, `coins_no_graduation`, `coins_route_key`, `coins_dev_buy`,
+**`all_invariants`:** ok on `coins_current`, `coins_graduation`, `coins_route_key`, `coins_dev_buy`,
 `coins_fraud_proofs`, `coins_bounty_dev_buy`, `coins_small_net`, `coins_before`, `coins_weighted` and `coins_all_buy`.
 
 | Finding invariant | current | no graduation | route key | dev buy | fraud proofs | bounty dev buy |
@@ -597,7 +598,7 @@ under up to ten seeds, stopping at the first that finds it; every one here was f
 UNEXPECTED, and neither is a finding. `witness_never_an_exploration_pick` ended in an error with no verdict once, under load; re-run
 with seeds `0x5` and `0x1` it is a violation (reached). `witness_never_a_broken_route_ranked_beside_a_working_one` was
 expected to hold when the run started and is a violation (reached, seed `0x7`); `check.sh` now expects that.
-`witness_never_a_graduation` holds in `coins_no_graduation` and `witness_never_a_fraud_proof` in `coins_current`, as
+`witness_never_a_graduation` and `witness_never_a_fraud_proof` hold in `coins_current`, as
 expected.
 
 **Scenario tests:** all 42 pass. The 21 of the first round pass on `coins_before` and `coins_before_small`; the 21

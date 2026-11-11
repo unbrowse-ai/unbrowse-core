@@ -66,37 +66,37 @@ contract QuintTraceBountyLaunchTest is QuintTrace {
     }
 }
 
-/// @notice `bounty_refunded` (22 steps, replayed to the end): feedback, transfer, post, tick, launch, falseFail,
-///         stake, buy, swap, seed, pick, settle.
+/// @notice `bounty_refunded` (30 steps, replayed to the end): post, tick, falseFail, pick, feedback, swap, transfer,
+///         list, pay, scheduleBreak, launch, sell, settle.
 contract QuintTraceBountyRefundedTest is QuintTrace {
     function test_replay_bounty_refunded() public {
-        string[] memory d = new string[](3);
+        string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
-        d[1] = D_FETCH_PARKS;
-        d[2] = D_PULL;
-        _check(QuintFixtures.bounty_refunded(), 22, "", d);
+        d[1] = D_PULL;
+        _check(QuintFixtures.bounty_refunded(), 30, "", d);
     }
 }
 
-/// @notice `bounty_released_by_use` (26 steps, replayed to the end): transfer, post, list, pick, falseFail, pay,
-///         swap, tick, break, scheduleBreak, seed, settle.
+/// @notice `bounty_released_by_use` (27 steps, replayed to the end): pick, feedback, post, pay, tick, list, transfer,
+///         seed, equivocate, swap, falseFail, scheduleBreak, settle.
 contract QuintTraceBountyReleasedByUseTest is QuintTrace {
     function test_replay_bounty_released_by_use() public {
         string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_released_by_use(), 26, "", d);
+        _check(QuintFixtures.bounty_released_by_use(), 27, "", d);
     }
 }
 
-/// @notice `dust_bounty_exit` (25 steps, replayed to the end): pick, launch, swap, feedback, tick, post, stake,
-///         transfer, buy, sell, pay, approve.
+/// @notice `dust_bounty_exit` (26 steps, replayed to the end): feedback, tick, list, pick, launch, stake, pay, post,
+///         falseFail, qualify, approve.
 contract QuintTraceDustBountyExitTest is QuintTrace {
     function test_replay_dust_bounty_exit() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.dust_bounty_exit(), 25, "", d);
+        d[2] = D_FETCH_PARKS;
+        _check(QuintFixtures.dust_bounty_exit(), 26, "", d);
     }
 }
 
@@ -110,8 +110,8 @@ contract QuintTraceFailedPaidCallTest is QuintTrace {
     }
 }
 
-/// @notice `fetch_pays_and_buys` (25 steps, replayed to the end): tick, seed, list, pick, launch, stake, swap,
-///         unstake, post, buy, falseFail, pay.
+/// @notice `fetch_pays_and_buys` (25 steps, replayed to the end): tick, seed, list, pick, launch, stake, swap, unstake,
+///         post, buy, falseFail, pay.
 contract QuintTraceFetchPaysAndBuysTest is QuintTrace {
     function test_replay_fetch_pays_and_buys() public {
         string[] memory d = new string[](2);
@@ -121,20 +121,24 @@ contract QuintTraceFetchPaysAndBuysTest is QuintTrace {
     }
 }
 
-/// @notice `finding_posting_second` (31 steps, replayed to the end): transfer, post, pick, tick, list, break, launch,
-///         feedback, stake, pay, buy, sell, unstake, settle. It used to stop at step 30, where the contracts skipped a
-///         line counted after the post in its second (audit round 2 L-1); they now count it, as the model does.
+/// @notice `finding_posting_second` (19 steps, replayed to the end): scheduleBreak, feedback, post, transfer, swap,
+///         seed, pick, tick, launch, settle.
+/// @dev Its bounty is posted at minute 0 (step 3) and a counting line on its site is claimed later in that minute (step
+///      9): the contracts count it for release by use, as the model does, since lines and posts are ordered within a
+///      second (audit round 2 L-1). The trace used to stop there, the contracts skipping the line.
 contract QuintTraceFindingPostingSecondTest is QuintTrace {
     function test_replay_finding_posting_second() public {
         string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.finding_posting_second(), 31, "", d);
+        _check(QuintFixtures.finding_posting_second(), 19, "", d);
     }
 }
 
-/// @notice `finding_same_minute_use` (15 steps, stops at step 14): transfer, tick, pay, break, swap, launch,
-///         feedback, pick, post, settle.
+/// @notice `finding_same_minute_use` (15 steps, stops at step 14): transfer, tick, pay, break, swap, launch, feedback,
+///         pick, post, settle.
+/// @dev The model's finding: a line claimed at minute 60 (step 3), before the bounty posted in that minute (step 10),
+///      counts for the model's release by use; the contracts count only lines after the post.
 contract QuintTraceFindingSameMinuteUseTest is QuintTrace {
     function test_replay_finding_same_minute_use() public {
         string[] memory d = new string[](3);
@@ -150,79 +154,26 @@ contract QuintTraceFindingSameMinuteUseTest is QuintTrace {
     }
 }
 
-/// @notice `graduation` (24 steps, replayed to the end): falseFail, post, launch, break, stake, pay, unstake, list,
-///         feedback, equivocate, sell, buy, pick, graduate.
-contract QuintTraceGraduationTest is QuintTrace {
-    function test_replay_graduation() public {
-        string[] memory d = new string[](3);
-        d[0] = D_LATEST_PASSED;
-        d[1] = D_GRADUATES_IN_THE_FILL;
-        d[2] = D_V4_POOL;
-        _check(QuintFixtures.graduation(), 24, "", d);
-    }
-}
-
-/// @notice `holder_claims` (26 steps, replayed to the end): swap, pick, feedback, pay, list, launch, post, stake,
-///         tick, sell, claim.
+/// @notice `holder_claims` (29 steps, replayed to the end): seed, launch, tick, feedback, stake, swap, unstake, list,
+///         buy, post, scheduleBreak, pick, sell, claim.
 contract QuintTraceHolderClaimsTest is QuintTrace {
     function test_replay_holder_claims() public {
-        string[] memory d = new string[](4);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
-        d[1] = D_PULL;
-        d[2] = D_FETCH_PARKS;
-        d[3] = D_RUNNING_SUM;
-        _check(QuintFixtures.holder_claims(), 26, "", d);
+        d[1] = D_FETCH_PARKS;
+        d[2] = D_RUNNING_SUM;
+        _check(QuintFixtures.holder_claims(), 29, "", d);
     }
 }
 
-/// @notice `limit_not_filled` (31 steps, replayed to the end): seed, post, pick, feedback, swap, break, launch,
-///         tick, stake, list, pay, scheduleBreak, transfer, falseFail, buy, settle.
+/// @notice `limit_not_filled` (26 steps, replayed to the end): seed, tick, scheduleBreak, swap, post, pick, list, pay,
+///         equivocate, transfer, approve, settle.
 contract QuintTraceLimitNotFilledTest is QuintTrace {
     function test_replay_limit_not_filled() public {
         string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.limit_not_filled(), 31, "", d);
-    }
-}
-
-/// @notice `pool_fees_collected` (30 steps, replayed to the end): post, seed, list, pick, launch, feedback,
-///         graduate, pay, stake, transfer, poolBuy, break, unstake, buy, swap, tick, equivocate, collect.
-contract QuintTracePoolFeesCollectedTest is QuintTrace {
-    function test_replay_pool_fees_collected() public {
-        string[] memory d = new string[](5);
-        d[0] = D_LATEST_PASSED;
-        d[1] = D_PULL;
-        d[2] = D_GRADUATES_IN_THE_FILL;
-        d[3] = D_V4_POOL;
-        d[4] = D_RUNNING_SUM;
-        _check(QuintFixtures.pool_fees_collected(), 30, "", d);
-    }
-}
-
-/// @notice `pool_sale` (27 steps, replayed to the end): swap, pick, feedback, list, qualify, transfer, pay,
-///         equivocate, launch, graduate, scheduleBreak, post, poolSell.
-contract QuintTracePoolSaleTest is QuintTrace {
-    function test_replay_pool_sale() public {
-        string[] memory d = new string[](4);
-        d[0] = D_LATEST_PASSED;
-        d[1] = D_PULL;
-        d[2] = D_GRADUATES_IN_THE_FILL;
-        d[3] = D_V4_POOL;
-        _check(QuintFixtures.pool_sale(), 27, "", d);
-    }
-}
-
-/// @notice `pool_trade` (14 steps, replayed to the end): post, seed, list, pick, launch, feedback, graduate, pay,
-///         stake, transfer, poolBuy.
-contract QuintTracePoolTradeTest is QuintTrace {
-    function test_replay_pool_trade() public {
-        string[] memory d = new string[](4);
-        d[0] = D_LATEST_PASSED;
-        d[1] = D_PULL;
-        d[2] = D_GRADUATES_IN_THE_FILL;
-        d[3] = D_V4_POOL;
-        _check(QuintFixtures.pool_trade(), 14, "", d);
+        _check(QuintFixtures.limit_not_filled(), 26, "", d);
     }
 }
 
@@ -237,8 +188,8 @@ contract QuintTraceRandom1Test is QuintTrace {
     }
 }
 
-/// @notice `random_2` (31 steps, replayed to the end): scheduleBreak, feedback, pick, tick, seed, pay, post,
-///         transfer, approve, swap, list, buy, stake, unstake, equivocate.
+/// @notice `random_2` (31 steps, replayed to the end): scheduleBreak, feedback, pick, tick, seed, pay, post, transfer,
+///         approve, swap, list, buy, stake, unstake, equivocate.
 contract QuintTraceRandom2Test is QuintTrace {
     function test_replay_random_2() public {
         string[] memory d = new string[](2);
@@ -248,8 +199,8 @@ contract QuintTraceRandom2Test is QuintTrace {
     }
 }
 
-/// @notice `snipe_then_sale` (21 steps, replayed to the end): post, tick, feedback, list, pick, break,
-///         scheduleBreak, launch, transfer, buy, pay, sell.
+/// @notice `snipe_then_sale` (21 steps, replayed to the end): post, tick, feedback, list, pick, break, scheduleBreak,
+///         launch, transfer, buy, pay, sell.
 contract QuintTraceSnipeThenSaleTest is QuintTrace {
     function test_replay_snipe_then_sale() public {
         string[] memory d = new string[](2);
@@ -269,12 +220,14 @@ contract QuintTraceStakeDayTest is QuintTrace {
     }
 }
 
-/// @notice `stake_hour` (14 steps, replayed to the end): feedback, list, launch, transfer, post, buy, stake.
+/// @notice `stake_hour` (25 steps, replayed to the end): scheduleBreak, pick, list, launch, pay, post, tick, buy, swap,
+///         stake, transfer, falseFail.
 contract QuintTraceStakeHourTest is QuintTrace {
     function test_replay_stake_hour() public {
-        string[] memory d = new string[](1);
+        string[] memory d = new string[](2);
         d[0] = D_LATEST_PASSED;
-        _check(QuintFixtures.stake_hour(), 14, "", d);
+        d[1] = D_PULL;
+        _check(QuintFixtures.stake_hour(), 25, "", d);
     }
 }
 

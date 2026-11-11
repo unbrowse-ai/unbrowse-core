@@ -194,7 +194,7 @@ contract CoinBountiesTest is StackBase {
     /// A lister that launches ahead of a limited bounty, pushing the price over the limit, gets nothing filled into
     /// it: the confirmation buys nothing, reverts, and the bounty stays open (the model's `limit_report.limited`).
     function test_a_front_run_above_the_limit_fills_nothing() public {
-        uint256 opening = scale.virtualUnb * 1e18 / (scale.supply + rc.VIRTUAL_COINS());
+        uint256 opening = scale.virtualUnb * 1e18 / scale.supply;
         uint256 id = _post(AMOUNT, 2 * opening);
         _launch(lister, E, 30_000_000 ether); // the front-run: four times the opening price
         _warpBy(1 hours);

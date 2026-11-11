@@ -60,10 +60,8 @@ contract CoinStakesTest is StackBase {
     function test_constructor_reads_the_deployment() public view {
         assertEq(address(stakes.COINS()), address(rc));
         assertEq(address(stakes.USDC()), address(usdc));
-        assertEq(address(stakes.UNB()), address(unb));
         assertEq(stakes.FETCH(), address(fetch));
         assertEq(stakes.BOUNTIES(), address(bounties));
-        assertEq(stakes.GRADUATION(), address(graduation));
         assertEq(stakes.SUPPLY(), scale.supply);
         assertEq(stakes.DEFAULT_DELAY(), 1 days);
         assertEq(stakes.MAX_LOTS(), 8);
@@ -100,7 +98,7 @@ contract CoinStakesTest is StackBase {
         assertEq(stakes.earningOf(coin), 1000 ether);
         uint256 paid = _payHolders(R);
         assertEq(paid, R * 1000 ether / scale.supply);
-        (uint256 owed,,) = stakes.owedOf(coin, alice);
+        uint256 owed = stakes.owedOf(coin, alice);
         assertEq(owed, paid);
         assertEq(stakes.totalStaked(coin), 1000 ether);
     }
@@ -222,7 +220,7 @@ contract CoinStakesTest is StackBase {
         assertEq(stakes.earningOf(coin), 400 ether); // at once
         uint256 paid = _payHolders(R);
         assertEq(paid, R * 400 ether / scale.supply);
-        (uint256 owed,,) = stakes.owedOf(coin, alice);
+        uint256 owed = stakes.owedOf(coin, alice);
         assertEq(owed, paid); // the unstaking coins earned nothing
         assertEq(stakes.totalStaked(coin), 400 ether);
     }
@@ -364,7 +362,7 @@ contract CoinStakesTest is StackBase {
         uint256 paid = stakes.payHolders(coin, R);
         assertEq(paid, R * 1000 ether / scale.supply);
         assertEq(usdc.balanceOf(address(this)), before + R - paid); // the rest stays with the caller to buy
-        (uint256 owedB,,) = stakes.owedOf(coin, bob);
+        uint256 owedB = stakes.owedOf(coin, bob);
         assertEq(owedB, 0);
     }
 
@@ -380,11 +378,11 @@ contract CoinStakesTest is StackBase {
         _nextEpoch();
         _payHolders(R); // only bob is checked
         _note(alice, lister);
-        (uint256 owedA,,) = stakes.owedOf(coin, alice);
+        uint256 owedA = stakes.owedOf(coin, alice);
         assertEq(owedA, 0);
         uint256 paid = _payHolders(R);
         assertEq(paid, R * 2000 ether / scale.supply);
-        (owedA,,) = stakes.owedOf(coin, alice);
+        owedA = stakes.owedOf(coin, alice);
         assertEq(owedA, R * 1000 ether / scale.supply);
     }
 
@@ -394,7 +392,7 @@ contract CoinStakesTest is StackBase {
         _nextEpoch();
         uint256 paid = _payHolders(R);
         vm.prank(alice);
-        (uint256 u,,) = stakes.claim(coin);
+        uint256 u = stakes.claim(coin);
         assertEq(u, paid);
         assertEq(usdc.balanceOf(alice), paid);
         vm.prank(alice);
@@ -402,36 +400,21 @@ contract CoinStakesTest is StackBase {
         stakes.claim(coin);
     }
 
-    function test_pool_fees_wait_for_earning_stake_then_are_shared() public {
-        _mintUnb(address(graduation), 10 ether);
-        vm.prank(alice);
-        IERC20(coin).transfer(address(graduation), 4 ether);
-        vm.expectRevert(CoinStakes.NotAllowed.selector);
-        stakes.addPoolFees(coin, 1, 1);
-        graduation.payFees(address(stakes), coin, 5 ether, 2 ether); // nobody earning
-        (uint256 wu, uint256 wc) = stakes.waitingOf(coin);
-        assertEq(wu, 5 ether);
-        assertEq(wc, 2 ether);
+    /// Stake earns USDC from the fetches and nothing else: there is no other income to add, and nothing but USDC moves
+    /// to a holder at its claim.
+    function test_a_claim_pays_only_usdc() public {
         _note(alice, lister);
         _stake(alice, 1000 ether, 1 days);
         _nextEpoch();
-        graduation.payFees(address(stakes), coin, 5 ether, 2 ether);
-        (wu, wc) = stakes.waitingOf(coin);
-        assertEq(wu + wc, 0);
-        (, uint256 owedUnb, uint256 owedCoins) = stakes.owedOf(coin, alice);
-        assertEq(owedUnb, 10 ether);
-        assertEq(owedCoins, 4 ether);
+        uint256 paid = _payHolders(R);
         uint256 coinsBefore = IERC20(coin).balanceOf(alice);
+        uint256 unbBefore = unb.balanceOf(alice);
+        vm.expectEmit(true, true, false, true, address(stakes));
+        emit ICoinStakes.Claimed(coin, alice, paid);
         vm.prank(alice);
-        stakes.claim(coin);
-        assertEq(unb.balanceOf(alice), 10 ether);
-        assertEq(IERC20(coin).balanceOf(alice), coinsBefore + 4 ether);
-    }
-
-    function test_pool_fees_refuse_a_non_coin() public {
-        vm.prank(address(graduation));
-        vm.expectRevert(CoinStakes.UnknownCoin.selector);
-        stakes.addPoolFees(address(0xBEEF), 0, 0);
+        assertEq(stakes.claim(coin), paid);
+        assertEq(IERC20(coin).balanceOf(alice), coinsBefore);
+        assertEq(unb.balanceOf(alice), unbBefore);
     }
 
     // ─────────────────────────────────────────────────────────────── proportion (F6)
@@ -454,8 +437,8 @@ contract CoinStakesTest is StackBase {
         for (uint256 i; i < n; ++i) {
             paid += _payHolders(share);
         }
-        (uint256 oa,,) = stakes.owedOf(coin, alice);
-        (uint256 ob,,) = stakes.owedOf(coin, bob);
+        uint256 oa = stakes.owedOf(coin, alice);
+        uint256 ob = stakes.owedOf(coin, bob);
         assertLe(oa + ob, paid);
         assertLe(oa, n * share * a / scale.supply);
         assertLe(ob, n * share * b / scale.supply);

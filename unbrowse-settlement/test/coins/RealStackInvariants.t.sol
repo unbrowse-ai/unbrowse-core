@@ -3,21 +3,19 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
-import {CoinGraduation} from "../../src/coins/CoinGraduation.sol";
 import {CoinState, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {RealStackBase} from "./utils/RealStackBase.sol";
 import {MockSettlement} from "./utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./utils/StackMocks.sol";
 
-/// @notice Drives the real deployment: curve and pool trades (through `RouteCoins` and straight at graduation), stakes,
-///         unstakes, withdrawals, claims, Settlement's paid and failed lines, bounties and their releases, completed
-///         buys, graduation, fee collection, price samples, waits, UNB-pool failures, and a stranger calling every
+/// @notice Drives the real deployment: curve trades, stakes, unstakes, withdrawals, claims, Settlement's paid and failed
+///         lines, bounties and their releases, completed buys, price anchors, waits, UNB-pool failures, and a stranger
+///         calling every
 ///         contract with random calldata. Around every action it records whether another wallet's holdings fell, another
 ///         wallet's lot was locked longer, or any UNB, USDC or coin left the accounts it knows of (only the stranger's own
 ///         can: it may name any address as a recipient).
@@ -26,8 +24,6 @@ contract RealStackHandler is Test {
     CoinStakes public stakes;
     CoinFetch public fetch;
     CoinBounties public bounties;
-    CoinGraduation public grad;
-    IPoolManager public manager;
     UNB public unb;
     MockUSDC public usdc;
     MockSettlement public settlement;
@@ -68,15 +64,13 @@ contract RealStackHandler is Test {
         CoinStakes stakes_,
         CoinFetch fetch_,
         CoinBounties bounties_,
-        CoinGraduation grad_,
-        IPoolManager manager_,
         MockSettlement settlement_,
         MockUnbPool pool_,
         address platform_,
         address[] memory actors_,
         bytes32[] memory entries_
     ) {
-        (rc, stakes, fetch, bounties, grad, manager) = (rc_, stakes_, fetch_, bounties_, grad_, manager_);
+        (rc, stakes, fetch, bounties) = (rc_, stakes_, fetch_, bounties_);
         (settlement, pool, platform, actors, entries) = (settlement_, pool_, platform_, actors_, entries_);
         unb = UNB(rc.UNB());
         usdc = MockUSDC(address(stakes.USDC()));
@@ -85,7 +79,6 @@ contract RealStackHandler is Test {
             vm.startPrank(a);
             unb.approve(address(rc), type(uint256).max);
             unb.approve(address(bounties), type(uint256).max);
-            unb.approve(address(grad), type(uint256).max);
             usdc.approve(address(stakes), type(uint256).max);
             vm.stopPrank();
         }
@@ -117,31 +110,6 @@ contract RealStackHandler is Test {
         vm.prank(who);
         try rc.sell(coin, bound(share, 1, held), 0, block.timestamp, who) {} catch {}
         _check(s, who, "sell");
-    }
-
-    /// Straight at graduation's pool, not through `RouteCoins`.
-    function poolTrade(uint256 a, uint256 c, uint256 amount, bool isBuy) external {
-        address who = _actor(a);
-        address coin = _coin(c);
-        if (coin == address(0) || rc.stateOf(coin) != CoinState.Graduated) return;
-        if (isBuy) {
-            amount = bound(amount, 1e15, 10_000_000 ether);
-            unb.faucet(who, amount);
-        } else {
-            uint256 held = IERC20(coin).balanceOf(who);
-            if (held == 0) return;
-            amount = bound(amount, 1, held);
-            vm.prank(who);
-            IERC20(coin).approve(address(grad), amount);
-        }
-        Snapshot memory s = _snap();
-        vm.prank(who);
-        if (isBuy) {
-            try grad.buy(coin, amount, 0, block.timestamp, who) {} catch {}
-        } else {
-            try grad.sell(coin, amount, 0, block.timestamp, who) {} catch {}
-        }
-        _check(s, who, "poolTrade");
     }
 
     // ─────────────────────────────────────────────────────────────── stakes
@@ -285,7 +253,7 @@ contract RealStackHandler is Test {
         _check(s, who, "refund");
     }
 
-    // ─────────────────────────────────────────────────────────────── the fetch, graduation, the pool's record
+    // ─────────────────────────────────────────────────────────────── the fetch and its price anchors
 
     function completeBuy(uint256 a, uint256 c, uint256 p) external {
         address who = _actor(a);
@@ -306,29 +274,14 @@ contract RealStackHandler is Test {
         contributorsTook += owed;
     }
 
-    function graduate(uint256 a, uint256 c) external {
+    function poke(uint256 a, uint256 c) external {
         address who = _actor(a);
         address coin = _coin(c);
         if (coin == address(0)) return;
         Snapshot memory s = _snap();
         vm.prank(who);
-        try rc.graduate(coin) {} catch {}
-        _check(s, who, "graduate");
-    }
-
-    function collect(uint256 a, uint256 c, bool samplePrice) external {
-        address who = _actor(a);
-        address coin = _coin(c);
-        if (coin == address(0)) return;
-        Snapshot memory s = _snap();
-        vm.prank(who);
-        if (samplePrice) {
-            try grad.poke(coin) {} catch {}
-            try fetch.poke(coin) {} catch {}
-        } else {
-            try grad.collectFees(coin) {} catch {}
-        }
-        _check(s, who, "collect");
+        try fetch.poke(coin) {} catch {}
+        _check(s, who, "poke");
     }
 
     function wait(uint256 dt) external {
@@ -372,12 +325,10 @@ contract RealStackHandler is Test {
     }
 
     function _strangerTarget(uint256 t, uint256 sel) private view returns (address, bytes4) {
-        bytes4[22] memory sels = [
+        bytes4[17] memory sels = [
             RouteCoins.launch.selector,
             RouteCoins.buy.selector,
             RouteCoins.sell.selector,
-            RouteCoins.graduate.selector,
-            RouteCoins.graduateFromTrade.selector,
             RouteCoins.withdrawFees.selector,
             CoinStakes.stake.selector,
             CoinStakes.stakeFor.selector,
@@ -386,24 +337,19 @@ contract RealStackHandler is Test {
             CoinStakes.noteLine.selector,
             CoinStakes.reportFailed.selector,
             CoinStakes.payHolders.selector,
-            CoinStakes.addPoolFees.selector,
             CoinStakes.claim.selector,
             CoinFetch.onLine.selector,
             CoinFetch.completeBuy.selector,
             CoinFetch.buyFor.selector,
             CoinBounties.post.selector,
-            CoinBounties.releaseByUse.selector,
-            CoinGraduation.buy.selector,
-            CoinGraduation.seed.selector
+            CoinBounties.releaseByUse.selector
         ];
         uint256 i = sel % sels.length;
-        address target = i < 6
-            ? address(rc)
-            : i < 15 ? address(stakes) : i < 18 ? address(fetch) : i < 20 ? address(bounties) : address(grad);
+        address target = i < 4 ? address(rc) : i < 12 ? address(stakes) : i < 15 ? address(fetch) : address(bounties);
         // One call in eight goes to a random selector of a random contract.
         if (t % 8 == 0) {
-            address[5] memory ts = [address(rc), address(stakes), address(fetch), address(bounties), address(grad)];
-            return (ts[(t / 8) % 5], bytes4(uint32(t >> 8)));
+            address[4] memory ts = [address(rc), address(stakes), address(fetch), address(bounties)];
+            return (ts[(t / 8) % 4], bytes4(uint32(t >> 8)));
         }
         return (target, sels[i]);
     }
@@ -444,10 +390,10 @@ contract RealStackHandler is Test {
         }
     }
 
-    /// Every account the suite knows of: the wallets, the stranger, the contracts, the PoolManager, the UNB pool, the
-    /// fee recipient and Settlement.
+    /// Every account the suite knows of: the wallets, the stranger, the contracts, the UNB pool, the fee recipient and
+    /// Settlement.
     function known() public view returns (address[] memory k) {
-        k = new address[](actors.length + 10);
+        k = new address[](actors.length + 8);
         for (uint256 i; i < actors.length; ++i) {
             k[i] = actors[i];
         }
@@ -457,8 +403,6 @@ contract RealStackHandler is Test {
         k[j++] = address(stakes);
         k[j++] = address(fetch);
         k[j++] = address(bounties);
-        k[j++] = address(grad);
-        k[j++] = address(manager);
         k[j++] = address(pool);
         k[j++] = platform;
         k[j++] = address(settlement);
@@ -478,8 +422,7 @@ contract RealStackHandler is Test {
         h = unb.balanceOf(x) + usdc.balanceOf(x) + fetch.owedOf(x);
         for (uint256 j; j < coins.length; ++j) {
             h += IERC20(coins[j]).balanceOf(x);
-            (uint256 u, uint256 b, uint256 k) = stakes.owedOf(coins[j], x);
-            h += u + b + k;
+            h += stakes.owedOf(coins[j], x);
             ICoinStakes.Lot[] memory lots = stakes.lotsOf(coins[j], x);
             for (uint256 l; l < lots.length; ++l) {
                 h += lots[l].earning + lots[l].pending + lots[l].unstaking;
@@ -562,7 +505,7 @@ contract RealStackHandler is Test {
     }
 }
 
-/// @notice The whole deployment's invariants, with the real graduation and v4 PoolManager (task item 6).
+/// @notice The whole deployment's invariants, with the real contracts (task item 6).
 /// forge-config: default.invariant.runs = 32
 /// forge-config: default.invariant.depth = 120
 contract RealStackInvariantsTest is RealStackBase {
@@ -593,9 +536,7 @@ contract RealStackInvariantsTest is RealStackBase {
             rc.launch(_entries[i], 3_000_000 ether, 0, block.timestamp, _actors[i]);
             vm.stopPrank();
         }
-        h = new RealStackHandler(
-            rc, stakes, fetch, bounties, grad, manager, settlement, pool, platform, _actors, _entries
-        );
+        h = new RealStackHandler(rc, stakes, fetch, bounties, settlement, pool, platform, _actors, _entries);
         unb.transferOwnership(address(h));
         targetContract(address(h));
     }
@@ -624,32 +565,29 @@ contract RealStackInvariantsTest is RealStackBase {
         );
     }
 
-    /// The stakes contract holds what it owes holders plus rounding dust, in USDC, UNB and coins.
+    /// The stakes contract holds what it owes holders in USDC plus rounding dust, every coin staked or asked back, and
+    /// no UNB: stake earns USDC only.
     function invariant_stakes_hold_what_they_owe_plus_dust() public view {
         address[] memory cs = _coins();
         uint256 owedUsdc;
-        uint256 owedUnb;
         for (uint256 j; j < cs.length; ++j) {
             uint256 owedCoins;
             uint256 staked;
             for (uint256 i; i < _actors.length; ++i) {
-                (uint256 u, uint256 b, uint256 k) = stakes.owedOf(cs[j], _actors[i]);
-                (owedUsdc, owedUnb, owedCoins) = (owedUsdc + u, owedUnb + b, owedCoins + k);
+                owedUsdc += stakes.owedOf(cs[j], _actors[i]);
                 ICoinStakes.Lot[] memory lots = stakes.lotsOf(cs[j], _actors[i]);
                 for (uint256 l; l < lots.length; ++l) {
                     staked += lots[l].earning + lots[l].pending;
                     owedCoins += lots[l].unstaking;
                 }
             }
-            (uint256 wu, uint256 wc) = stakes.waitingOf(cs[j]);
-            owedUnb += wu;
             assertEq(stakes.totalStaked(cs[j]), staked);
-            assertGe(IERC20(cs[j]).balanceOf(address(stakes)), staked + owedCoins + wc);
+            assertGe(IERC20(cs[j]).balanceOf(address(stakes)), staked + owedCoins);
             assertLe(stakes.earningOf(cs[j]), staked);
             assertEq(IERC20(cs[j]).totalSupply(), SUPPLY);
         }
         assertGe(usdc.balanceOf(address(stakes)), owedUsdc);
-        assertGe(unb.balanceOf(address(stakes)), owedUnb);
+        assertEq(unb.balanceOf(address(stakes)), 0);
     }
 
     /// Bounties hold exactly every bounty's unspent amount and what posters may take back.
@@ -669,29 +607,15 @@ contract RealStackInvariantsTest is RealStackBase {
         for (uint256 j; j < cs.length; ++j) {
             (CoinState s,, uint256 u, uint256 c) = rc.curveOf(cs[j]);
             inCurves += u;
-            if (s != CoinState.Trading && s != CoinState.SoldOut) continue;
+            assertEq(uint8(s), uint8(CoinState.Trading));
+            assertGt(c, 0, "the curve never runs out");
             uint256 out = SUPPLY - c;
-            assertLe((u + VIRTUAL_UNB) * out / (c + rc.VIRTUAL_COINS() + out), u);
+            assertLe((u + VIRTUAL_UNB) * out / (c + out), u);
         }
         assertGe(unb.balanceOf(address(rc)), inCurves + rc.feesOf(platform));
     }
 
-    /// The model's `the_lp_lock_is_never_withdrawn`: a graduated coin's position holds exactly the liquidity graduation
-    /// added, whatever anyone traded, collected or called.
-    function invariant_the_lp_lock_is_never_withdrawn() public view {
-        address[] memory cs = _coins();
-        for (uint256 j; j < cs.length; ++j) {
-            (uint128 seeded,) = grad.seededOf(cs[j]);
-            if (rc.stateOf(cs[j]) == CoinState.Graduated) {
-                assertGt(seeded, 0);
-                assertEq(grad.liquidityOf(cs[j]), seeded);
-            } else {
-                assertEq(seeded, 0);
-            }
-        }
-    }
-
-    /// Conservation across the curve, the pool and every contract: no action but the stranger's sends UNB, USDC or a
+    /// Conservation across the curves and every contract: no action but the stranger's sends UNB, USDC or a
     /// coin anywhere the suite can't see, and the stranger only ever sends its own.
     function invariant_nothing_leaves_but_the_strangers_own() public view {
         assertFalse(h.leakedByOthers(), h.what());

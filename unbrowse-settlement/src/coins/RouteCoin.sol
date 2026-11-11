@@ -6,7 +6,7 @@ import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 
 /// @title An entry's route coin (`coin.per-entry`, `build.oz-erc20`)
 /// @notice OpenZeppelin's ERC-20, unchanged: no owner, no mint after the one at launch, no burn, no pause, no fee and
-///         no transfer hook. `RouteCoins` deploys each coin as a clone of one implementation at
+///         no transfer callback. `RouteCoins` deploys each coin as a clone of one implementation at
 ///         `CREATE2(RouteCoins, salt = entryId)`, with the entry id as the clone's only immutable argument, and mints the
 ///         whole fixed supply to itself, the curve, in the same transaction.
 /// @dev A clone never runs the constructor, so the name and symbol are read from the entry id the clone carries

@@ -7,15 +7,14 @@ import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
-import {CoinState, ICoinBounties, ICoinGraduation, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
+import {ICoinBounties, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {StackBase} from "./utils/StackBase.sol";
-import {MockGraduation} from "./utils/CoinsMocks.sol";
 import {MockUSDC} from "./utils/StackMocks.sol";
 
 /// @notice The staking, fetch and bounty contracts against the first audit's untested list: a hostile Settlement, the
-///         largest and smallest amounts, every constructor bound and wiring check, graduated coins through the fetch and
-///         bounties, and a by-use share that waits while its poster refunds.
+///         largest and smallest amounts, every constructor bound and wiring check, and a by-use share that waits while
+///         its poster refunds.
 contract StackHardeningTest is StackBase {
     bytes32 private constant E = keccak256("entry");
     bytes32 private constant E2 = keccak256("entry two");
@@ -74,7 +73,7 @@ contract StackHardeningTest is StackBase {
         _stake(bob, 1000 ether); // staked "in epoch 50": the contract still says 101, so it earns from 102
         uint256 paid = _payHolders(1e12);
         assertEq(paid, 1e12 * 1000 ether / scale.supply); // alice only
-        (uint256 owedBob,,) = stakes.owedOf(coin, bob);
+        uint256 owedBob = stakes.owedOf(coin, bob);
         assertEq(owedBob, 0);
         vm.prank(alice);
         stakes.claim(coin);
@@ -82,7 +81,7 @@ contract StackHardeningTest is StackBase {
         stakes.requestUnstake(coin, 1 days, 1);
         settlement.forceEpoch(102);
         _payHolders(1e12);
-        (owedBob,,) = stakes.owedOf(coin, bob);
+        owedBob = stakes.owedOf(coin, bob);
         assertGt(owedBob, 0);
         vm.prank(bob);
         stakes.claim(coin);
@@ -259,10 +258,7 @@ contract StackHardeningTest is StackBase {
                 settlement: ICoinSettlement(address(settlement)),
                 bounties: bountiesAt,
                 feeRecipient: platform,
-                graduation: ICoinGraduation(address(graduation)),
-                graduationGas: 700_000,
                 supply: scale.supply,
-                curveShareBps: 7800,
                 virtualUnb: scale.virtualUnb,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
@@ -273,75 +269,6 @@ contract StackHardeningTest is StackBase {
         new CoinFetch(CoinFetch.Config(settlement, r, s, pool, IERC20(address(usdc)), 1_500_000, 100, 15 minutes));
         vm.expectRevert(reason);
         new CoinBounties(r, s, settlement, IUnbPool(address(pool)), share, cap);
-    }
-
-    // ─────────────────────────────────────────────────────────────── graduated coins through the fetch and bounties
-
-    function _graduate() private {
-        uint256 fill = rc.quoteUnbForCoins(coin, _curveCoins() - rc.HELD()) + 1 ether;
-        _buy(bob, coin, fill);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-    }
-
-    function _curveCoins() private view returns (uint256 c) {
-        (, c) = _reserves(coin);
-    }
-
-    /// Audit Medium 2: a fetch on a graduated coin buys in its pool through `RouteCoins`, staked for the payer, with no
-    /// curve fee.
-    function test_a_fetch_on_a_graduated_coin_buys_in_its_pool() public {
-        _graduate();
-        _warpBy(1 hours);
-        uint256 fees = rc.feesOf(platform);
-        _pay(E, alice, lister, 1);
-        assertGt(_lot(coin, alice, 1 days).pending, 0);
-        assertEq(rc.feesOf(platform), fees);
-        assertEq(fetch.accounted(), 0);
-    }
-
-    /// The drift bound holds in the pool: a push in the pool between the coin's marks parks the fetch.
-    function test_a_pushed_pool_price_parks_the_fetch() public {
-        _graduate();
-        _warpBy(1 hours);
-        _pay(E, alice, lister, 1); // marks the reference
-        _warpBy(20 minutes);
-        fetch.poke(coin);
-        _buy(bob, coin, 50_000_000 ether); // pushes the pool price
-        _warpBy(2);
-        (uint256 mean, uint256 spot) = fetch.referenceOf(coin);
-        assertGt(spot * 10_000, mean * 10_100);
-        _pay(E, alice, lister, 1);
-        assertGt(fetch.parked(coin, alice), 0);
-    }
-
-    /// Audit Medium 2: a bounty fills a graduated coin in its pool at the largest of the whole, a half … a sixteenth
-    /// that buys at least `amount · 1e18 / limit` coins, never above the limit; with no limit, the whole.
-    function test_a_bounty_fills_a_graduated_coin_in_its_pool_within_its_limit() public {
-        _graduate();
-        _warpBy(1 hours);
-        uint256 price = rc.priceOf(coin);
-        uint256 limit = price * 102 / 100;
-        _fundUnb(poster, 8_000_000 ether);
-        vm.prank(poster);
-        uint256 id = bounties.post(SITE, 8_000_000 ether, limit, uint64(_now() + 1 days));
-        _pay(E, poster, lister, 1);
-        uint256 posterCoins = _staked(coin, poster);
-        vm.prank(poster);
-        bounties.confirm(id, E, _now());
-        uint256 got = _staked(coin, poster) - posterCoins + _staked(coin, lister);
-        uint256 spent = 8_000_000 ether - bounties.refundableOf(id);
-        assertGt(spent, 0);
-        assertLt(spent, 8_000_000 ether); // a fraction filled
-        assertLe(spent * 1e18, limit * got); // never above the limit
-
-        _fundUnb(poster, 1000 ether);
-        vm.prank(poster);
-        uint256 id2 = bounties.post(SITE, 1000 ether, 0, uint64(_now() + 1 days));
-        _warpBy(1);
-        _pay(E, poster, lister, 1);
-        vm.prank(poster);
-        bounties.confirm(id2, E, _now());
-        assertEq(bounties.refundableOf(id2), 0); // no limit: the whole
     }
 
     // ─────────────────────────────────────────────────────────────── a share that waits while its poster refunds

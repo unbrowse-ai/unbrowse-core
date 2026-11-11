@@ -10,9 +10,10 @@
 //
 //    1 UNB of account a             2 USDC of account a            3 coins of coin a held by account b
 //    5 coins of coin a staked by wallet b in its lot of exit delay c (minutes)
-//    6 coins of coin a wallet b asked back       7/8/9 USDC / UNB / coins owed to wallet b for coin a
-//   10/11 coin a's curve UNB / coins             12/13 coin a's pool UNB / coins    14/15 coin a's uncollected pool fees
-//   16 coin a launched (0/1)                     17 coin a graduated (0/1)
+//    6 coins of coin a wallet b asked back       7 USDC owed to wallet b for coin a
+//   10/11 coin a's curve UNB / coins             16 coin a launched (0/1)
+// `coins_current` has no graduation: a coin never has a pool, and stake earns USDC only. The converter refuses a trace
+// in which a coin graduates or a holder is owed UNB or coins (the 8, 9, 12-15 and 17 of the with-graduation model).
 //   18 wallet b checked on entry a (0/1)         19 wallet b's latest paid call on entry a passed (0/1)
 //   21 bounty a's state: 0 open, 1 approved, 2 released by use, 3 refunded
 //
@@ -22,9 +23,8 @@
 //
 // `args` by kind (all integers; wallets and entries as indices):
 //   list [entry, lister, price, first]      launch [unbUsed, coinsOut]        buy [unbUsed, coinsOut, tax]
-//   sell [coinsIn, unbOut]                  poolBuy [unbIn, coinsOut]         poolSell [coinsIn, unbOut]
-//   collect [feeUnb, feeCoins]              stake [coins, delay]              unstake [delay, coins, delay, coins, …]
-//   withdraw [delay, …] (each lot the model's unstaking came from)           claim [usdc, unb, coins]
+//   sell [coinsIn, unbOut]                  stake [coins, delay]              unstake [delay, coins, delay, coins, …]
+//   withdraw [delay, …] (each lot the model's unstaking came from)           claim [usdc]
 //   pay / pick / qualify / falseFail: one group of six per batch of lines: [entry, server, lines, passed, counting,
 //     bought (the payer's coins of the entry's coin grew: the fetch bought), …]
 //   post [site, amount, deadline, limit]    approve [bounty, entry, coinsGot, unbUsed]
@@ -72,13 +72,11 @@ function expect(w) {
     const c = w.coins.get(k);
     row(16, ki, 0, 0, c.launched);
     if (!c.launched) return;
-    row(17, ki, 0, 0, c.graduated);
+    if (c.graduated || c.poolUnb || c.poolCoins || c.feeUnb || c.feeCoins) {
+      throw new Error(`${k} graduated or has a pool: not a trace of coins_current`);
+    }
     row(10, ki, 0, 0, c.curveUnb);
     row(11, ki, 0, 0, c.curveCoins);
-    row(12, ki, 0, 0, c.poolUnb);
-    row(13, ki, 0, 0, c.poolCoins);
-    row(14, ki, 0, 0, c.feeUnb);
-    row(15, ki, 0, 0, c.feeCoins);
     for (const x of [...WALLETS, 'stakes', 'bounties']) row(3, ki, acct(x), 0, w.bal.get(k).get(x));
     WALLETS.forEach((x, xi) => {
       const p = w.pos.get(k).get(x);
@@ -86,8 +84,7 @@ function expect(w) {
       for (const delay of DELAYS) row(5, ki, xi, delay, d[delay]);
       row(6, ki, xi, 0, p.unstaking);
       row(7, ki, xi, 0, p.owedUsdc);
-      row(8, ki, xi, 0, p.owedUnb);
-      row(9, ki, xi, 0, p.owedCoins);
+      if (p.owedUnb || p.owedCoins) throw new Error(`${x} is owed UNB or coins of ${k}: not a trace of coins_current`);
     });
   });
   CONTENTS.forEach((e, ei) => {
@@ -143,12 +140,6 @@ function argsOf(w0, w1, last) {
       return [w0.unb.get(x) - w1.unb.get(x), last.n, w1.unb.get('burned') - w0.unb.get('burned')];
     case 'sell':
       return [w0.bal.get(k).get(x) - w1.bal.get(k).get(x), last.n];
-    case 'poolBuy':
-      return [w0.unb.get(x) - w1.unb.get(x), last.n];
-    case 'poolSell':
-      return [w0.bal.get(k).get(x) - w1.bal.get(k).get(x), last.n];
-    case 'collect':
-      return [w0.coins.get(k).feeUnb, w0.coins.get(k).feeCoins];
     case 'stake': {
       const lots = w1.pos.get(k).get(x).lots;
       return [last.n, lots[lots.length - 1].delay];
@@ -162,7 +153,7 @@ function argsOf(w0, w1, last) {
       return [];
     case 'claim': {
       const p = w0.pos.get(k).get(x);
-      return [p.owedUsdc, p.owedUnb, p.owedCoins];
+      return [p.owedUsdc];
     }
     case 'pay':
     case 'pick':

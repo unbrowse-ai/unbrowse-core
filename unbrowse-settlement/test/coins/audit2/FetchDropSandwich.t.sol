@@ -4,8 +4,6 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {console2} from "forge-std/console2.sol";
 import {StackBase} from "../utils/StackBase.sol";
-import {RealStackBase} from "../utils/RealStackBase.sol";
-import {CoinState} from "../../../src/coins/ICoins.sol";
 import {MockUnbPool} from "../utils/StackMocks.sol";
 import {CoinFetch} from "../../../src/coins/CoinFetch.sol";
 
@@ -288,105 +286,5 @@ contract FetchDropSandwichTest is StackBase {
     function _logPnl(string memory what, int256 pnl) private pure {
         if (pnl >= 0) console2.log(string.concat(what, ": Mallory gains (UNB)"), uint256(pnl) / 1e18);
         else console2.log(string.concat(what, ": Mallory loses (UNB)"), uint256(-pnl) / 1e18);
-    }
-}
-
-/// @notice Audit round 2 H-2 on a graduated coin, with the real `CoinGraduation` on a v4 PoolManager: the settled price
-///         is the pool record's held value at the end of the block two before this one, which no swap or sample in
-///         this block or the last can move, and a pool seeded in either has none.
-contract FetchGraduatedSandwichTest is RealStackBase {
-    bytes32 private constant E = keccak256("graduated entry");
-    address private lister = makeAddr("lister");
-    address private alice = makeAddr("alice");
-    address private bob = makeAddr("bob");
-    address private mallory = makeAddr("mallory");
-    address private keeper = makeAddr("keeper");
-    address private coin;
-
-    function setUp() public {
-        vm.warp(1_799_971_200);
-        vm.roll(1_000_000);
-        _deployReal();
-        settlement.setEpochSeconds(1 days);
-        settlement.setEntry(E, lister, true);
-        settlement.setSite(E, keccak256("site.example"));
-        _give(lister, 1_000_000 ether);
-        vm.prank(lister);
-        (coin,) = rc.launch(E, 1_000_000 ether, 0, block.timestamp, lister);
-        _step(1 hours);
-        (,,, uint256 c) = rc.curveOf(coin);
-        uint256 fill = rc.quoteUnbForCoins(coin, c - rc.HELD()) + 1 ether;
-        _give(bob, fill);
-        vm.prank(bob);
-        rc.buy(coin, fill, 0, block.timestamp, bob);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-    }
-
-    function test_a_coin_graduated_in_this_block_or_the_last_has_no_settled_price() public {
-        assertEq(rc.settledPriceOf(coin), 0);
-        vm.roll(vm.getBlockNumber() + 1);
-        assertEq(rc.settledPriceOf(coin), 0);
-        vm.roll(vm.getBlockNumber() + 1);
-        assertEq(rc.settledPriceOf(coin), grad.settledPriceOf(coin));
-        assertGt(rc.settledPriceOf(coin), 0);
-    }
-
-    /// @notice A push in the pool, then samples of it in the same block (the I-5 step): the settled held value is the
-    ///         one from before, so neither the payer nor anyone else completes a parked buy into it.
-    function test_a_push_in_the_pool_never_completes_a_parked_buy() public {
-        // An hour of samples: the record holds the pool's price.
-        for (uint256 i; i < 6; ++i) {
-            _step(10 minutes);
-            grad.poke(coin);
-            fetch.poke(coin);
-        }
-        _park(alice, 15_000e6);
-        uint256 settled = rc.settledPriceOf(coin);
-        uint256 fair = _honest();
-        assertGt(fair, 0, "an honest completion runs");
-
-        _give(mallory, 3_000_000 ether);
-        vm.startPrank(mallory);
-        rc.buy(coin, 3_000_000 ether, 0, block.timestamp, mallory);
-        vm.stopPrank();
-        _step(1);
-        grad.poke(coin);
-        grad.poke(coin);
-        console2.log("graduated: settled, spot after the push (1e18)", settled, rc.priceOf(coin));
-        assertEq(rc.settledPriceOf(coin), settled, "the push and its samples are this block's and the last's");
-        vm.prank(mallory);
-        vm.expectRevert(abi.encodeWithSelector(CoinFetch.Refused.selector, CoinFetch.Why.Drift));
-        fetch.completeBuy(coin, alice);
-        vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(CoinFetch.Refused.selector, CoinFetch.Why.Drift));
-        fetch.completeBuy(coin, alice);
-    }
-
-    function _park(address payer, uint256 usdcAmt) private {
-        pool.setMode(MockUnbPool.Mode.Unsteady);
-        usdc.mint(address(fetch), usdcAmt);
-        vm.prank(address(settlement));
-        fetch.onLine(E, payer, usdcAmt);
-        pool.setMode(MockUnbPool.Mode.Ok);
-        assertEq(fetch.parked(coin, payer), usdcAmt);
-    }
-
-    function _honest() private returns (uint256 coins) {
-        uint256 snap = vm.snapshotState();
-        vm.prank(keeper);
-        coins = fetch.completeBuy(coin, alice);
-        vm.revertToState(snap);
-    }
-
-    function _give(address who, uint256 amount) private {
-        unb.faucet(who, amount);
-        vm.prank(who);
-        unb.approve(address(rc), type(uint256).max);
-    }
-
-    /// @dev A block a second (read through the cheatcodes: under via-IR a function may read `block.*` once).
-    function _step(uint256 dt) private {
-        vm.warp(vm.getBlockTimestamp() + dt);
-        vm.roll(vm.getBlockNumber() + dt);
     }
 }

@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {Test, Vm} from "forge-std/Test.sol";
+import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
-import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
-import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
-import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
 import {UNB} from "../../src/lean/UNB.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
-import {CoinGraduation} from "../../src/coins/CoinGraduation.sol";
-import {CoinInitGuardHook} from "../../src/coins/CoinInitGuardHook.sol";
-import {CoinState, ICoinBounties, ICoinGraduation, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
+import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {QuintSettlement, QuintUnbPool, QuintUSDC} from "./utils/QuintMocks.sol";
 
 /// @notice Replays a trace of the Quint model (`spec/coins/coins.qnt`, module `coins_current`; fixtures written by
 ///         `spec/coins/traces.sh` through `itf-to-steps.mjs`) against the real contract set, and after every step
 ///         compares the chain with what the model says it holds.
 ///
-///         The set is the real one (`RealStackBase`'s): v4-core's PoolManager from `out/v4`, `RouteCoins`,
-///         `CoinStakes`, `CoinFetch`, `CoinBounties` and `CoinGraduation` with its hook; Settlement and UNB's pool are
-///         the model's (`QuintMocks`). It is deployed at the model's own numbers (supply 1,000,000, curve share 78%,
-///         virtual UNB 3,000, fee 1%, snipe 50% over 5 minutes), so one base unit is one model unit; a model minute is
+///         The set is the real one (`RealStackBase`'s): `RouteCoins`, `CoinStakes`, `CoinFetch` and `CoinBounties`;
+///         Settlement and UNB's pool are the model's (`QuintMocks`). It is deployed at the model's own numbers (supply
+///         1,000,000, all on the curve, virtual UNB 3,000, fee 1%, snipe 50% over 5 minutes), so one base unit is one
+///         model unit; a model minute is
 ///         60 s and a model epoch (1,440 minutes) is Settlement's day. The fetch's window is the least the contract
 ///         takes (the snipe window, 300 s) and its drift bound the widest (10%), the settings that park the fewest
 ///         fetches; every exit delay and the fetch delay are the model's.
@@ -32,20 +26,18 @@ import {QuintSettlement, QuintUnbPool, QuintUSDC} from "./utils/QuintMocks.sol";
 ///         Each step's expected rows (`code, a, b, c, value`; see `itf-to-steps.mjs`) are read from the contracts and
 ///         compared exactly, unless a named departure (`Departure`) covers the difference. Every departure is the
 ///         contracts' documented behaviour (`src/coins/README.md`, "Where this departs from the spec or the model") or
-///         a property of v4's arithmetic, stated with its bound; a difference it covers is recorded in `departures`,
+///         a property of the contracts' arithmetic, stated with its bound; a difference it covers is recorded in
+///         `departures`,
 ///         and a difference nothing covers fails with the step, the field, and both numbers. A departure that sends the
 ///         contracts down another path than the model's (a parked fetch, a limit filled differently) ends the replay at
 ///         that step, recorded in `stoppedBy`: what follows is no longer the same trace.
 abstract contract QuintCoinsReplay is Test {
-    using StateLibrary for IPoolManager;
-
     // ─────────────────────────────────────────────── the model's numbers
 
     uint256 internal constant M_SUPPLY = 1_000_000;
     uint256 internal constant M_VIRTUAL_UNB = 3000;
     uint256 internal constant START = 1_800_000_000;
     uint256 internal constant MINUTE = 60;
-    string internal constant POOL_MANAGER_ARTIFACT = "out/v4/PoolManager.sol/PoolManager.json";
     /// @dev The model's opening balances (`UNB0`, `USDC_EACH`, `SWAP_USDC0`).
     uint256 internal constant USDC_EACH = 100_000;
     uint256 internal constant SWAP_USDC0 = 100_000;
@@ -67,16 +59,6 @@ abstract contract QuintCoinsReplay is Test {
 
     // ─────────────────────────────────────────────── departures
 
-    /// @dev The contracts graduate inside the buy that sells the curve out (`RouteCoins._tryGraduate`); the model's
-    ///      `graduate` is a separate step. Between the two the model's curve holds what the contracts' pool was seeded
-    ///      with: compared against the seed, exactly; the pool and the graduated flag are compared from the model's
-    ///      `graduate` on.
-    string internal constant D_GRADUATES_IN_THE_FILL = "graduates in the filling buy";
-    /// @dev The pool is v4's: a full-range position of floored liquidity at a square-root price, opened at the curve's
-    ///      last price where the model opens at U/H (0.002% apart at these units). Its reserves, fees, and the trades
-    ///      against it round differently from the model's integer constant product: 4 units at the seed, 3 more per
-    ///      trade, carried to the trader's balance and to the fees the stakers are owed.
-    string internal constant D_V4_POOL = "v4 pool rounding";
     /// @dev Holders are paid through a running sum (`CoinStakes`, scaled 1e36) where the model floors each holder's
     ///      share: a holder is owed at most one unit less per payout; the stakes contract holds the same total.
     string internal constant D_RUNNING_SUM = "running-sum rounding";
@@ -116,13 +98,8 @@ abstract contract QuintCoinsReplay is Test {
     ///      contracts count only lines made while the bounty is open, as `coin.bounty-by-use` ("since posting") says,
     ///      and refuse such a confirm (`NotUsedByPoster`). The trace stops there, with the numbers.
     string internal constant F_SAME_MINUTE_USE = "FINDING (model): a line made before the post, in its minute, counts";
-    /// @dev A fetch on a coin sold out and not yet graduated: the model pays the lister (the coin waits), the contracts
-    ///      have graduated it in the filling buy and buy in the pool. The trace stops there.
-    string internal constant D_SOLD_OUT_FETCH = "fetch on a sold-out coin";
-
     // ─────────────────────────────────────────────── the deployment
 
-    IPoolManager internal manager;
     UNB internal unb;
     QuintUSDC internal usdc;
     QuintSettlement internal settlement;
@@ -131,7 +108,6 @@ abstract contract QuintCoinsReplay is Test {
     CoinStakes internal stakes;
     CoinFetch internal fetch;
     CoinBounties internal bounties;
-    CoinGraduation internal grad;
     address[15] internal accounts;
     uint256 internal minted;
 
@@ -150,11 +126,6 @@ abstract contract QuintCoinsReplay is Test {
     }
 
     uint256[5] internal price;
-    bool[5] internal modelGraduated;
-    bool[5] internal seeded;
-    uint256[5] internal seedUnb;
-    uint256[5] internal seedCoins;
-    uint256[5] internal poolSlack;
     mapping(bytes32 field => uint256) internal slack;
     mapping(bytes32 field => string) internal slackWhy;
     mapping(bytes32 pair => bool) internal noted;
@@ -210,7 +181,6 @@ abstract contract QuintCoinsReplay is Test {
     // ─────────────────────────────────────────────── deploying at the model's numbers
 
     function _deploy() private {
-        manager = IPoolManager(deployCode(POOL_MANAGER_ARTIFACT, abi.encode(address(this))));
         unb = new UNB();
         usdc = new QuintUSDC();
         settlement = new QuintSettlement(START);
@@ -227,17 +197,13 @@ abstract contract QuintCoinsReplay is Test {
         address stakesAt = vm.computeCreateAddress(address(this), n + 1);
         address fetchAt = vm.computeCreateAddress(address(this), n + 2);
         address bountiesAt = vm.computeCreateAddress(address(this), n + 3);
-        address gradAt = vm.computeCreateAddress(address(this), n + 4);
         rc = new RouteCoins(
             RouteCoins.Config({
                 unb: IERC20(address(unb)),
                 settlement: ICoinSettlement(address(settlement)),
                 bounties: bountiesAt,
                 feeRecipient: accounts[PLATFORM],
-                graduation: ICoinGraduation(gradAt),
-                graduationGas: 700_000,
                 supply: M_SUPPLY,
-                curveShareBps: 7800,
                 virtualUnb: M_VIRTUAL_UNB,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
@@ -249,18 +215,7 @@ abstract contract QuintCoinsReplay is Test {
             CoinFetch.Config(settlement, rc, stakes, pool, IERC20(address(usdc)), 1_500_000, 1000, 5 * MINUTE)
         );
         bounties = new CoinBounties(rc, stakes, settlement, pool, 5000, 500);
-        grad = new CoinGraduation(
-            CoinGraduation.Config({
-                poolManager: manager,
-                routeCoins: rc,
-                stakes: ICoinStakes(address(stakes)),
-                lpFee: 10_000,
-                tickSpacing: 200,
-                observeStepBps: 100,
-                hookSalt: _mineHookSalt(gradAt, address(manager))
-            })
-        );
-        require(address(stakes) == stakesAt && address(grad) == gradAt && address(bounties) == bountiesAt, "wiring");
+        require(address(stakes) == stakesAt && address(bounties) == bountiesAt, "wiring");
         accounts[STAKES] = address(stakes);
         accounts[BOUNTIES] = address(bounties);
 
@@ -297,7 +252,6 @@ abstract contract QuintCoinsReplay is Test {
     function _act(uint256 i, Step memory s) private {
         bytes32 k = keccak256(bytes(s.kind));
         int256[] memory a = s.args;
-        vm.recordLogs();
         if (k == keccak256("list")) {
             if (a[3] == 1) _list(uint256(a[0]), uint256(a[1]), uint256(a[2]));
         } else if (k == keccak256("launch")) {
@@ -310,18 +264,6 @@ abstract contract QuintCoinsReplay is Test {
             rc.buy(coin, uint256(a[0]), 0, block.timestamp, w);
         } else if (k == keccak256("sell")) {
             _sell(s.who, s.key, uint256(a[0]));
-        } else if (k == keccak256("graduate")) {
-            _graduate(s.key);
-        } else if (k == keccak256("poolBuy")) {
-            _poolTrade(s.who, s.key);
-            (address coin, address w) = (_coin(s.key), _wallet(s.who));
-            vm.prank(w);
-            rc.buy(coin, uint256(a[0]), 0, block.timestamp, w);
-        } else if (k == keccak256("poolSell")) {
-            _poolTrade(s.who, s.key);
-            _sell(s.who, s.key, uint256(a[0]));
-        } else if (k == keccak256("collect")) {
-            _collect(s.key);
         } else if (k == keccak256("stake")) {
             address w = _wallet(s.who);
             address coin = _coin(s.key);
@@ -385,7 +327,6 @@ abstract contract QuintCoinsReplay is Test {
         }
         // tick moves time only (set at the step's start); break, scheduleBreak, seed, feedback, equivocate and a copy's
         // listing change nothing on chain (a broken entry's later lines arrive as failed lines).
-        _captureGraduations();
     }
 
     function _sell(string memory who, string memory key, uint256 coinsIn) private {
@@ -395,47 +336,6 @@ abstract contract QuintCoinsReplay is Test {
         IERC20(coin).approve(address(rc), coinsIn);
         rc.sell(coin, coinsIn, 0, block.timestamp, w);
         vm.stopPrank();
-    }
-
-    function _graduate(string memory key) private {
-        uint256 c = _contentIndex(key);
-        if (rc.stateOf(_coin(key)) == CoinState.SoldOut) rc.graduate(_coin(key));
-        else _departure(D_GRADUATES_IN_THE_FILL);
-        // From here the model's pool is the contracts': seeded 4 units off U/H at these units (D_V4_POOL).
-        poolSlack[c] = 4;
-        _allowPool(c);
-    }
-
-    /// @dev A pool trade by `who`: the pool's slack grows, and the trader's balances may differ by what it was.
-    function _poolTrade(string memory who, string memory key) private {
-        uint256 c = _contentIndex(key);
-        uint256 w = _walletIndex(who);
-        uint256 before = poolSlack[c];
-        poolSlack[c] += 3;
-        _allow(1, w, 0, 0, before + 3, D_V4_POOL);
-        _allow(3, c, w, 0, before + 3, D_V4_POOL);
-        _allowPool(c);
-    }
-
-    function _allowPool(uint256 c) private {
-        _set(12, c, 0, 0, poolSlack[c], D_V4_POOL);
-        _set(13, c, 0, 0, poolSlack[c], D_V4_POOL);
-        _set(14, c, 0, 0, poolSlack[c], D_V4_POOL);
-        _set(15, c, 0, 0, poolSlack[c], D_V4_POOL);
-    }
-
-    function _collect(string memory key) private {
-        uint256 c = _contentIndex(key);
-        address coin = _coin(key);
-        bool[7] memory earning = _earning(c, coin);
-        grad.collectFees(coin);
-        for (uint256 w; w < N_WALLETS; ++w) {
-            if (!earning[w]) continue;
-            _allow(8, c, w, 0, 1 + poolSlack[c], D_RUNNING_SUM);
-            _allow(9, c, w, 0, 1 + poolSlack[c], D_RUNNING_SUM);
-        }
-        _allow(1, STAKES, 0, 0, poolSlack[c], D_V4_POOL);
-        _allow(3, c, STAKES, 0, poolSlack[c], D_V4_POOL);
     }
 
     function _withdraw(string memory who, string memory key) private {
@@ -461,13 +361,9 @@ abstract contract QuintCoinsReplay is Test {
         address coin = _coin(key);
         vm.prank(_wallet(who));
         stakes.claim(coin);
-        // What the holder was owed moves to its balance, with whatever slack the owed amounts carried.
+        // What the holder was owed moves to its balance, with whatever slack the owed amount carried.
         _allow(2, w, 0, 0, slack[_field(7, c, w, 0)], slackWhy[_field(7, c, w, 0)]);
-        _allow(1, w, 0, 0, slack[_field(8, c, w, 0)], slackWhy[_field(8, c, w, 0)]);
-        _allow(3, c, w, 0, slack[_field(9, c, w, 0)], slackWhy[_field(9, c, w, 0)]);
         _allow(2, STAKES, 0, 0, slack[_field(7, c, w, 0)], slackWhy[_field(7, c, w, 0)]);
-        _allow(1, STAKES, 0, 0, slack[_field(8, c, w, 0)], slackWhy[_field(8, c, w, 0)]);
-        _allow(3, c, STAKES, 0, slack[_field(9, c, w, 0)], slackWhy[_field(9, c, w, 0)]);
     }
 
     /// @dev One batch of `lines` lines on entry `e` by the step's payer, served by account `server`, as Settlement
@@ -505,11 +401,9 @@ abstract contract QuintCoinsReplay is Test {
             usdc.transfer(accounts[WEBSITE], site);
             usdc.transfer(accounts[BURN_BUFFER], paid - route - site);
             bool[7] memory earning;
-            bool graduated;
             uint256 stakedBefore;
             if (coin != address(0)) {
                 earning = _earning(c, coin);
-                graduated = rc.stateOf(coin) == CoinState.Graduated;
                 stakedBefore = _staked(coin, payer);
             }
             if (route > 0) {
@@ -521,17 +415,13 @@ abstract contract QuintCoinsReplay is Test {
                 for (uint256 w; w < N_WALLETS; ++w) {
                     if (earning[w]) _allow(7, c, w, 0, 1, D_RUNNING_SUM);
                 }
-                if (!modelBought && graduated && !modelGraduated[c]) {
-                    _stop(i, D_SOLD_OUT_FETCH);
-                    return;
-                }
                 if (fetch.parked(coin, payer) > 0) {
                     if (!modelBought) {
                         revert(string.concat("step ", vm.toString(i), ": the fetch parked where the model did not buy"));
                     }
-                    // Parked for the price window or the drift bound, and nothing else.
+                    // Parked for the price window or the drift bound (the mean's or the settled price's), and nothing else.
                     (uint256 mean, uint256 spotNow) = fetch.referenceOf(coin);
-                    if (mean != 0 && spotNow * 10_000 <= mean * 11_000) {
+                    if (_near(spotNow, mean) && _near(spotNow, rc.settledPriceOf(coin))) {
                         revert(string.concat("step ", vm.toString(i), ": the fetch parked with a steady price"));
                     }
                     (, uint64 launchedAt,,) = rc.curveOf(coin);
@@ -542,19 +432,6 @@ abstract contract QuintCoinsReplay is Test {
                     }
                     pending = Pending(true, c, coin, payer, _walletIndex(s.who), settlement.epoch());
                     _departure(D_FETCH_PARKS);
-                }
-                bool bought = _staked(coin, payer) > stakedBefore;
-                if (bought && !modelBought) {
-                    if (graduated && !modelGraduated[c]) {
-                        _stop(i, D_SOLD_OUT_FETCH);
-                        return;
-                    }
-                }
-                if (bought && graduated) {
-                    _poolTrade(s.who, s.key);
-                    _allow(5, c, _walletIndex(s.who), 1440, poolSlack[c], D_V4_POOL);
-                    _allow(3, c, STAKES, 0, poolSlack[c], D_V4_POOL);
-                    _allow(1, SWAP, 0, 0, 0, D_V4_POOL);
                 }
             }
             // The fetch's fallback for an entry with no coin (or a part too small to buy) is pulled by its contributor.
@@ -583,7 +460,6 @@ abstract contract QuintCoinsReplay is Test {
         ICoinBounties.Bounty memory b = bounties.bountyOf(id);
         (address lister,,,) = settlement.entry(_entryId(e));
         address coinBefore = rc.coinOf(_entryId(e));
-        bool inPool = coinBefore != address(0) && rc.stateOf(coinBefore) == CoinState.Graduated;
         uint256 before = coinBefore == address(0) ? 0 : _staked(coinBefore, lister) + _staked(coinBefore, poster);
         vm.prank(poster);
         try bounties.confirm(id, _entryId(e), block.timestamp) {}
@@ -600,7 +476,7 @@ abstract contract QuintCoinsReplay is Test {
         uint256 got = _staked(coin, lister) + _staked(coin, poster) - before;
         if (lister == poster) got = _staked(coin, lister) - before;
         if (got != uint256(s.args[2])) {
-            if (b.limitPrice > 0 && !inPool) {
+            if (b.limitPrice > 0) {
                 _stop(
                     i,
                     D_LIMIT_FILL,
@@ -608,24 +484,11 @@ abstract contract QuintCoinsReplay is Test {
                 );
                 return;
             }
-            if (!inPool) {
-                revert(
-                    string.concat(
-                        "step ",
-                        vm.toString(i),
-                        ": bounty granted ",
-                        vm.toString(got),
-                        ", model ",
-                        vm.toString(s.args[2])
-                    )
-                );
-            }
-        }
-        if (inPool) {
-            _poolTrade(s.who, _contentName(e));
-            _allow(5, e, _accountIndex(lister), 1440, poolSlack[e], D_V4_POOL);
-            _allow(5, e, _accountIndex(poster), 1440, poolSlack[e], D_V4_POOL);
-            _allow(3, e, STAKES, 0, poolSlack[e], D_V4_POOL);
+            revert(
+                string.concat(
+                    "step ", vm.toString(i), ": bounty granted ", vm.toString(got), ", model ", vm.toString(s.args[2])
+                )
+            );
         }
         _refund(id, poster);
     }
@@ -712,6 +575,11 @@ abstract contract QuintCoinsReplay is Test {
         revert(string.concat("step ", vm.toString(i), ": release by use differs", numbers));
     }
 
+    /// @dev Within the replay's drift bound (10%), up or down, of a reference there is.
+    function _near(uint256 p, uint256 ref) private pure returns (bool) {
+        return ref != 0 && p * 10_000 <= ref * 11_000 && p * 10_000 >= ref * 9000;
+    }
+
     function _min(uint256 x, uint256 y) private pure returns (uint256) {
         return x < y ? x : y;
     }
@@ -765,29 +633,11 @@ abstract contract QuintCoinsReplay is Test {
             return;
         } catch {}
         bytes32 k = keccak256(bytes(s.kind));
-        bool trades = k == keccak256("buy") || k == keccak256("sell") || k == keccak256("poolBuy")
-            || k == keccak256("poolSell") || k == keccak256("approve") || k == keccak256("settle")
-            || k == keccak256("graduate");
+        bool trades =
+            k == keccak256("buy") || k == keccak256("sell") || k == keccak256("approve") || k == keccak256("settle");
         bool lines = k == keccak256("pay") || k == keccak256("pick") || k == keccak256("qualify");
         bool sameCoin = bytes(s.key).length != 0 && _contentIndexOr(s.key) == pending.c;
         if ((trades && sameCoin) || lines || k == keccak256("swap")) _stop(i, D_FETCH_DIVERGES);
-    }
-
-    /// @dev Any `Graduated` the step's calls emitted: the seed the model's curve still holds until its `graduate`.
-    function _captureGraduations() private {
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 j; j < logs.length; ++j) {
-            if (logs[j].emitter != address(rc) || logs[j].topics[0] != keccak256("Graduated(address,uint256,uint256)"))
-            {
-                continue;
-            }
-            address coin = address(uint160(uint256(logs[j].topics[1])));
-            for (uint256 c; c < 5; ++c) {
-                if (rc.coinOf(_entryId(c)) != coin) continue;
-                (seedUnb[c], seedCoins[c]) = abi.decode(logs[j].data, (uint256, uint256));
-                seeded[c] = true;
-            }
-        }
     }
 
     function _stop(uint256 i, string memory why) private {
@@ -809,7 +659,6 @@ abstract contract QuintCoinsReplay is Test {
             uint256 b = uint256(x[r + 2]);
             uint256 c = uint256(x[r + 3]);
             uint256 want = uint256(x[r + 4]);
-            if (code == 17) modelGraduated[a] = want == 1;
             (bool skip, uint256 have) = _actual(code, a, b, c, want);
             if (skip) continue;
             ++compared;
@@ -852,34 +701,15 @@ abstract contract QuintCoinsReplay is Test {
         if (pending.active && _pendingTouches(code, a, b)) return (_skip(D_FETCH_PARKS), 0);
         if (code == 1) return (false, _unbOf(a));
         if (code == 2) return (false, usdc.balanceOf(accounts[a]));
-        address coin = (code <= 17) ? rc.coinOf(_entryId(a)) : address(0);
+        address coin = (code <= 16) ? rc.coinOf(_entryId(a)) : address(0);
         if (code == 16) return (false, coin != address(0) && rc.stateOf(coin) != CoinState.None ? 1 : 0);
-        if (code == 17) {
-            bool g = rc.stateOf(coin) == CoinState.Graduated;
-            if (g && want == 0 && seeded[a]) return (_skip(D_GRADUATES_IN_THE_FILL), 0);
-            return (false, g ? 1 : 0);
-        }
         if (code == 3) return (false, IERC20(coin).balanceOf(accounts[b]));
         if (code == 5) return (false, _lot(coin, accounts[b], c * MINUTE));
         if (code == 6) return (false, _unstaking(coin, accounts[b]));
-        if (code >= 7 && code <= 9) {
-            (uint256 u, uint256 n, uint256 k) = stakes.owedOf(coin, accounts[b]);
-            return (false, code == 7 ? u : code == 8 ? n : k);
-        }
+        if (code == 7) return (false, stakes.owedOf(coin, accounts[b]));
         if (code == 10 || code == 11) {
-            if (seeded[a] && !modelGraduated[a]) {
-                _departure(D_GRADUATES_IN_THE_FILL);
-                return (false, code == 10 ? seedUnb[a] : seedCoins[a]);
-            }
             (,, uint256 u, uint256 k) = rc.curveOf(coin);
             return (false, code == 10 ? u : k);
-        }
-        if (code >= 12 && code <= 15) {
-            if (!modelGraduated[a]) {
-                if (seeded[a]) return (_skip(D_GRADUATES_IN_THE_FILL), 0);
-                return (false, 0);
-            }
-            return (false, _poolField(coin, code));
         }
         if (code == 18) return (false, stakes.checked(_entryId(a), accounts[b]) ? 1 : 0);
         if (code == 19) {
@@ -905,38 +735,13 @@ abstract contract QuintCoinsReplay is Test {
         if (a != pending.c) return false;
         if (code == 3) return b == pending.payerIndex || b == STAKES;
         if (code == 5) return b == pending.payerIndex;
-        return code >= 10 && code <= 15;
+        return code == 10 || code == 11;
     }
 
     function _unbOf(uint256 a) private view returns (uint256) {
         if (a == PLATFORM) return rc.feesOf(accounts[PLATFORM]) + unb.balanceOf(accounts[PLATFORM]);
         if (a == BURNED) return minted - unb.totalSupply();
         return unb.balanceOf(accounts[a]);
-    }
-
-    /// @dev The pool's virtual reserves of the coin and UNB at its price (`L/√P`, `L·√P`), and the graduation
-    ///      position's uncollected fees.
-    function _poolField(address coin, uint256 code) private view returns (uint256) {
-        PoolId id = grad.poolIdOf(coin);
-        bool coinIs0 = coin < address(unb);
-        if (code == 12 || code == 13) {
-            (uint160 sp,,,) = manager.getSlot0(id);
-            uint128 l = manager.getLiquidity(id);
-            uint256 amount0 = FullMath.mulDiv(l, 1 << 96, sp);
-            uint256 amount1 = FullMath.mulDiv(l, sp, 1 << 96);
-            bool wantUnb = code == 12;
-            return wantUnb == coinIs0 ? amount1 : amount0;
-        }
-        (uint256 g0, uint256 g1) = manager.getFeeGrowthInside(id, grad.TICK_LOWER(), grad.TICK_UPPER());
-        (uint128 liq, uint256 l0, uint256 l1) = manager.getPositionInfo(id, grad.positionId());
-        uint256 f0;
-        uint256 f1;
-        unchecked {
-            f0 = FullMath.mulDiv(g0 - l0, liq, 1 << 128);
-            f1 = FullMath.mulDiv(g1 - l1, liq, 1 << 128);
-        }
-        bool feeUnb = code == 14;
-        return feeUnb == coinIs0 ? f1 : f0;
     }
 
     function _lot(address coin, address w, uint256 delay) private view returns (uint256) {
@@ -1026,16 +831,16 @@ abstract contract QuintCoinsReplay is Test {
             "staked lot, coin",
             "unstaking, coin",
             "owed USDC, coin",
-            "owed UNB, coin",
-            "owed coins, coin",
+            "",
+            "",
             "curve UNB, coin",
             "curve coins, coin",
-            "pool UNB, coin",
-            "pool coins, coin",
-            "pool UNB fees, coin",
-            "pool coin fees, coin",
+            "",
+            "",
+            "",
+            "",
             "launched, coin",
-            "graduated, coin",
+            "",
             "checked, entry",
             "latest passed, entry",
             "",
@@ -1114,22 +919,5 @@ abstract contract QuintCoinsReplay is Test {
 
     function _coin(string memory key) private view returns (address) {
         return rc.coinOf(_entryId(_contentIndex(key)));
-    }
-
-    function _mineHookSalt(address deployer, address manager_) private pure returns (bytes32 salt) {
-        bytes32 initHash = keccak256(abi.encodePacked(type(CoinInitGuardHook).creationCode, abi.encode(manager_)));
-        assembly ("memory-safe") {
-            let ptr := mload(0x40)
-            mstore8(ptr, 0xff)
-            mstore(add(ptr, 0x01), shl(96, deployer))
-            mstore(add(ptr, 0x35), initHash)
-            for { let i := 0 } 1 { i := add(i, 1) } {
-                mstore(add(ptr, 0x15), i)
-                if eq(and(keccak256(ptr, 0x55), 0x3fff), 0x2000) {
-                    salt := i
-                    break
-                }
-            }
-        }
     }
 }

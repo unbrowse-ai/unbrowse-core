@@ -9,7 +9,7 @@ import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IUnbPool} from "../lean/IUnbPool.sol";
 import {CoinMath} from "./CoinMath.sol";
-import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `coin.bounty-confirm`, `coin.bounty-by-use`,
@@ -46,9 +46,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     uint256 public immutable USE_CAP_BPS;
     // The curve's numbers, read once from `RouteCoins`.
     uint256 private immutable _VIRTUAL_UNB;
-    uint256 private immutable _VIRTUAL_COINS;
     uint256 private immutable _SUPPLY;
-    uint256 private immutable _HELD;
     uint256 private immutable _FEE_BPS;
 
     Bounty[] private _bounties;
@@ -82,7 +80,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error StillOpen();
     error WrongSite();
     error NotLive();
-    error NotTrading();
     error NotUsedByPoster();
     error NotSettled();
     error AlreadyReleased();
@@ -125,9 +122,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         LISTER_SHARE_BPS = listerShareBps;
         USE_CAP_BPS = useCapBps;
         _VIRTUAL_UNB = coins.VIRTUAL_UNB();
-        _VIRTUAL_COINS = coins.VIRTUAL_COINS();
         _SUPPLY = coins.SUPPLY();
-        _HELD = coins.HELD();
         _FEE_BPS = coins.TRADE_FEE_BPS();
     }
 
@@ -325,43 +320,17 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     }
 
     /// @dev Buys what fills at or under the limit with at most `budget` UNB (launching the coin when it has none), and
-    ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought. A buy on the
-    ///      curve that the curve's end cut short goes on in the coin's pool, at the same limit, so the rest of the budget
-    ///      still buys the entry's coin (audit round 2 L-2: it went back to the poster, and anyone could steer that by
-    ///      buying the curve to nearly sold out first); while the coin can't graduate, nothing is bought.
+    ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought.
     function _buyFill(uint256 id, bytes32 entryId, address contributor, address poster, uint256 budget, uint256 limit)
         private
         returns (uint256 spent, uint256 got)
     {
         address coin = COINS.coinOf(entryId);
-        bool inPool = coin != address(0) && _inPool(coin);
-        (uint256 unbIn, uint256 least) = inPool ? _poolFill(coin, budget, limit) : _fill(coin, budget, limit);
+        (uint256 unbIn, uint256 least) = _fill(coin, budget, limit);
         if (unbIn != 0) {
             (spent, got) = _buy(coin, entryId, contributor, poster, unbIn, least);
         }
-        if (!inPool && got != 0 && spent < budget) {
-            coin = COINS.coinOf(entryId);
-            if (COINS.stateOf(coin) != CoinState.Trading) {
-                if (!_inPool(coin)) revert NotTrading();
-                (unbIn, least) = _poolFill(coin, budget - spent, limit);
-                if (unbIn != 0) {
-                    (uint256 more, uint256 coins) = _buy(coin, entryId, contributor, poster, unbIn, least);
-                    (spent, got) = (spent + more, got + coins);
-                }
-            }
-        }
         emit Released(id, entryId, !_bounties[id].confirmed, spent, got);
-    }
-
-    /// @dev Whether `coin` trades in its pool, graduating it first if it is sold out and can graduate now (audit round 2
-    ///      I-4: a coin left sold out made every bounty buy of it revert until someone else graduated it).
-    function _inPool(address coin) private returns (bool) {
-        CoinState s = COINS.stateOf(coin);
-        if (s == CoinState.SoldOut) {
-            try COINS.graduate(coin) {} catch {}
-            s = COINS.stateOf(coin);
-        }
-        return s == CoinState.Graduated;
     }
 
     function _buy(address coin, bytes32 entryId, address contributor, address poster, uint256 unbIn, uint256 least)
@@ -380,11 +349,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (got != toLister) STAKES.stakeFor(coin, poster, got - toLister);
     }
 
-    /// @dev The curve a release buys on: the effective reserves, what is left for sale, and the tax on a buy now.
+    /// @dev The curve a release buys on: the effective UNB reserve, the coins on the curve, and the tax on a buy now.
     struct Terms {
         uint256 ur;
         uint256 cr;
-        uint256 sellable;
         uint256 tax;
     }
 
@@ -393,9 +361,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     ///      its average price, fee and tax included, is within it; otherwise the most coins whose average is.
     function _fill(address coin, uint256 budget, uint256 limit) private view returns (uint256, uint256) {
         Terms memory k = _terms(coin);
-        CoinMath.Buy memory q = CoinMath.quoteBuy(k.ur, k.cr, k.sellable, budget, _FEE_BPS, k.tax);
+        CoinMath.Buy memory q = CoinMath.quoteBuy(k.ur, k.cr, budget, _FEE_BPS, k.tax);
         if (q.coinsOut == 0) return (0, 0);
-        if (limit == 0 || Math.mulDiv(q.used, PRICE_SCALE, q.coinsOut, Math.Rounding.Ceil) <= limit) {
+        if (limit == 0 || Math.mulDiv(budget, PRICE_SCALE, q.coinsOut, Math.Rounding.Ceil) <= limit) {
             return (budget, q.coinsOut);
         }
         return _mostWithin(k, q.coinsOut, limit);
@@ -417,28 +385,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return (0, 0);
     }
 
-    /// @dev A graduated coin fills in its pool (audit Medium 2). The pool has no exact-out quote, so, as the model's
-    ///      `bountyBuy` does, the fill is the largest of the budget, a half, a quarter, an eighth or a sixteenth that
-    ///      buys at least `amount · 1e18 / limit` coins, rounded up: never above the limit. With no limit, the whole
-    ///      budget at the pool's quote now. The pool's own 1% fee is in its quote; there is no curve fee or tax.
-    function _poolFill(address coin, uint256 budget, uint256 limit) private view returns (uint256, uint256) {
-        for (uint256 d = 1; d <= 16; d *= 2) {
-            uint256 amount = budget / d;
-            if (amount == 0) break;
-            (uint256 out,,,) = COINS.quoteBuy(coin, amount);
-            if (out == 0) continue;
-            if (limit == 0) return (amount, out);
-            uint256 least = Math.mulDiv(amount, PRICE_SCALE, limit, Math.Rounding.Ceil);
-            if (out >= least) return (amount, least);
-        }
-        return (0, 0);
-    }
-
     /// @dev A coin with none yet launches at the opening reserves, free of the snipe tax (`coin.launch`).
     function _terms(address coin) private view returns (Terms memory k) {
-        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY + _VIRTUAL_COINS, _SUPPLY - _HELD, 0);
-        (CoinState s,, uint256 u, uint256 c) = COINS.curveOf(coin);
-        if (s != CoinState.Trading) revert NotTrading();
-        return Terms(u + _VIRTUAL_UNB, c + _VIRTUAL_COINS, c - _HELD, COINS.snipeTaxBps(coin));
+        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY, 0);
+        (,, uint256 u, uint256 c) = COINS.curveOf(coin);
+        return Terms(u + _VIRTUAL_UNB, c, COINS.snipeTaxBps(coin));
     }
 }
