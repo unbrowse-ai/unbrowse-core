@@ -473,7 +473,8 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
     };
     let (candidates, others): (Vec<_>, Vec<_>) =
         found.into_iter().filter(|v| usable(v)).partition(|v| !said.is_empty() && unbrowse_learn::goal::words(&v.proven.listing.terms.description) == said);
-    let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), v.proven.listing.terms.description.clone(), v.fee)).collect();
+    // A lister's words, as every reply shows them (`listed_text`): never as they came.
+    let others: Vec<(String, String, f64)> = others.iter().map(|v| (format!("{:#x}", v.entry()), listed_text(&v.proven.listing.terms.description, 300), v.fee)).collect();
     let ranking = Ranking { standings: standings(&node.chain, STANDINGS_WAIT).await, off: Default::default() };
     let of = |v: &crate::listing::Verified| rank::reputation::Candidate {
         entry: v.entry(),
