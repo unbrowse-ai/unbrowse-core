@@ -4559,7 +4559,7 @@ mod tests {
         let route = |id: &str, live: Option<bool>| -> store::Route {
             let mut r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/items", "root": "https://shop.example/", "inputs": [],
-                "steps": 0, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+                "steps": 0, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
             }))
             .unwrap();
             r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live });
@@ -4769,7 +4769,7 @@ mod tests {
         store::scratch_home("delete-listed");
         let mut r: store::Route = serde_json::from_value(serde_json::json!({
             "id": "listed-1", "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
+            "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
             "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
         }))
         .unwrap();

@@ -412,6 +412,7 @@ export type KeptRoute = {
   share?: boolean;
   page_made?: string[] | null;
   walk_without_fragment?: boolean;
+  read_by?: { addresses: number; page_made: number };
   given?: string[];
   session_gave?: boolean;
   graph: Record<string, unknown>;

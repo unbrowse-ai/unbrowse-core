@@ -290,7 +290,7 @@ mod tests {
         let route = |id: &str, listed: Option<&str>| -> store::Route {
             let mut v = json!({
                 "id": id, "site": "a.example", "what": "Search items", "method": "GET", "path": "/api/items", "root": "https://a.example/",
-                "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+                "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
                 "graph": { "provisional": false, "steps": [] }
             });
             if let Some(entry) = listed {
