@@ -27,7 +27,8 @@ import {ICoinGraduation, ICoinSettlement, ICoinStakes, IRouteCoins} from "../src
 ///         Addresses come from the environment only (never from this file); a missing one fails naming it:
 ///           COINS_UNB, COINS_USDC, COINS_SETTLEMENT, COINS_UNB_POOL, COINS_FEE_RECIPIENT, and COINS_POOL_MANAGER.
 ///         On a local devnet (31337, 1337) an unset COINS_POOL_MANAGER deploys v4-core's PoolManager from `out/v4`
-///         (`FOUNDRY_PROFILE=v4 forge build` first); on any other chain it must name the chain's own (`arc.v4-poolmanager`).
+///         (`FOUNDRY_PROFILE=v4 forge build` first); on any other chain it must name the chain's own (`arc.v4-poolmanager`),
+///         and COINS_POOL_MANAGER_CODEHASH must pin its code (`cast codehash`; checked wherever it is set).
 ///
 ///         Any chain but a devnet is refused unless COINS_LIVE_CHAIN_ID equals its chain id (an acknowledgement for that
 ///         chain only, so a variable left set can't deploy on another); even then the script only prints what it would
@@ -210,6 +211,23 @@ contract DeployCoins is Script {
         s.epoch();
         s.controllerOf(address(1));
         s.entry(bytes32(0));
+        // The PoolManager's code must be the one the operator pinned in COINS_POOL_MANAGER_CODEHASH, which a live chain
+        // must set: nothing else answers for it (audit round 2 I-3: `CoinPoolReads` reads v4's storage layout, and a
+        // contract answering `extsload` with zero passed every check). A devnet that deploys its own needs no pin.
+        bytes32 pinned = vm.envOr("COINS_POOL_MANAGER_CODEHASH", bytes32(0));
+        if (!isDevnet()) {
+            require(inputs.poolManager != address(0), "DeployCoins: set COINS_POOL_MANAGER (a live chain deploys none)");
+            require(
+                pinned != bytes32(0),
+                "DeployCoins: set COINS_POOL_MANAGER_CODEHASH, the PoolManager pinned for this chain"
+            );
+        }
+        if (pinned != bytes32(0) && inputs.poolManager != address(0)) {
+            require(
+                inputs.poolManager.codehash == pinned,
+                "DeployCoins: COINS_POOL_MANAGER's code is not COINS_POOL_MANAGER_CODEHASH, the PoolManager pinned for this chain"
+            );
+        }
     }
 
     // ─────────────────────────────────────────────── the deployment
@@ -231,7 +249,13 @@ contract DeployCoins is Script {
     }
 
     /// @notice Deploys the set from `deployer`, which must send nothing else meanwhile.
+    /// @dev Every way in is gated here, not only `run` (audit round 2 L-4: `forge script --sig 'deploy(...)'` used to
+    ///      skip the live-chain gate and the input checks): the chain must allow sending, and the inputs must pass.
     function deploy(Inputs memory inputs, address deployer) public returns (Deployment memory d) {
+        require(
+            mayExecute(), "DeployCoins: a dry run sends nothing; set COINS_LIVE_EXECUTE=true to deploy on this chain"
+        );
+        validate(inputs);
         vm.startBroadcast(deployer);
         d.poolManager = inputs.poolManager;
         if (d.poolManager == address(0)) {

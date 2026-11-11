@@ -12,6 +12,13 @@ import {DeployCoins} from "../../script/DeployCoins.s.sol";
 import {MockSettlement} from "./utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./utils/StackMocks.sol";
 
+/// @dev Answers `extsload` with zero and nothing else: not a PoolManager (audit round 2 I-3).
+contract NotAPoolManager {
+    function extsload(bytes32) external pure returns (bytes32) {
+        return bytes32(0);
+    }
+}
+
 /// @dev A contract the deployer makes when it shouldn't.
 contract Unplanned {}
 
@@ -188,29 +195,61 @@ contract DeployCoinsTest is Test {
         script.readInputs();
         address manager = deployCode(PM, abi.encode(makeAddr("v4 owner")));
         vm.setEnv("COINS_POOL_MANAGER", vm.toString(manager));
-        // ...and is refused without the acknowledgement, or with one for another chain.
+        // ...and is refused without the acknowledgement, or with one for another chain, from every entry point:
+        // `deploy` itself too (audit round 2 L-4: it used to send six transactions here, PoolManager included).
         string memory refused =
             "DeployCoins: chain 5042002 is not a devnet; set COINS_LIVE_CHAIN_ID=5042002 to acknowledge a live deployment";
         vm.expectRevert(bytes(refused));
         script.mayExecute();
         vm.expectRevert(bytes(refused));
         script.runFrom(deployer);
+        DeployCoins.Inputs memory live = _inputs();
+        live.poolManager = manager;
+        uint64 before = vm.getNonce(deployer);
+        vm.expectRevert(bytes(refused));
+        script.deploy(live, deployer);
+        live.poolManager = address(0);
+        vm.expectRevert(bytes(refused));
+        script.deploy(live, deployer);
+        assertEq(vm.getNonce(deployer), before, "deploy sent nothing");
         vm.setEnv("COINS_LIVE_CHAIN_ID", "1");
         vm.expectRevert(bytes(refused));
         script.mayExecute();
 
-        // Acknowledged: a dry run, which sends nothing.
+        // Acknowledged: a dry run, which sends nothing, whichever function is called.
         vm.setEnv("COINS_LIVE_CHAIN_ID", "5042002");
         assertFalse(script.mayExecute());
+        vm.expectRevert(
+            bytes("DeployCoins: a dry run sends nothing; set COINS_LIVE_EXECUTE=true to deploy on this chain")
+        );
+        script.deploy(live, deployer);
+        // A dry run checks what the deployment would: the PoolManager pinned by its code (audit round 2 I-3).
+        vm.expectRevert(bytes("DeployCoins: set COINS_POOL_MANAGER_CODEHASH, the PoolManager pinned for this chain"));
+        script.runFrom(deployer);
+        vm.setEnv("COINS_POOL_MANAGER_CODEHASH", vm.toString(manager.codehash));
         uint64 n = vm.getNonce(deployer);
         DeployCoins.Deployment memory none = script.runFrom(deployer);
         assertEq(address(none.routeCoins), address(0));
         assertEq(vm.getNonce(deployer), n, "a dry run sends nothing");
         assertFalse(_madeAny(deployer, 16), "and creates nothing");
 
-        // And with the second flag, the deployment, checked by the script itself.
+        // With the second flag, only the PoolManager the operator pinned by its code (audit round 2 I-3): a contract
+        // that answers `extsload` and nothing else is refused, and so is a live chain that names no PoolManager.
         vm.setEnv("COINS_LIVE_EXECUTE", "true");
         assertTrue(script.mayExecute());
+        DeployCoins.Inputs memory fake = _inputs();
+        fake.poolManager = address(new NotAPoolManager());
+        vm.expectRevert(
+            bytes(
+                "DeployCoins: COINS_POOL_MANAGER's code is not COINS_POOL_MANAGER_CODEHASH, the PoolManager pinned for this chain"
+            )
+        );
+        script.deploy(fake, deployer);
+        vm.expectRevert(bytes("DeployCoins: set COINS_POOL_MANAGER (a live chain deploys none)"));
+        script.deploy(live, deployer);
+        assertEq(vm.getNonce(deployer), before, "nothing sent by any refused call");
+
+        // And the deployment, checked by the script itself.
         DeployCoins.Deployment memory d = script.runFrom(deployer);
         assertEq(vm.getNonce(deployer), n + 5, "five contracts, nothing else");
         assertEq(d.poolManager, manager);
@@ -224,6 +263,7 @@ contract DeployCoinsTest is Test {
         vm.setEnv("COINS_FEE_RECIPIENT", vm.toString(address(0)));
         vm.setEnv("COINS_LIVE_CHAIN_ID", "0");
         vm.setEnv("COINS_LIVE_EXECUTE", "false");
+        vm.setEnv("COINS_POOL_MANAGER_CODEHASH", vm.toString(bytes32(0)));
     }
 
     // ─────────────────────────────────────────────── an unplanned transaction
