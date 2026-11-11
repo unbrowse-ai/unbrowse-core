@@ -315,20 +315,30 @@ the node's own snake-case dicts, typed as TypedDicts in `unbrowse.wire`, so a re
 `owner.save_settings(dict(owner.settings(), paused=True))`. On top: `command(name, args)` (any command by name),
 `address()`, `set_max_fetch(usdc)`, `frame(walk)` (a walk's latest picture, as JPEG bytes) and `events()`.
 
-Bounties (spec §80, §84): `bounty_post(intent, amount)` stakes UNB from the wallet on a route that doesn't exist yet, a
-whole number of 1,000 (`BOUNTY_UNIT`; anything else raises `BadRequestError` before it is sent, `check_bounty_amount`);
-`bounty_report(id, route)` reports a route this node lists against that stake; `bounty_verify(id, report)` is your word to
-release the stake on that report, so your next passed paid call to its route names it and the stake is released when
-that call is claimed; `bounty_decline(id, report=None)` declines the report named, or every live report in one batch;
-`bounty_withdraw(id)` asks,
-then takes it back 30 epochs on; `bounty_list(mine=None)` and `bounty_show(id)` read amount, reports, `silence_deadline` and
-`withdraw`. The node signs each write with its own key. `bounty_auto(on=None)` reads or sets whether the node reports,
-releases and declines for you as its agent judges (spec §88), on by default.
+Route coins: `coin_holdings()` reads what the wallet holds, per coin (its entry, unstaked coins, each staked lot by exit
+delay, what its stake earned to claim, its price). `coin_launch(entry, unb)` launches the coin of an entry the wallet is
+credited with; `coin_buy(entry, unb)` and `coin_sell(entry, coins)` trade it; `coin_stake(entry, coins, delay=None)`
+stakes coins in the lot of that exit delay (24 hours when left out), `coin_unstake(entry, delay, coins)` asks them back
+and `coin_withdraw(entry, delay)` takes them once ready; `coin_claim(entry)` claims what a stake earned.
+`coin_fetch_delay(delay=None)` and `coin_dev_buy(unb=None)` read or set the exit delay fetches stake with and the first
+buy each newly credited entry's coin is launched with; `coin_rank(entries)` reads entries' ranks. `earnings()` says what
+the wallet earned from staking and as a contributor, and `collect_earnings()` takes it all; nothing vests.
+
+Bounties (spec ch. 8): `bounty_post(site, amount, limit=None, days=None)` posts UNB from the wallet for a site, with the
+most it pays a coin (`limit`, UNB; none buys at market), open for `days` (30 when left out). `bounty_confirm(id, entry)`
+confirms it for an entry of the site once your own paid call on that entry passed and was claimed, which launches or
+buys the entry's coin; after the deadline `bounty_settle(id)` fixes what others' use releases, `bounty_release(id,
+entry)` releases an entry's share of it, and `bounty_refund(id)` takes back what is yours. `bounty_list(mine=None)` and
+`bounty_show(id)` read the site, amount, limit, deadline, state and what is `refundable`. The node signs each write with
+its own key. `bounty_auto(on=None)` reads or sets whether the node takes these steps for you, off by default.
 
 ```python
-done = owner.bounty_post("index facebook", 2000)  # done["id"]; 1500 raises before anything is sent
-owner.bounty_show(done["id"])["silence_deadline"]
+done = owner.bounty_post("shop.example", 2000, limit=0.5, days=7)  # {"tx": ..., "id": ...}
+owner.bounty_show(done["id"])["state"]  # "open"
 ```
+
+An agent asked about a bounty (`result.bounties`, beside a passed call) answers with
+`node.answer_bounty(route_id, "right", bounty=..., entry=...)`; the node confirms only on your yes.
 
 `unbrowse.local` reads what the node keeps on this machine: `node_home()` (`UNBROWSE_HOME`, else `~/.unbrowse`),
 `owner_token()`, `node_port()`, `node_address()`.

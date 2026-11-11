@@ -1,8 +1,6 @@
 import { DEFAULT_NODE, UnbrowseError, errorFor, env, keepOutOfLogs, send, signedNonce, trimBase, type Line } from "./http.js";
 import { eventMac, sameHex } from "./signed.js";
-import { BOUNTY_UNIT, CALL_WAIT_MS, OwnerCommands, type BountyDone } from "./generated.js";
-
-export { BOUNTY_UNIT };
+import { CALL_WAIT_MS, OwnerCommands } from "./generated.js";
 import type { NewAgent, OwnerEvents, PasskeyArmed, Pricing, Settings, VaultLogin } from "./owner-types.js";
 
 /** A call the owner runs may heal by walking the site again: it can take minutes. */
@@ -21,17 +19,6 @@ export type UnbrowseOwnerOptions = {
   timeoutMs?: number;
   fetch?: typeof globalThis.fetch;
 };
-
-
-/**
- * Throws a `BadRequestError` unless `amount` is a whole, positive number of `BOUNTY_UNIT` UNB (1,000, 2,000, …): the
- * stake the bounties take. `bountyPost` checks it before anything is sent.
- */
-export function checkBountyAmount(amount: number): void {
-  if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(amount) || amount % BOUNTY_UNIT !== 0) {
-    throw errorFor(`a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); ${amount} isn't one`, 0, "bad_request");
-  }
-}
 
 type Listener = (payload: any) => void;
 
@@ -236,17 +223,6 @@ export class UnbrowseOwner extends OwnerCommands {
   }
 
   /**
-   * Earn from routes I use (spec §74, §76.1 item 3): `unb` is the budget, the most UNB of the bond the node stakes on
-   * the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
-   * budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
-   * entry the agents checked through can take it and mark the wallet (`backing()` lists what it backs, and says so).
-   */
-  async setAutoStake(unb: number): Promise<Settings> {
-    await this.earnFromUse(unb !== 0, unb === 0 ? null : (unb ?? null));
-    return this.settings();
-  }
-
-  /**
    * Make an agent key. `setup` names the agent, never its token; `token` is the token, on this answer alone: hand it to
    * the agent, then let it go. What the key
    * may spend an epoch is its cap, in USDC; what the node pays for one fetch is the owner's maximum (`setMaxFetch`).
@@ -303,19 +279,6 @@ export class UnbrowseOwner extends OwnerCommands {
   passkeyEnrol(site: string, opts?: string | null | { cdp?: string; minutes?: number }, minutes?: number | null): Promise<PasskeyArmed> {
     if (opts !== null && typeof opts === "object") return super.passkeyEnrol(site, opts.cdp ?? null, opts.minutes ?? null);
     return super.passkeyEnrol(site, opts ?? null, minutes ?? null);
-  }
-
-  /**
-   * Stake `amount` UNB from the wallet on `intent`, a route that doesn't exist yet ("index facebook"): a whole number of
-   * 1,000 UNB, no fee, no deadline. Only you release it, by a named call: `bountyVerify(id, report)` makes your next
-   * passed paid call to that report's route name the stake and the report, and the stake is released when that call is
-   * claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a named call, or
-   * `bountyDecline`, which declines the report named, or every live report in one batch), or anyone may burn it. An
-   * amount that isn't whole thousands is refused here, before anything reaches the node.
-   */
-  async bountyPost(intent: string, amount: number): Promise<BountyDone> {
-    checkBountyAmount(amount);
-    return super.bountyPost(intent, amount);
   }
 
   /** Give the page back: `done` says the owner did what an agent asked, which hears it. */

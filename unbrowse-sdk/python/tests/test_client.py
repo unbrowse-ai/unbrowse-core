@@ -132,6 +132,9 @@ def answer(method, path, query, headers, body):
     if route == "POST /v1/routes/hn-search/judge":
         if body.get("verdict") not in ("right", "wrong"):
             return 400, {"error": "verdict is right or wrong"}
+        if body.get("bounty") is not None:
+            # A bounty's answer: the node keeps the agent's word and asks the owner before it confirms anything.
+            return 200, {"answered": {"bounty": body["bounty"], "entry": body["entry"], "does": body["verdict"] == "right"}, "next": "the node asks your owner before it confirms the bounty"}
         hn = {"id": "hn-search", "site": "hn.algolia.com", "what": body.get("what") or "search HN stories", "method": "GET", "path": "/api/v1/search", "write": False, "listed": False, "yours": True, "inputs": [{"name": "q", "default": "rust", "secret": False}]}
         wrong = [{"page": "https://hn.algolia.com/?q=x", "why": body.get("why", "")}] if body["verdict"] == "wrong" and body.get("url") else []
         return 200, {"route": hn, "judged": {"wrong_pages": wrong, "named": bool(body.get("what")), "fields": body.get("fields") or []}, "next": "unbrowse_do with your goal and this url now passes the route over"}
@@ -479,6 +482,12 @@ class ClientTest(unittest.TestCase):
         kept = self.node().judge("hn-search", "right", what="search HN stories by date", fields=["hits[].title"])
         self.assertEqual((kept.named, kept.fields, kept.route.what), (True, ["hits[].title"], "search HN stories by date"))
 
+    def test_a_bounty_is_answered_by_its_id_and_the_entry_it_names(self):
+        entry = "0x" + "ab" * 32
+        r = self.node().answer_bounty("hn-search", "right", bounty=7, entry=entry)
+        self.assertEqual((last()["url"], last()["body"]), ("/v1/routes/hn-search/judge", {"verdict": "right", "bounty": 7, "entry": entry}))
+        self.assertEqual(r["answered"], {"bounty": 7, "entry": entry, "does": True})
+
     def test_a_report_goes_in_the_apis_names_and_comes_back_saying_it_was_scrubbed_and_queued(self):
         r = self.node().report("wrong_data", "returned another repo", "treg", "firecrawl", route_id="r1", url="https://github.com/superdesigndev/treg?tab=1")
         self.assertEqual(last()["url"], "/v1/report")
@@ -505,8 +514,6 @@ class ClientTest(unittest.TestCase):
             "cards": node.cards,
             "call": lambda: node.call("hn-search", {"q": "x"}),
             "whoami": node.whoami,
-            "candidates": node.candidates,
-            "verify": lambda: node.verify("0x01", "0x02", 1),
             "report": lambda: node.report("wrong_data", "x", "x", "y"),
             "judge": lambda: node.judge("hn-search", "right"),
         }
