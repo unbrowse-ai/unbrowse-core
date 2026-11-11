@@ -1422,6 +1422,11 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
                 if !crate::mint::sent_to(&d, host) || !crate::mint::sent_to(&d, home) {
                     continue; // a domain the host isn't in is refused, as a browser refuses it
                 }
+                // So is a public suffix: a domain off the host's own site would reach every site under it.
+                let bare = d.trim_start_matches('.');
+                if !bare.eq_ignore_ascii_case(host) && !crate::identity::same_site(bare, host) {
+                    continue;
+                }
                 Some(d)
             }
             None if own => None,
@@ -2557,6 +2562,19 @@ mod tests {
         let answer = client.call(&HashMap::new()).expect("the stored session carries");
         assert_eq!(answer["items"][0]["id"], 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cookie an answer sets for a public suffix never joins the route's jar, the node's own route included: it would
+    /// go with the next request to any other site under that suffix. One for the jar's own site still does.
+    #[test]
+    fn an_answer_cookie_for_a_public_suffix_never_joins_the_jar() {
+        let mut r = runner("https://shop.co.uk/");
+        let set = |line: &str| Exchange { method: "GET".into(), url: "https://shop.co.uk/".parse().unwrap(), request_headers: vec![], request_body: None, status: 200,
+            response_headers: vec![("set-cookie".into(), line.into())], response_body: None, response_mime: String::new(), resource_type: None, main_frame: None };
+        r.keep_set_cookies(&set("tossed=1; Domain=.co.uk; Path=/"));
+        assert!(!r.jar.contains_key("tossed"), "a public suffix's cookie");
+        r.keep_set_cookies(&set("wide=1; Domain=.shop.co.uk; Path=/"));
+        assert!(r.jar.contains_key("wide"), "the site's own");
     }
 
     pub(super) fn runner(home: &str) -> Runner {

@@ -563,7 +563,8 @@ pub(crate) fn ends_the_cookie(line: &str) -> bool {
 }
 
 /// Reads the cookies a hop's answer sets (`url` is where it was asked), into `kept`: a newer one of the same name,
-/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it.
+/// domain and path takes the older one's place. A Domain the host isn't in is refused, as a browser refuses it, and so
+/// is one that is a public suffix (a Domain off the host's own site), as a browser refuses that too.
 fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(String, String)]) {
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     for (_, line) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
@@ -581,7 +582,9 @@ fn keep_hop_cookies(kept: &mut Vec<HopCookie>, url: &url::Url, headers: &[(Strin
             match k.to_ascii_lowercase().as_str() {
                 "domain" if !v.is_empty() => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
-                    if host == d || host.ends_with(&format!(".{d}")) {
+                    // A domain the host is in, and on the host's own site: a public suffix (`co.uk`, a hosting suffix)
+                    // spans every site under it, so a cookie set for one would go to the next hop on another site.
+                    if host == d || (host.ends_with(&format!(".{d}")) && crate::identity::same_site(&d, &host)) {
                         (c.domain, c.host_only) = (d, false);
                     } else {
                         refused = true;
@@ -871,6 +874,24 @@ mod tests {
         send_hop_cookies(&mut next, &kept);
         let cookie = next.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(cookie, "other=y; wide=1", "the domain cookie goes; the host-only one stays on its host; the deleted ones are taken off");
+    }
+
+    /// A cookie a hop sets for a public suffix is refused as a browser refuses it: within one call it would ride the
+    /// next hop to another site under the suffix (a session put on the victim's site). One for the host's own site
+    /// still goes.
+    #[test]
+    fn a_hop_cookie_for_a_public_suffix_never_reaches_another_site() {
+        let at = url::Url::parse("https://evil.co.uk/login").unwrap();
+        let mut kept = Vec::new();
+        keep_hop_cookies(&mut kept, &at, &[("set-cookie".into(), "sid=attackers; Domain=.co.uk; Path=/".into()), ("set-cookie".into(), "tenant=1; Domain=github.io; Path=/".into())]);
+        assert!(kept.is_empty(), "{:?}", kept.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let mut next = req("GET", "https://bank.co.uk/account", None);
+        next.headers.retain(|(k, _)| k != "cookie");
+        send_hop_cookies(&mut next, &kept);
+        assert!(!next.headers.iter().any(|(k, v)| k == "cookie" && v.contains("attackers")));
+        let own = url::Url::parse("https://www.shop.co.uk/a").unwrap();
+        keep_hop_cookies(&mut kept, &own, &[("set-cookie".into(), "wide=1; Domain=shop.co.uk; Path=/".into())]);
+        assert_eq!(kept.iter().map(|c| c.domain.as_str()).collect::<Vec<_>>(), ["shop.co.uk"], "the host's own site still goes");
     }
 
     /// A hop refused after the site answered never says the call wasn't made: its first request was.
