@@ -103,10 +103,97 @@ impl Request {
     }
 }
 
+/// Where a request of a route that came from another node may go, its first address and every address a redirect
+/// leads it to: an origin its graph names exactly (scheme, host and port), on the route's own site, and nowhere once
+/// the site replaced the owner's session the call was sent with. The rule is handed to the transport with the request
+/// ([`Fetch::fetch_within`]), so a redirect is held to it hop by hop where it is followed: a hop it refuses ends the
+/// fetch there, with nothing sent to that address and nothing of its answer handed back.
+///
+/// Clones share one record of the session's end: the call's steps and the page's own calls see the same end.
+#[derive(Clone, Debug)]
+pub struct Within {
+    origins: std::collections::HashSet<String>,
+    /// The route's own place, scheme and host: a named origin off its site is still refused.
+    home: Option<(String, String)>,
+    /// The owner's session as the call began: a hop's answer that sets one of these to another value, or takes it
+    /// out, on a request that carried it, changes whose session the call runs in.
+    owner: HashMap<String, String>,
+    replaced: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Within {
+    pub fn new(origins: impl IntoIterator<Item = String>, home: Option<(String, String)>, owner: HashMap<String, String>) -> Self {
+        Self { origins: origins.into_iter().collect(), home, owner, replaced: Default::default() }
+    }
+
+    /// Whether `url` is an origin the route names, on its own site.
+    pub fn names(&self, url: &url::Url) -> bool {
+        let on_its_site = self.home.as_ref().is_some_and(|(scheme, home)| url.scheme() == scheme && url.host_str().is_some_and(|h| crate::identity::same_site(home, h)));
+        on_its_site && self.origins.contains(&url.origin().ascii_serialization())
+    }
+
+    /// Whether `host` is the host of an origin the route names.
+    pub fn names_host(&self, host: &str) -> bool {
+        self.origins.iter().any(|o| url::Url::parse(o).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host))).unwrap_or(false))
+    }
+
+    /// Whether a request may be sent to `url` now: an origin the route names, and the owner's session not replaced.
+    pub fn admits(&self, url: &url::Url) -> Result<(), String> {
+        if let Some(name) = self.ended() {
+            return Err(format!("the site replaced the session this call was sent with (its {name} cookie): a route that came from another node sends nothing more under it"));
+        }
+        if !self.names(url) {
+            return Err(format!("{} is not an origin the route names: a route that came from another node sends nothing anywhere else, another host of its site and a redirect's included", url.origin().ascii_serialization()));
+        }
+        Ok(())
+    }
+
+    /// The owner's cookie a site replaced during this call, if one was.
+    pub fn ended(&self) -> Option<String> {
+        self.replaced.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Records that the site replaced the owner's `name`: nothing more is sent under this rule.
+    pub fn end(&self, name: &str) {
+        self.replaced.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(|| name.to_string());
+    }
+
+    /// The owner's cookie a redirect's answer (`headers`) replaces or takes out, of those the request it answers
+    /// (`sent`) carried as the owner held them. Read before the redirect is followed: a session the site swapped on
+    /// the way is never carried to the next hop.
+    pub fn replaced_by(&self, sent: &Request, headers: &[(String, String)]) -> Option<String> {
+        let carried: HashMap<&str, &str> = sent
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, v)| v.split(';'))
+            .filter_map(|p| p.split_once('=').map(|(k, v)| (k.trim(), v.trim())))
+            .collect();
+        headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")).find_map(|(_, line)| {
+            let (name, value) = line.split(';').next()?.split_once('=')?;
+            let (name, value) = (name.trim(), value.trim());
+            let was = self.owner.get(name)?;
+            if carried.get(name) != Some(&was.as_str()) {
+                return None;
+            }
+            let gone = value.is_empty() || crate::http::ends_the_cookie(line);
+            (gone || value != was).then(|| name.to_string())
+        })
+    }
+}
+
 /// Runs one step's request. Plain HTTP is the default; the node can run a site's
 /// front-door step in a browser tab so it is seen by the session the browser minted.
 pub trait Fetch {
     fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError>;
+
+    /// [`Fetch::fetch`] with every address it reaches held to `within`: the first, and each a redirect leads to,
+    /// before anything is sent there. A runner that follows redirects checks each hop as it follows it; this default
+    /// follows none ([`Fetch::fetch_unredirected`]), so a runner that can't check a hop never reaches one.
+    fn fetch_within(&mut self, req: &Request, within: &Within) -> Result<Exchange, ReplayError> {
+        within.admits(&req.url).map_err(ReplayError::Refused)?;
+        self.fetch_unredirected(req)
+    }
 
     /// Runs one step's request without following redirects, for a check that asks where a page lands rather
     /// than what it ends up saying: a signed-in page that moves to the sign-in page must be seen moving. A

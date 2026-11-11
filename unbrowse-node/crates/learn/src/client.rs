@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::graph::{Class, Graph};
 use crate::ledger::{route_writes, Ledger, Retry};
 use crate::mint::BrowserMint;
-use crate::replay::{replay_ledgered, Fetch, HttpFetch, ReplayError, Request};
+use crate::replay::{replay_ledgered, Fetch, HttpFetch, ReplayError, Request, Within};
 use crate::trace::Exchange;
 use crate::slots::Loc;
 
@@ -612,7 +612,10 @@ impl RouteClient {
         if transport.allows(&req).is_err() {
             return false;
         }
-        let Ok(ex) = transport.fetch(&req) else { return false };
+        // For a route that came from another node, every hop of the page's redirects is held to the origins its graph
+        // names, as each step of its call is (`Held`).
+        let within = (self.egress != crate::egress::Egress::Own).then(|| Within::new(origins_of(&graph).unwrap_or_default(), Some((scheme.clone(), home.clone())), owner.clone().unwrap_or_default()));
+        let Ok(ex) = Held::send_on(transport, within.as_ref(), &req) else { return false };
         // A refusal is the wall's, and the wall is what the browser is for.
         if !(200..400).contains(&ex.status) {
             return false;
@@ -930,8 +933,11 @@ impl RouteClient {
             steps: graph.steps.iter().map(|s| (s.exchange, s.clone())).collect(),
             session_reads_approved: self.session_reads_approved,
             session_allowed: material,
-            origins: (self.egress != crate::egress::Egress::Own).then(|| origins_of(graph).unwrap_or_default().into_iter().collect()),
-            transport,
+            transport: Held {
+                fetch: transport,
+                within: (self.egress != crate::egress::Egress::Own)
+                    .then(|| Within::new(origins_of(graph).unwrap_or_default(), self.home(), if material { self.owners_session() } else { None }.unwrap_or_default())),
+            },
             browser: self.browser.take(),
             jar: std::mem::take(&mut self.jar),
             jar_domains: std::mem::take(&mut self.jar_domains),
@@ -1134,6 +1140,45 @@ impl Drop for HealGuard {
     }
 }
 
+/// A call's wire and the rule its requests are held to, as one thing: every request the call makes through it, and
+/// every hop a redirect leads one to, is checked against `within` where the transport follows it
+/// ([`Fetch::fetch_within`]). A path that sends through the call's transport can't leave the rule behind.
+struct Held {
+    fetch: Box<dyn Fetch>,
+    /// None for the node's own route; for a route that came from another node, the origins its graph names.
+    within: Option<Within>,
+}
+
+impl Held {
+    /// `req` over `fetch`, held to `within` hop by hop when there is one.
+    fn send_on(fetch: &mut dyn Fetch, within: Option<&Within>, req: &Request) -> Result<Exchange, ReplayError> {
+        match within {
+            Some(w) => fetch.fetch_within(req, w),
+            None => fetch.fetch(req),
+        }
+    }
+}
+
+impl Fetch for Held {
+    fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        Held::send_on(self.fetch.as_mut(), self.within.as_ref(), req)
+    }
+
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        if let Some(w) = &self.within {
+            w.admits(&req.url).map_err(ReplayError::Refused)?;
+        }
+        self.fetch.fetch_unredirected(req)
+    }
+
+    fn allows(&self, req: &Request) -> Result<(), ReplayError> {
+        if let Some(w) = &self.within {
+            w.admits(&req.url).map_err(ReplayError::Refused)?;
+        }
+        self.fetch.allows(req)
+    }
+}
+
 struct Runner {
     /// The owner's own session for the site, when the route came from another node: the values its answers must never
     /// replace. None for the node's own route.
@@ -1148,13 +1193,13 @@ struct Runner {
     steps: HashMap<usize, crate::graph::Step>,
     /// The owner said yes to this call's write carrying what a step read under their session.
     session_reads_approved: bool,
-    /// For a route that came from another node, the exact origins its graph names ([`origins_of`]): the only places a
-    /// request of it goes, and the only ones a cookie of the jar is attached for. None for the node's own route.
-    origins: Option<HashSet<String>>,
     /// The owner allowed this route, one that came from another node, to act in their session on its site: then it may
     /// also carry what the site sets during the call ([`Runner::may_send`]).
     session_allowed: bool,
-    transport: Box<dyn Fetch>,
+    /// The wire, with the rule every request of the call is held to: for a route that came from another node, the
+    /// exact origins its graph names ([`origins_of`]), hop by hop. The only places a request of it goes, and the only
+    /// ones a cookie of the jar is attached for.
+    transport: Held,
     browser: Option<BrowserMint>,
     jar: HashMap<String, String>,
     /// How far each of the jar's cookies goes (its `Domain`, when the site set it for more than one host): the
@@ -1227,9 +1272,7 @@ impl Runner {
     /// It must also be on the route's own site: a graph that names another site's origin (admission refuses one, a
     /// rebuilt chain could) is still sent nothing there.
     fn in_scope(&self, url: &url::Url) -> bool {
-        let Some(origins) = self.origins.as_ref() else { return true };
-        let on_its_site = self.home.as_ref().is_some_and(|(scheme, home)| url.scheme() == scheme && url.host_str().is_some_and(|h| crate::identity::same_site(home, h)));
-        on_its_site && origins.contains(&url.origin().ascii_serialization())
+        self.transport.within.as_ref().is_none_or(|w| w.names(url))
     }
 
     /// Whether `url` is on the route's own site, for a route this node didn't learn: the only place its browser may
@@ -1254,7 +1297,7 @@ impl Runner {
         }
         let headers = crate::site::Site::browser_headers(url.host_str()?, "").into_iter().filter(|(k, _)| k != "cookie").collect();
         let asked = self.with_session_cookies(&Request { method: "GET".into(), url, exchange: usize::MAX, headers, body: None });
-        let ex = Fetch::fetch(self.transport.as_mut(), &asked).ok()?;
+        let ex = self.transport.fetch(&asked).ok()?;
         self.keep_set_cookies(&ex);
         if self.ended().is_some() {
             return None;
@@ -1350,6 +1393,9 @@ impl Runner {
         if let Some(owner) = self.owner.as_ref() {
             let sent = Sent { home, jar: &self.jar, domains: &self.jar_domains, meta: &self.cookie_meta, not_cookies: &self.not_cookies };
             if let Some(name) = sent.replaced_by(owner, ex) {
+                if let Some(w) = &self.transport.within {
+                    w.end(&name);
+                }
                 self.replaced.get_or_insert(name);
                 return;
             }
@@ -1382,7 +1428,7 @@ impl Runner {
     /// The call's end, once an answer replaced the owner's session: said as the rule's refusal, so the route is not
     /// healed or retried on the session the site just changed.
     fn ended(&self) -> Option<String> {
-        self.replaced.as_ref().map(|name| {
+        self.replaced.clone().or_else(|| self.transport.within.as_ref().and_then(Within::ended)).map(|name| {
             format!("the site replaced the session this call was sent with (its {name} cookie): a route that came from another node never changes whose session the owner's node runs in, so the call stops here")
         })
     }
@@ -1584,15 +1630,22 @@ impl Fetch for Runner {
             let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
             let foreign = self.egress == crate::egress::Egress::Foreign;
+            // The page's own calls are held to the rule the call's steps are (`Held`): for a route that came from
+            // another node, only an origin its graph names, every redirect hop included, and nothing once the site
+            // replaced the owner's session.
+            let within = self.transport.within.clone();
             let mut page_net = crate::http::ChromeFetch::held_to(crate::egress::Egress::Foreign).ok().map(|t| t.with_client_hints(crate::http::ClientHints::of(&fingerprint)));
             let mut bridge = |r: &Request, until: std::time::Instant| -> Result<Exchange, String> {
                 let Some(transport) = page_net.as_mut() else { return Err("no transport for the page's own calls".to_string()) };
+                if let Some(why) = self.ended() {
+                    return Err(why);
+                }
                 transport.until(Some(until));
                 let with = self.with_session_cookies(r);
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
                 }
-                let ex = Fetch::fetch(transport, &with).map_err(|e| e.to_string())?;
+                let ex = Held::send_on(transport, within.as_ref(), &with).map_err(|e| e.to_string())?;
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };
@@ -1740,10 +1793,18 @@ impl Fetch for Runner {
         said(&self.fell_back, format!("{} answered 403 to a plain request, so the node's browser made that step", req.url.path()));
         let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
         self.walled.insert(req.exchange);
+        // The browser follows the site's redirects itself: where it landed is held to the call's rule, and an answer
+        // from an address the route doesn't name is not handed back.
+        if let Some(w) = &self.transport.within {
+            w.admits(&ex.url).map_err(ReplayError::RefusedHop)?;
+        }
         // The browser's answer is held to the same rule as the plain one's: it never replaces the owner's session.
         if let (Some(owner), Some((_, home))) = (self.owner.as_ref(), self.home.as_ref()) {
             let sent = Sent { home, jar: &self.jar, domains: &self.jar_domains, meta: &self.cookie_meta, not_cookies: &self.not_cookies };
             if let Some(name) = sent.replaced_by(owner, &ex) {
+                if let Some(w) = &self.transport.within {
+                    w.end(&name);
+                }
                 self.replaced.get_or_insert(name);
                 return Err(ReplayError::RefusedHop(self.ended().unwrap_or_default()));
             }
@@ -1768,8 +1829,7 @@ impl Fetch for Runner {
             return None;
         }
         // And for a route that came from another node, only a host one of its origins is on.
-        let named = |o: &String| url::Url::parse(o).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(to))).unwrap_or(false);
-        if self.origins.as_ref().is_some_and(|o| !o.iter().any(named)) {
+        if self.transport.within.as_ref().is_some_and(|w| !w.names_host(to)) {
             return None;
         }
         self.jar.get(name).filter(|v| self.may_send(name, v)).cloned()
@@ -2664,8 +2724,7 @@ mod tests {
             steps: HashMap::new(),
             session_reads_approved: false,
             session_allowed: false,
-            origins: None,
-            transport: Box::new(HttpFetch::new().unwrap()),
+            transport: Held { fetch: Box::new(HttpFetch::new().unwrap()), within: None },
             browser: None,
             jar: HashMap::from([("sid".to_string(), "host-only-secret".to_string()), ("x-csrf-token".to_string(), "t".to_string())]),
             jar_domains: HashMap::new(),
@@ -2849,7 +2908,7 @@ mod tests {
             return;
         }
         let mut r = runner("https://www.shop.example/");
-        r.transport = Box::new(RenderedSearch);
+        r.transport.fetch = Box::new(RenderedSearch);
         r.page = Some("https://www.shop.example/search?q={q}".to_string());
         r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'walked' };</script></head><body></body></html>".to_string());
         r.scripts = vec![crate::signing::Script {
@@ -2863,7 +2922,7 @@ mod tests {
 
         // The walked value still boots the page the route carries: nothing is asked of the site for it.
         let mut r = runner("https://www.shop.example/");
-        r.transport = Box::new(RenderedSearch);
+        r.transport.fetch = Box::new(RenderedSearch);
         r.page = Some("https://www.shop.example/search?q=walked".to_string());
         r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'carried' };</script></head><body></body></html>".to_string());
         r.scripts = vec![crate::signing::Script {
@@ -2883,7 +2942,7 @@ mod tests {
             return;
         }
         let mut r = runner("https://www.shop.example/");
-        r.transport = Box::new(RenderedSearch);
+        r.transport.fetch = Box::new(RenderedSearch);
         // The site has no page at this address: nothing to boot for the new value.
         r.page = Some("https://www.shop.example/gone?q={q}".to_string());
         r.page_html = Some("<!doctype html><html><body></body></html>".to_string());
@@ -3262,7 +3321,7 @@ mod tests {
             let graph = Graph { steps: vec![step(0, "https://api.shop.example/v1/me", foreign), step(1, "https://www.shop.example/api", foreign)], provisional: false, page_origin: None, ..Graph::default() };
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut r = runner("https://www.shop.example/");
-            r.transport = Box::new(Sent(log.clone()));
+            r.transport.fetch = Box::new(Sent(log.clone()));
             crate::replay::replay(&graph, &HashMap::new(), &mut r).unwrap();
             let log = log.lock().unwrap();
             assert_eq!(cookie(&log[1]), Some("sid=host-only-secret"), "the jar's own host");
@@ -3327,7 +3386,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plain = std::sync::Arc::new(std::sync::Mutex::new(0));
         let mut r = runner("https://shop.example/");
-        r.transport = Box::new(Walls(plain.clone()));
+        r.transport.fetch = Box::new(Walls(plain.clone()));
         r.browser = Some(BrowserMint {
             try_controls: false,
             frames: None,
@@ -3439,7 +3498,7 @@ mod tests {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut r = runner("https://shop.example/");
         r.jar.clear();
-        r.transport = Box::new(Answers(sent.clone()));
+        r.transport.fetch = Box::new(Answers(sent.clone()));
         r.session_steps = HashMap::from([(0, vec!["sid".to_string()])]);
         let mut ledger = Ledger::of(&g);
         let run = crate::replay::replay_ledgered(&g, &HashMap::new(), &mut r, &mut ledger);
@@ -3654,7 +3713,7 @@ mod tests {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut r = runner("https://shop.example/");
         r.jar.clear();
-        r.transport = Box::new(Site(sent.clone(), answers));
+        r.transport.fetch = Box::new(Site(sent.clone(), answers));
         let mut ledger = Ledger::of(g);
         let run = crate::replay::replay_ledgered(g, &HashMap::new(), &mut r, &mut ledger);
         assert!(run.is_err(), "the target was refused: {run:?}");
@@ -4245,8 +4304,8 @@ mod strangers_tests {
         let mut r = super::tests::runner("https://www.shop.example.com/");
         r.egress = crate::egress::Egress::Foreign;
         r.owner = Some(r.jar.clone());
-        r.origins = Some(HashSet::from(["https://www.shop.example.com".to_string()]));
-        r.transport = Box::new(Pages { asked: asked.clone() });
+        r.transport.within = Some(Within::new(["https://www.shop.example.com".to_string()], r.home.clone(), r.owner.clone().unwrap_or_default()));
+        r.transport.fetch = Box::new(Pages { asked: asked.clone() });
         assert_eq!(r.the_sites_page("https://tenant.shop.example.com/search?q=asked"), None, "a sibling host of the site is not an origin the route names");
         assert!(asked.borrow().is_empty(), "nothing is asked off the route's origins: {:?}", asked.borrow());
         assert_eq!(r.the_sites_page("https://www.shop.example.com/search?q=asked"), None, "an answer that replaces the owner's session hands on no page");
@@ -4270,7 +4329,7 @@ mod strangers_tests {
         r.jar.insert("clearance".into(), "site-wide".into());
         r.jar_domains.insert("clearance".into(), ".shop.example.com".into());
         r.owner.as_mut().unwrap().insert("clearance".into(), "site-wide".into());
-        r.origins = Some(HashSet::from(["https://www.shop.example.com".to_string()]));
+        r.transport.within = Some(Within::new(["https://www.shop.example.com".to_string()], r.home.clone(), r.owner.clone().unwrap_or_default()));
         let get = |u: &str| Request { method: "GET".into(), url: u.parse().unwrap(), exchange: 0, headers: vec![], body: None };
         let cookie_of = |req: &Request| req.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.clone());
         let named = r.with_session_cookies(&get("https://www.shop.example.com/api"));
