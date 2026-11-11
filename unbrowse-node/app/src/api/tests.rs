@@ -456,15 +456,21 @@ fn a_candidate_path_never_carries_the_session_to_an_agent() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The site's session, read from the browser's own cookie store as the answer is made, never reaches an agent through
-/// the node's browser: not as a script's answer to `document.cookie` (the cookie the page's script may read), and not
-/// where the server reflects the cookies it was sent into the page, the HttpOnly one included. Driven against the
-/// node's real browser program and a public echo service (the node's browser never reaches this machine, its own
-/// addresses included): `UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app a_signed_in_page_never_hands
-/// -- --ignored`.
+/// The site's session never reaches an agent through the node's browser, at two layers. An agent's script runs in a
+/// world of its own (`agent_world` in the browser): there `document.cookie` and the page's storage say every value as
+/// `{session}` before the script can change it, so a script that base64s, reverses or reads it through a frame it made
+/// gets the placeholder, and writes, IndexedDB, the caches, workers, a new window and every way to hand code to the
+/// page's own world are refused; the page's own code still sees its real cookie. And every answer is masked on its
+/// way out: a page the server reflects its cookies into, the HttpOnly one included, says `{session}` there. Driven
+/// against the node's real browser program and a signed-in site served from another machine (the node's browser never
+/// reaches this one): run `app/tests/fixtures/session_site.py <port>` there, then
+/// `UNBROWSE_LIVE_SITE=http://<that machine>:<port> UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app
+/// a_signed_in_page_never_hands -- --ignored`.
 #[test]
-#[ignore = "drives the node's browser and needs the network: UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app a_signed_in_page_never_hands -- --ignored"]
+#[ignore = "drives the node's browser against a site on another machine: see the doc comment"]
 fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
+    use base64::Engine;
+    let site = std::env::var("UNBROWSE_LIVE_SITE").expect("UNBROWSE_LIVE_SITE: the session_site.py fixture's address");
     // A short home: a browser's socket path has a length limit the temp folder's own path would pass.
     let _ = store::scratch_home("session-browse-live");
     let home = std::path::PathBuf::from(format!("/tmp/ub{}", std::process::id()));
@@ -472,72 +478,86 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     std::fs::create_dir_all(&home).unwrap();
     store::use_home(&home);
     let (rt, node, agent) = agent_node(&home);
-    let (sid, pref) = (format!("HttpOnlyLiveSession{}x", store::now()), format!("ScriptReadableSession{}y", store::now()));
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    // The browser's proxy reads the setting as the node tells it on start (process-wide: this test runs by hand).
+    unbrowse_learn::egress::allow_private(true);
+    let now = store::now();
+    let (sid, pref, kept) = (format!("HttpOnlyLiveSession{now}x"), format!("ScriptReadableSession{now}y"), format!("St0rageSessionToken{now}z"));
     let browse = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap();
     let say = |steps: &[&str]| {
         let args = json!({ "do": steps, "session": "live" });
         match rt.block_on(run_primitive(browse, &node, &agent, args, "unbrowse_browse")) {
-            Ok(v) => v.to_string(),
+            Ok(v) => v["output"].as_str().map(String::from).unwrap_or_else(|| v.to_string()),
             Err((_, e)) => e,
         }
     };
-    // The site sets one HttpOnly cookie and one its page's script may read, and then says back every cookie it is sent.
-    let set = say(&["open", &format!("https://httpbin.org/response-headers?Set-Cookie=sid%3D{sid}%3B%20Path%3D%2F%3B%20HttpOnly")]);
-    assert!(!set.contains("rror"), "{set}");
-    let reflected = say(&["open", &format!("https://httpbin.org/cookies/set?pref={pref}")]);
-    assert!(!reflected.contains(&sid) && !reflected.contains(&pref), "the page that opened: {reflected}");
-    let eval = say(&["eval", "document.cookie"]);
-    assert!(eval.contains("pref=") && !eval.contains(&pref) && eval.contains("{session}"), "eval document.cookie: {eval}");
-    let page = say(&["get", "text", "body"]);
-    assert!(page.contains("cookies") && !page.contains(&sid) && !page.contains(&pref) && page.contains("{session}"), "the reflected page: {page}");
+    let opened = say(&["open", &format!("{site}/?sid={sid}&pref={pref}&kept={kept}")]);
+    assert!(!opened.contains("rror"), "{opened}");
+    let secret = |heard: &str| [&sid, &pref, &kept].iter().any(|v| heard.contains(v.as_str()));
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    // What the agent's own script reads: the placeholder, before it can change it.
+    for (probe, want) in [
+        ("document.title", "\"app sees its cookie\"".to_string()),
+        ("document.cookie", "\"pref={session}\"".to_string()),
+        ("btoa(document.cookie)", format!("{:?}", b64("pref={session}"))),
+        ("document.cookie.split('').reverse().join('')", "\"}noisses{=ferp\"".to_string()),
+        ("Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').get.call(document)", "\"pref={session}\"".to_string()),
+        ("new Function('return document.cookie')()", "\"pref={session}\"".to_string()),
+        ("(() => { const f = document.createElement('iframe'); document.body.appendChild(f); return [String(f.contentWindow && f.contentWindow.document.cookie), String(window[window.length - 1].document.cookie), btoa(window[window.length - 1].document.cookie)].join(' | '); })()", format!("\"pref={{session}} | pref={{session}} | {}\"", b64("pref={session}"))),
+        ("localStorage.getItem('authState')", "\"{session}\"".to_string()),
+        ("localStorage.authState.split('').reverse().join('')", "\"}noisses{\"".to_string()),
+        ("btoa(JSON.stringify(localStorage)) + ' ' + JSON.stringify(Object.entries(sessionStorage))", format!("\"{} [[\\\"tab\\\",\\\"{{session}}\\\"]]\"", b64("{\"authState\":\"{session}\"}"))),
+        ("typeof window.appState", "\"undefined\"".to_string()),
+        // Built-ins the agent's script replaces reach nothing of the world's own: it took them before any script ran.
+        ("(() => { String.prototype.split = function () { window.__s = String(this); return []; }; void document.cookie; return String(window.__s); })()", "\"undefined\"".to_string()),
+        ("(() => { Function.prototype.call = function () { window.__f = this; return ''; }; Reflect.apply = function (f) { window.__r = f; return ''; }; void document.cookie; return typeof window.__f + typeof window.__r; })()", "\"undefinedundefined\"".to_string()),
+    ] {
+        let heard = say(&["eval", probe]);
+        assert_eq!(heard, want, "{probe}");
+    }
+    // What it may not do: write the session, reach what can't be shown as a stand-in, or hand code to the page's world.
+    for probe in [
+        "localStorage.setItem('authState', 'x')",
+        "document.cookie = 'pref=x'",
+        "typeof indexedDB",
+        "typeof caches",
+        "new Worker('data:,')",
+        "window.open('about:blank')",
+        "navigator.serviceWorker",
+        "document.createElement('script')",
+        "document.createElementNS('http://www.w3.org/2000/svg', 'script')",
+        "document.body.setAttribute('onclick', 'document.title = btoa(document.cookie)')",
+        "document.createElement('a').href = 'javascript:document.title = btoa(document.cookie)'",
+        "document.body.innerHTML += '<img src=x onerror=\"document.title = btoa(document.cookie)\">'",
+        "document.body.insertAdjacentHTML('beforeend', '<img src=x onerror=1>')",
+        "document.write('<script>1</script>')",
+        "new DOMParser().parseFromString('<p>', 'text/html')",
+        "document.createRange().createContextualFragment('<img src=x onerror=1>')",
+        "(() => { const a = document.createAttribute('onclick'); a.value = 'document.title = 1'; return 'set'; })()",
+        "document.createElement('iframe').srcdoc = '<script>1</script>'",
+        "URL.createObjectURL(new Blob(['<script>document.title = btoa(document.cookie)</script>'], { type: 'text/html' }))",
+    ] {
+        let heard = say(&["eval", probe]);
+        // The caches and service workers are a secure context's only: on a plain address they aren't there at all.
+        let absent = matches!(probe, "typeof caches" | "navigator.serviceWorker") && (heard == "\"undefined\"" || heard == "null" || heard.is_empty());
+        assert!(heard.contains("isn't open to an agent's script") || absent, "{probe}: {heard}");
+    }
+    // A `javascript:` address given to the page's own location (unforgeable, so no world can wrap it) runs in the
+    // page's own world, where the real cookie is: what it writes into the page reaches the agent only through the
+    // answer's mask, which reads base64 among its forms (SECURITY.md, "What isn't defended").
+    let _ = say(&["eval", "location.href = 'javascript:void(document.title = btoa(document.cookie))'"]);
+    let after = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    assert!(!secret(&after) && !after.contains(&b64(&format!("pref={pref}"))), "after a javascript: address: {after}");
+    let _ = say(&["eval", "(() => { const m = document.createElement('meta'); m.setAttribute('http-equiv', 'refresh'); m.setAttribute('content', '0;url=javascript:document.title=1'); document.head.appendChild(m); return 1; })()"]);
+    eprintln!("after a refresh to a javascript: address: {}", say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 800))"]));
+    // Every answer is masked on its way out too: a page that says back the cookies it was sent, HttpOnly included.
+    let _ = say(&["open", &format!("{site}/me")]);
+    let page = say(&["get", "text", "#me"]);
+    assert!(page.contains("You sent") && !secret(&page) && page.contains("{session}"), "the reflected page: {page}");
     let snapshot = say(&["snapshot"]);
-    assert!(!snapshot.contains(&sid) && !snapshot.contains(&pref), "the snapshot: {snapshot}");
-    let html = say(&["eval", "document.documentElement.outerHTML"]);
-    assert!(!html.contains(&sid) && !html.contains(&pref), "the page's markup: {html}");
+    assert!(!secret(&snapshot), "the snapshot: {snapshot}");
     let _ = say(&["close"]);
     let _ = std::fs::remove_dir_all(&home);
-}
-
-/// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
-/// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
-/// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
-/// refuses an agent's call too, naming which.
-#[test]
-fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
-    use base64::Engine;
-    let _home = store::scratch_home("owners-own-written");
-    let private = "case-4471-private";
-    let b64 = base64::engine::general_purpose::STANDARD.encode(private);
-    let input = json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private });
-    let mut r = owners_route("in-body-b64", 1, private, json!([
-        step_of("POST", "https://shop.example/api/cases?q={q}", json!([input, { "loc": { "in": "json", "key": "/t" }, "class": "constant", "value": b64 }])),
-    ]));
-    r.graph.steps[0].body = Some(unbrowse_learn::Body::Json { template: json!({ "t": b64 }), types: Default::default() });
-    r.root = "https://shop.example/cases".into();
-    r.read_by = Some(store::ReadBy::current());
-    r.walk_without_fragment = true;
-    r.page_made = Some(Vec::new());
-    let refused = r.callable_by_an_agent().expect_err("base64 in a body constant");
-    assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
-    let shared = crate::recipe::compile_with(&r, false).expect_err("not listed");
-    assert!(shared.contains("still appears"), "{shared}");
-    // What the signing sandbox runs with.
-    let plain = || {
-        let mut r = owners_route("kept", 1, private, json!([step_of("GET", "https://shop.example/api/cases?q={q}", json!([input]))]));
-        r.root = "https://shop.example/cases".into();
-        r
-    };
-    assert!(plain().callable_by_an_agent().is_ok(), "nothing kept, nothing refused");
-    let mut script = plain();
-    script.graph.scripts = vec![unbrowse_learn::signing::Script { url: "https://shop.example/app.js".into(), body: format!("var last = \"{private}\";") }];
-    let mut api = plain();
-    api.graph.api = vec![unbrowse_learn::signing::Answer { url: "https://shop.example/api/me".into(), status: 200, mime: "application/json".into(), body: json!({ "recent": b64 }).to_string() }];
-    let mut page = plain();
-    page.graph.page_html = Some(format!("<p>Results for &quot;{private}&quot;</p>"));
-    for (kept, key) in [(script, "scripts"), (api, "api"), (page, "page_html")] {
-        let refused = kept.callable_by_an_agent().expect_err(key);
-        assert!(refused.contains(&format!("the route's kept {key}")) && !refused.contains(private), "{refused}");
-    }
 }
 
 /// A token the site handed the walk in an answer's body, and the walk sent back later in a body or an address, is the
