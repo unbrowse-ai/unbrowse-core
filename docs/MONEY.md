@@ -1,16 +1,13 @@
 # Money: where funds are needed and where they flow
 
-> **Status, 11 November 2026.** This page describes the contracts and node as they are built and deployed: the
-> five-way fee split, the entry bond and the route pool. A route-coin design is proposed to replace that economy
-> (unbrowse-papers PR 105; modelled in Quint in [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md)).
-> It is not adopted and nothing here implements it. `papers/` in this repository is a copy of the papers as merged, so
-> it changes only when that PR merges.
-
 What a node pays for, who signs it, what it costs, and where a fee goes once an agent pays it. Written for an owner
-running a node and an operator running a network. Every gas figure here was measured, and the last section says how.
+running a node and an operator running a network. Every gas figure here was measured unless it says otherwise, and
+the last section says how.
 
-The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean): `LeanSettlement.sol`, the
-stand-in pool `Pool.sol` and the test tokens. Each one's functions, events and invariants are in the
+The contracts are [`unbrowse-settlement/src/lean/`](../unbrowse-settlement/src/lean) (`LeanSettlement.sol`, the
+listings, the domain proofs, the stand-in pool `Pool.sol` and the test tokens) and
+[`unbrowse-settlement/src/coins/`](../unbrowse-settlement/src/coins) (the route coins, their stakes, the fetch's buy
+and the bounties). Each one's functions, events and invariants are in the
 [contracts reference](../unbrowse-settlement/README.md). The node's side is [`unbrowse-node/app/src/`](../unbrowse-node/app/src):
 `chain/` (every Settlement write), `erc8004.rs` (the identity), `listing.rs` (listing roots), `peers.rs` (joining
 the network, holding) and `main.rs` (the owner commands and the background loop). The map of the whole system is
@@ -35,7 +32,7 @@ A node touches three kinds of money. Keep them apart: each comes from somewhere 
 |---|---|---|
 | **Gas** | Arc's native coin, which is USDC (18 decimals at the native level) | every transaction the node sends |
 | **Settlement USDC** | the fee token named in the Settlement deployment (`Deployment.usdc`) | deposits, fees, claims, escrow |
-| **UNB** | the bond token named in the same deployment (`Deployment.unb`): Unbrowse's own UNB on Arc mainnet, a test UNB elsewhere (§6) | the one entry bond per wallet |
+| **UNB** | the token named in the same deployment (`Deployment.unb`): Unbrowse's own UNB on Arc mainnet, a test UNB elsewhere (§6) | buying and selling route coins, and bounties. Nothing is bonded |
 
 All three sit at one address: the node's own key, the root key (`chain::owner_signer`). The code calls it the
 *owner* key because it signs as the node's owner. It is an ordinary Arc wallet, and the node joins the network with it
@@ -60,9 +57,10 @@ price (`chain::can_pay`, run as every write is sent, `rpc::mined!`). Below it th
 where to get gas (`chain::needs_gas`). A claim is sized to what the node holds: as many lines as its gas pays for by
 the claim model (`chain::claim_fits`), halved while the batch's own estimate is still more, down to one line, so a
 short balance sends a smaller claim rather than none. A deposit never moves the gas a full claim batch needs out of
-the wallet (`chain::claim_reserve`: 2,572,000 gas at twice the price, **0.129 USDC** at 25 gwei), and the owner is told
+the wallet (`chain::claim_reserve`: the sending limit of a full batch on two entries, 6,230,625 gas, at twice the
+price, **0.31 USDC** at 25 gwei), and the owner is told
 when the node holds less than about one ordinary write, 1,000,000 gas (`WRITE_GAS`, `chain::gas_short`). A deploy
-checks for 16,000,000 gas (`DEPLOY_GAS`), 0.80 USDC, before its first write.
+checks for 45,000,000 gas (`DEPLOY_GAS`) at twice the price, 2.25 USDC, before its first write.
 
 There is no sponsor (spec §76): every write is the node's own, paid in USDC on Arc. Several calls of one write go as
 one transaction through Arc's Multicall3From where the chain runs the batch (`rpc::batch`, §5), else one a call; the
@@ -92,17 +90,15 @@ A value already on chain isn't written again. A devnet that forks nothing has no
 |---|---|---:|---:|---|
 | List a route | none: a signed listing, kept and spread (R2.15) | 0 | 0 | `list_route`: the owner; automatic sharing (§4) |
 | Post the listing root | `postRoot(root)`, any number of listings | 46,675 | 0.0012 | The reserve's poster, once an interval (R2.20); the node itself only when it knows no poster (`listing::publish`) |
-| A body's first claim, showing its listing | `Listings.showAndClaim` | 579,396 (one line, a server named) | 0.0145 | Whoever claims the body's first line: its payee, or the payer's backstop (R3.22). The first credits the entry and joins its contributor |
+| A body's first claim, showing its listing | `Listings.showAndClaim` | not re-measured on the route-coin contracts; about 130,000 more than a plain claim before them | | Whoever claims the body's first line: its payee, or the payer's backstop (R3.22). The first credits the entry and joins its contributor |
 | Delist a credited entry | `delistEntry` | 34,618 | 0.0009 | Owner (`delist_route`); a listing no claim has shown is withdrawn between nodes, at no cost |
 | Relist after delisting | `relistEntry` | 58,379 | 0.0015 | Owner (`list_route` of a delisted body) |
 | Set the starting fee (optional) | `setFee(0.01)` | 45,424 | 0.0011 | Only a wallet that wants an on-chain fee; a listing lists its own price |
 | Auto-reprice | `setFee(next)` | 28,292 | 0.0007 | Node, at most once an epoch, when auto pricing is on (the default) and a route is listed (`main.rs` `reprice`) |
 | Set the fee by hand | `setFee` | 28,292–45,380 | ≤ 0.0011 | Owner (`set_pricing`) |
-| Hold another's route | `RouteStakes.holdRoute` | 45,891 | 0.0011 | Node, each minute, when `hold_routes` is on (off by default), up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`) |
-| Release a hold | `releaseHold` | 24,783 | 0.0006 | Node, when `hold_routes` is turned off or light mode is on; owner (`hold_route`) |
 
-Listing posts no bond up front. The body's first claim joins the network for nothing: the bond starts at zero and is
-the wallet's stake on routes (§3, spec §85).
+Listing posts nothing up front and there is no bond: the body's first claim credits the entry to its contributor.
+Holding another node's route (`hold_routes`) writes nothing to the chain.
 
 ### Paying for others' routes
 
@@ -115,29 +111,29 @@ the wallet's stake on routes (§3, spec §85).
 | Send USDC on | `USDC.transfer` from the node's address to one the owner names (`chain::send_usdc`) | not yet measured | | what was paid to the node with no linked wallet, or any of its USDC | Owner (`wallet_send`), on the owner's yes |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Node, by itself, from when it goes on the network: every live key, and its own first key renewed before it runs out (`agents::keep_granted`); a key made by hand after sign-in at once (`agent_create`) |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) |
-| Claim one line, the first ever for its contributor and server | `claimBatch` of one | 733,963 | 0.018 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
-| Claim one line, later | `claimBatch` of one | 299,127 (a contributor short of its bond, one server) | 0.0075 | the fee | the same |
-| Claim 10 lines in one batch | `claimBatch` | 780,960 (78,096 a line) | 0.020 (0.0020 a line) | the fees | the same |
-| Claim 20 lines in one batch | `claimBatch` | 1,320,635 (66,032 a line) | 0.033 (0.0017 a line) | the fees | the same |
-| Claim 40 lines in one batch | `claimBatch` | 2,415,230 (60,381 a line) | 0.060 (0.0015 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) |
-| Claim 10 lines paying 10 contributors, each short of its bond | `claimBatch` | 1,486,761 | 0.037 | the fees | the same |
+| Claim one line | `claimBatch` of one | 491,587 used; sent with a limit of at least 2,384,661 | 0.012 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
+| Claim 10 lines on one entry | `claimBatch` | 1,105,522 (110,552 a line) | 0.028 (0.0028 a line) | the fees | the same |
+| Claim 20 lines on one entry | `claimBatch` | 1,810,428 (90,521 a line) | 0.045 (0.0023 a line) | the fees | the same |
+| Claim 40 lines on one entry | `claimBatch` | 3,213,837 (80,346 a line) | 0.080 (0.0020 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) |
+| Claim 10 lines on 10 entries | `claimBatch` | 3,583,964 | 0.090 | the fees | the same |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) |
 | Claim lines a payer handed this node as its watchtower | `claimBatch` | as above | | | Node, in the last quarter of the line's window, if it is still unclaimed and the lines pay at least the gas (`watchtower::claim_watched`) |
-| Run the burn batch | `burnBatch` | about 182,000 (forge, isolated, through `UnbPool`; not yet measured on Arc) | 0.0046 | repaid from the burn buffer: 250,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) |
+| Run the burn batch | `burnBatch` | 327,547 (forge, through the stand-in pool; not yet measured on Arc) | 0.0082 | repaid from the burn buffer: 450,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) |
 
-There is one claim, `claimBatch`: a single line is a batch of one. The single-line `claim` was removed on 31 October
-2026 because its own copy of the claim's code pushed Settlement past EIP-170's size limit; the figures above were
-measured with it and differ from a batch of one by a few hundred gas.
+There is one claim, `claimBatch`: a single line is a batch of one.
 
 The fee itself never leaves the node as a transaction: an agent's paid fetch adds a line to its running voucher, and
-the claim moves the fee from the deposit. A claim is expensive because it buys UNB through the pool, once for each
-earner that lists, and stakes it on the claim's routes (§3). It does this once however many lines it carries, so a line in a
-batch costs a fifth of a claim of one. Its burn share joins the burn buffer without a swap (`burnBatch`, below); the
-figures above were measured when each claim also swapped its burn share, so they are now a little over what a claim
-takes. **Whoever sends a claim pays its gas**: a line's payee first, the payer for what the payee left (below).
+the claim moves the fee from the deposit. A claim costs what it does because of what it does with the route's share:
+for each entry and payer among its lines it pays the coin's earlier stakers in USDC, swaps the rest for UNB through the
+pool, buys the entry's coin on its curve and stakes the coins for the payer (§3). That is done once for an entry and
+payer however many of their lines the claim carries, so a line in a batch on one entry costs a fifth of a claim of one.
+Settlement gives each of those calls all of its gas or reverts the claim, so a claim is sent with a gas limit well
+above what it uses (2,384,661 at least for one line that used 491,587); gas a claim doesn't use isn't paid for, but
+the wallet has to cover the limit. **Whoever sends a claim pays its gas**: a line's payee first, the payer for what the
+payee left (below).
 
-**When the node claims.** The claim model is `chain::CLAIM_GAS`: 10,000 gas a claim, 60,500 a line and 122,000 for each
-wallet it pays (measured, §8). A line of epoch e can be claimed through epoch e + 1, and its claimers take turns (R3.22):
+**When the node claims.** The claim model is `chain::CLAIM_GAS`: 155,000 gas a claim, 70,000 a line and 275,000 for each
+entry and payer whose route share it sends (measured, §8). A line of epoch e can be claimed through epoch e + 1, and its claimers take turns (R3.22):
 
 1. **Its payee first.** A serving node claims the lines it served as soon as they are worth its gas (`chain::claim_owed`):
    their gas, at the chain's gas price, is at most a tenth of what they pay (`claim_gas_share` in Settings, 0.1), they
@@ -159,10 +155,10 @@ The owner's "Claim now" sends every line at once, whoever's turn it is.
 receipt arrives (`rpc::finalized`). A claim whose block a reorg drops first fails, its lines stay open, and the next
 pass claims them again. A line the chain shows spent in a block that isn't final yet is neither marked nor sent again
 until it is (`rpc::SETTLED`). On Arc a block is final as it is committed, so this adds a read or two to each claim.
-The same holds for deposits, withdrawals, the bond, holds and listings: each counts once final.
+The same holds for deposits, withdrawals, coin trades, stakes and listings: each counts once final.
 
 **A write the chain would take twice.** Most writes are safe to make again: a line is spent once, a root posted once, a
-fee set to a value. A deposit, an identity's registration, a route stake and a bounty stake aren't, and a write can leave the node's
+fee set to a value. A deposit, an identity's registration, a coin buy, a coin launch and a bounty post aren't, and a write can leave the node's
 sight and still land, past its receipt timeout or across a restart. So each of these is signed first and kept in
 `<chain>/sending.json` before it goes (`rpc::once!`, `inflight`). Until the chain says what became of it, nothing sends
 that write again: a top-up, a registration or the owner asking twice reads the chain instead of a balance that hasn't
@@ -176,64 +172,65 @@ visits the two epochs still open. So once an epoch the node reads what the chain
 (`chain::tell_lapsed`): lines a tower paid are marked claimed, and the rest are marked `lapsed`, with the owner told once
 what they left unpaid.
 
-Earnings vest for 14 epochs from the claim. Waiting moves that: a line a payee claims goes in the epoch it is signed or
-just after, and one left to the payer's backstop as late as half way through the next epoch, so it starts vesting and
-shows in its contributor's demand
-for auto pricing (`paid_since` reads claims) that much later. Batching never withholds less.
+Nothing vests. Waiting only moves when a line pays: a line a payee claims goes in the epoch it is signed or just
+after, and one left to the payer's backstop as late as half way through the next epoch, so its coin is bought, and it
+shows in its contributor's demand for auto pricing (`paid_since` reads claims), that much later.
 
-### Earnings and the bond
+### Earnings, route coins and a site's escrow
 
-| Action | Call | Gas (measured) | ≈ USDC | Token | When |
-|---|---|---:|---:|---|---|
-| Withdraw vested earnings | `withdrawVested`, then `USDC.transfer` to the linked wallet if one is linked, in one batch (`chain::withdraw_vested_to`) | 92,506 for `withdrawVested` | 0.0023 | earnings, Settlement USDC, to the owner's wallet | Owner (window Wallet, `withdraw_vested`) |
-| Allow Settlement to take UNB | `UNB.approve(amount)` | 46,269 | 0.0012 | | Node, before a top-up (`stake_route`) |
-| Stake on a route | `RouteStakes.stakeOn(route, amount)`; what free UNB doesn't cover is a top-up Settlement takes in (`topUp`) | 129,407 first, before the top-up; not re-measured | 0.0032 | the top-up, UNB | Owner (`stake_route`), or the node by its agents' use or pick (`agent.auto_stake`); stake earns from the route's pool from the epoch after this wallet's check of the route, and keeps earning until it is taken off (spec §91) |
-| Take stake off a route | `RouteStakes.unstakeFrom(route, amount)` | 97,022 | 0.0024 | | Owner (`unstake_route`); the stake cools for 30 epochs |
-| Free cooled stake | `RouteStakes.release(route)` | 51,544 | 0.0013 | | Owner (`release_route`), 30 epochs after taking it off |
-| Collect from a route's pool | `collectPool(route)` | 170,002 | 0.0042 | the pool earnings, USDC, vesting | Owner (`collect_pool`); burned while the wallet is marked |
-| Unbond | `unbond(amount)` | 43,210 before §85; not re-measured | 0.0011 | the wallet's own UNB out of the bond | Owner (`unbond`), or the node by itself, once stake has cooled and been released |
-| Leave the network | `leave` | 128,267 median before §85; not re-measured | 0.0032 | nothing moves: the stake cools on its routes | Owner (R6.14). Its stake must be off its routes first; its entries leave the live set; listing again joins again |
-| Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone, on `Domains`); more for a longer one | 0.0143 | | Anyone, with the domain's DNSSEC proof (R4.14) |
-| Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (on `Domains`, through `Settlement.payEscrow`) | 0.0018 | the escrow, Settlement USDC, to the domain's wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
+Coin calls were measured in the contracts' test suite (forge), not on a chain; where no figure is given none has been
+measured yet. Every trade the node sends carries a least amount out and a deadline, and the node approves a contract for
+exactly the amount it is about to take.
 
-There is no bond price to close (spec §85), so no write pays for quiet epochs: the price catch-up (`_accrue`) is gone.
+| Action | Call | Gas | Token | When |
+|---|---|---:|---|---|
+| Launch a listing's coin with its first buy | `RouteCoins.launch(entry, unb, …)` | about 309,000 (forge) | the buy, UNB | The node, when its listing is credited, with 1% of the wallet's UNB by default (`coin_dev_buy`; 0 turns it off); or the owner (`coin_launch`). Only the entry's credited contributor or a bounty launches a coin |
+| Buy a coin | `RouteCoins.buy` | about 103,000 median (forge) | UNB; 1% fee, and a snipe tax in a coin's first 5 minutes | Owner only (`coin_buy`). A fetch's own buy needs nothing from the owner |
+| Sell a coin | `RouteCoins.sell` | | UNB back, less 1% | Owner only (`coin_sell`); staked coins are asked back first |
+| Stake coins | `CoinStakes.stake(coin, amount, delay)` | | | Owner (`coin_stake`); a lot per exit delay, 24 hours unless named. They earn from the next epoch close, once the wallet has checked the entry |
+| Set the delay a fetch's coins are staked with | `CoinStakes.setFetchDelay` | | | Owner (`coin_fetch_delay`); 24 hours until set |
+| Ask coins back | `CoinStakes.requestUnstake(coin, delay, amount)` | | | Owner (`coin_unstake`). They stop earning and counting at once and return after that lot's own delay |
+| Take coins back | `CoinStakes.withdraw` | | the coins | Owner (`coin_withdraw`), once the delay has passed |
+| Claim what a stake earned | `CoinStakes.claim(coin)` | | USDC, paid at once: nothing vests | Owner (`coin_claim`, or `collect_earnings` for everything waiting) |
+| Take the route shares owed as a contributor | `CoinFetch.withdraw` | | USDC | Owner (`collect_earnings`): the route share of lines on the wallet's entries that had no coin to buy |
+| Complete a held buy | `CoinFetch.completeBuy(coin, payer)` | | none of the caller's; the coins are staked for the payer | The node, for its own owner's held buys on each claim pass; anyone may for anyone |
+| Sample a coin's price | `CoinFetch.poke(coin)` | | | The node, when a sample is due, for the coins its owner holds, so the next fetch's buy has a price to be held to |
+| Prove a domain's wallet | `Domains.claimEscrow(domain, proof)` | 571,405 for a four-set chain (forge, a signed test zone); more for a longer one | | Anyone, with the domain's DNSSEC proof (R4.14). A domain without DNSSEC can't be proven |
+| Release a domain's escrow | `Domains.releaseEscrow(domain)` | 71,504 median (forge) | the escrow, Settlement USDC, to the domain's wallet | Anyone, 14 epochs after the proof (`escrowWait`) |
+
+There is no bond, nothing is withheld from a claim, and no write pays for quiet epochs.
 
 ### Bounties
 
-`Bounties.sol` (spec §80, §84). Every deployment ships it (R8.11, decided 4 November 2026): `DeployLean`, the node's
-`chain deploy` and the devnet. The owner works bounties without calldata:
-`unbrowse-node bounty post|report|verify|decline|withdraw|list|show` ([CLI.md §2](CLI.md#bounty)), the owner commands
-`bounty_*`, and the SDKs' `bountyPost` … `bountyShow` (`bounty_post` … `bounty_show` in Python). The node reports, names
-and declines for the owner as its agent judges only once the owner turns that on (`bounty auto on`, spec §88; off by
-default since the security review of 4 November 2026). Off, **the poster answers its own reports**: a report left
-unanswered for 30 epochs lets anyone burn the whole stake. The node sends nothing for it, and tells the owner in the
-activity log with 3 epochs left (`autobounty::silent`). The node signs each write with its own key, and refuses an amount that isn't whole thousands before anything is signed. Gas is from
-the forge gas report on `test/lean/Bounties.t.sol` and `BountiesAttacks.t.sol`, not from a chain.
+`CoinBounties.sol`: a bounty is a limit order in UNB for a site's routes. The owner works bounties without calldata:
+`bounty_post`, `bounty_confirm`, `bounty_settle`, `bounty_release`, `bounty_refund`, `bounty_list` and `bounty_show`
+([CLI.md](CLI.md)), and the SDKs' matching methods. The node takes the bounty steps for the owner only once the owner
+turns that on (`bounty_auto`; off by default).
 
-| Action | Call | Gas (forge) | Token | Who |
-|---|---|---:|---|---|
-| Post a bounty stake (`bounty post`) | `UNB.approve(Bounties)`, then `Bounties.post(intent, amount)` | 210,630 median | the amount, UNB, a multiple of 1,000; no fee | Any UNB holder |
-| Report an entry against a stake (`bounty report`) | `Bounties.report(id, entryId)` | 186,794 median | | The entry's own builder, one live report per stake |
-| Release by a named call (`bounty verify <id> <report>`, or the agent's yes) | no call of its own. The poster's next passed paid line to the reported entry carries `bounty = naming(id, rid)`. Settlement's claim of that line calls `Bounties.named` | about 512,000 more in the claim on cold storage. The claim must carry `BOUNTY_GAS` (1,000,000) for it, or it reverts | 5% of the stake burned and 5% to the platform; the builder's 40% staked on the route as its bond; the poster's 50% staked on the route in its bond | Whoever claims the line, under the poster's own voucher. Only a counting line releases: passed, at least the entry's fee. A declined report never releases |
-| Move a failed route's stake | `Bounties.reopen(id)`, then a named call to the next report | 220,118 median, then the claim | the poster's stake comes off the route, back to the bounty; the next release pays as any on what remains (the next builder nets 40% of it) | Anyone |
-| Withdraw an unreleased stake (`bounty withdraw`, twice) | `requestWithdraw(id)`, then `withdraw(id)` 30 epochs later | 36,292 + 37,223 median | back in full, once a batch decline answers every report filed before the request | The poster |
-| Decline a report (`bounty decline <id> <report>`) | `Bounties.decline(rid)` | 32,038 median | free | The poster, within 30 epochs of the report |
-| Decline every report on a stake (`bounty decline <id>`) | `Bounties.declineThrough(id, rid)`: every live report on the stake up to `rid`, one write | 35,587 median | free | The poster |
-| Burn a silent stake | `Bounties.burnSilent(rid)` | 36,694 median | the whole stake, burned | Anyone, 30 epochs after an unanswered report filed before any withdrawal request |
+| Action | Call | Token | Who |
+|---|---|---|---|
+| Post a bounty | `UNB.approve`, then `CoinBounties.post(site, amount, limit, deadline)` | the amount, UNB, held by the contract | Any UNB holder (`bounty_post`): `limit` is the most it pays a coin, fees and tax included; open 30 days unless named |
+| Confirm an entry | `CoinBounties.confirm(id, entry, …)` | buys the entry's coin within the limit, launching it if it has none; the coins are split between the lister and the poster and staked for each in its own lot | The poster only, after its own paid call on that entry passed and was claimed since posting (`bounty_confirm`). A buy above the limit doesn't fill |
+| Settle after the deadline | `CoinBounties.settle(id)` | fixes what use by others released: at most 5% of the USDC their counting lines paid while it was open, never more than the bounty | Anyone (`bounty_settle`) |
+| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid | Anyone, once per entry (`bounty_release`) |
+| Take back what is the poster's | `CoinBounties.refund(id)` | what a confirmation didn't fill, and after settling what nobody's use reserved | The poster (`bounty_refund`) |
+
+Nothing burns a bounty for silence, nobody but the poster confirms, and a share that use earned waits for whoever
+releases it: the poster's refund can't take it.
 
 ### The operator's actions
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
 |---|---|---:|---:|---|
-| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, the route stakes, the domain proofs (whose constructor makes the DNSSEC verifier), and Settlement on Arc's USDC (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out: the seed's UNB comes from the deployer's own | 8,070,671 before the verifier; Settlement alone was 7,922,753 with the verifier inside it, which `Domains` now carries (not re-measured) | 0.202 before; about 0.33 then | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
-| Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | 8,727,294 | 0.218 | The devnet, by itself, when it starts |
+| Deploy a network's contracts | on Arc testnet: test UNB, the pool, mint UNB, approve both, seed the pool from the deployer's USDC, then the domain proofs (whose constructor makes the DNSSEC verifier), the four route-coin contracts (`RouteCoins`, `CoinStakes`, `CoinFetch`, `CoinBounties`) and Settlement on Arc's USDC, in that order (`chain::deploy_as`). On Arc mainnet the test UNB's deploy and mint drop out, and the pool is the adapter over UNB's own | not measured on the route-coin contracts; the deploy checks for 45,000,000 gas | at most 2.25 held before it starts | Operator, once per network, by hand (`unbrowse-node chain deploy --pool <usdc> <unb>`, [OPERATIONS.md](OPERATIONS.md)) |
+| Deploy a devnet's contracts | test USDC too, both tokens minted for the seed | not measured | | The devnet, by itself, when it starts |
 | Deploy a replacement stand-in pool | `new UnbPool` | 1,241,575 | 0.031 | Operator |
 | Add liquidity (first) | `addLiquidity` | 200,046 | 0.0050 | Anyone; the deploy seeds the pool with what `--pool <usdc> <unb>` names, the USDC from the deployer's own (never assumed beside Arc's USDC), and a devnet with 1,000,000 of each |
 | Add liquidity (later) | `addLiquidity` | 103,363 | 0.0026 | Anyone |
 | Remove liquidity | `removeLiquidity` | 76,223 | 0.0019 | A share holder |
 | Mint test tokens | `faucet(to, amount)` | 36,122–70,366 | | Only the token's owner: the devnet's deployer, or whoever deployed it on a live network (`chain::faucet`). Arc's USDC and mainnet's UNB have no faucet |
 
-Nobody can name another pool or bind a domain by hand: the pool is fixed at deployment, and a domain's wallet is proven
+Nobody can name another pool, change a route-coin number or bind a domain by hand: every one is fixed at deployment, and a domain's wallet is proven
 with DNSSEC only (`claimEscrow`). A domain without DNSSEC can't be proven.
 
 ---
@@ -244,25 +241,17 @@ with DNSSEC only (`claimEscrow`). A domain without DNSSEC can't be proven.
 flowchart TB
     owner["Node's key<br/>(Settlement USDC)"] -->|deposit| dep["Deposit in Settlement<br/>(the payer's balance)"]
     owner -->|authorizeAgent: cap per epoch, expiry| key["Agent key"]
-    key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry, servers)"]
-    line -->|"claim / claimBatch<br/>(sent by the payer's node once worth its gas,<br/>or just after the epoch ends)"| split{"split of the fee"}
+    key -->|"signs a receipt line per paid fetch<br/>and a running voucher (off chain)"| line["Voucher + line<br/>(fee, entry)"]
+    line -->|"claimBatch<br/>(sent by the line's payee once worth its gas,<br/>else by the payer's node)"| split{"split of the fee"}
     dep -. "a paid line" .-> split
-    split -->|"55% × 70%<br/>(all 55% with no counted stake)"| contrib["Contributor<br/>(the entry's lister)"]
-    split -->|"55% × 30%"| rpool["Route pool<br/>(RouteStakes)"]
-    rpool -->|"collect, pro rata to stake<br/>still checked and past the warm-up"| earn
+    split -->|65%| fetch["The route's share<br/>(CoinFetch)"]
     split -->|30%| escrow["Escrow, per domain"]
-    split -->|5%| platform["Platform address"]
-    split -->|5%, shared equally| servers["Servers the line names"]
-    split -->|"5% + unserved share + dust"| burn["Burn"]
-    contrib --> earn{"bond short<br/>of its base?"}
-    servers --> earn
-    earn -->|"up to half, bought as UNB<br/>through the pool"| bond["Earner's UNB bond"]
-    earn -->|the rest| vest["Vesting, 14 epochs"]
-    vest -->|withdrawVested| wallet["Earner's wallet"]
-    bond -->|"unstakeFrom, cool 30 epochs, release,<br/>then unbond"| wallet
+    split -->|"5% + dust"| burn["Burn buffer in Settlement"]
+    fetch -->|"pro rata to coins staked earlier<br/>by wallets that checked the entry"| stakers["Stakers' USDC<br/>(CoinStakes, claim at any time)"]
+    fetch -->|"the rest: swapped to UNB,<br/>buys the entry's coin on its curve"| bought["Coins staked for the payer"]
+    fetch -->|"an entry with no coin yet"| contrib["Its contributor's USDC<br/>(CoinFetch.withdraw)"]
     escrow -->|"releaseEscrow, 14 epochs after a DNSSEC proof"| site["The domain's proven wallet"]
-    burn -->|"into the burn buffer"| buffer["Burn buffer in Settlement"]
-    buffer -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
+    burn -->|"burnBatch, once an epoch, anyone:<br/>at most 0.5% of the pool's USDC,<br/>caller repaid gas + 10%"| gone["UNB bought through the pool<br/>and burned (waits if no swap)"]
 ```
 
 **A node's own routes are free to its own agents.** A route the node learned itself runs for its agents with no fee,
@@ -280,68 +269,59 @@ before the payer can leave.
 
 
 **The claim and the split** (`_claim`, `LeanSettlement.sol`). Anyone may send a claim; it pays whom the line names, never
-the sender. Each fee splits:
+the sender. Each fee splits three ways, and nobody else is paid: there is no server's share and no platform's.
 
-- **55% to the contributor share** (spec §71, R6.25): 70% of it to the wallet that listed the entry, and 30% to the pool
-  of the entry's route, paid pro rata to the weight of the stake on that route (`RouteStakes`). A stake weighs its UNB,
-  except earned stake (the withheld half of a claim and a builder's part of a bounty) staked while the route is new: it
-  weighs up to 12 times as much, fading by half every 693 USDC of the route's paid use, fixed when staked (spec §93,
-  R6.38, `RoutePool.earlyMult`). Any bonded wallet may stake on any
-  route; its stake counts while it verifies the route, from the epoch close after its first check: within 4 epochs its
-  entry served a claimed line another identity paid, or it paid another identity's entry there at that contributor's
-  price and the line was claimed (spec §73). With no counted stake on the route, the entry is paid all 55%. A staker
-  collects with `collectPool(route)`, and its earnings vest like any claim's; all of it is the staker's (no delegation,
-  spec §89). Pool earnings are not detail fees: they count in no payer
-  record and toward no capacity.
+- **65% is the route's share** (`fees.contributor`, `coin.fetch-pays`). Settlement sends it to `CoinFetch` with the
+  entry and the payer:
+  - **To the coin's earlier stakers, in USDC.** Each coin of the fixed supply earns the same part of the share, and
+    the coins that count are paid theirs: staked before this epoch's close by a wallet that has checked the entry (a
+    passed, counting line of its own on it, served by another party; the contributor is checked when it serves one).
+    Each staker's part adds to a running sum in `CoinStakes`, and `claim(coin)` pays it at once. Nothing vests and
+    nothing is withheld.
+  - **The rest buys the coin for the payer.** The part of the share that falls to coins not staked and checked is
+    swapped for UNB through the pool and buys the entry's coin on its curve; the coins are staked for the payer in the
+    lot of the exit delay the payer set (`setFetchDelay`, 24 hours until set). So the first payer's whole share buys
+    coins, and the more of the supply is staked by wallets that check, the more of each fetch they are paid.
+  - **A buy that can't be made at a fair price waits.** The buy goes through only within 1% of the pool's 15-minute
+    mean price and of a settled price two blocks back, for the swap and for the curve; a coin too young to have a
+    mean, or a price that has moved, leaves the USDC held for that coin and payer (`parked`), and anyone may complete
+    it later for the payer (`completeBuy`). The node completes its own owner's.
+  - **An entry with no coin** has nothing to buy: its route share is owed to its contributor in USDC
+    (`CoinFetch.withdraw`), until someone launches the coin.
+  - A call into the coin contracts that fails inside a claim never stops the claim: the route share waits in
+    Settlement (`routeHeld`) and anyone sends it on (`sendHeld`).
 - **30% to the website's escrow**, kept per domain in its canonical form. A site proves the wallet it is paid to with
   a DNSSEC proof of a TXT record at `_unbrowse.<domain>` reading `wallet=0x…` (`Domains.claimEscrow`, R4.14),
   the only way a domain is proven: a domain without DNSSEC can't be proven, and its share waits in escrow until it has
-  DNSSEC and a proof is submitted (`domain status` says so in its `note`). 14 epochs later (`escrow.wait`) `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are
-  claimed (Settlement asks `Domains.payee`). Each host proves its own name. Until a domain proves, its escrow stays in
-  the contract; nothing expires it (R4.16, OPEN).
-- **5% to the platform**, sent at once to the platform address (the deployer, on a node's own deploy).
-- **5% to the servers** the line names, split equally among the distinct ones. A server that is the payer, the agent,
-  or any key the payer has authorised is paid nothing, so a payer can't name itself to win the share back. Holding a
-  route on chain (`holdRoute`) is not needed to be paid.
-- **The rest is burned**: the 5% burn share, the servers' share when none qualifies, and rounding dust, so the five
-  parts always sum to the fee. A claim adds it to the burn buffer (`burnBuffer`, `BurnBuffered`) and swaps nothing for it. Once an
-  epoch anyone may call `burnBatch` (R4.6): it swaps the buffer for UNB through the pool, at most 0.5% of the pool's
-  USDC reserve at a time, and burns the UNB (UNB can burn its own; a token that can't is sent to `0x…dEaD`). What the cap leaves waits for a later epoch. The caller is repaid from the buffer for 250,000 gas at the
-  block's base fee, plus the 10% batch margin (`fees.batch_margin`; there is no relayer, spec §79); on Arc the gas is USDC, so no price enters it. A batch that
+  DNSSEC and a proof is submitted (`domain status` says so in its `note`). 14 epochs later (`escrow.wait`)
+  `releaseEscrow` pays it what accrued, and later shares go to that wallet as they are claimed (Settlement asks
+  `Domains.payee`). Each host proves its own name. Until a domain proves, its escrow stays in the contract; nothing
+  expires it (R4.16, OPEN).
+- **The rest is burned**: the 5% burn share and rounding dust, so the three parts always sum to the fee. A claim adds
+  it to the burn buffer (`burnBuffer`, `BurnBuffered`) and swaps nothing for it. Once an epoch anyone may call
+  `burnBatch` (R4.6): it swaps the buffer for UNB through the pool, at most 0.5% of the pool's USDC reserve at a time,
+  and burns the UNB (UNB can burn its own; a token that can't is sent to `0x…dEaD`). What the cap leaves waits for a
+  later epoch. The caller is repaid from the buffer for 450,000 gas at the block's base fee, plus the 10% batch margin
+  (`fees.batch_margin`; there is no relayer, spec §79); on Arc the gas is USDC, so no price enters it. A batch that
   can't swap reverts with the reason, so nothing moves and the epoch's batch is still to run. `BurnBatched` reports
   each batch, and `nextBurnEpoch` is the first epoch the next may run in. No USDC is ever sent to `0x…dEaD`. The node
   runs it from its claim loop when it is due, at a point in the epoch's first half drawn from its address
   (`chain::burn_batch`).
 
-**The contributor's and servers' shares** go through the same steps (`_withhold`, `_vest`):
+**A route's coin** (`RouteCoins.sol`). Each credited entry can have one coin: a fixed supply, sold on a
+constant-product curve against UNB that never runs out and never moves anywhere else, so the curve is the coin's
+market for good. Every trade pays a 1% fee, and a buy in a coin's first 5 minutes pays a snipe tax that falls from 50%
+to nothing and is burned. Only the entry's credited contributor launches its coin (the node does it with the listing's
+first buy, 1% of the wallet's UNB unless the owner changes it), or a bounty confirmed for the entry.
 
-1. **Withholding into the bond.** Each wallet has one entry bond in UNB: exactly its stake on routes, all its
-   own, cooling included, from zero, with no price, floor or target (spec §85). Half of every claim of a wallet
-   that lists is swapped for UNB through the pool and staked on the routes the claim's lines came from, pro rata to
-   what each paid (R6.8, R6.9). A wallet that never lists (a host or seeder) is never withheld from. Whether a wallet
-   lists is read at the line's epoch: a line signed while it listed is withheld from even when it left before the
-   claim landed, so leaving for the length of a claim changes nothing (`_lists`). Lines signed for a later epoch vest
-   whole, and pool earnings are read in the epoch they are collected.
-   A swap that would move the pool more than 1% isn't made. The withheld half is then never paid out: it waits in
-   Settlement as USDC for the claim's routes (`heldOn`) until the wallet swaps it with `stakeHeld`, 0.5% of the
-   pool's USDC at a time, and a fraud proof forfeits it like a claim still vesting. Batching claims past the impact
-   limit therefore withholds exactly half all the same. The node runs `stakeHeld` from its claim loop
-   (`chain::stake_held`).
-2. **Vesting.** The rest vests for 14 epochs (`VEST_EPOCHS`). Until then a fraud proof could claw it back.
-3. **Withdrawing.** `withdrawVested` pays every vested claim out in Settlement USDC.
+**Staking** (`CoinStakes.sol`). Coins are staked in lots, one per coin, wallet and exit delay. A lot earns from the
+next epoch close, and only while its wallet has checked the entry; it counts in the entry's rank by its delay, while
+the wallet's own latest paid call on the entry passed. Asking coins back stops both at once, and they return after
+that lot's own delay. Nothing is slashed, and nobody can take a stake but its wallet.
 
-**Unbonding and leaving.** Stake comes off a route with `unstakeFrom` and cools 30 epochs (`UNBOND`, longer than
-vesting, so a late fraud still finds it), still part of the bond; then `release` takes it out of the bond and `unbond`
-pays the wallet's own UNB at once, with no second wait (R6.24). A wallet leaves (`leave`, R6.14) once its stake is off
-its routes: its entries leave the live set and its vesting claims go on vesting. Claims on its last lines still stake
-their withheld half; the node takes that stake off in its next pass (`chain::unbond_due`), and it cools like the rest.
-Listing again joins again, paying nothing. Delisting releases nothing: the one bond stands behind every entry.
-
-**A convicted wallet's stake stops counting.** A proof forfeits the whole bond at once and clears the record on its
-own route, so that route's pool stops paying it there and then. A wallet's other routes can't be walked in one call:
-each keeps its void weight until `clearVoid`, which anyone may send and which pays nobody. Until then the route's
-pool goes on setting aside that weight's share, which burns when the record is cleared. A node with stake on such a
-route clears it, since the void weight comes out of what its own stake earns (`chain::clear_void_due`).
+**What a failed call costs.** A failed line pays nobody while its payer is within the free-failure cap: a quarter of
+its counted paid lines over the last 30 epochs (never fewer than 5 free), and free in value only within 5% of what
+those lines paid (`FailureCap`, R4.20). Past the cap a failed line is paid like a passed one, so failing costs.
 
 **What the node pays by itself, and what the owner sets.**
 
@@ -349,26 +329,22 @@ route clears it, since the void weight comes out of what its own stake earns (`c
 |---|---|---|
 | Another contributor's fee for a route body | `max_fetch_usdc`, 0.05 USDC a fetch by default; a dearer route is passed over. A body already paid for is reused with no new payment | Settings, or `unbrowse-node max-fetch <usdc>` (0 pays for nothing) |
 | An agent's fees in an epoch, for fetches of other contributors' bodies (the node's own routes count nothing) | the key's cap (`capPerEpoch`), and its expiry | When making the key: the node's own key, the window and `agent new <name> [cap] [days]` start at 5 USDC an epoch (`agent.key_cap`) and 30 days; the owner raises it with `agent cap <index> <usdc>` |
-
-**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; the window's Money, Earnings; `unbrowse-node
-earnings`). Settlement vests each earner's take of a claim once, so the node splits it back out from the chain's own
-events: from your routes, the contributor share of each `Claimed` line on the wallet's entries, `amount × 55 / 100`
-less that line's `Pooled`, or a skill author's 90%; from serving, the rest of a claim's take; from verifying, each
-`PoolCollected` on a route. A part a fraud proof forfeited while it vested (`Forfeited` with a reporter) shows as
-neither vesting nor withdrawable. Each source's share of a
-claim's `Vesting` and `BondWithheld` is split in proportion, and a tranche is withdrawable `VEST_EPOCHS` after it vested
-and withdrawn once a `VestedWithdrawn` came after that, so the sources add up to `vestingOf` and `vestedOf`. Still to
-collect is `stakeOf(...).earned`; held is `frozenOf(...).held`. `collect_earnings`
-collects every route pool with something in it.
 | All fees together | the deposit | `deposit`, `request_withdraw` |
 | Its own fee | auto pricing: up a tenth after a busier epoch, down after a quieter one, between floor 0.0001 and ceiling 1.0 USDC | `set_pricing` (fee, auto, floor, ceiling) |
-| Gas for identity writes, claims, repricing and holds (listing needs none, §4) | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
+| Gas for identity writes, claims, repricing and coin writes (listing needs none, §4) | what the node holds; each write is sent only if the node can pay its own estimate, and a deposit always leaves the gas for a full claim batch (§2) | Topping up gas (§5); when the node claims (`claim_gas_share`) |
 
-**The currencies are fixed per deployment.** Fees are USDC and the bond is UNB (spec §41): on Arc mainnet, Arc's USDC
-and Unbrowse's own UNB (§6). The contract holds both
-tokens as `immutable`: a deployment never changes them, so a bond held in one UNB is never owed in another. The pool
-is the one place the two meet. It is fixed at deployment, like everything else in Settlement (R9.27, R10.3): nobody
-can name another, so a real pool comes with a new deployment. Settlement never leaves a balance approved to the pool.
+**What a wallet earned, by source** (`earnings`, `app/src/earnings.rs`; the window's Money, Earnings; `unbrowse-node
+earnings`), in USDC, read from the chain's own events and balances: from staking route coins, its staked, checked
+coins' part of each fetch on their entries, claimed and still to claim; as a contributor, the route shares the fetch
+owed it for lines on its entries that had no coin, taken and still to take; and, for the owner to see where its
+routes' money went, the route share its entries' lines sent to their coins, which is the coins' money, paid to whoever
+stakes them. `collect_earnings` takes everything waiting.
+
+**The currencies are fixed per deployment.** Fees are USDC and route coins trade against UNB (spec §41): on Arc
+mainnet, Arc's USDC and Unbrowse's own UNB (§6). The contracts hold both tokens as `immutable`. The pool is the one
+place the two meet. It is fixed at deployment, like everything else in Settlement and the coin contracts (R9.27,
+R10.3): nobody can name another, so a real pool comes with a new deployment. No contract leaves a balance approved to
+the pool.
 
 ---
 
@@ -394,8 +370,13 @@ the node publishes for others in a day, so what the owner shares grows at a pace
 
 **What a listing costs.** Nothing, per listing. A root covers any number of listings: 46,675 gas (0.0012 USDC) when
 the node posts its own, and nothing when the reserve's poster posts it. The body's first claim carries the listing,
-about 130,000 gas more than a plain claim once (`settlement-gas.sh`: 579,396 for a body's first line against 270,963
-for a later one), paid by whoever sends it, out of what the claim pays.
+which costs more gas than a plain claim, once (about 130,000 more before the route-coin contracts; not re-measured),
+paid by whoever sends it.
+
+**What the listing's first buy costs.** When a listing of the wallet's is credited, the node launches its coin with 1%
+of the wallet's UNB at that moment and stakes the coins for the owner (`coin_dev_buy`; 0 turns it off). The launch is
+one write, about 309,000 gas (0.0077 USDC), and the UNB it spends becomes coins the owner holds. A wallet with no UNB
+launches nothing, and the route still lists and earns its contributor the route share.
 
 | Mode | A day at the cap | A typical day (assumed) |
 |---|---|---|
@@ -411,12 +392,14 @@ wallet that never does prices by its listings.
 
 | | Claims | Gas | ≈ USDC | Share of what they pay |
 |---|---|---:|---:|---:|
-| Before: each line claimed within a minute | 20 claims of one line | 5,982,540 | 0.150 | 75% |
-| Now: one claim after the day ends | 1 claim of 20 lines | 1,320,635 | 0.033 | 17% |
-| Now, the lines paying 20 different contributors | 1 claim of 20 lines | about 2,858,000 | 0.071 | 36% |
+| Each line claimed by itself | 20 claims of one line | 9,831,740 | 0.246 | 123% |
+| One claim after the day ends, the lines on one entry | 1 claim of 20 lines | 1,810,428 | 0.045 | 23% |
+| One claim, the lines on 20 different entries | 1 claim of 20 lines | about 7,055,000 | 0.176 | 88% |
 
-The first two rows are measured, one contributor short of its bond and one server; the third is the claim model's.
-The gas per line falls from 299,127 to 66,032.
+The first two rows are measured; the third is the claim model's. A claim's cost is mostly its coin buys, one for each
+entry among its lines, so lines at 0.01 USDC spread over many entries cost nearly what they pay to claim, and the node
+waits for an entry's lines to gather: the payee claims first, and only once the gas is at most a tenth of what the
+lines pay or their epoch has ended (§2).
 
 ---
 
@@ -426,7 +409,7 @@ There is no sponsor and no faucet (spec §76): every write is paid by the node's
 Arc's gas. Nobody is sent USDC to spend.
 
 - **A node that only earns** needs a few cents of USDC once, for its identity: the registration and the metadata saying
-  where it is (§2). Listing needs no bond. `funding` says it (`identity_usdc`, 0.05, `link::IDENTITY_USDC`), and the
+  where it is (§2). Listing needs no bond and no UNB. `funding` says it (`identity_usdc`, 0.05, `link::IDENTITY_USDC`), and the
   windows show it as "USDC for your node", and the node's health says it while it waits to join. When the node can't
   pay its gas as its owner links a wallet, it opens the link page with `fund=<chain id>` (`link::page`), and the page
   offers the owner one USDC transfer of that amount from their own wallet, which they sign or skip.
@@ -437,9 +420,10 @@ Arc's gas. Nobody is sent USDC to spend.
   from its wallet by itself while it is below `deposit_floor_usdc` (`chain::top_up`), never moving USDC it doesn't
   have and always keeping `gas_reserve_usdc` for gas. A deposit is one call with no approval first: the key signs
   USDC's EIP-3009 authorisation for Settlement to pull it (`depositWithAuthorization`). `funding` says how much to send
-  (`fund_usdc`). Withdrawals and vested earnings go to the linked wallet, if one is linked, else stay in the node's own: there the top-up never moves them back into the deposit (`chain::to_deposit`, `<chain>/paid-out.json`), and `wallet_send` sends them on to an address the owner names, on the owner's yes (`chain::send_usdc`). Only a test USDC, on a devnet,
+  (`fund_usdc`). Withdrawals go to the linked wallet, if one is linked, else stay in the node's own, where collected earnings also arrive: there the top-up never moves them back into the deposit (`chain::to_deposit`, `<chain>/paid-out.json`), and `wallet_send` sends them on to an address the owner names, on the owner's yes (`chain::send_usdc`). Only a test USDC, on a devnet,
   is minted by its deployer (`chain::faucet`).
-- **Not given at all:** the bond. It fills from withheld claims by itself, and listing needs none up front.
+- **UNB:** needed only to trade route coins by hand, to make a listing's first buy or to post a bounty. A node that
+  pays for fetches needs none: the fetch swaps part of the fee for UNB itself and buys the coin for the payer.
 
 **What the node signs, and what bounds it** (security re-audit, 10 November 2026):
 
@@ -621,15 +605,15 @@ Arc's gas. Nobody is sent USDC to spend.
       pass. Nothing.
     - *Withdrawals* (`paid-out.json`): a withdrawal with no linked wallet adds what it withdrew to the sum paid out
       at the node's address. A fabricated withdrawal receipt can make that sum too high, so `top_up` leaves more of
-      the address alone than is there; the earnings themselves stay in the contract (`vestedOf` is read again before
+      the address alone than is there; the money itself stays in the contract (the deposit is read again before
       the next withdrawal), and a USDC send waits for a second RPC. A wrong number shown, never earnings forgotten.
     - *Gas counts and the tower's gas book* (`gas-spent.json`, `tower-gas.json`): a write's cost is given back only on
       an agreed proof, and the tower counts each claim at its signed most. Nothing.
   - **Two RPCs that lie together.** Two RPCs run by one party, or both taken over, from the node's first look on, can
     show the node a chain of their own making. On it they can make a once-only write look landed (the node then sends
     nothing more for it: a delay, never a loss), or look reverted, and the node would sign it again while they hold the
-    first: two deposits or two stakes (both the owner's, in the owner's own accounts), two bounty posts (both held in
-    the owner's name, and each burnable if its reports go unanswered), or, for a USDC send, a second payment to the
+    first: two deposits or two coin buys (both the owner's, in the owner's own accounts), two bounty posts (both held in
+    the owner's name, and each the owner's to take back), or, for a USDC send, a second payment to the
     address the owner named. They can also make a write look cheaper than it was, so the day's gas count runs under
     what was spent, by at most the fee cap on each write. Naming two endpoints of independent operators is what
     stands against this; the node can't verify consensus itself.
@@ -685,7 +669,7 @@ were recorded makes the same lines it always did.
 
 Both `arc-testnet.json` and `arc-mainnet.json` name Arc's USDC, `0x3600…0000`, under `existing.usdc`
 (`unbrowse-node/app/networks/`; mainnet's address and decimals were read from its RPC). Neither file names a UNB. On
-mainnet the bond is Unbrowse's own UNB, 18 decimals, and the operator names it on the deploying machine with
+mainnet UNB is Unbrowse's own, 18 decimals, and the operator names it on the deploying machine with
 `UNBROWSE_ARC_MAINNET_UNB`, which overrides the network file's `existing.unb` (the general form is
 `UNBROWSE_<NETWORK>_<USDC|UNB|POOL>`, `chain::network_file`). So
 `unbrowse-node chain deploy` on mainnet, with that and UNB's v4 pool named (`UNBROWSE_ARC_MAINNET_V4_*`), puts the
@@ -709,11 +693,8 @@ What that means:
 
 Found while measuring.
 
-- **Withheld UNB is stake.** It earns from its routes' pools while the wallet checks them, and comes back only by
-  unstaking and cooling 30 epochs (spec §85).
-- **The claim model leaves out an earner's first claim.** Paying a wallet for the first time ever writes its storage
-  fresh, about 170,000 gas more per wallet, once. The model doesn't count it, so the first claim to a new earner
-  goes a little later than the share says; the write's own estimate still guards the gas (§2).
+- **A claim's first write to fresh storage costs more.** The first claim that pays a new coin or a new payer's stake
+  writes storage fresh, which the claim model doesn't count; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
 - **The free-failure cap counts what the chain saw, so a payer's signed counts buy nothing** (issue #180,
@@ -724,18 +705,19 @@ Found while measuring.
   - *When failed lines may be claimed:* whenever their window is open, as any line. `n` counts only the window's
     epochs whose claims have closed, all but the voucher's own epoch and the one before, so a failed line costs the
     same whenever it is claimed, before or after the passed lines beside it. The cost: an honest payer's free failures
-    lag its paid lines by two epochs, and a fresh payer has only the floor's 5 until then.
+    lag its paid lines by two epochs, and a fresh payer has only the floor's 5 until then. A failed line is free
+    in value too only within 5% of what the payer's counted lines paid (`FAIL_VALUE_BPS`).
   - *What showing costs a server:* a free failed line claimed pays nobody and costs its gas, less than a passed
-    line's: four in one batch took 470,398 gas against 750,880 for four passed lines, in the forge harness. A server
+    line's, since it sends no route share and buys no coin. A server
     sends one only when the voucher's counts are below the failed lines it holds of the stream (`network::shows`), so
     a payer whose counts are honest costs it nothing more. A server also keeps a line whose voucher's counts
     contradict it (`network::accept_receipt`), and stops serving that payer.
   - *Left open:* a failure whose line the payer never sends its server can't be claimed, so it can't be shown.
 - **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
   server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
-  or under the key's cap for the server's line. The contributor share of those lines comes back to the payer's own
-  wallet, about 55 to 60% of what they drew, and the rest goes to the platform, the site and the burn. The contract
-  stays as it is (issue #181), and a server guards itself.
+  or under the key's cap for the server's line. The route share of those lines, 65%, buys the entry's coin for the
+  payer, and the rest goes to the site and the burn. The contract stays as it is (issue #181), and a server guards
+  itself.
   - *Covered:* before it releases a body, a server checks the deposit against the payer's whole outstanding. That is
     the body's stream, at the highest `cumulative` of the vouchers it holds plus this fee, less what is claimed of
     it, plus what the payer's other streams owe this server. The stream must also fit under the key's cap
@@ -746,38 +728,26 @@ Found while measuring.
   - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
     on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
     served since the vouchers it checked. Issue #181 stays open for that.
-- **A fee raised between signing and claiming turns a paid named call into nothing** (audit CHAIN-10 hazard 3). A line
-  counts (R4.33) only when it pays at least its contributor's fee, and the chain reads that fee when the line is
-  claimed, not when it was signed (`feeOf` in `LeanSettlement._claim`). A line signed at the old fee and claimed after
-  a raise is still paid, but it is no use of the route: `Bounties.named` returns without releasing the stake, the
-  report stays live and the poster's stake can burn on silence if the poster doesn't notice. The same line credits no
-  listing (`Listings.creditPaid`), renews no stake and counts for no payer. The contracts stay as they are: fixing it
-  needs the fee as it stood at the voucher's epoch, or a rule that a line that doesn't count still answers a report,
-  and R8.26 and R8.28 say otherwise. So a contributor should raise its fee only with notice, and a poster waiting on a
-  named call should claim it before a raise lands. Auto pricing raises the fee by up to a tenth an epoch with no notice
-  (`main.rs` `reprice`), so a route that a bounty names is better priced by hand until its call is claimed.
-
-- **A wallet the chain can't link to an entry's contributor is another identity** (accepted; external audit
-  a0ed3f4c, NEW items and N11). The contracts tell one party from another only by the agent keys that signed for a
-  payer (`LeanSettlement.controllerOf`). So:
-  - A contributor that pays its own entry through such a wallet has those lines counted as the route's paid use
-    (R6.38): it fades the early weight of earned stake staked on the route later, and stakes the contributor's
-    withheld half early. It costs the line's platform, site and burn shares and the holders' part, each time. Paid by
-    the contributor itself or a key linked to it, a line adds no paid use (`RouteStakes.line`,
-    `test_a_self_paid_line_adds_no_paid_use_and_stakes_at_par`).
-  - A bounty posted from such a wallet and won by the builder stakes the builder's part at par, never early
-    (`LeanSettlement.bounty`, `test_a_bounty_from_a_wallet_the_chain_cannot_link_builds_at_par`): a self-dealt bounty
-    buys no weight above its UNB, and costs the burn and platform shares.
-  - A break report on an entry that really is broken can be voided by its contributor through such a wallet: the void
-    needs a passed counting line on the entry that was claimed (a paid call), and burns of the voider's own UNB as much
-    as it burns of the reporter's risk (`Breaks.voidBreak`, `VOID_MATCH_BPS`). A report holds 1% of the reporter's
-    exit stake from filing, so holding an entry's one report slot with a false report costs that if anyone voids it.
-- **On public evidence the first commitment takes the reporter's share.** Two conflicting signed listings may be seen
-  by anyone who receives them. Whoever commits to them first (`FraudCourt.commit`) takes the reporter's 25% when it
-  reveals; a copy of a reveal, or a commitment made after the case opened, takes nothing
-  (`test_fraud_theFirstValidCommitmentWinsTheShare`, `test_fraud_a_commitment_made_after_the_case_opened_takes_no_share`).
-  A fraudster that commits to its own evidence before publishing it still loses its whole bond and gets the 25%
-  back as reporter: it loses 75%, and its backers lose at most that much in all (`BACKING_CAP_BPS`).
+- **A fee raised between signing and claiming makes a paid line count for nothing.** A line counts (R4.33) only when
+  it pays at least its contributor's fee, and the chain reads that fee when the line is claimed, not when it was signed
+  (`feeOf` in `LeanSettlement._claim`). A line signed at the old fee and claimed after a raise is still paid and still
+  buys its coin, but it is no use of the route: it checks the entry for nobody, so the payer's stake there doesn't start
+  earning from it; it lets no bounty be confirmed and adds nothing to a bounty's release by use; and it credits no
+  listing (`Listings.creditPaid`). Fixing it needs the fee as it stood at the voucher's epoch. So a contributor should
+  raise its fee only with notice, and a poster about to confirm a bounty should claim its call before a raise lands.
+  Auto pricing raises the fee by up to a tenth an epoch with no notice (`main.rs` `reprice`).
+- **A wallet the chain can't link to an entry's contributor is another party** (accepted). The contracts tell one party
+  from another only by the agent keys that signed for a payer (`LeanSettlement.controllerOf`). A line its contributor's
+  own party paid is paid but counts for nothing. A contributor that pays its own entry through a wallet the chain can't
+  link has those lines count: they check the entry for that wallet, open the listing's credit window and add to a
+  bounty's release by use. Each such line costs it the site's 30% and the burn's 5%, and a bounty releases by use at
+  most 5% of the USDC those lines paid, so the wash costs seven times what it can release.
+- **A parked buy can be bought ahead of, within 1%.** A fetch's buy that waits (`parked`) is completed later at the
+  price then. Anyone but the payer completes it only at or below the settled price of two blocks back, so nobody can
+  push the price and complete in one transaction; a buyer who holds a position in the open for two blocks can still
+  sell into the completed buy, for at most the 1% drift the buy allows.
+- **The curve's 1% trade fee goes to one address fixed at deployment** (`fee_recipient_of`), which has no other power.
+  Where that fee should go is not settled.
 
 ---
 
@@ -795,39 +765,19 @@ Found while measuring.
   register, 425 with the endpoint, and three listen addresses. Every transaction goes to the local fork; the fork only
   reads the registry's code from Arc's RPC.
 - **Claims as the node sends them:** `UNBROWSE_DEVNET_FORK=none cargo test -p unbrowse-node-app claim_gas --
-  --ignored --nocapture` in `unbrowse-node`. It starts a devnet of its own and has the node claim 1 to 40 lines for an
-  entry whose contributor's bond is short, each line naming a server, then 10 lines paying 10 such contributors, and
+  --ignored --nocapture` in `unbrowse-node`. It starts a devnet of its own and has the node claim 1, 2, 5, 10, 20 and
+  40 lines on one entry with a coin, each claim buying the coin for the payer, then 10 lines on ten entries, and
   prints each receipt's `gasUsed` beside the claim model (`chain::CLAIM_GAS`). It fails if any claim takes more than
-  the model or the model is 15% or more above it.
-- **The fee credit,** added and removed again on 31 October 2026, is gone from Settlement, so §2's figures, measured
-  before it, are again its cost.
-- **The forge gas report:** `forge test --match-path 'test/lean/*' --gas-report` in `unbrowse-settlement`: 263 tests
-  with the 6-decimal runs, all passing. Its ranges were taken on the contracts as they stood then: `listEntry` 26,570–180,219,
-  `claim` up to 2,373,765, `claimBatch` up to 4,070,364, `postBond` and `requestUnbond` up to about 2.8 million after a
-  long quiet spell. `listEntry`, `claim`, `postBond` and `requestUnbond` have since gone (spec §76's claim path, and the
-  stake-only bond of spec §85), so only the `claimBatch` figure still names a function a node calls. The 64-line batch is
-  `test_claimBatch_64LinesWithAServerFitWellUnderABlock`, which logs 4,345,767.
+  the model or the model drifts far above it. Run on 11 November 2026 on the route-coin contracts: 491,587, 557,953,
+  769,072, 1,105,522, 1,810,428, 3,213,837 and 3,583,964 gas. The devnet swaps through the stand-in pool; through the
+  adapter over UNB's own pool a swap takes about 74,000 gas more.
+- **Route-coin calls:** `forge test --match-path 'test/coins/*' --gas-report` in `unbrowse-settlement`. The launch and
+  the curve buy in §2 are its medians. No other coin call has been measured, on a chain or off.
+- **What was not measured again.** The identity, listing, deposit, withdrawal and agent-key rows of §2 were measured on
+  30 October 2026, before the route-coin contracts; those functions didn't change with them, but
+  `settlement-gas.sh` has not been run on the new deployment.
 - **The gas price:** read-only `eth_gasPrice` (25 gwei) and `eth_feeHistory` (base fee 20 gwei in each of the last 20
   blocks) from Arc testnet's RPC on 30 October 2026. No transaction was sent to any live chain.
 
 Gas used depends on the string lengths (domain, description, addresses) and on whether the storage was touched before.
 The figures are for the shapes above; a long description or many addresses cost more.
-
-## 9. What the route-coin design changes
-
-Nothing in sections 1 to 8 changes until the contracts are rebuilt. This table is where the money would go under the
-route-coin design, so an owner can see what is coming. The rules are in `protocol/spec/` of unbrowse-papers (PR 105),
-the model is [`unbrowse-settlement/spec/coins/`](../unbrowse-settlement/spec/coins/README.md), and the plain account is
-[Payments and UNB](concepts/payments-and-unb.md). The design is proposed, not adopted.
-
-| | Built (this page) | Route-coin design |
-|---|---|---|
-| Fee split | 55% contributor, 30% website, 5% serving node, 5% platform, the rest burned | 65% route, 30% website, 5% burned; no serving or platform share |
-| The contributor's part | 70% to the entry that served, 30% to the route's pool of staked UNB | every coin of the route's fixed supply earns the same part of the 65%; staked, checked coins staked before the epoch are paid in USDC, and the rest buys the route's coin for the payer, staked for them |
-| What a lister locks | a UNB entry bond, filled from earnings | nothing; a route has a coin, launched by a first buy |
-| Who backs a route | wallets that stake UNB on it and verify it | whoever holds and stakes its coin; each passed fetch buys and stakes some for the payer |
-| Leaving | unstake cools for 30 epochs | the staker names its own exit delay (24 hours by default), and stake counts in rank by it |
-| Fraud | proofs in `FraudCourt` forfeit stake | no fraud proofs and nothing forfeits; a broken route loses rank as its users' calls fail |
-| Bounties | bounty stakes released by the poster's own named call, with a respond window | limit orders: the poster names the most it pays per coin; release by use is capped at 5% of the USDC paid |
-| Rank | not on chain; the client picks by pass rate | not on chain; the client picks in proportion to `S = sqrt(Q * M)`, counted stake and the coin's market cap |
-| Kept | website escrow and its claim, the free-failure cap (25% of at least 20 lines over 30 epochs), the buy-and-burn | the same |

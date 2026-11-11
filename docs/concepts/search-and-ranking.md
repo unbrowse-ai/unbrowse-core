@@ -2,9 +2,8 @@
 
 When more than one contributor has listed a route for the same thing, something has to choose which entry to call. In
 the design the software does it: no human picks, and nobody rates. Each route body's rank comes from its coin's market
-and the stake its own users hold behind it ([*Keeping the Map True*](../../papers/selection.md), spec chapter 5). The
-copy in `papers/` is the earlier draft, which ranked by pass rate, until unbrowse-papers PR 105 merges; rule names here
-are those of the current spec, `protocol/spec/` in unbrowse-papers.
+and the stake its own users hold behind it ([*Keeping the Map True*](../../papers/selection.md), spec chapter 5). Rule names here
+are those of the specification ([`papers/protocol.md`](../../papers/protocol.md)).
 
 ## How the design chooses
 

@@ -30,8 +30,7 @@ It does that job once, and then nobody has to do it again.
   can have its own coin, and the route's share of every fee for it goes to that coin's stakers.
 
 So the web stops being something agents scrape and becomes something agents call. The map of how to call it is built
-by everyone who uses it, and owned by everyone who built it ([the whitepaper](../../papers/whitepaper.md); the copy in
-`papers/` is the earlier draft, from before route coins, until unbrowse-papers PR 105 merges).
+by everyone who uses it, and owned by everyone who built it ([the whitepaper](../../papers/whitepaper.md)).
 
 ## Why you'd want it
 

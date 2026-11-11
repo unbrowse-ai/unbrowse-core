@@ -31,8 +31,7 @@ to move the credit (R2.18). Each entry may have one **route coin**, named by its
 launch a second coin; a changed copy, or a fix for a broken route, is a new entry with its own coin and competes on
 rank (`coin.per-entry`). The credited lister may make the coin's launch buy, takes a bounty's lister coins, and is paid
 the route's share while no coin is staked and checked ([Payments and UNB](payments-and-unb.md#route-coins)). The
-rule names are those of the current spec, `protocol/spec/` in unbrowse-papers. [`papers/`](../../papers/README.md) in
-this repository holds the earlier draft until unbrowse-papers PR 105 merges.
+rule names are those of the specification ([`papers/protocol.md`](../../papers/protocol.md)).
 
 ## Nobody hosts the map
 
