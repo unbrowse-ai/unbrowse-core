@@ -660,8 +660,8 @@ impl Head {
         if let Some(why) = halted() {
             return Err(why);
         }
-        // A followed head is read on the node's own chain: the chain it signs for, not none (on a live network a
-        // check against no chain refuses, so nothing that follows a head could run there).
+        // Held to the chain the node runs on (`signing_chain`: the live network's from the build's table, or the
+        // devnet's as proved), as a write is. No chain named would refuse every head on a live network (`agrees`).
         let chain_id = same_chain(p, signing_chain()).await?;
         let followed = crate::anchor::advance(chain_id).await?;
         if !followed.current {

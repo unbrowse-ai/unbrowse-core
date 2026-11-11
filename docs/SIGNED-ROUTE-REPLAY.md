@@ -133,7 +133,10 @@ replay has to keep — not a set of headers to copy.
      constructor, error or stack frame leads back to the process. Its only way out
      is a line to the node, which fetches for it only the page's own site, over
      HTTPS, at a public address checked where it connects; never the owner's
-     machine or network. There is no real-DOM mode: a DOM module is the runtime's
+     machine or network. For a route that came from another node it fetches only
+     an origin the route's graph names, every redirect hop included, as each step
+     of the call is held (`client::Runner::page_asks`): another host of the same
+     site may be someone else's, and the page's script may hold owner material. There is no real-DOM mode: a DOM module is the runtime's
      own code, and every object of it leads back to the process.
    - **`BrowserMint::signed_page`** is the warm-page bridge for bundles that render
      through a real DOM (a framework app makes no calls in a shim): the page is

@@ -981,6 +981,22 @@ class DataRouteTests(unittest.TestCase):
         self.assertEqual(site["findings"]["data_route"]["outcome"], "fail")
 
 
+
+class BrowserlessFindingTests(unittest.TestCase):
+    """A warm call that needed the node's browser fails the site's `browserless` finding, whatever it answered."""
+
+    def test_a_warm_call_the_browser_ran_is_not_browserless(self):
+        from run_bank import browserless_finding
+        plain = {"step": "replay", "result_ok": True, "browser": False}
+        through = {"step": "call_unrelated", "result_ok": True, "browser": True}
+        self.assertEqual(browserless_finding([plain])["outcome"], "pass")
+        found = browserless_finding([plain, through])
+        self.assertEqual(found["outcome"], "fail")
+        self.assertIn("call_unrelated", found["why"])
+        # A failed call, or a node that never says, measures nothing.
+        self.assertEqual(browserless_finding([{"step": "replay", "result_ok": False, "browser": True}])["outcome"], "not_run")
+        self.assertEqual(browserless_finding([{"step": "replay", "result_ok": True}])["outcome"], "not_run")
+
 class CorrectAnswerTests(unittest.TestCase):
     """Finding 3: what came back for each site in the report, read against its query."""
 

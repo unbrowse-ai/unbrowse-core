@@ -76,11 +76,21 @@ log=$dir/guard.log
 # fails fast and the rule decides, and the node never reaches for the Keychain item an owner's Clef key sits in.
 if [ -n "${MODEL_BASE:-}" ] || [ "${CLEF_OPT_IN:-}" = 1 ]; then model_base=${MODEL_BASE:-}; else model_base=http://127.0.0.1:9; fi
 
+# The runtime the node signs a page's calls in, and the DOM it boots a page on: found here, in the caller's shell, because
+# the node's own PATH and HOME below hold neither. Without them every page-signed route goes to the browser and a run
+# never measures the sandbox. SIGNING_PROGRAM and UNBROWSE_DOM_MODULE name them where the defaults aren't right.
+signing=${SIGNING_PROGRAM:-$(command -v node || true)}
+dom=${UNBROWSE_DOM_MODULE:-}
+# A caller with no HOME (a test's bare environment) has no install to find.
+[ -n "$dom" ] || [ -z "${HOME:-}" ] || for d in "$HOME/.unbrowse/dom/node_modules/happy-dom" "$HOME/.local/share/unbrowse/dom/node_modules/happy-dom"; do
+  [ -d "$d" ] && { dom=$d; break; }
+done
+
 # Node env: nothing of the caller's. UNBROWSE_PORT stays unset, since it rewrites settings to the default.
 in_scratch() {
   env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 settings() {
