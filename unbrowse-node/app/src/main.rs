@@ -616,7 +616,7 @@ fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
 }
 
 fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
-    vault::reveal(&node_vault(node)?, node.key()?, &site, &account)
+    vault::reveal(&node_vault(node)?, node.key()?, &site, &account).map(|p| p.to_string())
 }
 
 fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
