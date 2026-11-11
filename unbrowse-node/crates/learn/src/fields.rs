@@ -283,8 +283,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// beats counts as rich as it, and a name written as text names the record (2026-11-06). 3: a record's name is the one at
 /// its top, never a part's deeper in (2026-11-07). 4: a list that leads back to the page is its menu, not its records
 /// (2026-11-07). 5: a record says back the search in the whole text it holds, past the example's cut (2026-11-07).
-/// 6: parts of one thing that share only a type tag are its fields, not records, and a list of one wraps the answer
-/// (2026-11-11).
+/// 6: parts of one thing that share only a type tag are its fields, not records, a list of one wraps the answer, and
+/// a record that carries a price says it (2026-11-11).
 pub const DEFAULTS_RULE: u32 = 6;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -426,6 +426,17 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
         if !keep.is_empty() {
             let named = NAMES.iter().filter_map(|n| usable.iter().filter(|f| records_of(&f.path) == list && name_words(leaf(&f.path)).last().is_some_and(|w| w == n) && f.kind != "long text").min_by_key(|f| depth_in(&f.path)));
             keep.extend(named.take(2).map(|f| f.path.as_str()));
+        }
+    }
+    // A record that carries a price says it beside its name: a list of things with prices is read by what each is and
+    // what it costs, whether or not the goal's words name a price (a search of homes handed back each home's title and
+    // rating, and no price). The record's own, shallowest one; a goal that names a price has already kept its own.
+    if let Some(list) = main_list {
+        let priced = |p: &str| p.starts_with(list) && usable.iter().any(|f| f.path == p && f.kind == "money");
+        if !keep.is_empty() && !keep.iter().any(|p| priced(p)) {
+            if let Some(f) = usable.iter().filter(|f| records_of(&f.path) == list && f.kind == "money").min_by_key(|f| depth_in(&f.path)) {
+                keep.push(&f.path);
+            }
         }
     }
     // A record that names itself only by an id (`productCard.cgproductId`) says what it is in the text of its parts
@@ -952,6 +963,19 @@ mod tests {
         let d = defaults(&all, "search homes", &["lisbon".into()]);
         assert!(d.iter().any(|p| p == "results.searchResults[].title"), "{d:?}");
         assert!(!d.iter().any(|p| p.contains("searchInput")), "{d:?}");
+    }
+
+    /// A record with a price comes back with it, whatever the goal's words: its own price, the shallowest, once.
+    #[test]
+    fn a_record_that_carries_a_price_says_it_beside_its_name() {
+        let answer = serde_json::json!({ "results": (0..8).map(|i| serde_json::json!({
+            "title": format!("Flat in Lisbon {i}"), "rating": "4.9", "id": i,
+            "displayPrice": { "primaryLine": { "price": format!("${} SGD", 900 + i), "label": "for 5 nights" }, "details": [{ "priceString": "$1,485.71 SGD" }] }
+        })).collect::<Vec<_>>() });
+        let d = defaults(&paths(&answer), "search homes", &["lisbon".into()]);
+        assert!(d.iter().any(|p| p == "results[].title"), "{d:?}");
+        assert!(d.iter().any(|p| p == "results[].displayPrice.primaryLine.price"), "{d:?}");
+        assert!(!d.iter().any(|p| p.ends_with("priceString")), "one price, the record's own: {d:?}");
     }
 
     /// A list that holds one record wraps the answer: the records are the list inside it, however many more fields the
