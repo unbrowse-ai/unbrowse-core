@@ -121,6 +121,9 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
+        if let Some(v) = guarded_json(body) {
+            return Some(v);
+        }
         if let Some(v) = event_stream_json(body) {
             return Some(v);
         }
@@ -396,6 +399,21 @@ pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
         }
     }
     (!events.is_empty()).then_some(serde_json::Value::Array(events))
+}
+
+/// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
+/// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
+/// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
+/// holds a bracket further in is not that.
+pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
+    let body = body.trim_start();
+    let at = body.find(['{', '['])?;
+    let (guard, rest) = body.split_at(at);
+    let ends = guard.ends_with('\n') || guard.trim_end().ends_with([';', '\'']);
+    if guard.is_empty() || guard.chars().count() > 16 || !ends {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(rest.trim()).ok().filter(|v| v.is_object() || v.is_array())
 }
 
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
@@ -757,7 +775,20 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{asked_pairs, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+    use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
+    /// holds a bracket is still text.
+    #[test]
+    fn a_guard_before_the_json_is_read_past() {
+        let guarded = guarded_json(")]}'\n[[\"ramen tokyo\",[[null,\"Ichiran\"]]]]").expect("the JSON behind the guard");
+        assert_eq!(guarded[0][0], "ramen tokyo");
+        assert!(guarded_json("for (;;);{\"ok\":true}").is_some());
+        assert!(guarded_json("while(1);[1,2]").is_some());
+        assert!(guarded_json("Hello [1,2]").is_none(), "a word before a bracket is no guard");
+        assert!(guarded_json("{\"ok\":true}").is_none(), "nothing to read past");
+        assert!(guarded_json(")]}'\n[1,2] and more").is_none(), "what follows is one document");
+    }
 
     /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
     /// place on the page asks for nothing.
