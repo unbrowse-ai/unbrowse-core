@@ -1773,7 +1773,7 @@ mod tests {
     }
 
     fn kept_card(keep: &Keep) -> unbrowse_core::Card {
-        serde_json::from_str(&keep.get(Slot::Card, CARDS, "visa").unwrap().as_str()).unwrap()
+        serde_json::from_str(keep.get(Slot::Card, CARDS, "visa").unwrap().as_str()).unwrap()
     }
 
     /// With the owner's choice off, the default, a card given with its code is kept without it: nothing stores one.
@@ -1784,7 +1784,7 @@ mod tests {
         let card = unbrowse_core::Card::read("5555 5555 5555 4444", "01/30", Some("123"), "Ada Lovelace").unwrap();
         let info = add_card(&keep, "mc", &card, store::load_settings().keep_card_codes, "You").unwrap();
         assert!(!info.code);
-        let kept: unbrowse_core::Card = serde_json::from_str(&keep.get(Slot::Card, CARDS, "mc").unwrap().as_str()).unwrap();
+        let kept: unbrowse_core::Card = serde_json::from_str(keep.get(Slot::Card, CARDS, "mc").unwrap().as_str()).unwrap();
         assert!(!kept.has_code() && kept.cvv.is_empty());
         assert!(!keep.get(Slot::Card, CARDS, "mc").unwrap().contains("cvv"));
         assert!(!code_on_disk());
