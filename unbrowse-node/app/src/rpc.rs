@@ -660,7 +660,9 @@ impl Head {
         if let Some(why) = halted() {
             return Err(why);
         }
-        let chain_id = same_chain(p, None).await?;
+        // Held to the chain the node runs on (`signing_chain`: the live network's from the build's table, or the
+        // devnet's as proved), as a write is. No chain named would refuse every head on a live network (`agrees`).
+        let chain_id = same_chain(p, signing_chain()).await?;
         let followed = crate::anchor::advance(chain_id).await?;
         if !followed.current {
             return Ok(Head { taken: Some(std::time::Instant::now()), ..Head::default() });
