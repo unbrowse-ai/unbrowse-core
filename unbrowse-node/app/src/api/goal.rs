@@ -520,6 +520,14 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
             // A fee that couldn't be paid is about the agent's money, not the entry: it is marked so the reply says
             // so in plain words (`payment_refused`), not only among the entries tried.
             Err((StatusCode::PAYMENT_REQUIRED, e)) => failures.push(json!({ "entry_id": entry, "error": e, "payment": true })),
+            // A body served, billed and never run (it writes and the goal only reads, or it does another page) is the
+            // most this goal pays for nothing: the next entry could be the same again, so the goal stops asking the
+            // network here and goes on to the browser. Without this, one contributor listing many such bodies under the
+            // goal's words was paid once for each of them, on one goal.
+            Err(e) if paid_for_nothing(&e) => {
+                failures.push(json!({ "entry_id": entry, "error": e.1, "paid": true }));
+                break;
+            }
             Err((_, e)) => failures.push(json!({ "entry_id": entry, "error": e })),
         }
     }
