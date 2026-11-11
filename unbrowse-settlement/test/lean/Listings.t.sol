@@ -64,7 +64,7 @@ contract CompactAccount {
     }
 }
 
-/// The retired fraud court's terms parser, copied verbatim from `FraudCourt._price` (commit a41172163): the reference
+/// The retired fraud court's terms parser, copied verbatim from its `_price` at commit a41172163: the reference
 /// `Listings.priceOf` must agree with on every input, since the node's terms were priced by it.
 contract OldCourtPrice {
     function price(bytes calldata t) external pure returns (bool, uint256 p) {
