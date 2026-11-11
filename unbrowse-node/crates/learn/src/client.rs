@@ -1382,6 +1382,21 @@ impl Runner {
         self.not_cookies.contains(name) || name.ends_with("-response")
     }
 
+    /// The cookies a page's script at `page` reads in `document.cookie`, as a browser shows them: those that go with a
+    /// request to the page ([`Runner::sends_cookie`]) and are known not to be HttpOnly. A cookie whose HttpOnly the jar
+    /// never learned is kept from the script, as an HttpOnly one is.
+    fn page_cookies(&self, page: &url::Url) -> String {
+        let mut shown: Vec<(&String, &String)> = self
+            .jar
+            .iter()
+            .filter(|(k, _)| self.cookie_meta.get(*k).is_some_and(CookieMeta::shown_to_script) && self.sends_cookie(k, page))
+            .collect();
+        let path_len = |k: &str| self.cookie_meta.get(k).map_or(1, |m| m.path.len());
+        let order = |k: &str| self.cookie_meta.get(k).map_or(0, |m| m.order);
+        shown.sort_by(|a, b| path_len(b.0).cmp(&path_len(a.0)).then(order(a.0).cmp(&order(b.0))).then(a.0.cmp(b.0)));
+        shown.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+
 }
 
 impl Runner {
@@ -1635,12 +1650,11 @@ impl Fetch for Runner {
         };
         if let Some(html) = html {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
-            // The cookie this request would carry, in a browser's order: the page is asked with the session the call
-            // sends, not with the jar wholesale (a header token is not a cookie).
-            // The page's own `document.cookie` is the jar the walk left, as the browser's page saw it: a consent
-            // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
-            // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
-            let page_cookies = self.jar.iter().filter(|(k, v)| self.may_send(k, v)).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+            // The page's own `document.cookie` is what a browser shows a script on that page: the jar's cookies that
+            // go with a request to it (host or domain, path, unexpired, and only what this call may carry), and of
+            // those only the ones known not to be HttpOnly (`Runner::page_cookies`). A consent cookie or a flag the
+            // page reads before its data layer runs is there; a session cookie the browser keeps from script is not.
+            let page_cookies = url::Url::parse(&page).map(|u| self.page_cookies(&u)).unwrap_or_default();
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
@@ -3219,6 +3233,31 @@ mod tests {
         assert_eq!((meta["sid"].http_only, meta["pref"].http_only, meta["pref"].path.as_str()), (Some(true), Some(false), "/app"));
         assert!(!meta.contains_key("gone"), "a cookie the jar doesn't hold has no record");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page's script reads in `document.cookie` exactly what a browser shows a script on that page: the cookies that
+    /// go with a request to it (host or domain, path, unexpired) and are known not to be HttpOnly. An HttpOnly session,
+    /// a cookie whose HttpOnly was never recorded, one for another path, one that ran out and one for another host of
+    /// the site are all kept from it.
+    #[test]
+    fn a_pages_script_sees_only_the_cookies_a_browser_shows_it() {
+        let meta = |path: &str, expires: Option<f64>, order: u64, http_only: Option<bool>| CookieMeta { path: path.into(), expires, order, http_only };
+        let mut r = runner("https://www.shop.example/");
+        r.jar = jar_of(&[("sid", "secret"), ("pref", "dark"), ("legacy", "l"), ("admin", "a"), ("old", "o"), ("wide", "w")]);
+        r.jar_domains.insert("wide".into(), ".shop.example".into());
+        r.cookie_meta = HashMap::from([
+            ("sid".to_string(), meta("/", None, 1, Some(true))),
+            ("pref".to_string(), meta("/", None, 2, Some(false))),
+            ("admin".to_string(), meta("/admin", None, 4, Some(false))),
+            ("old".to_string(), meta("/", Some(1.0), 5, Some(false))),
+            ("wide".to_string(), meta("/", None, 6, Some(false))),
+        ]);
+        assert_eq!(r.page_cookies(&"https://www.shop.example/search?q=x".parse().unwrap()), "pref=dark; wide=w");
+        assert_eq!(r.page_cookies(&"https://www.shop.example/admin/panel".parse().unwrap()), "admin=a; pref=dark; wide=w");
+        assert_eq!(r.page_cookies(&"https://api.shop.example/".parse().unwrap()), "wide=w", "another host of the site sees only a cookie set for its domain");
+        // A route that came from another node shows the page nothing it may not carry, and nothing off its origins.
+        r.owner = Some(HashMap::new());
+        assert_eq!(r.page_cookies(&"https://www.shop.example/search".parse().unwrap()), "");
     }
 
     /// The line that sets a cookie also says where it goes and how long it lives, and a cookie taken out takes its
