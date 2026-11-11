@@ -207,7 +207,12 @@ On a Mac the `unbrowse` command runs the Unbrowse.app its platform package broug
 Applications only when that one's signature checks and names the vendor's Apple Team ID: the one the release pinned in
 the package (`unbrowseAppTeam`, read back from the signing job's own signature), else the package app's own. Signed by
 somebody is not identity: with no pinned team and no signed app from the package, no app found elsewhere runs, and the
-command says so (`UNBROWSE_APP` runs one on the owner's word).
+command says so. An app `UNBROWSE_APP` names is held to the same rule: an environment variable is inherited by
+everything started from the shell that set it, so naming an app is not vouching for it. The one way to run an app whose
+signature isn't checked (a build of one's own, which no team signed) is `UNBROWSE_UNCHECKED_APP`, whose value must be
+that app's absolute path; while it is set every run of the command prints on stderr that signature checks are off and
+which app it runs. `UNBROWSE_BIN` (the programs' folder, for machines with no app bundle) is not checked: it is the
+same owner's word, and anything that can set a variable in the owner's shell can already run its own programs there.
 
 ### What isn't defended
 
