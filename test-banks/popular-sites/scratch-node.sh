@@ -79,7 +79,8 @@ if [ -n "${MODEL_BASE:-}" ] || [ "${CLEF_OPT_IN:-}" = 1 ]; then model_base=${MOD
 # never measures the sandbox. SIGNING_PROGRAM and UNBROWSE_DOM_MODULE name them where the defaults aren't right.
 signing=${SIGNING_PROGRAM:-$(command -v node || true)}
 dom=${UNBROWSE_DOM_MODULE:-}
-[ -n "$dom" ] || for d in "$HOME/.unbrowse/dom/node_modules/happy-dom" "$HOME/.local/share/unbrowse/dom/node_modules/happy-dom"; do
+# A caller with no HOME (a test's bare environment) has no install to find.
+[ -n "$dom" ] || [ -z "${HOME:-}" ] || for d in "$HOME/.unbrowse/dom/node_modules/happy-dom" "$HOME/.local/share/unbrowse/dom/node_modules/happy-dom"; do
   [ -d "$d" ] && { dom=$d; break; }
 done
 
