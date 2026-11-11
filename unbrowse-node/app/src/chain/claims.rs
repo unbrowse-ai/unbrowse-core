@@ -868,7 +868,21 @@ impl ClaimGas {
         let legs = if lines == 0 { 0 } else { earners.max(1) };
         self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(legs as u64))
     }
+
+    /// The gas LIMIT a claim of that shape is sent with, which is what the chain holds the sender's balance to: what
+    /// it uses, the reserve Settlement wants in hand for a coin leg before it starts one (`LEG_RESERVE`), and the
+    /// margin every write that may swap is sent with (`gas::swap_limit`: an eighth more and `FIRST_IN_BLOCK_GAS`).
+    /// Gas a claim doesn't use isn't paid, but a wallet that can't cover the limit can't send it.
+    pub fn limit(self, lines: usize, earners: usize) -> u64 {
+        let least = self.of(lines, earners).saturating_add(LEG_RESERVE);
+        least.saturating_add(least / 8).saturating_add(super::gas::FIRST_IN_BLOCK_GAS)
+    }
 }
+
+/// What a claim's gas limit must hold beyond what the claim uses: Settlement gives each coin leg all of its gas or
+/// reverts the claim with `LowGas`, so the least limit that goes through is far above the gas used. Measured on the
+/// final contracts (11 November 2026): one line used 491,587 gas and needed a limit of at least 2,384,661.
+pub const LEG_RESERVE: u64 = 1_900_000;
 
 /// The node's claim gas model: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above it).
@@ -911,19 +925,19 @@ pub fn claim_due(lines: usize, earners: usize, pays: f64, price: u128, share: f6
     closed || lines >= CLAIM_BATCH || gas <= share * pays
 }
 
-/// The most lines one claim may carry that `have` (wei) pays for at a gas price of `price`, by `CLAIM_GAS` at twice
-/// the price, as each write is checked (`short_of`), up to `CLAIM_BATCH`; `earners(n)` is how many wallets the first
+/// The most lines one claim may carry that `have` (wei) covers at a gas price of `price`, by the claim's sending limit
+/// (`ClaimGas::limit`) at twice the price, as each write is checked (`short_of`), up to `CLAIM_BATCH`; `earners(n)` is how many wallets the first
 /// `n` lines pay. Zero when it can't pay for one.
 pub fn claim_fits(have: U256, price: u128, earners: impl Fn(usize) -> usize) -> usize {
     let at = U256::from(price) * U256::from(2u64);
-    (1..=CLAIM_BATCH).rev().find(|&n| at * U256::from(CLAIM_GAS.of(n, earners(n))) <= have).unwrap_or(0)
+    (1..=CLAIM_BATCH).rev().find(|&n| at * U256::from(CLAIM_GAS.limit(n, earners(n))) <= have).unwrap_or(0)
 }
 
-/// The gas the node keeps for its claims, in wei: what a full batch on two entries takes at twice the gas price. A
+/// The gas the node keeps for its claims, in wei: what a full batch on two entries is sent with, at twice the gas price. A
 /// deposit never moves it out of the wallet (`deposit`, `top_up`), so the node can always claim what its agents signed;
 /// a batch over more entries than that is sent in smaller ones.
 pub fn claim_reserve(price: u128) -> U256 {
-    U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
+    U256::from(price) * U256::from(CLAIM_GAS.limit(CLAIM_BATCH, 2)) * U256::from(2u64)
 }
 
 /// How many of `lines` the next claim `p` signs may carry: on a live network, what the signer's gas pays for, so a short balance sends a smaller batch rather than none; an error
@@ -935,7 +949,7 @@ pub(super) async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, 
     let have = p.get_balance(me).await.map_err(|e| e.to_string())?;
     let first = |n: usize| earners(&lines[..n.min(lines.len())]);
     match claim_fits(have, price, first).min(lines.len()) {
-        0 => Err(needs_gas(l.net, me, have, U256::from(price) * U256::from(CLAIM_GAS.of(1, first(1))) * U256::from(2u64))),
+        0 => Err(needs_gas(l.net, me, have, U256::from(price) * U256::from(CLAIM_GAS.limit(1, first(1))) * U256::from(2u64))),
         n => Ok(n),
     }
 }

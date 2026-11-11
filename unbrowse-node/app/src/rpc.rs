@@ -660,7 +660,9 @@ impl Head {
         if let Some(why) = halted() {
             return Err(why);
         }
-        let chain_id = same_chain(p, None).await?;
+        // A followed head is read on the node's own chain: the chain it signs for, not none (on a live network a
+        // check against no chain refuses, so nothing that follows a head could run there).
+        let chain_id = same_chain(p, signing_chain()).await?;
         let followed = crate::anchor::advance(chain_id).await?;
         if !followed.current {
             return Ok(Head { taken: Some(std::time::Instant::now()), ..Head::default() });
