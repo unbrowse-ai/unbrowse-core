@@ -290,17 +290,6 @@ class UnbrowseNode:
         w = self.whoami()
         return Capabilities(browser=w.browser or "unknown", fetches_browser=w.browser_fetch is True, browser_option=w.browser is not None)
 
-    def candidates(self) -> Dict[str, Any]:
-        """Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-        use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-        (``net_per_unb``), each with the live entries to check through. The entry picked is the one the wallet answers
-        for."""
-        return self._primitive("unbrowse_verify_candidates", {})
-
-    def verify(self, route: str, entry: str, amount: float) -> Dict[str, Any]:
-        """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
-        return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
-
     def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
         """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
         name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
@@ -542,24 +531,14 @@ class UnbrowseNode:
         r: wire.JudgeResult = self._primitive("unbrowse_judge", args)
         return JudgeResult.of(r or {})
 
-    def answer_bounty(
-        self,
-        route_id: str,
-        verdict: str,
-        *,
-        intent: Optional[str] = None,
-        bounty: Optional[int] = None,
-        report: Optional[int] = None,
-    ) -> wire.BountyAnswer:
-        """Answer what a call's ``bounties`` asked (spec §88), once each.
+    def answer_bounty(self, route_id: str, verdict: str, *, bounty: int, entry: str) -> wire.BountyAnswer:
+        """Answer what a call's ``bounties.confirm`` asked (spec ch. 8), once each, with its ``bounty`` and ``entry``.
 
-        ``intent`` (an ``intent_id`` from ``bounties.judge``) with ``verdict="right"``: this route does that bounty's
-        intent, and the node reports it for the bounty, free. ``bounty`` and ``report`` (from ``bounties.release`` or
-        ``bounties.owed``) with ``"right"``: the reported route's answer does your owner's bounty, and your next paid call to
-        the entry names it, so the bounty is released to the builder once that call is claimed (spec §84): call the entry
-        once more. ``"wrong"`` declines that report.
+        ``verdict="right"``: the answer you got from that entry does your owner's bounty, and the node asks your owner,
+        confirming the bounty (it buys that entry's coin) only on their yes. ``"wrong"``: it doesn't, and you won't be
+        asked about that entry again. Never call an entry only to answer: calls are paid.
         """
-        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "intent": intent, "bounty": bounty, "report": report}
+        args: Dict[str, Any] = {"route_id": route_id, "verdict": verdict, "bounty": bounty, "entry": entry}
         return self._primitive("unbrowse_judge", args)
 
     def browser(self, goal: str = "", site: str = "", session: Optional[str] = None) -> Browser:

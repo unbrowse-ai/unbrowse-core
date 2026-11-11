@@ -28,8 +28,6 @@
       "unbrowse_call",
       "unbrowse_inspect",
       "unbrowse_judge",
-      "unbrowse_verify_candidates",
-      "unbrowse_verify",
       "unbrowse_whoami",
       "unbrowse_report"
     ]
@@ -66,12 +64,6 @@
       "replaySafe": true
     },
     "unbrowse_judge": {
-      "sideEffecting": true
-    },
-    "unbrowse_verify_candidates": {
-      "replaySafe": true
-    },
-    "unbrowse_verify": {
       "sideEffecting": true
     },
     "unbrowse_whoami": {

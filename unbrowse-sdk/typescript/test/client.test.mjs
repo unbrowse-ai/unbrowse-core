@@ -120,6 +120,8 @@ function answer(req, body) {
       }];
     case "POST /v1/routes/hn-search/judge": {
       if (!["right", "wrong"].includes(body.verdict)) return [400, { error: "verdict is right or wrong" }];
+      // A bounty's answer: the node keeps the agent's word and asks the owner before it confirms anything.
+      if (body.bounty != null) return [200, { answered: { bounty: body.bounty, entry: body.entry, does: body.verdict === "right" }, next: "the node asks your owner before it confirms the bounty" }];
       const hn = { id: "hn-search", site: "hn.algolia.com", what: body.what ?? "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const wrong_pages = body.verdict === "wrong" && body.url ? [{ page: "https://hn.algolia.com/?q=x", why: body.why }] : [];
       return [200, { route: hn, judged: { wrong_pages, named: !!body.what, fields: body.fields ?? [] }, next: "unbrowse_do with your goal and this url now passes the route over" }];
@@ -497,6 +499,13 @@ test("a judgment goes in the API's names and says what the route now holds", asy
   assert.deepEqual([kept.named, kept.fields, kept.route.what], [true, ["hits[].title"], "search HN stories by date"]);
 });
 
+test("a bounty is answered by its id and the entry it names", async () => {
+  const entry = `0x${"ab".repeat(32)}`;
+  const r = await node().answerBounty({ routeId: "hn-search", verdict: "right", bounty: 7, entry });
+  assert.deepEqual([last().url, last().body], ["/v1/routes/hn-search/judge", { verdict: "right", bounty: 7, entry }]);
+  assert.deepEqual(r.answered, { bounty: 7, entry, does: true });
+});
+
 // The node writes agent-api.json from its one list of primitives. Every primitive's SDK methods must exist and reach its
 // route: a primitive added to the node fails this until the SDK has it, and says how to call it here.
 test("every primitive the node has is reachable from the SDK", async () => {
@@ -518,8 +527,6 @@ test("every primitive the node has is reachable from the SDK", async () => {
     cards: () => node.cards(),
     call: () => node.call("hn-search", { q: "x" }),
     whoami: () => node.whoami(),
-    candidates: () => node.candidates(),
-    verify: () => node.verify("0x01", "0x02", 1),
     report: () => node.report({ kind: "wrong_data", summary: "x", expected: "x", got: "y" }),
     judge: () => node.judge({ routeId: "hn-search", verdict: "right" }),
   };

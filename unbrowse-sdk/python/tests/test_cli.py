@@ -26,8 +26,9 @@ class Cli(unittest.TestCase):
     def test_start_and_the_nodes_commands_go_to_the_node_the_rest_to_unb(self):
         self.assertEqual(route(["start"]), ("unbrowse-node", []))
         self.assertEqual(route(["vault", "list"]), ("unbrowse-node", ["vault", "list"]))
-        # Bounties are the owner's, signed by the node's key: `unbrowse bounty post "index facebook" 2000`.
+        # Bounties and route coins are the owner's, signed by the node's key: `unbrowse bounty post shop.example 2000`.
         self.assertEqual(route(["bounty", "show", "7"]), ("unbrowse-node", ["bounty", "show", "7"]))
+        self.assertEqual(route(["coin", "stake", "0xE", "60"]), ("unbrowse-node", ["coin", "stake", "0xE", "60"]))
         # Imports run on the node from a shell, with no window: passwords under vault, cookies under session, passkeys under passkey.
         self.assertEqual(route(["vault", "import", "export.csv"]), ("unbrowse-node", ["vault", "import", "export.csv"]))
         self.assertEqual(route(["session", "import", "github.com", "--from", "cookies.txt"]), ("unbrowse-node", ["session", "import", "github.com", "--from", "cookies.txt"]))

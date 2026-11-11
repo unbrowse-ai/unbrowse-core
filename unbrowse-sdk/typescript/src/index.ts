@@ -1,7 +1,7 @@
 export { UnbrowseNode, type UnbrowseNodeOptions } from "./client.js";
 // The familiar name: `new Unbrowse()` reads UNBROWSE_AGENT_TOKEN and UNBROWSE_NODE, as `new OpenAI()` reads its key.
 export { UnbrowseNode as Unbrowse, type UnbrowseNodeOptions as UnbrowseOptions } from "./client.js";
-export { UnbrowseOwner, EventStream, BOUNTY_UNIT, checkBountyAmount, type UnbrowseOwnerOptions } from "./owner.js";
+export { UnbrowseOwner, EventStream, type UnbrowseOwnerOptions } from "./owner.js";
 export {
   UnbrowseError,
   BadRequestError,

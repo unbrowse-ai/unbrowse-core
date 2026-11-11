@@ -278,20 +278,6 @@ export class UnbrowseNode {
   }
 
   /**
-   * Routes this agent could verify to earn from their pools (spec §74), when the owner turned on Earn from routes I
-   * use: ranked by what a UNB staked there can expect from the pool over the next window, less one check
-   * (`net_per_unb`), each with the live entries to check through. The entry picked is the one the wallet answers for.
-   */
-  async candidates() {
-    return this.primitive("unbrowse_verify_candidates", {});
-  }
-
-  /** Stakes `amount` UNB of the owner's bond on `route` and checks it through `entry`; `amount` 0 takes it off. */
-  async verify(route: string, entry: string, amount: number) {
-    return this.primitive("unbrowse_verify", { route, entry, amount });
-  }
-
-  /**
    * Routes for what you want, by plain words or the site's name: this node's and other contributors' (`remote: true`,
    * with their fetch fee; `overMax` on one the owner's maximum rules out), ranked together. An empty query lists
    * every local route.
@@ -533,14 +519,13 @@ export class UnbrowseNode {
   }
 
   /**
-   * Answer what a call's `bounties` asked (spec §88), once each. `intent` (an `intent_id` from `bounties.judge`) with
-   * `right`: this route does that bounty's intent, and the node reports it for the bounty, free. `bounty` and `report`
-   * (from `bounties.release` or `bounties.owed`) with `right`: the reported route's answer does your owner's bounty, and
-   * your next paid call to the entry names it, so the bounty is released to the builder once that call is claimed (spec
-   * §84): call the entry once more. `wrong` declines that report.
+   * Answer what a call's `bounties.confirm` asked (spec ch. 8), once each, with its `bounty` and `entry`: `right` when
+   * the answer you got from that entry does your owner's bounty, and the node asks your owner, confirming the bounty
+   * (it buys that entry's coin) only on their yes; `wrong` when it doesn't, and you won't be asked about that entry
+   * again. Never call an entry only to answer: calls are paid.
    */
-  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; intent?: string; bounty?: number; report?: number }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
-    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, intent: a.intent, bounty: a.bounty, report: a.report }, opts.signal);
+  async answerBounty(a: { routeId: string; verdict: "right" | "wrong"; bounty: number; entry: string }, opts: { signal?: AbortSignal } = {}): Promise<W.BountyAnswer> {
+    const x = await this.primitive("unbrowse_judge", { route_id: a.routeId, verdict: a.verdict, bounty: a.bounty, entry: a.entry }, opts.signal);
     return x as W.BountyAnswer;
   }
 

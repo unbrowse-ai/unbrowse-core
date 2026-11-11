@@ -17,17 +17,6 @@ from .client import DEFAULT_NODE, _send, error_for
 # A call the owner runs may heal by walking the site again: it can take minutes.
 DEFAULT_TIMEOUT = float(wire.CALL_WAIT_SECS)
 
-# ``bounty.minimum``: a bounty stake is a whole number of this many UNB (spec §80, ``Bounties.UNIT``).
-BOUNTY_UNIT = wire.BOUNTY_UNIT
-
-
-def check_bounty_amount(amount: float) -> None:
-    """Raise ``BadRequestError`` unless ``amount`` is a whole, positive number of ``BOUNTY_UNIT`` UNB (1,000, 2,000, …):
-    the stake the bounties take. ``bounty_post`` checks it before anything is sent."""
-    ok = isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount == amount and amount not in (float("inf"), float("-inf"))
-    if not ok or amount <= 0 or float(amount) != int(amount) or int(amount) % BOUNTY_UNIT != 0:
-        raise error_for(f"a bounty stake is a whole number of 1,000 UNB (1,000, 2,000, 3,000, …); {amount} isn't one", 0, "bad_request")
-
 
 class UnbrowseOwner(OwnerCommands):
     """The node as its owner sees it: routes, agent keys, the vault, settings (the per-fetch maximum agents spend up to
@@ -86,24 +75,6 @@ class UnbrowseOwner(OwnerCommands):
         settings: Dict[str, Any] = dict(self.settings())
         settings["max_fetch_usdc"] = usdc
         return self.save_settings(settings)  # type: ignore[arg-type]
-
-    def set_auto_stake(self, unb: Optional[float]) -> wire.Settings:
-        """Earn from routes I use (spec §74, §76.1 item 3): ``unb`` is the budget, the most UNB of the bond the node stakes
-        on the routes its agents pay for, or pick to verify; 0 turns it off. It starts at 0 and has no default: on with no
-        budget is refused, naming the budget, because the node never picks one. The stake is backing: a fraud proof on an
-        entry the agents checked through can take it and mark the wallet (``backing()`` lists what it backs, and says so)."""
-        self.earn_from_use(unb != 0, None if unb == 0 else unb)
-        return self.settings()
-
-    def bounty_post(self, intent: str, amount: float) -> wire.BountyDone:
-        """Stake ``amount`` UNB from the wallet on ``intent``, a route that doesn't exist yet ("index facebook"): a whole
-        number of 1,000 UNB, no fee, no deadline. Only you release it, by a named call: ``bounty_verify(id, report)``
-        makes your next passed paid call to that report's route name the stake and the report, and the stake is released
-        when that call is claimed (spec §84); a declined report never releases. Answer each report within 30 epochs (a
-        named call, or ``bounty_decline``, which declines the report named, or every live report in one batch), or anyone
-        may burn it. An amount that isn't whole thousands is refused here, before anything reaches the node."""
-        check_bounty_amount(amount)
-        return super().bounty_post(intent, amount)
 
     def frame(self, walk: str = "") -> bytes:
         """The latest picture of a walk as JPEG bytes; the newest walk's when ``walk`` is left out."""
