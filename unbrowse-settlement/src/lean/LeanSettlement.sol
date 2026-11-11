@@ -160,7 +160,7 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
         address contributor;
         bool live;
         uint32 tenure;
-        bool used; // a claim has paid a use of it: its credit's window is open (`Listings.creditPaid`)
+        bool used; // its paid use has opened its credit's window (`Listings.creditPaid`)
         bytes32 domainHash;
         bytes32 route;
     }
@@ -1425,11 +1425,9 @@ contract LeanSettlement is EIP712, ReentrancyGuard {
                 used = amount; // a counting line (R4.33): the route's paid use grows by it (R6.38)
             }
         }
-        // Its first use by another identity, however it is claimed, opens its credit's window (R2.18).
-        if (counts && !e.used && v.payer != contributor) {
-            e.used = true;
-            listings.creditPaid(line.entryId);
-        }
+        // Its use paid by other identities, however it is claimed, opens its credit's window once it adds up to the
+        // amount `Listings` sets, not the contributor's own fee (R2.18).
+        if (counts && !e.used && v.payer != contributor) e.used = listings.creditPaid(line.entryId, amount);
         uint256 pooled = stakes.line(route, pool, contributor, checker, line.entryId, used);
         if (toContributor > pooled) _earn(contributor, route, toContributor - pooled, o);
         // The burn takes the remainder: the 5% burn share, the holders' share no one served, and the rounding dust,
