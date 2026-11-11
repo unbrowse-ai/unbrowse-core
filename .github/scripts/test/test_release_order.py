@@ -64,6 +64,37 @@ class ReleaseOrder(unittest.TestCase):
         env = next(s["env"] for s in self.jobs["npm"]["steps"] if "verify-files" in s.get("run", ""))
         self.assertEqual(env["UPDATES"], "${{ needs.pack-updates.outputs.updates }}")
 
+    def test_the_python_build_tools_install_only_from_hashes(self):
+        # The wheels and sdist are built by `build` and the project's backend: installed from pinned hashes, with no
+        # dependency resolved at install time and no isolated environment fetching a backend of its own.
+        import re
+
+        root = RELEASE.parents[2]
+        pack = (root / ".github/scripts/pack-sdks.sh").read_text()
+        installs = re.findall(r"(?m)^.*\bpip3?\s+install\b.*$", pack)
+        self.assertEqual(len(installs), 1, installs)
+        self.assertIn("--require-hashes", installs[0])
+        self.assertIn("--no-deps", installs[0])
+        self.assertIn(".github/scripts/requirements-release.txt", installs[0])
+        builds = re.findall(r"python3 -m build\b.*", pack)
+        self.assertTrue(builds and all("--no-isolation" in b for b in builds), builds)
+
+        pinned = {}
+        for entry in re.split(r"\n(?=\S)", (root / ".github/scripts/requirements-release.txt").read_text().strip()):
+            if not entry.strip():
+                continue
+            name = re.match(r"([A-Za-z0-9_.-]+)==\S+", entry)
+            self.assertIsNotNone(name, f"not pinned to one version: {entry}")
+            self.assertRegex(entry, r"--hash=sha256:[0-9a-f]{64}", entry)
+            pinned[name.group(1).lower().replace("_", "-")] = entry
+        build_system = (root / "unbrowse-sdk/python/pyproject.toml").read_text().split("[build-system]", 1)[1].split("\n[", 1)[0]
+        backend = re.findall(r'"([^"]+)"', re.search(r"(?m)^requires\s*=\s*\[(.*?)\]", build_system, re.S).group(1))
+        self.assertTrue(backend)
+        for requirement in [*backend, "build"]:
+            self.assertIn(re.match(r"[A-Za-z0-9_.-]+", requirement).group(0).lower(), pinned)
+        for step in self.jobs["sdks"]["steps"]:
+            self.assertNotRegex(str(step.get("run", "")), r"\bpip3?\s+install\b", "the sdks job installs Python tools only through pack-sdks.sh")
+
 
 if __name__ == "__main__":
     unittest.main()
