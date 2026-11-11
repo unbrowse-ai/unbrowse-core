@@ -379,67 +379,11 @@ fn keep_filled(filled: &mut Vec<(String, String, String, String)>) {
     });
 }
 
-/// The ways a page may say back a value the node typed: as itself; as an address carries it (percent-encoded, or
-/// form-encoded with `+` for a space), which is how a form sent by GET or a fragment shows it in `get url`; as markup
-/// or a JSON string escapes it (`innerHTML`, an attribute, a script's answer); and as base64, whole or inside a longer
-/// encoding at any of the three places it can start. These cover the ways a page or a script says a value back as
-/// text: they are a second line, behind the rule that no script runs where a secret may sit
-/// ([`no_script_near_a_login`]), since a script can always say it some other way.
+/// The ways a page may say back a value the node typed (`trace::written_forms`, the one list of how a value may be
+/// written): a second line, behind the rule that no script runs where a secret may sit ([`no_script_near_a_login`]),
+/// since a script can always say it some other way.
 pub(crate) fn said_forms(value: &str) -> Vec<String> {
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-    use base64::Engine;
-    let mut forms = vec![value.to_string()];
-    let mut add = |f: String| {
-        if !f.is_empty() && !forms.contains(&f) {
-            forms.push(f);
-        }
-    };
-    add(percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string());
-    add(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>());
-    if let Ok(json) = serde_json::to_string(value) {
-        add(json[1..json.len() - 1].to_string());
-    }
-    // Markup: what a text node's serialisation escapes, what an attribute's does, and every quote said by name or
-    // number, as servers and libraries write them.
-    let escaped = |quote: &str, apos: &str, all: bool| {
-        value.chars().fold(String::new(), |mut out, c| {
-            match c {
-                '&' => out.push_str("&amp;"),
-                '<' if all => out.push_str("&lt;"),
-                '>' if all => out.push_str("&gt;"),
-                '"' if !quote.is_empty() => out.push_str(quote),
-                '\'' if !apos.is_empty() => out.push_str(apos),
-                '\u{a0}' => out.push_str("&nbsp;"),
-                c => out.push(c),
-            }
-            out
-        })
-    };
-    add(escaped("", "", true));
-    add(escaped("&quot;", "", false));
-    for (quote, apos) in [("&quot;", "&#39;"), ("&quot;", "&#x27;"), ("&#34;", "&#39;"), ("&quot;", "&apos;"), ("&#x22;", "&#x27;")] {
-        add(escaped(quote, apos, true));
-    }
-    // Base64, standard and for addresses, whole (with its padding or without) ...
-    let bytes = value.as_bytes();
-    for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
-        add(engine.encode(bytes));
-    }
-    // ... and the part of it a longer encoding always holds, wherever the value starts in it: at an offset of k bytes
-    // into a group of three, the first characters mix in what came before and the last what comes after.
-    for k in 0..3usize {
-        let mut shifted = vec![0u8; k];
-        shifted.extend_from_slice(bytes);
-        let head = (k * 8).div_ceil(6);
-        let tail = usize::from(shifted.len() % 3 != 0);
-        for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
-            let all = engine.encode(&shifted);
-            if let Some(core) = all.get(head..all.len().saturating_sub(tail)).filter(|c| c.len() >= 4) {
-                add(core.to_string());
-            }
-        }
-    }
-    forms
+    unbrowse_learn::trace::written_forms(value).into_iter().map(|(f, _)| f).collect()
 }
 
 /// The vault's passwords for each site, (site, password, login name), read once a site is browsed and before anything
@@ -2221,18 +2165,23 @@ fn send(site: &str, cmd: serde_json::Value) -> Result<serde_json::Value, String>
 /// One request to a site's browser over its socket now, waiting up to `wait` for its answer: for the node's own
 /// housekeeping (a secret to forget, the browser's tabs and DevTools address), which never waits its turn behind
 /// the agents' commands. A browser busy with one answers these without waiting for it. Never launches a browser.
-fn send_now(site: &str, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
+fn send_now(site: &str, cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
+    send_at(&door(site), cmd, wait)
+}
+
+/// [`send_now`] to the browser answering at the door file `door`.
+fn send_at(door: &Path, mut cmd: serde_json::Value, wait: std::time::Duration) -> Result<serde_json::Value, String> {
     use std::io::{BufRead, BufReader, Write};
     cmd["noLaunch"] = serde_json::json!(true);
     let not_running = || "open the login page first: the site's browser isn't running".to_string();
     #[cfg(unix)]
-    let mut stream = std::os::unix::net::UnixStream::connect(door(site)).map_err(|_| not_running())?;
+    let mut stream = std::os::unix::net::UnixStream::connect(door).map_err(|_| not_running())?;
     #[cfg(windows)]
     let mut stream = {
-        let port: u16 = std::fs::read_to_string(door(site)).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
+        let port: u16 = std::fs::read_to_string(door).ok().and_then(|p| p.trim().parse().ok()).ok_or_else(not_running)?;
         // A loopback port is anyone's on the machine: the browser's daemon takes a command only with the key it wrote,
         // owner-only, beside its port file.
-        let key = std::fs::read_to_string(door(site).with_extension("key")).map_err(|_| not_running())?;
+        let key = std::fs::read_to_string(door.with_extension("key")).map_err(|_| not_running())?;
         cmd["doorKey"] = serde_json::json!(key.trim());
         std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|_| not_running())?
     };
@@ -2628,6 +2577,64 @@ pub fn cookies_answer(site: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Every cookie value the cookie store of each of the node's running site browsers holds, HttpOnly or not, whatever
+/// its domain: what the node holds as the sites' sessions, read now (`session_held`). The browser's own store is asked
+/// (`Storage.getCookies` at its DevTools address), not a page, which holds only what it can send. The browsers are
+/// asked at once, and all of them within [`ASK_WAIT`]: one that answers at its door but whose cookies aren't read by
+/// then fails the whole, since its session can't be hidden.
+pub(crate) fn session_cookies() -> Result<Vec<String>, String> {
+    let Ok(dir) = std::fs::read_dir(sockets()) else { return Ok(Vec::new()) };
+    let doors: Vec<PathBuf> = dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some(if cfg!(windows) { "port" } else { "sock" }) && answers(p))
+        .collect();
+    if doors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unread = |e: String| format!("the node couldn't read what a running browser holds as a site's session ({e}), so it can't keep it out of this answer");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let asked = doors.len();
+    for door in doors {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let read = send_at(&door, serde_json::json!({ "id": format!("cdp-{}", store::now()), "action": "cdp_url" }), ASK_WAIT).and_then(|data| {
+                let ws = data.get("cdpUrl").and_then(|u| u.as_str()).filter(|u| u.starts_with("ws")).ok_or_else(|| "no DevTools address".to_string())?.to_string();
+                cookie_values_at(&ws)
+            });
+            let _ = tx.send(read);
+        });
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    for _ in 0..asked {
+        let left = ASK_WAIT.saturating_sub(started.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(Ok(values)) => out.extend(values),
+            Ok(Err(e)) => return Err(unread(e)),
+            Err(_) => return Err(unread(format!("it didn't answer within {} s", ASK_WAIT.as_secs()))),
+        }
+    }
+    Ok(out)
+}
+
+/// The value of every cookie the browser at the DevTools address `ws` holds (`Storage.getCookies`), asked on a thread
+/// of its own so a caller inside the node's runtime can wait for it.
+pub(crate) fn cookie_values_at(ws: &str) -> Result<Vec<String>, String> {
+    let ws = ws.to_string();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            let cdp = agent_browser_core::cdp::client::CdpClient::connect(&ws).await.map_err(|e| e.to_string())?;
+            let said = tokio::time::timeout(ASK_WAIT, cdp.send_command("Storage.getCookies", None, None)).await.map_err(|_| "it didn't answer".to_string())??;
+            Ok(said["cookies"].as_array().into_iter().flatten().filter_map(|c| c["value"].as_str().map(String::from)).collect())
+        })
+    })
+    .join()
+    .map_err(|_| "the read stopped".to_string())?
+}
+
 /// The DevTools address of the node's browser for a site, when one is running: a walk or a heal on that site
 /// works in it, since the site's profile can only be open in one browser at a time.
 ///
@@ -2946,6 +2953,30 @@ mod tests {
         assert_eq!(last_site("1:went"), None);
         assert!(!typed_on(site));
         assert!(!profile_file(&sockets(), site).exists(), "the next browser is launched afresh");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The running browsers are asked for their cookies at once, within one bound: two that answer at their door and then
+    /// say nothing fail the read once [`ASK_WAIT`] has passed, not one wait after the other, and fail it closed.
+    #[cfg(unix)]
+    #[test]
+    fn running_browsers_are_asked_at_once_and_a_silent_one_fails_closed() {
+        let home = short_home("silent");
+        std::fs::create_dir_all(sockets()).unwrap();
+        for site in ["a.example", "b.example"] {
+            let l = std::os::unix::net::UnixListener::bind(door(site)).unwrap();
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for s in l.incoming().flatten() {
+                    held.push(s);
+                }
+            });
+        }
+        let started = std::time::Instant::now();
+        let read = session_cookies();
+        let took = started.elapsed();
+        assert!(read.unwrap_err().contains("can't keep it out of this answer"));
+        assert!(took < ASK_WAIT + ASK_WAIT / 2, "asked at once: {took:?}");
         let _ = std::fs::remove_dir_all(home);
     }
 

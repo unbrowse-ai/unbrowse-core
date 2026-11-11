@@ -3713,6 +3713,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "title" => handle_title(state).await,
         "content" => handle_content(state).await,
         "evaluate" => handle_evaluate(cmd, state).await,
+        // Unbrowse fork: the tests' own way to set up and read a page in its own world. Never in a build: a caller's
+        // script runs only in its isolated world (`agent_world`).
+        #[cfg(test)]
+        "page_evaluate" => handle_page_evaluate(cmd, state).await,
         "close" => handle_close(state).await,
         "snapshot" => handle_snapshot(cmd, state).await,
         "screenshot" => handle_screenshot(cmd, state).await,
@@ -6555,16 +6559,10 @@ async fn handle_content(state: &DaemonState) -> Result<Value, String> {
 }
 
 async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
-    if let Some(ref wb) = state.webdriver_backend {
-        if state.browser.is_none() {
-            let script = cmd
-                .get("script")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'script' parameter")?;
-            let result = wb.evaluate(script).await?;
-            let url = wb.get_url().await.unwrap_or_default();
-            return Ok(json!({ "result": result, "origin": url }));
-        }
+    // Unbrowse fork: a caller's script runs only in its own isolated world (`agent_world`), where the site's session
+    // reads as `{session}`. A WebDriver backend has no such world, so it runs no caller's script at all.
+    if state.webdriver_backend.is_some() && state.browser.is_none() {
+        return Err("this browser can't run a script apart from the site's session, so it runs none".to_string());
     }
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let script = cmd
@@ -6579,7 +6577,18 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
         .and_then(Value::as_u64)
         .map(|ms| std::time::Duration::from_millis(ms.clamp(1, EVAL_TIMEOUT_MOST_MS)))
         .unwrap_or(super::cdp::client::COMMAND_TIMEOUT);
-    let result = mgr.evaluate_within(script, within).await.map_err(|e| eval_timed_out(&e, within))?;
+    let session = mgr.active_session_id()?.to_string();
+    let result = super::agent_world::evaluate(&mgr.client, &session, script, within).await.map_err(|e| eval_timed_out(&e, within))?;
+    let url = mgr.get_url().await.unwrap_or_default();
+    Ok(json!({ "result": result, "origin": url }))
+}
+
+/// Unbrowse fork: a script in the page's own world, for the tests' own setup and checks only.
+#[cfg(test)]
+async fn handle_page_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
+    let script = cmd.get("script").and_then(|v| v.as_str()).ok_or("Missing 'script' parameter")?;
+    let result = mgr.evaluate(script, None).await?;
     let url = mgr.get_url().await.unwrap_or_default();
     Ok(json!({ "result": result, "origin": url }))
 }
@@ -7591,18 +7600,15 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     }
 
     if let Some(fn_str) = cmd.get("function").and_then(|v| v.as_str()) {
-        let source = serde_json::to_string(fn_str).unwrap_or_default();
-        wait_in_active_frame(
-            &mgr.client,
-            &session_id,
-            state.active_frame_id.as_deref(),
-            &state.iframe_sessions,
-            &format!("!!({fn_str})"),
-            // A same-process frame has no session to evaluate in: its own window's `eval` is how to run there.
-            &format!("!!doc.defaultView.eval({source})"),
-            timeout_ms,
-        )
-        .await?;
+        // Unbrowse fork: the caller's function runs where its scripts do, in the frame's own isolated world
+        // (`agent_world`): a frame of its own process in its own session, a same-process frame by its id.
+        match state.active_frame_id.as_deref() {
+            Some(frame_id) => match state.iframe_sessions.get(frame_id) {
+                Some(frame_session) => super::agent_world::wait_for(&mgr.client, frame_session, None, fn_str, timeout_ms).await?,
+                None => super::agent_world::wait_for(&mgr.client, &session_id, Some(frame_id), fn_str, timeout_ms).await?,
+            },
+            None => super::agent_world::wait_for(&mgr.client, &session_id, None, fn_str, timeout_ms).await?,
+        }
         return Ok(json!({ "waited": "function" }));
     }
 
@@ -11071,22 +11077,10 @@ async fn handle_waitforfunction(cmd: &Value, state: &DaemonState) -> Result<Valu
         .ok_or("Missing 'expression' parameter")?;
     let timeout_ms = state.timeout_ms(cmd);
 
-    wait_for_function(&mgr.client, &session_id, expression, timeout_ms).await?;
-
-    let result: super::cdp::types::EvaluateResult = mgr
-        .client
-        .send_command_typed(
-            "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: format!("({})", expression),
-                return_by_value: Some(true),
-                await_promise: Some(true),
-            },
-            Some(&session_id),
-        )
-        .await?;
-
-    Ok(json!({ "result": result.result.value.unwrap_or(Value::Null) }))
+    // Unbrowse fork: a caller's expression runs in its own isolated world (`agent_world`), as `evaluate` does.
+    super::agent_world::wait_for(&mgr.client, &session_id, None, expression, timeout_ms).await?;
+    let result = super::agent_world::evaluate(&mgr.client, &session_id, &format!("({})", expression), super::cdp::client::COMMAND_TIMEOUT).await?;
+    Ok(json!({ "result": result }))
 }
 
 // ---------------------------------------------------------------------------
@@ -12037,20 +12031,17 @@ async fn handle_evalhandle(cmd: &Value, state: &DaemonState) -> Result<Value, St
         .and_then(|v| v.as_str())
         .ok_or("Missing 'script' parameter")?;
 
-    let result: super::cdp::types::EvaluateResult = mgr
+    // Unbrowse fork: a caller's script runs in its own isolated world (`agent_world`), as `evaluate` does.
+    let context = super::agent_world::context(&mgr.client, &session_id, None).await?;
+    let result = mgr
         .client
-        .send_command_typed(
+        .send_command(
             "Runtime.evaluate",
-            &super::cdp::types::EvaluateParams {
-                expression: script.to_string(),
-                return_by_value: Some(false),
-                await_promise: Some(true),
-            },
+            Some(json!({ "expression": script, "contextId": context, "returnByValue": false, "awaitPromise": true })),
             Some(&session_id),
         )
         .await?;
-
-    let handle = result.result.object_id.unwrap_or_default();
+    let handle = result["result"]["objectId"].as_str().unwrap_or_default().to_string();
     Ok(json!({ "handle": handle }))
 }
 

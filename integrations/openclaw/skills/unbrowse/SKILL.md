@@ -33,7 +33,9 @@ node made on its first run; the owner makes another with `unbrowse agent new <na
    `learned`. From then on, `unbrowse_do` with the same goal calls it. Your MCP session has its own tab in each
    site's browser, so other agents on the same site never move your page; pass `session` to keep two pages of your
    own apart. A popup or sign-in window your page opens is yours: your next command acts in it. A tab unused for
-   30 minutes closes. A script (`eval`) has 30 s; `["eval", "--timeout", "120000", "<js>"]` gives it longer.
+   30 minutes closes. A script (`eval`) has 30 s; `["eval", "--timeout", "120000", "<js>"]` gives it longer. It runs
+   apart from the page's own script: it reads and changes the page's DOM, not the page's JavaScript variables, and the
+   site's cookies and storage read as `{session}` (writing them, IndexedDB, workers and new windows are refused).
 3. **Get only the fields you need.** `result.data` holds the fields your goal names and each record's name, not the
    site's whole answer. `result.fields.more` lists every other field by its path (`items[].rating`, with its kind and
    a value). Pass the paths you want as `fields` on your next `unbrowse_do` or `unbrowse_call`, or `["*"]` for the

@@ -64,6 +64,53 @@ pub struct Origin {
     pub wrap: Option<(String, String)>,
 }
 
+/// What a walk held as its session, read by the learner's own rules: each cookie its browser sent or was set, and
+/// each value a request of the walk sent, in any position (an address, a header, a cookie, a body), that an earlier
+/// answer of the walk delivered ([`find_origin_on`], the reading that makes a field `Derived`): something the site gave
+/// the session to hold and hand back, a login answer's token sent on as a bearer or in a body. A value found inside a
+/// longer one (`Bearer <token>`) gives the token as well. What the walk typed is the caller's, never the site's.
+/// Assets are passed over: a stylesheet's request sends nothing the session holds.
+pub fn session_values(trace: &Trace) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut put = |v: &str| {
+        let v = v.trim();
+        if !v.is_empty() && !out.iter().any(|o| o == v) {
+            out.push(v.to_string());
+        }
+    };
+    for (i, ex) in trace.exchanges.iter().enumerate() {
+        for (_, v) in ex.cookies() {
+            put(&v);
+        }
+        for (k, v) in &ex.response_headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                for line in v.lines() {
+                    if let Some((_, v)) = line.split(';').next().and_then(|p| p.split_once('=')) {
+                        put(v);
+                    }
+                }
+            }
+        }
+        if ex.is_asset() {
+            continue;
+        }
+        for slot in crate::slots::slots(ex) {
+            if matches!(slot.loc, crate::slots::Loc::Cookie(_)) || trace.inputs.iter().any(|t| t.value == slot.value) {
+                continue;
+            }
+            if let Some(origin) = find_origin_on(trace, i, &slot.value, None) {
+                put(&slot.value);
+                if let Some((head, tail)) = &origin.wrap {
+                    if let Some(inner) = slot.value.strip_prefix(head.as_str()).and_then(|v| v.strip_suffix(tail.as_str())) {
+                        put(inner);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Finds the response before exchange `before` that holds `value`, either exactly or
 /// wrapped in surrounding text (`Bearer g_123` from a response holding `g_123`).
 ///
@@ -356,6 +403,43 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exchange(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, answer: &str) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: method.into(),
+            url: url.parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: body.map(String::from),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(answer.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    /// A value an answer of the walk delivered that a later request sent back, in any position, is the session's: a
+    /// login answer's access token sent on as a bearer, its refresh token sent in a body, a cursor-like handle sent in
+    /// an address. A value nobody sent back is only what the page said, and what the walk typed is the caller's.
+    #[test]
+    fn a_value_the_site_handed_over_and_the_walk_sent_back_is_the_sessions() {
+        let (access, refresh, handle) = ("acc3ssTokenQ7w9e2r4t6y8", "r3freshTokenZ1x3c5v7b9", "h4ndle9921kq");
+        let trace = Trace {
+            exchanges: vec![
+                exchange("POST", "https://shop.example/login", &[], Some(r#"{"user":"me@example.com"}"#), &format!(r#"{{"access_token":"{access}","refresh_token":"{refresh}","handle":"{handle}","shown":"onlyShownNeverSent42"}}"#)),
+                exchange("GET", &format!("https://shop.example/api/me?h={handle}"), &[("Authorization", &format!("Bearer {access}"))], None, "{}"),
+                exchange("POST", "https://shop.example/api/renew", &[("Content-Type", "application/json")], Some(&format!(r#"{{"refresh":"{refresh}"}}"#)), "{}"),
+            ],
+            inputs: vec![crate::trace::Input { name: "user".into(), value: "me@example.com".into(), secret: false }],
+        };
+        let held = session_values(&trace);
+        for v in [access, refresh, handle] {
+            assert!(held.iter().any(|h| h == v), "{v}: {held:?}");
+        }
+        assert!(!held.iter().any(|h| h.contains("onlyShownNeverSent42")), "an answer's value nothing sent back: {held:?}");
+        assert!(!held.iter().any(|h| h.contains("me@example.com")), "what the walk typed: {held:?}");
+    }
     use crate::trace::Exchange;
 
     /// A page's GraphQL cache keys each query by the arguments it was asked with, an id made for the ask among them: the

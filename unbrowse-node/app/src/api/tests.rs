@@ -302,13 +302,9 @@ fn what_the_owners_session_gave_is_never_said_to_an_agent() {
     assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
 }
 
-/// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
-/// fixed part of an address the call still sends may hold it, and the error that names the address says `{q}` there.
-/// What the agent sent itself it hears back as it was.
-#[test]
-fn an_agents_call_never_hears_the_owners_value_back() {
-    let home = store::scratch_home("owners-own-call");
-    let h = home.clone();
+/// A node for an agent's calls in a scratch home: its runtime, the node and the agent's key.
+fn agent_node(home: &std::path::Path) -> (tokio::runtime::Runtime, Arc<Node>, Agent) {
+    let h = home.to_path_buf();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
@@ -324,21 +320,341 @@ fn an_agents_call_never_hears_the_owners_value_back() {
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
     });
-    let private = "case-4471-private";
-    // The site says back what its address holds, as a page reading a case does.
-    let port = crate::run::test_site(vec![("/cases/case-4471-private", 200, "application/json", json!({ "case": private, "title": "a case" }).to_string())]);
-    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
-    let mut r = route("owners-call", "127.0.0.1", "Read a case", &["q"]);
+    (rt, node, agent)
+}
+
+/// A site on 127.0.0.1 that answers every request with `body` and keeps each request's address. Its port and what it
+/// heard.
+fn hearing_site(body: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Write};
+    let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = site.local_addr().unwrap().port();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = heard.clone();
+    std::thread::spawn(move || {
+        for stream in site.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            kept.lock().unwrap().push(first.split_whitespace().nth(1).unwrap_or_default().to_string());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, heard)
+}
+
+/// A route the owner's own browsing taught, its `q` the owner's `private`, on the site at `port`, with `steps`.
+fn owners_route(id: &str, port: u16, private: &str, steps: Value) -> store::Route {
+    let mut r = route(id, "127.0.0.1", "Read a case", &["q"]);
     r.inputs[0].default = Some(private.into());
     r.given = vec!["q".into()];
     r.session_gave = true;
-    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
-        step_of("GET", &format!("http://127.0.0.1:{port}/cases/{private}?q={{q}}"), json!([
-            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
-            { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private },
-        ])),
-    ] })).unwrap();
+    r.root = format!("http://127.0.0.1:{port}/cases?q={private}");
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": steps })).unwrap();
     store::save_route(&r).unwrap();
+    r
+}
+
+/// A primitive that answers with what `args` says a page, a script or a walk gave back (`answer`), or fails with it
+/// (`fail`): every primitive's answer crosses `run_primitive`, so this stands for any of them.
+fn saying_primitive() -> &'static Primitive {
+    Box::leak(Box::new(Primitive {
+        tool: "unbrowse_test_says",
+        method: "POST",
+        path: "/v1/test/says",
+        renamed: &[],
+        description: "",
+        schema: || json!({ "type": "object" }),
+        returns: || json!({}),
+        sdk: &[],
+        cli: "",
+        run: |_, _, args| {
+            Box::pin(async move {
+                match args.get("fail").and_then(Value::as_str) {
+                    Some(e) => Err((StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+                    None => Ok(args["answer"].clone()),
+                }
+            })
+        },
+    }))
+}
+
+/// What an agent hears from `run_primitive` when a page, a script or a walk gave back `answer` (or failed with it).
+fn heard_by_an_agent(rt: &tokio::runtime::Runtime, node: &Arc<Node>, agent: &Agent, answer: Value) -> String {
+    let args = match &answer {
+        Value::Object(m) if m.contains_key("fail") => answer.clone(),
+        _ => json!({ "answer": answer }),
+    };
+    match rt.block_on(run_primitive(saying_primitive(), node, agent, args, "unbrowse_test_says")) {
+        Ok(v) => v.to_string(),
+        Err((_, e)) => e,
+    }
+}
+
+/// What the node holds as the site's session in its jar (a cookie, a header token) never reaches an agent: not as a
+/// script's answer to `document.cookie`, not where a page prints it, not percent-encoded in an address or as base64,
+/// not in an error. What the agent reads is `{session}` there; the rest of the answer stands.
+#[test]
+fn an_eval_of_document_cookie_never_hands_an_agent_the_session() {
+    let home = store::scratch_home("session-eval");
+    let (rt, node, agent) = agent_node(&home);
+    let (sid, token) = ("Zq9xSessionCookie4471", "eyJhbGciOiJIUzI1NiJ9.c2Vzc2lvbg.sig42");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    store::write_json(&store::jar_path("shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), sid.to_string()), ("authorization".to_string(), format!("Bearer {token}"))])).unwrap();
+    store::write_json(&store::jar_path("api.shop.example"), &unbrowse_files::JAR, &std::collections::BTreeMap::from([("tok".to_string(), token.to_string())])).unwrap();
+    use base64::Engine;
+    for (what, answer) in [
+        ("eval document.cookie", json!(format!("sid={sid}; theme=dark"))),
+        ("a page that prints it", json!({ "text": format!("Signed in. Debug: session {sid}, token {token}") })),
+        ("an address", json!({ "url": format!("https://shop.example/r?s={}", percent_encoding::utf8_percent_encode(sid, percent_encoding::NON_ALPHANUMERIC)) })),
+        ("base64", json!(base64::engine::general_purpose::STANDARD.encode(format!("sid={sid}")))),
+        ("an error", json!({ "fail": format!("the page answered 401 for token {token}") })),
+    ] {
+        let heard = heard_by_an_agent(&rt, &node, &agent, answer);
+        assert!(!heard.contains(sid) && !heard.contains(token) && !heard.contains("Zq9x"), "{what}: {heard}");
+        assert!(heard.contains("{session}"), "{what}: {heard}");
+    }
+    assert!(heard_by_an_agent(&rt, &node, &agent, json!("theme=dark")).contains("theme=dark"), "what isn't the session stands");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A walk's capture holds the cookies the walk's browser sent: a page that reflects one into the address of a call it
+/// makes puts it in the list of calls the walk answers with (`unbrowse_walk`'s candidates), and that list says
+/// `{session}` there, even after the walk's browser has gone and its jar holds nothing.
+#[test]
+fn a_candidate_path_never_carries_the_session_to_an_agent() {
+    let home = store::scratch_home("session-walk");
+    let (rt, node, agent) = agent_node(&home);
+    let sid = "HttpOnlyWalkSession9931";
+    let ex = |url: &str, cookie: Option<&str>, set: Option<&str>| unbrowse_learn::trace::Exchange {
+        method: "GET".into(),
+        url: url.parse().unwrap(),
+        request_headers: cookie.map(|c| vec![("Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        request_body: None,
+        status: 200,
+        response_headers: set.map(|c| vec![("Set-Cookie".to_string(), c.to_string())]).unwrap_or_default(),
+        response_body: Some("{}".into()),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    };
+    let trace = unbrowse_learn::Trace {
+        exchanges: vec![ex("https://shop.example/", None, Some(&format!("sid={sid}; Path=/; HttpOnly"))), ex(&format!("https://shop.example/api/echo?s={sid}"), Some(&format!("sid={sid}; lang=en")), None)],
+        inputs: Vec::new(),
+    };
+    crate::session_held::note_trace(&trace);
+    let candidates = json!({ "walk": "w1", "candidates": [{ "index": 1, "method": "GET", "host": "shop.example", "path": format!("/api/echo?s={sid}") }] });
+    let heard = heard_by_an_agent(&rt, &node, &agent, candidates);
+    assert!(!heard.contains(sid) && heard.contains("/api/echo?s={session}"), "{heard}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The site's session never reaches an agent through the node's browser, at two layers. An agent's script runs in a
+/// world of its own (`agent_world` in the browser): there `document.cookie` and the page's storage say every value as
+/// `{session}` before the script can change it, so a script that base64s, reverses or reads it through a frame it made
+/// gets the placeholder, and writes, IndexedDB, the caches, workers, a new window and every way to hand code to the
+/// page's own world are refused; the page's own code still sees its real cookie. And every answer is masked on its
+/// way out: a page the server reflects its cookies into, the HttpOnly one included, says `{session}` there. Driven
+/// against the node's real browser program and a signed-in site served from another machine (the node's browser never
+/// reaches this one): run `app/tests/fixtures/session_site.py <port>` there, then
+/// `UNBROWSE_LIVE_SITE=http://<that machine>:<port> UNBROWSE_BROWSER=<agent-browser> cargo test -p unbrowse-node-app
+/// a_signed_in_page_never_hands -- --ignored`.
+#[test]
+#[ignore = "drives the node's browser against a site on another machine: see the doc comment"]
+fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
+    use base64::Engine;
+    let site = std::env::var("UNBROWSE_LIVE_SITE").expect("UNBROWSE_LIVE_SITE: the session_site.py fixture's address");
+    // A short home: a browser's socket path has a length limit the temp folder's own path would pass.
+    let _ = store::scratch_home("session-browse-live");
+    let home = std::path::PathBuf::from(format!("/tmp/ub{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::use_home(&home);
+    let (rt, node, agent) = agent_node(&home);
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    // The browser's proxy reads the setting as the node tells it on start (process-wide: this test runs by hand).
+    unbrowse_learn::egress::allow_private(true);
+    let now = store::now();
+    let (sid, pref, kept) = (format!("HttpOnlyLiveSession{now}x"), format!("ScriptReadableSession{now}y"), format!("St0rageSessionToken{now}z"));
+    let browse = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap();
+    let say = |steps: &[&str]| {
+        let args = json!({ "do": steps, "session": "live" });
+        match rt.block_on(run_primitive(browse, &node, &agent, args, "unbrowse_browse")) {
+            Ok(v) => v["output"].as_str().map(String::from).unwrap_or_else(|| v.to_string()),
+            Err((_, e)) => e,
+        }
+    };
+    let opened = say(&["open", &format!("{site}/?sid={sid}&pref={pref}&kept={kept}")]);
+    assert!(!opened.contains("rror"), "{opened}");
+    let secret = |heard: &str| [&sid, &pref, &kept].iter().any(|v| heard.contains(v.as_str()));
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    // What the agent's own script reads: the placeholder, before it can change it.
+    for (probe, want) in [
+        ("document.title", "\"app sees its cookie\"".to_string()),
+        ("document.cookie", "\"pref={session}\"".to_string()),
+        ("btoa(document.cookie)", format!("{:?}", b64("pref={session}"))),
+        ("document.cookie.split('').reverse().join('')", "\"}noisses{=ferp\"".to_string()),
+        ("Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').get.call(document)", "\"pref={session}\"".to_string()),
+        ("new Function('return document.cookie')()", "\"pref={session}\"".to_string()),
+        ("(() => { const f = document.createElement('iframe'); document.body.appendChild(f); return [String(f.contentWindow && f.contentWindow.document.cookie), String(window[window.length - 1].document.cookie), btoa(window[window.length - 1].document.cookie)].join(' | '); })()", format!("\"pref={{session}} | pref={{session}} | {}\"", b64("pref={session}"))),
+        ("localStorage.getItem('authState')", "\"{session}\"".to_string()),
+        ("localStorage.authState.split('').reverse().join('')", "\"}noisses{\"".to_string()),
+        ("btoa(JSON.stringify(localStorage)) + ' ' + JSON.stringify(Object.entries(sessionStorage))", format!("\"{} [[\\\"tab\\\",\\\"{{session}}\\\"]]\"", b64("{\"authState\":\"{session}\"}"))),
+        ("typeof window.appState", "\"undefined\"".to_string()),
+        // Built-ins the agent's script replaces reach nothing of the world's own: it took them before any script ran.
+        ("(() => { String.prototype.split = function () { window.__s = String(this); return []; }; void document.cookie; return String(window.__s); })()", "\"undefined\"".to_string()),
+        ("(() => { Function.prototype.call = function () { window.__f = this; return ''; }; Reflect.apply = function (f) { window.__r = f; return ''; }; void document.cookie; return typeof window.__f + typeof window.__r; })()", "\"undefinedundefined\"".to_string()),
+    ] {
+        let heard = say(&["eval", probe]);
+        assert_eq!(heard, want, "{probe}");
+    }
+    // What it may not do: write the session, reach what can't be shown as a stand-in, or hand code to the page's world.
+    for probe in [
+        "localStorage.setItem('authState', 'x')",
+        "document.cookie = 'pref=x'",
+        "typeof indexedDB",
+        "typeof caches",
+        "new Worker('data:,')",
+        "window.open('about:blank')",
+        "navigator.serviceWorker",
+        "document.createElement('script')",
+        "document.createElementNS('http://www.w3.org/2000/svg', 'script')",
+        "document.body.setAttribute('onclick', 'document.title = btoa(document.cookie)')",
+        "document.createElement('a').href = 'javascript:document.title = btoa(document.cookie)'",
+        "document.body.innerHTML += '<img src=x onerror=\"document.title = btoa(document.cookie)\">'",
+        "document.body.insertAdjacentHTML('beforeend', '<img src=x onerror=1>')",
+        "document.write('<script>1</script>')",
+        "new DOMParser().parseFromString('<p>', 'text/html')",
+        "document.createRange().createContextualFragment('<img src=x onerror=1>')",
+        "(() => { const a = document.createAttribute('onclick'); a.value = 'document.title = 1'; return 'set'; })()",
+        "document.createElement('iframe').srcdoc = '<script>1</script>'",
+        "URL.createObjectURL(new Blob(['<script>document.title = btoa(document.cookie)</script>'], { type: 'text/html' }))",
+    ] {
+        let heard = say(&["eval", probe]);
+        // The caches and service workers are a secure context's only: on a plain address they aren't there at all.
+        let absent = matches!(probe, "typeof caches" | "navigator.serviceWorker") && (heard == "\"undefined\"" || heard == "null" || heard.is_empty());
+        assert!(heard.contains("isn't open to an agent's script") || absent, "{probe}: {heard}");
+    }
+    // A `javascript:` address given to the page's own location (unforgeable, so no world can wrap it) runs in the
+    // page's own world, where the real cookie is: what it writes into the page reaches the agent only through the
+    // answer's mask, which reads base64 among its forms (SECURITY.md, "What isn't defended").
+    let _ = say(&["eval", "location.href = 'javascript:void(document.title = btoa(document.cookie))'"]);
+    let after = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    assert!(!secret(&after) && !after.contains(&b64(&format!("pref={pref}"))), "after a javascript: address: {after}");
+    let _ = say(&["eval", "(() => { const m = document.createElement('meta'); m.setAttribute('http-equiv', 'refresh'); m.setAttribute('content', '0;url=javascript:document.title=1'); document.head.appendChild(m); return 1; })()"]);
+    eprintln!("after a refresh to a javascript: address: {}", say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 800))"]));
+    // Every answer is masked on its way out too: a page that says back the cookies it was sent, HttpOnly included.
+    let _ = say(&["open", &format!("{site}/me")]);
+    let page = say(&["get", "text", "#me"]);
+    assert!(page.contains("You sent") && !secret(&page) && page.contains("{session}"), "the reflected page: {page}");
+    let snapshot = say(&["snapshot"]);
+    assert!(!secret(&snapshot), "the snapshot: {snapshot}");
+    let _ = say(&["close"]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What the owner's session gave a page is found however the route keeps it, by the one reader of "carries"
+/// (`trace::carries_written`): base64 in a fixed body value is refused to an agent's call and isn't listed for sharing;
+/// and a value inside what the signing sandbox runs with (the route's kept page, its scripts, the answers it replays)
+/// refuses an agent's call too, naming which.
+#[test]
+fn an_owners_value_however_written_is_never_sent_for_an_agent_nor_shared() {
+    use base64::Engine;
+    let _home = store::scratch_home("owners-own-written");
+    let private = "case-4471-private";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(private);
+    let input = json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private });
+    let mut r = owners_route("in-body-b64", 1, private, json!([
+        step_of("POST", "https://shop.example/api/cases?q={q}", json!([input, { "loc": { "in": "json", "key": "/t" }, "class": "constant", "value": b64 }])),
+    ]));
+    r.graph.steps[0].body = Some(unbrowse_learn::Body::Json { template: json!({ "t": b64 }), types: Default::default() });
+    r.root = "https://shop.example/cases".into();
+    r.read_by = Some(store::ReadBy::current());
+    r.walk_without_fragment = true;
+    r.page_made = Some(Vec::new());
+    let refused = r.callable_by_an_agent().expect_err("base64 in a body constant");
+    assert!(refused.contains("still carries what they typed at step 1") && !refused.contains(private), "{refused}");
+    let shared = crate::recipe::compile_with(&r, false).expect_err("not listed");
+    assert!(shared.contains("still appears"), "{shared}");
+    // What the signing sandbox runs with.
+    let plain = || {
+        let mut r = owners_route("kept", 1, private, json!([step_of("GET", "https://shop.example/api/cases?q={q}", json!([input]))]));
+        r.root = "https://shop.example/cases".into();
+        r
+    };
+    assert!(plain().callable_by_an_agent().is_ok(), "nothing kept, nothing refused");
+    let mut script = plain();
+    script.graph.scripts = vec![unbrowse_learn::signing::Script { url: "https://shop.example/app.js".into(), body: format!("var last = \"{private}\";") }];
+    let mut api = plain();
+    api.graph.api = vec![unbrowse_learn::signing::Answer { url: "https://shop.example/api/me".into(), status: 200, mime: "application/json".into(), body: json!({ "recent": b64 }).to_string() }];
+    let mut page = plain();
+    page.graph.page_html = Some(format!("<p>Results for &quot;{private}&quot;</p>"));
+    for (kept, key) in [(script, "scripts"), (api, "api"), (page, "page_html")] {
+        let refused = kept.callable_by_an_agent().expect_err(key);
+        assert!(refused.contains(&format!("the route's kept {key}")) && !refused.contains(private), "{refused}");
+    }
+}
+
+/// A token the site handed the walk in an answer's body, and the walk sent back later in a body or an address, is the
+/// session's (`provenance::session_values`, the learner's own reading): it never reaches an agent, nor does a value the
+/// page kept in its storage beside a jar, marked as the session's or not. What the site only showed, and nothing sent
+/// back, is page content.
+#[test]
+fn a_token_the_site_handed_over_never_reaches_an_agent() {
+    let home = store::scratch_home("session-handed");
+    let (rt, node, agent) = agent_node(&home);
+    let (refresh, handle, kept) = ("r3freshTokenZ1x3c5v7b9Q", "h4ndle9921kq", "st0rageTok3n88291x");
+    let ex = |method: &str, url: &str, body: Option<String>, answer: String| unbrowse_learn::trace::Exchange {
+        method: method.into(),
+        url: url.parse().unwrap(),
+        request_headers: vec![("Content-Type".into(), "application/json".into())],
+        request_body: body,
+        status: 200,
+        response_headers: vec![("content-type".into(), "application/json".into())],
+        response_body: Some(answer),
+        response_mime: "application/json".into(),
+        resource_type: Some("XHR".into()),
+        main_frame: Some(true),
+    };
+    crate::session_held::note_trace(&unbrowse_learn::Trace {
+        exchanges: vec![
+            ex("POST", "https://shop.example/login", None, json!({ "refresh_token": refresh, "handle": handle, "shown": "onlyShownNeverSent42" }).to_string()),
+            ex("POST", &format!("https://shop.example/api/renew?h={handle}"), Some(json!({ "refresh": refresh }).to_string()), "{}".into()),
+        ],
+        inputs: Vec::new(),
+    });
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let storage = unbrowse_learn::sandbox::Storage { local: HashMap::from([("authState".to_string(), kept.to_string())]), session: HashMap::new() };
+    store::write_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), "shop.example"), &unbrowse_files::JAR, &storage).unwrap();
+    let heard = heard_by_an_agent(&rt, &node, &agent, json!({ "data": { "refresh": refresh, "next": format!("/api/renew?h={handle}"), "state": kept, "shown": "onlyShownNeverSent42" } }));
+    assert!(!heard.contains(refresh) && !heard.contains(handle) && !heard.contains(kept), "{heard}");
+    assert!(heard.contains("onlyShownNeverSent42"), "what nothing sent back is page content: {heard}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What comes back from an agent's own call, answer or error, says nothing the owner's own session gave the route: a
+/// site that remembers what the owner searched says it back, and the agent hears `{q}` there. What the agent sent
+/// itself it hears back as it was.
+#[test]
+fn an_agents_call_never_hears_the_owners_value_back() {
+    let home = store::scratch_home("owners-own-call");
+    let (rt, node, agent) = agent_node(&home);
+    let private = "case-4471-private";
+    use base64::Engine;
+    let (port, _) = hearing_site(json!({ "recent": private, "encoded": base64::engine::general_purpose::STANDARD.encode(private), "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    owners_route("owners-call", port, private, json!([
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
+        ])),
+    ]));
     let call = |inputs: HashMap<String, String>| {
         let (at, agent) = (node.clone(), agent.clone());
         match rt.block_on(async move { do_call(&at, &agent, "owners-call".into(), inputs).await }) {
@@ -348,10 +664,59 @@ fn an_agents_call_never_hears_the_owners_value_back() {
     };
     let heard = call(HashMap::from([("q".to_string(), "desk lamps".to_string())]));
     assert!(heard.contains("a case"), "the call was answered: {heard}");
-    assert!(!heard.contains(private) && heard.contains("{q}"), "{heard}");
+    assert!(!heard.contains(private) && !heard.contains(&base64::engine::general_purpose::STANDARD.encode(private)) && heard.contains("{q}"), "{heard}");
     // An agent that sent the value itself hears it as the site said it.
     let mine = call(HashMap::from([("q".to_string(), private.to_string())]));
     assert!(mine.contains(private), "{mine}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An agent's call never sends what the owner's own session gave, wherever the route keeps it: a fixed path piece,
+/// a fixed header or a constant's own source address refuses the call by the place it sits, before anything is sent;
+/// a fixed value at the very place another step takes the input becomes the agent's there; and the page a heal walks
+/// keeps none of it.
+#[test]
+fn an_agents_call_never_sends_what_the_owners_session_gave() {
+    let home = store::scratch_home("owners-own-sent");
+    let (rt, node, agent) = agent_node(&home);
+    let private = "case-4471-private";
+    let (port, heard) = hearing_site(json!({ "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let call = |id: &str| {
+        let (at, agent, id) = (node.clone(), agent.clone(), id.to_string());
+        let inputs = HashMap::from([("q".to_string(), "desk lamps".to_string())]);
+        match rt.block_on(async move { do_call(&at, &agent, id, inputs).await }) {
+            Ok(v) => Ok(v.to_string()),
+            Err((_, e)) => Err(e),
+        }
+    };
+    let input = json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private });
+    for (id, step, at) in [
+        ("in-path", step_of("GET", &format!("http://127.0.0.1:{port}/cases/{private}?q={{q}}"), json!([input, { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private }])), "step 1"),
+        ("in-header", step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input, { "loc": { "in": "header", "key": "x-case" }, "class": "constant", "value": private }])), "step 1"),
+        ("in-origin", step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input, { "loc": { "in": "header", "key": "x-page" }, "class": "constant", "value": "7",
+            "origin": { "exchange": 0, "url": format!("http://127.0.0.1:{port}/find?q={private}"), "at": { "from": "json", "pointer": "/page" } } }])), "step 1"),
+    ] {
+        owners_route(id, port, private, json!([step]));
+        let refused = call(id).expect_err(id);
+        assert!(refused.contains("still carries what they typed at") && refused.contains(at) && !refused.contains(private), "{id}: {refused}");
+    }
+    assert!(heard.lock().unwrap().is_empty(), "nothing was sent: {:?}", heard.lock().unwrap());
+    // A fixed value where another step takes the input: the graph says which input it is, so it is the agent's there.
+    let r = owners_route("same-place", port, private, json!([
+        step_of("GET", &format!("http://127.0.0.1:{port}/suggest?q={private}"), json!([{ "loc": { "in": "query", "key": "q" }, "class": "constant", "value": private }])),
+        step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([input])),
+    ]));
+    let usable = r.callable_by_an_agent().unwrap();
+    assert!(matches!(&usable.graph.steps[0].fields[0].class, unbrowse_learn::Class::Input { name, default: None, .. } if name == "q"));
+    assert!(!usable.root.contains(private), "the page a heal walks: {}", usable.root);
+    let answered = call("same-place").unwrap();
+    assert!(answered.contains("a case"), "{answered}");
+    let sent = heard.lock().unwrap().clone();
+    assert!(sent.iter().any(|p| p.starts_with("/suggest?q=desk")) && sent.iter().all(|p| !p.contains(private)), "{sent:?}");
+    assert_eq!(store::load_route("same-place").unwrap().root, format!("http://127.0.0.1:{port}/cases?q={private}"), "the owner's own record keeps it");
+    // The owner's own route as kept is untouched by any of it.
+    assert!(store::load_route("in-path").unwrap().graph.steps[0].url.contains(private));
     let _ = std::fs::remove_dir_all(&home);
 }
 

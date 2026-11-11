@@ -551,6 +551,95 @@ pub fn carries_whole(text: &str, value: &str) -> bool {
     })
 }
 
+/// Every way a value may be written as text, the one list of it (each with whether it sits inside longer text by
+/// nature): as itself; as an address carries it (percent-encoded, or form-encoded with `+` for a space); as a JSON
+/// string or markup escapes it (a text node, an attribute, every quote by name or number); and as base64, standard or
+/// for addresses, with or without padding, whole or as the part of a longer encoding that always holds it, at any of
+/// the three places the value can start (these sit inside longer text by nature). [`carries_written`] reads text by
+/// it, and every mask of a value the node holds replaces these.
+pub fn written_forms(value: &str) -> Vec<(String, bool)> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let mut forms: Vec<(String, bool)> = vec![(value.to_string(), false)];
+    let mut put = |f: String, within: bool| {
+        if !f.is_empty() && !forms.iter().any(|(g, _)| *g == f) {
+            forms.push((f, within));
+        }
+    };
+    put(percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string(), false);
+    put(url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(), false);
+    if let Ok(json) = serde_json::to_string(value) {
+        put(json[1..json.len() - 1].to_string(), false);
+    }
+    // Markup: what a text node's serialisation escapes, what an attribute's does, and every quote said by name or
+    // number, as servers and libraries write them.
+    let escaped = |quote: &str, apos: &str, all: bool| {
+        value.chars().fold(String::new(), |mut out, c| {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' if all => out.push_str("&lt;"),
+                '>' if all => out.push_str("&gt;"),
+                '"' if !quote.is_empty() => out.push_str(quote),
+                '\'' if !apos.is_empty() => out.push_str(apos),
+                '\u{a0}' => out.push_str("&nbsp;"),
+                c => out.push(c),
+            }
+            out
+        })
+    };
+    put(escaped("", "", true), false);
+    put(escaped("&quot;", "", false), false);
+    for (quote, apos) in [("&quot;", "&#39;"), ("&quot;", "&#x27;"), ("&#34;", "&#39;"), ("&quot;", "&apos;"), ("&#x22;", "&#x27;")] {
+        put(escaped(quote, apos, true), false);
+    }
+    // Base64, standard and for addresses, whole (with its padding or without) ...
+    let bytes = value.as_bytes();
+    for engine in [&STANDARD, &URL_SAFE, &STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        put(engine.encode(bytes), true);
+    }
+    // ... and the part of it a longer encoding always holds, wherever the value starts in it: at an offset of k bytes
+    // into a group of three, the first characters mix in what came before and the last what comes after.
+    for k in 0..3usize {
+        let mut shifted = vec![0u8; k];
+        shifted.extend_from_slice(bytes);
+        let head = (k * 8).div_ceil(6);
+        let tail = usize::from(shifted.len() % 3 != 0);
+        for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+            let all = engine.encode(&shifted);
+            if let Some(core) = all.get(head..all.len().saturating_sub(tail)).filter(|c| c.len() >= 4) {
+                put(core.to_string(), true);
+            }
+        }
+    }
+    forms
+}
+
+/// Whether `text` carries `value`, however it is written: any of its [`written_forms`], found in any layer of the
+/// text's escaping ([`readings`]), whole (not inside a longer word or number), or anywhere for a form that sits inside
+/// longer text by nature or a value of [`WRITTEN_ANYWHERE`] characters or more. Case is ignored. The one reading of "this
+/// text still carries that value": the sharing boundary's leftover check, an agent's call guard, the route view an
+/// agent is shown and the masks of what is said to an agent all use it or its forms.
+pub fn carries_written(text: &str, value: &str) -> bool {
+    if value.trim().is_empty() {
+        return false;
+    }
+    let long = value.chars().count() >= WRITTEN_ANYWHERE;
+    let readings = readings(text);
+    written_forms(value).iter().any(|(form, within)| {
+        let f = form.to_lowercase();
+        readings.iter().any(|r| {
+            r.match_indices(f.as_str()).any(|(at, _)| {
+                let before = r[..at].chars().next_back();
+                let after = r[at + f.len()..].chars().next();
+                long || *within || (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
+            })
+        })
+    })
+}
+
+/// A value at least this long is carried wherever it stands, inside a longer word too: too long to turn up by chance.
+pub const WRITTEN_ANYWHERE: usize = 12;
+
 /// Every layer of a text, from as sent to fully unescaped, in lower case.
 fn readings(text: &str) -> Vec<String> {
     let mut out = vec![text.to_lowercase()];

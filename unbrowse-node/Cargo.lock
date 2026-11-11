@@ -7733,6 +7733,7 @@ name = "unbrowse-node-app"
 version = "0.1.0"
 dependencies = [
  "agent-browser-core",
+ "aho-corasick",
  "alloy",
  "antithesis-instrumentation",
  "antithesis_sdk",
