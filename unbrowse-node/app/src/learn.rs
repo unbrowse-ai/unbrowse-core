@@ -2180,11 +2180,22 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     // A search box's suggestion call is a hint, never the answer, when a call beside it answers with results: its path
     // or its own keys say what it is (`autocomplete`, `suggest`, `typeahead`), and its records are the words it offers
     // back, not what the reader came for (itch.io's `/autocomplete` beat `/search`; roblox's `get-suggestion`, its list).
+    // A results call may carry suggestions beside its results (a corrected spelling, related searches): a member named
+    // for them marks the call only when it holds most of what the answer holds, never when the results sit beside it
+    // (a site's own search API, answering `results` and `suggestions`, was dropped for the page that frames it).
     let suggests = |i: usize| {
         let found = view.candidates.iter().find(|c| c.index == i);
         let path = found.map(|c| c.path.to_lowercase()).unwrap_or_default();
-        let keys: Vec<String> = found.map(|c| c.keys.iter().map(|k| k.to_lowercase()).collect()).unwrap_or_default();
-        ["autocomplete", "suggest", "typeahead"].iter().any(|w| path.contains(w) || keys.iter().any(|k| k.contains(w)))
+        let named = |k: &str| ["autocomplete", "suggest", "typeahead"].iter().any(|w| k.to_lowercase().contains(w));
+        if named(&path) {
+            return true;
+        }
+        let Some(answer) = trace.exchanges[i].json_body() else { return false };
+        let Some(members) = answer.as_object() else { return false };
+        let size = |v: &serde_json::Value| if v.is_array() || v.is_object() { v.to_string().len() } else { 0 };
+        let offered: usize = members.iter().filter(|(k, _)| named(k)).map(|(_, v)| size(v).max(1)).sum();
+        let beside: usize = members.iter().filter(|(k, _)| !named(k)).map(|(_, v)| size(v)).sum();
+        offered > 0 && offered >= beside
     };
     if held.iter().any(|(_, _, i, _)| !suggests(*i)) {
         held.retain(|(_, _, i, _)| !suggests(*i));
@@ -2289,6 +2300,13 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
+    // The order the held calls came out in, and what each was ranked by: for the owner's debugging, beside `[held]`.
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        for (h, score, i, _) in held.iter().take(6) {
+            let e = &trace.exchanges[*i];
+            eprintln!("   [rank] {} {}{} score {score:.1}: {:?}", e.method, e.url.host_str().unwrap_or_default(), e.url.path().chars().take(60).collect::<String>(), rank(h, *i));
+        }
+    }
     let (h, _, i, mut reasons) = held.into_iter().next().ok_or(NEEDS_HANDS)?;
     reasons.insert(0, h.said());
     Ok((i, reasons))
@@ -4716,6 +4734,21 @@ mod tests {
         let page = walked("GET", url, "<html><body><h1>platformer</h1><a href='/g/1'>Platformer One</a><a href='/g/2'>Platformer Two</a><a href='/g/3'>Platformer Three</a></body></html>", true);
         let suggest = walked("GET", "https://games.example/autocomplete?query=platformer", r#"{"tags":[{"id":1,"name":"platformer"},{"id":2,"name":"platform"},{"id":3,"name":"pixel"}],"query":"platformer"}"#, false);
         assert_eq!(picked(url, "search games", vec![page, suggest]).unwrap(), "GET /search", "the page's results, not the suggestion call");
+    }
+
+    /// A results call that offers suggestions beside its results is still the results: the member named for them marks
+    /// a call only when it is most of the answer. A site's search API answering `results` and `suggestions` was dropped
+    /// for the page that frames it, which reads the same for every search.
+    #[test]
+    fn suggestions_beside_the_results_do_not_make_a_suggestion_call() {
+        let url = "https://help.example/support/?s=domain";
+        let page = walked("GET", url, "<html><body><h1>Support</h1><p>Search our guides for domain</p><a href='/a'>Contact us</a></body></html>", true);
+        let results: Vec<String> = (0..10).map(|n| format!(r#"{{"id":{n},"title":"Domain guide {n}","url":"https://help.example/domain-{n}","excerpt":"How to connect a domain, part {n}"}}"#)).collect();
+        let search = walked("GET", "https://api.help.example/v1/sites/7/search?query=domain", &format!(r#"{{"total":10,"results":[{}],"suggestions":[],"corrected_query":false}}"#, results.join(",")), false);
+        assert_eq!(picked(url, "search the support guides", vec![page.clone(), search]).unwrap(), "GET /v1/sites/7/search", "the search call, whatever rides beside its results");
+        // An answer that is its suggestions is still a hint.
+        let hint = walked("GET", "https://api.help.example/v1/sites/7/complete?query=domain", r#"{"query":"domain","suggestions":[{"id":1,"name":"domain"},{"id":2,"name":"domains"},{"id":3,"name":"domain mapping"}]}"#, false);
+        assert_eq!(picked(url, "search the support guides", vec![page, hint]).unwrap(), "GET /support/", "the page, not the hint");
     }
 
     /// The site's own name is not a goal word: "search MySQL site" asks for the search, and a path that spells the name
