@@ -537,8 +537,7 @@ contract RouteStakes {
     }
 
     /// @notice `wallet`'s stake on `route` that has counted (R6.27) in every epoch of the last `epochs` and counts now
-    ///         (R6.34): what the court sums for the juror's test. With `epochs` zero, all of it that counts now (R6.27),
-    ///         what `Domains` reads for a witness's pledge (R4.15 item 2).
+    ///         (R6.34): what the court sums for the juror's test. With `epochs` zero, all of it that counts now (R6.27).
     function heldOn(bytes32 route, address wallet, uint64 epochs) external view returns (uint256) {
         return _book.heldFor(route, wallet, epochs, epoch());
     }

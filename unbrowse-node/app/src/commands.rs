@@ -1076,24 +1076,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "leave",
         run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
     },
-    // ---- domains (R4.14, R4.15) ----
-    OwnerCommand {
-        name: "domain_prove_http",
-        description: "A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain.",
-        input: || args(json!({ "domain": s(), "send": yes() }), &["domain"]),
-        returns: || r("DomainProof"),
-        sdk_ts: "domainProveHttp",
-        sdk_py: "domain_prove_http",
-        run: |node, a| Box::pin(async move { out(witness::prove_http(node, arg(a, "domain")?, arg::<Option<bool>>(a, "send")?.unwrap_or(false)).await?) }),
-    },
+    // ---- domains (R4.14) ----
     OwnerCommand {
         name: "domain_status",
-        description: "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
+        description: "The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so.",
         input: || args(json!({ "domain": s() }), &["domain"]),
         returns: || r("DomainStatus"),
         sdk_ts: "domainStatus",
         sdk_py: "domain_status",
-        run: |node, a| Box::pin(async move { out(witness::status(node, arg(a, "domain")?).await?) }),
+        run: |node, a| Box::pin(async move { out(domains::status(node, arg(a, "domain")?).await?) }),
     },
     OwnerCommand {
         name: "advance_day",
@@ -1684,8 +1675,7 @@ mod tests {
             ("register_backers", "writes to the chain"),
             ("fraud_close", "writes to the chain"),
             ("mark_broken", "writes to the chain"),
-            ("domain_prove_http", "reads the chain and fetches a site (its answer is checked in the witness Anvil test)"),
-            ("domain_status", "reads the chain (its answer is checked in the witness Anvil test)"),
+            ("domain_status", "reads the chain (its answer is checked against its schema in `domains::tests`)"),
             ("vote_commit", "writes to the chain"),
             ("vote_reveal", "writes to the chain"),
             ("advance_day", "writes to the chain"),
@@ -1980,7 +1970,6 @@ mod tests {
         // Nor anything else that lets the node spend more, sooner, or on another chain (security re-audit CHAIN-6).
         for (k, v, says) in [
             ("private_network", json!(true), "own network"),
-            ("witness", json!(true), "witness"),
             ("bounty_auto", json!(true), "bounty"),
             ("auto_stake_unb", json!(kept.auto_stake_unb + 100.0), "stakes on routes"),
             ("deposit_floor_usdc", json!(kept.deposit_floor_usdc + 100.0), "into the deposit"),
@@ -1997,7 +1986,7 @@ mod tests {
             assert!(crate::owner_dialog::asked_in_test().last().is_some_and(|q| q.contains(says)), "{k}");
         }
         let still = store::load_settings();
-        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.auto_stake_unb == kept.auto_stake_unb);
+        assert!(!still.private_network && !still.bounty_auto && still.auto_stake_unb == kept.auto_stake_unb);
         assert!(still.deposit_floor_usdc == kept.deposit_floor_usdc && still.gas_reserve_usdc == kept.gas_reserve_usdc && still.chain == kept.chain);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));

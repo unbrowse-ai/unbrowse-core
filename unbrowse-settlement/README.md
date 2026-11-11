@@ -35,7 +35,7 @@ The node runs on the lean contracts in [`src/lean/`](src/lean). A network deploy
 | Contract | File | What it is | Deployed by `chain deploy` |
 |---|---|---|---|
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys, entries credited from listings, roots, claims, the split (a detail line's five ways, a skill line's three), bonds and leaving, vesting, each domain's escrow, collecting from route pools | always |
-| `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), HTTP witnesses (R4.15), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
+| `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | who a domain's escrow and site powers belong to: DNSSEC proofs (R4.14), the one escrow release, and site policy (R4.17) | always, just before Settlement, naming it |
 | `RouteStakes` | [`src/lean/RouteStakes.sol`](src/lean/RouteStakes.sol) | stake on routes, checks, each route's pool, convictions, frozen backers and marks (R6.24 to R6.34): the books, over `RoutePool` | always, just before Settlement, naming it |
 | `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25): each payer's paid lines and failed lines over 30 voucher epochs, from its claims and its vouchers' counts; a failed line within ρ·max(n, N) is recorded and pays nobody, one past it pays as a passed line | by RouteStakes's own constructor, for the Settlement it names (`LeanSettlement.failures`) |
 | `Bounties` | [`src/lean/Bounties.sol`](src/lean/Bounties.sol) | bounties (spec §80, §84): UNB stakes on an intent, released only by the poster's named call, a paid call to a reported entry whose line names the stake and the report, as Settlement claims it; split to the builder's bond and the poster's route stake (§2b) | always, just before Settlement, naming it (R8.11, decided 4 November 2026) |
@@ -63,9 +63,9 @@ flowchart LR
     RS -->|"bondOf, track, forfeit"| S
     FC -->|"convict, decide, checkFor"| RS
     FC -->|"claimBatch (a fresh payer's check)"| S
-    node -->|"claimEscrow, requestDomain, enlist, commit, reveal, settle, recheck, releaseEscrow"| D["Domains"]
+    node -->|"claimEscrow, releaseEscrow, setSitePolicy"| D["Domains"]
     S -->|"payee"| D
-    D -->|"payEscrow, bondOf (read only)"| S
+    D -->|"payEscrow, escrow (read only)"| S
     D -->|"verifyRRSet (DNSSEC proofs)"| dnssec["FixedDNSSEC<br/>(made by Domains)"]
     S -->|"poolBuy: USDC in, UNB out"| pool["UNB/USDC pool<br/>(IUnbPool)"]
     S -->|"holds"| usdc["USDC<br/>(fees, escrow, vesting, burn buffer)"]
@@ -98,12 +98,10 @@ have, then Settlement (§3a). `bounties` is zero for none, or the bounties deplo
 naming it (refused with `WrongStakes` otherwise); their one power is `bounty` (§2b).
 
 The node deploys it with the values in `chain.rs` (`UNBOND`, `ROOT_ANCHORS`, `ESCROW_WAIT`) and the network file's
-`epoch_blocks`, and [`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones, on a devnet's epoch. The values the papers leave OPEN (owner)
-have no default anywhere: `chain deploy` takes them as flags (`--juror-stake <unb> --domain-deposit <usdc>
---witness-fee <usdc> --minority-loss <share>`, `chain::OpenValues`, checked before anything is sent) and the script as
-required variables (`JUROR_STAKE`, `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE`, in smallest units, and
-`DOMAIN_MINORITY_LOSS_BPS`); the constructors refuse zero (`FraudCourt.NoJurorStake`, `Domains.ZeroAmount`,
-`Domains.BadShare` above 10,000 bps). Only the node's private devnet deploys itself with stand-ins
+`epoch_blocks`, and [`script/DeployLean.s.sol`](script/DeployLean.s.sol) uses the same ones, on a devnet's epoch. The value the papers leave OPEN (owner),
+`fraud.juror_stake`, has no default anywhere: `chain deploy` takes it as a flag (`--juror-stake <unb>`,
+`chain::OpenValues`, checked before anything is sent) and the script as a required variable (`JUROR_STAKE`, in
+UNB's smallest unit); the constructor refuses zero (`FraudCourt.NoJurorStake`). Only the node's private devnet deploys itself with stand-ins
 (`chain::DEVNET_OPEN`), never a live network:
 
 | Parameter | Value |
@@ -202,7 +200,7 @@ The bond has no price, floor or base (spec §85): the price constants and their 
 | `entry(entryId)` | view | contributor, domain hash, the contributor's fee, live |
 | `entryRoute(entryId)` | view | the route the entry serves |
 | `payEscrow(domainHash, to, amount)` | `Domains` only | pays `amount` of a domain's escrow to `to`, for `Domains.releaseEscrow`, the one way escrow leaves |
-| `forfeit(who, amount, reporter, usdc)` | the route stakes | a conviction (with a `reporter`: the whole bond, filled and still unbonding, and every claim still vesting; 25% of the bond to the reporter, the rest burned; the entries leave the live set) or a backer's burn (`amount` of its bond, filled then unbonding); `usdc` joins the burn buffer. Witnessing never reaches it: a witness's answer deposits are held and slashed in `Domains`. `Forfeited(who, amount, reporter, paid)` |
+| `forfeit(who, amount, reporter, usdc)` | the route stakes | a conviction (with a `reporter`: the whole bond, filled and still unbonding, and every claim still vesting; 25% of the bond to the reporter, the rest burned; the entries leave the live set) or a backer's burn (`amount` of its bond, filled then unbonding); `usdc` joins the burn buffer. `Forfeited(who, amount, reporter, paid)` |
 | `rootBlock(root)` | view | the first block, or 0 |
 | `FixedDNSSEC.canonicalDomain(domain)` | pure | ASCII lower case without a trailing dot; letters, digits, `-` and `_` in non-empty labels, at most 253 bytes |
 
@@ -296,7 +294,7 @@ Each claimed fee splits in `_claim`:
 | Share | To | How |
 |---|---|---|
 | 55% | the contributor, the entry's first lister, and the stake on its route | 70% of it (`Bond.entryPart`) to the contributor through `_earn`: withholding, then vesting; the rest (`Bond.poolPart`) to the route's pool in `RouteStakes` (§3a), or to the contributor too when no stake counts on the route |
-| 30% | `escrow[domainHash]` | paid straight to the wallet `Domains.payee` names, once its 14-epoch wait is over and no re-check is open; else it accrues, and `Domains.releaseEscrow` pays it out |
+| 30% | `escrow[domainHash]` | paid straight to the wallet `Domains.payee` names, once its 14-epoch wait is over; else it accrues, and `Domains.releaseEscrow` pays it out |
 | 5% | `platform` | transferred at once |
 | 5% | the servers the line names | split equally among the distinct ones (`_payHolders`), then like the contributor's share |
 | the rest | the burn buffer, then burned by `burnBatch` | the 5% burn share, the servers' share when none qualifies, and rounding dust |
@@ -457,11 +455,13 @@ test on both a 6-decimal and an 18-decimal USDC (§9).
 
 ---
 
-## 2a. Domains: DNSSEC proofs, HTTP witnesses, the release and site policy
+## 2a. Domains: DNSSEC proofs, the release and site policy
 
 `constructor(settlement, anchors, escrowWait, epochBlocks)`, deployed just before Settlement and naming it; it makes
 `FixedDNSSEC` on `anchors`. It moved out of Settlement, DNSSEC proof and release included, when Settlement had 117 bytes
-left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no owner and no admin.
+left under EIP-170. Like Settlement it has no owner and no admin, and it holds no token. A domain is proven by DNSSEC
+only: a domain without DNSSEC can't be proven, and its site share waits in escrow until it has DNSSEC and a proof is
+submitted.
 
 **DNSSEC (R4.14).** `claimEscrow(domain, proof)`:
 
@@ -482,67 +482,30 @@ left under EIP-170 and HTTP witnesses needed room. Like Settlement it has no own
   accrued, and from then on each claim pays the site's share straight to it. A transfer that fails leaves that share in
   escrow, so no site can stop a claim. A proof naming another wallet replaces the first only when its signature's
   inception is later (serial-number order), and its wait starts again; a replayed older record is refused
-  (`StaleProof`). An HTTP binding counts as signed when it was bound (`_bind` records the time as its inception): a
-  proof replaces it when it names the bound wallet, or when it was signed after the binding, and its wait starts from
-  it; an older proof naming another wallet is `StaleProof` (audit D-1).
+  (`StaleProof`).
 
-**HTTP witnesses (R4.15, spec §85 item 6).** A round is a request (`requestDomain(domain, wallet)`, a deposit of
-`deposit` USDC, `domain.deposit`, OPEN and fixed at deployment) or a re-check (`recheck(domain)`, a deposit of `RECHECK`
-(1) times the largest answer deposit the first witnesses still hold, in UNB, plus its witnesses' fees in USDC):
+**Payment.** `payee(domainHash)` is the domain's wallet once `escrowWait` epochs have passed since its proof, else
+zero. `releaseEscrow(domain)` pays the proven wallet the whole escrow (`DomainUnproven` for a domain never proven,
+`TooEarly` during the wait, `ZeroAmount` with nothing to pay).
 
-| Step | Function | Who | What happens |
-|---|---|---|---|
-| enlist | `enlist(pledge, routes)`, `unenlist()` | a wallet whose own stake counts (R6.27, spec §91) on `routes`, ascending, to at least `pledge` (`ownCounted`), not left or marked | joins the witness list pledging that stake, or changes its pledge, or leaves. The list is a run of tickets that only grows: a pledge above the wallet's largest adds a ticket for the rise, any other (and coming back) reuses its tickets, so cycling adds no dead weight (audit D-2). It records the epoch the stake it enlisted with lapses at (`until`). The bond is only read, never moved |
-| request | `requestDomain`, `recheck` | anyone | takes the deposit (USDC; a re-check's UNB and fees); fixes the seed block, `SEED_DELAY` (8) blocks ahead, and the list draws read (from `from`, up to a list being rebuilt) with its tickets and weight |
-| rebuild | `rebuild(n)` | anyone | copies up to `n` tickets' wallets that can still be drawn into a new list, one ticket each at their pledge, taking off an enlisted wallet that can't be drawn; when every ticket is copied, draws read the new list (Argus M24) |
-| draw | `draw(id)` | anyone, once the seed block is mined | `WITNESSES` (5) wallets by the seed block's hash (`blockhash`, else EIP-2935's history of 8,191 blocks), each probe a point of the list's weight as it stood at the request, so a wallet's chance follows its pledge: enlisted then and still, not enlisted again since the request, its pledge reaching the point, its stake still on routes and not cooling off them (the bond less what is cooling) covering it, holding and having allowed its answer deposit, not marked, its controller (`LeanSettlement.controllerOf`) none of the requester's or the wallet's nor holding a seat already (a grant alone, which needs nothing of the key, links nobody), and for a re-check none of the first witnesses nor the first requester; `MAX_PROBES` (64) tries. Too few in `MAX_DRAW_PROBES` (1,024) over its calls ends the round with the deposit back; the first call reads the seed and the round keeps it; a hash already gone at the first call ends it with the deposit burned |
-| commit | `commit(id, commitment(id, witness, found, salt), routes)` | a drawn witness, within an epoch of the draw | takes an answer deposit of `answerDeposit(pledge)` (`STAKE_BPS`, 10% of the pledge it was drawn with) from the witness's own UNB into `Domains` (`locked`); its own stake must still count on `routes` to that pledge, and is never touched |
-| reveal | `reveal(id, found, salt)` | a witness that committed, once all have or the commit epoch is over, within the next epoch | counts its answer; `found` zero is none |
-| settle | `settle(id)` | anyone, after the reveal epoch or once all five revealed | a request: `MAJORITY` (3) naming the wallet bind it (`Bound`; the backlog is the escrow then), fewer fail (`Failed`), or a DNSSEC proof came first (`Superseded`). A re-check: 3 reveals not naming the wallet overturn it (`Overturned`), else it `Stands`. Each revealer is paid `witnessFee` USDC (`domain.witness_fee`, OPEN) from the round's USDC. Answer deposits come back, except those of the witnesses who named a bound wallet. Spec §87 as the 10 November 2026 fixes have it, in both kinds of round: the reveals fall on two sides, naming the round's wallet or not (another wallet, or none found); when 3 are on one side, each reveal on the other loses `minorityLossBps` (`domain.minority_loss`, OPEN) of its answer deposit, burned, and has the rest back at once, and so does each reveal of another value when 3 reveal one; a witness that committed and didn't reveal loses the same whatever the round settles, and one drawn that never committed is taken off the list. A request that fails without 3 reveals against its wallet has its deposit back less the fees; a re-check that stands without 3 naming the wallet returns the challenger's UNB |
-| release | `release(id)` | anyone | returns the answer deposits a bound request still holds once its binding has seasoned (`SEASONING`, 90 epochs) with no re-check open, or the domain is no longer bound by it |
+**Site policy (R4.17).** `setSitePolicy(domain, floor, executePrice, delisted, hosts)`, by the domain's proven wallet
+only (`NotTheOwner`): `hosts` at most `HOSTS_MAX` (64), each an exact lowercase host with an optional path prefix and
+no `*` (`BadHost`). `policyOf(domain)` reads it back; a newer proof naming another wallet clears it.
 
-A re-check may be asked for until the binding seasons, and a new request for an HTTP-bound domain only once it has
-(`InWindow` before). On `Overturned` the domain is unbound and its policy cleared; each first witness who named the
-wallet loses its answer deposit, held here; `REPORTER_BPS` (25%) of what they lose goes to the challenger and the rest
-is burned; the challenger has its UNB deposit back. No bond is touched. Shares paid to the wallet before an overturn
-stay paid; later ones follow the new result. On `Stands` the challenger's UNB deposit goes in equal parts to the first
-witnesses whose answer deposits are still held. Whatever the outcome, the fees a re-check's witnesses didn't take go
-back to the challenger. A `Bound` or `Superseded` request returns its deposit less the fees; `Failed` and `Expired` burn
-the rest: the USDC joins Settlement's burn buffer (`burnFromDomains`, R4.6). The constructor refuses a witness fee that
-five times over exceeds the deposit (`FeesOverDeposit`), a zero fee or minority loss (`ZeroAmount`), and a minority
-loss above the whole answer deposit (`BadShare`); every deploy names all three (no default).
-
-**Payment.** `payee(domainHash)` is the domain's wallet once `escrowWait` epochs have passed since its proof or binding
-and no re-check is open, else zero. `releaseEscrow(domain)` pays a DNSSEC-proven wallet the whole escrow, and an
-HTTP-bound one only what accrued after its binding: `escrow − backlog`. The backlog waits for a DNSSEC proof.
-
-**Site policy (R4.17).** `setSitePolicy(domain, floor, executePrice, delisted, hosts)`, by the domain's wallet only:
-`hosts` at most `HOSTS_MAX` (64), each an exact lowercase host with an optional path prefix and no `*` (`BadHost`). An
-HTTP-bound wallet sets an execute price or hosts only once `seasoned`: `SEASONING` (90) epochs since its binding with
-no re-check open (`NotSeasoned`). `policyOf(domain)` reads it back; a change of wallet or an overturn clears it.
-
-**Views.** `siteOf(domain)` (wallet, release epoch, DNSSEC inception, zero for HTTP), `bindingOf(domain)` (`http`,
-the binding round, `backlog`, `checking`, `seasoned`), `roundOf(id)`, `depositsOf(id)` (pledges, answer deposits, USDC
-and UNB in), `openOf(domainHash)`, `rounds`, `tickets(i)`, `ticketCount`, `weight`, `witnessOf(wallet)` (pledge,
-capacity, last enlisting block, `until`, on), `ownCounted(wallet, routes)`, `answerDeposit(pledge)`, `locked`,
-`deposit`, `witnessFee`, `epoch()`, and the constants above.
+**Views.** `siteOf(domain)` (wallet, release epoch, DNSSEC inception; zeros for a domain never proven), `payee`,
+`policyOf`, `settlement`, `dnssec`, `escrowWait`, `epochBlocks`, `epoch()` and `HOSTS_MAX`.
 
 | Event | When |
 |---|---|
-| `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have, or replacing an HTTP binding |
+| `DomainProven(domainHash, domain, wallet, releaseAt)` | `claimEscrow` naming a wallet the domain didn't have |
 | `EscrowClaimed(domainHash, owner, amount)` | `releaseEscrow` |
-| `Enlisted(witness, pledge, capacity)`, `Unenlisted(witness)` | the witness list |
-| `Requested(id, domainHash, domain, wallet, by, seedBlock, recheck)` | `requestDomain`, `recheck` |
-| `Drawn(id, witnesses, commitEnd, revealEnd)`, `Committed(id, witness)`, `Revealed(id, witness, found)` | the round |
-| `Settled(id, domainHash, outcome)` | the round's end, whatever ended it |
-| `DomainBound(domainHash, domain, wallet, releaseAt, backlog)`, `Unbound(domainHash, wallet)` | an HTTP binding, an overturn |
-| `Slashed(id, witness, amount)` | a witness's answer deposit taken by re-check `id`, or `minorityLossBps` of it burned at round `id`'s settle for naming a wallet off the settled answer (spec §87) |
 | `SitePolicySet(domainHash, floor, executePrice, delisted, hosts)` | `setSitePolicy` |
 
 **Sizes** (`forge build --sizes`, runtime / creation code, in bytes; EIP-170 allows 24,576 and EIP-3860 49,152):
-`LeanSettlement` 23,327 / 38,400 (1,249 bytes of room under EIP-170); `Domains` 22,399 / 36,492; `Listings` 9,823 /
-10,121 (inside Settlement's creation code); `RouteStakes` 18,205 / 43,422 (5,730 bytes of room under EIP-3860: its
-creation code carries `FraudCourt`'s); `FraudCourt` 24,420 / 24,818 (156 bytes of room under EIP-170); `Bounties` 10,557 / 18,723 (7 November 2026).
+`LeanSettlement` 24,190 / 39,960 (386 bytes of room under EIP-170); `Domains` 4,817 / 18,646 (its creation code
+carries `FixedDNSSEC`'s, 8,786 / 13,257); `Listings` 9,479 / 9,693 (inside Settlement's creation code); `RouteStakes`
+20,428 / 44,055 (5,097 bytes of room under EIP-3860: its creation code carries `FraudCourt`'s); `FraudCourt` 22,816 /
+23,200 (1,760 bytes of room under EIP-170); `Bounties` 10,619 / 21,271 (11 November 2026).
 The compiler writes an external call's code out again at every place it is made, so Settlement makes each call it
 needs in more than one place from one private function (`_stakeFor`, `_assigned`, `_quote` and the others): that freed
 1,335 bytes of Settlement's room, with nothing it does changed.
@@ -867,17 +830,15 @@ some named the payer, wallets left, wallets staked, and some collected from a po
 runs = 512`); forge's invariant defaults apply otherwise.
 
 [`test/lean/DomainsInvariants.t.sol`](test/lean/DomainsInvariants.t.sol) drives the domain proofs the same way
-(`DomainsHandler`, on a 6-decimal USDC): lines claimed on two domains' routes, HTTP requests whose five witnesses answer
-honestly, falsely or not at all, re-checks, DNSSEC proofs naming one wallet or another (the verifier's answer stood in
-for), releases, witnesses unbonding and leaving, and quiet epochs.
+(`DomainsHandler`, on a 6-decimal USDC): lines claimed on two domains' routes, DNSSEC proofs for the first naming one
+wallet or another (the verifier's answer stood in for), releases and quiet epochs. The second domain has no DNSSEC, so
+nothing proves it and its share only accrues.
 
 | Invariant | What must hold |
 |---|---|
 | `invariant_settlementUsdcEqualsItsLiabilities` | with domain proofs in play, Settlement's USDC is still exactly its deposits, escrow, vesting and burn buffer |
 | `invariant_escrowIsWhatAccruedLessWhatWasReleased` | each domain's escrow is every site share claimed while it had no payee, less what was released |
-| `invariant_witnessingNeverTouchesABond` | no request, draw, answer, settle, re-check or release ever moves a witness's bond, filled or unbonding |
-| `invariant_theBacklogMovesOnlyOnDnssec` | an HTTP-bound domain's escrow never falls below its backlog, and a release to an HTTP-bound wallet leaves exactly the backlog |
-| `invariant_domainsHoldsExactlyTheOpenDeposits` | `Domains` holds exactly the deposits of open rounds and the answer deposits still at stake, and nothing else |
+| `invariant_aReleasePaysAllAndDomainsHoldsNothing` | a release pays the proven wallet the whole escrow, and `Domains` never holds a token |
 
 The same properties are checked against a running network in the Antithesis harness
 ([docs/TESTING.md](../docs/TESTING.md)).
@@ -896,19 +857,20 @@ forge test                                   # every suite
 forge test --match-path 'test/lean/*'        # the lean contracts only
 forge test --match-contract SixDecimal       # the 6-decimal runs
 forge test --match-path test/lean/Invariants.t.sol
-forge test --match-test http                 # the HTTP domain proofs
+forge test --match-test escrow               # the DNSSEC domain proofs and escrow
 forge test --match-path 'test/lean/*' --gas-report
 ```
 
 | Suite | File | Covers |
 |---|---|---|
-| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, and HTTP witnesses (`test_http_*`, `testFuzz_http_*`): three of five bind and two don't, an overturned binding's witnesses lose their answer deposits and never their bonds, a re-check until seasoning, DNSSEC overrides, the backlog, seasoning, the seed and the draw |
+| `LeanSettlementTest`, `LeanSettlementSixDecimalTest` | `test/lean/Settlement.t.sol` | every Settlement function, the split, a delegated node writing with no gas of its own, leaving (with a fuzzed property), withholding, the pool's failure modes (`BrokenPool`), vesting, escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, a domain without DNSSEC that can't be proven, and site policy (`test_escrow_*`, `test_dnssec_*`, `test_domains_*`) |
 | `BondTest` | `test/lean/Bond.t.sol` | the bond arithmetic and the pool's split and running sum, fuzzed against the proofs |
 | `RoutePoolTest` | `test/lean/RoutePool.t.sol` | the route pools' books on their own: checks fuzzed against a model that pays every claim to every counted stake by a loop (with idle stretches of 1,000 epochs), bounded gas on a route idle 1,000 or 1,000,000 epochs, self-paid and unpriced lines, cooling, the backing freeze scoped to the fraudulent entry, the cap pro rata, and void records |
 | `ListingsFraudTest`, `ListingsVoteTest` | `test/lean/Listings.t.sol` | convictions through the court: commit and reveal, the reporter's share, a zero-bond self-report, backers reached only through the entry, sparing by `markBroken`, marks, self-reporting never profits, exits, fresh-payer checks; and the jurors' vote with twenty eligible jurors |
 | `UnbPoolTest`, `UnbPoolSixDecimalTest` | `test/lean/Pool.t.sol` | the stand-in pool |
 | `SettlementInvariants`, `SettlementInvariantsSixDecimals` | `test/lean/Invariants.t.sol` | §8 |
 | `DomainsInvariants` | `test/lean/DomainsInvariants.t.sol` | §8, the domain proofs |
+| `ControllersTest` | `test/lean/Controllers.t.sol` | `controllerOf`: reciprocal and chained agent keys have one controller, and the free-failure cap counts by it |
 
 Each `*SixDecimal*` suite inherits every test of the 18-decimal one and only overrides `_usdcDecimals()`.
 
@@ -1037,31 +999,8 @@ skill bonds and a 55 / 30 / 5 / 10 split) was never deployed by the node and not
   revoked still speaks for it in a fraud proof (R-7: revoke a leaked key at once). The 18 Lows and 15 Infos of the
   report are not addressed here.
 
-- From the external security review round 3, 2026-11-04: a round's draw goes on over as many calls of `draw` as it
-  takes (`MAX_PROBES` each, `MAX_DRAW_PROBES` in all), so dead weight on the witness list (wallets that left, lowered
-  their pledge or can't post) no longer ends a round with too few witnesses after one call. Since 10 November 2026 one
-  controller holds one seat (`LeanSettlement.controllerOf`, the canonical root of the set every claimed payer-and-key pair joins, since the third audit round: reciprocal keys and chains of keys are one controller; before it, a wallet and every agent key that signed a claimed voucher
-  for it), and the controllers of the requester, the wallet claimed and, on a re-check, the first round's requester and
-  witnesses never sit. Still open, proposed to Lewis (economy design, spec §85 item 6 and §87): wallets the chain can't
-  link stay separate parties, so splitting stake across unlinked wallets still wins seats in proportion to the stake
-  (three seats of five take about half the pledged weight); and a site that controls what each witness fetches can make honest witnesses the losing
-  minority, or have a re-check overturn their binding, and take a share of their answer deposits.
-- Argus close-out, 11 November 2026. N11: a round keeps the seed its first `draw` call read, so a draw over several
-  calls never runs past the hash history and burns its deposit (`test_http_aDrawThatTakesSeveralCallsKeepsItsSeedPastTheHashHistory`).
-  M24: the list's tickets still never move, but anyone may `rebuild(n)` it, a few tickets a call, from the wallets
-  that can still be drawn (enlisted, not left or marked, with their pledge still on routes), one ticket each at their
-  pledge; once whole, draws read the new list, so dead weight leaves them. An enlisted wallet that can't be drawn is
-  taken off, so its node enlists it again. Requests made meanwhile read the old list, and every round reads the list it
-  was asked under (`test_http_deadWeightLeavesTheDrawsWhenTheListIsRebuilt`). Nothing calls `rebuild` on its own: a
-  requester whose round starved, or any node, may. M20 stays open: drawing seats with replacement would make a party's
-  seats follow its weight however it splits it, but a wallet could then hold several seats, so five seats would not be
-  five fetches; that, and the node duty and tests built on distinct seats, is the owner's call. Accepted limit, the
-  seed: it is one block's hash, so that block's proposer can try contents until a draw suits it. Mixing several
-  consecutive hashes would hand the same choice to the last block's proposer, so it was not done; only a proposer can
-  grind, and it gains only with witnesses of its own weighted on the list. Eligibility stays read at the draw: what a
-  wallet can change after seeing the seed only takes it out, which never raises its party's seats
-  (`testFuzz_http_droppingOutAfterTheSeedNeverGainsASeat`), while fixing it at the request would seat wallets that can
-  no longer answer.
+- The domain proof over HTTP (R4.15), with its open economy items and its fixes from the external security
+  review round 3 and the Argus close-out, was removed by the owner on 11 November 2026 ([MIGRATION.md](MIGRATION.md)).
 
 ### The 10 November 2026 second-pass fixes
 
@@ -1076,10 +1015,9 @@ deployment). [MIGRATION.md](MIGRATION.md) has the detail.
 | Self-conviction freezing and burning backers | a proof takes at most `BACKING_CAP_BPS` (75%) of the fraudster's forfeited bond from backers in all; each backer's held earnings burn and its mark lasts in the share its stake was burned; a forfeited bond under `MIN_BACKING_BOND` (1,000 UNB) opens no proof, so a dust-bond self-conviction freezes nobody and each one that does costs the fraudster at least 750 UNB | `test_a_self_conviction_costs_backers_no_more_than_the_fraudster_loses`, `test_a_dust_bond_self_conviction_reaches_no_backer`, `test_fraud_aDustBondSelfConvictionReachesNoBacker` |
 | Free failures bought with self-paid lines | a paid line counts toward `n` only when its contributor isn't the payer, its key or of the payer's controller; past the 5-failure floor a failure is free only while free failures' value stays within `FailureCap.FAIL_VALUE_BPS` (10%) of the counted paid value | `test_freeFailure_linesAPayerPaysItsOwnEntryBuyNoFreeFailures`, `test_freeFailure_paidUseCountsByWhatItPaid` |
 | Silence burning a poster's stake after a reopen | only the poster reopens a released stake (`Bounties.reopen` reverts `NotPoster` for anyone else), so no one but the poster puts its stake back where reports and silence can burn it | `test_only_the_poster_reopens_a_released_stake` |
-| Domain witnesses at no risk | answers fall on two sides (naming the round's wallet or not); with `MAJORITY` on one side every reveal on the other loses `minorityLossBps`, a "no file" answer included, as does every reveal off a value `MAJORITY` name; a witness that committed and never revealed loses the same; a round that fails without `MAJORITY` reveals against it refunds its requester (a re-check its challenger), and a drawn witness that never committed is taken off the list | `test_http_a_committed_witness_that_never_reveals_loses_as_a_minority_does`, `test_http_a_round_its_witnesses_leave_silent_refunds_the_requester`, `test_http_an_overturning_no_file_answer_carries_the_same_risk` |
 | Sandwiching the burn batch and withholding | Settlement quotes, guards and caps every swap with the pool's steady views: `steadyQuoteUnbOut` is zero when the price has moved against a buyer by more than the pool's `MAX_DRIFT_BPS` (1%) since an earlier block, and `steadyReserveUsdc` is the reserve as it stood then; `UnbPool` keeps the block's starting reserves, `V4UnbPool` the price and liquidity it last saw in an earlier block (`poke`, its swaps, its constructor). The v4 quotes' gas is measured against `POOL_GAS` | `test_a_sandwich_in_one_transaction_buys_nothing`, `test_aPricePushedAgainstABuyerQuotesNothing`, `test_theV4QuotesFitPoolGas` |
 | Lows | unfrozen stake cools `claims.unbond` before it leaves the bond (`RoutePool.coolBack`); an expired commitment may be made again (`FraudCourt.commit`); an earlier commitment revealed after an uncommitted one moves the proof's fraud epoch back to it, and a backer whose check came after is spared at `unfreeze` (`RouteStakes.refraud`); `DeployLean.s.sol` runs on chains 31337 and 1337 only | `test_unfrozen_stake_cools_before_it_leaves_the_bond`, `test_fraud_anExpiredCommitmentCanBeMadeAgain`, `test_fraud_anEarlierCommitmentMovesAFrontRunProofsEpochBack`, `test_theDeployScriptRunsOnADevnetOnly` |
-| R2-CONTRACTS-2: reciprocal and chained agent keys as separate controllers | `controllerOf` is the root of a union-find over every claimed (payer, key) pair, joined by size so no wallet is more than log2 of its set from the root; the draw, FailureCap and every other party test compare roots; a join is never undone by revocation or expiry | `test_witness_draw_rejects_reciprocal_and_transitive_agent_controllers`, `test_failure_cap_links_transitive_agent_controllers`, `test_http_aKeyThatSignedForTheWalletStaysItsPartyAfterRevocation` |
+| R2-CONTRACTS-2: reciprocal and chained agent keys as separate controllers | `controllerOf` is the root of a union-find over every claimed (payer, key) pair, joined by size so no wallet is more than log2 of its set from the root; FailureCap and every other party test compare roots; a join is never undone by revocation or expiry | `test_reciprocal_and_transitive_agent_keys_have_one_controller`, `test_failure_cap_links_transitive_agent_controllers` |
 | R2-CONTRACTS-1: a price pushed in one block became the next block's reference | Settlement's steady quote is held to the price's mean over `WINDOW_BLOCKS` (900, owner-tunable; `Twap`): `UnbPool` sums the price each block began at, exactly; `V4UnbPool` sums its samples (construction, its swaps, `poke`, the node once `sampleDue`), each gap valued at the better of its two ends for a buyer, so a sample of a pushed price weighs nothing. A push of `d` passes only once held about `(1 − 1%/d)` of the window; no mean until a pool has been priced a whole window | `test_settlement_swap_rejects_cross_block_price_manipulation`, `test_settlement_swap_rejects_cross_block_price_manipulation_v4`, `test_a_sandwich_in_one_transaction_buys_nothing` |
 | R3-CONTRACTS-1: a transient v4 sample priced the elapsed blocks | the adapter's stretches between samples count at whichever end is nearer what the stretch before counted at, the blocks since the last sample at that, and no stretch steps more than `Twap.STEP_BPS` (1%) from the one before: a sample pushed either way and let go weighs nothing, a pushed pair moves the mean by at most 1% of the stretches it reaches | `test_transient_v4_sample_does_not_retroactively_price_elapsed_blocks` |
 
@@ -1101,11 +1039,9 @@ regression test built from its PoC's walk, named for the property that stops it.
 | R-5 | spared bounty goes back on the route as bounty | `StakesAttacks.t.sol` |
 | R-7 | no granted key is evidence (issue #184), so a revoked one frames nobody | `CourtAttacks.t.sol`, `Granted.t.sol` |
 | R-8 | a check pays at least `MIN_CHECK_CENTS` | `test_aCheckPricedAtDustChecksNothing` |
-| D-1 | an HTTP binding's inception is its bind time | `test_aDnssecProofSignedBeforeTheBindingIsStale` |
-| D-2 | a returning witness takes its old slot | `test_enlistCyclingReusesTheSlot` |
+| D-1 | an HTTP binding's inception is its bind time | moot: HTTP binding removed (11 November 2026) |
 | D-3 | credit final after `CREDIT_FINAL_EPOCHS` (partly: see above) | `test_aFinalCreditCantBeTakenByAnEarlierRoot` |
 | D-5 | node-side check only (see above) | `recipe::a_body_never_runs_under_a_site_it_doesnt_call` |
-| 2026-11-04 #7a | a witness is excluded as a key of the requester's or wallet's only while that key is granted, unrevoked, unexpired and has signed for it (`linked`) | `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`, `test_http_aRevokedOrExpiredKeyNoLongerLinksAWitness` |
 | Argus M21 | the window opens only at the protocol's sum of others' paid use, not at the copier's own fee | `test_aCopiersOwnFeeFloorNeverStartsItsCreditClock` |
 | 2026-11-04 #7b | the credit window opens at the first paid use or the first correction, not at a `show` | `test_aCopyShownBeforeTheFirstClaimNeverBecomesFinal`, `test_aCreditGoesFinalAfterAPaidPlainClaim` |
 

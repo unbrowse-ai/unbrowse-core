@@ -503,19 +503,16 @@ async fn bounty_steps_report_release_and_decline_before_the_burn() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// External security review round 3, 2026-11-04. The bounty steps and witness duty are off until the owner turns them
-/// on: a new node, and a settings file from before either setting, read both as off.
+/// External security review round 3, 2026-11-04. The bounty steps are off until the owner turns them on: a new node,
+/// and a settings file from before the setting, read them as off.
 #[test]
-fn the_bounty_steps_and_witness_duty_are_off_until_the_owner_turns_them_on() {
+fn the_bounty_steps_are_off_until_the_owner_turns_them_on() {
     let home = store::scratch_home("autobounty-defaults");
     let d = store::Settings::default();
     assert!(!d.bounty_auto, "bounty steps off by default");
-    assert!(!d.witness, "witness duty off by default");
-    assert!(!store::load_settings().bounty_auto && !store::load_settings().witness, "a node with no settings file");
+    assert!(!store::load_settings().bounty_auto, "a node with no settings file");
     let mut older = serde_json::to_value(&d).unwrap();
     older.as_object_mut().unwrap().remove("bounty_auto");
-    older.as_object_mut().unwrap().remove("witness");
     std::fs::write(home.join("settings.json"), older.to_string()).unwrap();
-    let s = store::load_settings();
-    assert!(!s.bounty_auto && !s.witness, "a file from before either setting");
+    assert!(!store::load_settings().bounty_auto, "a file from before the setting");
 }

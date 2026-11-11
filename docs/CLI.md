@@ -64,7 +64,7 @@ starts a node rather than printing usage. Within a command, a subcommand it does
 |---|---|
 | `chain` | The chain the node runs on and why (`UNBROWSE_CHAIN` or the setting), its chain ID and RPC, and the deployment from its network file: Settlement, USDC, UNB, pool and block, or that Settlement isn't deployed. Reads no chain |
 | `chain devnet` \| `chain arc-testnet` \| `chain arc-mainnet` | Sets the chain from the next start. Warns when `UNBROWSE_CHAIN` in this shell names another |
-| `chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). The four values are the ones the papers leave OPEN (owner), fixed for the deployment's life and each required, with no default: `fraud.juror_stake` (whole UNB), `domain.deposit` and `domain.witness_fee` (whole USDC; the deposit must cover five fees) and `domain.minority_loss` (a share above 0 and at most 1, in whole basis points); a missing or zero one is refused before anything is sent (`chain::OpenValues`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
+| `chain deploy --juror-stake <unb> [--pool <usdc> <unb>]` | On a live chain only: deploys Settlement, its route stakes, and the tokens and pool the network file doesn't name, signed and paid by the node's key (`chain::deploy_shared`). `--juror-stake` is the value the papers leave OPEN (owner), fixed for the deployment's life and required, with no default: `fraud.juror_stake`, in whole UNB; a missing or zero one is refused before anything is sent (`chain::OpenValues`). `--pool` seeds the stand-in pool from the deployer's own balance, required beside a network's own USDC. On Arc mainnet it refuses to deploy its own UNB, pool or USDC, or to seed a pool: `UNBROWSE_ARC_MAINNET_POOL` (and `_UNB`) name the existing ones (`chain::mainnet_guard`, §7). Prints the addresses, writes `~/.unbrowse/networks/<name>.json`, and prints the JSON to put in `unbrowse-node/app/networks/<name>.json`. The runbook is [OPERATIONS.md](OPERATIONS.md) |
 
 ### bounty
 
@@ -95,11 +95,7 @@ this and says nothing.
 
 | Command | What it does and prints |
 |---|---|
-| `domain prove-http <domain>` | **Running node:** a domain proof by HTTP witnesses (R4.15, `domain_prove_http`). Prints the file to serve at `https://<domain>/.well-known/unbrowse-escrow` (`wallet=0x…`, the node's wallet), whether the site serves it now, which wallet it serves or why it couldn't be read, and the request it would send with its deposit (`deposit_usdc`: USDC, `domain.deposit`, OPEN; 0 until the owner sets it). Sends nothing |
-| `domain prove-http <domain> --send` | **Running node:** the same, then sends the request, paying the deposit, and prints its round id; refused while the site doesn't serve this wallet. The node's pass draws and settles the round |
-| `domain status <domain>` | **Running node:** the domain's wallet and how it was proven (`dnssec`, `http` or `none`), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether it is seasoned, and its open or binding round (`domain_status`), as JSON |
-| `domain witness` | Whether the node is a domain witness (the `witness` setting, off until you turn it on) |
-| `domain witness on` \| `domain witness off` | Turns it on or off from the next pass: off, the node takes itself off the witness list; answers it already gave keep their deposits until they settle or season |
+| `domain status <domain>` | **Running node:** the wallet the domain's DNSSEC proof names, the epoch its escrow is released from, and the escrow (`domain_status`), as JSON. A domain is proven by DNSSEC only (R4.14): a TXT record `wallet=0x…` at `_unbrowse.<domain>` in a signed zone, submitted with `Domains.claimEscrow`. A domain without DNSSEC can't be proven; its site share waits in escrow until it has DNSSEC and a proof is submitted, and the answer's `note` says so |
 
 ### max-fetch
 
@@ -122,7 +118,7 @@ this and says nothing.
 |---|---|
 | `network` | `off`, `on`, or `on, light`, with what each means |
 | `network on` | Joins the peer network as soon as the running node sees it, once the terms are acknowledged |
-| `network off` | Stays off the peer network from the next start; claims, staking and witness duties on the chain go on ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
+| `network off` | Stays off the peer network from the next start; claims and staking on the chain go on ([NETWORK.md §10](NETWORK.md#10-opting-out)) |
 | `network light` \| `network full` | Light mode on or off from the next start: only asks the network, seeds no fetched body ([NETWORK.md §8](NETWORK.md#8-seeding-light-mode-and-the-dark-set)) |
 
 ### browser
@@ -456,8 +452,7 @@ reveals the vote in its one epoch. It keeps what those steps need in `court.json
 It also settles this wallet's own frozen stake once a vote is over, closing the case if nobody has. The commands above
 stay for doing a step by hand, and `fraud_close` can be called again to take up backers it couldn't settle.
 | `unbond` | | Frees route stake that has cooled and withdraws the wallet's own UNB out of the bond, with no second wait |
-| `domain_prove_http` | `{domain, send}` | The file to serve for an HTTP domain proof, whether the site serves it, the deposit; with `send`, the request is sent and tracked (R4.15) |
-| `domain_status` | `{domain}` | Who a domain's wallet is and how it was proven, its escrow and backlog, any re-check, whether it is seasoned, and its round |
+| `domain_status` | `{domain}` | The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow; for an unproven domain, a `note` that only DNSSEC proves one |
 | `advance_day` | | Devnet only: mines an epoch of blocks, its clock moving with them |
 | `list_route` | `{id}` | Lists a route ([SHARING.md §2](SHARING.md#2-signed-listings-under-posted-roots)) |
 | `set_pricing` | `{fee, auto, floor, ceiling}` | The node's fee, and auto pricing |
