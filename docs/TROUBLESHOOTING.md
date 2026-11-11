@@ -15,6 +15,7 @@ log (for a systemd user service, `journalctl --user -u <unit>`). The window logs
 - ["Settlement isn't deployed on arc-testnet yet"](#settlement-isnt-deployed-on-arc-testnet-yet)
 - ["couldn't join the peer network ... 0 USDC for gas"](#couldnt-join-the-peer-network--0-usdc-for-gas)
 - [`npm install -g unbrowse` installs an old version](#npm-install--g-unbrowse-installs-an-old-version)
+- [`unb` says the node "took the request but hadn't answered after 330 s"](#unb-says-the-node-took-the-request-but-hadnt-answered-after-330-s)
 
 Fixes marked "fixed on `main`" ship in the first release after the change; until then, build from source
 ([README](../README.md#run-from-source)) or use the workaround given.
@@ -158,3 +159,14 @@ find other nodes' routes.
 
 **Fix.** Install from the [latest release](https://github.com/unbrowse-ai/unbrowse-core/releases): the macOS app, or
 the `unbrowse-<version>-<os>-<arch>` download for your machine, whose README says how to start it.
+
+## `unb` says the node "took the request but hadn't answered after 330 s"
+
+**Why.** `unb` waits 330 s for an answer (the node's `call_wait_secs`, as the SDKs do). A `do` that walks a page, or
+walks it again to learn, can take longer, and the node has no deadline of its own: when `unb` stops waiting, the work
+carries on on the node. Before this message (issue #544), `unb` said "couldn't reach the node ... Is the Unbrowse app
+running?" for this too, though the node was up.
+
+**Fix.** Nothing to restart: the node is running. Ask again once the work has ended. "Couldn't reach the node ...
+Is the Unbrowse app running?" now means the connection itself failed, and "answered ..., but not with JSON" means
+something other than the node answers at `UNBROWSE_NODE`.
