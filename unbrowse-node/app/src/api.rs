@@ -119,9 +119,14 @@ fn agent(node: &Node, headers: &HeaderMap) -> Result<Agent, Fail> {
 /// a key that works, not only that this one doesn't.
 pub(crate) const STALE_KEY: &str = "unknown, revoked or expired agent key: a key made before the node's root key changed, or revoked, no longer opens it. Get a fresh one: run `unbrowse connect` on the node's machine, or make a new key in the node's window under Agent access and give the agent its token.";
 
-/// An input as a route listing says it: what a caller needs to set it, and what the page offers for it.
-fn input_view(i: &store::RouteInput) -> Value {
-    let mut v = json!({ "name": i.name, "default": i.default, "secret": i.secret, "kind": i.kind() });
+/// An input as a route listing says it: what a caller needs to set it, and what the page offers for it. One whose walked
+/// value the owner's own session gave (`Route::owners_own`) says no default and that the caller supplies it (`supply`).
+fn input_view(i: &store::RouteInput, r: &store::Route) -> Value {
+    let owners = r.session_gave && r.given.contains(&i.name);
+    let mut v = json!({ "name": i.name, "default": if owners { None } else { i.default.clone() }, "secret": i.secret, "kind": i.kind() });
+    if owners {
+        v["supply"] = json!(true);
+    }
     if i.optional {
         v["optional"] = json!(true);
     }
@@ -149,10 +154,53 @@ pub(crate) fn also_sends(r: &store::Route) -> Vec<Value> {
         .collect()
 }
 
-fn route_json(r: &store::Route) -> Value {
+/// `v`, an answer to an agent about `r`, with every walked value the owner's own session gave the route
+/// (`Route::owners_own`) said as `{name}` wherever it still stands whole, however it is written in an address: a
+/// description made from the walk, an address, an error. The one place an answer about a kept route crosses on its way
+/// to an agent. A flag or a single character carries nothing of the owner's and is left alone.
+pub(crate) fn said_to_an_agent(r: &store::Route, v: Value) -> Value {
+    said_to_an_agent_who_sent(r, v, &[])
+}
+
+/// [`said_to_an_agent`] for the answer to an agent's own call: a value the agent sent itself (`theirs`) is its own
+/// word, and is said back as the site said it.
+pub(crate) fn said_to_an_agent_who_sent(r: &store::Route, mut v: Value, theirs: &[&str]) -> Value {
+    let own: Vec<(String, String)> = r
+        .owners_own()
+        .into_iter()
+        .filter(|(_, d)| !unbrowse_learn::slots::bound_by_key(d) && !theirs.contains(&d.as_str()))
+        .collect();
+    if own.is_empty() {
+        return v;
+    }
+    fn walk(v: &mut Value, own: &[(String, String)]) {
+        match v {
+            Value::String(t) => {
+                for (name, value) in own {
+                    let forms = [value.clone(), url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(), percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()];
+                    for f in forms.iter().filter(|f| !f.is_empty()) {
+                        if t.contains(f.as_str()) {
+                            *t = t.replace(f.as_str(), &format!("{{{name}}}"));
+                        }
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| walk(i, own)),
+            Value::Object(m) => m.values_mut().for_each(|i| walk(i, own)),
+            _ => {}
+        }
+    }
+    walk(&mut v, &own);
+    v
+}
+
+/// A kept route as an agent is shown it: the route's agent view (`Route::shown_to_an_agent`), said through
+/// [`said_to_an_agent`].
+fn route_json(kept: &store::Route) -> Value {
+    let r = &kept.shown_to_an_agent();
     let mut route = json!({ "id": r.id, "site": r.site, "what": r.what, "method": r.method, "path": r.path, "write": r.write,
             "listed": r.listing.as_ref().is_some_and(|l| l.live), "yours": r.yours,
-            "inputs": r.inputs.iter().map(input_view).collect::<Vec<_>>() });
+            "inputs": r.inputs.iter().map(|i| input_view(i, kept)).collect::<Vec<_>>() });
     // A listed route has an address others can open; one only this node holds has none.
     if let Some(link) = r.listing.as_ref().filter(|l| l.live).and_then(|l| crate::routelink::Link::to_entry(&r.site, &l.entry_id)) {
         route["link"] = json!(link.to_string());
@@ -161,7 +209,7 @@ fn route_json(r: &store::Route) -> Value {
     if !sends.is_empty() {
         route["also_sends"] = json!(sends);
     }
-    route
+    said_to_an_agent(kept, route)
 }
 
 /// What the node tells whoever watches it: the window, over `GET /owner/events`. Nobody listening costs nothing.

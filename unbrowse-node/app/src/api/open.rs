@@ -101,7 +101,7 @@ mod tests {
         let entry = format!("0x{}", "ab".repeat(32));
         let route = |id: &str, site: &str, live: bool| -> store::Route {
             serde_json::from_value(json!({ "id": id, "site": site, "what": "Search flights", "method": "GET", "path": "/f", "root": format!("https://{site}/"),
-                "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+                "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
                 "graph": { "provisional": false, "steps": [] },
                 "listing": { "entry_id": entry, "tx": "0x0", "listed_at": 1, "live": live } }))
             .unwrap()

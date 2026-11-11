@@ -476,10 +476,20 @@ impl Bodies for Served {
     }
 }
 
-/// Whether this node serves its own listing of `route_id`: only while the route is listed. A delisted route is withdrawn
-/// between nodes by no longer being served or spread (R2.16), whatever its listing's book entry or the chain still say.
+/// Whether the node's own route stands as listed today: its listing is live, and the route would be listed now, through
+/// the same check every new listing crosses (`recipe::of_route`, the evidence guard and the whole-value checks with it).
+/// A listing made under an older reader, or by a build from before a guard existed, stands only while that holds: one
+/// that fails it is served, spread and announced no more from this moment, before its withdrawal lands
+/// (`autolist::withdraw_refused`). The one reader of whether the node's own listing stands.
+pub fn listed_today(r: &store::Route) -> bool {
+    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok()
+}
+
+/// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A
+/// delisted route is withdrawn between nodes by no longer being served or spread (R2.16), whatever its listing's book
+/// entry or the chain still say, and so is one whose route would no longer be listed.
 fn serves_own(route_id: &str, routes: &[store::Route]) -> bool {
-    routes.iter().any(|r| r.id == route_id && r.listing.as_ref().is_some_and(|l| l.live))
+    routes.iter().any(|r| r.id == route_id && listed_today(r))
 }
 
 /// Stops announcing the bodies of `route_id`'s listings, once the route is delisted, unless the node still serves one
@@ -701,8 +711,7 @@ pub fn seeds_kept_body(settings: &store::Settings) -> bool {
 pub async fn provide_all(node: &Node) {
     trim(node).await;
     let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
-    let live: std::collections::HashSet<String> =
-        store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| r.id.clone()).collect();
+    let live: std::collections::HashSet<String> = store::load_routes().iter().filter(|r| listed_today(r)).map(|r| r.id.clone()).collect();
     let mut said = std::collections::HashSet::new();
     for p in listing::load_book(&node.chain).current().into_iter().filter(|p| live.contains(&p.listing.route_id)) {
         if on_disk.contains(&p.listing.content_id) && said.insert(p.listing.content_id.clone()) {
@@ -1382,14 +1391,18 @@ mod tests {
         let route = |id: &str, live: Option<bool>| {
             let mut r: store::Route = serde_json::from_value(serde_json::json!({
                 "id": id, "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
-                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false,
-                "provisional": false, "learned_at": 1, "graph": { "steps": [], "provisional": false }
+                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false,
+                "provisional": false, "learned_at": 1, "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200,
+                    "url": "https://shop.example/api/items", "needs_browser": false, "fields": [], "response_shape": { "items": [{ "id": "number" }] } }] }
             }))
             .unwrap();
             r.listing = live.map(|live| store::Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live });
             r
         };
         let routes = [route("listed", Some(true)), route("delisted", Some(false)), route("never", None)];
+        // A route that would no longer be listed (judged by no reader this build knows) is served no more either.
+        let stale = store::Route { read_by: None, ..route("stale", Some(true)) };
+        assert!(!serves_own("stale", &[stale]), "a listing stands only while its route would be listed today");
         assert!(serves_own("listed", &routes));
         assert!(!serves_own("delisted", &routes), "withdrawn by no longer being served (R2.16)");
         assert!(!serves_own("never", &routes));
@@ -1561,6 +1574,7 @@ mod tests {
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "steps": steps, "provisional": false })).unwrap();
         let mut r = store::Route::from_graph("r1-abc".into(), "GET".into(), "https://shop.example/".into(), graph).unwrap();
         r.walk_without_fragment = true;
+        r.read_by = Some(crate::store::ReadBy::current());
         r.fetched = Some(store::Fetched {
             entry_id: format!("{:#x}", chain::test_entry("r1")),
             route_id: "r1".into(),
@@ -1968,7 +1982,7 @@ mod tests {
         let mut r: store::Route = serde_json::from_value(serde_json::json!({
             "id": format!("{route_id}-kept"), "site": "127.0.0.1", "what": "Search items", "method": method, "path": path,
             "root": format!("http://127.0.0.1:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": write, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": write, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": method, "status": 200, "url": format!("http://127.0.0.1:{port}{path}?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
@@ -2759,7 +2773,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "route-items", "site": "shop.localtest.me", "what": "Search items", "method": "GET", "path": "/api/items",
             "root": format!("http://shop.localtest.me:{port}/?q=lamps"), "inputs": [{ "name": "q", "secret": false, "default": "lamps" }],
-            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "write": false, "provisional": false, "learned_at": 1,
+            "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
             "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://shop.localtest.me:{port}/api/items?q={{q}}"),
                 "needs_browser": false, "response_shape": { "items": [{ "id": "number", "name": "string" }] },
                 "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },

@@ -363,6 +363,7 @@ export type KeptRoute = {
   share?: boolean;
   page_made?: string[] | null;
   walk_without_fragment?: boolean;
+  read_by?: { addresses: number; page_made: number };
   given?: string[];
   session_gave?: boolean;
   graph: Record<string, unknown>;
@@ -566,6 +567,7 @@ export type RouteInput = {
   secret: boolean;
   kind?: "text" | "file";
   optional?: boolean;
+  supply?: boolean;
   options?: { value: string; label?: string }[];
 };
 export type RouteStep = { method: string; host: string; path: string };
