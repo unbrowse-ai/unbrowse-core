@@ -90,6 +90,11 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn("schedule:", qa)
         self.assertNotRegex(qa, r"(?m)^  push:")
         self.assertNotIn("pull_request:", qa)
+        # It posts on no pull request, so no job of it holds a permission to: its report goes in the run's summary.
+        self.assertNotIn("pull-requests: write", qa)
+        self.assertNotIn("gh pr comment", qa)
+        header = "\n".join(line for line in qa.splitlines() if line.startswith("#"))
+        self.assertNotRegex(header, r"built from the pull request|goes on the pull request|comment goes on")
         polish = (ROOT / ".github/workflows/sdk-polish.yml").read_text()
         self.assertIn("if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/staging'", polish)
 
