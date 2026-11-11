@@ -137,7 +137,9 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "card_limit" if a.get("per_payment").and_then(Value::as_f64) == Some(0.0) => None,
         "card_limit" => Some(format!(
             "Something on this computer is asking Unbrowse to save per-payment {} and per-day {} limits for card {} on {}. These limits do not authorize a card action: each use still needs your approval because the node cannot bind the amount and currency to the outgoing charge. {only}",
-            number("per_payment"), number("per_day"), said("card"), said("site"))),
+            number("per_payment"), number("per_day"), said("card"),
+            // The site as the limit is kept, its registrable domain, which covers every host under it: not the text sent.
+            a.get("site").and_then(Value::as_str).and_then(|s| crate::vault::limit_site(s).ok()).unwrap_or_else(|| "?".into()).chars().take(120).collect::<String>())),
         "agent_set_cap" => Some(format!("Something on this computer is asking Unbrowse to let agent key {} spend up to {} USDC an epoch. {only}", number("index"), number("cap_usdc"))),
         "agent_create" => Some(format!(
             "Something on this computer is asking Unbrowse to make a new agent key, \"{}\", that may spend up to {} USDC an epoch for {} days, and to hand back its token. {only}",
@@ -1511,6 +1513,16 @@ mod tests {
     /// External security review round 2, 2026-11-04, item 4 (Lewis: the node's dialog is enough). The owner answers in
     /// the node's own dialog, whoever sends the command: exactly these commands wait on it, so none of them runs on the
     /// owner's token alone, and no other command is held up by a question.
+    /// The owner is asked about a card limit on the site it is kept under, its registrable domain covering every host
+    /// below it, not on the host as it was sent.
+    #[test]
+    fn the_card_limit_question_names_the_site_the_limit_is_kept_under() {
+        let q = asks_the_owner("card_limit", &serde_json::json!({ "card": "visa", "site": "https://checkout.pay.shop.co.uk/basket", "per_payment": 50.0, "per_day": 80.0 })).unwrap();
+        assert!(q.contains(" on shop.co.uk."), "{q}");
+        assert!(!q.contains("checkout.pay"), "{q}");
+        assert_eq!(crate::vault::limit_site("checkout.pay.shop.co.uk").unwrap(), "shop.co.uk");
+    }
+
     #[test]
     fn the_node_asks_the_owner_for_exactly_the_commands_that_hand_out_a_secret_a_key_or_more_to_spend() {
         let _home = store::scratch_home("asked-invariant");
