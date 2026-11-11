@@ -29,7 +29,7 @@ const canned = .{
     .{ .routes, "[{\"id\":\"r1\",\"site\":\"crates.io\",\"what\":\"search Rust crates\",\"method\":\"GET\",\"path\":\"/api/v1/crates?q={q}\",\"root\":\"crates.io\",\"inputs\":[{\"name\":\"q\",\"secret\":false,\"default\":null}],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":7,\"passed\":7,\"last_ms\":420,\"last_at\":1,\"last_error\":null},\"listing\":null}," ++
         "{\"id\":\"r2\",\"site\":\"www.npmjs.com\",\"what\":\"search npm packages\",\"method\":\"GET\",\"path\":\"/search?q={q}\",\"root\":\"www.npmjs.com\",\"inputs\":[],\"steps\":1,\"browser_assisted\":false,\"write\":false,\"provisional\":false,\"learned_at\":1,\"stats\":{\"calls\":3,\"passed\":1,\"last_ms\":311,\"last_at\":1,\"last_error\":\"the target answered, but not in the recorded shape\"},\"listing\":null}]" },
     .{ .sites, "[{\"host\":\"crates.io\",\"walked\":1},{\"host\":\"unbrowse.ai\",\"walked\":null}]" },
-    .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"entries\":1.5,\"holding\":0.25,\"lines\":12,\"by_day\":[[20745,0.5],[20746,1.25]]}}" },
+    .{ .wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"earned\":{\"entries\":1.5,\"staking\":0.25,\"lines\":12,\"by_day\":[[20745,0.5],[20746,1.25]]},\"to_claim\":0}" },
 };
 
 fn load(a: *App) void {
@@ -145,7 +145,11 @@ test "overview shows the node, its routes and what needs a look" {
     try std.testing.expect(t.hasText("studio-mac"));
     try std.testing.expect(t.containsText("2 routes learned."));
     try std.testing.expect(t.hasText("search npm packages failed its last call"));
-    try std.testing.expect(t.hasText("$1.75"));
+    // The route share its routes' paid uses sent, and apart, what its coin stakes earned.
+    try std.testing.expect(t.hasText("$1.50"));
+    try std.testing.expect(t.hasText("Your routes' share of 12 paid uses, all time"));
+    try std.testing.expect(t.hasText("$0.25"));
+    try std.testing.expect(!t.containsText("serving node"));
     try std.testing.expect(t.hasText("Online"));
     // Pause node saves the settings with paused set, keeping the rest.
     try t.clickText("Pause node");
@@ -273,10 +277,13 @@ test "an expired agent key says so on Agent access, and Money sends the owner th
     try std.testing.expect(t.containsText("Expired: this key is refused"));
 }
 
-test "a cash-out with nothing vested doesn't read as sent" {
+test "a cash-out with nothing waiting doesn't read as sent" {
     const cashedOut = @import("app.zig").cashedOut;
-    try std.testing.expectEqualStrings("Nothing was ready to cash out yet.", cashedOut("\"\""));
-    try std.testing.expectEqualStrings("Sent.", cashedOut("\"0xabc\""));
+    // `collect_earnings` answers the transactions it sent: none when nothing was waiting.
+    try std.testing.expectEqualStrings("Nothing was waiting to cash out.", cashedOut("[]"));
+    try std.testing.expectEqualStrings("Nothing was waiting to cash out.", cashedOut(" [ ]\n"));
+    try std.testing.expectEqualStrings("Sent.", cashedOut("[\"0xabc\"]"));
+    try std.testing.expectEqualStrings("Sent.", cashedOut("[\"0xabc\",\"0xdef\"]"));
 }
 
 test "a grant running out is said on Money without opening Advanced" {
@@ -496,7 +503,7 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
-test "Earn from routes I use is off by default, says its risk, and turns on through the node with the budget given" {
+test "the first buy when launching my entries' coins is none by default, says the node spends it by itself, and saves through its own command" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -506,16 +513,24 @@ test "Earn from routes I use is off by default, says its risk, and turns on thro
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     a.go(.settings);
-    // Verifying sits under Settings' Advanced fold.
+    // It sits under Settings' Advanced fold.
+    t.settle(1);
+    try std.testing.expect(!t.hasText("Launch my entries' coins"));
     a.settings_advanced = true;
     t.settle(1);
-    try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.auto_stake_unb);
-    try std.testing.expect(t.hasText("Earn from routes I use"));
-    try std.testing.expect(t.hasText(@import("screens/settings.zig").autoStakeRisk));
-    a.auto_stake_field.set("5000");
+    // An older node's settings leave it out: none, the node's default.
+    try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.coin_dev_buy_unb);
+    try std.testing.expect(t.hasText("Launch my entries' coins"));
+    try std.testing.expect(t.hasText("Off: the node launches no coin by itself."));
+    try std.testing.expect(t.hasText(@import("screens/settings.zig").devBuySaid));
+    try std.testing.expect(t.hasText("0, the default, launches none."));
+    try std.testing.expect(!t.containsText("security hold"));
+    try std.testing.expect(!t.containsText("fraud"));
+    a.dev_buy_field.set("5000");
     t.settle(1);
-    try t.clickText("Turn on");
-    try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":5000}", a.store.lastLog());
+    try t.clickText("Save first buy");
+    // Its own command, never a settings save: the node asks the owner before it is raised.
+    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":5000}", a.store.lastLog());
 }
 
 test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
@@ -1198,7 +1213,7 @@ test "a node that can't start yet says the one amount that starts it; sharing is
 }
 
 const money_empty = "{\"balance\":\"0.00\",\"available_to_spend\":\"0.00\",\"needed_to_start\":\"0.80\",\"add_funds_url\":\"https://unbrowse.ai/fund/#node=0x1234567890abcdef1234567890abcdef12345678&chain=5042002&min=0.80&nonce=n1\",\"payments\":\"open\"," ++
-    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\",\"on_hold\":\"0.00\",\"security_hold\":\"0.00\"}}";
+    "\"parts\":{\"at_address\":\"0.00\",\"kept_for_fees\":\"0.00\",\"deposit\":\"0.00\",\"account_deposit\":null,\"signed\":\"0.00\"},\"agents\":[],\"earnings\":{\"available\":\"0.00\"}}";
 
 test "the node's address shows and copies with no Settlement deployed, from Money's Advanced, the sidebar and Already have USDC?" {
     const a = try std.testing.allocator.create(App);
@@ -1246,7 +1261,7 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     defer a.deinit();
     load(a);
     // A split unlike the contract's, so the text can only have come from the node's answer.
-    a.store.put(.wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.5,\"split\":{\"contributor\":60,\"site\":20,\"platform\":10,\"serving\":5,\"burn\":5}}");
+    a.store.put(.wallet, "{\"address\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"fee\":0.5,\"split\":{\"contributor\":60,\"site\":35,\"platform\":0,\"serving\":0,\"burn\":5}}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1180, .height = 900 });
     defer t.deinit();
@@ -1257,8 +1272,8 @@ test "the price dialog quotes the split the node states, fees in USDC" {
     a.open(.pricing);
     a.fields[0].set("0.5");
     t.settle(1);
-    try std.testing.expect(t.containsText("60% comes to you, 20% to the site, 5% to the nodes that serve it, 10% to the platform and 5% is a network fee"));
-    try std.testing.expect(t.containsText("You earn 0.3000 USDC"));
+    try std.testing.expect(t.containsText("60% goes to the route's coin, paying whoever stakes it, or to you while the route has no coin; 35% goes to the site and 5% is a network fee"));
+    try std.testing.expect(t.containsText("0.3000 USDC of it goes to the route's coin each time an agent's fetch passes"));
     try std.testing.expect(!t.containsText("UNB a fetch"));
 }
 
@@ -1415,37 +1430,42 @@ test "a node with no linked wallet says it is on the network with its own, and o
     try std.testing.expectEqualStrings("unlink {}", a.store.lastLog());
 }
 
-test "Earn from routes I use starts at 0 and goes on only with a budget the owner gives" {
+test "the first buy starts at 0, goes up only with a number the owner gives, and 0 launches none again" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_unb\":0}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
     a.go(.settings);
-    // Verifying sits under Settings' Advanced fold.
     a.settings_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("Off until you give a budget above 0. It starts at 0, and the node never picks one."));
+    try std.testing.expectEqualStrings("0", a.dev_buy_field.text());
     const before = a.store.log.items.len;
-    // At 0, nothing to turn on: the button waits for a budget.
-    _ = t.clickText("Turn off") catch {};
+    // At what the node has already, and at what isn't a number, nothing is sent.
+    _ = t.clickText("Save first buy") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
-    a.auto_stake_field.set("2500");
+    a.dev_buy_field.set("lots");
     t.settle(1);
-    try t.clickText("Turn on");
-    try std.testing.expectEqualStrings("earn_from_use {\"on\":true,\"budget_unb\":2500}", a.store.lastLog());
-    // On, 0 turns it off, with no budget sent.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":2500}");
+    _ = t.clickText("Save first buy") catch {};
+    try std.testing.expectEqual(before, a.store.log.items.len);
+    a.dev_buy_field.set("2500");
     t.settle(1);
-    a.auto_stake_field.set("0");
+    try t.clickText("Save first buy");
+    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":2500}", a.store.lastLog());
+    // The node's answer: on, and it says plainly that the node spends that UNB by itself, for each new entry.
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_unb\":2500}");
     a.store.running_n = 0;
     t.settle(1);
-    try t.clickText("Turn off");
-    try std.testing.expectEqualStrings("earn_from_use {\"on\":false,\"budget_unb\":null}", a.store.lastLog());
+    try std.testing.expect(t.containsText("On: for each entry newly credited to you, the node launches its coin with a first buy of 2,500.00 UNB from your wallet, by itself."));
+    // 0 launches none again.
+    a.dev_buy_field.set("0");
+    t.settle(1);
+    try t.clickText("Save first buy");
+    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":0}", a.store.lastLog());
 }
 
 test "Keeping card security codes is off until the owner turns it on, and says what it costs" {
@@ -1475,12 +1495,10 @@ test "Keeping card security codes is off until the owner turns it on, and says w
     try std.testing.expectEqualStrings("keep_card_codes {\"on\":false}", a.store.lastLog());
 }
 
-const earnings_some = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"verifying\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0.0033,\"held\":0}," ++
-    "\"vesting\":0.0165,\"withdrawable\":0}";
+const earnings_some = "{\"staking\":{\"earned\":0.0165,\"claimed\":0.0045,\"to_claim\":0.012},\"contributor\":{\"earned\":0.0033,\"claimed\":0,\"to_claim\":0.0033}," ++
+    "\"pool_fees_unb\":0,\"pool_fees_coins\":0,\"routes_paid\":0.05,\"to_claim\":0.0153}";
 
-test "earnings show your routes, verifying and serving apart, and one tap collects what waits in the pools" {
+test "earnings show staking and contributing apart, paid whole, and Cash out takes everything waiting" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -1491,55 +1509,90 @@ test "earnings show your routes, verifying and serving apart, and one tap collec
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2600 });
     defer t.deinit();
     a.go(.wallet);
-    a.money_advanced = true;
     a.store.put(.earnings, earnings_some);
     t.settle(1);
-    try std.testing.expect(t.hasText("From your routes"));
-    try std.testing.expect(t.hasText("From verifying"));
-    try std.testing.expect(!t.hasText("From serving"));
-    try std.testing.expect(t.hasText("0.0165"));
-    try std.testing.expect(t.containsText("Every payout is on hold for 14 days"));
-    try t.clickText("Collect 0.0033 USDC");
+    // On the main path, without opening Advanced: what is ready to take, and nothing on hold.
+    try std.testing.expect(!a.money_advanced);
+    try std.testing.expect(t.hasText("Ready to take"));
+    try std.testing.expect(t.hasText("$0.02"));
+    try std.testing.expect(!t.hasText("On hold"));
+    try std.testing.expect(!t.hasText("Security hold"));
+    try t.clickText("Cash out");
     try std.testing.expectEqualStrings("collect_earnings {}", a.store.lastLog());
-    // Collected, and serving that paid: its row shows; nothing to collect now.
-    a.store.put(.earnings, "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165},\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033},\"serving\":{\"earned\":0.00055,\"vesting\":0.00055},\"vesting\":0.02035,\"withdrawable\":0}");
+    a.store.running_n = 0;
+    a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("From serving"));
-    try std.testing.expect(t.hasText("0.0006") or t.hasText("0.0005"));
+    try std.testing.expect(t.hasText("From staking route coins"));
+    try std.testing.expect(t.hasText("As contributor"));
+    try std.testing.expect(t.hasText("0.0120"));
+    try std.testing.expect(t.hasText("0.0033"));
+    try std.testing.expect(t.containsText("nothing is on hold and nothing vests"));
+    try std.testing.expect(t.containsText("Your entries' paid fetches sent 0.0500 USDC to their coins"));
+    // One Cash out, on the main path: Advanced has no second one.
+    try std.testing.expect(!t.hasText("Collect"));
+    // All taken: nothing waits, and Cash out has nothing to send.
+    a.store.put(.earnings, "{\"staking\":{\"earned\":0.0165,\"claimed\":0.0165,\"to_claim\":0},\"contributor\":{\"earned\":0.0033,\"claimed\":0.0033,\"to_claim\":0},\"to_claim\":0}");
+    t.settle(1);
+    try std.testing.expect(t.hasText("$0.00"));
     const before = a.store.log.items.len;
-    _ = t.clickText("Collect") catch {};
+    _ = t.clickText("Cash out") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
 }
 
-test "the security hold and verifying are explained where their controls are, under Advanced" {
+const entry_one = "0x1111111111111111111111111111111111111111111111111111111111111111";
+const holdings_some = "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\"," ++
+    "\"state\":\"trading\",\"held\":250,\"lots\":[{\"delay\":86400,\"earning\":1200,\"pending\":300,\"unstaking\":0,\"ready_at\":0}," ++
+    "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012,\"owed_unb\":0,\"owed_coins\":0," ++
+    "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400}";
+const holdings_unchecked = "{\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\",\"state\":\"trading\"," ++
+    "\"lots\":[{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"checked\":false,\"latest_passed\":false}],\"fetch_delay\":86400}";
+
+test "route coins are listed under Advanced in place of the security hold: what is staked, asked back, earned and parked" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
+    a.store.put(.coin_holdings, holdings_some);
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
+    try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 3200 });
     defer t.deinit();
     a.go(.wallet);
+    a.store.put(.coin_holdings, holdings_some);
+    a.now = 2000;
     t.settle(1);
-    try std.testing.expect(!t.hasText("Staked on routes"));
+    // The main path says what the coins are worth; the list waits under Advanced.
+    try std.testing.expect(t.hasText("4.30"));
+    try std.testing.expect(t.hasText("1 route coin, staked or not, at today's prices. Their value can change"));
+    try std.testing.expect(!t.hasText("0x1111…1111"));
     a.money_advanced = true;
     t.settle(1);
-    try std.testing.expect(t.hasText("Security hold"));
-    try std.testing.expect(t.hasText("Staked on routes"));
-    try std.testing.expect(t.containsText("Your security hold is the UNB you stake on routes, behind your identity."));
-    try std.testing.expect(t.containsText("Stake you take off a route cools for 30 days, still in the hold, then comes back to you."));
-    try std.testing.expect(!t.hasText("Add to the hold"));
-    try std.testing.expect(!t.containsText("Join price"));
-    try std.testing.expect(!t.containsText("Delegate"));
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"auto_stake_unb\":0,\"check_budget_usdc\":0.25}");
-    a.go(.settings);
-    a.settings_advanced = true;
+    try std.testing.expect(t.hasText("0x1111…1111"));
+    try std.testing.expect(t.hasText("Trading"));
+    try std.testing.expect(t.hasText("250.00 coins not staked"));
+    // Staked, with its lot's exit delay; asked back, ready, and taken back here.
+    try std.testing.expect(t.hasText("1,500.00"));
+    try std.testing.expect(t.hasText("1 day exit delay"));
+    try std.testing.expect(t.hasText("400.00"));
+    try std.testing.expect(t.hasText("Ready now"));
+    try std.testing.expect(t.hasText("0.0120 USDC"));
+    try std.testing.expect(t.hasText("0.5000 USDC"));
+    try std.testing.expect(!t.containsText("Not earning"));
+    try std.testing.expect(t.hasText("The coins your paid fetches buy are staked with a 1 day exit delay."));
+    try std.testing.expect(t.containsText("Coins you ask back stop earning at once"));
+    try std.testing.expect(!t.containsText("Security hold"));
+    try std.testing.expect(!t.containsText("security hold"));
+    try std.testing.expect(!t.hasText("Staked on routes"));
+    try t.clickText("Take back");
+    try std.testing.expectEqualStrings("coin_withdraw {\"entry\":\"" ++ entry_one ++ "\",\"delay\":604800}", a.store.lastLog());
+    // Not ready yet: nothing to take back. Not checked: it says why the stake earns nothing.
+    a.store.running_n = 0;
+    a.now = 500;
+    a.store.put(.coin_holdings, holdings_unchecked);
     t.settle(1);
-    try std.testing.expect(t.containsText("Stake is hold put on a route."));
-    try std.testing.expect(t.containsText("share 30% of what its learner earns"));
-    try std.testing.expect(t.containsText("spending at most $0.25 a day on checks"));
-    try std.testing.expect(t.containsText("all its backers together lose at most 10 times the fraudster's own bond"));
+    try std.testing.expect(!t.hasText("Ready now"));
+    try std.testing.expect(!t.hasText("Take back"));
+    try std.testing.expect(t.containsText("Not earning: its stake earns once you have checked the entry"));
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {
@@ -1573,7 +1626,7 @@ test "before the account's permission runs out, Money's Advanced asks to renew i
 /// The node's own answers, when UNB_CANNED_DIR names a folder of them (`<resource>.json`), in place of the canned ones.
 fn loadReal(a: *App) void {
     const dir = std.c.getenv("UNB_CANNED_DIR") orelse return;
-    inline for (.{ .wallet, .earnings, .owner_nodes, .settings, .link_status, .identity, .chain_status, .agents_list, .agents_spend, .funding }) |r| {
+    inline for (.{ .wallet, .earnings, .coin_holdings, .owner_nodes, .settings, .link_status, .identity, .chain_status, .agents_list, .agents_spend, .funding }) |r| {
         var buf: [512]u8 = undefined;
         if (std.fmt.bufPrint(&buf, "{s}/{s}.json", .{ std.mem.span(dir), @tagName(r) })) |path| {
             if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(1 << 20))) |bytes| {
@@ -1584,18 +1637,17 @@ fn loadReal(a: *App) void {
     }
 }
 
-const real_earnings = "{\"routes\":{\"earned\":0.0165,\"vesting\":0.0165,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"serving\":{\"earned\":0,\"vesting\":0,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"verifying\":{\"earned\":0.0033,\"vesting\":0.0033,\"withdrawable\":0,\"withdrawn\":0,\"to_bond\":0,\"uncollected\":0,\"held\":0}," ++
-    "\"vesting\":0.0198,\"withdrawable\":0}";
+const real_earnings = "{\"staking\":{\"earned\":0.0165,\"claimed\":0,\"to_claim\":0.0165},\"contributor\":{\"earned\":0.0033,\"claimed\":0,\"to_claim\":0.0033}," ++
+    "\"pool_fees_unb\":0,\"pool_fees_coins\":0,\"routes_paid\":0.0198,\"to_claim\":0.0198}";
 
-test "the wallet's earnings and the verifying explanation, as a node answers them (snapped with UNB_SNAP_DIR)" {
+test "the wallet's earnings and route coins, and the first buy setting, as a node answers them (snapped with UNB_SNAP_DIR)" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
     a.store.put(.earnings, real_earnings);
+    a.store.put(.coin_holdings, holdings_some);
     a.store.put(.link_status, "{\"owner\":\"0x7c6db736a3cf25060d6139455b24e5fdba6a7871\",\"waiting\":false,\"error\":null}");
     a.store.put(.owner_nodes, "{\"wallet\":\"0x7C6db736A3cF25060d6139455B24E5FDbA6a7871\",\"deposit_usdc\":10,\"keys\":[],\"renew_by\":null}");
     loadReal(a);
@@ -1605,17 +1657,19 @@ test "the wallet's earnings and the verifying explanation, as a node answers the
     a.go(.wallet);
     a.money_advanced = true;
     a.store.put(.earnings, real_earnings);
+    a.store.put(.coin_holdings, holdings_some);
     loadReal(a);
     t.settle(1);
     try std.testing.expect(t.hasText("Earnings"));
-    try std.testing.expect(t.hasText("From your routes"));
+    try std.testing.expect(t.hasText("Route coins"));
+    try std.testing.expect(t.hasText("From staking route coins"));
     snap(&t, "wallet-earnings");
     a.go(.settings);
     a.settings_advanced = true;
     loadReal(a);
     t.settle(1);
-    try std.testing.expect(t.hasText("Earn from routes I use"));
-    snap(&t, "settings-verifying");
+    try std.testing.expect(t.hasText("Launch my entries' coins"));
+    snap(&t, "settings-coin-dev-buy");
 }
 
 test "a failing route's error as long as a page is shown cut short, so the Node screen draws at once" {
