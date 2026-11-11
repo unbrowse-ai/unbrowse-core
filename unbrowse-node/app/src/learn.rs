@@ -331,7 +331,8 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
             None => format!("the walk failed: {e}"),
         }
     })?;
-    if !jar.cookies.is_empty() {
+    // The browser's answer is the judge of the jar's cookies, even when it holds none.
+    if !jar.cookies.is_empty() || jar.judged {
         let before: HashMap<String, String> = store::read_json::<std::collections::BTreeMap<String, String>>(&store::jar_path(&host), &unbrowse_files::JAR).into_iter().collect();
         walked_into_jar(&host, jar.cookies.iter().chain(jar.tokens.iter()).map(|(k, v)| (k.clone(), v.clone())).collect(), jar.domains.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         // What the walk's browser knew of each cookie beyond its value (its path, whether it is HttpOnly), beside the
@@ -3775,15 +3776,18 @@ pub(crate) fn refresh_jar(host: &str, site: &str) {
     // One cookie per name, each with its own line's reach and facts (`mint::browser_lines`).
     let held = unbrowse_learn::mint::held_for(&answer, host);
     let before: HashMap<String, String> = old.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let jar = unbrowse_learn::mint::jar_with(old, &held, host, &stays);
-    if !jar.is_empty() {
+    // A browser that answered is the judge of what the jar holds, even when it holds nothing for the host: a session the
+    // site ended there leaves the jar too. No browser asked changes nothing.
+    let answered = unbrowse_learn::mint::browser_answered(&answer);
+    let jar = if held.is_empty() && answered { old.into_iter().filter(|(k, _)| stays.contains(k)).collect() } else { unbrowse_learn::mint::jar_with(old, &held, host, &stays) };
+    if !jar.is_empty() || answered {
         let _ = store::write_json(&jar_path, &unbrowse_files::JAR, &jar);
         unbrowse_learn::client::note_cookie_facts(&store::jars_dir(), host, &unbrowse_learn::mint::facts_of(&answer, host), &before);
         // The browser is the truth for cookies, and for how far each goes: the reach of a cookie it holds set for
         // the site's domain is rewritten beside the jar with it, so a call sends each cookie where this browser
         // would — down the site, while a cookie set for the one host stays the jar's word alone. A browser holding
         // nothing changes neither, as `jar_with` has it.
-        if !held.is_empty() {
+        if !held.is_empty() || answered {
             let scope = unbrowse_learn::mint::scopes_of(&answer, host);
             let _ = store::write_json(&store::jar_scope_path(host), &unbrowse_files::JAR, &scope);
         }

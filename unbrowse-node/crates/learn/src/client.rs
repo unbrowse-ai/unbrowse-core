@@ -2113,7 +2113,9 @@ fn merge_sighting(
     domains: &mut HashMap<String, String>,
 ) {
     let root_host = url::Url::parse(root).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
-    if root_host.is_some() && root_host.as_deref() == jar_host && !session.cookies.is_empty() {
+    // The walk's cookies stand for the jar's when it has any, or when its browser was asked and holds none: the site's
+    // ending of a session is news as much as a new one.
+    if root_host.is_some() && root_host.as_deref() == jar_host && (!session.cookies.is_empty() || session.judged) {
         jar.retain(|k, _| not_cookies.contains(k) || session.tokens.contains_key(k) || k.ends_with("-response"));
         // Each cookie the walk handed over comes with its own line's reach, the host alone when it named none: a value
         // never keeps the reach an older value of the name had.
@@ -3571,6 +3573,31 @@ mod tests {
         assert!(!old["sid"].shown_to_script(), "and is kept from a page's script");
     }
 
+    /// An answer whose line ends a cookie by an Expires already past (earlier this year, with dashes) takes it out of the
+    /// jar, as a browser does; a future Expires is the cookie's life, and the jar sends it no later.
+    #[test]
+    fn an_expires_already_past_takes_the_cookie_out_of_the_jar() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let year = 1970 + now / 31_556_952;
+        let mut r = runner("https://www.shop.example/");
+        let set = |line: String| Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), line)],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: None,
+            main_frame: None,
+        };
+        r.keep_set_cookies(&set("sid=live; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT".into()));
+        assert!(r.cookie_meta["sid"].expires.is_some_and(|e| e > now as f64));
+        r.keep_set_cookies(&set(format!("sid=old; Path=/; Expires=Thu, 01-Jan-{year} 00:00:01 GMT")));
+        assert!(!r.jar.contains_key("sid"), "{:?}", r.jar);
+    }
+
     /// A heal's fresh session puts each value in the jar with its own reach: one the walk saw set for its host alone
     /// never keeps the domain the name's older value had, and a value that changed with nothing said of its line keeps
     /// nothing of the old line's path.
@@ -3585,6 +3612,10 @@ mod tests {
         let mut meta = HashMap::from([("pass".to_string(), CookieMeta { path: "/admin".into(), expires: None, order: 1, http_only: Some(false) })]);
         note_facts(&mut meta, &HashMap::new(), &jar, &before);
         assert!(!meta.contains_key("pass"), "the old line's path and HttpOnly went with its value");
+        // A walk whose browser was asked and holds nothing for the host: the site ended the session, and the jar's goes.
+        let judged = crate::mint::MintedSession { judged: true, ..Default::default() };
+        merge_sighting(&mut jar, Some("shop.example"), "https://shop.example/", judged, &HashSet::new(), &mut domains);
+        assert!(!jar.contains_key("pass"), "{jar:?}");
     }
 
     /// The jar keeps one cookie per name, and the value it sends always goes only where its own line said: of two
