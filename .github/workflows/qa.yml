@@ -1,7 +1,7 @@
-# QA by an agent: a node built from the pull request runs on a Mac, and Claude uses it the way every agent does,
-# through its MCP tools, working through .github/qa/checklist.md (learn and call a route, browse a page that needs
-# hands, sign in from the vault without seeing the password, the refusals). The report goes on the pull request; a
-# check that fails fails the job.
+# QA by an agent: a node built from staging runs on a Mac, nightly and by hand, and Claude uses it the way every agent
+# does, through its MCP tools, working through .github/qa/checklist.md (learn and call a route, browse a page that
+# needs hands, sign in from the vault without seeing the password, the refusals). The report goes in the run's summary
+# and its `qa-report` artifact, on no pull request; a check that fails fails the job.
 #
 # Needs a Claude credential as a repository secret: ANTHROPIC_API_KEY (an API key) or CLAUDE_CODE_OAUTH_TOKEN (a
 # subscription, from `claude setup-token`). `/install-github-app` in Claude Code adds either. Without one the job says
@@ -9,8 +9,8 @@
 #
 # The agent reads pages anyone can write, so its job holds nothing it could hand on: a read-only token, kept off the
 # disk, no OIDC, no cache another job reads, no shell or file reads outside the work tree, and a report scrubbed of
-# anything shaped like a key before it leaves. The comment goes on from a job of its own that runs nothing of the
-# pull request's and nothing the agent wrote, only posts its report.
+# anything shaped like a key before it leaves. The summary is written by a job of its own that holds no permission and
+# runs nothing the agent wrote: it only copies the scrubbed report into the run's summary.
 name: QA
 
 # Nightly and by hand, never on each push: the agent's part spends the Claude subscription's weekly allowance. Not on
@@ -272,14 +272,14 @@ jobs:
           path: ${{ runner.temp }}/node.log
           if-no-files-found: ignore
 
-  # The comment, from a job that checks nothing out and runs nothing the agent wrote: it only posts the scrubbed report.
+  # The run's summary, from a job that holds no permission, checks nothing out and runs nothing the agent wrote: it only
+  # copies the scrubbed report there. A nightly or hand-started run has no pull request to post to, so none is asked for.
   report:
     name: QA report
     needs: qa
     if: always() && needs.qa.outputs.ran == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      pull-requests: write
+    permissions: {}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         continue-on-error: true
@@ -287,16 +287,8 @@ jobs:
           name: qa-report
           path: ${{ runner.temp }}/qa
       - name: Report
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR: ''
         run: |
           report="$RUNNER_TEMP/qa/qa-report.md"
           mkdir -p "$RUNNER_TEMP/qa"
           [ -f "$report" ] || echo "Claude QA wrote no report: see the QA job's log." > "$report"
-          { echo "## Claude QA"; echo; cat "$report"; } > "$RUNNER_TEMP/comment.md"
-          cat "$RUNNER_TEMP/comment.md" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$PR" ]; then
-            gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md" --edit-last --create-if-none
-          fi
+          { echo "## Claude QA"; echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"

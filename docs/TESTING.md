@@ -290,7 +290,8 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
 - `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml`
-  (nightly on staging, and by hand), when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set.
+  (nightly on staging, and by hand), when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set. The report goes in
+  the run's summary and its `qa-report` artifact; it posts on no pull request, and its report job holds no permission.
 
 CI ([OPERATIONS.md](OPERATIONS.md) §6) runs none of the ignored tests, the gas scripts, the test bank, the browser's
 launcher test, the landing worker or the Antithesis harness.
