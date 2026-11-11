@@ -1696,6 +1696,12 @@ async fn walk_tab(
                 // are logged under the session's name so a same-numbered request on another session never pairs
                 // with the wrong answer.
                 let event_session = msg.session_id.clone().unwrap_or_else(|| session_id.clone());
+                // A message that doesn't read is an event the walk lost: it may have been a move to an address with a
+                // fragment, so it is counted with the events the relay dropped (`missed`), and the record's close says so.
+                if event_lost(&msg.text) {
+                    missed += 1;
+                    continue;
+                }
                 if msg.text.contains("Target.attachedToTarget") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         if let Some(child) = v.pointer("/params/sessionId").and_then(|x| x.as_str()) {
@@ -2228,6 +2234,17 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 /// or replace, whose `url` is whole). Every frame counts, the page's own and every frame inside it: each is an address
 /// the walk's browser was at, and its own code can read its own fragment. With the address, the frame's id.
 pub fn page_address(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
+    page_address_of(method, event)
+}
+
+/// Whether a message from the browser is one the walk can't read, and so lost: anything that isn't JSON, a frame that
+/// wasn't UTF-8 and was handed on with its bad bytes replaced included. A walk counts each with the events the relay
+/// dropped (`missed`).
+pub fn event_lost(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
+}
+
+fn page_address_of(method: &str, event: &serde_json::Value) -> Option<(String, String)> {
     match method {
         "Page.frameNavigated" => {
             let frame = event.pointer("/params/frame")?;
