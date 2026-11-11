@@ -213,6 +213,10 @@ signature isn't checked (a build of one's own, which no team signed) is `UNBROWS
 that app's absolute path; while it is set every run of the command prints on stderr that signature checks are off and
 which app it runs. `UNBROWSE_BIN` (the programs' folder, for machines with no app bundle) is not checked: it is the
 same owner's word, and anything that can set a variable in the owner's shell can already run its own programs there.
+The signature is checked when the command picks the app, and the app is started by its path a moment later: a program
+already running as the owner that can rewrite that folder in between can swap it. That is the same owner-equivalent
+program as above, not a stranger; the check is against an app left in Applications by someone else, not against the
+owner's own account.
 
 ### What isn't defended
 
