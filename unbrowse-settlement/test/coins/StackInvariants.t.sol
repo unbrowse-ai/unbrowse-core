@@ -10,7 +10,7 @@ import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
 import {CoinState, ICoinBounties, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {StackBase} from "./utils/StackBase.sol";
-import {MockGraduation, MockSettlement} from "./utils/CoinsMocks.sol";
+import {MockSettlement} from "./utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./utils/StackMocks.sol";
 
 /// @notice Drives the four coin contracts at the model's numbers with five wallets: trades, stakes, unstakes,
@@ -26,7 +26,6 @@ contract StackHandler is Test {
     UNB public unb;
     MockUSDC public usdc;
     MockSettlement public settlement;
-    MockGraduation public graduation;
     MockUnbPool public pool;
 
     address[] public actors;
@@ -56,13 +55,12 @@ contract StackHandler is Test {
         UNB unb_,
         MockUSDC usdc_,
         MockSettlement settlement_,
-        MockGraduation graduation_,
         MockUnbPool pool_,
         address[] memory actors_,
         bytes32[] memory entries_
     ) {
         (rc, stakes, fetch, bounties, unb, usdc) = (rc_, stakes_, fetch_, bounties_, unb_, usdc_);
-        (settlement, graduation, pool) = (settlement_, graduation_, pool_);
+        (settlement, pool) = (settlement_, pool_);
         (actors, entries) = (actors_, entries_);
         for (uint256 i; i < actors.length; ++i) {
             vm.startPrank(actors[i]);
@@ -261,18 +259,6 @@ contract StackHandler is Test {
         contributorsTook += owed;
     }
 
-    function poolFees(uint256 c, uint256 u, uint256 k) external {
-        address coin = _coin(c);
-        u = bound(u, 0, 50);
-        k = bound(k, 0, IERC20(coin).balanceOf(actors[2]));
-        unb.faucet(address(graduation), u);
-        vm.prank(actors[2]);
-        IERC20(coin).transfer(address(graduation), k);
-        Snapshot memory s = _snap();
-        graduation.payFees(address(stakes), coin, u, k);
-        _check(s, actors[2], "poolFees"); // actors[2] gave the coins away itself
-    }
-
     function wait(uint256 dt) external {
         vm.warp(block.timestamp + bound(dt, 5 minutes, 2 days));
         vm.roll(block.number + 1);
@@ -312,8 +298,7 @@ contract StackHandler is Test {
         h = unb.balanceOf(x) + usdc.balanceOf(x) + fetch.owedOf(x);
         for (uint256 j; j < coins.length; ++j) {
             h += IERC20(coins[j]).balanceOf(x);
-            (uint256 u, uint256 b, uint256 k) = stakes.owedOf(coins[j], x);
-            h += u + b + k;
+            h += stakes.owedOf(coins[j], x);
             ICoinStakes.Lot[] memory lots = stakes.lotsOf(coins[j], x);
             for (uint256 l; l < lots.length; ++l) {
                 h += lots[l].earning + lots[l].pending + lots[l].unstaking;
@@ -393,7 +378,7 @@ contract StackInvariantsTest is StackBase {
         _list(_entries[2], _actors[0], keccak256("r1")); // no coin: its lines are owed to its contributor
         _buy(_actors[2], _launch(_actors[0], _entries[0], 300), 3000);
         _buy(_actors[2], _launch(_actors[1], _entries[1], 30), 300);
-        h = new StackHandler(rc, stakes, fetch, bounties, unb, usdc, settlement, graduation, pool, _actors, _entries);
+        h = new StackHandler(rc, stakes, fetch, bounties, unb, usdc, settlement, pool, _actors, _entries);
         unb.transferOwnership(address(h));
         targetContract(address(h));
     }
@@ -424,24 +409,19 @@ contract StackInvariantsTest is StackBase {
     function invariant_stakes_hold_what_they_owe_plus_dust() public view {
         address[] memory coinList = h.coinsNow();
         uint256 owedUsdc;
-        uint256 owedUnb;
         for (uint256 j; j < coinList.length; ++j) {
             for (uint256 i; i < _actors.length; ++i) {
-                (uint256 u, uint256 b,) = stakes.owedOf(coinList[j], _actors[i]);
-                owedUsdc += u;
-                owedUnb += b;
+                owedUsdc += stakes.owedOf(coinList[j], _actors[i]);
             }
-            (uint256 wu,) = stakes.waitingOf(coinList[j]);
-            owedUnb += wu;
         }
         uint256 held = usdc.balanceOf(address(stakes));
         assertGe(held, owedUsdc);
         assertLe(held - owedUsdc, (h.payouts() + 1) * _actors.length);
-        assertGe(unb.balanceOf(address(stakes)), owedUnb);
+        assertEq(unb.balanceOf(address(stakes)), 0, "stake earns USDC only");
     }
 
-    /// The model's `coin_supply_is_fixed`, and the stakes contract holding every coin it owes: staked, asked back,
-    /// earned as pool fees and waiting; and the earning count never above what is staked.
+    /// The model's `coin_supply_is_fixed`, and the stakes contract holding every coin it owes: staked and asked back;
+    /// and the earning count never above what is staked.
     function invariant_coin_supply_is_fixed_and_stakes_hold_theircoinList() public view {
         address[] memory coinList = h.coinsNow();
         for (uint256 j; j < coinList.length; ++j) {
@@ -455,12 +435,9 @@ contract StackInvariantsTest is StackBase {
                     staked += lots[l].earning + lots[l].pending;
                     owed += lots[l].unstaking;
                 }
-                (,, uint256 k) = stakes.owedOf(coinList[j], _actors[i]);
-                owed += k;
             }
-            (, uint256 wc) = stakes.waitingOf(coinList[j]);
             assertEq(stakes.totalStaked(coinList[j]), staked);
-            assertGe(c.balanceOf(address(stakes)), staked + owed + wc);
+            assertGe(c.balanceOf(address(stakes)), staked + owed);
             assertLe(stakes.earningOf(coinList[j]), staked);
         }
     }
@@ -479,10 +456,10 @@ contract StackInvariantsTest is StackBase {
     function invariant_every_curve_can_pay_its_holders() public view {
         address[] memory coinList = h.coinsNow();
         for (uint256 j; j < coinList.length; ++j) {
-            if (rc.stateOf(coinList[j]) != CoinState.Trading) continue;
+            assertEq(uint8(rc.stateOf(coinList[j])), uint8(CoinState.Trading));
             (uint256 u, uint256 c) = _reserves(coinList[j]);
             uint256 out = scale.supply - c;
-            assertLe((u + scale.virtualUnb) * out / (c + rc.VIRTUAL_COINS() + out), u);
+            assertLe((u + scale.virtualUnb) * out / (c + out), u);
         }
     }
 

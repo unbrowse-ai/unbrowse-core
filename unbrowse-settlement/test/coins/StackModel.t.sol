@@ -25,7 +25,7 @@ contract StackModelTest is StackBase {
     bytes32 private constant B3 = keccak256("b3");
     uint64 private constant DAY_DELAY = 1 days; // route_coin.unstake_delay, 1,440 model minutes
     uint256 private constant EPOCH_MIN = 1440;
-    uint256 private constant FLOOR_PRICE = 2_761_342; // the model's FLOOR_PRICE, scaled by 1e9
+    uint256 private constant FLOOR_PRICE = 3_000_000; // the model's FLOOR_PRICE, scaled by 1e9
 
     address private L = makeAddr("L");
     address private P = makeAddr("P");
@@ -57,8 +57,8 @@ contract StackModelTest is StackBase {
     }
 
     /// `nBase`: L launches b1 with 300 and stakes it with a day's exit; ten minutes on U fetches b1 (L serves), which
-    /// buys U coins, staked for it. → L's lot 97,867 (day, earning from epoch 1); U's lot 18,535; pool (99,936 UNB,
-    /// 100,065 USDC); curve (360, 883,598); U and L checked.
+    /// buys U coins, staked for it. → L's lot 90,081 (day, earning from epoch 1); U's lot 17,060; pool (99,936 UNB,
+    /// 100,065 USDC); curve (360, 892,859); U and L checked.
     function _nBase() private {
         b1 = _launch(L, B1, 300);
         _stakeAll(L, b1, DAY_DELAY);
@@ -68,43 +68,45 @@ contract StackModelTest is StackBase {
 
     function test_model_nBase() public {
         _nBase();
-        assertEq(_lot(b1, L, DAY_DELAY).pending, 97_867);
-        assertEq(_lot(b1, U, DAY_DELAY).pending, 18_535);
+        assertEq(_lot(b1, L, DAY_DELAY).pending, 90_081);
+        assertEq(_lot(b1, U, DAY_DELAY).pending, 17_060);
         assertEq(_lot(b1, U, DAY_DELAY).pendingFrom, settlement.epoch() + 1);
         assertEq(pool.reserveUnb(), 99_936);
         assertEq(pool.reserveUsdc(), 100_065);
         (uint256 u, uint256 c) = _reserves(b1);
         assertEq(u, 360);
-        assertEq(c, 883_598);
+        assertEq(c, 892_859);
         assertTrue(stakes.checked(B1, U));
         assertTrue(stakes.checked(B1, L));
         assertEq(paidBy[U], 100);
     }
 
-    /// `pays_report` → { coins1: 139422, coins2: 88844, failedCost: 0, firstPayerPaidBySecond: 90, listerPaid1: 63,
-    /// listerPaid2: 63, paid1: 74, paid2: 165, paidAfterBreak: 0, payerPaidByItsOwn: 0, share: 650 }; with the stakes
-    /// contract holding 75 then 241 USDC (dust 1 then 2), owed L 63 → 126, U 11 → 23, P 0 → 90.
+    /// `pays_report` → { coins1: 129498, coins2: 83549, failedCost: 0, firstPayerPaidBySecond: 83, listerPaid1: 58,
+    /// listerPaid2: 58, paid1: 68, paid2: 152, paidAfterBreak: 0, payerPaidByItsOwn: 0, share: 650 }; with the stakes
+    /// contract holding 69 then 222 USDC (dust 1 then 2), owed L 58 → 116, U 10 → 21, P 0 → 83.
     /// `n_a_fetch_pays_those_before_it_and_not_its_payer`, `n_a_broken_route_pays_its_stakers_nothing`.
     function test_model_pays_report() public {
         _nBase();
         _tickMinutes(EPOCH_MIN);
         _pay(B1, P, L, 10);
-        assertEq(_owedUsdc(b1, L), 63);
-        assertEq(_owedUsdc(b1, U), 11);
+        assertEq(_owedUsdc(b1, L), 58);
+        assertEq(_owedUsdc(b1, U), 10);
         assertEq(_owedUsdc(b1, P), 0); // payerPaidByItsOwn
-        assertEq(_coinsOf(b1, P), 139_422);
-        assertEq(usdc.balanceOf(address(stakes)), 75); // paid1 74 + dust 1
-        assertEq(pool.reserveUnb(), 99_366);
-        assertEq(pool.reserveUsdc(), 100_640);
+        assertEq(_coinsOf(b1, P), 129_498);
+        assertEq(usdc.balanceOf(address(stakes)), 69); // paid1 68 + dust 1
+        assertEq(pool.reserveUnb(), 99_360);
+        assertEq(pool.reserveUsdc(), 100_646);
 
         _tickMinutes(EPOCH_MIN);
         _pay(B1, S, L, 10);
-        assertEq(_owedUsdc(b1, L), 126); // listerPaid2 63
-        assertEq(_owedUsdc(b1, U), 23);
-        assertEq(_owedUsdc(b1, P), 90); // firstPayerPaidBySecond
+        assertEq(_owedUsdc(b1, L), 116); // listerPaid2 58
+        // The model's 21 and the unit of U's first payout the running sum carried (the replay's D_RUNNING_SUM: the
+        // model floors each holder's share per payout); the USDC paid in, 222, is the model's to the unit.
+        assertEq(_owedUsdc(b1, U), 22);
+        assertEq(_owedUsdc(b1, P), 83); // firstPayerPaidBySecond
         assertEq(_owedUsdc(b1, S), 0);
-        assertEq(_coinsOf(b1, S), 88_844);
-        assertEq(usdc.balanceOf(address(stakes)), 241); // paid2 165 + dust 2
+        assertEq(_coinsOf(b1, S), 83_549);
+        assertEq(usdc.balanceOf(address(stakes)), 222); // paid2 152 + dust 2
 
         // The route breaks; A3's ten lines fail: they pay nobody and cost A3 nothing.
         _tickMinutes(EPOCH_MIN);
@@ -118,12 +120,12 @@ contract StackModelTest is StackBase {
         // Holders pull exactly what they are owed; the dust stays.
         vm.prank(L);
         stakes.claim(b1);
-        assertEq(usdc.balanceOf(L), 126);
+        assertEq(usdc.balanceOf(L), 116);
     }
 
-    /// `use_report` → { userCoins: 17853, lastUserCoins: 16597, listerUsdc: 0, … }: three more wallets fetch b1 ten
-    /// minutes apart; S's fetch buys 17,207; nothing is paid to stake in the epoch it was staked (owedAll 0). Pool
-    /// after: (99,744, 100,260); curve (549, 831,941).
+    /// `use_report` → { userCoins: 16432, lastUserCoins: 15276, listerUsdc: 0, … }: three more wallets fetch b1 ten
+    /// minutes apart; S's fetch buys 15,839; nothing is paid to stake in the epoch it was staked (owedAll 0). Pool
+    /// after: (99,744, 100,260); curve (549, 845,312).
     function test_model_use_report() public {
         _nBase();
         _tickMinutes(10);
@@ -132,21 +134,21 @@ contract StackModelTest is StackBase {
         _pay(B1, S, L, 1);
         _tickMinutes(10);
         _pay(B1, A3, L, 1);
-        assertEq(_coinsOf(b1, P), 17_853);
-        assertEq(_coinsOf(b1, S), 17_207);
-        assertEq(_coinsOf(b1, A3), 16_597);
+        assertEq(_coinsOf(b1, P), 16_432);
+        assertEq(_coinsOf(b1, S), 15_839);
+        assertEq(_coinsOf(b1, A3), 15_276);
         assertEq(pool.reserveUnb(), 99_744);
         assertEq(pool.reserveUsdc(), 100_260);
         (uint256 u, uint256 c) = _reserves(b1);
         assertEq(u, 549);
-        assertEq(c, 831_941);
+        assertEq(c, 845_312);
         assertEq(_owedUsdc(b1, L) + _owedUsdc(b1, U) + _owedUsdc(b1, P) + _owedUsdc(b1, S), 0);
         assertEq(usdc.balanceOf(L), 0); // listerUsdc: no lister cut
     }
 
-    /// `wash_pays_report` → { back: 755, coinValue: 5308, served: 0, spent: 10000, stakedOfSupply: 11 }: A1 lists b1n,
-    /// launches it with 300 and stakes; A2 fetches it; a day on A2 pays 100 lines. Owed A1 635, A2 120; stakes hold
-    /// 756; A2's coins 614,918; curve (5,723, 287,215); pool (94,454, 105,874).
+    /// `wash_pays_report` → { back: 695, coinValue: 5360, served: 0, spent: 10000, stakedOfSupply: 10 }: A1 lists b1n,
+    /// launches it with 300 and stakes; A2 fetches it; a day on A2 pays 100 lines. Owed A1 585, A2 110; stakes hold
+    /// 696; A2's coins 568,076; curve (5,776, 341,843); pool (94,401, 105,934).
     /// `n_a_wash_gets_back_only_its_part_of_the_supply`: it loses at least 30% of what it paid.
     function test_model_wash_pays_report() public {
         _nBase();
@@ -157,22 +159,22 @@ contract StackModelTest is StackBase {
         _pay(B1N, A2, A1, 1);
         _tickMinutes(EPOCH_MIN);
         uint256 coins0 = _coinsOf(b1n, A2);
-        assertEq(coins0, 18_535);
+        assertEq(coins0, 17_060);
         uint256 spent0 = paidBy[A2];
         _pay(B1N, A2, A1, 100);
         uint256 back = _owedUsdc(b1n, A1) + _owedUsdc(b1n, A2);
-        assertEq(_owedUsdc(b1n, A1), 635);
-        assertEq(_owedUsdc(b1n, A2), 120);
-        assertEq(back, 755);
-        assertEq(usdc.balanceOf(address(stakes)), 756);
-        assertEq(_coinsOf(b1n, A2), 614_918);
+        assertEq(_owedUsdc(b1n, A1), 585);
+        assertEq(_owedUsdc(b1n, A2), 110);
+        assertEq(back, 695);
+        assertEq(usdc.balanceOf(address(stakes)), 696);
+        assertEq(_coinsOf(b1n, A2), 568_076);
         (uint256 u, uint256 c) = _reserves(b1n);
-        assertEq(u, 5723);
-        assertEq(c, 287_215);
-        assertEq(pool.reserveUnb(), 94_454);
-        assertEq(pool.reserveUsdc(), 105_874);
+        assertEq(u, 5776);
+        assertEq(c, 341_843);
+        assertEq(pool.reserveUnb(), 94_401);
+        assertEq(pool.reserveUsdc(), 105_934);
         (uint256 coinValue,) = rc.quoteSell(b1n, _coinsOf(b1n, A2) - coins0);
-        assertEq(coinValue, 5308);
+        assertEq(coinValue, 5360);
         uint256 spent = paidBy[A2] - spent0;
         assertEq(spent, 10_000);
         assertEq(usdc.balanceOf(A1), 0); // served: no lister cut
@@ -183,14 +185,14 @@ contract StackModelTest is StackBase {
     /// `limit_report` → open: { confirmed: true, filled: 3000, posterBack: 0, profit: 2337 }; limited (twice the
     /// opening price): { confirmed: false, filled: 0, posterBack: 3000, profit: -14 }; wide (eight times): filled 3000.
     /// From `frontRun`: A1 launches b1n with 3,000 of its 12,000 ahead of P's bounty; P posts 3,000 for r1, fetches b1n
-    /// (P's coins 5,701; curve (3,033, 453,815)) and confirms (got 178,220 for 3,000); A1 sells what it holds.
+    /// (P's coins 5,247; curve (3,033, 497,266)) and confirms (got 164,043 for 3,000); A1 sells what it holds.
     /// `n_a_limit_order_doesnt_fill_above_its_price`.
     function test_model_limit_report_open() public {
         (int256 profit, uint256 filled, uint256 back, uint256 got) = _frontRun(0);
         assertEq(profit, 2337);
         assertEq(filled, 3000);
         assertEq(back, 0);
-        assertEq(got, 178_220);
+        assertEq(got, 164_043);
     }
 
     function test_model_limit_report_limited() public {
@@ -205,7 +207,7 @@ contract StackModelTest is StackBase {
         (, uint256 filled, uint256 back, uint256 got) = _frontRun(8 * FLOOR_PRICE * 1e9);
         assertEq(filled, 3000);
         assertEq(back, 0);
-        assertEq(got, 178_220);
+        assertEq(got, 164_043);
     }
 
     function _frontRun(uint256 limit) private returns (int256 profit, uint256 filled, uint256 back, uint256 got) {
@@ -215,16 +217,16 @@ contract StackModelTest is StackBase {
         _fundUnb(A1, 12_000);
         vm.prank(A1);
         (address b1n,) = rc.launch(B1N, 3000, 0, _now(), A1);
-        assertEq(IERC20(b1n).balanceOf(A1), 540_484);
+        assertEq(IERC20(b1n).balanceOf(A1), 497_487);
         _tickMinutes(10);
         _fundUnb(P, 3000);
         vm.prank(P);
         uint256 id = bounties.post(R1, 3000, limit, uint64(_now() + 4320 minutes));
         _pay(B1N, P, A1, 1);
-        assertEq(_coinsOf(b1n, P), 5701);
+        assertEq(_coinsOf(b1n, P), 5247);
         (uint256 u, uint256 c) = _reserves(b1n);
         assertEq(u, 3033);
-        assertEq(c, 453_815);
+        assertEq(c, 497_266);
         uint256 coinsP = _coinsOf(b1n, P);
         vm.prank(P);
         try bounties.confirm(id, B1N, _now()) {
@@ -239,7 +241,7 @@ contract StackModelTest is StackBase {
         profit = int256(unb.balanceOf(A1)) - 12_000;
     }
 
-    /// `lock_report` → { ok: true, granted: 288, before: 60, after: 1440, a1Unb: 2, a1Usdc: 100 }: L stakes b1 with an
+    /// `lock_report` → { ok: true, granted: 265, before: 60, after: 1440, a1Unb: 2, a1Usdc: 100 }: L stakes b1 with an
     /// hour's exit; A1 posts a dust bounty of 2, pays one line on b1 and confirms it. In the model half the grant is
     /// staked for L with a day's delay and L's next exit waits a day (`g_a_dust_bounty_lengthens_a_listers_exit`).
     /// Here the grant goes to L's own fetch-delay lot: L's hour lot keeps its hour, and L leaves after an hour.
@@ -252,28 +254,28 @@ contract StackModelTest is StackBase {
         uint256 id = bounties.post(R1, 2, 0, uint64(_now() + 4320 minutes));
         _pay(B1, A1, L, 1);
         uint256 coinsA1 = _coinsOf(b1, A1);
-        assertEq(coinsA1, 18_535);
+        assertEq(coinsA1, 17_060);
         vm.prank(A1);
         bounties.confirm(id, B1, _now());
         ICoinStakes.Lot memory hourLot = _lot(b1, L, 1 hours);
         ICoinStakes.Lot memory dayLot = _lot(b1, L, DAY_DELAY);
-        assertEq(hourLot.pending, 97_867); // untouched
-        assertEq(dayLot.pending, 144); // the lister's half of 288
-        assertEq(_coinsOf(b1, A1) - coinsA1, 144);
+        assertEq(hourLot.pending, 90_081); // untouched
+        assertEq(dayLot.pending, 132); // the lister's half of 265
+        assertEq(_coinsOf(b1, A1) - coinsA1, 133);
         assertEq(unb.balanceOf(A1), 0); // a1Unb 2
         assertEq(paidBy[A1], 100); // a1Usdc 100
 
         vm.prank(L);
-        stakes.requestUnstake(b1, 1 hours, 97_867);
+        stakes.requestUnstake(b1, 1 hours, 90_081);
         _warpBy(1 hours);
         vm.prank(L);
-        assertEq(stakes.withdraw(b1, 1 hours), 97_867); // an hour, not a day
+        assertEq(stakes.withdraw(b1, 1 hours), 90_081); // an hour, not a day
     }
 
-    /// `settle_pump_report` → { plainUsed: 14, pumpedUsed: 0, pumpedBlocked: true, listerGrant: 5, pumpCost: 144 }:
+    /// `settle_pump_report` → { plainUsed: 14, pumpedUsed: 0, pumpedBlocked: true, listerGrant: 5, pumpCost: 161 }:
     /// P posts 3,000 for r1 with a limit of eight times the opening price; P, S and A3 pay a line each on b1; after the
-    /// deadline the bounty is released by use: 14 UNB, 1,675 coins for L and 1,676 for P. A1 pumping b1 with 8,000
-    /// first blocks the release and costs A1 144 (`g_a_pump_that_blocks_a_release_costs_more_than_it_denies`).
+    /// deadline the bounty is released by use: 14 UNB, 1,542 coins for L and 1,543 for P. A1 pumping b1 with 8,000
+    /// first blocks the release and costs A1 161 (`g_a_pump_that_blocks_a_release_costs_more_than_it_denies`).
     function test_model_settle_pump_report_plain() public {
         uint256 id = _pumpSetup();
         bounties.settle(id);
@@ -282,25 +284,25 @@ contract StackModelTest is StackBase {
         uint256 l0 = _coinsOf(b1, L);
         uint256 p0 = _coinsOf(b1, P);
         bounties.releaseByUse(id, B1);
-        assertEq(_coinsOf(b1, L) - l0, 1675);
-        assertEq(_coinsOf(b1, P) - p0, 1676);
+        assertEq(_coinsOf(b1, L) - l0, 1542);
+        assertEq(_coinsOf(b1, P) - p0, 1543);
         assertEq(bounties.refundableOf(id), 3000 - 14);
-        (uint256 grant,) = rc.quoteSell(b1, 1675);
+        (uint256 grant,) = rc.quoteSell(b1, 1542);
         assertEq(grant, 5); // listerGrant
     }
 
-    /// The model's pump buys 8,000, which sells b1's curve out, and its scenario then sells back into the sold-out
-    /// curve, which the model's own `sell` action and `RouteCoins` both refuse. A pump of 5,000 lifts the price above
-    /// the limit without selling out: the release fills nothing, the share goes back to the poster, and the round
-    /// trip costs A1 more than ten times the lister's grant of 5 that it denied, as the model's test asks.
+    /// The model's pump: A1 buys b1 with 8,000, lifting the price above the limit, so the release fills nothing and the
+    /// share goes back to the poster; A1 sells back, and the round trip costs it 161, more than ten times the lister's
+    /// grant of 5 that it denied, as the model's test asks.
     function test_model_settle_pump_report_pumped() public {
         uint256 id = _pumpSetup();
-        _buy(A1, b1, 5000);
+        _buy(A1, b1, 8000);
         bounties.settle(id);
         assertEq(bounties.releaseByUse(id, B1), 0);
         assertEq(bounties.refundableOf(id), 3000); // pumpedUsed 0: the share went back to the poster
         _sellAll(A1, b1);
-        uint256 pumpCost = 5000 - unb.balanceOf(A1);
+        uint256 pumpCost = 8000 - unb.balanceOf(A1);
+        assertEq(pumpCost, 161); // pumpCost
         assertGt(pumpCost, 10 * 5);
     }
 
@@ -340,8 +342,8 @@ contract StackModelTest is StackBase {
         _tickMinutes(5); // S's completed buy moved the price in turn
         vm.prank(makeAddr("keeper"));
         fetch.completeBuy(b1, A3);
-        assertEq(_coinsOf(b1, S), 17_207); // what the model's S buys in that minute
-        assertEq(_coinsOf(b1, A3), 16_597);
+        assertEq(_coinsOf(b1, S), 15_839); // what the model's S buys in that minute
+        assertEq(_coinsOf(b1, A3), 15_276);
         assertEq(unb.balanceOf(makeAddr("keeper")) + usdc.balanceOf(makeAddr("keeper")), 0);
     }
 

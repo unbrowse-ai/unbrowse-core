@@ -432,7 +432,7 @@ contract ClaimsInvariantsTest is LeanClaims {
     }
 
     function _owedTo(address coin, address w) internal view returns (uint256 u) {
-        (u,,) = coinStakes.owedOf(coin, w);
+        u = coinStakes.owedOf(coin, w);
     }
 
     /// The real coin contracts never fail inside a claim: every count, route share and note lands.

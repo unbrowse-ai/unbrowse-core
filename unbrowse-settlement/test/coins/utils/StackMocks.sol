@@ -41,6 +41,7 @@ contract MockUnbPool is IUnbPool {
     bytes[] private _calls;
     uint256 public reentered;
     bytes[] public errors;
+    uint256 public meanUnbPerUsdc;
 
     error Broken();
 
@@ -98,6 +99,18 @@ contract MockUnbPool is IUnbPool {
     function steadyQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
         if (mode == Mode.Unsteady) return 0;
         return quoteUnbOut(usdcIn);
+    }
+
+    /// @dev `IUnbPoolMean`: the mock has no history, so its mean is its price now (set apart by `setMean`).
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        _misbehave();
+        if (meanUnbPerUsdc != 0) return usdcIn * meanUnbPerUsdc / 1e18;
+        return reserveUsdc == 0 ? 0 : reserveUnb * usdcIn / reserveUsdc;
+    }
+
+    /// @dev Sets the mean apart from the price now, UNB per USDC × 1e18 (zero: the price now).
+    function setMean(uint256 unbPerUsdc) external {
+        meanUnbPerUsdc = unbPerUsdc;
     }
 
     function swapUsdcForUnb(uint256 usdcIn, uint256 minUnbOut, address to) external returns (uint256 out) {

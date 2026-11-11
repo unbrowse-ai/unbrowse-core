@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every result the spec's README reports, with fixed seeds, and prints one line each:
-#   1. the invariants every switch holds (all_invariants), over a large sample, on each of the five modules;
+#   1. the invariants every switch holds (all_invariants), over a large sample, on each of the six modules;
 #   2. each invariant under each switch, expected to hold or to fail as the README's table says. A failure is a
 #      finding about the §101 rules, recorded here as expected; it is never fixed by changing a rule;
 #   3. the reachability witnesses: each is violated, so the paths the invariants guard are reached;
@@ -42,7 +42,7 @@ run() { # main invariant seed samples steps expect(ok|violation)
   printf '%-20s %-56s seed=%-6s %-9s %4ss%s\n' "$1" "$2" "$3" "$res" "$(( $(date +%s) - t0 ))" "$mark"
 }
 
-MODULES="coins_current coins_no_graduation coins_route_key coins_dev_buy coins_fraud_proofs coins_bounty_dev_buy"
+MODULES="coins_current coins_graduation coins_route_key coins_dev_buy coins_fraud_proofs coins_bounty_dev_buy"
 
 echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STEPS steps)"
 # coins_small_net is the same design in a network of ten other entries and wallets (the medians read the network).
@@ -51,7 +51,7 @@ echo "== 1. the invariants every switch holds: expect ok ($SAMPLES samples, $STE
 for m in $MODULES coins_small_net coins_before coins_weighted coins_all_buy; do run "$m" all_invariants 0x1 "$SAMPLES" "$STEPS" ok; done
 
 echo "== 2. each invariant that isn't in all_invariants, under each switch"
-# Columns: invariant, then the expected result under current, no_graduation, route_key, dev_buy, fraud_proofs,
+# Columns: invariant, then the expected result under current, graduation, route_key, dev_buy, fraud_proofs,
 # bounty_dev_buy (o = ok, v = violation). A violation is found well inside the sample, so those run at a fixed
 # up to five seeds of 10,000 x 30 (see find). splitting_stake_never_raises_rank isn't sampled: its path is long, and
 # section 4's scenario shows it. The two broken-route rows are accepted since 10 Nov (no payout factor, no clock).
@@ -100,6 +100,9 @@ for w in $WITNESSES $extra; do
     witness_never_holders_paid|witness_never_a_holder_claims|witness_never_a_bounty_buys_launch_coins)
       sd=$(find coins_before "$w"); [ "$sd" = none ] && sd=0x5; run coins_before "$w" "$sd" 10000 30 violation ;;
     witness_never_a_fraud_proof) run coins_fraud_proofs "$w" 0x7 10000 30 violation ;;
+    # graduation and its pool exist only in the comparison module since 11 Nov 2026
+    witness_never_a_graduation|witness_never_a_pool_trade|witness_never_pool_fees_collected)
+      sd=$(find coins_graduation "$w"); [ "$sd" = none ] && sd=0x5; run coins_graduation "$w" "$sd" 10000 30 violation ;;
     # bond and slashing (11 Nov 2026): reached only where a fault slashes
     witness_never_a_slash|witness_never_an_attacker_slashed) run coins_lister_bond "$w" 0x5 10000 30 violation ;;
     witness_never_a_report_slash) run coins_bond_on_reports "$w" 0x5 10000 30 violation ;;
@@ -110,7 +113,7 @@ for w in $WITNESSES $extra; do
   esac
 done
 # And the two paths a switch takes away stay unreached.
-run coins_no_graduation witness_never_a_graduation 0x7 "$SAMPLES" 30 ok
+run coins_current witness_never_a_graduation 0x7 "$SAMPLES" 30 ok
 run coins_current witness_never_a_fraud_proof 0x7 "$SAMPLES" 30 ok
 run coins_current witness_never_a_slash 0x7 "$SAMPLES" 30 ok
 run coins_stake_slash witness_never_a_slash 0x5 10000 30 violation

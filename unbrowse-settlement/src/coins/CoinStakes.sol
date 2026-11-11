@@ -5,16 +5,16 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
-import {CoinState, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 
 /// @title Staked route coins, checks, and what stake earns (`coin.stake`, `coin.check`, `coin.holders-share`,
 ///        `coin.claims`, `rank.exit-delay`, `rank.counted-stake`)
 /// @notice A wallet stakes a coin in lots, one per exit delay it chose. A lot's coins earn from the epoch after they
 ///         are staked, and only while the wallet has checked the entry. A paid line's route share is offered to the
 ///         coin's staked, checked, earning coins at the same part per coin of the fixed supply (`coin.fetch-pays`):
-///         `payHolders` takes their part and adds it to the coin's running sum, which holders pull with `claim`.
-///         Pool fees from a graduated coin come the same way (`addPoolFees`). Nothing here moves a wallet's coins but
-///         its own call, the fetch's or a bounty's purchase for it, and its own withdrawal.
+///         `payHolders` takes their part and adds it to the coin's running sum, which holders pull with `claim`. That
+///         USDC is the only thing stake earns. Nothing here moves a wallet's coins but its own call, the fetch's or a
+///         bounty's purchase for it, and its own withdrawal.
 /// @dev Accounting is lazy and bounded. Per coin there is one earning total and one pending bucket: everything staked
 ///      in an epoch earns from the next, so one bucket holds it, and the first touch of a later epoch rolls it into the
 ///      total and records the running sums at that moment (`_accAt`). Per wallet the same holds for its own pending
@@ -24,24 +24,15 @@ import {CoinState, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol
 contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
 
-    /// @dev Running sums, one per currency a holder is paid in: paid per earning coin, scaled by `ACC`.
-    struct Sums {
-        uint256 usdc;
-        uint256 unb;
-        uint256 coins;
-    }
-
-    /// @dev One coin's books. `earning` and `pending` count only checked wallets' coins; `staked` counts every coin
-    ///      staked and not asked back.
+    /// @dev One coin's books. `acc` is the running sum: USDC paid per earning coin, scaled by `ACC`. `earning` and
+    ///      `pending` count only checked wallets' coins; `staked` counts every coin staked and not asked back.
     struct Book {
-        Sums acc;
+        uint256 acc;
         uint256 earning;
         uint256 pending;
         uint64 pendingFrom;
         bytes32 entryId;
         uint256 staked;
-        uint256 waitingUnb;
-        uint256 waitingCoins;
     }
 
     struct Slot {
@@ -55,8 +46,8 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     /// @dev A wallet's stake in one coin. `earning` and `pending` are its lots' sums; all its pending coins earn from
     ///      `pendingFrom`, since every touch rolls what came due.
     struct Position {
-        Sums owed;
-        Sums snap;
+        uint256 owed;
+        uint256 snap;
         uint256 earning;
         uint256 pending;
         uint64 pendingFrom;
@@ -77,17 +68,15 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
 
     IRouteCoins public immutable COINS;
     IERC20 public immutable USDC;
-    IERC20 public immutable UNB;
     ICoinSettlement public immutable SETTLEMENT;
     address public immutable FETCH;
     address public immutable BOUNTIES;
-    address public immutable GRADUATION;
     uint256 public immutable SUPPLY;
     /// @notice `route_coin.unstake_delay`: the exit delay of a fetch's or a bounty's stake for a wallet that named none.
     uint64 public immutable DEFAULT_DELAY;
 
     mapping(address coin => Book) private _books;
-    mapping(address coin => mapping(uint64 epoch => Sums)) private _accAt;
+    mapping(address coin => mapping(uint64 epoch => uint256)) private _accAt;
     mapping(address coin => mapping(address wallet => Position)) private _positions;
     mapping(bytes32 entryId => mapping(address wallet => bool)) public checked;
     mapping(bytes32 entryId => mapping(address wallet => Latest)) private _latest;
@@ -122,11 +111,9 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (fetch == address(coins) || fetch == coins.BOUNTIES()) revert NotWired(fetch);
         COINS = coins;
         USDC = usdc;
-        UNB = IERC20(coins.UNB());
         SETTLEMENT = settlement;
         FETCH = fetch;
         BOUNTIES = coins.BOUNTIES();
-        GRADUATION = address(coins.GRADUATION());
         SUPPLY = coins.SUPPLY();
         DEFAULT_DELAY = defaultDelay;
     }
@@ -207,7 +194,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         emit Withdrawn(coin, msg.sender, delay, amount);
     }
 
-    // ─────────────────────────────────────────────────────────────── Settlement's hook and reports
+    // ─────────────────────────────────────────────────────────────── Settlement's call and reports
 
     /// @inheritdoc ICoinStakes
     function noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed, bool counting)
@@ -239,45 +226,22 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         // Each coin of the fixed supply earns the same part; only the earning, checked ones are paid it here.
         toHolders = Math.mulDiv(routeShare, e, SUPPLY);
         if (toHolders == 0) return 0;
-        b.acc.usdc += Math.mulDiv(toHolders, ACC, e);
+        b.acc += Math.mulDiv(toHolders, ACC, e);
         _pullExact(USDC, toHolders);
         emit HoldersPaid(coin, toHolders);
     }
 
     /// @inheritdoc ICoinStakes
-    function addPoolFees(address coin, uint256 unb, uint256 coins) external nonReentrant {
-        if (msg.sender != GRADUATION) revert NotAllowed();
-        if (COINS.stateOf(coin) == CoinState.None) revert UnknownCoin();
-        Book storage b = _roll(coin, _epoch());
-        _pullExact(UNB, unb);
-        _pullExact(IERC20(coin), coins);
-        unb += b.waitingUnb;
-        coins += b.waitingCoins;
-        uint256 e = b.earning;
-        // With nobody earning, the fees wait for the first call that finds someone (the model's `collect`).
-        if (e == 0) {
-            (b.waitingUnb, b.waitingCoins) = (unb, coins);
-        } else {
-            (b.waitingUnb, b.waitingCoins) = (0, 0);
-            b.acc.unb += Math.mulDiv(unb, ACC, e);
-            b.acc.coins += Math.mulDiv(coins, ACC, e);
-        }
-        emit PoolFeesAdded(coin, unb, coins);
-    }
-
-    /// @inheritdoc ICoinStakes
-    function claim(address coin) external nonReentrant returns (uint256 usdc, uint256 unb, uint256 coins) {
+    function claim(address coin) external nonReentrant returns (uint256 usdc) {
         uint64 ep = _epoch();
         Book storage b = _roll(coin, ep);
         Position storage p = _positions[coin][msg.sender];
         _settle(coin, b, p, checked[b.entryId][msg.sender], ep);
-        (usdc, unb, coins) = (p.owed.usdc, p.owed.unb, p.owed.coins);
-        if (usdc == 0 && unb == 0 && coins == 0) revert NothingOwed();
-        delete p.owed;
-        if (usdc != 0) USDC.safeTransfer(msg.sender, usdc);
-        if (unb != 0) UNB.safeTransfer(msg.sender, unb);
-        if (coins != 0) IERC20(coin).safeTransfer(msg.sender, coins);
-        emit Claimed(coin, msg.sender, usdc, unb, coins);
+        usdc = p.owed;
+        if (usdc == 0) revert NothingOwed();
+        p.owed = 0;
+        USDC.safeTransfer(msg.sender, usdc);
+        emit Claimed(coin, msg.sender, usdc);
     }
 
     // ─────────────────────────────────────────────────────────────── views
@@ -313,35 +277,28 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc ICoinStakes
-    function owedOf(address coin, address wallet) external view returns (uint256 usdc, uint256 unb, uint256 coins) {
+    function owedOf(address coin, address wallet) external view returns (uint256 usdc) {
         Book storage b = _books[coin];
         Position storage p = _positions[coin][wallet];
-        Sums memory owed = p.owed;
+        usdc = p.owed;
         if (checked[b.entryId][wallet]) {
-            Sums memory snap = p.snap;
+            uint256 snap = p.snap;
             uint256 weight = p.earning;
             if (p.pending != 0 && p.pendingFrom <= _epochView()) {
-                // Not rolled yet, the bucket's sums at its epoch are the sums now: no payout has come since.
-                Sums memory at = b.pendingFrom == p.pendingFrom ? b.acc : _accAt[coin][p.pendingFrom];
-                _addEarnedView(owed, weight, snap, at);
+                // Not rolled yet, the bucket's sum at its epoch is the sum now: no payout has come since.
+                uint256 at = b.pendingFrom == p.pendingFrom ? b.acc : _accAt[coin][p.pendingFrom];
+                usdc += _earned(weight, snap, at);
                 snap = at;
                 weight += p.pending;
             }
-            _addEarnedView(owed, weight, snap, b.acc);
+            usdc += _earned(weight, snap, b.acc);
         }
-        return (owed.usdc, owed.unb, owed.coins);
     }
 
     /// @inheritdoc ICoinStakes
     function fetchDelayOf(address wallet) public view returns (uint64) {
         uint64 d = _fetchDelay[wallet];
         return d == 0 ? DEFAULT_DELAY : d - 1;
-    }
-
-    /// @notice Pool fees that came while nobody earned, waiting for the next `addPoolFees` that finds earning stake.
-    function waitingOf(address coin) external view returns (uint256 unb, uint256 coins) {
-        Book storage b = _books[coin];
-        return (b.waitingUnb, b.waitingCoins);
     }
 
     // ─────────────────────────────────────────────────────────────── internals
@@ -434,8 +391,8 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     ///      pending coins accrue from the sums recorded when their epoch began, then join its earning coins.
     function _settle(address coin, Book storage b, Position storage p, bool isChecked, uint64 ep) private {
         if (p.pending != 0 && p.pendingFrom <= ep) {
-            Sums memory at = _accAt[coin][p.pendingFrom];
-            if (isChecked) _addEarned(p.owed, p.earning, p.snap, at);
+            uint256 at = _accAt[coin][p.pendingFrom];
+            if (isChecked) p.owed += _earned(p.earning, p.snap, at);
             p.snap = at;
             p.earning += p.pending;
             p.pending = 0;
@@ -445,22 +402,13 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
                 lots[i].pending = 0;
             }
         }
-        if (isChecked) _addEarned(p.owed, p.earning, p.snap, b.acc);
+        if (isChecked) p.owed += _earned(p.earning, p.snap, b.acc);
         p.snap = b.acc;
     }
 
-    function _addEarned(Sums storage owed, uint256 weight, Sums memory from, Sums memory to) private {
-        if (weight == 0) return;
-        owed.usdc += Math.mulDiv(weight, to.usdc - from.usdc, ACC);
-        owed.unb += Math.mulDiv(weight, to.unb - from.unb, ACC);
-        owed.coins += Math.mulDiv(weight, to.coins - from.coins, ACC);
-    }
-
-    function _addEarnedView(Sums memory owed, uint256 weight, Sums memory from, Sums memory to) private pure {
-        if (weight == 0) return;
-        owed.usdc += Math.mulDiv(weight, to.usdc - from.usdc, ACC);
-        owed.unb += Math.mulDiv(weight, to.unb - from.unb, ACC);
-        owed.coins += Math.mulDiv(weight, to.coins - from.coins, ACC);
+    /// @dev What `weight` earning coins earned while the running sum went from `from` to `to`, rounded down.
+    function _earned(uint256 weight, uint256 from, uint256 to) private pure returns (uint256) {
+        return Math.mulDiv(weight, to - from, ACC);
     }
 
     function _lotOf(Position storage p, uint64 delay) private view returns (uint256) {

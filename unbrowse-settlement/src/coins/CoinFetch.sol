@@ -5,14 +5,14 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IUnbPool} from "../lean/IUnbPool.sol";
-import {CoinState, ICoinFetch, ICoinGraduationPool, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {CoinState, ICoinFetch, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 
 /// @title What a claimed line pays the route (`coin.fetch-pays`, `coin.fetch-buys`, `coin.fetch-stakes`, `coin.split`)
 /// @notice Settlement sends the route's share of a claimed line here and calls `onLine`. The share first pays the stake
 ///         that was there before it (`CoinStakes.payHolders`: the staked, checked, earning coins' part of the fixed
 ///         supply). The rest is swapped to UNB in the UNB pool and buys the entry's coin for the payer, staked for it in
-///         its fetch-delay lot. A buy that can't run now (an unsteady pool, a curve that is sold out or graduated, a
-///         price that has run ahead of its time-weighted mean, a pool that fails or burns its gas) parks the USDC for
+///         its fetch-delay lot. A buy that can't run now (an unsteady pool, a price that has run away from its
+///         time-weighted mean or its settled price, a pool that fails or burns its gas) parks the USDC for
 ///         (coin, payer), and anyone may complete it later; it always ends staked for the payer. An entry with no coin,
 ///         or a part too small to buy anything, is owed to the entry's credited contributor, who pulls it.
 /// @dev The swap and the buy run as one call to this contract with a fixed gas allowance, so any failure unwinds both
@@ -60,6 +60,10 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     uint256 public constant MAX_FETCH_GAS = 10_000_000;
     uint256 public constant MAX_DRIFT_LIMIT_BPS = 1000;
     uint256 public constant MAX_WINDOW = 1 days;
+    /// @dev Gas a claim keeps beyond EIP-150's 1/64, so that after a buy that burned its whole allowance there is always
+    ///      enough to park or owe the USDC and finish the line (audit round 2 I-1: without it a 416-gas window reverted
+    ///      out of gas instead of parking).
+    uint256 private constant PARK_GAS = 30_000;
 
     ICoinSettlement public immutable SETTLEMENT;
     IRouteCoins public immutable COINS;
@@ -119,7 +123,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         WINDOW = cfg.window;
     }
 
-    // ─────────────────────────────────────────────────────────────── Settlement's hook
+    // ─────────────────────────────────────────────────────────────── Settlement's call
 
     /// @inheritdoc ICoinFetch
     function onLine(bytes32 entryId, address payer, uint256 usdc) external nonReentrant {
@@ -143,9 +147,13 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── anyone
 
     /// @inheritdoc ICoinFetch
+    /// @dev Anyone may complete a parked buy, but only the payer at a price above the settled one (audit round 2 H-2):
+    ///      a third party can't complete right after its own push, so it can't sandwich the buy in one transaction; to
+    ///      buy ahead of it, it must hold the position two blocks, in the open. The payer completes within the drift.
     function completeBuy(address coin, address payer) external nonReentrant returns (uint256 coins) {
         uint256 amount = parked[coin][payer];
         if (amount == 0) revert NothingParked();
+        if (msg.sender != payer && COINS.priceOf(coin) > COINS.settledPriceOf(coin)) revert Refused(Why.Drift);
         parked[coin][payer] = 0;
         accounted -= amount;
         _poke(coin);
@@ -173,10 +181,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     ///         failure unwinds all three. Reverts `Refused(why)` when the buy should not run now.
     function buyFor(address coin, address payer, uint256 usdcIn) external returns (uint256 coins) {
         if (msg.sender != address(this)) revert NotSelf();
-        // A sold-out coin waits for its graduation (anyone's trade or `graduate` retries it); a graduated one buys in
-        // its pool through `RouteCoins` (audit Medium 2).
-        CoinState state = COINS.stateOf(coin);
-        if (state != CoinState.Trading && state != CoinState.Graduated) revert Refused(Why.NotTrading);
+        if (COINS.stateOf(coin) != CoinState.Trading) revert Refused(Why.NotTrading);
         uint256 unbOut = _steadyQuote(usdcIn);
         if (unbOut == 0) revert Refused(_spotQuote(usdcIn) == 0 ? Why.TooSmall : Why.Unsteady);
         (uint256 quoted,,,) = COINS.quoteBuy(coin, unbOut);
@@ -188,19 +193,13 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── views
 
     /// @notice The coin's time-weighted price over at least `WINDOW` seconds and the price now, or (0, price) when it
-    ///         has no reference a window old yet. A fetch buys only when the price is at most `MAX_DRIFT_BPS` above it.
-    ///         The record is the curve's, or the pool's once graduated (`IRouteCoins.observe`).
+    ///         has no reference a window old yet. A fetch buys only when the price is within `MAX_DRIFT_BPS` of it, and
+    ///         of the settled price (`_steadyPrice`). The record is the curve's (`IRouteCoins.observe`).
     function referenceOf(address coin) public view returns (uint256 mean, uint256 spot) {
         spot = COINS.priceOf(coin);
         uint256 nowT = block.timestamp;
-        // The record has not moved for a window: over all of it the record grew at one rate, which is its mean. On the
-        // curve that rate is the price itself; in the pool it is the record's held value, which a push the pool's own
-        // record hasn't sampled twice can't move (`CoinGraduation.observe`).
-        if (nowT - COINS.lastTradeAt(coin) >= WINDOW) {
-            if (COINS.stateOf(coin) != CoinState.Graduated) return (spot, spot);
-            (, uint256 rate,,) = ICoinGraduationPool(address(COINS.GRADUATION())).recordOf(coin);
-            return (rate, spot);
-        }
+        // No trade for a window: over all of it the record grew at one rate, the price itself, which is its mean.
+        if (nowT - COINS.lastTradeAt(coin) >= WINDOW) return (spot, spot);
         Anchor storage a = _anchors[coin];
         (uint256 cum, uint256 t) = nowT - a.t1 >= WINDOW ? (a.cum1, uint256(a.t1)) : (a.cum0, uint256(a.t0));
         if (t == 0 || nowT - t < WINDOW) return (0, spot);
@@ -219,7 +218,7 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
     ///      (whatever the pool or the curve does, gas burned included) parks or is owed, and the claim goes on.
     function _buyOrPark(bytes32 entryId, address coin, address payer, uint256 usdc) private returns (uint256) {
         _poke(coin);
-        if (gasleft() < FETCH_GAS + FETCH_GAS / 32) revert LowGas();
+        if (gasleft() < FETCH_GAS + FETCH_GAS / 32 + PARK_GAS) revert LowGas();
         try this.buyFor{gas: FETCH_GAS}(coin, payer, usdc) returns (uint256 coins) {
             return coins;
         } catch (bytes memory reason) {
@@ -262,11 +261,20 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         }
     }
 
-    /// @dev The sandwich bound (brief Part 3 item 4): a price pushed above its mean by more than the drift waits. A
-    ///      coin younger than a window, or one nobody has marked a window ago while it traded, has no mean and waits.
+    /// @dev The sandwich bound (brief Part 3 item 4, audit round 2 H-2): a fetch buys only at a price within
+    ///      `MAX_DRIFT_BPS`, up or down, of both the coin's time-weighted mean over the window and its settled price, the
+    ///      price at the end of the block two before this one (`IRouteCoins.settledPriceOf`), which no trade in this
+    ///      block or the last can move. So a push in one transaction, one block or two takes the price no further than
+    ///      the drift from where it stood before them, whatever the mean says; and a fast move either way waits until
+    ///      the mean has caught up. A coin younger than a window, or one nobody marked a window ago while it traded, has
+    ///      no mean and waits.
     function _steadyPrice(address coin) private view returns (bool) {
         (uint256 mean, uint256 spot) = referenceOf(coin);
-        return mean != 0 && spot * BPS <= mean * (BPS + MAX_DRIFT_BPS);
+        return _within(spot, mean) && _within(spot, COINS.settledPriceOf(coin));
+    }
+
+    function _within(uint256 price, uint256 ref) private view returns (bool) {
+        return ref != 0 && price * BPS <= ref * (BPS + MAX_DRIFT_BPS) && price * BPS >= ref * (BPS - MAX_DRIFT_BPS);
     }
 
     function _steadyQuote(uint256 usdcIn) private view returns (uint256) {
@@ -300,16 +308,13 @@ contract CoinFetch is ICoinFetch, ReentrancyGuardTransient {
         if (USDC.balanceOf(address(this)) + usdcIn != usdcBefore || got < minUnb) revert Refused(Why.PoolFailed);
     }
 
-    /// @dev Buys with `unbIn` at no fewer coins than the curve quotes now (nothing can move it in between), stakes them
-    ///      for `payer`, and returns to `payer` any UNB the buy that sells the curve out did not need.
+    /// @dev Buys with `unbIn` at no fewer coins than the curve quotes now (nothing can move it in between) and stakes
+    ///      them for `payer`. The curve takes all of `unbIn`: a buy never runs it out.
     function _buyAndStake(address coin, address payer, uint256 unbIn) private returns (uint256 coins) {
         (uint256 least,,,) = COINS.quoteBuy(coin, unbIn);
-        uint256 unbBefore = UNB.balanceOf(address(this));
         UNB.forceApprove(address(COINS), unbIn);
         coins = COINS.buy(coin, unbIn, least, block.timestamp, address(this));
         UNB.forceApprove(address(COINS), 0);
-        uint256 left = unbIn - (unbBefore - UNB.balanceOf(address(this)));
-        if (left != 0) UNB.safeTransfer(payer, left);
         IERC20(coin).forceApprove(address(STAKES), coins);
         STAKES.stakeFor(coin, payer, coins);
         IERC20(coin).forceApprove(address(STAKES), 0);

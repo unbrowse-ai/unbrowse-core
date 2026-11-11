@@ -11,7 +11,7 @@ import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
-import {ICoinFetch, ICoinStakes, ICoinBounties, ICoinGraduation, ICoinSettlement} from "../../src/coins/ICoins.sol";
+import {ICoinFetch, ICoinStakes, ICoinBounties, ICoinSettlement} from "../../src/coins/ICoins.sol";
 
 // The tests' `domain.deposit` and `domain.witness_fee` (R4.15), in USDC's smallest unit. The papers leave both OPEN
 // (owner), so these are test fixtures, not protocol values: any deposit that covers five fees tests the rule.
@@ -23,10 +23,9 @@ uint256 constant MINORITY_LOSS = 2_500;
 /// @notice The whole set as `script/DeployLean.s.sol` deploys it, for tests: from this contract, in order, Domains,
 ///         RouteCoins, CoinStakes, CoinFetch, CoinBounties and LeanSettlement, each naming the ones after it by predicted
 ///         address. The route-coin numbers are the spec's (`params.toml [route_coin]`) and the deploy script's; the whole
-///         supply is on the curve, with nothing held back and no graduation (dropped 11 November 2026).
+///         supply is on the curve.
 abstract contract LeanStack is Test {
     uint256 internal constant COIN_SUPPLY = 1_000_000_000 ether;
-    uint256 internal constant COIN_CURVE_SHARE_BPS = 10_000; // the whole supply on the curve
     uint256 internal constant COIN_VIRTUAL_UNB = 30_000_000 ether;
     uint256 internal constant COIN_TRADE_FEE_BPS = 100;
     uint256 internal constant COIN_SNIPE_START_BPS = 5000;
@@ -97,10 +96,7 @@ abstract contract LeanStack is Test {
                 settlement: ICoinSettlement(settlementAt),
                 bounties: bountiesAt,
                 feeRecipient: coinFeeRecipient,
-                graduation: ICoinGraduation(address(0)), // no graduation: the field goes with RouteCoins' next version
-                graduationGas: 0,
                 supply: t.supply,
-                curveShareBps: COIN_CURVE_SHARE_BPS,
                 virtualUnb: t.virtualUnb,
                 tradeFeeBps: COIN_TRADE_FEE_BPS,
                 snipeStartBps: COIN_SNIPE_START_BPS,

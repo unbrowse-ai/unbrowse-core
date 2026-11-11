@@ -8,7 +8,6 @@ import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinState, ICoinFetch, ICoinSettlement, ICoinStakes} from "../../src/coins/ICoins.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
 import {StackBase} from "./utils/StackBase.sol";
-import {MockGraduation} from "./utils/CoinsMocks.sol";
 import {MockUnbPool, MockUSDC} from "./utils/StackMocks.sol";
 
 /// @notice Every function of `CoinFetch` and every revert; a claim's line under every state of the pool and the
@@ -113,7 +112,7 @@ contract CoinFetchTest is StackBase {
         assertEq(unb.balanceOf(address(fetch)), 0);
         assertEq(IERC20(coin).balanceOf(address(fetch)), 0);
         assertTrue(stakes.checked(E, alice)); // the line's own check comes after its payout
-        (uint256 owedAlice,,) = stakes.owedOf(coin, alice);
+        uint256 owedAlice = stakes.owedOf(coin, alice);
         assertEq(owedAlice, 0);
     }
 
@@ -167,15 +166,14 @@ contract CoinFetchTest is StackBase {
         assertEq(fetch.parked(coin, alice), 0);
     }
 
+    /// A curve pushed as far as any buy takes it (a price many times its mean): the line parks, never reverts, and
+    /// the curve still holds coins and trades.
     function test_a_line_never_reverts_on_the_curves_state() public {
-        graduation.setMode(MockGraduation.Mode.Revert);
-        _buy(bob, coin, 90_000_000 ether); // sells the curve out; graduation fails
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut));
+        _buy(bob, coin, 90_000_000_000 ether);
+        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Trading));
         _pay(E, alice, lister, 1);
         assertEq(fetch.parked(coin, alice), route);
-        graduation.setMode(MockGraduation.Mode.Ok);
-        rc.graduate(coin);
-        _pay(E, alice, lister, 1); // graduated: until RouteCoins trades in the pool, the buy waits
+        _pay(E, alice, lister, 1);
         assertEq(fetch.parked(coin, alice), 2 * route);
     }
 
@@ -361,13 +359,13 @@ contract CoinFetchTest is StackBase {
     }
 }
 
-/// @notice The buy that sells a curve out, at the model's small numbers: it can't run inside a claim (graduation needs
-///         more gas than a fetch has), so it parks; a keeper with the gas completes it, the coin graduates, and the UNB
-///         the buy didn't need goes back to the payer.
-contract CoinFetchFillTest is StackBase {
+/// @notice A fetch larger than the curve, at the model's small numbers: a route share of 10,000 USDC units buys far
+///         more UNB than the curve holds, and the buy still takes all of it and leaves coins on the curve (it never runs
+///         out), so nothing is left over in the fetch or returned.
+contract CoinFetchLargeBuyTest is StackBase {
     bytes32 private constant E = keccak256("entry");
 
-    function test_a_buy_that_sells_the_curve_out_parks_then_completes_and_returns_the_rest() public {
+    function test_a_fetch_larger_than_the_curve_buys_with_all_of_it() public {
         vm.warp(1_799_971_200);
         _deployStack(_modelScale());
         address lister = makeAddr("lister");
@@ -383,9 +381,11 @@ contract CoinFetchFillTest is StackBase {
         assertGt(parked, 9900);
         pool.setMode(MockUnbPool.Mode.Ok);
         fetch.completeBuy(coin, alice);
-        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
-        assertEq(_staked(coin, alice), rc.SUPPLY() - rc.HELD() - IERC20(coin).balanceOf(lister));
-        assertGt(unb.balanceOf(alice), 0); // what the filling buy did not need
+        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Trading));
+        (,,, uint256 left) = rc.curveOf(coin);
+        assertGt(left, 0, "coins left on the curve");
+        assertEq(_staked(coin, alice), rc.SUPPLY() - left - IERC20(coin).balanceOf(lister));
+        assertEq(unb.balanceOf(alice), 0, "nothing to return");
         assertEq(unb.balanceOf(address(fetch)), 0);
     }
 }

@@ -3,32 +3,34 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {IUnbPool} from "../src/lean/IUnbPool.sol";
 import {RouteCoins} from "../src/coins/RouteCoins.sol";
 import {CoinStakes} from "../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../src/coins/CoinBounties.sol";
-import {ICoinGraduation, ICoinSettlement} from "../src/coins/ICoins.sol";
+import {IUnbPoolMean} from "../src/coins/IUnbPoolMean.sol";
+import {ICoinSettlement} from "../src/coins/ICoins.sol";
 
 /// @notice The route-coin set's part of the one deployment (`DeployLean`): `RouteCoins` (the factory and every curve),
 ///         `CoinStakes`, `CoinFetch` and `CoinBounties`, their numbers, and the checks a deployment must pass. None has
 ///         an owner, an admin or a setter, so the set is wired by address at construction: `RouteCoins` names the
 ///         bounties deployed after it, `CoinStakes` names the fetch, every one names the Settlement deployed after all
-///         four, and each later contract checks it is the one named. `DeployLean` deploys them in one run from one key,
-///         checking the key's nonce before each (`_expectNonce`), so a transaction sent in between fails the deployment
-///         instead of wiring it to an address nobody holds.
+///         four (Settlement names them back, so it comes last), and each later contract checks it is the one named.
+///         `DeployLean` deploys Domains, these four and Settlement in one run from one key, checking the key's nonce
+///         before each (`_expectNonce`), so a transaction sent in between fails the deployment instead of wiring it to
+///         an address nobody holds. The UNB pool must answer `IUnbPoolMean.meanQuoteUnbOut`, which the bounties read.
 ///
-///         There is no graduation (dropped 11 November 2026): the whole supply is sold on the curve, which is the coin's
-///         market for good. `RouteCoins` is deployed with nothing held back and no graduation contract.
+///         There is no standalone entry point: the coin contracts can't be deployed against a Settlement that already
+///         exists, since Settlement names them in its constructor. A live network is deployed by
+///         `unbrowse-node chain deploy`, in `DeployLean`'s order.
 abstract contract DeployCoins is Script {
     // ─────────────────────────────────────────────── `protocol/params.toml [route_coin]`, in base units
-    // UNB and every coin count in 18 decimals (DeployLean deploys the devnet's 18-decimal UNB), so `ether` is one whole unit.
+    // UNB and every coin count in 18 decimals (checked against UNB before deploying), so `ether` is one whole unit.
 
-    /// route_coin.supply = 1_000_000_000 (count): coins in each entry's coin, all of them on its curve.
+    /// route_coin.supply = 1_000_000_000 (count): coins in each entry's coin.
     uint256 internal constant ROUTE_COIN_SUPPLY = 1_000_000_000 ether;
-    /// The whole supply on the curve: nothing held back, since nothing graduates. (RouteCoins still takes the share
-    /// until its graduation fields go.)
-    uint256 internal constant ROUTE_COIN_CURVE_SHARE_BPS = 10_000;
+    // route_coin.curve_share is not read: the whole supply goes on the curve (`RouteCoins.Config`).
     /// route_coin.virtual_unb = 30_000_000 (UNB).
     uint256 internal constant ROUTE_COIN_VIRTUAL_UNB = 30_000_000 ether;
     /// route_coin.trade_fee = 0.01 (share), in basis points.
@@ -52,7 +54,6 @@ abstract contract DeployCoins is Script {
     uint256 internal constant FETCH_MAX_DRIFT_BPS = 100;
     /// Proposed, not in params.toml: `CoinFetch.FETCH_GAS`, the gas a claim gives the fetch's swap and buy.
     uint256 internal constant FETCH_GAS = 1_500_000;
-
     // ─────────────────────────────────────────────── the deployment's own constants
 
     uint256 internal constant EIP170 = 24_576;
@@ -90,11 +91,38 @@ abstract contract DeployCoins is Script {
         address bounties;
     }
 
+    /// @notice What the inputs must be before anything is sent: UNB in 18 decimals, a pool trading this USDC for this UNB
+    ///         and answering its mean (audit round 2 M-1).
+    function validate(Inputs memory inputs) public view {
+        _hasCode(inputs.unb, "COINS_UNB");
+        _hasCode(inputs.usdc, "COINS_USDC");
+        _hasCode(inputs.unbPool, "COINS_UNB_POOL");
+        require(
+            IERC20Metadata(inputs.unb).decimals() == 18,
+            "DeployCoins: COINS_UNB must count in 18 decimals (route_coin numbers are in 18-decimal units)"
+        );
+        require(
+            IUnbPool(inputs.unbPool).unb() == inputs.unb && IUnbPool(inputs.unbPool).usdc() == inputs.usdc,
+            "DeployCoins: COINS_UNB_POOL must trade COINS_USDC for COINS_UNB"
+        );
+        // The bounties value their use cap at the pool's mean as well (audit round 2 M-1), and refuse a pool without it.
+        try IUnbPoolMean(inputs.unbPool).meanQuoteUnbOut(0) {}
+        catch {
+            revert("DeployCoins: COINS_UNB_POOL must answer meanQuoteUnbOut (IUnbPoolMean)");
+        }
+        // Settlement is deployed after the coin contracts, at `inputs.settlement`, so it is checked after
+        // (`DeployLean.checkLean`).
+    }
+
     // ─────────────────────────────────────────────── the deployment
 
-    /// @notice Where the four contracts land when `deployer` creates them from nonce `first` on, sending nothing else
-    ///         between them.
-    function planCoins(address deployer, uint64 first) public pure returns (Plan memory p) {
+    /// @notice Where the four contracts will land if `deployer` sends nothing else first.
+    function plan(address deployer) public view returns (Plan memory) {
+        return planFrom(deployer, vm.getNonce(deployer));
+    }
+
+    /// @notice Where the four contracts land when `deployer` creates them from nonce `first` on.
+    function planFrom(address deployer, uint64 first) public pure returns (Plan memory p) {
         p.deployer = deployer;
         p.nonce = first;
         p.routeCoins = vm.computeCreateAddress(deployer, first);
@@ -103,10 +131,13 @@ abstract contract DeployCoins is Script {
         p.bounties = vm.computeCreateAddress(deployer, first + 3);
     }
 
-    /// @notice Deploys the four from `deployer`, as `p` planned, naming `inputs.settlement` (deployed after them). The
+    /// @notice Deploys the four from `p.deployer`, as `p` planned, naming `inputs.settlement` (deployed after them). The
     ///         caller broadcasts.
+    /// @dev Internal, so `forge script --sig` can't reach it: the one way in is `DeployLean.runFrom`, which is gated to a
+    ///      devnet and validates the inputs first (the intent of audit round 2 L-4).
     function deployCoins(Inputs memory inputs, Plan memory p) internal returns (Deployment memory d) {
         address deployer = p.deployer;
+
         _expectNonce(deployer, p.nonce, "RouteCoins");
         d.routeCoins = new RouteCoins(
             RouteCoins.Config({
@@ -114,10 +145,7 @@ abstract contract DeployCoins is Script {
                 settlement: ICoinSettlement(inputs.settlement),
                 bounties: p.bounties,
                 feeRecipient: inputs.feeRecipient,
-                graduation: ICoinGraduation(address(0)), // no graduation: the field goes with RouteCoins' next version
-                graduationGas: 0,
                 supply: ROUTE_COIN_SUPPLY,
-                curveShareBps: ROUTE_COIN_CURVE_SHARE_BPS,
                 virtualUnb: ROUTE_COIN_VIRTUAL_UNB,
                 tradeFeeBps: ROUTE_COIN_TRADE_FEE_BPS,
                 snipeStartBps: ROUTE_COIN_SNIPE_START_BPS,
@@ -170,11 +198,7 @@ abstract contract DeployCoins is Script {
         _same(address(rc.SETTLEMENT()), inputs.settlement, "RouteCoins.SETTLEMENT");
         _same(rc.BOUNTIES(), address(bo), "RouteCoins.BOUNTIES");
         _same(rc.FEE_RECIPIENT(), inputs.feeRecipient, "RouteCoins.FEE_RECIPIENT");
-        // No graduation: nothing held back, no graduation contract, no gas for one.
-        _same(address(rc.GRADUATION()), address(0), "RouteCoins.GRADUATION");
-        _equal(rc.GRADUATION_GAS(), 0, "RouteCoins.GRADUATION_GAS");
         _equal(rc.SUPPLY(), ROUTE_COIN_SUPPLY, "RouteCoins.SUPPLY (route_coin.supply)");
-        _equal(rc.HELD(), 0, "RouteCoins.HELD (the whole supply on the curve)");
         _equal(rc.VIRTUAL_UNB(), ROUTE_COIN_VIRTUAL_UNB, "RouteCoins.VIRTUAL_UNB (route_coin.virtual_unb)");
         _equal(rc.TRADE_FEE_BPS(), ROUTE_COIN_TRADE_FEE_BPS, "RouteCoins.TRADE_FEE_BPS (route_coin.trade_fee)");
         _equal(rc.SNIPE_START_BPS(), ROUTE_COIN_SNIPE_START_BPS, "RouteCoins.SNIPE_START_BPS (route_coin.snipe_start)");
@@ -184,11 +208,9 @@ abstract contract DeployCoins is Script {
         // CoinStakes.
         _same(address(st.COINS()), address(rc), "CoinStakes.COINS");
         _same(address(st.USDC()), inputs.usdc, "CoinStakes.USDC");
-        _same(address(st.UNB()), inputs.unb, "CoinStakes.UNB");
         _same(address(st.SETTLEMENT()), inputs.settlement, "CoinStakes.SETTLEMENT");
         _same(st.FETCH(), address(fe), "CoinStakes.FETCH");
         _same(st.BOUNTIES(), address(bo), "CoinStakes.BOUNTIES");
-        _same(st.GRADUATION(), address(0), "CoinStakes.GRADUATION");
         _equal(st.SUPPLY(), ROUTE_COIN_SUPPLY, "CoinStakes.SUPPLY");
         _equal(st.DEFAULT_DELAY(), ROUTE_COIN_UNSTAKE_DELAY, "CoinStakes.DEFAULT_DELAY (route_coin.unstake_delay)");
 
@@ -313,6 +335,10 @@ abstract contract DeployCoins is Script {
                 "); the set would not be wired to itself"
             )
         );
+    }
+
+    function _hasCode(address a, string memory name) internal view {
+        require(a.code.length != 0, string.concat("DeployCoins: ", name, " has no code on this chain"));
     }
 
     function _same(address have, address want, string memory what) internal pure {

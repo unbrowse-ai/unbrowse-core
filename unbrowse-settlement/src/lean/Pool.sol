@@ -7,6 +7,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IUnbPool} from "./IUnbPool.sol";
+import {IUnbPoolMean} from "../coins/IUnbPoolMean.sol";
 import {Twap} from "./Twap.sol";
 
 /// @title A stand-in UNB/USDC pool
@@ -17,7 +18,7 @@ import {Twap} from "./Twap.sol";
 ///      price and is nobody's. Liquidity shares are this contract's own ERC-20; the first deposit locks
 ///      MINIMUM_LIQUIDITY of them at the burn address, as Uniswap v2 does, so the share price can't be inflated
 ///      against a later provider. Tokens that take a fee on transfer are not supported.
-contract UnbPool is IUnbPool, ERC20, ReentrancyGuard {
+contract UnbPool is IUnbPool, IUnbPoolMean, ERC20, ReentrancyGuard {
     using SafeERC20 for IERC20;
     using Twap for Twap.State;
 

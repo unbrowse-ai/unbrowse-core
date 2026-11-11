@@ -7,15 +7,13 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {CoinState} from "../../src/coins/ICoins.sol";
 import {CoinsBase} from "./utils/CoinsBase.sol";
-import {MockGraduation} from "./utils/CoinsMocks.sol";
 
-/// @notice Drives two coins through random buys, sales, waits, donations, fee withdrawals and graduations by several
+/// @notice Drives two coins through random buys, sales, waits, donations and fee withdrawals by several
 ///         wallets, and a stranger who calls every function with random arguments, keeping the books the invariants
 ///         check against.
 contract CoinsHandler is Test {
     RouteCoins public rc;
     UNB public unb;
-    MockGraduation public graduation;
     address public platform;
     address[] public coins;
     address[] public actors;
@@ -31,8 +29,8 @@ contract CoinsHandler is Test {
     bool public strangerHurtSomeone;
     uint256 public calls;
 
-    constructor(RouteCoins rc_, UNB unb_, MockGraduation graduation_, address platform_, address[] memory coins_) {
-        (rc, unb, graduation, platform, coins) = (rc_, unb_, graduation_, platform_, coins_);
+    constructor(RouteCoins rc_, UNB unb_, address platform_, address[] memory coins_) {
+        (rc, unb, platform, coins) = (rc_, unb_, platform_, coins_);
         for (uint256 i; i < 4; ++i) {
             address a = makeAddr(string.concat("actor", vm.toString(i)));
             actors.push(a);
@@ -108,22 +106,11 @@ contract CoinsHandler is Test {
         feesWithdrawn += owed;
     }
 
-    function graduate(uint256 coinSeed) external {
-        address coin = coins[coinSeed % coins.length];
-        if (rc.stateOf(coin) != CoinState.SoldOut) return;
-        graduation.setMode(MockGraduation.Mode.Ok);
-        rc.graduate(coin);
-    }
-
-    function breakGraduation(bool on) external {
-        graduation.setMode(on ? MockGraduation.Mode.Revert : MockGraduation.Mode.Ok);
-    }
-
     /// The stranger calls one function with random arguments; nobody else's coins, UNB or fees may fall.
     function stranger_(uint256 which, uint256 coinSeed, uint256 amount, address to) external {
         address coin = coins[coinSeed % coins.length];
-        // Sending to the curve contract or the pool is a donation, booked by `donate`; here it goes to the stranger.
-        if (to == address(rc) || to == address(graduation)) to = stranger;
+        // Sending to the curve contract is a donation, booked by `donate`; here it goes to the stranger.
+        if (to == address(rc)) to = stranger;
         amount = bound(amount, 0, 10_000_000 ether);
         _fund(stranger, amount);
         uint256[] memory before = _holdings();
@@ -131,7 +118,7 @@ contract CoinsHandler is Test {
         uint256 strangerUnb = unb.balanceOf(stranger);
         uint256 toUnb = unb.balanceOf(to);
         vm.startPrank(stranger);
-        which = which % 7;
+        which = which % 5;
         if (which == 0) {
             try rc.buy(coin, amount, 0, vm.getBlockTimestamp(), to) {} catch {}
         }
@@ -139,18 +126,12 @@ contract CoinsHandler is Test {
             try rc.sell(coin, amount, 0, vm.getBlockTimestamp(), to) {} catch {}
         }
         if (which == 2) {
-            try rc.graduate(coin) {} catch {}
-        }
-        if (which == 3) {
-            try rc.graduateFromTrade(coin) {} catch {}
-        }
-        if (which == 4) {
             try rc.withdrawFees() {} catch {}
         }
-        if (which == 5) {
+        if (which == 3) {
             try rc.launch(bytes32(amount), amount, 0, vm.getBlockTimestamp(), to) {} catch {}
         }
-        if (which == 6) {
+        if (which == 4) {
             try unb.transferFrom(actors[amount % actors.length], stranger, 1) {} catch {}
         }
         vm.stopPrank();
@@ -201,29 +182,24 @@ contract RouteCoinsInvariantsTest is CoinsBase {
         _setupIn = 330_000 ether;
         _coins.push(c1);
         _coins.push(c2);
-        _k0 = VIRTUAL_UNB * (SUPPLY + rc.VIRTUAL_COINS());
-        h = new CoinsHandler(rc, unb, graduation, platform, _coins);
+        _k0 = VIRTUAL_UNB * SUPPLY;
+        h = new CoinsHandler(rc, unb, platform, _coins);
         unb.transferOwnership(address(h)); // the handler funds its actors through the faucet
         targetContract(address(h));
         excludeSender(address(rc));
     }
 
-    /// `coin.curve`: every UNB a buyer paid in, less what sellers were paid, is in a curve, a graduated pool, the fee
-    /// account (or withdrawn from it) or burned. Donations sit beside the books and are nobody's.
+    /// `coin.curve`: every UNB a buyer paid in, less what sellers were paid, is in a curve, the fee account (or
+    /// withdrawn from it) or burned. Donations sit beside the books and are nobody's.
     function invariant_unb_is_conserved() public view {
         uint256 inCurves;
-        uint256 seeded;
         for (uint256 i; i < _coins.length; ++i) {
             (uint256 u,) = _reserves(_coins[i]);
             inCurves += u;
-            seeded += graduation.poolUnb(_coins[i]); // seeded, then moved by pool trades routed through RouteCoins
         }
         uint256 burned = _setupMinted() + h.minted() - unb.totalSupply();
-        assertEq(
-            _setupIn + h.paidIn() - h.paidOut(), inCurves + seeded + rc.feesOf(platform) + h.feesWithdrawn() + burned
-        );
+        assertEq(_setupIn + h.paidIn() - h.paidOut(), inCurves + rc.feesOf(platform) + h.feesWithdrawn() + burned);
         assertEq(unb.balanceOf(address(rc)), inCurves + rc.feesOf(platform) + h.donatedUnb());
-        assertEq(unb.balanceOf(address(graduation)), seeded);
     }
 
     /// The model's `coin_supply_is_fixed`: a coin's supply is the same wherever its coins are, and the curve holds
@@ -234,26 +210,23 @@ contract RouteCoinsInvariantsTest is CoinsBase {
             (uint256 onCurve) = _coinReserve(_coins[i]);
             assertEq(c.totalSupply(), SUPPLY);
             assertEq(c.balanceOf(address(rc)), onCurve + h.donatedCoins(_coins[i]));
-            uint256 held = c.balanceOf(lister) + c.balanceOf(lister2) + c.balanceOf(address(rc))
-                + c.balanceOf(address(graduation));
+            uint256 held = c.balanceOf(lister) + c.balanceOf(lister2) + c.balanceOf(address(rc));
             for (uint256 j; j < h.actorCount(); ++j) {
                 held += c.balanceOf(h.actors(j));
             }
             held += c.balanceOf(h.stranger());
             assertLe(held, SUPPLY);
-            if (rc.stateOf(_coins[i]) == CoinState.Graduated) assertEq(onCurve, 0);
         }
     }
 
-    /// The model's `every_curve_can_pay_its_holders`: selling every circulating coin of a trading coin at once,
-    /// with no cap, returns no more than the curve's real UNB. So the cap `coin.curve` names never has to bind.
+    /// The model's `every_curve_can_pay_its_holders`: selling every circulating coin at once, with no cap, returns no
+    /// more than the curve's real UNB. So the cap `coin.curve` names never has to bind.
     function invariant_every_curve_can_pay_its_holders() public view {
         for (uint256 i; i < _coins.length; ++i) {
             address coin = _coins[i];
-            if (rc.stateOf(coin) != CoinState.Trading) continue;
             (uint256 u, uint256 c) = _reserves(coin);
             uint256 circulating = SUPPLY - c;
-            uint256 gross = (u + VIRTUAL_UNB) * circulating / (c + rc.VIRTUAL_COINS() + circulating);
+            uint256 gross = (u + VIRTUAL_UNB) * circulating / (c + circulating);
             assertLe(gross, u);
         }
     }
@@ -261,7 +234,6 @@ contract RouteCoinsInvariantsTest is CoinsBase {
     /// Rounding never lets the curve's effective product fall below its opening one.
     function invariant_the_curve_product_never_falls() public view {
         for (uint256 i; i < _coins.length; ++i) {
-            if (rc.stateOf(_coins[i]) == CoinState.Graduated) continue;
             (uint256 ur, uint256 cr) = _effective(_coins[i]);
             assertGe(ur * cr, _k0);
         }
@@ -272,10 +244,11 @@ contract RouteCoinsInvariantsTest is CoinsBase {
         assertFalse(h.strangerHurtSomeone());
     }
 
-    /// A sold-out coin holds exactly its held-back coins until it graduates.
-    function invariant_a_sold_out_curve_holds_only_the_held_back_coins() public view {
+    /// The curve is the permanent market: a launched coin trades for good, and its curve always holds coins.
+    function invariant_the_curve_never_runs_out() public view {
         for (uint256 i; i < _coins.length; ++i) {
-            if (rc.stateOf(_coins[i]) == CoinState.SoldOut) assertEq(_coinReserve(_coins[i]), rc.HELD());
+            assertEq(uint8(rc.stateOf(_coins[i])), uint8(CoinState.Trading));
+            assertGt(_coinReserve(_coins[i]), 0);
         }
     }
 

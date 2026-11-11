@@ -151,11 +151,11 @@ contract ClaimsTest is LeanClaims {
         _rollEpoch();
         _claimLines(payer, _one(_line(0, entryA, PRICE, true, server)));
         assertTrue(coinStakes.checked(entryA, payer));
-        (uint256 owed,,) = coinStakes.owedOf(coin, payer);
+        uint256 owed = coinStakes.owedOf(coin, payer);
         assertEq(owed, 0, "its own line paid it nothing");
         _rollEpoch();
         _claimLines(payer2, _one(_line(0, entryA, PRICE, true, server)));
-        (owed,,) = coinStakes.owedOf(coin, payer);
+        owed = coinStakes.owedOf(coin, payer);
         assertGt(owed, 0, "the next payer's line pays it");
     }
 
@@ -410,7 +410,7 @@ contract ClaimsModelTest is LeanStack {
     }
 
     function _owed(address who) internal view returns (uint256 u) {
-        (u,,) = coinStakes.owedOf(b1, who);
+        u = coinStakes.owedOf(b1, who);
     }
 
     function _coinsOf(address who) internal view returns (uint256 total) {

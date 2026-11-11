@@ -15,13 +15,11 @@ import {IUnbPool} from "../lean/IUnbPool.sol";
 ///         UNB per coin scaled by 1e18. Epochs are Settlement's, counted in blocks (R1.28). The snipe window and exit
 ///         delays are in seconds.
 
-/// @notice A coin's life (`coin.curve`, `coin.graduate`, `coin.no-expiry`): none before launch; trading on its curve;
-///         sold out, waiting to graduate; graduated into its pool. Nothing else: no expiry and no refund state.
+/// @notice A coin's life (`coin.curve`, `coin.no-expiry`): none before launch, then trading on its curve for good.
+///         Nothing else: no expiry and no refund state.
 enum CoinState {
     None,
-    Trading,
-    SoldOut,
-    Graduated
+    Trading
 }
 
 /// @title What the coin contracts read of Settlement (`LeanSettlement`'s existing views, called, never copied)
@@ -41,7 +39,7 @@ interface ICoinSettlement {
     function epoch() external view returns (uint64);
 }
 
-/// @title Route coins: one coin per entry, its curve, and its graduation (`coin.per-entry`, `coin.launch`, `coin.curve`)
+/// @title Route coins: one coin per entry and its curve (`coin.per-entry`, `coin.launch`, `coin.curve`)
 interface IRouteCoins {
     /// @notice `coin.launch`: `entryId`'s coin was deployed at `predict(entryId)` and its curve opened.
     event Launched(bytes32 indexed entryId, address indexed coin, address indexed launcher);
@@ -69,48 +67,31 @@ interface IRouteCoins {
         uint256 unbReserve,
         uint256 coinReserve
     );
-    /// @notice The curve's last coin for sale was bought; graduation is tried in the same transaction.
-    event SoldOut(address indexed coin);
-    /// @notice `coin.graduate`: the curve's UNB and the held-back coins went to the graduation contract's pool.
-    event Graduated(address indexed coin, uint256 unb, uint256 coins);
-    /// @notice Graduation tried inside a trade failed; the trade stands and anyone may call `graduate`.
-    event GraduationFailed(address indexed coin);
-    /// @notice A sale into a sold-out coin whose graduation retry failed was paid by the curve, which trades again.
-    event Reopened(address indexed coin);
     /// @notice A fee recipient took the trade fees accrued to it.
     event FeesWithdrawn(address indexed recipient, uint256 amount);
 
     /// @notice `coin.launch`, `coin.per-entry`: deploys `entryId`'s coin at `CREATE2(this, salt = entryId)`, mints its
     ///         fixed supply to the curve, and makes the first buy of `unbIn` UNB for `to`, free of the snipe tax
     ///         (`coin.snipe-tax`). Only the live entry's credited contributor (R2.18) or the bounty contract
-    ///         (`coin.bounty-launch`) may launch. Reverts unless it buys at least one coin (no coin without a buy), and
-    ///         unless the graduation contract exists and says the coin's terminal reserves can seed its pool.
-    /// @param minCoins the least coins accepted for all of `unbIn` (a price: scaled down with the UNB used when the
-    ///        buy sells the curve out).
+    ///         (`coin.bounty-launch`) may launch. Reverts unless it buys at least one coin (no coin without a buy).
+    /// @param minCoins the least coins accepted for all of `unbIn`.
     /// @param deadline the last timestamp the launch may run (CL-03).
     function launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
         external
         returns (address coin, uint256 coinsOut);
 
-    /// @notice `coin.curve`: buys with up to `unbIn` UNB for `to`. Pays the trade fee and, within the snipe window,
-    ///         the snipe tax (burned). On the buy that sells the curve out, only the UNB needed is taken, the coin is
-    ///         `SoldOut` and graduation is tried at once (brief Q4); that buy reverts if graduation says it can't take
-    ///         the reserves it would leave. A sold-out coin's buy retries graduation first. A graduated coin's buy runs
-    ///         in its pool with exactly `unbIn`, `minCoins` and `deadline` forwarded, paying the pool's fee and no
-    ///         curve fee or tax (`coin.fetch-buys`: "on the coin's curve, or in its pool once graduated").
+    /// @notice `coin.curve`: buys with `unbIn` UNB for `to`. Pays the trade fee and, within the snipe window, the snipe
+    ///         tax (burned). All of `unbIn` is taken: a buy always gets fewer coins than the curve holds, so it never
+    ///         runs out and there is nothing to refund.
     function buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
         external
         returns (uint256 coinsOut);
 
     /// @notice `coin.curve`, `coin.no-expiry`: sells `coinsIn` coins back to the curve for at least `minUnbOut`, paid
-    ///         to `to` after the trade fee, never more than the curve's real UNB. A sold-out coin's sale retries
-    ///         graduation first; if that fails the curve pays and reopens. A graduated coin's sale runs in its pool.
+    ///         to `to` after the trade fee, never more than the curve's real UNB.
     function sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to)
         external
         returns (uint256 unbOut);
-
-    /// @notice `coin.graduate`: anyone graduates a sold-out coin. Pays the caller nothing.
-    function graduate(address coin) external;
 
     /// @notice Pays the caller the trade fees accrued to it (pull; `coin.curve`'s fee recipient).
     function withdrawFees() external returns (uint256 amount);
@@ -133,22 +114,21 @@ interface IRouteCoins {
         view
         returns (CoinState state, uint64 launchedAt, uint256 unbReserve, uint256 coinReserve);
 
-    /// @notice What `unbIn` UNB buys now: coins out, UNB used (less than `unbIn` on the filling buy), fee and tax.
-    ///         For a graduated coin, the pool's quote with no curve fee or tax. Zero when nothing can be bought.
+    /// @notice What `unbIn` UNB buys now: coins out, UNB used (all of `unbIn`), fee and tax. Zero when nothing can be
+    ///         bought.
     function quoteBuy(address coin, uint256 unbIn)
         external
         view
         returns (uint256 coinsOut, uint256 unbUsed, uint256 fee, uint256 tax);
 
     /// @notice The least UNB that buys at least `coinsOut` coins now, fee and tax included; `type(uint256).max` when
-    ///         the curve can't sell that many. `coin.bounty-limit` fills against this.
+    ///         the curve can't sell that many (its last coin is never for sale). `coin.bounty-limit` fills against this.
     function quoteUnbForCoins(address coin, uint256 coinsOut) external view returns (uint256 unbIn);
 
-    /// @notice What selling `coinsIn` pays now, after the fee (`rank.twap-cap`'s sale value): the curve's (also for a
-    ///         sold-out coin, as if its graduation retry failed), or the pool's once graduated. Zero when it can't sell.
+    /// @notice What selling `coinsIn` pays now, after the fee (`rank.twap-cap`'s sale value). Zero when it can't sell.
     function quoteSell(address coin, uint256 coinsIn) external view returns (uint256 unbOut, uint256 fee);
 
-    /// @notice The snipe tax a curve buy pays now, in bps (`coin.snipe-tax`); zero in the pool.
+    /// @notice The snipe tax a buy pays now, in bps (`coin.snipe-tax`).
     function snipeTaxBps(address coin) external view returns (uint256);
 
     /// @notice The coin's price now, UNB per coin scaled by 1e18.
@@ -160,9 +140,8 @@ interface IRouteCoins {
     ///         `Bought`/`Sold`. Zero before launch.
     function observe(address coin) external view returns (uint256 cumulative);
 
-    /// @notice When the coin's price record last moved: the curve's last trade (its launch if none since), or for a
-    ///         graduated coin the pool record's last sample. Since then the record has grown at one rate: the curve's
-    ///         price, or the pool record's held value. `CoinFetch` reads it.
+    /// @notice When the coin's price record last moved: the curve's last trade (its launch if none since). Since then the
+    ///         record has grown at one rate, the curve's price. `CoinFetch` reads it.
     function lastTradeAt(address coin) external view returns (uint64);
 
     /// @notice Trade fees accrued to `recipient` and not yet withdrawn.
@@ -173,102 +152,21 @@ interface IRouteCoins {
     function SETTLEMENT() external view returns (ICoinSettlement);
     function BOUNTIES() external view returns (address);
     function FEE_RECIPIENT() external view returns (address);
-    function GRADUATION() external view returns (ICoinGraduation);
-    /// @notice The gas a trade forwards to graduation.
-    function GRADUATION_GAS() external view returns (uint256);
-    /// @notice The real UNB a curve holds when it sells out, before rounding; what a launch asks graduation about.
-    function TERMINAL_UNB() external view returns (uint256);
     function IMPLEMENTATION() external view returns (address);
-    /// @notice `route_coin.supply`, in base units.
+    /// @notice `route_coin.supply`, in base units: all of it on the curve at launch.
     function SUPPLY() external view returns (uint256);
-    /// @notice The coins held back for graduation, `supply · (1 − route_coin.curve_share)`.
-    function HELD() external view returns (uint256);
-    /// @notice `route_coin.virtual_unb`, in base units.
+    /// @notice `route_coin.virtual_unb`, in base units. There are no virtual coins.
     function VIRTUAL_UNB() external view returns (uint256);
-    /// @notice The virtual coin reserve, `HELD² / (SUPPLY − 2·HELD)`: the curve's last price is the pool's first.
-    function VIRTUAL_COINS() external view returns (uint256);
     /// @notice `route_coin.trade_fee`, bps of each trade's UNB.
     function TRADE_FEE_BPS() external view returns (uint256);
     /// @notice `route_coin.snipe_start`, bps.
     function SNIPE_START_BPS() external view returns (uint256);
     /// @notice `route_coin.snipe_window`, seconds.
     function SNIPE_WINDOW() external view returns (uint256);
-}
 
-/// @title Graduation, as `RouteCoins` calls it (`coin.graduate`, `arc.v4-poolmanager`; built in the next stage)
-interface ICoinGraduation {
-    /// @notice Seeds `coin`'s full-range pool against UNB in Arc's v4 PoolManager with the `unbAmount` UNB and
-    ///         `coinAmount` coins `RouteCoins` has just sent, at the curve's terminal price, and locks the position
-    ///         for good. Only `RouteCoins` calls it; a revert leaves the coin `SoldOut` and retryable.
-    function seed(address coin, uint256 unbAmount, uint256 coinAmount) external;
-
-    /// @notice `coin.graduate`: anyone collects the position's fees for the coin's staked, checked holders.
-    function collectFees(address coin) external;
-
-    /// @notice A graduated coin's price in its pool, UNB per coin scaled by 1e18.
-    function priceOf(address coin) external view returns (uint256);
-
-    /// @notice ∫ price dt in seconds since the coin's pool was seeded, weighed as `IRouteCoins.observe` is.
-    function observe(address coin) external view returns (uint256 cumulative);
-}
-
-/// @title What a graduated coin's pool offers beyond `ICoinGraduation`: trades, quotes, its price record and the
-///        preflight the curve reads before it lets a coin launch or sell out
-/// @notice `IRouteCoins.buy`/`sell` route a graduated coin here (`coin.fetch-buys`: "on the coin's curve, or in its pool
-///         once graduated"). Anyone may also trade here directly, or through any v4 router.
-interface ICoinGraduationPool is ICoinGraduation {
-    event Seeded(
-        address indexed coin,
-        uint160 sqrtPriceX96,
-        uint128 liquidity,
-        uint256 unbSeeded,
-        uint256 coinsSeeded,
-        uint256 unbDust,
-        uint256 coinDust
-    );
-    event FeesCollected(address indexed coin, uint256 unb, uint256 coins);
-    event FeesPaid(address indexed coin, uint256 unb, uint256 coins);
-    event FeesHeld(address indexed coin, uint256 unb, uint256 coins);
-    event PoolBought(address indexed coin, address indexed buyer, address indexed to, uint256 unbIn, uint256 coinsOut);
-    event PoolSold(address indexed coin, address indexed seller, address indexed to, uint256 coinsIn, uint256 unbOut);
-
-    /// @notice Buys `coin` in its pool with exactly `unbIn` of the caller's UNB (approve this contract first), at least
-    ///         `minCoins` to `to`, by `deadline` (CL-03). Reverts if the pool can't take all of `unbIn`, or if it would
-    ///         buy nothing.
-    function buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
-        external
-        returns (uint256 coinsOut);
-
-    /// @notice Sells exactly `coinsIn` of the caller's coins in the pool, at least `minUnbOut` UNB to `to`, by `deadline`.
-    function sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to)
-        external
-        returns (uint256 unbOut);
-
-    /// @notice What `buy` of `unbIn` would pay now, to the unit; zero when it would revert (not seeded, partial fill).
-    function quoteBuy(address coin, uint256 unbIn) external view returns (uint256 coinsOut);
-
-    /// @notice What `sell` of `coinsIn` would pay now, to the unit; zero when it would revert.
-    function quoteSell(address coin, uint256 coinsIn) external view returns (uint256 unbOut);
-
-    /// @notice Anyone takes a sample of the pool's price for `observe` (as `V4UnbPool.poke` does for UNB's pool).
-    function poke(address coin) external;
-
-    /// @notice The checks `seed` makes before it touches the PoolManager: the price and full-range liquidity `seed`
-    ///         would use for `unbAmount` UNB and `coinAmount` coins, or a revert naming what fails.
-    function preflight(address coin, uint256 unbAmount, uint256 coinAmount)
-        external
-        view
-        returns (uint160 sqrtPriceX96, uint128 liquidity);
-
-    /// @notice `preflight` as a yes or no, for the curve to read at launch and on the filling buy.
-    function seedable(address coin, uint256 unbAmount, uint256 coinAmount) external view returns (bool);
-
-    /// @notice `coin`'s price record: `observe` up to `observedAt`, the value the seconds since count at, the last
-    ///         sample, and when it was booked.
-    function recordOf(address coin)
-        external
-        view
-        returns (uint256 cumulative, uint256 held, uint256 sample, uint64 observedAt);
+    /// @notice `coin`'s price as it stood at the end of the block two before this one, which no trade in this block or
+    ///         the last can move (audit round 2 H-2). Zero for no coin. `CoinFetch` reads it.
+    function settledPriceOf(address coin) external view returns (uint256);
 }
 
 /// @title Staked coins, checks and holders' earnings (`coin.stake`, `coin.check`, `coin.holders-share`, `coin.claims`,
@@ -276,8 +174,9 @@ interface ICoinGraduationPool is ICoinGraduation {
 /// @notice A wallet's stake in a coin is kept in lots, one per exit delay the wallet chose (`rank.exit-delay`), at most
 ///         `MAX_LOTS` per coin. Each lot unlocks after its own delay. Coins the fetch or a bounty stakes for a wallet go
 ///         into the lot of the wallet's own fetch delay, so they never lengthen or re-lock a lot the holder chose.
-///         Coins staked this epoch are `pending` and earn from the next epoch (`coin.stake`). Earnings accrue through
-///         one running sum per coin (and per currency) over the fixed supply, which holders pull (`coin.claims`).
+///         Coins staked this epoch are `pending` and earn from the next epoch (`coin.stake`). Earnings, in USDC from
+///         the fetches, accrue through one running sum per coin over the fixed supply, which holders pull
+///         (`coin.claims`).
 ///         Nothing takes coins, UNB or USDC from a wallet except at that wallet's own call: there is no slashing, bond,
 ///         court or reward for a report (`fraud.none`, `bond.none`).
 interface ICoinStakes {
@@ -299,8 +198,7 @@ interface ICoinStakes {
     event Checked(bytes32 indexed entryId, address indexed wallet);
     event LineNoted(bytes32 indexed entryId, address indexed wallet, uint64 epoch, bool passed);
     event HoldersPaid(address indexed coin, uint256 usdc);
-    event PoolFeesAdded(address indexed coin, uint256 unb, uint256 coins);
-    event Claimed(address indexed coin, address indexed wallet, uint256 usdc, uint256 unb, uint256 coins);
+    event Claimed(address indexed coin, address indexed wallet, uint256 usdc);
 
     /// @notice `coin.stake`: stakes `amount` of the caller's coins in its lot of exit `delay` (seconds).
     function stake(address coin, uint256 amount, uint64 delay) external;
@@ -322,7 +220,7 @@ interface ICoinStakes {
     /// @notice Returns the caller's coins asked back from its lot of `delay`, once ready.
     function withdraw(address coin, uint64 delay) external returns (uint256 amount);
 
-    /// @notice Settlement's hook for every claimed line on `entryId` paid by `payer` and served by `server`, of the
+    /// @notice Settlement's call for every claimed line on `entryId` paid by `payer` and served by `server`, of the
     ///         voucher's `epoch`. Only Settlement.
     ///         - `rank.counted-stake`: a counting passed line sets the payer's latest-passed flag, a failed line clears
     ///           it; a line of an earlier epoch than the one recorded changes nothing.
@@ -339,13 +237,8 @@ interface ICoinStakes {
     ///         buys with the rest. The caller's own money only.
     function payHolders(address coin, uint256 routeShare) external returns (uint256 toHolders);
 
-    /// @notice `coin.graduate`: the graduation contract adds a pool's collected fees for the coin's staked, checked
-    ///         holders, pulled from it (approve first). With nobody earning, they wait and are shared on a later call.
-    ///         Only the graduation contract.
-    function addPoolFees(address coin, uint256 unb, uint256 coins) external;
-
-    /// @notice `coin.claims`: pays the caller what its stake in `coin` has earned. Never loops over holders.
-    function claim(address coin) external returns (uint256 usdc, uint256 unb, uint256 coins);
+    /// @notice `coin.claims`: pays the caller the USDC its stake in `coin` has earned. Never loops over holders.
+    function claim(address coin) external returns (uint256 usdc);
 
     // Views a client ranks with (`rank.counted-stake`, `rank.exit-delay`, `rank.last-out`).
     function lotsOf(address coin, address wallet) external view returns (Lot[] memory);
@@ -355,18 +248,16 @@ interface ICoinStakes {
     function totalStaked(address coin) external view returns (uint256);
     /// @notice Staked, checked coins of `coin` that earn this epoch: what `payHolders` pays over.
     function earningOf(address coin) external view returns (uint256);
-    function owedOf(address coin, address wallet) external view returns (uint256 usdc, uint256 unb, uint256 coins);
+    function owedOf(address coin, address wallet) external view returns (uint256 usdc);
     function fetchDelayOf(address wallet) external view returns (uint64);
     function DEFAULT_DELAY() external view returns (uint64);
     function MAX_LOTS() external view returns (uint256);
     // Wiring, which each contract deployed after this one checks names it.
     function COINS() external view returns (IRouteCoins);
     function USDC() external view returns (IERC20);
-    function UNB() external view returns (IERC20);
     function SETTLEMENT() external view returns (ICoinSettlement);
     function FETCH() external view returns (address);
     function BOUNTIES() external view returns (address);
-    function GRADUATION() external view returns (address);
     function SUPPLY() external view returns (uint256);
 }
 
@@ -451,8 +342,9 @@ interface ICoinBounties {
     function onCountingLine(bytes32 entryId, address payer, uint256 usdc) external;
 
     /// @notice After the deadline anyone fixes what an unconfirmed bounty releases by use: at most
-    ///         `route_coin.bounty_use_cap` of the USDC its site's counting lines paid, in UNB at the pool's steady quote,
-    ///         and never more than the bounty. The rest becomes the poster's to take back.
+    ///         `route_coin.bounty_use_cap` of the USDC its site's counting lines paid, in UNB at the lower of the pool's
+    ///         steady quote and its mean (`IUnbPoolMean`), and never more than the bounty. The rest becomes the poster's to
+    ///         take back.
     function settle(uint256 id) external;
 
     /// @notice `coin.bounty-by-use`: after `settle`, anyone releases `entryId`'s share of bounty `id`, in proportion to

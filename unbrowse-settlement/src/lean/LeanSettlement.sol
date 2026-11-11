@@ -893,9 +893,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     // `_noteLine` (`ICoinStakes.noteLine`).
 
     /// @dev The bounties' count of one entry and payer's counting lines (`coin.bounty-by-use`).
-    function _countUse(bytes32 id, address payer, uint256 usdc) private {
+    function _countUse(bytes32 id, address payer, uint256 paid) private {
         _floor(COUNT_GAS);
-        try coinBounties.onCountingLine{gas: COUNT_GAS}(id, payer, usdc) {}
+        try coinBounties.onCountingLine{gas: COUNT_GAS}(id, payer, paid) {}
         catch {
             emit LegFailed(0, id, payer, 0);
         }

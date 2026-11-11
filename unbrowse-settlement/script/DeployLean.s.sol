@@ -84,7 +84,8 @@ contract DeployLean is DeployCoins {
             unbPool: address(l.pool),
             feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer)
         });
-        Plan memory p = planCoins(deployer, n + 1);
+        validate(inputs); // the pool trades this USDC for this UNB and answers its mean (audit round 2 M-1)
+        Plan memory p = planFrom(deployer, n + 1);
 
         _expectNonce(deployer, n, "Domains");
         l.domains = new Domains(

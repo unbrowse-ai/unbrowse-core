@@ -73,6 +73,10 @@ contract BrokenPool is IUnbPool {
         return honest.quoteUsdcIn(unbOut);
     }
 
+    function meanQuoteUnbOut(uint256 usdcIn) external view returns (uint256) {
+        return honest.meanQuoteUnbOut(usdcIn);
+    }
+
     function swapUsdcForUnb(uint256 usdcIn, uint256, address to) external returns (uint256) {
         require(fault != Fault.Reverts, "no");
         while (fault == Fault.BurnsGas) {}

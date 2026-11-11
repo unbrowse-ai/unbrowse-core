@@ -5,27 +5,25 @@ import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {UNB} from "../../../src/lean/UNB.sol";
 import {RouteCoins} from "../../../src/coins/RouteCoins.sol";
-import {ICoinGraduation, ICoinSettlement, CoinState} from "../../../src/coins/ICoins.sol";
-import {MockGraduation, MockSettlement} from "./CoinsMocks.sol";
+import {ICoinSettlement, CoinState} from "../../../src/coins/ICoins.sol";
+import {MockSettlement} from "./CoinsMocks.sol";
 
-/// @notice Deploys `RouteCoins` over a burnable test UNB, a mock Settlement and a mock graduation, at either the
-///         spec's numbers (`protocol/params.toml [route_coin]`) or the Quint model's (`spec/coins/coins.qnt`).
+/// @notice Deploys `RouteCoins` over a burnable test UNB and a mock Settlement, at either the spec's numbers
+///         (`protocol/params.toml [route_coin]`, the whole supply on the curve) or the Quint model's
+///         (`spec/coins/coins.qnt`).
 abstract contract CoinsBase is Test {
     // `protocol/params.toml [route_coin]`, in base units and seconds.
     uint256 internal constant SUPPLY = 1_000_000_000 ether; // route_coin.supply
-    uint256 internal constant CURVE_SHARE_BPS = 7800; // route_coin.curve_share
     uint256 internal constant VIRTUAL_UNB = 30_000_000 ether; // route_coin.virtual_unb
     uint256 internal constant TRADE_FEE_BPS = 100; // route_coin.trade_fee
     uint256 internal constant SNIPE_START_BPS = 5000; // route_coin.snipe_start
     uint256 internal constant SNIPE_WINDOW = 5 minutes; // route_coin.snipe_window
-    uint256 internal constant GRADUATION_GAS = 700_000; // measured need 446,215
 
     bytes32 internal constant ENTRY = keccak256(abi.encodePacked("unbrowse/content/", "bafy-entry-one"));
     bytes32 internal constant ENTRY2 = keccak256(abi.encodePacked("unbrowse/content/", "bafy-entry-two"));
 
     UNB internal unb;
     MockSettlement internal settlement;
-    MockGraduation internal graduation;
     RouteCoins internal rc;
     /// @dev Every UNB `_fund` has minted on the current deployment: what is not in `totalSupply` was burned.
     uint256 internal _minted;
@@ -40,23 +38,16 @@ abstract contract CoinsBase is Test {
 
     function setUp() public virtual {
         vm.warp(1_800_000_000);
-        _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
+        _deploy(SUPPLY, VIRTUAL_UNB);
     }
 
-    function _config(uint256 supply, uint256 curveShareBps, uint256 virtualUnb)
-        internal
-        view
-        returns (RouteCoins.Config memory)
-    {
+    function _config(uint256 supply, uint256 virtualUnb) internal view returns (RouteCoins.Config memory) {
         return RouteCoins.Config({
             unb: IERC20(address(unb)),
             settlement: ICoinSettlement(address(settlement)),
             bounties: bounties,
             feeRecipient: platform,
-            graduation: ICoinGraduation(address(graduation)),
-            graduationGas: GRADUATION_GAS,
             supply: supply,
-            curveShareBps: curveShareBps,
             virtualUnb: virtualUnb,
             tradeFeeBps: TRADE_FEE_BPS,
             snipeStartBps: SNIPE_START_BPS,
@@ -64,13 +55,11 @@ abstract contract CoinsBase is Test {
         });
     }
 
-    function _deploy(uint256 supply, uint256 curveShareBps, uint256 virtualUnb) internal {
+    function _deploy(uint256 supply, uint256 virtualUnb) internal {
         unb = new UNB();
         _minted = 0;
         settlement = new MockSettlement();
-        graduation = new MockGraduation();
-        rc = new RouteCoins(_config(supply, curveShareBps, virtualUnb));
-        graduation.wire(address(rc), IERC20(address(unb)));
+        rc = new RouteCoins(_config(supply, virtualUnb));
         settlement.setEntry(ENTRY, lister, true);
         settlement.setEntry(ENTRY2, lister2, true);
         for (uint256 i; i < 6; ++i) {
@@ -122,15 +111,9 @@ abstract contract CoinsBase is Test {
         return rc.stateOf(coin);
     }
 
-    /// @dev The effective reserves, virtual parts included.
+    /// @dev The effective reserves: the real UNB plus the virtual, and the coins on the curve (there are no virtual coins).
     function _effective(address coin) internal view returns (uint256 ur, uint256 cr) {
         (uint256 u, uint256 c) = _reserves(coin);
-        return (u + rc.VIRTUAL_UNB(), c + rc.VIRTUAL_COINS());
-    }
-
-    /// @dev The UNB a buy needs to take every coin left for sale, now, with a margin.
-    function _fillAmount(address coin) internal view returns (uint256) {
-        (, uint256 c) = _reserves(coin);
-        return rc.quoteUnbForCoins(coin, c - rc.HELD()) + 1 ether;
+        return (u + rc.VIRTUAL_UNB(), c);
     }
 }

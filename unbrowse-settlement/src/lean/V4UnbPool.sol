@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IUnbPool} from "./IUnbPool.sol";
+import {IUnbPoolMean} from "../coins/IUnbPoolMean.sol";
 import {BitMath} from "./v4/BitMath.sol";
 import {FixedPoint96} from "./v4/FixedPoint96.sol";
 import {FullMath} from "./v4/FullMath.sol";
@@ -51,7 +52,7 @@ interface IV4PoolManager {
 ///      pips, as a dynamic-fee override); both are fixed here at construction. A hook that charged more than that
 ///      would make a swap pay under its quote, which the swap's minimum out refuses, so the error only ever costs a
 ///      reverted swap, never USDC. Holds nothing between calls: USDC goes from the payer straight to the manager.
-contract V4UnbPool is IUnbPool {
+contract V4UnbPool is IUnbPool, IUnbPoolMean {
     using SafeERC20 for IERC20;
     using ProtocolFeeLibrary for uint24;
     using Twap for Twap.State;

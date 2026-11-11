@@ -12,6 +12,16 @@ import {ICoinStakes} from "../../src/coins/ICoins.sol";
 import {DeployCoins} from "../../script/DeployCoins.s.sol";
 import {DeployLean} from "../../script/DeployLean.s.sol";
 
+/// @dev A UNB pool with the pair but without its mean (`IUnbPoolMean`), which the bounties need.
+contract PoolWithoutMean {
+    address public unb;
+    address public usdc;
+
+    constructor(address unb_, address usdc_) {
+        (unb, usdc) = (unb_, usdc_);
+    }
+}
+
 /// @dev A contract the deployer makes when it shouldn't.
 contract Unplanned {}
 
@@ -163,7 +173,7 @@ contract DeployLeanTest is LeanClaims {
 
     function test_the_script_deploys_a_set_that_passes_every_check() public {
         DeployLean.Lean memory l = script.runFrom(deployer); // which ran `check`, `checkLean` and the admin probe
-        DeployCoins.Plan memory p = script.planCoins(deployer, PREFIX + 1);
+        DeployCoins.Plan memory p = script.planFrom(deployer, PREFIX + 1);
 
         assertEq(address(l.domains), _at(deployer, PREFIX), "Domains at n");
         assertEq(address(l.coins.routeCoins), p.routeCoins);
@@ -173,8 +183,6 @@ contract DeployLeanTest is LeanClaims {
         assertEq(p.bounties, _at(deployer, PREFIX + 4), "the four coin contracts at n+1 to n+4");
         assertEq(address(l.settlement), _at(deployer, PREFIX + 5), "LeanSettlement at n+5");
         assertEq(vm.getNonce(deployer), PREFIX + 6, "six contracts after the prefix, nothing else");
-        assertEq(l.coins.routeCoins.HELD(), 0, "the whole supply on the curve: no graduation");
-        assertEq(address(l.coins.routeCoins.GRADUATION()), address(0));
 
         // The checks pass again when a deployer runs them on what it was handed.
         script.check(l.coins, _inputsOf(l, deployer));
@@ -306,6 +314,26 @@ contract DeployLeanTest is LeanClaims {
         script.checkLean(m);
     }
 
+    /// @notice The coin set's inputs must carry it: UNB in 18 decimals, a pool trading this USDC for this UNB, and the
+    ///         pool's mean, which the bounties value their use cap at (audit round 2 M-1).
+    function test_inputs_that_cannot_carry_the_set_are_refused() public {
+        DeployLean.Lean memory l = script.runFrom(deployer);
+        DeployCoins.Inputs memory good = _inputsOf(l, deployer);
+        script.validate(good);
+        DeployCoins.Inputs memory bad = _inputsOf(l, deployer);
+        bad.unbPool = address(new PoolWithoutMean(address(l.unb), address(l.usdc)));
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB_POOL must answer meanQuoteUnbOut (IUnbPoolMean)"));
+        script.validate(bad);
+        bad = _inputsOf(l, deployer);
+        bad.unbPool = address(new PoolWithoutMean(address(l.usdc), address(l.unb)));
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB_POOL must trade COINS_USDC for COINS_UNB"));
+        script.validate(bad);
+        bad = _inputsOf(l, deployer);
+        bad.unb = makeAddr("no code");
+        vm.expectRevert(bytes("DeployCoins: COINS_UNB has no code on this chain"));
+        script.validate(bad);
+    }
+
     /// @notice The admin probe finds an owner where one is: the devnet's test USDC and UNB (faucet owners) fail it, and
     ///         none of the set does. The DNSSEC verifier keeps ENS's
     ///         `owner` slot, given up at construction, so the probe would name it too: its owner is checked to be zero
@@ -340,7 +368,8 @@ contract DeployLeanTest is LeanClaims {
         // another identity served is claimed through Settlement: 30% to the site, 5% to the burn, and the route share
         // buys UNB in the pool and the coin with it, staked for the payer, who has checked the entry.
         address coin = _launch(entry, lister, 3_000_000 ether);
-        vm.warp(block.timestamp + 16 minutes);
+        vm.warp(vm.getBlockTimestamp() + 16 minutes);
+        vm.roll(vm.getBlockNumber() + 2); // two blocks on: the launch's price has settled (`settledPriceOf`)
         _deposit(payer, 1_000 * FEE);
         _authorize(payer, agent, 1_000 * FEE);
         uint256 poolUsdc = usdc.balanceOf(address(pool));
@@ -382,7 +411,7 @@ contract DeployLeanTest is LeanClaims {
 
         // The payer's claim.
         vm.prank(payer);
-        (uint256 gotUsdc,,) = coinStakes.claim(coin);
+        uint256 gotUsdc = coinStakes.claim(coin);
         assertApproxEqAbs(gotUsdc, holdersPart, 1, "the payer's part of carol's line");
         assertEq(usdc.balanceOf(payer), gotUsdc);
     }

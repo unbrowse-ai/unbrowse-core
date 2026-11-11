@@ -9,7 +9,8 @@ import {Checkpoints} from "@openzeppelin/contracts/utils/structs/Checkpoints.sol
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IUnbPool} from "../lean/IUnbPool.sol";
 import {CoinMath} from "./CoinMath.sol";
-import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `coin.bounty-confirm`, `coin.bounty-by-use`,
 ///        `coin.bounty-limit`, `coin.bounty-no-slicing`, `decide.bounty-cap-five`)
@@ -21,11 +22,13 @@ import {CoinState, ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} fro
 ///         releases a share to that entry in proportion to the USDC it paid, and all of them together at most
 ///         `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for the entry's credited
 ///         contributor and the rest for the poster. What nothing fills or uses is the poster's to take back.
-/// @dev Use is counted in checkpoints per entry and per site, by timestamp, only while some bounty for the site is open,
-///      so a line costs two checkpoint writes at most, and nothing loops over bounties or entries.
+/// @dev Use is counted in checkpoints per (site, entry) and per site, only while some bounty for the site is open, so a
+///      line costs the same few writes however many bounties are open, and nothing loops over bounties or entries. A
+///      checkpoint's key is its line's place in time: the second, then how many bounties were posted earlier in that
+///      second, so a line claimed before a post in the same second is before it, and one claimed after is after it.
 contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     using SafeERC20 for IERC20;
-    using Checkpoints for Checkpoints.Trace208;
+    using Checkpoints for Checkpoints.Trace160;
 
     uint256 private constant BPS = 10_000;
     uint256 private constant PRICE_SCALE = 1e18;
@@ -43,9 +46,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     uint256 public immutable USE_CAP_BPS;
     // The curve's numbers, read once from `RouteCoins`.
     uint256 private immutable _VIRTUAL_UNB;
-    uint256 private immutable _VIRTUAL_COINS;
     uint256 private immutable _SUPPLY;
-    uint256 private immutable _HELD;
     uint256 private immutable _FEE_BPS;
 
     Bounty[] private _bounties;
@@ -55,10 +56,18 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     mapping(uint256 id => mapping(bytes32 entryId => bool)) public releasedFor;
     /// @dev The latest deadline of any bounty posted for a site: lines are counted only until then.
     mapping(bytes32 site => uint64) public openUntil;
-    mapping(bytes32 entryId => Checkpoints.Trace208) private _entryUse;
-    mapping(bytes32 site => Checkpoints.Trace208) private _siteUse;
-    /// @notice When a wallet's latest counting line on an entry was claimed, while a bounty for its site was open.
-    mapping(bytes32 entryId => mapping(address payer => uint64)) public lastCounted;
+    /// @dev An entry's use, by the site its lines were counted for: a bounty reads only its own site's (audit round 2
+    ///      H-1: keyed by entry alone, an entry of another site, or one that moved in, released use the site never had).
+    mapping(bytes32 site => mapping(bytes32 entryId => Checkpoints.Trace160)) private _entryUse;
+    mapping(bytes32 site => Checkpoints.Trace160) private _siteUse;
+    /// @dev The place in time (`_now`) of a wallet's latest counting line on an entry, while a bounty for its site was
+    ///      open (audit round 2 L-1: a timestamp alone put a line claimed earlier in the posting second after the post).
+    mapping(bytes32 entryId => mapping(address payer => uint96)) private _lastLine;
+    /// @dev Each bounty's place among the bounties posted in its second.
+    mapping(uint256 id => uint32) private _postIndex;
+    /// @dev The second of the latest post, and how many bounties were posted in it.
+    uint64 private _postSecond;
+    uint32 private _postsInSecond;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -71,7 +80,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error StillOpen();
     error WrongSite();
     error NotLive();
-    error NotTrading();
     error NotUsedByPoster();
     error NotSettled();
     error AlreadyReleased();
@@ -95,6 +103,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
                 || address(pool) == address(0)
         ) revert ZeroAddress();
         if (pool.unb() != coins.UNB()) revert BadConfig();
+        // The pool must answer its mean (`_settle`); a pool that can't is refused here, not at a poster's refund.
+        try IUnbPoolMean(address(pool)).meanQuoteUnbOut(0) {}
+        catch {
+            revert BadConfig();
+        }
         // `RouteCoins` and the stakes contract name this contract, and all three read one Settlement.
         if (coins.BOUNTIES() != address(this)) revert NotWired(coins.BOUNTIES());
         if (stakes.BOUNTIES() != address(this)) revert NotWired(stakes.BOUNTIES());
@@ -109,9 +122,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         LISTER_SHARE_BPS = listerShareBps;
         USE_CAP_BPS = useCapBps;
         _VIRTUAL_UNB = coins.VIRTUAL_UNB();
-        _VIRTUAL_COINS = coins.VIRTUAL_COINS();
         _SUPPLY = coins.SUPPLY();
-        _HELD = coins.HELD();
         _FEE_BPS = coins.TRADE_FEE_BPS();
     }
 
@@ -131,6 +142,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         uint256 received = UNB.balanceOf(address(this)) - before;
         if (received != amount) revert UnbNotReceived(amount, received);
         id = _bounties.length;
+        uint32 index = _postSecond == block.timestamp ? _postsInSecond : 0;
+        (_postSecond, _postsInSecond) = (uint64(block.timestamp), index + 1);
+        if (index != 0) _postIndex[id] = index;
         _bounties.push(
             Bounty(msg.sender, site, amount, limitPrice, uint64(block.timestamp), deadline, false, false, 0, 0)
         );
@@ -148,7 +162,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (site != b.site) revert WrongSite();
         if (contributor == address(0) || !live) revert NotLive();
         // `coin.bounty-confirm`: the poster's own paid call on the entry, claimed as a counting line since posting.
-        if (lastCounted[entryId][msg.sender] < b.postedAt) revert NotUsedByPoster();
+        if (_lastLine[entryId][msg.sender] <= _postedKey(id, b)) revert NotUsedByPoster();
         b.confirmed = true;
         uint256 budget = b.amount;
         b.amount = 0;
@@ -165,11 +179,12 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (msg.sender != address(SETTLEMENT)) revert NotSettlement();
         (address contributor, bytes32 site,,) = SETTLEMENT.entry(entryId);
         if (block.timestamp > openUntil[site]) return; // no bounty open for the site: nothing to count for
-        lastCounted[entryId][payer] = uint64(block.timestamp);
+        uint96 t = _now();
+        _lastLine[entryId][payer] = t;
         if (usdc == 0 || !_countsForUse(payer, contributor)) return;
-        uint48 t = SafeCast.toUint48(block.timestamp);
-        _entryUse[entryId].push(t, SafeCast.toUint208(_entryUse[entryId].latest() + usdc));
-        _siteUse[site].push(t, SafeCast.toUint208(_siteUse[site].latest() + usdc));
+        Checkpoints.Trace160 storage entryUse = _entryUse[site][entryId];
+        entryUse.push(t, SafeCast.toUint160(entryUse.latest() + usdc));
+        _siteUse[site].push(t, SafeCast.toUint160(_siteUse[site].latest() + usdc));
     }
 
     /// @inheritdoc ICoinBounties
@@ -182,7 +197,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         Bounty storage b = _bounties[id];
         if (!b.settled) revert NotSettled();
         if (releasedFor[id][entryId]) revert AlreadyReleased();
-        uint256 used = _useOf(_entryUse[entryId], b);
+        // The entry's use on this bounty's site: over the site's entries these add up to `useUsdc` exactly (both traces
+        // are written together), so the shares below never pass the reserve and no release can block another.
+        uint256 used = _useOf(_entryUse[b.site][entryId], id, b);
         if (used == 0) revert NoUse();
         releasedFor[id][entryId] = true;
         // Shares follow the USDC each entry's lines paid; counted cumulatively, the last share takes the rounding, so
@@ -228,27 +245,40 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return _bounties.length;
     }
 
-    /// @notice The USDC counting lines on `entryId` paid while bounty `id` was open, as its release by use reads them.
+    /// @notice When a wallet's latest counting line on an entry was claimed, while a bounty for its site was open.
+    function lastCounted(bytes32 entryId, address payer) external view returns (uint64) {
+        return uint64(_lastLine[entryId][payer] >> 32);
+    }
+
+    /// @notice The USDC counting lines on `entryId` paid while bounty `id` was open, counted for the bounty's site, as its
+    ///         release by use reads them.
     function useOf(uint256 id, bytes32 entryId) external view returns (uint256) {
-        return _useOf(_entryUse[entryId], _bounties[id]);
+        Bounty storage b = _bounties[id];
+        return _useOf(_entryUse[b.site][entryId], id, b);
     }
 
     // ─────────────────────────────────────────────────────────────── internals
 
     /// @dev Fixes what an unconfirmed bounty releases by use, once, after its deadline: at most `USE_CAP_BPS` of the
-    ///      USDC its site's lines paid, valued in UNB at the pool's steady quote, and never more than the bounty.
+    ///      USDC its site's lines paid, valued in UNB at the lower of the pool's steady quote and its mean price, and never
+    ///      more than the bounty. The steady quote refuses UNB pushed dear in the transaction (it is then zero: try again
+    ///      later); the mean bounds UNB pushed cheap, which the steady quote lets through (audit round 2 M-1: settled
+    ///      inside such a push, the reserve was several times the cap).
     function _settle(uint256 id) private {
         Bounty storage b = _bounties[id];
         if (b.confirmed || b.settled) revert Closed();
         if (block.timestamp <= b.deadline) revert StillOpen();
         b.settled = true;
-        uint256 use = _useOf(_siteUse[b.site], b);
+        uint256 use = _useOf(_siteUse[b.site], id, b);
         uint256 reserved;
         if (use != 0) {
             uint256 capUsdc = use * USE_CAP_BPS / BPS;
-            uint256 value = capUsdc == 0 ? 0 : POOL.steadyQuoteUnbOut(capUsdc);
-            // A steady quote of nothing for a real amount means the pool's price is pushed: try again later.
-            if (value == 0 && capUsdc != 0 && POOL.quoteUnbOut(capUsdc) != 0) revert Unsteady();
+            uint256 value;
+            if (capUsdc != 0) {
+                value = Math.min(POOL.steadyQuoteUnbOut(capUsdc), IUnbPoolMean(address(POOL)).meanQuoteUnbOut(capUsdc));
+                // Nothing for a real amount means the pool's price is pushed, or it has no mean yet: try again later.
+                if (value == 0 && POOL.quoteUnbOut(capUsdc) != 0) revert Unsteady();
+            }
             reserved = Math.min(b.amount, value);
         }
         b.useUsdc = use;
@@ -267,11 +297,22 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return SETTLEMENT.controllerOf(payer) != SETTLEMENT.controllerOf(contributor);
     }
 
-    /// @dev The USDC counted in `trace` after the bounty was posted and up to its deadline.
-    function _useOf(Checkpoints.Trace208 storage trace, Bounty storage b) private view returns (uint256) {
-        return
-            trace.upperLookupRecent(SafeCast.toUint48(b.deadline))
-                - trace.upperLookupRecent(SafeCast.toUint48(b.postedAt));
+    /// @dev The USDC counted in `trace` after the bounty was posted and up to the end of its deadline's second. The keys
+    ///      hold any `uint64` second, so no deadline makes this revert (audit round 2 L-5).
+    function _useOf(Checkpoints.Trace160 storage trace, uint256 id, Bounty storage b) private view returns (uint256) {
+        return trace.upperLookupRecent((uint96(b.deadline) << 32) | type(uint32).max)
+            - trace.upperLookupRecent(_postedKey(id, b));
+    }
+
+    /// @dev This moment's place in time: the second, then how many bounties were posted earlier in it. A line's key is
+    ///      above the key of every bounty posted before it and at or below that of every bounty posted after it.
+    function _now() private view returns (uint96) {
+        return (uint96(block.timestamp) << 32) | (_postSecond == block.timestamp ? _postsInSecond : 0);
+    }
+
+    /// @dev Bounty `id`'s place in time: lines keyed above it were claimed after it was posted.
+    function _postedKey(uint256 id, Bounty storage b) private view returns (uint96) {
+        return (uint96(b.postedAt) << 32) | _postIndex[id];
     }
 
     function _entry(bytes32 entryId) private view returns (address contributor, bytes32 site, bool live) {
@@ -285,8 +326,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         returns (uint256 spent, uint256 got)
     {
         address coin = COINS.coinOf(entryId);
-        bool inPool = coin != address(0) && COINS.stateOf(coin) == CoinState.Graduated;
-        (uint256 unbIn, uint256 least) = inPool ? _poolFill(coin, budget, limit) : _fill(coin, budget, limit);
+        (uint256 unbIn, uint256 least) = _fill(coin, budget, limit);
         if (unbIn != 0) {
             (spent, got) = _buy(coin, entryId, contributor, poster, unbIn, least);
         }
@@ -309,11 +349,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (got != toLister) STAKES.stakeFor(coin, poster, got - toLister);
     }
 
-    /// @dev The curve a release buys on: the effective reserves, what is left for sale, and the tax on a buy now.
+    /// @dev The curve a release buys on: the effective UNB reserve, the coins on the curve, and the tax on a buy now.
     struct Terms {
         uint256 ur;
         uint256 cr;
-        uint256 sellable;
         uint256 tax;
     }
 
@@ -322,9 +361,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     ///      its average price, fee and tax included, is within it; otherwise the most coins whose average is.
     function _fill(address coin, uint256 budget, uint256 limit) private view returns (uint256, uint256) {
         Terms memory k = _terms(coin);
-        CoinMath.Buy memory q = CoinMath.quoteBuy(k.ur, k.cr, k.sellable, budget, _FEE_BPS, k.tax);
+        CoinMath.Buy memory q = CoinMath.quoteBuy(k.ur, k.cr, budget, _FEE_BPS, k.tax);
         if (q.coinsOut == 0) return (0, 0);
-        if (limit == 0 || Math.mulDiv(q.used, PRICE_SCALE, q.coinsOut, Math.Rounding.Ceil) <= limit) {
+        if (limit == 0 || Math.mulDiv(budget, PRICE_SCALE, q.coinsOut, Math.Rounding.Ceil) <= limit) {
             return (budget, q.coinsOut);
         }
         return _mostWithin(k, q.coinsOut, limit);
@@ -346,28 +385,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return (0, 0);
     }
 
-    /// @dev A graduated coin fills in its pool (audit Medium 2). The pool has no exact-out quote, so, as the model's
-    ///      `bountyBuy` does, the fill is the largest of the budget, a half, a quarter, an eighth or a sixteenth that
-    ///      buys at least `amount · 1e18 / limit` coins, rounded up: never above the limit. With no limit, the whole
-    ///      budget at the pool's quote now. The pool's own 1% fee is in its quote; there is no curve fee or tax.
-    function _poolFill(address coin, uint256 budget, uint256 limit) private view returns (uint256, uint256) {
-        for (uint256 d = 1; d <= 16; d *= 2) {
-            uint256 amount = budget / d;
-            if (amount == 0) break;
-            (uint256 out,,,) = COINS.quoteBuy(coin, amount);
-            if (out == 0) continue;
-            if (limit == 0) return (amount, out);
-            uint256 least = Math.mulDiv(amount, PRICE_SCALE, limit, Math.Rounding.Ceil);
-            if (out >= least) return (amount, least);
-        }
-        return (0, 0);
-    }
-
     /// @dev A coin with none yet launches at the opening reserves, free of the snipe tax (`coin.launch`).
     function _terms(address coin) private view returns (Terms memory k) {
-        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY + _VIRTUAL_COINS, _SUPPLY - _HELD, 0);
-        (CoinState s,, uint256 u, uint256 c) = COINS.curveOf(coin);
-        if (s != CoinState.Trading) revert NotTrading();
-        return Terms(u + _VIRTUAL_UNB, c + _VIRTUAL_COINS, c - _HELD, COINS.snipeTaxBps(coin));
+        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY, 0);
+        (,, uint256 u, uint256 c) = COINS.curveOf(coin);
+        return Terms(u + _VIRTUAL_UNB, c, COINS.snipeTaxBps(coin));
     }
 }
