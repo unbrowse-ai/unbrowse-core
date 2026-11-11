@@ -31,6 +31,9 @@ pub struct Money {
     pub parts: Parts,
     pub agents: Vec<AgentMoney>,
     pub earnings: EarningsMoney,
+    /// Each route coin the listing's first buy launched for the owner (`coin_dev_buy_bps`): the UNB it spent, the
+    /// coins it bought and the stake it put them in, oldest first. None on a network that isn't open.
+    pub first_buys: Vec<crate::chain::coins::FirstBuy>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -128,6 +131,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
             parts: Parts::default(),
             agents,
             earnings: EarningsMoney::default(),
+            first_buys: Vec::new(),
         });
     }
     let parts = chain::money_parts(&node.chain, keys).await?;
@@ -182,6 +186,7 @@ pub async fn of(node: St<'_>) -> Result<Money, String> {
         },
         agents,
         earnings: EarningsMoney { available: usdc(parts.owed) },
+        first_buys: crate::chain::coins::first_buys(),
     })
 }
 

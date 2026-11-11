@@ -178,11 +178,14 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
         }
-        // The listing default spends UNB by itself on every newly credited entry: raising it is the owner's word.
-        "coin_dev_buy" if a.get("unb").is_some_and(|v| !v.is_null()) => {
-            let was = store::load_settings().coin_dev_buy_unb;
-            let to = a.get("unb").and_then(Value::as_f64);
-            to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} UNB from your wallet, by itself (now {was} UNB). {only}", number("unb")))
+        // The listing's first buy spends UNB by itself on every newly credited entry: past the default the owner decided
+        // on (`decide.dev-buy-default-on`), raising it is the owner's word.
+        "coin_dev_buy" if a.get("bps").is_some_and(|v| !v.is_null()) => {
+            let was = store::load_settings().coin_dev_buy_bps;
+            let to = a.get("bps").and_then(Value::as_u64);
+            to.is_none_or(|b| b > u64::from(was.max(store::COIN_DEV_BUY_BPS))).then(|| {
+                format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} basis points (hundredths of a percent) of your wallet's UNB, by itself (now {was}; {} by default). {only}", number("bps"), store::COIN_DEV_BUY_BPS)
+            })
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
         // An agent's words leave as a public issue only as the owner read them, here.
@@ -1010,16 +1013,16 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "coin_dev_buy",
-        description: "The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
-        input: || args(json!({ "unb": { "type": ["number", "null"], "minimum": 0 } }), &[]),
-        returns: || json!({ "type": "object", "properties": { "unb": num() } }),
+        description: "The listing's first buy: once an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB at that moment, in basis points, and stakes the coins for the owner (`decide.dev-buy-default-on`). 100 (1%) by default; 0 turns it off. A wallet with no UNB, or too little for the curve to sell anything, launches nothing, and the route still lists. With `bps` it sets it (raising it past the default is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
+        input: || args(json!({ "bps": { "type": ["integer", "null"], "minimum": 0, "maximum": 10_000 } }), &[]),
+        returns: || json!({ "type": "object", "properties": { "bps": { "type": "integer" } } }),
         sdk_ts: "coinDevBuy",
         sdk_py: "coin_dev_buy",
         run: |node, a| {
             Box::pin(async move {
-                let set = match arg::<Option<f64>>(a, "unb")? {
-                    Some(unb) => set_coin_dev_buy(unb)?,
-                    None => DevBuy { unb: store::load_settings().coin_dev_buy_unb },
+                let set = match arg::<Option<u32>>(a, "bps")? {
+                    Some(bps) => set_coin_dev_buy(bps)?,
+                    None => DevBuy { bps: store::load_settings().coin_dev_buy_bps },
                 };
                 node.events.emit("activity", ());
                 out(set)
@@ -1512,7 +1515,7 @@ mod tests {
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
             "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1,
-            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": store::load_settings().coin_dev_buy_unb + 50.0 });
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": 50.0, "bps": store::COIN_DEV_BUY_BPS + 50 });
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
@@ -1520,11 +1523,21 @@ mod tests {
             "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
-        // Turning bounty steps on, or raising the coin listing default, is asked about; turning either down isn't.
+        // Turning bounty steps on, or raising the listing's first buy past its default, is asked about; turning either
+        // down, or the first buy back up to its default, isn't (`decide.dev-buy-default-on`).
         assert!(asks_the_owner("bounty_auto", &json!({ "on": true })).is_some_and(|q| q.contains("bounty")));
         assert!(asks_the_owner("bounty_auto", &json!({ "on": false })).is_none() && asks_the_owner("bounty_auto", &json!({ "on": null })).is_none());
-        assert!(asks_the_owner("coin_dev_buy", &json!({ "unb": store::load_settings().coin_dev_buy_unb + 50.0 })).is_some_and(|q| q.contains("first buy")));
-        assert!(asks_the_owner("coin_dev_buy", &json!({ "unb": 0.0 })).is_none() && asks_the_owner("coin_dev_buy", &json!({ "unb": null })).is_none());
+        assert!(asks_the_owner("coin_dev_buy", &json!({ "bps": store::COIN_DEV_BUY_BPS + 1 })).is_some_and(|q| q.contains("first buy")));
+        assert!(asks_the_owner("coin_dev_buy", &json!({ "bps": "lots" })).is_some(), "a share that isn't a number is asked about");
+        for quiet in [json!({ "bps": 0 }), json!({ "bps": null }), json!({ "bps": store::COIN_DEV_BUY_BPS })] {
+            assert!(asks_the_owner("coin_dev_buy", &quiet).is_none(), "{quiet}");
+        }
+        let mut off = store::load_settings();
+        off.coin_dev_buy_bps = 0;
+        store::save_settings(&off).unwrap();
+        assert!(asks_the_owner("coin_dev_buy", &json!({ "bps": store::COIN_DEV_BUY_BPS })).is_none(), "turned off, back on at the default: not asked");
+        assert!(store::loosened(&serde_json::to_value(&off).unwrap(), &json!({ "coin_dev_buy_bps": store::COIN_DEV_BUY_BPS })).is_empty(), "nor through the settings");
+        assert_eq!(store::loosened(&serde_json::to_value(&off).unwrap(), &json!({ "coin_dev_buy_bps": store::COIN_DEV_BUY_BPS + 1 })).len(), 1, "past it, asked");
         // A passkey bound for a browser at a DevTools address is asked about whatever sends it; in the node's own
         // browser it isn't.
         for name in ["passkey_use", "passkey_enrol"] {
@@ -1759,8 +1772,8 @@ mod tests {
             ("agent_create", json!({ "name": "second", "cap_usdc": 2.5, "days": 7 })),
             ("agent_revoke", json!({ "index": 0 })),
             ("agent_set_cap", json!({ "index": 1, "cap_usdc": 20.0 })),
-            ("coin_dev_buy", json!({ "unb": 0.0 })),
-            ("coin_dev_buy", json!({ "unb": null })),
+            ("coin_dev_buy", json!({ "bps": 0 })),
+            ("coin_dev_buy", json!({ "bps": null })),
             ("wallet_export", json!({ "passphrase": passphrase })),
             ("wallet_import", json!({ "backup": backup, "passphrase": passphrase })),
             ("vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2" })),
@@ -1917,7 +1930,7 @@ mod tests {
         let mut raised = serde_json::to_value(&kept).unwrap();
         raised["max_fetch_usdc"] = json!(kept.max_fetch_usdc + 50.0);
         let mut budget = serde_json::to_value(&kept).unwrap();
-        budget["coin_dev_buy_unb"] = json!(kept.coin_dev_buy_unb + 50.0);
+        budget["coin_dev_buy_bps"] = json!(kept.coin_dev_buy_bps + 50);
         let thief = alloy::signers::local::PrivateKeySigner::random();
         let me = crate::identity(&node).unwrap().address;
         let started = rt.block_on(owner(&node, "link_message", json!({ "owner": thief.address().to_checksum(None) }))).ok().unwrap();
@@ -1947,7 +1960,7 @@ mod tests {
         assert!(asked.iter().any(|q| q.contains(&thief.address().to_checksum(None))), "the question shows the wallet: {asked:?}");
         assert!(agents::list().is_empty(), "no agent key was made");
         assert_eq!(store::load_settings().max_fetch_usdc, kept.max_fetch_usdc, "the limit is the one it was");
-        assert_eq!(store::load_settings().coin_dev_buy_unb, kept.coin_dev_buy_unb);
+        assert_eq!(store::load_settings().coin_dev_buy_bps, kept.coin_dev_buy_bps);
         assert!(link::signed_in(&node).is_none(), "no wallet was linked");
         // Settings that raise nothing are kept with no question.
         let mut lower = serde_json::to_value(&kept).unwrap();
@@ -1961,7 +1974,7 @@ mod tests {
             ("private_network", json!(true), "own network"),
             ("witness", json!(true), "witness"),
             ("bounty_auto", json!(true), "bounty"),
-            ("coin_dev_buy_unb", json!(kept.coin_dev_buy_unb + 100.0), "first buy of your UNB"),
+            ("coin_dev_buy_bps", json!(kept.coin_dev_buy_bps + 100), "larger first buy of your UNB"),
             ("coin_complete_others", json!(true), "parked coin buys"),
             ("deposit_floor_usdc", json!(kept.deposit_floor_usdc + 100.0), "into the deposit"),
             ("gas_reserve_usdc", json!(0.0), "keep less USDC back"),
@@ -1977,7 +1990,7 @@ mod tests {
             assert!(crate::owner_dialog::asked_in_test().last().is_some_and(|q| q.contains(says)), "{k}");
         }
         let still = store::load_settings();
-        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.coin_dev_buy_unb == kept.coin_dev_buy_unb && !still.coin_complete_others);
+        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.coin_dev_buy_bps == kept.coin_dev_buy_bps && !still.coin_complete_others);
         assert!(still.deposit_floor_usdc == kept.deposit_floor_usdc && still.gas_reserve_usdc == kept.gas_reserve_usdc && still.chain == kept.chain);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));

@@ -702,6 +702,15 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
 }
 
 /// The RPC every provider uses: the live network's, or the devnet's on loopback.
+/// What a node on a live network with no deployment recorded says, wherever a chain write or read is refused: this
+/// build runs only on the route-coin contracts (`decide.old-testnet-dropped`: the deployment from before them is no
+/// longer read), so until they are deployed there it sends nothing there, and runs its identity and nothing else.
+pub fn not_deployed(network: &str) -> String {
+    format!(
+        "{network} has no route-coin contracts yet: this build runs only on them (the deployment from before route coins is no longer used), so the node sends no transaction on {network} until they are deployed and recorded in its network file (`unbrowse-node chain deploy`)"
+    )
+}
+
 pub(crate) fn url() -> reqwest_url::Url {
     match live() {
         Some(l) => l.rpc,
@@ -749,7 +758,7 @@ impl Chain {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
         let found = match &file.deployment {
             Some(d) => usable(&p, l.net, d, file.epoch_blocks).await,
-            None => Err(Missing::Absent(format!("Settlement isn't deployed on {} yet", l.net.name))),
+            None => Err(Missing::Absent(not_deployed(l.net.name))),
         };
         // A folder still holding another deployment's state is no state to run on: Settlement waits until it is moved.
         let found = found.and_then(|d| own_folder(&d, false).map(|()| d).map_err(Missing::Absent));

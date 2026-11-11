@@ -214,6 +214,11 @@ impl Missing {
 
 /// Whether a recorded deployment can be used: on the chain, made from this node's contracts.
 pub(super) async fn usable(p: &impl Provider, net: &arc::Network, d: &Deployment, epoch_blocks: Option<u64>) -> Result<Deployment, Missing> {
+    // A file that still records the deployment from before route coins (an owner's own copy, say) is no deployment
+    // this build runs on, and is said as plainly as none at all (`decide.old-testnet-dropped`).
+    if !d.coins.named() {
+        return Err(Missing::Absent(format!("{} (its network file still records Settlement {:#x}, from before route coins)", super::not_deployed(net.name), d.settlement)));
+    }
     let code = p.get_code_at(d.settlement).await.map_err(|e| Missing::Unreachable(format!("reading Settlement on {}: {e}", net.name)))?;
     if code.is_empty() {
         return Err(Missing::Absent(format!("the {} network file names Settlement at {:#x}, but there's no contract there", net.name, d.settlement)));

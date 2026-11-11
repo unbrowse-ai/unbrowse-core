@@ -233,7 +233,13 @@ pub fn types() -> Map<String, Value> {
                 "payments": one_of(&["test", "open", "not_open", "offline", "starting"]),
                 "parts": all(json!({ "at_address": s(), "kept_for_fees": s(), "deposit": s(), "account_deposit": s_null(), "signed": s() })),
                 "agents": list(all(json!({ "index": int(), "name": s(), "daily_limit": s(), "spent_today": s(), "pays_from": one_of(&["node", "account"]) }))),
-                "earnings": all(json!({ "available": s() })) })),
+                "earnings": all(json!({ "available": s() })),
+                "first_buys": list(r("FirstBuy")) })),
+        ),
+        (
+            "FirstBuy",
+            all(json!({ "entry": s(), "coin": s(), "bps": int(), "unb": num(), "coins": num(), "units": s(), "delay": int(),
+                "launch_tx": s_null(), "stake_tx": s_null(), "at": int() })),
         ),
         ("AddFunds", all(json!({ "url": s(), "opened": yes() }))),
         ("ShareMode", one_of(&["used", "all", "off"])),
@@ -495,7 +501,7 @@ pub fn settings(taking: bool) -> Value {
         "list_per_day": if taking { json!({ "type": ["integer", "null"] }) } else { int },
         "private_network": yes, "terms_accepted": { "type": ["string", "null"] }, "peer_network": yes, "light": yes, "serve_kept": yes, "auto_update": yes, "fetch_browser": yes, "headless_only": yes,
         "update_channel": { "type": ["string", "null"], "enum": ["stable", "canary", null] },
-        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_unb": num, "coin_complete_others": yes,
+        "passkeys": yes, "passkeys_never": list(s.clone()), "chain": s, "max_fetch_usdc": num, "deposit_floor_usdc": num, "coin_dev_buy_bps": { "type": "integer" }, "coin_complete_others": yes,
         "gas_reserve_usdc": num, "max_gas_price_gwei": num, "gas_budget_usdc_per_day": num, "check_rpc": { "type": ["string", "null"] }, "claim_gas_share": num, "witness": yes, "bounty_auto": yes, "keep_card_codes": yes, "accept_bearer": yes
     });
     if taking {

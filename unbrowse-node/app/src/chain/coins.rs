@@ -320,12 +320,37 @@ pub struct CoinDone {
 
 /// `coin.launch`: deploys `entry`'s coin with the owner's first buy of `unb` UNB, untaxed, for the owner. Only the
 /// entry's credited contributor may (R2.18), so only an entry this node's wallet is credited with; the node launches
-/// only when the owner asks, or for the listing default `coin_dev_buy_unb` once the owner set one.
+/// when the owner asks, and with the listing's first buy (`coin_dev_buy_bps`, `launch_listed`).
 pub async fn launch(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, unb: f64) -> Result<CoinDone, String> {
-    let d = chain.deployed()?;
-    let c = coins_of(&d)?;
     if !(unb > 0.0) {
         return Err("a launch is the coin's first buy: name some UNB above zero".into());
+    }
+    launch_units(chain, keys, entry, unb_units(unb), None).await.map(|(done, _)| done)
+}
+
+/// What a launch says when the curve sells nothing for the UNB it was given: too little to buy one unit of the coin.
+pub const SELLS_NOTHING: &str = "that is too little UNB for the coin's curve to sell anything for";
+
+/// Whether a launch was refused for buying nothing (`NothingBought`, `ZeroAmount`): too little UNB, not a fault.
+fn sells_nothing(e: &alloy::contract::Error) -> bool {
+    use alloy::sol_types::SolError;
+    e.as_revert_data().is_some_and(|d| d.starts_with(&RouteCoins::NothingBought::SELECTOR) || d.starts_with(&RouteCoins::ZeroAmount::SELECTOR))
+}
+
+/// The coins `to` got from `coin` in `receipt`, and the UNB that bought them (`RouteCoins.Bought`).
+fn bought_in(receipt: &alloy::rpc::types::TransactionReceipt, coin: Address, to: Address) -> Option<(U256, U256)> {
+    receipt.inner.logs().iter().filter_map(|l| RouteCoins::Bought::decode_log(&l.inner).ok()).find(|b| b.coin == coin && b.to == to).map(|b| (b.unbIn, b.coinsOut))
+}
+
+/// A launch of `units` UNB: what it did and the coins it bought. Like every trade the node sends it carries a deadline
+/// and a least it takes, the launch quoted by running it at the head less `TRADE_SLIPPAGE_BPS`; the UNB is approved
+/// exactly to the deployment's verified `RouteCoins` and taken back after. `told`, when set, is the note the owner's
+/// activity says it with.
+async fn launch_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, told: Option<String>) -> Result<(CoinDone, U256), String> {
+    let d = chain.deployed()?;
+    let c = coins_of(&d)?;
+    if units.is_zero() {
+        return Err(SELLS_NOTHING.into());
     }
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
@@ -341,11 +366,18 @@ pub async fn launch(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, un
     let key = coin_key("launch", entry);
     clear_to_send(&p, &key).await?;
     crate::rpc::once_allowed()?;
-    let units = unb_units(unb);
+    let unb = unb_f(units);
     approve(&p, &d, c.route_coins, d.unb, me, units).await?;
-    // The launch is the coin's first trade, made in the transaction that deploys it: nothing can come before it, so
-    // any coin at all is its price.
-    let call = rc.launch(entry, units, U256::from(1u64), deadline(&p).await?, me);
+    let until = deadline(&p).await?;
+    // The coin's first trade, in the transaction that deploys it, quoted by running it at the head.
+    let quoted = match rc.launch(entry, units, U256::from(1u64), until, me).call().await {
+        Ok(r) => r.coinsOut,
+        Err(e) => {
+            take_back_allowance(&p, c.route_coins, d.unb, me).await?;
+            return Err(if sells_nothing(&e) { SELLS_NOTHING.into() } else { format!("the launch would be refused: {e}") });
+        }
+    };
+    let call = rc.launch(entry, units, at_least(quoted).max(U256::from(1u64)), until, me);
     let watch = (c.route_coins, rc.coinOf(entry).calldata().clone());
     let sent: Result<_, String> = async { Ok(crate::rpc::once!(call, &key, unb, None, watch, "launching a route coin")) }.await;
     allowance_after(&p, &sent, c.route_coins, d.unb, me, "the launch it was for may still land").await?;
@@ -356,8 +388,10 @@ pub async fn launch(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, un
     }
     let tx = tx_hash(&receipt);
     let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
-    log("Launched a route coin", "coin", Some(unb), &tx, Some(format!("the coin of entry {entry:#x}, with your first buy")));
-    Ok(CoinDone { tx, coin: format!("{coin:#x}"), entry: format!("{entry:#x}"), amount: Some(unb) })
+    let bought = bought_in(&receipt, coin, me).map(|(_, coins)| coins).unwrap_or(quoted);
+    let note = told.unwrap_or_else(|| format!("the coin of entry {entry:#x}, with your first buy"));
+    log("Launched a route coin", "coin", Some(unb), &tx, Some(note));
+    Ok((CoinDone { tx, coin: format!("{coin:#x}"), entry: format!("{entry:#x}"), amount: Some(unb) }, bought))
 }
 
 /// Takes back what is left of an allowance once the write it was for is over, or keeps it owed when that write may
@@ -450,16 +484,24 @@ pub async fn sell(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, coin
 /// `rank.exit-delay`): it earns from the next epoch close once the wallet has checked the entry, and counts in rank by
 /// its delay while the wallet's own latest call on the entry passed.
 pub async fn stake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, coins: f64, delay: u64) -> Result<CoinDone, String> {
-    let d = chain.deployed()?;
-    let c = coins_of(&d)?;
-    if !(coins > 0.0) || delay == 0 || delay > u32::MAX as u64 {
+    if !(coins > 0.0) {
         return Err("stake some coins above zero, with an exit delay from 1 second to 2^32 − 1".into());
     }
+    stake_units(chain, keys, entry, unb_units(coins), delay).await
+}
+
+/// `stake`, of `units` of the coin.
+async fn stake_units(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: B256, units: U256, delay: u64) -> Result<CoinDone, String> {
+    let d = chain.deployed()?;
+    let c = coins_of(&d)?;
+    if units.is_zero() || delay == 0 || delay > u32::MAX as u64 {
+        return Err("stake some coins above zero, with an exit delay from 1 second to 2^32 − 1".into());
+    }
+    let coins = unb_f(units);
     let p = as_signer(owner_signer(keys)?).await?;
     let me = p.default_signer_address();
     let v = verify_coin(&p, &d, entry).await?;
     let head = crate::rpc::Head::follow(&p).await?;
-    let units = unb_units(coins);
     let held = read_at(&head, &p, v.coin, &RouteCoin::balanceOfCall { who: me }).await?;
     if held < units {
         return Err(format!("this wallet holds {} unstaked coins of that entry", unb_f(held)));
@@ -731,35 +773,188 @@ pub async fn poke_due(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec
     Ok(sent)
 }
 
-/// Launches the coin of each entry the owner's wallet is credited with that has none, with the first buy
-/// `coin_dev_buy_unb` names, when the owner set one (`open.coin-dev-buy-default`: OFF, 0, until answered). Once per
-/// entry: an entry with a coin is passed by, and one whose launch may still land is kept (`inflight`).
+/// One launch the listing's first buy made (`coin_dev_buy_bps`), as the owner is shown it on Money (`first_buys`).
+/// Kept in `<chain>/coin-first-buys.json` from before the launch is sent, so a launch the node lost sight of is
+/// recognised when it lands, and a stake the node didn't get to send after it goes out on a later pass.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FirstBuy {
+    pub entry: String,
+    pub coin: String,
+    /// The share of the wallet's UNB it spent, in basis points, and the UNB that was.
+    pub bps: u32,
+    pub unb: f64,
+    /// The coins it bought, in whole coins and exactly in units, staked for the owner with exit delay `delay` seconds.
+    pub coins: f64,
+    pub units: String,
+    pub delay: u64,
+    /// The launch's transaction; none while it may still land.
+    pub launch_tx: Option<String>,
+    /// The stake's transaction once it went; `none` when the coins had left the wallet before it could.
+    pub stake_tx: Option<String>,
+    pub at: u64,
+}
+
+fn first_buys_path() -> std::path::PathBuf {
+    dir().join("coin-first-buys.json")
+}
+
+/// The launches the listing's first buy made, oldest first.
+pub fn first_buys() -> Vec<FirstBuy> {
+    store::read_json(&first_buys_path(), &unbrowse_files::COIN_FIRST_BUYS)
+}
+
+fn keep_first_buys(all: &[FirstBuy]) -> Result<(), String> {
+    store::write_json(&first_buys_path(), &unbrowse_files::COIN_FIRST_BUYS, &all.to_vec())
+}
+
+/// The listing's first buy for a wallet holding `held` UNB: `bps` basis points of it, rounded down.
+pub fn first_buy_units(held: U256, bps: u32) -> U256 {
+    held * U256::from(bps.min(10_000)) / U256::from(10_000u64)
+}
+
+/// The listing's first buy (`coin_dev_buy_bps`, 1% of the wallet's UNB by default, `decide.dev-buy-default-on`): each
+/// entry the owner's wallet is credited with that has no coin is launched with that share of the UNB the wallet holds
+/// at that moment, and the coins it bought are staked for the owner at its fetch delay (`CoinStakes.fetchDelayOf`),
+/// each through `inflight` and an exact allowance to the verified contract. The owner is told of each in the activity
+/// feed and on Money (`first_buys`). A wallet with no UNB, or a share too small for the curve to sell anything for,
+/// launches nothing, and the route stays listed. Never twice: an entry with a coin is passed by, a launch or stake
+/// that may still land is not sent again, and one the node lost sight of is taken up once it lands.
 pub async fn launch_listed(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Vec<String>, String> {
-    let buy = store::load_settings().coin_dev_buy_unb;
-    if !(buy > 0.0) {
-        return Ok(Vec::new());
-    }
     let d = chain.deployed()?;
     let Ok(c) = coins_of(&d) else { return Ok(Vec::new()) };
     let p = ProviderBuilder::new().connect_http(url());
     let me = owner_signer(keys)?.address();
-    let held = UNB::new(d.unb, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
     let rc = RouteCoins::new(c.route_coins, &p);
     let mut sent = Vec::new();
+    // First buys sent before: one whose launch the node lost sight of, and stakes still to send.
+    let mut all = first_buys();
+    let mut changed = false;
+    for b in all.iter_mut().filter(|b| b.launch_tx.is_none()) {
+        let Ok(entry) = b.entry.parse::<B256>() else { continue };
+        let key = coin_key("launch", entry);
+        match inflight::settle(&p, &key).await? {
+            Settled::Waiting(_) => {}
+            Settled::Landed(_, r) => {
+                inflight::done(&key)?;
+                let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
+                let (_, coins) = bought_in(&r, coin, me).unwrap_or_default();
+                (b.coins, b.units, b.launch_tx) = (unb_f(coins), coins.to_string(), Some(tx_hash(&r)));
+                changed = true;
+            }
+            // Nothing kept: it never went, or it landed and the node stopped before writing it down. The chain says which:
+            // this wallet's launch of the entry's coin, if there is one, is this first buy.
+            Settled::Clear => {
+                let filter = alloy::rpc::types::Filter::new().address(c.route_coins).event_signature(RouteCoins::Launched::SIGNATURE_HASH).topic1(entry).topic3(me.into_word());
+                let launched = match logs(&p, filter, d.block, None).await?.first().and_then(|l| l.transaction_hash) {
+                    Some(tx) => p.get_transaction_receipt(tx).await.map_err(|e| e.to_string())?,
+                    None => None,
+                };
+                let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
+                match launched.as_ref().and_then(|r| bought_in(r, coin, me).map(|(_, coins)| (coins, tx_hash(r)))) {
+                    Some((coins, tx)) => (b.coins, b.units, b.launch_tx) = (unb_f(coins), coins.to_string(), Some(tx)),
+                    None => b.launch_tx = Some(String::new()),
+                }
+                changed = true;
+            }
+        }
+    }
+    all.retain(|b| b.launch_tx.as_deref() != Some(""));
+    if changed {
+        keep_first_buys(&all)?;
+    }
+    sent.extend(stake_first_buys(chain, keys).await);
+
+    let bps = store::load_settings().coin_dev_buy_bps;
+    if bps == 0 {
+        return Ok(sent);
+    }
+    let delay = fetch_delay(chain, keys).await?.max(1);
+    let unb = UNB::new(d.unb, &p);
     for (entry, contributor, _) in super::discovery::credited(&p, &d, d.block, None).await? {
         if contributor != me || rc.coinOf(entry).call().await.map_err(|e| e.to_string())? != Address::ZERO {
             continue;
         }
-        if held < unb_units(buy) {
-            store::tell_once(&dir().join("coin-dev-buy-short"), &format!("Your listing default launches each entry's coin with {buy} UNB, and this wallet holds less: the next launch waits until it holds that much"));
-            break;
+        if first_buys().iter().any(|b| b.entry == format!("{entry:#x}") && b.launch_tx.is_none()) {
+            continue;
         }
-        match launch(chain, keys, entry, buy).await {
-            Ok(done) => sent.push(done.tx),
-            Err(e) => eprintln!("coins: launching entry {entry:#x}'s coin: {e}"),
+        let held = unb.balanceOf(me).call().await.map_err(|e| e.to_string())?;
+        let units = first_buy_units(held, bps);
+        if units.is_zero() {
+            continue;
+        }
+        let coin = coin_address(c.route_coins, c.route_coin_implementation, entry);
+        let mut record = FirstBuy { entry: format!("{entry:#x}"), coin: format!("{coin:#x}"), bps, unb: unb_f(units), coins: 0.0, units: "0".into(), delay, launch_tx: None, stake_tx: None, at: store::now() };
+        let mut kept = first_buys();
+        kept.push(record.clone());
+        keep_first_buys(&kept)?;
+        let told = format!(
+            "Your listing's first buy: {}% of the UNB your wallet held ({} UNB) launched entry {entry:#x}'s coin, and the coins it bought are staked for you with a {delay} s exit delay (`unbrowse-node coin dev-buy` sets the share; 0 turns it off)",
+            f64::from(bps) / 100.0,
+            unb_f(units)
+        );
+        let result = launch_units(chain, keys, entry, units, Some(told)).await;
+        let mut kept = first_buys();
+        let at = kept.iter().position(|b| b.entry == record.entry && b.launch_tx.is_none());
+        match result {
+            Ok((done, coins)) => {
+                (record.coins, record.units, record.launch_tx) = (unb_f(coins), coins.to_string(), Some(done.tx.clone()));
+                if let Some(i) = at {
+                    kept[i] = record;
+                }
+                keep_first_buys(&kept)?;
+                sent.push(done.tx);
+            }
+            // Kept: it may still land, and a later pass takes it up.
+            Err(e) if crate::rpc::unsettled(&e) => eprintln!("coins: the first buy of entry {entry:#x} may still land: {e}"),
+            Err(e) => {
+                if let Some(i) = at {
+                    kept.remove(i);
+                    keep_first_buys(&kept)?;
+                }
+                // Too little UNB for the curve to sell anything for: launched nothing, said nothing.
+                if e != SELLS_NOTHING {
+                    eprintln!("coins: launching entry {entry:#x}'s coin with the listing's first buy: {e}");
+                }
+            }
         }
     }
+    sent.extend(stake_first_buys(chain, keys).await);
     Ok(sent)
+}
+
+/// Stakes each first buy's coins that aren't staked yet, as many of them as the wallet still holds.
+async fn stake_first_buys(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Vec<String> {
+    let mut sent = Vec::new();
+    for b in first_buys().into_iter().filter(|b| b.launch_tx.as_deref().is_some_and(|t| !t.is_empty()) && b.stake_tx.is_none()) {
+        let (Ok(entry), Ok(coin), Ok(units)) = (b.entry.parse::<B256>(), b.coin.parse::<Address>(), b.units.parse::<U256>()) else { continue };
+        let staked = async {
+            let p = ProviderBuilder::new().connect_http(url());
+            let me = owner_signer(keys)?.address();
+            let held = RouteCoin::new(coin, &p).balanceOf(me).call().await.map_err(|e| e.to_string())?;
+            let units = units.min(held);
+            if units.is_zero() {
+                return Ok("none".to_string());
+            }
+            stake_units(chain, keys, entry, units, b.delay).await.map(|done| done.tx)
+        }
+        .await;
+        match staked {
+            Ok(tx) => {
+                let mut kept = first_buys();
+                if let Some(x) = kept.iter_mut().find(|x| x.entry == b.entry && x.launch_tx == b.launch_tx) {
+                    x.stake_tx = Some(tx.clone());
+                }
+                if let Err(e) = keep_first_buys(&kept) {
+                    eprintln!("coins: keeping the first buys: {e}");
+                }
+                if tx != "none" {
+                    sent.push(tx);
+                }
+            }
+            Err(e) => eprintln!("coins: staking the first buy of entry {entry:#x}: {e}"),
+        }
+    }
+    sent
 }
 
 // ---- what the owner holds ----
@@ -1198,6 +1393,18 @@ mod tests {
 
     /// The clone check is OpenZeppelin's own layout: 77 bytes of runtime, its argument the entry id, and the address
     /// CREATE2 gives that creation code; anything else at the address is no coin.
+    /// The listing's first buy is its share of what the wallet holds, rounded down: nothing from an empty wallet or at a
+    /// share of 0, and never more than all of it.
+    #[test]
+    fn the_first_buy_is_its_share_of_the_wallets_unb() {
+        let u = |x: u64| U256::from(x);
+        assert_eq!(first_buy_units(u(1_000_000), 100), u(10_000), "1%");
+        assert_eq!(first_buy_units(u(99), 100), U256::ZERO, "too little rounds to none: launched nothing");
+        assert_eq!(first_buy_units(U256::ZERO, 100), U256::ZERO, "no UNB");
+        assert_eq!(first_buy_units(u(1_000_000), 0), U256::ZERO, "off");
+        assert_eq!(first_buy_units(u(1_000_000), 20_000), u(1_000_000), "never past all of it");
+    }
+
     #[test]
     fn a_coin_is_the_clone_of_the_implementation_at_its_entrys_address() {
         let (factory, implementation, entry) = (Address::repeat_byte(0xfa), Address::repeat_byte(0x1e), B256::repeat_byte(0xe1));
