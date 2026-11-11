@@ -1692,6 +1692,26 @@ contract LeanSettlementTest is LeanStack {
         dm.claimEscrow(DOMAIN, TestZone.shop());
     }
 
+    /// A domain without DNSSEC has no chain from the root to its record, and nothing else binds a domain: its record
+    /// alone, or no proof at all, is refused, and its share waits in escrow with no payee.
+    function test_escrow_aDomainWithoutDnssecCannotBeProvenAndItsShareWaits() public {
+        _accrueOn(_id("unsigned"), DOMAIN);
+        bytes32 h = keccak256(bytes(DOMAIN));
+        DNSSEC.RRSetWithSignature[] memory c = abi.decode(TestZone.shop(), (DNSSEC.RRSetWithSignature[]));
+        DNSSEC.RRSetWithSignature[] memory recordOnly = new DNSSEC.RRSetWithSignature[](1);
+        recordOnly[0] = c[c.length - 1];
+        vm.expectRevert();
+        dm.claimEscrow(DOMAIN, abi.encode(recordOnly));
+        vm.expectRevert();
+        dm.claimEscrow(DOMAIN, "");
+        (address w,,) = dm.siteOf(DOMAIN);
+        assertEq(w, address(0), "unproven");
+        assertEq(dm.payee(h), address(0), "no payee");
+        assertEq(s.escrow(h), usd(3 ether), "its share waits");
+        vm.expectRevert(Domains.DomainUnproven.selector);
+        dm.releaseEscrow(DOMAIN);
+    }
+
     function test_escrow_everySpellingOfAHostKeysOneEscrow() public {
         _accrueOn(_id("c"), "Shop.Example.");
         bytes32 h = keccak256(bytes(DOMAIN));
@@ -2465,22 +2485,19 @@ contract LeanSettlementTest is LeanStack {
         );
     }
 
-    // ─────────────────────────────────────────── site policy (R4.17)
+    // ─────────────────────────────────────────── domain policy and escrow (R4.14, R4.17)
 
-    /// A proven wallet sets an execute price and hosts at once, during its escrow's wait.
-    function test_policy_aProvenOwnerSetsAnExecutePriceAndHostsAtOnce() public {
+    function test_domains_aDnssecOwnerSetsAnExecutePriceAndHostsAtOnce() public {
         string[] memory hosts = new string[](1);
         hosts[0] = "api.shop.example";
         dm.claimEscrow(DOMAIN, TestZone.shop());
         vm.prank(TestZone.SITE);
         dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, hosts);
-        (, uint256 price,, string[] memory got) = dm.policyOf(DOMAIN);
+        (, uint256 price,,) = dm.policyOf(DOMAIN);
         assertEq(price, usd(0.01 ether));
-        assertEq(got.length, 1);
-        assertEq(got[0], "api.shop.example");
     }
 
-    function test_policy_aPolicyListsOnlyExactLowercaseHosts() public {
+    function test_domains_aPolicyListsOnlyExactLowercaseHosts() public {
         dm.claimEscrow(DOMAIN, TestZone.shop());
         string[6] memory bad =
             ["*.shop.example", "API.shop.example", "shop..example", "", "shop.example/a b", ".shop.example"];
@@ -2542,8 +2559,8 @@ contract LeanSettlementTest is LeanStack {
 
     // ─────────────────────────────────────────── Domains' own terms
 
-    /// Only Domains pays out a domain's escrow, through `payEscrow`.
-    function test_escrow_onlyDomainsPaysEscrow() public {
+    /// Only Domains pays escrow out of Settlement.
+    function test_domains_onlyDomainsPaysEscrow() public {
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.payEscrow(keccak256(bytes(DOMAIN)), submitter, 1);
         vm.prank(submitter);

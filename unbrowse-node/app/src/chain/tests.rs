@@ -1453,23 +1453,13 @@ fn the_end_of_an_epoch_is_read_from_the_blocks_left() {
 }
 
 /// The escrow wait is a deploy-time choice: the network's file, else `UNBROWSE_ESCROW_WAIT`, else 14 epochs.
-/// The open values (R10.11) have no default: each is checked before a deploy sends anything, as the contracts check it.
+/// The open value (R10.11) has no default: it is checked before a deploy sends anything, as the contract checks it.
 #[test]
 fn the_open_values_are_the_deployers_and_never_zero() {
-    let ok = OpenValues { domain_deposit: 10.0, witness_fee: 0.5, minority_loss: 0.25 };
-    let (deposit, fee, bps) = ok.units(6).unwrap();
-    assert_eq!(deposit, U256::from(10_000_000u64));
-    assert_eq!(fee, U256::from(500_000u64));
-    assert_eq!(bps, U256::from(2_500u64));
-    for bad in [
-        OpenValues { domain_deposit: 0.0, ..ok },
-        OpenValues { witness_fee: 0.0, ..ok },
-        OpenValues { witness_fee: 2.5, ..ok },
-        OpenValues { minority_loss: 0.0, ..ok },
-        OpenValues { minority_loss: 1.5, ..ok },
-        OpenValues { minority_loss: 0.00001, ..ok },
-    ] {
-        assert!(bad.units(6).is_err(), "{bad:?} is refused");
+    // Nothing is left to name at deployment: the witnesses' values went with them (owner, 11 November 2026), the juror
+    // stake with the fraud court.
+    for open in [DEVNET_OPEN, OpenValues::default()] {
+        assert!(open.units().is_ok(), "{open:?} asks nothing");
     }
 }
 
@@ -2197,7 +2187,7 @@ fn only_the_chains_own_files_outlast_a_deployment() {
     for f in ["deployer.key", "mark.key", "deployment.json", "network.json", "state.json", "sending.json", "before-0xab-1", "node.lock", "sending.lock"] {
         assert!(outlasts_a_deployment(f), "{f}");
     }
-    for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "witness-0xab.json", "bounty-auto-0xab.json", "anything-new.json"] {
+    for f in ["owed.json", "served.json", "refused-payers.json", "watching.json", "handed.json", "receipts", "bounty-auto-0xab.json", "anything-new.json"] {
         assert!(!outlasts_a_deployment(f), "{f}");
     }
 }

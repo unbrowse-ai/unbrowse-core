@@ -1047,51 +1047,15 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             })
         },
     },
-    // ---- domains (R4.14, R4.15) ----
-    OwnerCommand {
-        name: "domain_prove_http",
-        description: "A site owner's proof of its domain by HTTP witnesses (R4.15): the file to serve at https://<domain>/.well-known/unbrowse-escrow naming this node's wallet, whether the site serves it now, and the deposit. With send, the request is sent (refused while the site doesn't serve the wallet) and the node tracks it: five drawn witnesses fetch the file, and three naming the wallet bind the domain.",
-        input: || args(json!({ "domain": s(), "send": yes() }), &["domain"]),
-        returns: || r("DomainProof"),
-        sdk_ts: "domainProveHttp",
-        sdk_py: "domain_prove_http",
-        run: |node, a| Box::pin(async move { out(witness::prove_http(node, arg(a, "domain")?, arg::<Option<bool>>(a, "send")?.unwrap_or(false)).await?) }),
-    },
+    // ---- domains (R4.14) ----
     OwnerCommand {
         name: "domain_status",
-        description: "Who a domain's wallet is and how it was proven (DNSSEC or HTTP witnesses), when its escrow is released, the escrow and the backlog an HTTP proof never releases, whether a re-check is open, whether its owner may set an execute price and hosts, and its open or binding round.",
+        description: "The wallet a domain's DNSSEC proof names, when its escrow is released, and the escrow. A domain is proven by DNSSEC only; one without DNSSEC can't be proven, its site share waits in escrow, and the answer's note says so.",
         input: || args(json!({ "domain": s() }), &["domain"]),
         returns: || r("DomainStatus"),
         sdk_ts: "domainStatus",
         sdk_py: "domain_status",
-        run: |node, a| Box::pin(async move { out(witness::status(node, arg(a, "domain")?).await?) }),
-    },
-    OwnerCommand {
-        name: "domain_recheck",
-        description: "Pays for a re-check of the HTTP witness binding of one of the owner's domains (R4.15 step 5), before the binding seasons: fresh witnesses fetch the file again, and a binding they don't confirm is overturned. It deposits UNB (RECHECK times the largest answer deposit the first witnesses still hold) and the re-check's witness fees in USDC, both approved exactly to the domain proofs and never sent twice; what the witnesses don't take comes back at the settle. The node only tells the owner when a binding took one of its domains; it never spends on a re-check by itself.",
-        input: || args(json!({ "domain": s() }), &["domain"]),
-        returns: tx,
-        sdk_ts: "domainRecheck",
-        sdk_py: "domain_recheck",
-        run: |node, a| Box::pin(async move { out(domain_recheck(node, arg(a, "domain")?).await?) }),
-    },
-    OwnerCommand {
-        name: "witness_lock",
-        description: "Locks `unb` of the wallet's UNB in the domain proofs as its witness pledge: the witness duty (Settings, `witness`) pledges all of it, and only an answer deposit of it is ever at risk. Approved exactly to the domain proofs, never sent twice.",
-        input: || args(json!({ "unb": num() }), &["unb"]),
-        returns: tx,
-        sdk_ts: "witnessLock",
-        sdk_py: "witness_lock",
-        run: |node, a| Box::pin(async move { out(done(node, witness::lock(&node.chain, node.key()?, arg(a, "unb")?).await).await?) }),
-    },
-    OwnerCommand {
-        name: "witness_unlock",
-        description: "Asks `unb` of the wallet's witness pledge back: it leaves every draw requested from now on, and the node withdraws it to the wallet on its regular pass once the domain proofs' wait (`UNLOCK_BLOCKS`, past every round already requested) is over. Refused past what is locked and not already asked back.",
-        input: || args(json!({ "unb": num() }), &["unb"]),
-        returns: tx,
-        sdk_ts: "witnessUnlock",
-        sdk_py: "witness_unlock",
-        run: |node, a| Box::pin(async move { out(done(node, witness::unlock(&node.chain, node.key()?, arg(a, "unb")?).await).await?) }),
+        run: |node, a| Box::pin(async move { out(domains::status(node, arg(a, "domain")?).await?) }),
     },
     OwnerCommand {
         name: "advance_day",
@@ -1688,11 +1652,7 @@ mod tests {
             ("listings_to_sign", "reads the chain (checked in owner_nodes' Anvil test)"),
             ("listing_sign", "reads and writes the chain (checked in owner_nodes' Anvil test)"),
             ("owner_nodes", "reads the chain"),
-            ("domain_prove_http", "reads the chain and fetches a site (its answer is checked in the witness Anvil test)"),
-            ("domain_status", "reads the chain (its answer is checked in the witness Anvil test)"),
-            ("domain_recheck", "writes to the chain"),
-            ("witness_lock", "writes to the chain"),
-            ("witness_unlock", "writes to the chain"),
+            ("domain_status", "reads the chain (its answer is checked against its schema in `domains::tests`)"),
             ("advance_day", "writes to the chain"),
             ("list_route", "writes to the chain"),
             ("set_pricing", "reads and writes the chain"),
@@ -1984,7 +1944,6 @@ mod tests {
         // Nor anything else that lets the node spend more, sooner, or on another chain (security re-audit CHAIN-6).
         for (k, v, says) in [
             ("private_network", json!(true), "own network"),
-            ("witness", json!(true), "witness"),
             ("bounty_auto", json!(true), "bounty"),
             ("coin_dev_buy_bps", json!(kept.coin_dev_buy_bps + 100), "larger first buy of your UNB"),
             ("coin_complete_others", json!(true), "parked coin buys"),
@@ -2002,7 +1961,7 @@ mod tests {
             assert!(crate::owner_dialog::asked_in_test().last().is_some_and(|q| q.contains(says)), "{k}");
         }
         let still = store::load_settings();
-        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.coin_dev_buy_bps == kept.coin_dev_buy_bps && !still.coin_complete_others);
+        assert!(!still.private_network && !still.bounty_auto && still.coin_dev_buy_bps == kept.coin_dev_buy_bps && !still.coin_complete_others);
         assert!(still.deposit_floor_usdc == kept.deposit_floor_usdc && still.gas_reserve_usdc == kept.gas_reserve_usdc && still.chain == kept.chain);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));

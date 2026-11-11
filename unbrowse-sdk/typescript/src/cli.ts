@@ -92,24 +92,46 @@ export function teamOf(app: string): string | undefined {
 }
 
 /**
- * The app to run, of the one the platform package brought (`own`: trusted as the package is) and those installed
- * elsewhere: the newest of `own` and each installed one whose signature checks and is `own`'s team's. One that isn't
- * (unsigned, another team's, a signature that doesn't check) never runs in its place, whatever version it says: a
- * folder like ~/Applications is any of this user's programs' to write. With no app from the package there is no team
- * to hold them to, and an installed one runs once its signature checks under some team.
+ * The Apple Team ID the release signed the Mac app with, as this package says: `unbrowseAppTeam` in its package.json,
+ * written when the release packs it from the signing job's own identity (pack-platforms.sh, pack-sdks.sh). `undefined`
+ * for a package with none (a build of one's own, or a release signed ad hoc) or with a value that isn't a Team ID.
  */
-export function trustedApp(own: string | undefined, installed: string[], team: (app: string) => string | undefined = teamOf): string | undefined {
-  const ownTeam = own === undefined ? undefined : team(own);
-  const signed = newestApp(installed) === undefined ? [] : installed.filter((a) => {
-    const t = team(a);
-    return t !== undefined && (own === undefined || t === ownTeam);
-  });
+export function pinnedTeam(pkgJson = join(here, "..", "package.json")): string | undefined {
+  try {
+    const team = JSON.parse(readFileSync(pkgJson, "utf8")).unbrowseAppTeam;
+    return typeof team === "string" && /^[A-Z0-9]{10}$/.test(team) ? team : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The app to run, of the one the platform package brought (`own`: trusted as the package is) and those installed
+ * elsewhere: the newest of `own` and each installed one whose signature checks and is the vendor's team. The vendor's
+ * team is the one this package pins (`pinned`), else `own`'s. One that isn't (unsigned, another team's, a signature that
+ * doesn't check) never runs in its place, whatever version it says: a folder like ~/Applications is any of this user's
+ * programs' to write, and any developer can sign an app called Unbrowse. Signed by somebody is not who made it: with
+ * neither a pinned team nor a signed app from the package there is no team to hold them to, and none found elsewhere runs.
+ */
+export function trustedApp(
+  own: string | undefined,
+  installed: string[],
+  pinned: string | undefined,
+  team: (app: string) => string | undefined = teamOf,
+): string | undefined {
+  const vendor = pinned ?? (own === undefined ? undefined : team(own));
+  const signed = vendor === undefined || newestApp(installed) === undefined ? [] : installed.filter((a) => team(a) === vendor);
   return newestApp([...(own === undefined ? [] : [own]), ...signed]);
+}
+
+/** The places an installed Unbrowse app is looked for, beside the platform package's own. */
+function installedApps(): string[] {
+  return ["/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
 }
 
 /**
  * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, or a newer one installed in
- * Applications signed by the same team (`trustedApp`). `undefined` when there is none.
+ * Applications signed by the vendor's team (`trustedApp`). `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
   const env = process.env.UNBROWSE_APP;
@@ -117,7 +139,20 @@ export function appBundle(): string | undefined {
   if (env) return newestApp([env]);
   const pkg = platformDir();
   const own = pkg === undefined ? undefined : newestApp([join(pkg, "Unbrowse.app")]);
-  return trustedApp(own, ["/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")]);
+  return trustedApp(own, installedApps(), pinnedTeam());
+}
+
+/**
+ * Why an installed app wasn't run, when one is there and none is: this package names no team to hold it to. Empty
+ * otherwise.
+ */
+export function passedOver(): string {
+  if (process.env.UNBROWSE_APP || process.platform !== "darwin" || appBundle() !== undefined) return "";
+  const found = newestApp(installedApps());
+  if (found === undefined) return "";
+  return pinnedTeam() === undefined
+    ? ` ${found} is there, but this package names no signing team to check it against, so it isn't run; set UNBROWSE_APP=${found} to run it on your own word.`
+    : ` ${found} is there, but it isn't signed by the team this package names, so it isn't run.`;
 }
 
 /**
@@ -138,7 +173,8 @@ export function binDir(): string | undefined {
 function missing(what: string): string {
   return (
     `${what} comes in ${platformPackage()}, which isn't installed for this machine. ` +
-    "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN."
+    "Reinstall unbrowse on a supported machine (macOS, Linux or Windows on x64 or arm64 as released), or set UNBROWSE_BIN." +
+    passedOver()
   );
 }
 

@@ -6,30 +6,25 @@ import {LeanSettlement} from "./LeanSettlement.sol";
 import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 
 /// @title Domain proofs: who a domain's escrow and site powers belong to (R4.14, R4.17)
-/// @notice A domain is proven by DNSSEC alone, and this contract keeps the result for Settlement, which holds the escrow
-///         and pays the site share wherever `payee` says.
-///
-///         `claimEscrow` checks a DNSSEC chain ending in a TXT record at `_unbrowse.<domain>` that names the wallet,
-///         with ENS's verifier this contract makes in its constructor (`FixedDNSSEC`). `escrowWait` epochs after the
-///         proof, `releaseEscrow` pays the escrow to the wallet, and `payee` names it, so later site shares are paid to
-///         it as lines are claimed. The proven wallet sets the domain's site policy (R4.17).
-///
-///         A domain whose zone isn't signed can't be proven: its owner enables DNSSEC to claim, and its site share
-///         accrues in escrow until then.
+/// @notice A domain is proven by DNSSEC, and this contract keeps the result for Settlement, which holds the escrow and
+///         pays the site share wherever `payee` says. `claimEscrow` checks a DNSSEC chain ending in a TXT record at
+///         `_unbrowse.<domain>` that names the wallet, with ENS's verifier this contract makes in its constructor
+///         (`FixedDNSSEC`). A domain without DNSSEC can't be proven: its share accrues to its escrow until it has
+///         DNSSEC and a proof is submitted.
 ///
 /// @dev   Deployed just before Settlement, naming the address Settlement will have; Settlement's constructor checks it.
 ///        Settlement is immutable and has no admin, and neither has this: every rule is fixed at deployment (R10.3).
 ///        It is a contract of its own because Settlement had no room left under EIP-170.
 contract Domains is ReentrancyGuard {
-    // ─────────────────────────────────────────────────────────────── parameters (Annex A)
+    // ─────────────────────────────────────────────────────────────── parameters
 
     /// @notice Hosts a site policy may list (`routes.site_hosts_max`, R4.17).
     uint256 public constant HOSTS_MAX = 64;
 
     // ─────────────────────────────────────────────────────────────── types
 
-    /// @notice A domain's wallet. `since` is the epoch the proof naming it was accepted; `inception` the DNSSEC
-    ///         signature's, so only a proof signed after it may name another wallet.
+    /// @notice A domain's wallet. `since` is the epoch it was proven; `inception` the DNSSEC signature's, so only a
+    ///         proof signed after it may name another wallet.
     struct Site {
         address wallet;
         uint64 since;
@@ -50,8 +45,7 @@ contract Domains is ReentrancyGuard {
     LeanSettlement public immutable settlement;
     /// @notice The DNSSEC verifier, ENS's oracle with its algorithms fixed and no owner (`FixedDNSSEC`), made here.
     address public immutable dnssec;
-    /// @notice A proven domain's wait before its escrow is released and its site share paid to it (R4.14,
-    ///         `escrow.wait`), in epochs from the proof that named its wallet.
+    /// @notice A proven domain's wait before its escrow is released and its share paid to it (R4.14, `escrow.wait`).
     uint64 public immutable escrowWait;
     uint64 public immutable epochBlocks;
 
@@ -101,9 +95,9 @@ contract Domains is ReentrancyGuard {
     ///         chain, in the form ENS's `verifyRRSet` takes, ending in the TXT record set at `_unbrowse.<domain>`, one
     ///         string of which is `wallet=0x` and the wallet's 40 hex digits. `escrowWait` epochs after a wallet is
     ///         first proven, the escrow so far is released to it and later shares are paid to it as they are claimed.
-    ///         Only a proof signed later than the last one accepted may name another wallet; one that does starts the
-    ///         wait again and clears the site policy the last wallet set. A later proof of the same wallet only moves the
-    ///         inception on. The name proven is the one claimed, exactly: each host under a domain proves its own.
+    ///         Only a proof signed later than the last one accepted may name another wallet. The name proven is the
+    ///         one claimed, exactly: each host under a domain proves its own. A domain without DNSSEC has no chain to
+    ///         submit, so it can't be proven, and the verifier refuses whatever is sent for it.
     function claimEscrow(string calldata domain, bytes calldata proof) external {
         bytes memory name = _canon(domain);
         bytes32 h = keccak256(name);
@@ -129,8 +123,8 @@ contract Domains is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── the escrow (R4.13, R4.14)
 
-    /// @notice Pays a domain's escrow to its wallet, all of it, once `escrowWait` epochs have passed since the proof
-    ///         that named the wallet. Anyone may.
+    /// @notice Pays a domain's escrow to its proven wallet once `escrowWait` epochs have passed since its proof. Anyone
+    ///         may.
     function releaseEscrow(string calldata domain) external nonReentrant {
         bytes32 h = keccak256(_canon(domain));
         Site storage st = _sites[h];
@@ -150,8 +144,8 @@ contract Domains is ReentrancyGuard {
         return st.wallet;
     }
 
-    /// @notice A domain's wallet, the epoch its escrow is released to it from, and the DNSSEC proof's inception; all
-    ///         zero for a domain not proven.
+    /// @notice A domain's proven wallet, the epoch its escrow is released to it from, and the DNSSEC proof's inception;
+    ///         all zero for a domain never proven.
     function siteOf(string calldata domain) external view returns (address wallet, uint64 releaseAt, uint32 inception) {
         Site storage st = _sites[keccak256(_canon(domain))];
         if (st.wallet == address(0)) return (address(0), 0, 0);
@@ -160,10 +154,9 @@ contract Domains is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── site policy (R4.17)
 
-    /// @notice Sets the domain's site policy, by its wallet (R4.17): a floor on the detail fee for its routes, an
+    /// @notice Sets the domain's site policy, by its proven wallet (R4.17): a floor on the detail fee for its routes, an
     ///         execute price, a delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)), each an exact host
-    ///         in lowercase ASCII, optionally with a path prefix that starts with `/`, with no wildcard. A proven wallet
-    ///         may set it from its proof, during the escrow's wait or after it.
+    ///         in lowercase ASCII, optionally with a path prefix that starts with `/`, with no wildcard.
     function setSitePolicy(
         string calldata domain,
         uint256 floor,

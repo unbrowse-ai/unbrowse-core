@@ -42,7 +42,7 @@ class Cli(unittest.TestCase):
         # The most the node pays to fetch one route is the owner's setting, shown or set on the node.
         self.assertEqual(route(["max-fetch"]), ("unbrowse-node", ["max-fetch"]))
         self.assertEqual(route(["max-fetch", "0.1"]), ("unbrowse-node", ["max-fetch", "0.1"]))
-        self.assertEqual(route(["domain", "prove-http", "shop.example"]), ("unbrowse-node", ["domain", "prove-http", "shop.example"]))
+        self.assertEqual(route(["domain", "status", "shop.example"]), ("unbrowse-node", ["domain", "status", "shop.example"]))
         # The commands the node tells its owner to run.
         self.assertEqual(route(["update"]), ("unbrowse-node", ["update"]))
         self.assertEqual(route(["update", "channel", "canary"]), ("unbrowse-node", ["update", "channel", "canary"]))

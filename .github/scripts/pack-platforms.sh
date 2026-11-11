@@ -41,6 +41,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     *) tar -xzf "$programs/$archive" -C "$dir/unpacked" ;;
   esac
   x=""; [ "$os" = win32 ] && x=.exe
+  pin=""
   if [ "$os" = darwin ]; then
     what=Unbrowse.app
     mv "$dir/unpacked/Unbrowse.app" "$dir/npm/Unbrowse.app"
@@ -51,6 +52,15 @@ echo "$machines" | while read -r platform archive os cpu browser; do
     tar -xzf "$programs/$browser" -C "$dir/alone"
     mv "$dir/alone"/unbrowse-*/agent-browser "$dir/browser/bin/"
     about="Unbrowse.app for $os-$cpu: the window, the node and unb."
+    # The Team ID the signing job read back from the app's signature (package-macos.sh), pinned in the package so the
+    # CLI holds an Unbrowse.app installed elsewhere to it (pack-sdks.sh carries it into `unbrowse`). Ad hoc, none.
+    teamfile=$programs/Unbrowse-$version-macos-$cpu.team
+    if [ -f "$teamfile" ]; then
+      team=$(tr -d ' \n' < "$teamfile")
+      printf %s "$team" | grep -Eqx '[A-Z0-9]{10}' || { echo "pack-platforms.sh: $teamfile is not a Team ID"; exit 1; }
+      pin="
+  \"unbrowseAppTeam\": \"$team\","
+    fi
   else
     what=bin
     mv "$dir/unpacked"/unbrowse-* "$dir/npm/bin"
@@ -74,7 +84,7 @@ echo "$machines" | while read -r platform archive os cpu browser; do
   "description": "$about Installed by the unbrowse package.",
   "license": "Apache-2.0",$repository
   "os": ["$os"],
-  "cpu": ["$cpu"],$libc
+  "cpu": ["$cpu"],$libc$pin
   "files": ["$what", "LICENSE"]
 }
 EOF

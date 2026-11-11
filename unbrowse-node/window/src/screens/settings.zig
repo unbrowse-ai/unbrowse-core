@@ -24,7 +24,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         const sec = section(c, "Agents and the network", "What your agents may do through this node, and what it does for other nodes and earns from them.");
         defer sec.end();
         toggle(a, c, "Paused", "Agents get a clear refusal while paused", s.paused, "paused");
-        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims, staking and witness duties on the chain go on.", s.peer_network, "peer_network");
+        toggle(a, c, "Join the peer network", "On: the node joins as soon as it sees this. Off: your routes stay on this computer, from the node's next start; claims and staking on the chain go on.", s.peer_network, "peer_network");
         toggle(a, c, "Serve routes for others", c.print("Keeps up to {d} GB of other nodes' routes and serves them to the agents that ask for them. Serving pays no share of the fee.", .{@as(u64, @intFromFloat(s.storage_gb))}), s.hold_routes, "hold_routes");
         toggle(a, c, "Answer bounties for me", "The node takes the bounty steps, with your agent as the judge: it confirms your open bounty once your agent says an entry answers it and you agree, settles your bounties past their deadline, takes back what is yours, and releases by use the shares of entries you list.", s.bounty_auto, "bounty_auto");
     }

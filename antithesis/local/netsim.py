@@ -286,7 +286,7 @@ def bring_up(a, root):
     e.update(HOME=str(deployer), UNBROWSE_HOME=str(deployer / ".unbrowse"), UNBROWSE_CHAIN="arc-testnet", UNBROWSE_RPC=chain.rpc,
              UNBROWSE_TELEMETRY="0")
     chain.rpc_call("anvil_mine", hex(EPOCH_BLOCKS))  # past epoch 0, as every chain Settlement runs on is
-    out = run(a.bin, "chain", "deploy", "--domain-deposit", "10", "--witness-fee", "1", "--minority-loss", "0.25",
+    out = run(a.bin, "chain", "deploy",
               "--pool", "1000", "1000", env=e, timeout=200)
     network = json.loads((deployer / ".unbrowse/networks/arc-testnet.json").read_text())
     network["registry_from"] = 0

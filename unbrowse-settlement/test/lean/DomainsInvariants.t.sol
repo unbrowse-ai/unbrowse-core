@@ -208,23 +208,28 @@ contract DomainsInvariants is LeanStack {
         assertEq(usdc.balanceOf(address(coinFetch)), h.routeModel(), "and held by CoinFetch");
     }
 
-    /// Each domain's escrow is every site share claimed while it had no payee, less what was released; a release
-    /// pays all of it to the proven wallet, never before the wait is over.
+    /// Each domain's escrow is every site share claimed while it had no payee, less what was released.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 150
     function invariant_escrowIsWhatAccruedLessWhatWasReleased() public view {
         assertTrue(h.escrowMatches());
-        assertFalse(h.releaseBroken());
     }
 
-    /// dnssec-only: a domain with no DNSSEC proof is never paid; every share it earned waits in its escrow, and
-    /// Domains holds no money of its own.
+    /// A release pays a proven wallet the whole escrow, never before its wait is over, and Domains itself never holds
+    /// a token.
+    /// forge-config: default.invariant.runs = 64
+    /// forge-config: default.invariant.depth = 150
+    function invariant_aReleasePaysAllAndDomainsHoldsNothing() public view {
+        assertFalse(h.releaseBroken());
+        assertEq(unb.balanceOf(address(s.domains())), 0);
+        assertEq(usdc.balanceOf(address(s.domains())), 0);
+    }
+
+    /// A domain with no DNSSEC proof is never paid: every share it earned waits in its escrow.
     /// forge-config: default.invariant.runs = 64
     /// forge-config: default.invariant.depth = 150
     function invariant_aDomainWithoutDnssecOnlyAccrues() public view {
         assertTrue(h.unprovenHoldsItsShares());
-        assertEq(usdc.balanceOf(address(s.domains())), 0);
-        assertEq(unb.balanceOf(address(s.domains())), 0);
     }
 
     /// What the run reached, so a run that never proves, releases or pays a site directly shows it.

@@ -216,11 +216,11 @@ pub async fn faucet(chain: &Chain, keys: &(dyn KeyStore + Sync), amount: f64) ->
 }
 
 /// Whether `spender` may be given an allowance of `token`: one of the deployment's own contracts that pull tokens
-/// (Settlement and its domain proofs, USDC and UNB; the route coins' curves and the coin bounties, UNB), each an address
-/// the deployment recorded when it was made or checked (`conform::check`), and one of its two tokens. Nothing else is
-/// ever approved, whatever an RPC names. A route coin itself goes only through `coin_spender_allowed`.
+/// (Settlement, USDC and UNB; the route coins' curves and the coin bounties, UNB), each an address the deployment
+/// recorded when it was made or checked (`conform::check`), and one of its two tokens. Nothing else is ever approved,
+/// whatever an RPC names. A route coin itself goes only through `coin_spender_allowed`. The domain proofs pull no token.
 pub(crate) fn spender_allowed(d: &Deployment, spender: Address, token: Address) -> bool {
-    let pulls = [d.settlement, d.domains, d.coins.route_coins, d.coins.coin_bounties].into_iter().filter(|a| *a != Address::ZERO);
+    let pulls = [d.settlement, d.coins.route_coins, d.coins.coin_bounties].into_iter().filter(|a| *a != Address::ZERO);
     let tokens = [d.unb, d.usdc].into_iter().filter(|a| *a != Address::ZERO);
     spender != Address::ZERO && pulls.into_iter().any(|a| a == spender) && tokens.into_iter().any(|t| t == token)
 }
@@ -757,11 +757,12 @@ mod allowance_tests {
     #[test]
     fn a_spender_is_only_an_address_the_check_verified() {
         let d = deployment();
-        for spender in [d.settlement, d.domains, d.coins.route_coins, d.coins.coin_bounties] {
+        for spender in [d.settlement, d.coins.route_coins, d.coins.coin_bounties] {
             assert!(spender_allowed(&d, spender, d.unb) && spender_allowed(&d, spender, d.usdc));
         }
         let stranger = Address::repeat_byte(0xee);
         assert!(!spender_allowed(&d, stranger, d.unb), "an address the deployment doesn't name");
+        assert!(!spender_allowed(&d, d.domains, d.unb) && !spender_allowed(&d, d.domains, d.usdc), "the domain proofs pull no token");
         assert!(!spender_allowed(&d, d.settlement, stranger), "a token the deployment doesn't name");
         // The fetch pulls nothing from a wallet, and the stakes pull only coins: neither takes UNB or USDC.
         assert!(!spender_allowed(&d, d.coins.coin_fetch, d.usdc), "the fetch is paid by Settlement, never by a wallet");

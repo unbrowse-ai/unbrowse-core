@@ -83,7 +83,6 @@ fn checks() -> Vec<Check> {
         Check { format: &f::COIN_FIRST_BUYS, at: "devnet/coin-first-buys.json", round: round::<Vec<crate::chain::coins::FirstBuy>>, found: |v| v[0]["bps"] == 100 && v[0]["stake_tx"].is_null() },
         Check { format: &f::GAS_SPENT, at: "devnet/gas-spent.json", round: round::<crate::rpc::GasSpent>, found: |v| v["day"] == 20402 && v["spent"] == "0x0" },
         Check { format: &f::SENDING, at: "devnet/sending.json", round: round::<Vec<crate::inflight::Sending>>, found: |v| v[0]["key"] == "deposit" && v[0]["nonce"] == 7 && v[0]["book"].is_null() },
-        Check { format: &f::WITNESS, at: "devnet/witness-0x00000000000000000000000000000000000000cc.json", round: round::<crate::witness::Duty>, found: |v| v["cursor"] == 3 && v["open"][1] == 3 && v["answers"]["2"].is_string() },
         Check { format: &f::BOUNTY_AUTO, at: "devnet/bounty-auto-0x00000000000000000000000000000000000000cc.json", round: round::<crate::autobounty::Memory>, found: |v| v["said"].as_object().is_some_and(|m| m.is_empty()) && v["approved"].as_array().is_some_and(|a| a.is_empty()) },
         Check { format: &f::WATCHING, at: "devnet/watching.json", round: round::<Vec<crate::chain::PaidLine>>, found: |v| v[0]["passed"] == true },
         Check { format: &f::HANDED, at: "devnet/handed.json", round: round::<Vec<crate::watchtower::Mark>>, found: |v| v[0][0] == 1 && v[0][1] == 3 },

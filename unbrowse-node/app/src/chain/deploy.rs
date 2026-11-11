@@ -258,8 +258,6 @@ pub(super) async fn deploy_as(
     // A pool an earlier run seeded takes no seed again, so nothing is drawn for one.
     let seeded = pool_kept.is_some() && so_far.seeded;
     let seed_units = seed_units.filter(|_| !seeded);
-    // The open values, checked before anything is sent.
-    let (domain_deposit, witness_fee, minority_loss) = open.units(usdc_decimals)?;
     if let Some((u, b)) = seed_units {
         if u.is_zero() || b.is_zero() {
             return Err("a pool is seeded with some of each token".into());
@@ -378,7 +376,7 @@ pub(super) async fn deploy_as(
         nonce_lands(me, p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?, base + k as u64, SET[k])?;
         let receipt = match k {
             0 => crate::rpc::mined!(
-                Domains::deploy_builder(&p, settlement_at, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks, domain_deposit, witness_fee, minority_loss),
+                Domains::deploy_builder(&p, settlement_at, Bytes::from_static(&ROOT_ANCHORS), escrow_wait, epoch_blocks),
                 "deploy the domain proofs"
             ),
             1 => crate::rpc::mined!(
