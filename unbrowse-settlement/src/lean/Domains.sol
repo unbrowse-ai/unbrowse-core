@@ -30,7 +30,16 @@ import {FixedDNSSEC} from "./dnssec/FixedDNSSEC.sol";
 ///              wallet of either's controller. One controller takes at most one seat (`LeanSettlement.controllerOf`: a
 ///              wallet and every agent key that signed for it). Wallets the chain can't link are separate parties, so
 ///              splitting a pledge across unlinked wallets keeps its weight and can win more seats, in proportion to it:
-///              an open economy-design item (external security review round 3, 2026-11-04).
+///              an open economy-design item (external security review round 3, 2026-11-04; Argus M20). Drawing seats
+///              with replacement would close it, but a wallet could then hold several seats, so five seats need not be
+///              five fetches: an owner decision, and the node's witness duty and tests assume distinct seats.
+///              The seed is one block's hash, so the proposer of that block can try block contents until the draw
+///              suits it; mixing several consecutive hashes would move that choice to the last block's proposer, not
+///              remove it. An accepted limit of a block-hash seed: only a block proposer can do it, and it still needs
+///              witnesses of its own with weight on the list to gain from it. Eligibility is read at the draw, and a
+///              wallet can only take itself out after it sees the seed, which never raises its party's seats
+///              (`testFuzz_http_droppingOutAfterTheSeedNeverGainsASeat`). The list draws read can be rebuilt by anyone
+///              from the wallets that can still be drawn (`rebuild`), so dead weight leaves the draws.
 ///           3. Each drawn witness fetches `https://<domain>/.well-known/unbrowse-escrow`, commits to the wallet it
 ///              found there (or none) within one epoch (`commit`), its stake still counting, posting an answer deposit
 ///              of `STAKE_BPS` of its pledge in UNB from its own UNB, which this contract holds, and reveals it in the
@@ -154,6 +163,7 @@ contract Domains is ReentrancyGuard {
         uint64 changed;
         uint64 until;
         bool on;
+        uint64 list;
     }
 
     /// @notice A run of the list's weight held by one wallet: from the previous ticket's `end` to its own. `before` is
@@ -174,7 +184,9 @@ contract Domains is ReentrancyGuard {
         bytes32 domain;
         address wallet;
         uint64 seedBlock;
+        uint32 from;
         uint32 tickets;
+        uint128 base;
         uint128 weight;
         bytes32 seed;
         address by;
@@ -232,8 +244,17 @@ contract Domains is ReentrancyGuard {
     ///         nobody can move another wallet in it, and a wallet that comes back, or pledges again up to its largest
     ///         pledge, takes the same tickets again rather than filling the list with dead ones.
     Ticket[] public tickets;
-    /// @notice The list's whole weight: every wallet's largest pledge, summed (the last ticket's `end`).
+    /// @notice Every ticket's weight, summed (the last ticket's `end`): the lists one after another.
     uint256 public weight;
+    /// @notice The first ticket of the list draws read: a request draws from tickets `from` on. `rebuild` starts a new
+    ///         list after the last ticket, with only the wallets that can still be drawn, and moves `from` to it when it
+    ///         is whole, so weight that can never be drawn leaves the draws (Argus M24). Old lists stay as they were,
+    ///         for the rounds asked under them.
+    uint256 public from;
+    /// @notice The first ticket of the list `rebuild` is making, zero for none, and the next ticket of the old list it
+    ///         copies.
+    uint256 public building;
+    uint256 public cursor;
     mapping(address => Witness) private _witnesses;
     /// @notice The answer deposits this contract holds for a witness, in UNB: its answers still at stake.
     mapping(address => uint256) public locked;
@@ -245,6 +266,8 @@ contract Domains is ReentrancyGuard {
     /// @notice `witness` is on the list with `pledge` of its own counted stake; its tickets cover `capacity`.
     event Enlisted(address indexed witness, uint256 pledge, uint256 capacity);
     event Unenlisted(address indexed witness);
+    /// @notice The list draws read now starts at ticket `from`, with `weight` of it.
+    event Rebuilt(uint256 from, uint256 weight);
     /// @notice A request (or, with `recheck`, a re-check) was made; its witnesses are drawn from `seedBlock`'s hash.
     event Requested(
         uint256 indexed id, bytes32 indexed domainHash, string domain, address indexed wallet, address by, uint64 seedBlock, bool recheck
@@ -513,7 +536,10 @@ contract Domains is ReentrancyGuard {
         (uint256 held, uint64 until) = _counted(msg.sender, routes);
         if (!_eligible(msg.sender) || held < pledge) revert NotEligible();
         Witness storage W = _witnesses[msg.sender];
-        uint256 cap = W.capacity;
+        // The newest list: the one being rebuilt, else the one draws read. A wallet new to it has no tickets there yet.
+        uint256 list = building == 0 ? from : building;
+        uint256 cap = W.list == list ? W.capacity : 0;
+        W.list = uint64(list);
         if (pledge > cap) {
             uint256 end = weight + (pledge - cap);
             tickets.push(Ticket(msg.sender, uint128(cap), uint128(end)));
@@ -549,6 +575,50 @@ contract Domains is ReentrancyGuard {
 
     function ticketCount() external view returns (uint256) {
         return tickets.length;
+    }
+
+    /// @notice Copies up to `n` tickets' wallets from the list draws read into a new list after the last ticket, and,
+    ///         once every one is copied, makes it the list draws read (Argus M24). Anyone may, any time; the caller pays
+    ///         for the copies. A wallet goes into the new list once, with one ticket for its pledge, if it is enlisted,
+    ///         hasn't left or been marked, and still has that much own stake on routes (`_onRoutes`); one enlisted that
+    ///         doesn't is taken off the list, so its node enlists it again once it can be drawn. So the weight of a
+    ///         wallet that left, lowered its pledge or took its stake off leaves the draws, rather than stay in the list
+    ///         for good and starve them. A wallet that enlists meanwhile goes into the new list itself. A request made
+    ///         meanwhile reads the old list, which is whole, and every round reads the list it was asked under, as it
+    ///         stood: no copy changes a pledge, and nothing in an old list moves.
+    function rebuild(uint256 n) external nonReentrant {
+        uint256 b = building;
+        if (b == 0) {
+            b = tickets.length;
+            if (b == from) revert ZeroAmount();
+            building = b;
+            cursor = from;
+        }
+        uint256 i = cursor;
+        uint256 stop = i + n < b ? i + n : b;
+        for (; i < stop; ++i) {
+            address w = tickets[i].wallet;
+            Witness storage W = _witnesses[w];
+            if (W.list == b) continue;
+            if (!W.on) continue;
+            uint256 pledge = W.pledge;
+            if (!_eligible(w) || _onRoutes(settlement, w) < pledge) {
+                W.on = false;
+                emit Unenlisted(w);
+                continue;
+            }
+            uint256 end = weight + pledge;
+            tickets.push(Ticket(w, 0, uint128(end)));
+            weight = end;
+            W.capacity = uint128(pledge);
+            W.list = uint64(b);
+        }
+        cursor = i;
+        if (i == b) {
+            from = b;
+            building = 0;
+            emit Rebuilt(b, weight - tickets[b - 1].end);
+        }
     }
 
     /// @notice `w`'s own stake that counts now (R6.27) on `routes`, which must be strictly ascending so none counts
@@ -596,9 +666,7 @@ contract Domains is ReentrancyGuard {
 
     /// @dev The ticket among the first `n` that holds point `x` of the list's weight, by its `end`, which only grows:
     ///      its wallet, and the point's place in that wallet's stake.
-    function _ticketAt(uint256 x, uint256 n) private view returns (address w, uint256 at) {
-        uint256 lo;
-        uint256 hi = n;
+    function _ticketAt(uint256 x, uint256 lo, uint256 hi) private view returns (address w, uint256 at) {
         while (lo < hi) {
             uint256 mid = (lo + hi) / 2;
             if (tickets[mid].end > x) hi = mid;
@@ -612,14 +680,6 @@ contract Domains is ReentrancyGuard {
     /// @dev Whether `w` holds, and has let this contract take, an answer deposit of `amount`.
     function _canPost(IERC20 unb, address w, uint256 amount) private view returns (bool) {
         return unb.balanceOf(w) >= amount && unb.allowance(w, address(this)) >= amount;
-    }
-
-    /// @dev Whether one wallet is an agent key of the other's (R1.3): such a pair is one party. Only a key that has signed
-    ///      for its payer, under a grant not revoked or expired, counts (`LeanSettlement.linked`): a grant needs nothing
-    ///      of the key, so a claimant granting keys to honest witnesses can't keep them out of its round (2026-11-04
-    ///      review, finding 7).
-    function _linked(address a, address b) private view returns (bool) {
-        return settlement.linked(a, b) || settlement.linked(b, a);
     }
 
     // ─────────────────────────────────────────────────────────────── requests (R4.15 steps 1 to 4)
@@ -685,8 +745,14 @@ contract Domains is ReentrancyGuard {
         r.wallet = wallet;
         r.by = msg.sender;
         r.seedBlock = uint64(block.number) + SEED_DELAY;
-        r.tickets = uint32(tickets.length);
-        r.weight = uint128(weight);
+        // The list draws read now, as it stands: up to the list being rebuilt, if one is.
+        uint256 lo = from;
+        uint256 hi = building == 0 ? tickets.length : building;
+        uint256 base = lo == 0 ? 0 : tickets[lo - 1].end;
+        r.from = uint32(lo);
+        r.tickets = uint32(hi);
+        r.base = uint128(base);
+        r.weight = uint128((hi == 0 ? 0 : tickets[hi - 1].end) - base);
         r.state = State.Waiting;
         r.recheck = again;
         r.link = link;
@@ -708,15 +774,15 @@ contract Domains is ReentrancyGuard {
 
     /// @notice Draws a round's witnesses from its seed block's hash (R4.15 step 2, spec §85 item 6). Anyone may, once
     ///         that block is mined. The seed is fixed by the request: whoever draws, and whenever, draws the same
-    ///         witnesses. Each probe picks a point of the list's weight as it stood at the request, so a wallet is drawn
+    ///         witnesses. Each probe picks a point of the weight of the list draws read at the request, as it stood then, so a wallet is drawn
     ///         with a chance in proportion to its pledge then. The point's wallet is drawn if it is still enlisted with
     ///         the pledge it had at the request (one that enlisted again since is passed over, so changing a pledge after
     ///         seeing the seed only takes a wallet out), its pledge reaches the point, none of the stake it enlisted with
     ///         has lapsed for want of a check (R6.27), it still has that much own stake on routes and not cooling off them
     ///         (`_onRoutes`), it hasn't left or been marked, it holds and has let this contract take its answer deposit, and
-    ///         it is not the requester, the wallet claimed, a live agent key of either that has signed for it
-    ///         (`LeanSettlement.linked`), or, for a re-check, one of the first witnesses or their requester; and its
-    ///         controller (`LeanSettlement.controllerOf`) is none of theirs and holds no seat already drawn. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
+    ///         its controller (`LeanSettlement.controllerOf`) is none of the requester's, the wallet claimed's or, for a
+    ///         re-check, the first witnesses' or their requester's, and holds no seat already drawn: so no agent key that
+    ///         ever signed for one of them sits either. Each call makes up to `MAX_PROBES` probes, going on from the last call's;
     ///         the round stays to be drawn until it has its witnesses, and too few found in `MAX_DRAW_PROBES` ends it
     ///         with its deposit returned. The first call reads the seed and the round keeps it, so later calls never
     ///         lose it; a seed block whose hash is gone by the first call ends it with the deposit burned, so drawing
@@ -734,24 +800,22 @@ contract Domains is ReentrancyGuard {
             seed = keccak256(abi.encode(seed, id));
             r.seed = seed;
         }
-        // A re-check draws none of the first witnesses, nor the wallet's first requester.
-        address[WITNESSES] memory first;
-        address firstBy;
-        if (r.recheck) (first, firstBy) = (_rounds[r.link].witnesses, _rounds[r.link].by);
         uint64 asked = r.seedBlock - SEED_DELAY;
         address[WITNESSES] memory ws = r.witnesses;
         uint256 n = r.found;
         // One controller holds one seat (`LeanSettlement.controllerOf`): the parties that may not sit are the controllers
         // of the requester, the wallet claimed and, on a re-check, the first requester and the first witnesses; and
-        // each seat drawn takes its controller's. Read once per call, compared in memory, so a probe costs one read more.
+        // each seat drawn takes its controller's. A wallet, every agent key that signed for it and every key of those
+        // has one controller, so this keeps out each of them and their keys. Read once per call, compared in memory.
         address[WITNESSES + 3] memory out;
         address[WITNESSES] memory seated;
         out[0] = _controller(r.by);
         out[1] = _controller(r.wallet);
         if (r.recheck) {
-            out[2] = _controller(firstBy);
+            Round storage f = _rounds[r.link];
+            out[2] = _controller(f.by);
             for (uint256 j; j < WITNESSES; ++j) {
-                out[3 + j] = _controller(first[j]);
+                out[3 + j] = _controller(f.witnesses[j]);
             }
         }
         for (uint256 j; j < n; ++j) {
@@ -760,12 +824,12 @@ contract Domains is ReentrancyGuard {
         uint256 i = r.probed;
         uint256 stop = i + MAX_PROBES < MAX_DRAW_PROBES ? i + MAX_PROBES : MAX_DRAW_PROBES;
         for (; i < stop && n < WITNESSES && r.weight != 0; ++i) {
-            (address w, uint256 at) = _ticketAt(uint256(keccak256(abi.encode(seed, i))) % r.weight, r.tickets);
+            (address w, uint256 at) =
+                _ticketAt(r.base + uint256(keccak256(abi.encode(seed, i))) % r.weight, r.from, r.tickets);
             Witness storage W = _witnesses[w];
             uint256 pledge = W.pledge;
             if (!W.on || W.changed > asked || at >= pledge || W.until <= epoch()) continue;
-            if (_drawn(ws, n, w) || _drawn(first, WITNESSES, w)) continue;
-            if (w == r.by || w == r.wallet || w == firstBy || _linked(w, r.by) || _linked(w, r.wallet)) continue;
+            if (_drawn(ws, n, w)) continue;
             if (!_eligible(w) || _onRoutes(settlement, w) < pledge || !_canPost(_unb(), w, answerDeposit(pledge))) continue;
             address c = _controller(w);
             if (_has(out, c) || _drawn(seated, n, c)) continue;
@@ -808,11 +872,13 @@ contract Domains is ReentrancyGuard {
         return w == address(0) ? address(0) : settlement.controllerOf(w);
     }
 
-    function _slot(Round storage r, address w) private view returns (uint256) {
-        for (uint256 i; i < WITNESSES; ++i) {
-            if (r.witnesses[i] == w) return i;
+    /// @dev The seats `w` holds in `r`, as a mask of `witnesses`, and the first of them, which carries its pledge.
+    function _seats(Round storage r, address w) private view returns (uint8 mask, uint256 k) {
+        for (uint256 i = WITNESSES; i != 0;) {
+            --i;
+            if (r.witnesses[i] == w) (mask, k) = (mask | uint8(1 << i), i);
         }
-        revert NotAWitness();
+        if (mask == 0) revert NotAWitness();
     }
 
     /// @notice What a witness commits to: the wallet it found at the well-known path (zero for none), hidden by its
@@ -828,8 +894,7 @@ contract Domains is ReentrancyGuard {
         Round storage r = _rounds[id];
         if (r.state != State.Drawn) revert NotDrawn();
         if (block.number >= r.commitEnd) revert Closed();
-        uint256 k = _slot(r, msg.sender);
-        uint8 bit = uint8(1 << k);
+        (uint8 bit, uint256 k) = _seats(r, msg.sender);
         if (r.committed & bit != 0) revert Answered();
         uint256 pledge = r.pledges[k];
         if (!_eligible(msg.sender) || ownCounted(msg.sender, routes) < pledge) revert NotEligible();
@@ -849,12 +914,13 @@ contract Domains is ReentrancyGuard {
         if (r.state != State.Drawn) revert NotDrawn();
         if (block.number < r.commitEnd && r.committed != _all()) revert TooEarly();
         if (block.number >= r.revealEnd) revert Closed();
-        uint256 k = _slot(r, msg.sender);
-        uint8 bit = uint8(1 << k);
+        (uint8 bit, uint256 k) = _seats(r, msg.sender);
         if (r.revealed & bit != 0) revert Answered();
         if (r.committed & bit == 0 || r.commits[k] != commitment(id, msg.sender, found, salt)) revert BadReveal();
         r.revealed |= bit;
-        r.commits[k] = bytes32(uint256(uint160(found)));
+        for (uint256 j; j < WITNESSES; ++j) {
+            if (bit & (1 << j) != 0) r.commits[j] = bytes32(uint256(uint160(found)));
+        }
         if (found == r.wallet) r.named |= bit;
         emit Revealed(id, msg.sender, found);
     }

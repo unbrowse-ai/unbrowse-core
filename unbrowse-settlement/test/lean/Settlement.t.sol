@@ -4265,6 +4265,69 @@ contract LeanSettlementTest is Test {
         }
     }
 
+    /// Argus M24: weight that can never be drawn leaves the draws. A pledger far heavier than the live list leaves it, so
+    /// its weight is dead and every draw runs out of probes; anyone may `rebuild` the list from the wallets that can
+    /// still be drawn, a few tickets a call, and requests from then on read the new list and are drawn. A request made
+    /// while the list is being rebuilt reads the old one, whole; a wallet that enlists meanwhile is in the new one.
+    function test_http_deadWeightLeavesTheDrawsWhenTheListIsRebuilt() public {
+        address[] memory whale = _enlistWith(1, 1_000_000 ether);
+        address[] memory honest = _enlistWith(6, 10 ether);
+        vm.prank(whale[0]);
+        dm.unenlist();
+        uint256 id = _request(DOMAIN, siteWallet, claimant);
+        _draw(id, keccak256("starved"));
+        (,,,, Domains.State st,,,,,,,,,) = dm.roundOf(id);
+        assertEq(uint256(st), uint256(Domains.State.Done), "starved: too few witnesses in every probe");
+        // Rebuilt in two calls; a request between them reads the old list, and a wallet enlisting between them goes
+        // into the new one.
+        uint256 old = dm.from();
+        dm.rebuild(3);
+        assertGt(dm.building(), 0, "under way");
+        uint256 mid = _request(DOMAIN_B, siteWallet, claimant);
+        address[] memory late = _enlistWith(1, 10 ether);
+        dm.rebuild(100);
+        assertEq(dm.building(), 0, "done");
+        assertGt(dm.from(), old, "draws read the new list");
+        uint256 last = dm.ticketCount();
+        uint256 base;
+        (,, base) = dm.tickets(dm.from() - 1);
+        assertEq(dm.weight() - base, 70 ether, "the dead pledge is gone: six honest and the late one");
+        assertEq(last - dm.from(), 7, "one ticket a wallet");
+        (,,,, bool on) = dm.witnessOf(late[0]);
+        assertTrue(on);
+        // The round asked mid-rebuild reads the old list, whale and all, and starves as before.
+        _draw(mid, keccak256("starved again"));
+        (,,,, st,,,,,,,,,) = dm.roundOf(mid);
+        assertEq(uint256(st), uint256(Domains.State.Done));
+        // A request now is drawn, from the live wallets.
+        vm.roll(vm.getBlockNumber() + 1);
+        uint256 again = _request(DOMAIN, siteWallet, claimant);
+        _draw(again, keccak256("starved"));
+        assertEq(uint256(_outcome(again)), uint256(Domains.State.Drawn), "drawn");
+        address[5] memory ws = _witnessesOf(again);
+        for (uint256 i; i < 5; ++i) {
+            assertTrue(ws[i] != whale[0]);
+            bool known = ws[i] == late[0];
+            for (uint256 j; j < honest.length; ++j) known = known || ws[i] == honest[j];
+            assertTrue(known, "a live wallet");
+        }
+    }
+
+    /// A rebuild takes a wallet that is still enlisted but can no longer be drawn (its stake taken off its routes) off
+    /// the list, so its node enlists it again once it can be drawn, rather than sit on the list with no ticket in it.
+    function test_http_aRebuildTakesOffAnEnlistedWalletThatCantBeDrawn() public {
+        address[] memory ws = _enlistWith(6, 10 ether);
+        RouteStakes st = s.stakes();
+        vm.prank(ws[0]);
+        st.unstakeFrom(ROUTE_W, 10 ether);
+        dm.rebuild(100);
+        (,,,, bool on) = dm.witnessOf(ws[0]);
+        assertFalse(on, "taken off");
+        (,,,, on) = dm.witnessOf(ws[1]);
+        assertTrue(on, "the others stay on");
+        assertEq(dm.ticketCount() - dm.from(), 5);
+    }
+
     /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
     /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
     function test_http_theClaimerCannotPickItsWitnesses() public {
