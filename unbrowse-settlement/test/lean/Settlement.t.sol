@@ -2442,12 +2442,16 @@ contract LeanSettlementTest is LeanStack {
     uint256 witnessesMade;
     /// What a witness pledges: UNB of its own it locked in Domains (R4.15 item 2).
     uint256 constant PLEDGE = 10 ether;
-    /// What each witness holds for its answer deposits, apart from its locked pledge.
+    /// UNB each witness also holds in its own wallet, with Domains approved to take it. Its answer deposits never
+    /// touch it: they come out of its lock, and what comes back of them is paid to the wallet. So a witness's wallet
+    /// reads WITNESS_UNB, plus what came back of its deposits.
     uint256 constant WITNESS_UNB = 10 * (PLEDGE * 1_000 / 10_000);
     /// Each witness's USDC once it was made, so a test reads the fees it was paid since.
     mapping(address => uint256) internal _usdcAt;
-    /// The UNB the witnesses made here have locked in Domains, in all: Domains holds it apart from answer deposits.
+    /// The UNB the witnesses made here have locked in Domains, in all, as they locked it.
     uint256 internal _lockedPledges;
+    /// Every witness made here, so a test can sum what they have locked now.
+    address[] internal _witnessList;
 
     /// The request deposit, in USDC (`domain.deposit`, OPEN: the tests' fixture).
     function _deposit_() internal pure returns (uint256) {
@@ -2470,13 +2474,14 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// `n` new witnesses, each pledging `pledge`: wallets that lock that much UNB of their own in Domains and, an epoch
-    /// later, enlist with all of it, so a request made before then never draws them. Each holds UNB for its answer
-    /// deposits apart from its pledge.
+    /// later, enlist with all of it, so a request made before then never draws them. Each also holds ten answer
+    /// deposits' worth of UNB in its wallet, which no deposit is taken from.
     function _enlistWith(uint256 n, uint256 pledge) internal returns (address[] memory ws) {
         ws = new address[](n);
         for (uint256 i; i < n; ++i) {
             address w = _named(string.concat("witness-", vm.toString(witnessesMade++)));
             ws[i] = w;
+            _witnessList.push(w);
             _payUnb(w, pledge + 10 * (pledge * 1_000 / 10_000));
             vm.prank(w);
             dm.lock(pledge);
@@ -2530,16 +2535,29 @@ contract LeanSettlementTest is LeanStack {
         (,,,,,,,, ws,,,,,) = dm.roundOf(id);
     }
 
+    /// What the witnesses made here have locked in Domains now (`pledgedOf`), in all: their pledges less the answer
+    /// deposits taken from them.
+    function _pledged() internal view returns (uint256 sum) {
+        for (uint256 i; i < _witnessList.length; ++i) {
+            sum += dm.pledgedOf(_witnessList[i]);
+        }
+    }
+
     /// Mines the round's seed window (`Domains.SEED_BLOCKS` blocks from its seed block) with hashes made from `hash`,
     /// and draws, calling `draw` until the round has its witnesses or ends.
     function _draw(uint256 id, bytes32 hash) internal {
+        _mine(id, hash);
+        _drawAll(id);
+    }
+
+    /// Mines the round's seed window with hashes made from `hash`: the first block `draw` may run in.
+    function _mine(uint256 id, bytes32 hash) internal {
         uint64 b = _seedBlock(id);
         uint64 n = dm.SEED_BLOCKS();
         vm.roll(b + n);
         for (uint64 i; i < n; ++i) {
             vm.setBlockhash(b + i, keccak256(abi.encode(hash, i)));
         }
-        _drawAll(id);
     }
 
     /// Calls `draw` until the round is drawn or ends: each call makes at most `MAX_PROBES` probes. Returns the calls.
@@ -2625,22 +2643,34 @@ contract LeanSettlementTest is LeanStack {
         assertFalse(checking);
         assertFalse(seasoned);
         // The four that answered are paid; the one that didn't commit is paid nothing, posted nothing and leaves the list.
+        // Each deposit came out of its witness's lock, never its wallet.
         for (uint256 i; i < 3; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _stake(), "named it: its deposit stays until seasoning");
+            assertEq(
+                unb.balanceOf(ws[i]), WITNESS_UNB,
+                "named it: its deposit stays until seasoning, and nothing is back"
+            );
             assertEq(dm.locked(ws[i]), _stake());
+            assertEq(dm.pledgedOf(ws[i]), PLEDGE - _stake(), "taken from its lock");
             assertEq(_feesOf(ws[i]), _fee(), "its fee, in USDC");
         }
-        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "found none, against three: the rest of its deposit back at once");
+        assertEq(
+            unb.balanceOf(ws[3]),
+            WITNESS_UNB + _stake() - _loss(),
+            "found none, against three: the rest of its deposit back at once, to its wallet"
+        );
+        assertEq(dm.pledgedOf(ws[3]), PLEDGE - _stake(), "what comes back goes to the wallet, not the lock");
         assertEq(_feesOf(ws[3]), _fee());
         assertEq(dm.locked(ws[3]), 0);
         assertEq(unb.balanceOf(ws[4]), WITNESS_UNB);
+        assertEq(dm.pledgedOf(ws[4]), PLEDGE, "it posted nothing");
         (,,, bool on) = dm.witnessOf(ws[4]);
         assertFalse(on, "drawn and never committed: off the list");
         assertEq(_feesOf(ws[4]), 0, "no answer, no fee");
         assertEq(dm.locked(ws[4]), 0);
+        assertEq(_pledged(), _lockedPledges - 4 * _stake(), "four deposits came out of the locks");
         assertEq(
             unb.balanceOf(address(dm)),
-            _lockedPledges + 3 * _stake(),
+            _pledged() + 3 * _stake(),
             "Domains holds the pledges and the deposits still at stake, and nothing else"
         );
         assertEq(usdc.balanceOf(address(dm)), 0);
@@ -2661,7 +2691,11 @@ contract LeanSettlementTest is LeanStack {
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Done));
         for (uint256 i; i < 5; ++i) {
             // The two that named it are on the losing side of three no-file answers (spec §87).
-            assertEq(unb.balanceOf(ws[i]), i < 2 ? WITNESS_UNB - _loss() : WITNESS_UNB, "every deposit returned, less a loss");
+            assertEq(
+                unb.balanceOf(ws[i]),
+                i < 2 ? WITNESS_UNB + _stake() - _loss() : WITNESS_UNB + _stake(),
+                "every deposit returned, less a loss"
+            );
             assertEq(_feesOf(ws[i]), _fee(), "and every answer paid");
             assertEq(dm.locked(ws[i]), 0);
         }
@@ -2701,16 +2735,27 @@ contract LeanSettlementTest is LeanStack {
         (w,,) = dm.siteOf(DOMAIN);
         assertEq(w, address(0), "the binding is gone");
         for (uint256 i; i < 5; ++i) {
-            assertEq(dm.pledgedOf(first[i]), before[i], "witnessing never touches the pledge");
-            assertEq(unb.balanceOf(first[i]), WITNESS_UNB - _stake(), "each first witness lost its answer deposit");
+            assertEq(
+                dm.pledgedOf(first[i]), before[i],
+                "the overturn takes the answer deposit, never the rest of the lock"
+            );
+            assertEq(before[i], PLEDGE - _stake(), "the deposit had come out of the lock");
+            assertEq(
+                unb.balanceOf(first[i]), WITNESS_UNB,
+                "each first witness lost its answer deposit: none of it back"
+            );
             assertEq(dm.locked(first[i]), 0);
         }
-        assertEq(unb.balanceOf(address(dm)), _lockedPledges, "only the pledges, never at risk");
+        assertEq(unb.balanceOf(address(dm)), _pledged(), "only what is still locked, never at risk");
         assertEq(usdc.balanceOf(address(dm)), 0);
         uint256 taken = 5 * _stake();
         assertEq(unb.balanceOf(challenger), _stake() + taken / 4, "the challenger's deposit back and a quarter");
         assertEq(usdc.balanceOf(challenger), 0, "its USDC paid the re-check's five fees");
-        assertEq(unb.balanceOf(second[0]), WITNESS_UNB - _loss(), "the re-check's one namer of the liar is the minority");
+        assertEq(
+            unb.balanceOf(second[0]),
+            WITNESS_UNB + _stake() - _loss(),
+            "the re-check's one namer of the liar is the minority"
+        );
         assertEq(
             supply - unb.totalSupply(),
             taken - taken / 4 + _loss(),
@@ -2740,7 +2785,7 @@ contract LeanSettlementTest is LeanStack {
         uint256 each = deposit / 5;
         for (uint256 i; i < 5; ++i) {
             // The fifth found no file against four that named the wallet: it loses its minority share (spec §87).
-            assertEq(unb.balanceOf(second[i]), i < 4 ? WITNESS_UNB : WITNESS_UNB - _loss());
+            assertEq(unb.balanceOf(second[i]), i < 4 ? WITNESS_UNB + _stake() : WITNESS_UNB + _stake() - _loss());
             assertEq(_feesOf(second[i]), _fee());
             assertEq(unb.balanceOf(first[i]) - had[i], each, "the rest to the first witnesses");
             assertEq(dm.locked(first[i]), _stake(), "still at stake until the binding seasons");
@@ -2900,44 +2945,43 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// External security review round 3, 2026-11-04 (witness draws can starve). Most of the list's weight is dead: a
-    /// large pledger has set its allowance to zero, so it can post no answer deposit. One call of `draw` finds too few
-    /// witnesses, and the round waits for the next call rather than end; within `MAX_DRAW_PROBES` it is drawn, and
-    /// never with the dead pledger.
+    /// large pledger has asked for all of its UNB back before the request, so it weighs nothing in the draw, though its
+    /// tickets stay on the list. (An allowance no longer matters: deposits come out of the lock.) One call of `draw`
+    /// finds too few witnesses, and the round waits for the next call rather than end; within `MAX_DRAW_PROBES` it is
+    /// drawn, and never with the dead pledger.
     function test_http_aDrawGoesOnPastDeadWeightUntilItHasItsWitnesses() public {
         address[] memory whale = _enlistWith(1, 2_000 ether);
         address[] memory honest = _enlistWith(6, 10 ether);
         vm.prank(whale[0]);
-        unb.approve(address(dm), 0);
+        dm.requestUnlock(2_000 ether);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
-        uint64 b = _seedBlock(id);
-        vm.roll(b + 1);
-        vm.setBlockhash(b, keccak256("dead weight"));
+        _mine(id, keccak256("dead weight"));
         uint256 calls = _drawAll(id);
         assertGt(calls, 1, "one call's probes weren't enough");
         address[5] memory drawn = _witnessesOf(id);
         assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "drawn, not given up");
         for (uint256 i; i < 5; ++i) {
-            assertTrue(drawn[i] != whale[0], "never the pledger that can't post");
+            assertTrue(drawn[i] != whale[0], "never the pledger that weighed nothing at the request");
             bool known;
             for (uint256 j; j < honest.length; ++j) known = known || drawn[i] == honest[j];
             assertTrue(known);
         }
     }
 
-    /// The seed is the hash of a block the request fixes, past the block holding it: the claimer can't choose it, can't
-    /// know it when it asks, and gets the same witnesses whoever draws and whenever. Nobody can re-roll by waiting.
+    /// The seed is the hashes of `SEED_BLOCKS` blocks the request fixes, past the block holding it: the claimer can't
+    /// choose them, can't know them when it asks, and gets the same witnesses whoever draws and whenever. Nobody can
+    /// re-roll by waiting.
     function test_http_theClaimerCannotPickItsWitnesses() public {
         _enlist(9);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
         uint64 b = _seedBlock(id);
         assertEq(b, block.number + dm.SEED_DELAY(), "the seed block is fixed by the request");
-        // Before its seed block is mined there is nothing to draw from.
-        vm.roll(b);
+        // Before the last block of its seed window is mined there is nothing to draw from.
+        vm.roll(b + dm.SEED_BLOCKS() - 1);
         vm.expectRevert(Domains.TooEarly.selector);
         dm.draw(id);
-        vm.setBlockhash(b, keccak256("the seed block"));
+        _mine(id, keccak256("the seed window"));
         uint256 snap = vm.snapshotState();
-        vm.roll(b + 1);
         vm.prank(claimant);
         dm.draw(id);
         address[5] memory early = _witnessesOf(id);
@@ -2962,8 +3006,8 @@ contract LeanSettlementTest is LeanStack {
         assertEq(s.burnBuffer() - buffer, _deposit_(), "burned");
     }
 
-    /// Wallets enlisted after a request are never drawn for it, and a witness that leaves the list after seeing the seed
-    /// only takes itself out: it can't move anyone else in.
+    /// Wallets enlisted after a request are never drawn for it: a draw weighs each wallet as it stood at the request
+    /// (`weightAt`), so nothing done after it, enlisting or leaving, moves anyone in or out.
     function test_http_witnessesEnlistedAfterTheRequestAreNeverDrawnForIt() public {
         _enlist(5);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
@@ -2978,7 +3022,6 @@ contract LeanSettlementTest is LeanStack {
     }
 
     function testFuzz_http_theDrawNeverPicksTheClaimerTheWalletOrTheirKeys(bytes32 seed) public {
-        vm.assume(seed != 0); // a zero hash is a seed block whose hash is gone: the round ends Expired, drawing nobody
         address[] memory ws = _enlist(8);
         // The claimer and the wallet are witnesses themselves, and one witness is an agent key of the wallet's, one
         // that has signed for it (a grant alone links nobody: `test_http_aClaimantCannotExcludeWitnessesByGrantingThemKeys`).
@@ -2986,10 +3029,7 @@ contract LeanSettlementTest is LeanStack {
         dm.unenlist();
         _actAsKeyOf(siteWallet, ws[1], 0);
         uint256 id = _request(DOMAIN, siteWallet, ws[2]);
-        uint64 b = _seedBlock(id);
-        vm.roll(b + 1);
-        vm.setBlockhash(b, seed);
-        _drawAll(id);
+        _draw(id, seed); // the seed window's hashes made from the fuzzed seed, none of them zero
         address[5] memory drawn = _witnessesOf(id);
         // Five eligible wallets are left of eight, and a round draws until it has found them: every seed draws, so the
         // check below always runs (external security review round 3, 2026-11-04: it used to return here for the seeds
@@ -3097,7 +3137,8 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// The answer deposit comes from the lock: a witness that holds no UNB of its own and approved nothing is still
-    /// drawn, and commits.
+    /// drawn, and commits. (This replaces "a witness without its answer deposit at hand isn't drawn": the deposit is
+    /// always at hand in the lock, so a wallet's balance and approval no longer decide a draw.)
     function test_http_aWitnessAnswersFromItsLockWithoutAnApproval() public {
         address[] memory ws = _enlist(5);
         for (uint256 i; i < 5; ++i) {
@@ -3108,10 +3149,16 @@ contract LeanSettlementTest is LeanStack {
         }
         uint256 id = _request(DOMAIN, siteWallet, claimant);
         _draw(id, keccak256("no deposit at hand"));
+        assertEq(uint256(_outcome(id)), uint256(Domains.State.Drawn), "all five drawn");
         address[5] memory drawn = _witnessesOf(id);
         for (uint256 i; i < 5; ++i) {
+            // The commitment is read first: a prank applies to the next call, which must be the commit.
+            bytes32 c = dm.commitment(id, drawn[i], siteWallet, bytes32("s"));
             vm.prank(drawn[i]);
-            dm.commit(id, dm.commitment(id, drawn[i], siteWallet, bytes32("s")));
+            dm.commit(id, c);
+            assertEq(dm.locked(drawn[i]), _stake(), "its deposit is held");
+            assertEq(dm.pledgedOf(drawn[i]), PLEDGE - _stake(), "taken from its lock");
+            assertEq(unb.balanceOf(drawn[i]), 0, "with nothing from its wallet");
         }
     }
 
@@ -3144,7 +3191,8 @@ contract LeanSettlementTest is LeanStack {
         assertEq(usdc.balanceOf(liar), usd(3 ether), "what was paid stays paid");
         for (uint256 i; i < 5; ++i) {
             assertEq(dm.locked(first[i]), 0);
-            assertEq(unb.balanceOf(first[i]), WITNESS_UNB - _stake(), "a late re-check still takes the deposits");
+            assertEq(dm.pledgedOf(first[i]), PLEDGE - _stake(), "the deposit had come out of the lock");
+            assertEq(unb.balanceOf(first[i]), WITNESS_UNB, "a late re-check still takes the deposits: none of it back");
         }
         _accrueOn(_id("after"), DOMAIN);
         assertEq(s.escrow(h), usd(3 ether), "later shares follow the new result: unbound, they accrue");
@@ -3168,7 +3216,11 @@ contract LeanSettlementTest is LeanStack {
         dm.release(id);
         for (uint256 i; i < 5; ++i) {
             assertEq(dm.locked(first[i]), 0);
-            assertEq(unb.balanceOf(first[i]), WITNESS_UNB, "every deposit back once it seasons");
+            assertEq(
+                unb.balanceOf(first[i]), WITNESS_UNB + _stake(),
+                "every deposit back once it seasons, to the wallet"
+            );
+            assertEq(dm.pledgedOf(first[i]), PLEDGE - _stake(), "not to the lock");
         }
         // Once seasoned, the file may have changed hands with the domain: a new request may bind another wallet.
         vm.prank(claimant);
@@ -3313,22 +3365,32 @@ contract LeanSettlementTest is LeanStack {
     }
 
     /// The draw reads the list as it stood at the request: a wallet that changes its pledge after it, having seen the
-    /// seed or not, is passed over for that request, so it can only take itself out; and a pledge counts only up to the
-    /// point of its tickets it reaches.
-    function test_http_aWitnessThatChangesItsPledgeAfterTheRequestIsNotDrawnForIt() public {
-        address[] memory ws = _enlist(6);
+    /// seed or not, is drawn as it stood then, with the weight it had then (`weightAt`), so nothing it does after moves
+    /// the draw, in or out; and a pledge counts only up to the point of its tickets it reaches.
+    function test_http_aWitnessThatChangesItsPledgeAfterTheRequestIsDrawnAsItStoodThen() public {
+        _enlist(6);
         uint256 id = _request(DOMAIN, siteWallet, claimant);
-        vm.roll(block.number + 1);
-        vm.prank(ws[0]);
+        uint256 asked = vm.getBlockNumber(); // read through the cheatcode: via-IR may reread `block.number` later
+        uint256 snap = vm.snapshotState();
+        _draw(id, keccak256("repledged"));
+        address[5] memory unchanged = _witnessesOf(id);
+        // One the seed seats halves its pledge after the request, before the draw.
+        address w = unchanged[0];
+        vm.revertToState(snap);
+        vm.roll(vm.getBlockNumber() + 1);
+        vm.prank(w);
         dm.enlist(PLEDGE / 2);
         _draw(id, keccak256("repledged"));
         address[5] memory drawn = _witnessesOf(id);
+        (uint128[5] memory pledges,,,) = dm.depositsOf(id);
         for (uint256 i; i < 5; ++i) {
-            assertTrue(drawn[i] != ws[0], "pledged again after the request");
-            assertTrue(drawn[i] != address(0));
+            assertEq(drawn[i], unchanged[i], "the same five, whatever it pledged after the request");
         }
+        assertEq(pledges[0], PLEDGE, "seated with its weight at the request");
+        assertEq(dm.weightAt(w, asked), PLEDGE, "its weight at the request");
+        assertEq(dm.weightAt(w, vm.getBlockNumber()), PLEDGE / 2, "a request from now weighs the lower pledge");
         // Lowering reuses its ticket: the half it no longer pledges is never drawn, and adds no weight.
-        (uint256 pledge, uint256 capacity,,) = dm.witnessOf(ws[0]);
+        (uint256 pledge, uint256 capacity,,) = dm.witnessOf(w);
         assertEq(pledge, PLEDGE / 2);
         assertEq(capacity, PLEDGE);
         assertEq(dm.weight(), 6 * PLEDGE);
@@ -3386,15 +3448,22 @@ contract LeanSettlementTest is LeanStack {
         _answer(id, found, 31);
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, siteWallet, "three reveals bind");
-        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its minority share");
+        assertEq(
+            unb.balanceOf(ws[3]), WITNESS_UNB + _stake() - _loss(),
+            "named another wallet: loses its minority share"
+        );
         assertEq(dm.locked(ws[3]), 0, "and has the rest back now");
-        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss(), "found no file: on the other side too, it loses as much");
+        assertEq(
+            unb.balanceOf(ws[4]),
+            WITNESS_UNB + _stake() - _loss(),
+            "found no file: on the other side too, it loses as much"
+        );
         assertEq(supply - unb.totalSupply(), 2 * _loss(), "the losses are burned");
         assertEq(_feesOf(ws[3]), _fee(), "it revealed, so it is paid");
         for (uint256 i; i < 3; ++i) {
             assertEq(dm.locked(ws[i]), _stake(), "the settled answer's deposits stay held until seasoning");
         }
-        assertEq(unb.balanceOf(address(dm)), _lockedPledges + 3 * _stake());
+        assertEq(unb.balanceOf(address(dm)), _pledged() + 3 * _stake());
     }
 
     /// The settled answer is whatever wallet three reveals name, not the wallet asked for: a request whose majority
@@ -3412,12 +3481,12 @@ contract LeanSettlementTest is LeanStack {
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, address(0), "the wallet asked for isn't bound");
         for (uint256 i; i < 3; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB, "named the settled answer: all back");
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake(), "named the settled answer: all back");
         }
-        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss());
-        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss());
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB + _stake() - _loss());
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB + _stake() - _loss());
         assertEq(supply - unb.totalSupply(), 2 * _loss());
-        assertEq(unb.balanceOf(address(dm)), _lockedPledges);
+        assertEq(unb.balanceOf(address(dm)), _pledged(), "no deposit is held");
     }
 
     /// With no wallet named by three reveals but three against the wallet asked for, the request fails: the two that
@@ -3433,10 +3502,10 @@ contract LeanSettlementTest is LeanStack {
         uint256 supply = unb.totalSupply();
         _answer(id, found, 31);
         for (uint256 i; i < 2; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "named the wallet three answered against");
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake() - _loss(), "named the wallet three answered against");
         }
         for (uint256 i = 2; i < 5; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake());
         }
         assertEq(supply - unb.totalSupply(), 2 * _loss());
     }
@@ -3453,7 +3522,7 @@ contract LeanSettlementTest is LeanStack {
         uint256 supply = unb.totalSupply();
         _answer(id, found, 15);
         for (uint256 i; i < 4; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake(), "all of its deposit back");
         }
         assertEq(supply, unb.totalSupply(), "nothing burns");
     }
@@ -3484,11 +3553,11 @@ contract LeanSettlementTest is LeanStack {
         dm.settle(rc);
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, siteWallet, "the binding stands");
-        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB - _loss(), "named another wallet: loses its share");
-        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB - _loss(), "committed and didn't reveal: loses as much");
+        assertEq(unb.balanceOf(ws[3]), WITNESS_UNB + _stake() - _loss(), "named another wallet: loses its share");
+        assertEq(unb.balanceOf(ws[4]), WITNESS_UNB + _stake() - _loss(), "committed and didn't reveal: loses as much");
         assertEq(_feesOf(ws[4]), 0, "and isn't paid");
         for (uint256 i; i < 3; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake());
         }
         assertEq(supply - unb.totalSupply(), 2 * _loss() + (_stake() - _stake() / 5 * 5), "the two losses burn");
     }
@@ -3508,7 +3577,11 @@ contract LeanSettlementTest is LeanStack {
         (address w,,) = dm.siteOf(DOMAIN);
         assertEq(w, siteWallet, "three named it: it stands");
         for (uint256 i = 3; i < 5; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "no file, against the settled side: loses its share");
+            assertEq(
+                unb.balanceOf(ws[i]),
+                WITNESS_UNB + _stake() - _loss(),
+                "no file, against the settled side: loses its share"
+            );
         }
         vm.revertToState(snap);
         rc = _recheck(DOMAIN);
@@ -3518,10 +3591,13 @@ contract LeanSettlementTest is LeanStack {
         (w,,) = dm.siteOf(DOMAIN);
         assertEq(w, address(0), "three found no file: overturned");
         for (uint256 i; i < 2; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB - _loss(), "named the overturned wallet: loses its share");
+            assertEq(
+                unb.balanceOf(ws[i]), WITNESS_UNB + _stake() - _loss(),
+                "named the overturned wallet: loses its share"
+            );
         }
         for (uint256 i = 2; i < 5; ++i) {
-            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB);
+            assertEq(unb.balanceOf(ws[i]), WITNESS_UNB + _stake());
         }
     }
 
