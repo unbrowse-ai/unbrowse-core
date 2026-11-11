@@ -353,7 +353,7 @@ pub fn types() -> Map<String, Value> {
         ("AgentSpend", all(json!({ "index": int(), "spent": num(), "cap": num() }))),
         (
             "VaultLogin",
-            all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes() })),
+            all(json!({ "site": s(), "account": s(), "kind": one_of(&["derived", "stored"]), "counter": int(), "created": int(), "code": yes(), "derivation": int() })),
         ),
         ("VaultImport", all(json!({ "added": int(), "codes": int(), "known": int(), "skipped": list(all(json!({ "why": s(), "count": int() }))) }))),
         ("BrowserFound", all(json!({ "name": s(), "path": s(), "downloaded": yes() }))),

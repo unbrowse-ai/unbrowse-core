@@ -787,7 +787,8 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
     }
 }
 
-/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`): signed
+/// Other nodes' signed listings for the site a query names, each kept only once it checks (`listing::verify`), the
+/// lookup's bound counted over those that check (`listing::checked_found`): signed
 /// by its contributor identity's key and under a posted root; and, once a claim has credited the body's entry, the
 /// entry is live, that contributor's, and for that site. Unsigned listings, from nodes that predate signing, are dropped. `checked` says whether
 /// enough distinct identities answered to catch one leaving listings out.
@@ -798,14 +799,11 @@ pub async fn find_signed(node: &Node, query: &str) -> Option<(Vec<listing::Verif
     let me = chain::owner_address(node.keys.as_ref()).ok();
     // The wallet this node lists under (`listing::lister`): its own, since a granted key signs no listing (issue #184).
     let wallet = listing::lister_wallet(&node.chain, node.keys.as_ref()).await.ok();
+    let domain = chain::domain(&node.chain.deployed().ok()?);
+    // Limits count only listings that check (`listing::checked_found`): junk sent ahead never crowds out a true one.
+    let verified = listing::checked_found(found.listings, &site, &domain, |p| async move { listing::verify(&node.chain, &p).await }).await;
     let mut out = Vec::new();
-    for l in found.listings {
-        let Some(p) = l.signed.and_then(|v| serde_json::from_value::<listing::Proven>(v).ok()) else { continue };
-        // The listing must be for the entry and site the answer files it under.
-        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site.as_str()) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
-            continue;
-        }
-        let Ok(v) = listing::verify(&node.chain, &p).await else { continue };
+    for v in verified {
         if Some(v.contributor) != me && Some(v.contributor) != wallet {
             node.share.saw(&v.proven);
             out.push(v);

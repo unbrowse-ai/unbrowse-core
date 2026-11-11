@@ -82,10 +82,13 @@ messages that carry it to the browser are not.
 
 Some owner commands run only once the owner says yes on this machine, whoever sent them (`commands::asks_the_owner`):
 `wallet_phrase`, `vault_reveal`, `wallet_export`, `wallet_restore`, `wallet_import`, `agent_set_cap`, `agent_create`
-(a new key with any cap), `save_settings` when it raises the most one paid call costs (`max_fetch_usdc`) or the check
-budget (`check_budget_usdc`), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
+(a new key with any cap), `save_settings` when it loosens anything `store::SPENDING` or `commands::raised_limits`
+names (the spending and gas limits, the deposit floor, the chain and the second RPC, listing per day, the witness and
+bounty switches, sharing more, serving kept routes, passkeys, bearer tokens, the canary channel), `link_wallet`, `wallet_send` (USDC sent from the node's address), a wallet the sign-in page answers with (`link_start`), the first
 withdrawal to a linked wallet the node didn't seal (below), and, from a shell with the key in an OS keystore,
-`unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. Setting the first owner passphrase
+`unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. A shell's command that writes
+settings is asked the same question the window's `save_settings` would ask, whichever command writes them: the rule is
+at the write (`store::ask_before_shell_writes`), not in a list of commands. Setting the first owner passphrase
 takes the owner's yes too (below).
 
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a

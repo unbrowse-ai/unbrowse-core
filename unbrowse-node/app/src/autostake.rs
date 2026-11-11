@@ -173,6 +173,26 @@ pub fn cuts_now(off: Vec<(String, f64)>, target: &BTreeMap<String, f64>, cooling
     off.into_iter().filter(|(r, _)| !target.contains_key(r) || cooling(r) <= 0.0).collect()
 }
 
+/// What the owner's budget has left over the stake the book holds, by use and by pick.
+pub fn room(book: &Book, budget: f64) -> f64 {
+    (budget - book.stakes.values().sum::<f64>() - book.picks.values().map(|p| p.amount).sum::<f64>()).max(0.0)
+}
+
+/// The stake by use that goes on: each of `on` in turn, whole UNB, at most the free bond and the budget's `room` left
+/// after those before it. Planned before any is sent, so one that fails leaves less staked, never more.
+pub fn to_put_on(on: Vec<(String, f64)>, mut free: f64, mut room: f64) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    for (r, amount) in on {
+        let amount = amount.min(free).min(room).floor();
+        if amount > 0.0 {
+            free -= amount;
+            room -= amount;
+            out.push((r, amount));
+        }
+    }
+    out
+}
+
 /// Frecency weight for a paid passed use `age` epochs ago (0 = current epoch): recent calls carry higher weight so
 /// stake naturally follows the routes this node's agents use most frequently and recently (spec §91).
 pub fn frecency_weight(age: u64) -> u64 {
@@ -313,16 +333,12 @@ async fn rebalance(node: &Node, book: &mut Book, me: Address, now: u64, budget: 
         };
         activity(&format!("Verifying by use: route {r} is used less"), &note, result);
     }
-    // Stake goes on only from free bond: the wallet's own UNB out of the bond.
-    let mut free = chain::free_bond(&node.chain, keys).await.unwrap_or(0.0);
-    for (r, amount) in on {
-        let amount = amount.min(free).floor();
-        if amount <= 0.0 {
-            continue;
-        }
+    // Stake goes on only from free bond, the wallet's own UNB out of the bond, and only within what the budget has left
+    // once the stake the book holds now is counted: a cut that waits (`cuts_now`, or one too small to make) still holds.
+    let free = chain::free_bond(&node.chain, keys).await.unwrap_or(0.0);
+    for (r, amount) in to_put_on(on, free, room(book, budget)) {
         let (note, result) = match chain::stake_for(&node.chain, keys, &r, amount, Some(BY_USE.into())).await {
             Ok(tx) => {
-                free -= amount;
                 book.count(&r, BY_USE, amount, &tx);
                 // Kept before the record goes: a node that stops here finds the stake in one or the other.
                 if save(book).is_ok() {
@@ -622,6 +638,34 @@ mod tests {
         assert!(load().is_ok_and(|b| b.stakes.is_empty()), "no book yet is an empty one");
         std::fs::write(path(), b"{ not json").unwrap();
         assert!(load().is_err());
+    }
+
+    /// The pass never stakes past the owner's budget: a cut that waits (stake cooling, or a trim too small to make)
+    /// still holds its stake, and a pick holds its own, so what goes on elsewhere is held to what the budget has left.
+    #[test]
+    fn stake_by_use_never_passes_the_budget_while_a_cut_waits() {
+        let budget = 100.0;
+        let total = |b: &Book, on: &[(String, f64)]| b.stakes.values().sum::<f64>() + b.picks.values().map(|p| p.amount).sum::<f64>() + on.iter().map(|(_, a)| a).sum::<f64>();
+        // All on one route; then a second is used as much, while the first is still cooling an earlier trim.
+        let mut book = Book::default();
+        book.stakes.insert("a".into(), 100.0);
+        let want = targets(&BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 1)]), book.for_use(budget));
+        let (off, on) = moves(&book.stakes, &want);
+        assert!(cuts_now(off, &want, |_| 5.0).is_empty(), "the trim waits");
+        let put = to_put_on(on, 1_000.0, room(&book, budget));
+        assert!(total(&book, &put) <= budget, "{put:?}");
+        // A trim too small to make: the route keeps 100 and another wants 9.
+        let want = targets(&BTreeMap::from([("a".to_string(), 91), ("b".to_string(), 9)]), book.for_use(budget));
+        let (off, on) = moves(&book.stakes, &want);
+        assert!(off.is_empty(), "under a tenth, left");
+        assert!(total(&book, &to_put_on(on, 1_000.0, room(&book, budget))) <= budget);
+        // A pick the agent made holds its stake; stake by use fits around it, and the free bond still bounds it.
+        let mut book = Book::default();
+        book.stakes.insert("a".into(), 50.0);
+        book.picks.insert("p".into(), Pick { entry: "0xe".into(), amount: 40.0 });
+        let put = to_put_on(vec![("b".into(), 30.0), ("c".into(), 30.0)], 1_000.0, room(&book, budget));
+        assert_eq!(put, vec![("b".to_string(), 10.0)]);
+        assert_eq!(to_put_on(vec![("b".into(), 30.0)], 4.5, 100.0), vec![("b".to_string(), 4.0)], "whole UNB of the free bond");
     }
 
     /// The book and a stake's record are two files, so the same stake can reach the book twice: it counts once.

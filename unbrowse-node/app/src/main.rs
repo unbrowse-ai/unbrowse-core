@@ -616,7 +616,7 @@ fn vault_remove(node: St, site: String, account: String) -> Result<(), String> {
 }
 
 fn vault_reveal(node: St, site: String, account: String) -> Result<String, String> {
-    vault::reveal(&node_vault(node)?, node.key()?, &site, &account)
+    vault::reveal(&node_vault(node)?, node.key()?, &site, &account).map(|p| p.to_string())
 }
 
 fn vault_rotate(site: String, account: String) -> Result<vault::Login, String> {
@@ -868,28 +868,12 @@ fn shell_owner_yes(keys: &dyn KeyStore, key_in_file: bool, question: &str) -> Re
     owner_dialog::ask_blocking(keys, question)
 }
 
-/// The owner command a shell's write is, with its arguments, for every shell write that changes what the owner's
-/// window would ask about (`commands::asks_the_owner`): a setting through `save_settings` with the settings it would
-/// leave, the rest by their own command. `None` for anything else. One table, so a shell write can't miss its question.
+/// The owner command a shell's write is, with its arguments, for every shell write other than a setting that changes
+/// what the owner's window would ask about (`commands::asks_the_owner`). `None` for anything else. A setting is asked
+/// about where it is written, whatever command writes it (`store::ask_before_shell_writes`), so it needs no row here.
 fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
     use serde_json::json;
-    let settings = |change: &dyn Fn(&mut store::Settings)| {
-        let mut s = store::load_settings();
-        change(&mut s);
-        Some(("save_settings", json!({ "settings": s })))
-    };
-    let budget = |unb: &str| unb.trim().parse::<f64>().ok();
     match argv {
-        ["auto-stake", "on"] => Some(("earn_from_use", json!({ "on": true, "budget_unb": null }))),
-        ["auto-stake", "on", unb] => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
-        ["auto-stake", unb] if !matches!(*unb, "off" | "0") => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
-        ["share", mode] => build_config::share_mode(Some(mode)).and_then(|m| settings(&|s| s.share_routes = m)),
-        ["update", "channel", which] if *which == "auto" || update::Channel::parse(which).is_some() => {
-            settings(&|s| s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string()))
-        }
-        ["network", "kept", "on"] => settings(&|s| s.serve_kept = true),
-        ["agent", "bearer", "on"] => settings(&|s| s.accept_bearer = true),
-        ["passkey", "on"] => settings(&|s| s.passkeys = true),
         ["passkey", "remove", id] => Some(("passkey_remove", json!({ "id": id }))),
         ["session", "import", host] => Some(("import_session", json!({ "host": host }))),
         ["session", "import", host, "--from", file] => Some(("import_session", json!({ "host": host, "from": if *file == "-" { "what was typed in" } else { file } }))),
@@ -899,11 +883,22 @@ fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
         ["checkout", "done", site] => Some(("checkout_release", json!({ "site": site, "how": "finished" }))),
         ["checkout", "dismiss", "all"] => Some(("checkout_release", json!({ "site": "*", "how": "dismissed" }))),
         ["checkout", "dismiss", site] => Some(("checkout_release", json!({ "site": site, "how": "dismissed" }))),
-        // The money settings and the chain are asked about as the window's `save_settings` asks.
-        ["max-fetch", usdc] => usdc.trim().parse::<f64>().ok().and_then(|m| settings(&|s| s.max_fetch_usdc = m)),
-        ["chain", name] if chain::names().contains(name) => settings(&|s| s.chain = (*name).into()),
         _ => None,
     }
+}
+
+/// What the owner is asked before a shell's command writes `to` as the settings: the window's `save_settings` question
+/// for the same change (`commands::asks_the_owner`), `None` when it loosens nothing.
+fn shell_settings_question(to: &store::Settings) -> Option<String> {
+    commands::asks_the_owner("save_settings", &serde_json::json!({ "settings": serde_json::to_value(to).ok()? }))
+}
+
+/// The owner's yes for a settings write from a shell (`store::ask_before_shell_writes`), asked as the window's
+/// `save_settings` asks it (`shell_owner_yes`): nothing loosened, nothing asked.
+fn shell_settings_yes(to: &store::Settings) -> Result<(), String> {
+    let Some(question) = shell_settings_question(to) else { return Ok(()) };
+    let keys = root_store()?;
+    shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
 /// The owner's yes for a shell's write (`shell_write`), asked as the window's command asks it (`shell_owner_yes`):
@@ -4126,6 +4121,11 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
+    // Any word makes this a shell's command, never the node: each settings write it makes that the window's
+    // `save_settings` would ask about is asked about the same way, whichever command makes it.
+    if args.len() > 1 {
+        store::ask_before_shell_writes(shell_settings_yes);
+    }
     if args.get(1).map(String::as_str) == Some("agent") && args.get(2).map(String::as_str) == Some("new") {
         std::process::exit(agent_new(&args[3..]));
     }
@@ -4490,34 +4490,21 @@ mod tests {
         }
     }
 
-    /// Every shell write that changes what the owner's window asks about maps to that command, and the owner is asked
-    /// the same question: turning stake by use on, sharing more, a canary channel, a session from a file, deleting or
-    /// moving a login, a card or a passkey, passkeys and kept routes on, a higher per-fetch maximum. The ones that only
-    /// take away (off, lower) ask nothing, and a read asks nothing.
+    /// Every shell write other than a setting that changes what the owner's window asks about maps to that command,
+    /// and the owner is asked the same question: a session from a file, deleting or moving a login, a card or a
+    /// passkey, ending a checkout hold. A read asks nothing. (Settings are asked about where they are written:
+    /// `a_shell_command_that_loosens_a_setting_asks_first_whichever_command_it_is`.)
     #[test]
     fn every_cli_write_asks_what_its_owner_command_asks() {
         let _home = store::scratch_home("cli-asks");
-        let mut s = store::load_settings();
-        s.share_routes = store::ShareMode::Off;
-        s.passkeys = false;
-        store::save_settings(&s).unwrap();
         let asks = |argv: &[&str]| shell_write(argv).and_then(|(cmd, a)| commands::asks_the_owner(cmd, &a));
         for argv in [
-            &["auto-stake", "on", "500"][..],
-            &["auto-stake", "500"],
-            &["auto-stake", "on"],
-            &["share", "used"],
-            &["share", "all"],
-            &["update", "channel", "canary"],
-            &["network", "kept", "on"],
-            &["passkey", "on"],
-            &["passkey", "remove", "pk1"],
+            &["passkey", "remove", "pk1"][..],
             &["session", "import", "shop.example"],
             &["session", "import", "shop.example", "--from", "cookies.txt"],
             &["vault", "remove", "shop.example", "me@x.example"],
             &["vault", "rotate", "shop.example", "me@x.example"],
             &["vault", "card", "remove", "visa"],
-            &["max-fetch", "1000"],
             &["checkout", "done", "shop.example"],
             &["checkout", "dismiss", "shop.example"],
             &["checkout", "dismiss", "all"],
@@ -4525,11 +4512,55 @@ mod tests {
             assert!(asks(argv).is_some(), "{argv:?} asks the owner");
         }
         assert!(asks(&["session", "import", "shop.example", "--from", "cookies.txt"]).is_some_and(|q| q.contains("may not be you")));
-        for argv in [&["auto-stake", "off"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"], &["checkout", "list"]] {
-            assert!(asks(argv).is_none(), "{argv:?} takes away or reads, and asks nothing");
+        for argv in [&["vault", "list"][..], &["share"], &["update"], &["checkout", "list"]] {
+            assert!(asks(argv).is_none(), "{argv:?} reads, and asks nothing");
         }
-        // The chain is a setting, asked about as the window's own `save_settings` asks it.
-        assert_eq!(shell_write(&["chain", chain::names()[0]]).map(|(cmd, _)| cmd), Some("save_settings"));
+    }
+
+    /// A shell's command that loosens a setting the window's `save_settings` asks about waits on the owner's yes,
+    /// whichever command it is: the rule is at the write (`store::ask_before_shell_writes`), so the network and stake
+    /// switches, the per-day listing count and the witness switch ask as surely as the money settings. On the owner's
+    /// no nothing is written; one that only takes away asks nothing; on a yes it is written.
+    #[test]
+    fn a_shell_command_that_loosens_a_setting_asks_first_whichever_command_it_is() {
+        let _home = store::scratch_home("cli-settings-ask");
+        let mut s = store::load_settings();
+        s.share_routes = store::ShareMode::Off;
+        s.passkeys = false;
+        s.chain = chain::names()[0].into();
+        store::save_settings(&s).unwrap();
+        // As `main` sets it for a shell's command, here asking in the dialog whatever keeps the key.
+        store::ask_before_shell_writes_in_test(Some(|to| shell_settings_question(to).map_or(Ok(()), |q| owner_dialog::ask_present(&q))));
+        owner_dialog::answer_in_test(Some(false));
+        let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let before = serde_json::to_value(store::load_settings()).unwrap();
+        let other_chain = chain::names().into_iter().find(|n| *n != chain::names()[0]).unwrap();
+        let refused = [
+            ("share per-day 50", share_cli(&args(&["per-day", "50"]))),
+            ("share all", share_cli(&args(&["all"]))),
+            ("max-fetch 1000", max_fetch_cli(&args(&["1000"]))),
+            ("agent bearer on", agent_bearer_cli(&args(&["on"]))),
+            ("network kept on", network_cli(&args(&["kept", "on"]))),
+            ("domain witness on", witness::cli(&args(&["witness", "on"]))),
+            ("passkey on", passkey_cli(&args(&["on"]))),
+            ("update channel canary", update_cli(&args(&["channel", "canary"]))),
+            ("auto-stake 500", auto_stake_cli(&args(&["500"]))),
+            ("chain <another>", chain_cli(&args(&[other_chain]))),
+        ];
+        for (cmd, code) in refused {
+            assert_ne!(code, 0, "{cmd} went ahead on the owner's no");
+        }
+        assert_eq!(serde_json::to_value(store::load_settings()).unwrap(), before, "nothing was written");
+        assert_eq!(owner_dialog::asked_in_test().len(), refused.len(), "each asked once");
+        // Taking away asks nothing.
+        assert_eq!(share_cli(&args(&["off"])), 0);
+        assert_eq!(max_fetch_cli(&args(&["0"])), 0);
+        assert_eq!(owner_dialog::asked_in_test().len(), refused.len());
+        owner_dialog::answer_in_test(Some(true));
+        assert_eq!(share_cli(&args(&["per-day", "50"])), 0);
+        assert_eq!(store::load_settings().list_per_day, Some(50), "written on the owner's yes");
+        store::ask_before_shell_writes_in_test(None);
+        owner_dialog::answer_in_test(None);
     }
 
     /// A live route's record is what its entry names, so deleting it would strand the entry on the chain. It delists first.

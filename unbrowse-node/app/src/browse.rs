@@ -1624,7 +1624,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     // check the field, a reply that times out) leaves the page holding it, and the hold must already be there.
     let held = document_of(&site, &tab).unwrap_or_else(|| place_of(&page));
     let sent = held_then_typed(&site, &tab, &password, &r.name(), &held, &page, || {
-        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password, "as": r.name(), "site": on, "field": field, "tab": tab }))
+        send(&site, serde_json::json!({ "id": format!("vault-{}", store::now()), "action": "fill", "selector": target, "value": password.as_str(), "as": r.name(), "site": on, "field": field, "tab": tab }))
             .and_then(|said| checked_field(&said))
     });
     store::log_activity(&Activity {

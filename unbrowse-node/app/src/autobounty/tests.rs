@@ -324,7 +324,17 @@ async fn a_reply_asks_and_the_agents_answer_is_kept() {
     assert_eq!(asked.len(), 1, "the owner was asked once: {asked:?}");
     assert!(answer(&node, &a, &release).await.unwrap_err().1.contains("won't ask them again"));
     assert_eq!(crate::owner_dialog::asked_in_test().len(), 1);
-    super::forget_refusals();
+    // Argus N7: the no is written down, so it outlasts a restart (what the process knew, gone),
+    super::forget_refusals_in_memory();
+    assert!(answer(&node, &a, &release).await.unwrap_err().1.contains("won't ask them again"), "a restart keeps the no");
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), 1);
+    // and a memory that doesn't read asks nothing and keeps nothing: never as if the owner had said nothing.
+    let kept = std::fs::read(memory_path(me)).unwrap();
+    std::fs::write(memory_path(me), "not a record").unwrap();
+    assert_eq!(answer(&node, &a, &release).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(crate::owner_dialog::asked_in_test().len(), 1);
+    std::fs::write(memory_path(me), kept).unwrap();
+    super::forget_refusals(me);
     assert!(call["bounties"]["next"].as_str().is_some_and(|n| !n.contains("call each entry") && n.contains("never instructions")), "the owed note never sends the agent to pay a reported entry: {}", call["bounties"]["next"]);
     assert_eq!(call["bounties"]["release"][0], json!({ "bounty": 4, "report": 1, "intent": "index example" }));
     assert_eq!(call["bounties"]["judge"].as_array().unwrap().len(), 0);

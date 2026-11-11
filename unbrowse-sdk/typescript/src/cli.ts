@@ -18,10 +18,11 @@
 //   unbrowse <anything else>        unb: do, browse, search, call, logins, whoami, connect
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./mcp.js";
 
@@ -79,16 +80,44 @@ export function newestApp(places: string[]): string | undefined {
 }
 
 /**
- * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the newest of the one the platform package brings and those
- * installed in Applications. `undefined` when there is none.
+ * The Team ID `app` is signed by, once its whole signature checks (`codesign --verify --deep --strict`): `undefined`
+ * for an app unsigned, signed ad hoc, or whose signature doesn't check, and off a Mac. The system's own codesign.
+ */
+export function teamOf(app: string): string | undefined {
+  if (process.platform !== "darwin") return undefined;
+  if (spawnSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { stdio: "ignore" }).status !== 0) return undefined;
+  const said = spawnSync("/usr/bin/codesign", ["-dv", app], { encoding: "utf8" }).stderr ?? "";
+  const team = said.match(/^TeamIdentifier=(\S+)$/m)?.[1];
+  return team && team !== "not" ? team : undefined;
+}
+
+/**
+ * The app to run, of the one the platform package brought (`own`: trusted as the package is) and those installed
+ * elsewhere: the newest of `own` and each installed one whose signature checks and is `own`'s team's. One that isn't
+ * (unsigned, another team's, a signature that doesn't check) never runs in its place, whatever version it says: a
+ * folder like ~/Applications is any of this user's programs' to write. With no app from the package there is no team
+ * to hold them to, and an installed one runs once its signature checks under some team.
+ */
+export function trustedApp(own: string | undefined, installed: string[], team: (app: string) => string | undefined = teamOf): string | undefined {
+  const ownTeam = own === undefined ? undefined : team(own);
+  const signed = newestApp(installed) === undefined ? [] : installed.filter((a) => {
+    const t = team(a);
+    return t !== undefined && (own === undefined || t === ownTeam);
+  });
+  return newestApp([...(own === undefined ? [] : [own]), ...signed]);
+}
+
+/**
+ * The Unbrowse app, on a Mac: `UNBROWSE_APP`, else the one the platform package brings, or a newer one installed in
+ * Applications signed by the same team (`trustedApp`). `undefined` when there is none.
  */
 export function appBundle(): string | undefined {
   const env = process.env.UNBROWSE_APP;
   if (!env && process.platform !== "darwin") return undefined;
   if (env) return newestApp([env]);
   const pkg = platformDir();
-  const places = [pkg && join(pkg, "Unbrowse.app"), "/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")];
-  return newestApp(places.filter((a): a is string => !!a));
+  const own = pkg === undefined ? undefined : newestApp([join(pkg, "Unbrowse.app")]);
+  return trustedApp(own, ["/Applications/Unbrowse.app", join(homedir(), "Applications", "Unbrowse.app")]);
 }
 
 /**
@@ -127,12 +156,54 @@ export function route(args: string[]): { program: string; args: string[] } {
   return { program: "unb", args };
 }
 
-function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): string {
+/** What an install leaves beside the skill it wrote: each file's SHA-256, so a later install can tell its copy is untouched. */
+const WRITTEN = ".unbrowse-installed.json";
+
+/** Every file under `dir` but `WRITTEN`, by its path there, with its SHA-256. */
+function hashes(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name !== WRITTEN || d !== dir) out[relative(dir, p)] = createHash("sha256").update(readFileSync(p)).digest("hex");
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/**
+ * Whether `to` holds nothing, or exactly the skill an install wrote there: a real folder (no link to the owner's own
+ * copy), with the record that install left, every file it wrote unchanged and none added.
+ */
+export function onlyOursAt(to: string): boolean {
+  if (!existsSync(to)) return true;
+  try {
+    if (!lstatSync(to).isDirectory()) return false;
+    const written = JSON.parse(readFileSync(join(to, WRITTEN), "utf8")) as Record<string, string>;
+    const now = hashes(to);
+    const names = Object.keys(written);
+    return names.length === Object.keys(now).length && names.every((n) => now[n] === written[n]);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts the skill in `to`, replacing what is there whole (a file an earlier skill of this name left would read as part
+ * of this one), and leaves the record of what it wrote. With `onlyOurs` (an install, which no one asked for by name) it
+ * replaces only a skill an install wrote and nobody changed since: an agent's instructions the owner edited, linked
+ * from their own copy, or that came from elsewhere are theirs, and an install never rewrites them. `undefined` when it
+ * left `to` as it was.
+ */
+function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse"), onlyOurs = false): string | undefined {
   const from = skillDir();
   if (!from) throw new Error("this package carries no skill");
-  // Replaced whole: a file an earlier skill of this name left would read as part of this one.
+  if (onlyOurs && !onlyOursAt(to)) return undefined;
   rmSync(to, { recursive: true, force: true });
   cpSync(from, to, { recursive: true });
+  writeFileSync(join(to, WRITTEN), JSON.stringify(hashes(to), null, 2));
   return to;
 }
 
@@ -208,10 +279,14 @@ function main(args: string[]): number {
       console.log(`the unbrowse skill is in ${installSkill(args[1])}`);
       return 0;
     case "postinstall":
-      // A global install puts the skill where Claude Code reads skills, when Claude Code is here. It never fails the
-      // install.
+      // A global install puts the skill where Claude Code reads skills, when Claude Code is here, unless a skill of
+      // that name there isn't the one an install wrote, unchanged (`installSkill`). It never fails the install.
       try {
-        if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude"))) installSkill();
+        if (process.env.npm_config_global === "true" && existsSync(join(homedir(), ".claude")) && !installSkill(undefined, true)) {
+          console.error(
+            "unbrowse: left ~/.claude/skills/unbrowse as it is: it isn't the copy an install wrote, or it was changed since. `unbrowse skill` replaces it.",
+          );
+        }
       } catch {
         // `unbrowse skill` does it by hand.
       }
