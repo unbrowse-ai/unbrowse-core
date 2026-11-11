@@ -2590,7 +2590,9 @@ fn refused(why: &str) -> serde_json::Value {
 
 /// Whether the page's own code may have the node fetch `url`: the page's own site, over HTTPS, at an address on the
 /// public internet (the transport checks the address it connects to, every redirect hop of it). The node's own
-/// machine, its network and another site are never the page's to reach, whoever's route it is.
+/// machine, its network and another site are never the page's to reach, whoever's route it is. This is the loosest
+/// bound: the node's bridge holds a route that came from another node to the exact origins its graph names
+/// (`client::Runner::page_asks`).
 fn page_may_ask(page: Option<&url::Url>, url: &url::Url) -> Result<(), String> {
     crate::egress::Egress::Foreign.request(url)?;
     let page = page.ok_or("the run has no page")?;
