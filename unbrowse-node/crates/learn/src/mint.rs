@@ -967,7 +967,7 @@ fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
 
 /// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
 /// (`Max-Age=0`) is not a clearance.
-fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
+pub(crate) fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
     let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
     let (name, value) = pair.split_once('=')?;
     let name = name.trim();
@@ -987,7 +987,7 @@ fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
 /// needs the browser, the agent or the owner; running its scripts in a sandbox earns nothing and must not pretend to. A
 /// person's act is shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no
 /// vendor is named, because the frame is the page's evidence.
-fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
+pub(crate) fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
     let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
     if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
         return true;
@@ -1067,54 +1067,9 @@ impl BrowserMint {
         fingerprint: &serde_json::Value,
         site: &str,
         seed: &[(String, String, Option<String>)],
-        mut fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
+        fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
     ) -> Option<MintedSession> {
-        let jar = seed.to_vec();
-        let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
-            jar.iter()
-                .filter(|(_, _, domain)| match domain {
-                    Some(d) => sent_to(d, host),
-                    None => host.eq_ignore_ascii_case(site),
-                })
-                .map(|(k, v, _)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
-        let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
-        let mut net = |req: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
-            let mut req = req.clone();
-            let host = req.url.host_str().unwrap_or_default().to_string();
-            if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
-                let cookies = cookie_header(&jar, &host);
-                if !cookies.is_empty() {
-                    req.headers.push(("cookie".to_string(), cookies));
-                }
-            }
-            let ex = fetch(&req)?;
-            for (name, value) in &ex.response_headers {
-                if name.eq_ignore_ascii_case("set-cookie") {
-                    if let Some(c) = set_cookie(value) {
-                        if !earned.iter().any(|(k, _, _)| k == &c.0) {
-                            earned.push(c);
-                        }
-                    }
-                }
-            }
-            Ok(ex)
-        };
-        let seed_header = cookie_header(&jar, site);
-        let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
-        // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
-        // none is trusted until the site's next answer accepts it.
-        for (name, value) in run.cookies {
-            if !earned.iter().any(|(k, _, _)| k == &name) {
-                earned.push((name, value, None));
-            }
-        }
-        if earned.is_empty() {
-            eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
-            return None;
-        }
+        let earned = earned_at_the_door(page_url, html, bundle, at, fingerprint, site, seed, fetch)?;
         let mut session = MintedSession::default();
         for (name, value, domain) in earned {
             if let Some(old) = self.seed.iter().find(|c| c.name == name) {
@@ -1133,6 +1088,74 @@ impl BrowserMint {
         eprintln!("   [door] {page_url} earned {} cookie(s) from its own page: {:?}", session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
         Some(session)
     }
+}
+
+/// What a door's own page earns when its scripts run: the cookies its calls' answers set and the ones it writes
+/// itself, as (name, value, domain). This is the browser's renewal, computed: the page is the producer, it runs in the
+/// sandbox with the session it is given (`seed`), its calls go out through `fetch`, and the site's next answer is
+/// what says whether they pass. One function, for the walk that first meets a door and the call that meets it again.
+/// None when the page issued nothing: the door is not one a script alone opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn earned_at_the_door(
+    page_url: &url::Url,
+    html: &str,
+    bundle: &crate::sandbox::Bundle,
+    at: &str,
+    fingerprint: &serde_json::Value,
+    site: &str,
+    seed: &[(String, String, Option<String>)],
+    mut fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
+) -> Option<Vec<(String, String, Option<String>)>> {
+    let jar = seed.to_vec();
+    let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
+        jar.iter()
+            .filter(|(_, _, domain)| match domain {
+                Some(d) => sent_to(d, host),
+                None => host.eq_ignore_ascii_case(site),
+            })
+            .map(|(k, v, _)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut net = |req: &crate::replay::Request| -> Result<crate::trace::Exchange, String> {
+        let mut req = req.clone();
+        let host = req.url.host_str().unwrap_or_default().to_string();
+        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            let cookies = cookie_header(&jar, &host);
+            if !cookies.is_empty() {
+                req.headers.push(("cookie".to_string(), cookies));
+            }
+        }
+        let ex = fetch(&req)?;
+        for (name, value) in &ex.response_headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                if let Some(c) = set_cookie(value) {
+                    if !earned.iter().any(|(k, _, _)| k == &c.0) {
+                        earned.push(c);
+                    }
+                }
+            }
+        }
+        Ok(ex)
+    };
+    let seed_header = cookie_header(&jar, site);
+    let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
+    // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
+    // none is trusted until the site's next answer accepts it.
+    for (name, value) in run.cookies {
+        if !earned.iter().any(|(k, _, _)| k == &name) {
+            earned.push((name, value, None));
+        }
+    }
+    if earned.is_empty() {
+        eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
+        return None;
+    }
+    Some(earned)
+}
+
+impl BrowserMint {
 
     /// The in-process mint, and the page's own door pass when the site challenges: a clearance the page earned is put
     /// into the browser and the jar, and the walk is asked again. The site's answer decides; a challenge it still
