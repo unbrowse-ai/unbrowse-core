@@ -34,6 +34,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     uint256 private constant PRICE_SCALE = 1e18;
     /// @dev How many times a fill backs off its first estimate before it gives up and fills nothing.
     uint256 private constant FILL_TRIES = 4;
+    /// @notice The gas one of the pool's quotes gets in `settle`: several times what a quote through UNB's v4 pool takes
+    ///         across real liquidity. A quote that needs more is a pool that can't answer (`_capValue`).
+    uint256 public constant QUOTE_GAS = 2_000_000;
 
     IRouteCoins public immutable COINS;
     ICoinStakes public immutable STAKES;
@@ -89,6 +92,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error NoUse();
     error NothingFills();
     error Unsteady();
+    error LowGas();
     error NothingToRefund();
     error UnbNotReceived(uint256 expected, uint256 received);
     error NotWired(address named);
@@ -298,9 +302,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
             uint256 capUsdc = use * USE_CAP_BPS / BPS;
             uint256 value;
             if (capUsdc != 0) {
-                value = Math.min(POOL.steadyQuoteUnbOut(capUsdc), IUnbPoolMean(address(POOL)).meanQuoteUnbOut(capUsdc));
-                // Nothing for a real amount means the pool's price is pushed, or it has no mean yet: try again later.
-                if (value == 0 && POOL.quoteUnbOut(capUsdc) != 0) revert Unsteady();
+                value = _capValue(capUsdc);
             }
             reserved = Math.min(b.amount, value);
         }
@@ -336,6 +338,31 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     /// @dev Bounty `id`'s place in time: lines keyed above it were claimed after it was posted.
     function _postedKey(uint256 id, Bounty storage b) private view returns (uint96) {
         return (uint96(b.postedAt) << 32) | _postIndex[id];
+    }
+
+    /// @dev The use cap in UNB: the lower of the pool's steady quote and its mean (audit round 2 M-1). Nothing for a real
+    ///      amount means the pool's price is pushed, or it has no mean yet, and the settle is tried again later
+    ///      (`Unsteady`). A pool that can't answer a quote at all (it reverts, or it would walk past `QUOTE_GAS`, as a v4
+    ///      pool with no active liquidity and thousands of dust ticks does) never holds a settle or a refund: the cap is
+    ///      then valued at the mean alone, which is arithmetic over the pool's own record (audit round 4, GLM 2.1).
+    function _capValue(uint256 capUsdc) private view returns (uint256 value) {
+        uint256 mean = IUnbPoolMean(address(POOL)).meanQuoteUnbOut(capUsdc);
+        (bool answered, uint256 steady) = _quote(IUnbPool.steadyQuoteUnbOut.selector, capUsdc);
+        if (!answered) return mean;
+        value = Math.min(steady, mean);
+        if (value == 0) {
+            (bool spotAnswered, uint256 spot) = _quote(IUnbPool.quoteUnbOut.selector, capUsdc);
+            if (spotAnswered && spot != 0) revert Unsteady();
+        }
+    }
+
+    /// @dev One of the pool's quotes, given all of `QUOTE_GAS` or the call reverts `LowGas`, so that no caller can make a
+    ///      quote fail by sending too little gas. False when the pool reverted or ran out of that gas.
+    function _quote(bytes4 selector, uint256 usdcIn) private view returns (bool answered, uint256 unbOut) {
+        if (gasleft() < QUOTE_GAS + QUOTE_GAS / 32) revert LowGas();
+        (bool ok, bytes memory ret) = address(POOL).staticcall{gas: QUOTE_GAS}(abi.encodeWithSelector(selector, usdcIn));
+        if (!ok || ret.length < 32) return (false, 0);
+        return (true, abi.decode(ret, (uint256)));
     }
 
     function _entry(bytes32 entryId) private view returns (address contributor, bytes32 site, bool live) {

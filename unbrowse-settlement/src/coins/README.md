@@ -190,7 +190,7 @@ park, so a fetch never pays the snipe tax. Events: `LinePaid`, `BuyParked`, `Buy
 | `post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) → id` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin (fees and tax included; zero for market) |
 | `confirm(uint256 id, bytes32 entryId, uint256 deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed after the post (ordered within the second), buys at once (`coin.bounty-no-slicing`): launches the coin with the bounty as its untaxed first buy, or buys on the curve the most coins whose average is within the limit. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open. |
 | `onCountingLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT` | `coin.bounty-by-use`: counts the line's USDC per (site, entry) and per site while a bounty for the site is open, unless the payer is the contributor's own party (one function, `_countsForUse`) |
-| `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the lower of the pool's steady quote and its mean (`IUnbPoolMean`), never more than the bounty; the rest becomes the poster's. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) |
+| `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the lower of the pool's steady quote and its mean (`IUnbPoolMean`), never more than the bounty; the rest becomes the poster's. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) Each pool quote gets `QUOTE_GAS` or the call reverts `LowGas`; a pool that can't answer one leaves the cap valued at its mean |
 | `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor or can no longer launch (audit round 3) |
 | `refund(uint256 id) → amount` | the poster | takes back what is its own (settling first if due); never a share use earned |
 | `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | anyone | |
@@ -407,4 +407,29 @@ which bought at the price of that moment, plus one gas constant.
 Left stricter than the model: an unfilled by-use share no longer returns to the poster (departure 15). A poster whose
 limit sits under the coin's price for good never gets that share back; it stays reserved for the entry.
 
-This round was made by the same model family as rounds 1 and 2. A review by a second model family is still to come.
+This round was made by the same model family as rounds 1 and 2.
+
+## Audit round 4 (`AUDIT-round4-bigpickle.md`, `AUDIT-round4-glm.md`): other model families
+
+Two audits from outside the family that wrote and audited rounds 1 to 3, each by a different model and neither
+seeing the other's work first, on 11 November 2026, of the contracts with the round-3 fixes in (core `5ff035dab`). A
+third, by another model, ran for an hour without reaching a report and was stopped. The first read the design, the earlier reports and every contract in scope, and re-ran
+the round-3 regression tests. **Nothing above Informational.** It found round 3's H-1, H-2, M-1 and L-1 closed and the
+fixes to open nothing: the release gate is a view read inside a guarded call, the kept shares add up to exactly the
+reserve, and the note's gas covers the measured worst case. Its fresh pass over reentrancy, gas forwarding and forced
+`LowGas`, the USDC and UNB books, price manipulation, stake and bounty sums and the controller sets found them sound.
+Every conclusion is a source trace: it wrote no new proofs of concept.
+
+| Note | What it says | Outcome |
+|---|---|---|
+| R4-I1 the release's steady gate inherits the quiet-coin mean | A price pushed and then held with no trade for a whole window becomes its own mean, so a release then buys at the held price: about 17% fewer coins after a 20% push. The gate stops a push in the transaction or the last blocks, which was the attack; it does not bound a price held in the open for fifteen minutes | accepted, as for the fetch's buy: a limit on the bounty bounds it |
+| R4-I2 keeping a release or a settle `Unsteady` | It costs a round trip on the curve (or the UNB pool) every window, for each bounty, scaled to the depth needed to move the price 1%, and takes nobody's funds: the share waits with no deadline | accepted |
+| R4-I3 a UNB pool that can sell no UNB at all | `settle` then reserves nothing for good and the whole bounty returns to its poster, where a pool that is only pushed defers the settle. The poster gets its own UNB back and no payer's USDC is touched | open with round 3's V-1: both are validated against the real pool's liquidity before mainnet |
+
+The second audit read every contract in scope and the pool's internals, ran the round-3 regression tests, and derived
+the bounty share arithmetic by hand. It agreed with the first on the round-3 fixes and on the three notes above, and
+found one thing more:
+
+| Finding | Outcome | Regression test |
+|---|---|---|
+| Low: `settle` called the pool's quotes bare. A UNB pool that could not answer one (a v4 pool with no active liquidity and thousands of dust ticks, whose quote walks until it runs out of gas) reverted every `settle`, and every `refund` through it, so the poster's UNB was held until someone added liquidity | fixed: each quote gets `QUOTE_GAS` (2,000,000) or the call reverts `LowGas`, so no caller can starve one; a pool that can't answer leaves the cap valued at the pool's mean, which is arithmetic over its own record; a pool that answers but is pushed still defers the settle | `audit3/SettleQuoteGas.t.sol` |

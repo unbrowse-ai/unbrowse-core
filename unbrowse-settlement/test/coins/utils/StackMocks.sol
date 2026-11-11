@@ -29,7 +29,9 @@ contract MockUnbPool is IUnbPool {
         Dry,
         Spin,
         Short,
-        Reenter
+        Reenter,
+        // Only the quotes that walk the pool burn every unit of gas; the mean, arithmetic over its record, still answers.
+        WalkSpin
     }
 
     IERC20 private immutable _usdc;
@@ -81,6 +83,10 @@ contract MockUnbPool is IUnbPool {
 
     function quoteUnbOut(uint256 usdcIn) public view returns (uint256) {
         _misbehave();
+        if (mode == Mode.WalkSpin) {
+            uint256 i;
+            while (gasleft() > 0) ++i;
+        }
         if (mode == Mode.Dry) return 0;
         return reserveUnb * usdcIn / (reserveUsdc + usdcIn);
     }
