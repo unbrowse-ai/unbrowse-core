@@ -1297,6 +1297,12 @@ impl Lookups {
         let (places, remembered) = source.places();
         let relayed = source.relayed();
         if let Some(i) = self.next_in_line.iter().position(|(p, _)| *p == peer) {
+            if self.next_in_line[i].1 == relayed && self.waiting.iter().take(self.ahead).filter(|(_, s, _)| s.relayed() == relayed).count() >= remembered {
+                // As many of its kind as are ever remembered wait at the front already: it stays remembered, and
+                // comes in when one of them is served. The front is the kind's share of `NEXT_IN_LINE` and no more,
+                // so refusing, remembering and coming back never grows the queue past its ceiling.
+                return Offer::Full;
+            }
             let (_, was_relayed) = self.next_in_line.remove(i).expect("just found");
             if was_relayed == relayed {
                 // Remembered when it was refused: it waits ahead of every hello not remembered.
@@ -3098,6 +3104,40 @@ mod tests {
         assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Full);
         assert_eq!(lookups.offer(patient, alone(patient), claim(4)), Offer::Waiting);
         assert_eq!(lookups.waiting[0].0, patient);
+    }
+
+    /// Being refused, remembered and coming back is a turn at the front, not more places: however long fresh peers
+    /// from fresh sources keep being refused and keep coming back, each kind holds at most its places and its share
+    /// of the remembered, and the queue its ceiling.
+    #[test]
+    fn remembered_peers_coming_back_never_grow_the_queue_past_its_ceiling() {
+        let claim = || Claim { identity: "7".into(), index: 0 };
+        for relayed in [false, true] {
+            let from = |_: PeerId| if relayed { Source::Relayed(Some(PeerId::random())) } else { alone(PeerId::random()) };
+            let (places, remembered) = from(PeerId::random()).places();
+            let mut lookups = Lookups::default();
+            for _ in 0..50 {
+                let refused: Vec<(PeerId, Source)> = (0..2 * NEXT_IN_LINE).map(|_| PeerId::random()).map(|p| (p, from(p))).collect();
+                for _ in 0..2 {
+                    for (peer, source) in &refused {
+                        let _ = lookups.offer(*peer, *source, claim());
+                    }
+                }
+                assert!(lookups.waiting.len() <= places + remembered, "{} waiting", lookups.waiting.len());
+                assert!(lookups.next_in_line.len() <= remembered);
+            }
+            assert_eq!(lookups.waiting.len(), places + remembered, "the kind's places and its remembered, all taken");
+            assert!(lookups.waiting.len() <= LOOKUPS_WAITING + NEXT_IN_LINE);
+            // One held back stays remembered and comes in at the front once a remembered one before it is served.
+            let held = lookups.next_in_line[0].0;
+            assert_eq!(lookups.offer(held, from(held), claim()), Offer::Full);
+            assert_eq!(lookups.next_in_line[0].0, held, "still next in line");
+            let front = lookups.waiting[0].1;
+            let (served, _, _) = lookups.next(|_, s| s == front).unwrap();
+            lookups.done(served);
+            assert_eq!(lookups.offer(held, from(held), claim()), Offer::Waiting);
+            assert!(lookups.waiting.iter().take(lookups.ahead).any(|(p, _, _)| *p == held));
+        }
     }
 
     /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
