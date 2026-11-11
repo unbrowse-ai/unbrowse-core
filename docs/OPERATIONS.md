@@ -368,12 +368,11 @@ they do.
 ### The command
 
 ```
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]
+unbrowse-node chain deploy --juror-stake <unb> [--pool <usdc> <unb>]
 ```
 
-The four values are the ones the papers leave OPEN (owner): `fraud.juror_stake` in whole UNB, `domain.deposit` and
-`domain.witness_fee` in whole USDC, and `domain.minority_loss` as a share (0.25 is a quarter of an answer deposit).
-Each is required and fixed for the deployment's life; none has a default, and zero is refused.
+`--juror-stake` is the value the papers leave OPEN (owner): `fraud.juror_stake`, in whole UNB. It is required and fixed
+for the deployment's life; it has no default, and zero is refused.
 
 One more value is fixed by the deploy and read from the network's file: `epoch_blocks`, one epoch in the chain's blocks
 (R1.28). It is the chain's own pace, so it has no default either: measure it and set it in the network's file first,
@@ -419,7 +418,7 @@ verifier on the root's anchors and holds the escrow wait), and `LeanSettlement`.
 both name the address the key's contract after them will have, and Settlement's constructor refuses either if it names
 another. Just before Settlement is sent it checks the key's next contract is still that address, and stops if another
 write took it (`chain::settlement_lands`). The escrow wait (`escrow_wait` in the network file, else
-`UNBROWSE_ESCROW_WAIT`, else 14 epochs) is also how long an HTTP binding's shares are held before they are paid.
+`UNBROWSE_ESCROW_WAIT`, else 14 epochs) is how long a DNSSEC-proven domain's shares are held before they are paid.
 
 A deploy that stops partway (the RPC gone, the gas run out) picks up where it stopped when run again with the same
 flags and variables. Each contract it makes is written to `~/.unbrowse/networks/<net>.deploying.json` as it goes, and a
@@ -441,7 +440,7 @@ for every node on <net>, put this in unbrowse-node/app/networks/<net>.json:
 ```sh
 unbrowse-node wallet address          # the deployer: fund it with testnet USDC from https://faucet.circle.com
 unbrowse-node chain arc-testnet       # or run the next line with UNBROWSE_CHAIN=arc-testnet
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
+unbrowse-node chain deploy --juror-stake <unb> --pool 1000 1000
 ```
 
 The deployer needs the gas (0.80 USDC at 25 gwei) plus the pool's USDC seed. The test UNB is minted for the seed, and
@@ -471,7 +470,7 @@ export UNBROWSE_ARC_MAINNET_V4_TICK_SPACING=<the key's tick spacing>
 export UNBROWSE_ARC_MAINNET_V4_BUY_FEE_BPS=<what the hook takes of a buy's USDC, rounded up, in basis points>
 export UNBROWSE_ARC_MAINNET_V4_LP_FEE=<the LP fee a buy swaps at, in pips>
 unbrowse-node chain arc-mainnet
-unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
+unbrowse-node chain deploy --juror-stake <unb>
 ```
 
 The adapter's quotes step v4's swap math over the pool's ticks as a view, and are checked to the unit against real
@@ -506,7 +505,7 @@ to a UNB address named in the deployer's network file), the deployer funded from
 ```sh
 anvil --port 8611 --chain-id 5042002 --base-fee 20000000000
 # … stand-in USDC at 0x3600…0000, minted to the deployer …
-UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool 1000 1000
+UNBROWSE_HOME=<scratch> UNBROWSE_CHAIN=arc-testnet UNBROWSE_RPC=http://127.0.0.1:8611 unbrowse-node chain deploy --juror-stake <unb> --pool 1000 1000
 ```
 
 What it showed: with no `--pool` the deploy is refused before anything is sent; a seed above the deployer's balance is
@@ -516,22 +515,12 @@ test UNB is deployed; on mainnet none is, and the pool's UNB seed left the deplo
 root key at `<home>/devnet/root.key`, a release build in the system keystore (or `<home>/root.key` on headless
 Linux).
 
-### Domain witnesses
+### Domain proofs
 
-A node whose own stake counts (R6.27) can be a domain witness once its owner turns it on with `unbrowse-node domain witness on` (off by default since the external security review round 3, 2026-11-04, and switched off once on upgrade by settings version 2 since round 4, 2026-11-05, with `bounty_auto`; turning either on, or opening the private network or raising `auto_stake_unb` through settings, waits on the owner's yes; R4.15, [NETWORK.md §16](NETWORK.md#16-domain-witnesses)):
-it enlists on `Domains` pledging that stake, which weighs its draw, and for each request that draws it it fetches the
-domain's file, commits and reveals its answer, posting an answer deposit of 10% of its pledge from the wallet's own UNB
-with each, paid the deployment's witness fee in USDC per answer (`domain.witness_fee`, OPEN; 0 until the owner sets
-it). Its stake only makes it eligible and is never touched; keep 10% of the pledge a round outside the bond, or the
-draw passes the wallet over. Its gas is the node's own. It keeps its rounds in `<chain>/witness-<wallet>.json`.
-
-- **Opt out:** `unbrowse-node domain witness off` (the `witness` setting). From its next pass the node takes itself
-  off the list; answers it already gave keep their deposits until their rounds settle, or, for a bound domain it
-  named, until the binding seasons. `domain witness on` puts it back.
-- **A site owner** proving a domain without DNSSEC: `unbrowse-node domain prove-http <domain>` prints the file to serve
-  at `https://<domain>/.well-known/unbrowse-escrow`; once it is served, `--send` pays the deposit (USDC, `domain.deposit`) and sends the
-  request, and `domain status <domain>` follows it. Keep the file served until the binding seasons (90 epochs): a
-  re-check before then that doesn't find the wallet overturns it, though shares already paid stay paid.
+A domain is proven by DNSSEC only (R4.14, [NETWORK.md §16](NETWORK.md#16-domain-proofs)): a TXT record `wallet=0x…` at
+`_unbrowse.<domain>` in a signed zone, submitted with `Domains.claimEscrow`. A domain without DNSSEC can't be proven;
+its site share waits in escrow until it has DNSSEC and a proof is submitted. `unbrowse-node domain status <domain>`
+shows where a domain stands. A node has no domain duty to turn on.
 
 ---
 
@@ -748,7 +737,7 @@ On Arc testnet, USDC is free from https://faucet.circle.com. What every write co
 ### Arc testnet
 
 1. Fund the deployer's key with testnet USDC (gas and the pool's USDC seed).
-2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> --pool <usdc> <unb>` (§3).
+2. `unbrowse-node chain arc-testnet`, then `unbrowse-node chain deploy --juror-stake <unb> --pool <usdc> <unb>` (§3).
 3. Put the printed file in `unbrowse-node/app/networks/arc-testnet.json`; commit through a pull request.
 4. Landing: `npm run deploy`; nothing on it names the deployment.
 5. Repository variables: `UNBROWSE_SITE` the landing URL (§1); `UNBROWSE_DEFAULT_CHAIN` unset or `arc-testnet`.

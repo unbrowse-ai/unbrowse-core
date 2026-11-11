@@ -292,3 +292,28 @@ its burn batch can't swap and the adapter's last sighting is more than a twenty-
   the swap its whole allowance, which the pool's extra writes fit inside, and nobody can starve the swap into a held half.
   A claim's gas limit is now at least about 1.03M plus the rest of the claim; the gas it uses is unchanged. The node also
   sends claims and `stakeHeld` with `FIRST_IN_BLOCK_GAS` over the estimate (`chain::gas::swap_limit`).
+
+## Domain witnesses removed (11 November 2026)
+
+The owner removed the domain proof by HTTP witnesses (R4.15), added on 2 November 2026 (8f2690e7). A domain is proven
+by DNSSEC only (R4.14, `claimEscrow`); a domain without DNSSEC can't be proven, and its site share waits in escrow until
+it has DNSSEC and a proof is submitted. The entries above that describe witnesses are history.
+
+- **Domains.** The constructor is `(settlement, anchors, escrowWait, epochBlocks)`: `deposit_`, `witnessFee_` and
+  `minorityLossBps_` are gone. Gone with them: `requestDomain`, `recheck`, `enlist`, `unenlist`, `rebuild`, `draw`,
+  `commit`, `reveal`, `settle`, `release`, and the views `bindingOf`, `roundOf`, `depositsOf`, `witnessOf`, `openOf`,
+  `rounds`, `tickets`, `ticketCount`, `weight`, `ownCounted`, `answerDeposit`, `commitment`, `locked`, `deposit`,
+  `witnessFee`, `minorityLossBps`; the constants `WITNESSES`, `MAJORITY`, `SEASONING`, `STAKE_BPS`, `RECHECK`,
+  `REPORTER_BPS`, `SEED_DELAY`, `MAX_PROBES`, `MAX_DRAW_PROBES`; the events `Enlisted`, `Unenlisted`, `Rebuilt`,
+  `Requested`, `Drawn`, `Committed`, `Revealed`, `Settled`, `DomainBound`, `Unbound`, `Slashed`; and the errors that only
+  they raised. `Site` keeps `wallet`, `since` and `inception`; there is no backlog and no seasoning, so a DNSSEC owner
+  sets its whole site policy at once. `Domains` imports nothing from `RouteStakes` and holds no token.
+- **LeanSettlement.** `burnFromDomains` is gone. `controllerOf` stays: `FailureCap` and `RouteStakes` count parties by it.
+- **Deploys.** `DeployLean.s.sol` no longer reads `DOMAIN_DEPOSIT`, `DOMAIN_WITNESS_FEE` or `DOMAIN_MINORITY_LOSS_BPS`;
+  `chain deploy` takes only `--juror-stake` (and `--pool`).
+- **The node.** `witness.rs`, its background pass, the `witness` setting (settings format 5 drops it from an older
+  file), `domain prove-http`, `domain witness`, the `domain_prove_http` owner command and `Domains` as an allowance
+  spender are gone. `domain status` answers the DNSSEC proof and the escrow, with a `note` for an unproven domain.
+- **Tests.** `DomainWitnesses.t.sol` and every `test_http_*` are deleted. `DomainsInvariants` drives claims, DNSSEC
+  proofs, releases and quiet epochs only. The controller tests moved to `Controllers.t.sol`.
+- **Redeploy needed.** `Domains`' code hash changes, so nodes refuse a deployment made before it (`chain::usable`).

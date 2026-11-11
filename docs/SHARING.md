@@ -368,9 +368,8 @@ A delisted entry's listing stops spreading at once: seekers are answered from th
 (`peers::listings_changed`).
 
 A site delists its own routes two ways: a robots group naming `Unbrowse` (R4.32), which needs no proof, or its site
-policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC or bound by HTTP witnesses
-(R4.15). The chain stores the policy, its fee floor and the hosts it declares (an HTTP-bound owner declares hosts and
-sets an execute price only once its binding has stood 90 epochs). The node honours it (`app/src/sitepolicy.rs`),
+policy (`Domains.setSitePolicy`, R4.17), which needs its domain's wallet proven by DNSSEC
+(R4.14). The chain stores the policy, its fee floor and the hosts it declares. The node honours it (`app/src/sitepolicy.rs`),
 reading each site's policy from `Domains.policyOf` at most once an epoch, for the sites its routes call (the
 background pass) and those whose entries it is about to pick (`network_goal`, a fetch by entry id):
 
@@ -452,7 +451,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
   contributor's travelling pass rate (R5.5): its uses on domains whose escrow another wallet claimed, plus, for an
   entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. A domain's escrow
-  claimant is the wallet its latest DNSSEC proof or HTTP binding names (`Domains`), none once a binding is undone. The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  claimant is the wallet its latest DNSSEC proof names (`Domains`). The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
   so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
 - An entry demoted here goes last.
 - An entry the chain doesn't show yet is unverified, with no evidence.
