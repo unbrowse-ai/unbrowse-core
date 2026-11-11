@@ -378,16 +378,22 @@ pub async fn arm(client: &CdpClient, session: &str, iframe_sessions: &std::colle
     Ok(())
 }
 
+/// How long disarming waits on one frame. A page a dialog holds (a `confirm` the click opened) runs no script until the
+/// dialog is answered; its check is left armed, which only checks more: the click's default action, which runs after the
+/// dialog, is still read at its moment.
+const DISARM_WAIT: Duration = Duration::from_millis(1500);
+
 /// Disarms the check in every frame it was armed in, and says what it refused while armed: an error naming the address
-/// when it cancelled an activation. A frame gone since (the page navigated) took its check with it.
+/// when it cancelled an activation. A frame gone since (the page navigated) took its check with it; a frame a dialog
+/// holds keeps it armed ([`DISARM_WAIT`]).
 pub async fn disarm(client: &CdpClient, session: &str, iframe_sessions: &std::collections::HashMap<String, String>) -> Result<(), String> {
     let script = ARM.replace("ARMED", "false");
     let mut refused = String::new();
     for s in reachable_sessions(session, iframe_sessions) {
-        let Ok(frames) = frames_of(client, &s).await else { continue };
+        let Ok(Ok(frames)) = tokio::time::timeout(DISARM_WAIT, frames_of(client, &s)).await else { continue };
         for frame in frames {
-            let Ok(context) = guard_context(client, &s, &frame).await else { continue };
-            if let Ok(said) = client.send_command("Runtime.evaluate", Some(json!({ "expression": script, "contextId": context, "returnByValue": true })), Some(&s)).await {
+            let Ok(Ok(context)) = tokio::time::timeout(DISARM_WAIT, guard_context(client, &s, &frame)).await else { continue };
+            if let Ok(said) = client.send_command_within("Runtime.evaluate", Some(json!({ "expression": script, "contextId": context, "returnByValue": true })), Some(&s), DISARM_WAIT).await {
                 if let Some(hit) = said["result"]["value"].as_str().filter(|h| !h.is_empty()) {
                     refused = hit.to_string();
                 }
