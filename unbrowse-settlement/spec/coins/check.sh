@@ -36,11 +36,12 @@ find() { # main invariant
 }
 
 run() { # main invariant seed samples steps expect(ok|violation)
-  local out res t0 mark=""
+  local res t0 mark=""
   t0=$(date +%s)
-  out=$(quint run --main="$1" --invariant="$2" --seed="$3" --max-samples="$4" --max-steps="$5" coins.qnt 2>&1)
-  # strip colour codes: a terminal that forces colour (FORCE_COLOR) puts them before the verdict
-  res=$(sed $'s/\x1b\\[[0-9;]*m//g' <<<"$out" | grep -oE '^\[(ok|violation)\]' | tr -d '[]')
+  # The run prints a whole trace, tens of thousands of lines; only the verdict line is kept. Colour codes are
+  # stripped first: a terminal that forces colour (FORCE_COLOR) puts them before the verdict.
+  res=$(NO_COLOR=1 quint run --main="$1" --invariant="$2" --seed="$3" --max-samples="$4" --max-steps="$5" coins.qnt 2>&1 \
+    | sed $'s/\x1b\\[[0-9;]*m//g' | grep -oE '^\[(ok|violation)\]' | head -1 | tr -d '[]')
   [ -n "$res" ] || res="error"
   [ "$res" = "$6" ] || { mark="  UNEXPECTED"; bad=1; }
   printf '%-20s %-56s seed=%-6s %-9s %4ss%s\n' "$1" "$2" "$3" "$res" "$(( $(date +%s) - t0 ))" "$mark"
