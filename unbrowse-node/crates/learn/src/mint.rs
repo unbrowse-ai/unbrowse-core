@@ -1024,7 +1024,7 @@ fn door_fingerprint(page: &crate::trace::Exchange) -> serde_json::Value {
 
 /// A cookie a response set: its name and value, and the domain when the site gave one (`Domain=`). A cleared cookie
 /// (`Max-Age=0`) is not a clearance.
-fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
+pub(crate) fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
     let (pair, rest) = value.split_once(';').unwrap_or((value, ""));
     let (name, value) = pair.split_once('=')?;
     let name = name.trim();
@@ -1044,7 +1044,7 @@ fn set_cookie(value: &str) -> Option<(String, String, Option<String>)> {
 /// needs the browser, the agent or the owner; running its scripts in a sandbox earns nothing and must not pretend to. A
 /// person's act is shown in a frame of another site, and the walk's own traffic or the page's own markup says so: no
 /// vendor is named, because the frame is the page's evidence.
-fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
+pub(crate) fn asks_a_person(html: &str, trace: &crate::trace::Trace, at: &url::Url) -> bool {
     let elsewhere = |u: &url::Url| u.host_str().is_some_and(|h| at.host_str().is_some_and(|here| !crate::identity::same_site(h, here)));
     if trace.exchanges.iter().any(|e| e.main_frame == Some(false) && elsewhere(&e.url)) {
         return true;
@@ -1125,63 +1125,9 @@ impl BrowserMint {
         fingerprint: &serde_json::Value,
         site: &str,
         seed: &[agent_browser_core::session::SeedCookie],
-        mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
+        fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
     ) -> Option<MintedSession> {
-        // The seed's cookies that go with a request to `url`, as a browser sends them: its host, or a host its domain
-        // reaches, on a path it covers.
-        let goes = |c: &agent_browser_core::session::SeedCookie, url: &url::Url| {
-            let host = url.host_str().unwrap_or_default();
-            let reaches = match &c.domain {
-                Some(d) => sent_to(d, host),
-                None => host.eq_ignore_ascii_case(site),
-            };
-            reaches && crate::http::path_matches(c.path(), url.path())
-        };
-        let cookie_header = |url: &url::Url| -> String { seed.iter().filter(|c| goes(c, url)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ") };
-        let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
-        let mut facts: std::collections::HashMap<String, agent_browser_core::session::CookieFacts> = std::collections::HashMap::new();
-        let mut net = |req: &crate::replay::Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
-            let mut req = req.clone();
-            if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
-                let cookies = cookie_header(&req.url);
-                if !cookies.is_empty() {
-                    req.headers.push(("cookie".to_string(), cookies));
-                }
-            }
-            let ex = fetch(&req, until)?;
-            // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
-            let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
-            for (name, value) in ex.response_headers.iter().filter(|_| own) {
-                if name.eq_ignore_ascii_case("set-cookie") {
-                    if let Some(c) = set_cookie(value) {
-                        if !earned.iter().any(|(k, _, _)| k == &c.0) {
-                            facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value) });
-                            earned.push(c);
-                        }
-                    }
-                }
-            }
-            Ok(ex)
-        };
-        // The page's own `document.cookie` is what a browser shows its script there: the seed's cookies that go to the
-        // page, and of those only the ones known not to be HttpOnly.
-        let seed_header = url::Url::parse(at)
-            .map(|at| seed.iter().filter(|c| c.shown_to_script() && goes(c, &at)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; "))
-            .unwrap_or_default();
-        let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
-        // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
-        // none is trusted until the site's next answer accepts it.
-        for (name, value) in run.cookies {
-            if !earned.iter().any(|(k, _, _)| k == &name) {
-                // The page's own script wrote it, so its script may read it.
-                facts.insert(name.clone(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false });
-                earned.push((name, value, None));
-            }
-        }
-        if earned.is_empty() {
-            eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
-            return None;
-        }
+        let (earned, facts) = earned_at_the_door(page_url, html, bundle, at, fingerprint, site, seed, fetch)?;
         let mut session = MintedSession::default();
         for (name, value, domain) in earned {
             if let Some(old) = self.seed.iter().find(|c| c.name == name) {
@@ -1203,6 +1149,88 @@ impl BrowserMint {
         eprintln!("   [door] {page_url} earned {} cookie(s) from its own page: {:?}", session.cookies.len(), session.cookies.keys().collect::<Vec<_>>());
         Some(session)
     }
+}
+
+/// What a door's own page earns when its scripts run: the cookies its calls' answers set and the ones it writes
+/// itself, as (name, value, domain), with what each line said of its path and HttpOnly. This is the browser's renewal,
+/// computed: the page is the producer, it runs in the sandbox with the session it is given (`seed`), its calls go out
+/// through `fetch`, and the site's next answer is what says whether they pass. One function, for the walk that first
+/// meets a door and the call that meets it again.
+///
+/// The seed goes as a browser sends it: a request carries the seed's cookies whose host or domain and path cover it, and
+/// the page's own `document.cookie` holds only those known not to be HttpOnly. A cookie is earned only from the door's
+/// own site: another host's answer sets nothing here. None when the page issued nothing: the door is not one a script
+/// alone opens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn earned_at_the_door(
+    page_url: &url::Url,
+    html: &str,
+    bundle: &crate::sandbox::Bundle,
+    at: &str,
+    fingerprint: &serde_json::Value,
+    site: &str,
+    seed: &[agent_browser_core::session::SeedCookie],
+    mut fetch: impl FnMut(&crate::replay::Request, std::time::Instant) -> Result<crate::trace::Exchange, String>,
+) -> Option<(Vec<(String, String, Option<String>)>, std::collections::HashMap<String, agent_browser_core::session::CookieFacts>)> {
+    // The seed's cookies that go with a request to `url`, as a browser sends them: its host, or a host its domain
+    // reaches, on a path it covers.
+    let goes = |c: &agent_browser_core::session::SeedCookie, url: &url::Url| {
+        let host = url.host_str().unwrap_or_default();
+        let reaches = match &c.domain {
+            Some(d) => sent_to(d, host),
+            None => host.eq_ignore_ascii_case(site),
+        };
+        reaches && crate::http::path_matches(c.path(), url.path())
+    };
+    let cookie_header = |url: &url::Url| -> String { seed.iter().filter(|c| goes(c, url)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; ") };
+    let mut earned: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut facts: std::collections::HashMap<String, agent_browser_core::session::CookieFacts> = std::collections::HashMap::new();
+    let mut net = |req: &crate::replay::Request, until: std::time::Instant| -> Result<crate::trace::Exchange, String> {
+        let mut req = req.clone();
+        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            let cookies = cookie_header(&req.url);
+            if !cookies.is_empty() {
+                req.headers.push(("cookie".to_string(), cookies));
+            }
+        }
+        let ex = fetch(&req, until)?;
+        // A cookie is earned only from the site whose door this is: another host's answer sets nothing here.
+        let own = ex.url.host_str().is_some_and(|h| crate::identity::same_site(h, site));
+        for (name, value) in ex.response_headers.iter().filter(|_| own) {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                if let Some(c) = set_cookie(value) {
+                    if !earned.iter().any(|(k, _, _)| k == &c.0) {
+                        facts.insert(c.0.clone(), agent_browser_core::session::CookieFacts { path: crate::http::cookie_path(value, &ex.url), http_only: crate::http::cookie_http_only(value) });
+                        earned.push(c);
+                    }
+                }
+            }
+        }
+        Ok(ex)
+    };
+    // The page's own `document.cookie` is what a browser shows its script there: the seed's cookies that go to the
+    // page, and of those only the ones known not to be HttpOnly.
+    let seed_header = url::Url::parse(at)
+        .map(|at| seed.iter().filter(|c| c.shown_to_script() && goes(c, &at)).map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
+    let run = crate::sandbox::door_pass(bundle, at, &seed_header, &crate::sandbox::Storage::default(), html, fingerprint, Some(&mut net))?;
+    // What the page wrote with `document.cookie` joins what its calls' answers set. Every one is the site's, and
+    // none is trusted until the site's next answer accepts it.
+    for (name, value) in run.cookies {
+        if !earned.iter().any(|(k, _, _)| k == &name) {
+            // The page's own script wrote it, so its script may read it.
+            facts.insert(name.clone(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false });
+            earned.push((name, value, None));
+        }
+    }
+    if earned.is_empty() {
+        eprintln!("   [door] {page_url} ran its page but the site issued no cookie: the door is not script-only");
+        return None;
+    }
+    Some((earned, facts))
+}
+
+impl BrowserMint {
 
     /// The in-process mint, and the page's own door pass when the site challenges: a clearance the page earned is put
     /// into the browser and the jar, and the walk is asked again. The site's answer decides; a challenge it still

@@ -410,6 +410,13 @@ pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
     (!events.is_empty()).then_some(serde_json::Value::Array(events))
 }
 
+/// A body's JSON read from the text alone, for a reader that holds no exchange (what a site said in an error): the
+/// body itself, behind a guard, or a stream's events. A callback's wrapping needs the address that named it, so that
+/// one is `Exchange::own_json`'s to read.
+pub fn body_json(body: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body).ok().or_else(|| guarded_json(body)).or_else(|| event_stream_json(body))
+}
+
 /// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
 /// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
 /// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
