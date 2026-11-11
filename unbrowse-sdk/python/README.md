@@ -320,8 +320,9 @@ delay, what its stake earned to claim, its price). `coin_launch(entry, unb)` lau
 credited with; `coin_buy(entry, unb)` and `coin_sell(entry, coins)` trade it; `coin_stake(entry, coins, delay=None)`
 stakes coins in the lot of that exit delay (24 hours when left out), `coin_unstake(entry, delay, coins)` asks them back
 and `coin_withdraw(entry, delay)` takes them once ready; `coin_claim(entry)` claims what a stake earned.
-`coin_fetch_delay(delay=None)` and `coin_dev_buy(unb=None)` read or set the exit delay fetches stake with and the first
-buy each newly credited entry's coin is launched with; `coin_rank(entries)` reads entries' ranks. `earnings()` says what
+`coin_fetch_delay(delay=None)` and `coin_dev_buy(bps=None)` read or set the exit delay fetches stake with and the share
+of the wallet's UNB, in basis points, each newly credited entry's coin is launched with and staked (100, 1%, by default;
+0 turns it off); `coin_rank(entries)` reads entries' ranks. `earnings()` says what
 the wallet earned from staking and as a contributor, and `collect_earnings()` takes it all; nothing vests.
 
 Bounties (spec ch. 8): `bounty_post(site, amount, limit=None, days=None)` posts UNB from the wallet for a site, with the

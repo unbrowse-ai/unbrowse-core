@@ -342,7 +342,7 @@ class CheckoutHoldsResultItem(TypedDict):
 
 
 class CoinDevBuyResult(TypedDict, total=False):
-    unb: float
+    bps: int
 
 
 class CoinDone(TypedDict):
@@ -569,6 +569,19 @@ class _FieldsRequired(TypedDict):
 
 class Fields(_FieldsRequired, total=False):
     add: str
+
+
+class FirstBuy(TypedDict):
+    entry: str
+    coin: str
+    bps: int
+    unb: float
+    coins: float
+    units: str
+    delay: int
+    launch_tx: Optional[str]
+    stake_tx: Optional[str]
+    at: int
 
 
 class Funding(TypedDict):
@@ -891,6 +904,7 @@ class Money(TypedDict):
     parts: MoneyParts
     agents: List[MoneyAgentsItem]
     earnings: MoneyEarnings
+    first_buys: List[FirstBuy]
 
 
 class MoneyAgentsItem(TypedDict):
@@ -1305,7 +1319,7 @@ class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
     chain: str
     max_fetch_usdc: float
     deposit_floor_usdc: float
-    coin_dev_buy_unb: float
+    coin_dev_buy_bps: int
     coin_complete_others: bool
     gas_reserve_usdc: float
     max_gas_price_gwei: float
@@ -1364,7 +1378,7 @@ class _SettingsRequired(TypedDict):
     chain: str
     max_fetch_usdc: float
     deposit_floor_usdc: float
-    coin_dev_buy_unb: float
+    coin_dev_buy_bps: int
     coin_complete_others: bool
     gas_reserve_usdc: float
     max_gas_price_gwei: float
@@ -1846,9 +1860,9 @@ class OwnerCommands:
         """Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated."""
         return self.command("coin_claim", {"entry": entry})
 
-    def coin_dev_buy(self, unb: Optional[float] = None) -> CoinDevBuyResult:
-        """The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it."""
-        return self.command("coin_dev_buy", _args({}, unb=unb))
+    def coin_dev_buy(self, bps: Optional[int] = None) -> CoinDevBuyResult:
+        """The listing's first buy: once an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB at that moment, in basis points, and stakes the coins for the owner (`decide.dev-buy-default-on`). 100 (1%) by default; 0 turns it off. A wallet with no UNB, or too little for the curve to sell anything, launches nothing, and the route still lists. With `bps` it sets it (raising it past the default is asked in the owner's dialog: it spends UNB by itself); null only reads it."""
+        return self.command("coin_dev_buy", _args({}, bps=bps))
 
     def coin_fetch_delay(self, delay: Optional[int] = None) -> CoinFetchDelayResult:
         """The exit delay, in seconds, the coins a paid fetch (or a bounty) buys for this wallet are staked with (`coin.fetch-stakes`); with `delay` it sets it on the chain, null only reads it. 24 hours until set."""

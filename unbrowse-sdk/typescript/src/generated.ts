@@ -310,6 +310,18 @@ export type FetchedFrom = {
   fetched_at: number;
 };
 export type Fields = { returned: string[]; more: AnswerField[]; more_total: number; whole: boolean; add?: string };
+export type FirstBuy = {
+  entry: string;
+  coin: string;
+  bps: number;
+  unb: number;
+  coins: number;
+  units: string;
+  delay: number;
+  launch_tx: string | null;
+  stake_tx: string | null;
+  at: number;
+};
 export type Funding = {
   live: string | null;
   short: GasShort | null;
@@ -441,6 +453,7 @@ export type Money = {
     pays_from: "node" | "account";
   }[];
   earnings: { available: string };
+  first_buys: FirstBuy[];
 };
 export type NetworkEntry = {
   id: string;
@@ -622,7 +635,7 @@ export type Settings = {
   chain: string;
   max_fetch_usdc: number;
   deposit_floor_usdc: number;
-  coin_dev_buy_unb: number;
+  coin_dev_buy_bps: number;
   coin_complete_others: boolean;
   gas_reserve_usdc: number;
   max_gas_price_gwei: number;
@@ -1118,8 +1131,8 @@ export interface OwnerCommandTypes {
     result: CoinDone;
   };
   coin_dev_buy: {
-    args: { unb?: number | null };
-    result: { unb?: number };
+    args: { bps?: number | null };
+    result: { bps?: number };
   };
   coin_fetch_delay: {
     args: { delay?: number | null };
@@ -1372,7 +1385,7 @@ export interface OwnerCommandTypes {
         chain?: string;
         max_fetch_usdc?: number;
         deposit_floor_usdc?: number;
-        coin_dev_buy_unb?: number;
+        coin_dev_buy_bps?: number;
         coin_complete_others?: boolean;
         gas_reserve_usdc?: number;
         max_gas_price_gwei?: number;
@@ -1678,9 +1691,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"coin_claim">>("coin_claim", { entry });
   }
 
-  /** The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it. */
-  coinDevBuy(unb?: number | null): Promise<{ unb?: number }> {
-    return this.command<OwnerResult<"coin_dev_buy">>("coin_dev_buy", { unb });
+  /** The listing's first buy: once an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB at that moment, in basis points, and stakes the coins for the owner (`decide.dev-buy-default-on`). 100 (1%) by default; 0 turns it off. A wallet with no UNB, or too little for the curve to sell anything, launches nothing, and the route still lists. With `bps` it sets it (raising it past the default is asked in the owner's dialog: it spends UNB by itself); null only reads it. */
+  coinDevBuy(bps?: number | null): Promise<{ bps?: number }> {
+    return this.command<OwnerResult<"coin_dev_buy">>("coin_dev_buy", { bps });
   }
 
   /** The exit delay, in seconds, the coins a paid fetch (or a bounty) buys for this wallet are staked with (`coin.fetch-stakes`); with `delay` it sets it on the chain, null only reads it. 24 hours until set. */
