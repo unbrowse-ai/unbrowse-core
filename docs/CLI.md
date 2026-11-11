@@ -358,10 +358,23 @@ segment the walk didn't read from served bytes reads `{fixed}`, a fixed or deriv
 any whole occurrence left anywhere in the answer reads `{name}` (`store::Route::shown_to_an_agent`,
 `api::said_to_an_agent`). An agent's call doesn't use the owner's kept value either: it runs the route with those
 defaults cleared (`Route::usable_by_an_agent`), so an input it leaves out is refused by name ("the route needs a value
-for q"), and what its call says back, answer or error, crosses the same masking, since a fixed part of an address the
+for q"), and a route that still carries such a value anywhere else the call would send it (a fixed path piece, a header,
+a body field, a fixed value's source address) is refused before anything is sent, naming the place: "this route was
+taught by the owner's own browsing and still carries what they typed at step 1 path[1]: walk the page again as the
+agent" (`Route::callable_by_an_agent`, read by the sharing boundary's `recipe::still_carries`). A fixed value at the
+very place another step takes the input is the agent's there. What its call says back, answer or error, crosses the same masking, since a fixed part of an address the
 call still sends may hold the owner's value: such a value the site says back reads `{name}` unless the agent sent it
 itself (`api::said_to_an_agent_who_sent`). The owner's own calls are unchanged. A value an agent named for a walk (`keep_as`) is its own word and is
 shown as a default, to any agent key the owner has made: the route doesn't record which key named it.
+
+Nor is what the node holds as a site's session. Every answer to an agent, whatever primitive gave it, crosses one last
+pass (`api::run_primitive`, `session_held`) that says `{session}` wherever a value of any jar, a cookie of a running
+site browser's own cookie store (HttpOnly ones included), a page storage value kept beside a jar, a cookie or credential
+a route carries, or a session value a walk's capture held (a value an answer delivered that a later request sent back
+included), stood, however it is written: a page's text, a snapshot, `eval document.cookie`, a walk's list of
+calls, an error. A flag or a value under 4 characters is left alone, and one under 12 is matched only as a whole word.
+The running browsers are asked at once, within 10 s; when one can't be read the answer isn't given (503). A script or a page that changes a cookie
+before showing it isn't caught: SECURITY.md, "What isn't defended".
 
 MCP is `POST /mcp`, Streamable HTTP, JSON-RPC: `initialize`, `ping`, `tools/list` (the primitives above) and
 `tools/call`.

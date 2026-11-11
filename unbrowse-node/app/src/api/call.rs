@@ -94,13 +94,17 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     let called = match route {
         // A body this node keeps runs free.
         // An agent's call runs the route without what the owner's own session gave it (`Route::usable_by_an_agent`): the
-        // agent supplies such a value itself, or the call is refused for want of it. What comes back, answer or error,
+        // agent supplies such a value itself, or the call is refused for want of it, and a route that still carries
+        // such a value anywhere else is refused by name. What comes back, answer or error,
         // crosses `said_to_an_agent` too: a fixed part of an address the call still sends may hold the owner's value.
         Some(route) => {
             let sent: Vec<String> = inputs.values().cloned().collect();
             let theirs: Vec<&str> = sent.iter().map(String::as_str).collect();
             let said = |v: Value| super::said_to_an_agent_who_sent(&route, v, &theirs);
-            match run_route(node, a, route.usable_by_an_agent(), inputs, None, fields).await {
+            // A route that still carries what the owner's session gave where the agent's value can't go is refused by
+            // the place it sits (`Route::callable_by_an_agent`): the agent walks the page itself.
+            let usable = route.callable_by_an_agent().map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, said(Value::String(e)).as_str().unwrap_or_default().to_string()))?;
+            match run_route(node, a, usable, inputs, None, fields).await {
                 Ok(v) => Ok(said(v)),
                 Err((code, e)) => Err((code, said(Value::String(e)).as_str().unwrap_or_default().to_string())),
             }
