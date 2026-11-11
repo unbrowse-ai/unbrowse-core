@@ -520,10 +520,14 @@ pub async fn request_unstake(chain: &Chain, keys: &(dyn KeyStore + Sync), entry:
     let v = verify_coin(&p, &d, entry).await?;
     let head = crate::rpc::Head::follow(&p).await?;
     let lots = read_at(&head, &p, c.coin_stakes, &CoinStakes::lotsOfCall { coin: v.coin, wallet: me }).await?;
-    let units = unb_units(coins);
     let Some(lot) = lots.iter().find(|l| l.delay == delay) else { return Err(format!("this wallet has no lot of exit delay {delay} s in that coin")) };
-    if lot.earning + lot.pending < units {
-        return Err(format!("that lot holds {} staked coins", unb_f(lot.earning + lot.pending)));
+    // The owner names coins as a decimal, which carries about 15 digits of a lot counted to 18: asking for "all of it"
+    // as the node showed it can come out a few units over. Within a billionth of the lot, it is the lot.
+    let have = lot.earning + lot.pending;
+    let asked = unb_units(coins);
+    let units = if asked > have && asked - have <= have / U256::from(1_000_000_000u64) { have } else { asked };
+    if have < units {
+        return Err(format!("that lot holds {} staked coins", unb_f(have)));
     }
     let key = format!("{} {delay}", coin_key("unstake", v.coin));
     clear_to_send(&p, &key).await?;
