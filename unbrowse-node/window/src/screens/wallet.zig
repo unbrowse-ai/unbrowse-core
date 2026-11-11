@@ -304,8 +304,6 @@ fn routeCoins(a: *App, c: *ui.Context) void {
             const cell = look.cellBox(c, coin_cols[3]);
             defer cell.end();
             look.figure(c, c.print("{s} USDC", .{fmt.usdcd(fa, x.owed_usdc, 4)}), x.owed_usdc <= 0);
-            if (x.owed_unb > 0) ui.text(c, c.print("and {s} UNB", .{fmt.unbd(fa, x.owed_unb, 4)}), .{ .size = 11.5, .color = muted });
-            if (x.owed_coins > 0) ui.text(c, c.print("and {s} coins", .{fmt.unbd(fa, x.owed_coins, 4)}), .{ .size = 11.5, .color = muted });
         }
         const cell = look.cellBox(c, coin_cols[4]);
         defer cell.end();
@@ -335,8 +333,7 @@ const earn_cols = [_]look.Col{
 pub const earnings_note = "In USDC, paid whole: nothing is on hold and nothing vests. Cash out, above, takes everything ready to take to this node's wallet.";
 
 /// Earnings by where they came from (`earnings`): staking route coins and as a contributor, each apart, with what was
-/// taken and what is ready to take; what graduated pools' fees paid the stake, and what the owner's entries sent to their
-/// coins.
+/// taken and what is ready to take; and what the owner's entries sent to their coins.
 fn earnings(a: *App, c: *ui.Context) void {
     const fa = c.alloc();
     const e = a.store.get(.earnings) orelse types.Earnings{};
@@ -362,7 +359,6 @@ fn earnings(a: *App, c: *ui.Context) void {
     look.rule(c);
     const b = look.pad(c);
     defer b.end();
-    if (e.pool_fees_unb > 0 or e.pool_fees_coins > 0) look.small(c, c.print("Graduated pools' fees paid your stake {s} UNB and {s} coins.", .{ fmt.unbd(fa, e.pool_fees_unb, 4), fmt.unbd(fa, e.pool_fees_coins, 4) }));
     if (e.routes_paid > 0) look.small(c, c.print("Your entries' paid fetches sent {s} USDC to their coins, which pays whoever stakes them.", .{fmt.usdcd(fa, e.routes_paid, 4)}));
     look.small(c, earnings_note);
 }

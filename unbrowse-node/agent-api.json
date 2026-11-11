@@ -1106,18 +1106,6 @@
         },
         "coin_bounties": {
           "type": "string"
-        },
-        "coin_graduation": {
-          "type": "string"
-        },
-        "coin_init_guard_hook": {
-          "type": "string"
-        },
-        "pool_manager": {
-          "type": "string"
-        },
-        "hook_salt": {
-          "type": "string"
         }
       },
       "required": [
@@ -1125,11 +1113,7 @@
         "route_coin_implementation",
         "coin_stakes",
         "coin_fetch",
-        "coin_bounties",
-        "coin_graduation",
-        "coin_init_guard_hook",
-        "pool_manager",
-        "hook_salt"
+        "coin_bounties"
       ],
       "additionalProperties": false
     },
@@ -1435,12 +1419,6 @@
         "contributor": {
           "$ref": "#/types/EarningsLine"
         },
-        "pool_fees_unb": {
-          "type": "number"
-        },
-        "pool_fees_coins": {
-          "type": "number"
-        },
         "routes_paid": {
           "type": "number"
         },
@@ -1451,8 +1429,6 @@
       "required": [
         "staking",
         "contributor",
-        "pool_fees_unb",
-        "pool_fees_coins",
         "routes_paid",
         "to_claim"
       ],
@@ -2029,8 +2005,6 @@
           "type": "string",
           "enum": [
             "trading",
-            "sold out",
-            "graduated",
             "not launched"
           ]
         },
@@ -2044,12 +2018,6 @@
           }
         },
         "owed_usdc": {
-          "type": "number"
-        },
-        "owed_unb": {
-          "type": "number"
-        },
-        "owed_coins": {
           "type": "number"
         },
         "parked_usdc": {
@@ -2075,8 +2043,6 @@
         "held",
         "lots",
         "owed_usdc",
-        "owed_unb",
-        "owed_coins",
         "parked_usdc",
         "checked",
         "latest_passed",
@@ -6468,7 +6434,7 @@
     },
     {
       "command": "coin_buy",
-      "description": "Buys an entry's coin with `unb` of the wallet's UNB, on its curve or in its pool once graduated, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
+      "description": "Buys an entry's coin with `unb` of the wallet's UNB, on its curve, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
       "input": {
         "type": "object",
         "properties": {
@@ -6494,7 +6460,7 @@
     },
     {
       "command": "coin_claim",
-      "description": "Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated.",
+      "description": "Claims what the wallet's stake in an entry's coin earned from fetches, in USDC.",
       "input": {
         "type": "object",
         "properties": {
@@ -6768,7 +6734,7 @@
     },
     {
       "command": "collect_earnings",
-      "description": "Takes everything waiting for the wallet: each route coin's stake earnings (USDC, and UNB and coins from a graduated pool's fees) and the route shares the fetch owes it as a contributor. Answers the transactions.",
+      "description": "Takes everything waiting for the wallet: each route coin's stake earnings in USDC and the route shares the fetch owes it as a contributor. Answers the transactions.",
       "input": {
         "type": "object",
         "properties": {},
@@ -6974,7 +6940,7 @@
     },
     {
       "command": "earnings",
-      "description": "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the UNB and coins graduated pools' fees paid its stake; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
+      "description": "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
       "input": {
         "type": "object",
         "properties": {},

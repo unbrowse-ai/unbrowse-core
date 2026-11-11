@@ -64,7 +64,7 @@ COMMANDS = {
     "coin_holdings": lambda a: {
         "wallet": "0xW", "owed_as_contributor_usdc": 0.25, "fetch_delay": 86400,
         "coins": [{"coin": "0xC", "entry": ENTRY, "state": "trading", "held": 40.0, "lots": [{"delay": 86400, "earning": 60.0, "pending": 0.0, "unstaking": 0.0, "ready_at": 0}],
-                   "owed_usdc": 0.12, "owed_unb": 0.0, "owed_coins": 0.0, "parked_usdc": 0.0, "checked": True, "latest_passed": True, "price": 0.5, "value_unb": 50.0}],
+                   "owed_usdc": 0.12, "parked_usdc": 0.0, "checked": True, "latest_passed": True, "price": 0.5, "value_unb": 50.0}],
     },
     "coin_launch": _coin_done,
     "coin_buy": _coin_done,
@@ -78,7 +78,7 @@ COMMANDS = {
     "coin_rank": lambda a: {e: {"rank": 12.5, "staked": 60.0, "collateral": 30.0, "market_cap": 5.2, "price": 0.5} for e in a["entries"]},
     "earnings": lambda a: {
         "staking": {"earned": 1.5, "claimed": 1.0, "to_claim": 0.5}, "contributor": {"earned": 0.4, "claimed": 0.0, "to_claim": 0.4},
-        "pool_fees_unb": 0.0, "pool_fees_coins": 0.0, "routes_paid": 2.2, "to_claim": 0.9,
+        "routes_paid": 2.2, "to_claim": 0.9,
     },
     "collect_earnings": lambda a: ["0xclaim1", "0xclaim2"],
 }

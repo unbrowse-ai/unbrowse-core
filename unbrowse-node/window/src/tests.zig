@@ -1500,7 +1500,7 @@ test "Keeping card security codes is off until the owner turns it on, and says w
 }
 
 const earnings_some = "{\"staking\":{\"earned\":0.0165,\"claimed\":0.0045,\"to_claim\":0.012},\"contributor\":{\"earned\":0.0033,\"claimed\":0,\"to_claim\":0.0033}," ++
-    "\"pool_fees_unb\":0,\"pool_fees_coins\":0,\"routes_paid\":0.05,\"to_claim\":0.0153}";
+    "\"routes_paid\":0.05,\"to_claim\":0.0153}";
 
 test "earnings show staking and contributing apart, paid whole, and Cash out takes everything waiting" {
     const a = try std.testing.allocator.create(App);
@@ -1546,7 +1546,7 @@ test "earnings show staking and contributing apart, paid whole, and Cash out tak
 const entry_one = "0x1111111111111111111111111111111111111111111111111111111111111111";
 const holdings_some = "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\"," ++
     "\"state\":\"trading\",\"held\":250,\"lots\":[{\"delay\":86400,\"earning\":1200,\"pending\":300,\"unstaking\":0,\"ready_at\":0}," ++
-    "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012,\"owed_unb\":0,\"owed_coins\":0," ++
+    "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012," ++
     "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400}";
 const holdings_unchecked = "{\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\",\"state\":\"trading\"," ++
     "\"lots\":[{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"checked\":false,\"latest_passed\":false}],\"fetch_delay\":86400}";
@@ -1642,7 +1642,7 @@ fn loadReal(a: *App) void {
 }
 
 const real_earnings = "{\"staking\":{\"earned\":0.0165,\"claimed\":0,\"to_claim\":0.0165},\"contributor\":{\"earned\":0.0033,\"claimed\":0,\"to_claim\":0.0033}," ++
-    "\"pool_fees_unb\":0,\"pool_fees_coins\":0,\"routes_paid\":0.0198,\"to_claim\":0.0198}";
+    "\"routes_paid\":0.0198,\"to_claim\":0.0198}";
 
 test "the wallet's earnings and route coins, and the first buy setting, as a node answers them (snapped with UNB_SNAP_DIR)" {
     const a = try std.testing.allocator.create(App);

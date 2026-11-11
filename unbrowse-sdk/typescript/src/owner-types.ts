@@ -101,8 +101,8 @@ export type OwnerNodes = W.OwnerNodes;
 /** What the owner's wallet renews in one step before its grants run out. */
 export type WalletRenew = W.WalletRenew;
 /**
- * What the wallet earned, in USDC, by where it came from: staking route coins and as a contributor; the UNB and coins
- * graduated pools' fees paid its stake; the route share its entries' lines sent to their coins; and what waits to claim.
+ * What the wallet earned, in USDC, by where it came from: staking route coins and as a contributor; the
+ * route share its entries' lines sent to their coins; and what waits to claim.
  */
 export type Earnings = W.Earnings;
 /** One source's earnings, in USDC: earned, claimed, and still to claim. Claims are paid whole: nothing vests. */
