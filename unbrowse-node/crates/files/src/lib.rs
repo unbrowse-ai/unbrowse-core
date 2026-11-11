@@ -291,6 +291,14 @@ fn unasked_namings_dropped(mut contents: Value) -> Result<Value, String> {
     Ok(contents)
 }
 
+/// Bounty memory version 3 is route coins' (spec ch. 8): bounties are limit orders confirmed by their poster or released
+/// by use, on another contract. What an older node kept (its agent's word on intents and reports, the namings its calls
+/// carried) names bounties and reports of the removed `Bounties` contract, so none of it carries over: the memory starts
+/// afresh, and the old contract's stakes are its own to wind up.
+fn coin_bounties_start_afresh(_contents: Value) -> Result<Value, String> {
+    Ok(Value::Object(Default::default()))
+}
+
 /// Settings version 3 is the file as it was: signed requests came with it, and an upgraded node takes them only, as a
 /// new one does. Bearer tokens are the owner's to allow (`accept_bearer`, asked first).
 fn signed_requests_only(contents: Value) -> Result<Value, String> {
@@ -338,8 +346,6 @@ pub const SHARED_SESSIONS: Format = fields("shared-sessions", "shared-sessions.j
 pub const LISTINGS: Format = fields("listings", "listings-<chain>-<settlement>.json");
 pub const KNOWN_LISTINGS: Format = items("known-listings", "known-listings-<chain>-<settlement>.json");
 pub const RESERVE_ROOTS: Format = fields("reserve-roots", "reserve-roots-<chain>-<settlement>.json");
-pub const AUTO_STAKE: Format = fields("auto-stake", "auto-stake.json");
-pub const STAKES: Format = items("stakes", "stakes.json");
 pub const RENEW_TOLD: Format = items("renew-told", "renew-told.json");
 // Updates (`app/src/update.rs`).
 pub const TRUST: Format = fields("trust", "trust.json");
@@ -355,7 +361,6 @@ pub const OWED: Format = items("owed", "<chain>/owed.json");
 /// What was paid out to the node's own address with no linked wallet, kept from the top-up until it is sent on
 /// (`app/src/chain/wallet.rs`).
 pub const PAID_OUT: Format = fields("paid-out", "<chain>/paid-out.json");
-pub const COURT: Format = fields("court", "<chain>/court.json");
 /// The bodies a server released and has no line for yet (`app/src/network.rs`).
 pub const SERVED: Format = items("served", "<chain>/served.json");
 /// The payers a server stopped serving, and why: signed failure counts that contradict its lines, or an overdue
@@ -382,8 +387,10 @@ pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json"
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
-/// What the owner's agent said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec §88).
-pub const BOUNTY_AUTO: Format = Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped] };
+/// What the owner's agent and the owner said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec
+/// ch. 8).
+pub const BOUNTY_AUTO: Format =
+    Format { name: "bounty-auto", file: "<chain>/bounty-auto-<wallet>.json", shape: Shape::Fields, steps: &[as_it_was, unasked_namings_dropped, coin_bounties_start_afresh] };
 pub const HANDED: Format = items("handed", "<chain>/handed.json");
 pub const ERC8004: Format = fields("erc8004", "erc8004-<owner>.json");
 // The peer network (`app/src/peers.rs`, `crates/net`).
@@ -433,8 +440,6 @@ pub const ALL: &[&Format] = &[
     &LISTINGS,
     &KNOWN_LISTINGS,
     &RESERVE_ROOTS,
-    &AUTO_STAKE,
-    &STAKES,
     &RENEW_TOLD,
     &TRUST,
     &KEPT_MANIFEST,
@@ -445,7 +450,6 @@ pub const ALL: &[&Format] = &[
     &RECEIPTS,
     &OWED,
     &PAID_OUT,
-    &COURT,
     &SERVED,
     &REFUSED_PAYERS,
     &SPENT_VOUCHERS,
@@ -658,9 +662,17 @@ mod tests {
             "4:2": { "bounty": 4, "report": 2, "entry": "0x00", "line": null, "by": "agent-1", "at": 1 },
             "5:1": { "bounty": 5, "report": 1, "entry": "0x00", "by": "agent-1", "at": 2 },
             "6:3": { "bounty": 6, "report": 3, "entry": "0x00", "line": [1, 9, 0], "by": "agent-1", "at": 3 } } });
-        let read = BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap();
+        // The step itself: version 3 starts the memory afresh after it (`coin_bounties_start_afresh`).
+        let read = unasked_namings_dropped(json!({ "told": old["told"].clone(), "named": old["named"].clone() })).unwrap();
         assert_eq!(read["told"], json!(["4:2"]));
         assert_eq!(read["named"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["6:3"]);
+    }
+
+    /// A bounty memory from before route coins starts afresh: it names bounties of a contract that is gone.
+    #[test]
+    fn an_old_bounty_memory_starts_afresh_under_route_coins() {
+        let old = json!({ "v": 2, "routes": { "r 0x00": { "does": true, "by": "a", "at": 1 } }, "told": ["4:2"], "named": {} });
+        assert_eq!(BOUNTY_AUTO.decode(old.to_string().as_bytes()).unwrap(), json!({}));
     }
 
     /// Every format the node writes has one entry, a version, and a fixture of its oldest form that reads.

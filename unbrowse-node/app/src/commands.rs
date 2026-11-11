@@ -154,15 +154,12 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             number("amount"),
             said("to")
         )),
-        "bounty_verify" => Some(format!(
-            "Something on this computer is asking Unbrowse to release your bounty stake {} to the builder of report {}: the node's next paid call to that report's entry releases it. {only}",
+        // Confirming spends the bounty's UNB on a coin, half of it staked for the entry's contributor: the owner's word.
+        "bounty_confirm" => Some(format!(
+            "Something on this computer is asking Unbrowse to confirm your bounty {} for entry {}: it buys that entry's coin with the bounty's UNB now, half staked for its contributor and half for you, and can't be undone. {only}",
             number("id"),
-            number("report")
+            said("entry")
         )),
-        "bounty_decline" => Some(match a.get("report").filter(|v| !v.is_null()) {
-            Some(_) => format!("Something on this computer is asking Unbrowse to decline report {} on your bounty stake {}: a decline is final and public. {only}", number("report"), number("id")),
-            None => format!("Something on this computer is asking Unbrowse to decline every live report on your bounty stake {}: a decline is final and public. {only}", number("id")),
-        }),
         // A passkey held in a browser the node doesn't run goes to it with its private key (the DevTools authenticator
         // takes the key itself), and whatever answers at that address can keep it: lasting access to the account, past
         // any Keychain. The owner token proves only that the caller runs as this user.
@@ -181,10 +178,11 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
         }
-        "earn_from_use" if a.get("on").and_then(Value::as_bool) == Some(true) => {
-            let was = store::load_settings().auto_stake_unb;
-            let to = a.get("budget_unb").and_then(Value::as_f64);
-            to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to raise the UNB it stakes on routes by itself from {was} to {} UNB. {only}", number("budget_unb")))
+        // The listing default spends UNB by itself on every newly credited entry: raising it is the owner's word.
+        "coin_dev_buy" if a.get("unb").is_some_and(|v| !v.is_null()) => {
+            let was = store::load_settings().coin_dev_buy_unb;
+            let to = a.get("unb").and_then(Value::as_f64);
+            to.is_none_or(|b| !b.is_finite() || b > was).then(|| format!("Something on this computer is asking Unbrowse to launch the coin of each entry it lists with a first buy of {} UNB from your wallet, by itself (now {was} UNB). {only}", number("unb")))
         }
         "save_settings" => raised_limits(a.get("settings")?).map(|raised| format!("Something on this computer is asking Unbrowse to change what it does without asking: {raised}. {only}")),
         // An agent's words leave as a public issue only as the owner read them, here.
@@ -882,15 +880,6 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |_, a| Box::pin(async move { out(crate::inflight::let_go_by_owner(&arg::<String>(a, "key")?)?) }),
     },
     OwnerCommand {
-        name: "withdraw_vested",
-        description: "Withdraws every vested earning to the wallet, answering the transaction, or an empty string when nothing had vested.",
-        input: none,
-        returns: tx,
-        sdk_ts: "withdrawVested",
-        sdk_py: "withdraw_vested",
-        run: |node, _| Box::pin(async move { out(withdraw_vested(node).await?) }),
-    },
-    OwnerCommand {
         name: "wallet_send",
         description: "Sends USDC from the node's own address to an address the owner names, answering the transaction: the way on for a withdrawal or earnings paid to the node with no linked wallet, which the node otherwise keeps out of the deposit. Where USDC is the chain's gas it keeps what a full claim batch needs.",
         input: || args(json!({ "to": s(), "amount": num() }), &["to", "amount"]),
@@ -900,54 +889,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| Box::pin(async move { out(wallet_send(node, arg(a, "to")?, arg(a, "amount")?).await?) }),
     },
     OwnerCommand {
-        name: "stake_route",
-        description: "Stakes UNB on any route, answering the transaction: the wallet's own UNB out of the bond first, the rest a top-up from the wallet. The bond is exactly this stake on routes. It earns a share of the route's pool from the epoch after this node checks the route, while it keeps checking it every 4 epochs; the node's verifier checks the routes it stakes on.",
-
-        input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
-        returns: tx,
-        sdk_ts: "stakeRoute",
-        sdk_py: "stake_route",
-        run: |node, a| Box::pin(async move { out(stake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
-    },
-    OwnerCommand {
-        name: "unstake_route",
-        description: "Takes UNB of stake off a route at once, answering the transaction: it stops earning and cools for the unbonding delay, still reachable by a fraud proof about the route, before release_route frees it; what it earned stays to collect.",
-        input: || args(json!({ "id": s(), "amount": num() }), &["id", "amount"]),
-        returns: tx,
-        sdk_ts: "unstakeRoute",
-        sdk_py: "unstake_route",
-        run: |node, a| Box::pin(async move { out(unstake_route(node, arg(a, "id")?, arg(a, "amount")?).await?) }),
-    },
-    OwnerCommand {
-        name: "collect_pool",
-        description: "Collects what the stake on a route earned from its pool, answering the transaction; it vests like any claim, and is burned while this wallet is marked.",
-        input: route_id,
-        returns: tx,
-        sdk_ts: "collectPool",
-        sdk_py: "collect_pool",
-        run: |node, a| Box::pin(async move { out(collect_pool(node, arg(a, "id")?).await?) }),
-    },
-    OwnerCommand {
-        name: "release_route",
-        description: "Frees stake taken off a route once it has cooled, answering the transaction.",
-        input: route_id,
-        returns: tx,
-        sdk_ts: "releaseRoute",
-        sdk_py: "release_route",
-        run: |node, a| Box::pin(async move { out(release_route(node, arg(a, "id")?).await?) }),
-    },
-    OwnerCommand {
-        name: "check_route",
-        description: "Checks a route this node stakes on now: a paid fetch of another identity's entry there at its price, claimed by this node at once, which keeps the stake counting for 4 epochs. The verifier does this on its own once a stake would lapse. `inputs` fill the route's inputs when its body names no defaults. Paid from the owner's wallet's deposit, the check is the wallet's (spec §76.2 item 2).",
-        input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
-        returns: || r("Checked"),
-        sdk_ts: "checkRoute",
-        sdk_py: "check_route",
-        run: |node, a| Box::pin(async move { out(check_route(node, arg(a, "id")?, arg::<Option<_>>(a, "inputs")?.unwrap_or_default()).await?) }),
-    },
-    OwnerCommand {
         name: "earnings",
-        description: "What the wallet earned, by where it came from: from its routes (the entries' contributor share less what each route's pool took, and skill author shares), from serving, and from verifying (route pools), each with what is vesting, withdrawable, withdrawn, withheld into the bond, still to collect and held with frozen stake, in USDC; and the wallet's vesting and withdrawable totals.",
+        description: "What the wallet earned, by where it came from, in USDC: from staking route coins (its staked, checked coins' part of each fetch on their entries), as a contributor (route shares the fetch owed it for lines on its entries with no coin), each claimed and still to take; the UNB and coins graduated pools' fees paid its stake; the route share its entries' lines sent to their coins (the coins' money, paid to whoever stakes them); and the USDC waiting in all. Claims are paid whole: nothing vests.",
         input: none,
         returns: || r("Earnings"),
         sdk_ts: "earnings",
@@ -956,7 +899,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "collect_earnings",
-        description: "Collects everything still to collect: what this wallet's stake earned on each route's pool. Each collection vests like a claim. Answers the transactions.",
+        description: "Takes everything waiting for the wallet: each route coin's stake earnings (USDC, and UNB and coins from a graduated pool's fees) and the route shares the fetch owes it as a contributor. Answers the transactions.",
         input: none,
         returns: || list(s()),
         sdk_ts: "collectEarnings",
@@ -969,110 +912,135 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             })
         },
     },
+    // ---- route coins (spec ch. 6): a paid fetch buys and stakes its entry's coin for the payer by itself; these are
+    // the owner's own word ----
     OwnerCommand {
-        name: "earn_from_use",
-        description: "Earn from routes I use, the one earning switch (spec §74, §76.1 item 3): on with the budget the owner gives, the most UNB of the bond the node stakes on the routes its agents use or pick, or off. It starts at 0: turning it on without a budget above 0 is refused, naming the budget, because the node never picks one. Answers the budget and what the stake risks.",
-        input: || args(json!({ "on": yes(), "budget_unb": { "type": ["number", "null"] } }), &["on"]),
-        returns: || r("Earning"),
-        sdk_ts: "earnFromUse",
-        sdk_py: "earn_from_use",
+        name: "coin_holdings",
+        description: "What the wallet holds in route coins, per coin: its entry, the coin's state, unstaked coins, each staked lot (exit delay, earning, pending, asked back and when ready), what its stake earned to claim, USDC a fetch paid whose buy is parked, whether the wallet checked the entry and its latest paid call passed (both needed for its stake to earn and count), and the coin's price; the route shares the fetch owes it as a contributor, and the exit delay its fetches stake with.",
+        input: none,
+        returns: || r("Holdings"),
+        sdk_ts: "coinHoldings",
+        sdk_py: "coin_holdings",
+        run: |node, _| Box::pin(async move { out(chain::coins::holdings(&node.chain, node.key()?).await?) }),
+    },
+    OwnerCommand {
+        name: "coin_launch",
+        description: "Launches the route coin of an entry this wallet is credited with (its id, `entry`), with its first buy of `unb` UNB from the wallet, untaxed, for the wallet: only the entry's credited contributor may. Never sent twice while one may still land.",
+        input: || args(json!({ "entry": s(), "unb": num() }), &["entry", "unb"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinLaunch",
+        sdk_py: "coin_launch",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::launch(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
+    },
+    OwnerCommand {
+        name: "coin_buy",
+        description: "Buys an entry's coin with `unb` of the wallet's UNB, on its curve or in its pool once graduated, for at least its quote now less 1%. The coins arrive unstaked: coin_stake stakes them. Only the owner's word buys a coin (`coin.stake`).",
+        input: || args(json!({ "entry": s(), "unb": num() }), &["entry", "unb"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinBuy",
+        sdk_py: "coin_buy",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::buy(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "unb")?).await).await?) }),
+    },
+    OwnerCommand {
+        name: "coin_sell",
+        description: "Sells `coins` of the wallet's unstaked coins of an entry, for at least the quote now less 1% (staked coins are asked back first, coin_unstake). Only the owner's word sells a coin.",
+        input: || args(json!({ "entry": s(), "coins": num() }), &["entry", "coins"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinSell",
+        sdk_py: "coin_sell",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::sell(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "coins")?).await).await?) }),
+    },
+    OwnerCommand {
+        name: "coin_stake",
+        description: "Stakes `coins` of the wallet's unstaked coins of an entry in its lot of exit `delay` seconds (null: 24 hours, `route_coin.unstake_delay`). They earn from the next epoch close once the wallet has checked the entry, and count in the entry's rank by their delay while the wallet's own latest paid call on it passed.",
+        input: || args(json!({ "entry": s(), "coins": num(), "delay": { "type": ["integer", "null"], "minimum": 1 } }), &["entry", "coins"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinStake",
+        sdk_py: "coin_stake",
         run: |node, a| {
             Box::pin(async move {
-                let e = earn_from_use(arg(a, "on")?, arg(a, "budget_unb")?)?;
-                node.events.emit("activity", ());
-                out(e)
+                let delay = arg::<Option<u64>>(a, "delay")?.unwrap_or(crate::rank::coin::DEFAULT_EXIT_DELAY);
+                out(coin_done(node, chain::coins::stake(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "coins")?, delay).await).await?)
             })
         },
     },
     OwnerCommand {
-        name: "backing",
-        description: "The routes and entries this wallet backs with stake, which of them it staked on by its agents' use or pick (Earn from routes I use), the budget, and the risk: a fraud proof on one of those entries can take that stake and mark the wallet.",
-        input: none,
-        returns: || r("Backing"),
-        sdk_ts: "backing",
-        sdk_py: "backing",
-        run: |node, _| Box::pin(async move { out(backing(node).await?) }),
+        name: "coin_unstake",
+        description: "Asks `coins` back from the wallet's lot of exit `delay` seconds in an entry's coin: they stop earning and counting at once, and coin_withdraw takes them back after that lot's delay.",
+        input: || args(json!({ "entry": s(), "delay": { "type": "integer", "minimum": 1 }, "coins": num() }), &["entry", "delay", "coins"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinUnstake",
+        sdk_py: "coin_unstake",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::request_unstake(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "delay")?, arg(a, "coins")?).await).await?) }),
     },
     OwnerCommand {
-        name: "fraud_commit",
-        description: "Commits to a fraud proof: two listings one key signed for one route and one version with different bodies. Answers the transaction and the case's pair id; reveal it with fraud_reveal from the next epoch.",
-        input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
-        returns: || r("FraudCommitted"),
-        sdk_ts: "fraudCommit",
-        sdk_py: "fraud_commit",
-        run: |node, a| Box::pin(async move { out(fraud_commit(node, arg(a, "proof")?).await?) }),
+        name: "coin_withdraw",
+        description: "Takes back the coins asked back from the wallet's lot of exit `delay` seconds in an entry's coin, once ready.",
+        input: || args(json!({ "entry": s(), "delay": { "type": "integer", "minimum": 1 } }), &["entry", "delay"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinWithdraw",
+        sdk_py: "coin_withdraw",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::withdraw_coins(&node.chain, node.key()?, entry_arg(a, "entry")?, arg(a, "delay")?).await).await?) }),
     },
     OwnerCommand {
-        name: "fraud_reveal",
-        description: "Reveals a committed fraud proof, answering the transaction: the first reveal forfeits the signer's whole bond and freezes its route's backers while jurors vote.",
-        input: || args(json!({ "proof": r("ProofListings") }), &["proof"]),
-        returns: tx,
-        sdk_ts: "fraudReveal",
-        sdk_py: "fraud_reveal",
-        run: |node, a| Box::pin(async move { out(fraud_reveal(node, arg(a, "proof")?).await?) }),
+        name: "coin_claim",
+        description: "Claims what the wallet's stake in an entry's coin earned: USDC from fetches, and UNB and coins from its pool's fees once graduated.",
+        input: || args(json!({ "entry": s() }), &["entry"]),
+        returns: || r("CoinDone"),
+        sdk_ts: "coinClaim",
+        sdk_py: "coin_claim",
+        run: |node, a| Box::pin(async move { out(coin_done(node, chain::coins::claim_earned(&node.chain, node.key()?, entry_arg(a, "entry")?).await).await?) }),
     },
     OwnerCommand {
-        name: "register_backers",
-        description: "Freezes every backer of a route that an open fraud proof reaches, answering how many it judged.",
-        input: route_id,
-        returns: || json!({ "type": "integer" }),
-        sdk_ts: "registerBackers",
-        sdk_py: "register_backers",
-        run: |node, a| Box::pin(async move { out(register_backers(node, arg(a, "id")?).await?) }),
+        name: "coin_fetch_delay",
+        description: "The exit delay, in seconds, the coins a paid fetch (or a bounty) buys for this wallet are staked with (`coin.fetch-stakes`); with `delay` it sets it on the chain, null only reads it. 24 hours until set.",
+        input: || args(json!({ "delay": { "type": ["integer", "null"], "minimum": 1 } }), &[]),
+        returns: || json!({ "type": "object", "properties": { "delay": { "type": "integer" }, "tx": { "type": ["string", "null"] } } }),
+        sdk_ts: "coinFetchDelay",
+        sdk_py: "coin_fetch_delay",
+        run: |node, a| {
+            Box::pin(async move {
+                let tx = match arg::<Option<u64>>(a, "delay")? {
+                    Some(d) => Some(done(node, chain::coins::set_fetch_delay(&node.chain, node.key()?, d).await).await?),
+                    None => None,
+                };
+                out(json!({ "delay": chain::coins::fetch_delay(&node.chain, node.key()?).await?, "tx": tx }))
+            })
+        },
     },
     OwnerCommand {
-        name: "fraud_close",
-        description: "Closes a fraud case, answering the transaction: once its vote is over it decides and settles the route's frozen backers; once no earlier commitment can still be revealed (14 epochs after the first reveal) it pays the reporter's share.",
-        input: || args(json!({ "pair": s(), "id": s() }), &["pair", "id"]),
-        returns: tx,
-        sdk_ts: "fraudClose",
-        sdk_py: "fraud_close",
-        run: |node, a| Box::pin(async move { out(fraud_close(node, arg(a, "pair")?, arg(a, "id")?).await?) }),
+        name: "coin_dev_buy",
+        description: "The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
+        input: || args(json!({ "unb": { "type": ["number", "null"], "minimum": 0 } }), &[]),
+        returns: || json!({ "type": "object", "properties": { "unb": num() } }),
+        sdk_ts: "coinDevBuy",
+        sdk_py: "coin_dev_buy",
+        run: |node, a| {
+            Box::pin(async move {
+                let set = match arg::<Option<f64>>(a, "unb")? {
+                    Some(unb) => set_coin_dev_buy(unb)?,
+                    None => DevBuy { unb: store::load_settings().coin_dev_buy_unb },
+                };
+                node.events.emit("activity", ());
+                out(set)
+            })
+        },
     },
     OwnerCommand {
-        name: "mark_broken",
-        description: "Marks a version of one of this node's routes broken, answering the transaction: an equivocation on it found later spares its backers.",
-        input: || args(json!({ "id": s(), "version": num() }), &["id", "version"]),
-        returns: tx,
-        sdk_ts: "markBroken",
-        sdk_py: "mark_broken",
-        run: |node, a| Box::pin(async move { out(mark_broken(node, arg(a, "id")?, arg(a, "version")?).await?) }),
-    },
-    OwnerCommand {
-        name: "vote_commit",
-        description: "Commits this wallet's juror vote on a fraud case, answering the transaction and the salt to reveal it with.",
-        input: || args(json!({ "pair": s(), "accidental": yes() }), &["pair", "accidental"]),
-        returns: || r("VoteCommitted"),
-        sdk_ts: "voteCommit",
-        sdk_py: "vote_commit",
-        run: |node, a| Box::pin(async move { out(vote_commit(node, arg(a, "pair")?, arg(a, "accidental")?).await?) }),
-    },
-    OwnerCommand {
-        name: "vote_reveal",
-        description: "Reveals a committed juror vote in the vote's last epoch, answering the transaction.",
-        input: || args(json!({ "pair": s(), "accidental": yes(), "salt": s() }), &["pair", "accidental", "salt"]),
-        returns: tx,
-        sdk_ts: "voteReveal",
-        sdk_py: "vote_reveal",
-        run: |node, a| Box::pin(async move { out(vote_reveal(node, arg(a, "pair")?, arg(a, "accidental")?, arg(a, "salt")?).await?) }),
-    },
-    OwnerCommand {
-        name: "unbond",
-        description: "Frees every route stake that has finished cooling and withdraws the wallet's own UNB out of the bond, answering the transaction. There is no second wait: the cooling was it.",
-        input: none,
-        returns: tx,
-        sdk_ts: "unbond",
-        sdk_py: "unbond",
-        run: |node, _| Box::pin(async move { out(unbond(node).await?) }),
-    },
-    OwnerCommand {
-        name: "leave",
-        description: "Stops listing for good (R6.14): every route stops being shared, every route stake is taken off to cool, and the wallet leaves; the stake leaves the bond after the unbonding delay (claims.unbond), and the node pays the UNB back to the wallet by itself. Stake frozen by a fraud proof must be settled first.",
-        input: none,
-        returns: || r("LeftNetwork"),
-        sdk_ts: "leave",
-        sdk_py: "leave",
-        run: |node, _| Box::pin(async move { out(leave_network(node).await?) }),
+        name: "coin_rank",
+        description: "Entries' ranks as this node computes them from the chain (`rank.score`: the square root of their counted stake's collateral value times their coin's time-weighted market cap, in UNB; 0 is no rank), with the counted stake, collateral, market cap and price each was valued at. A pick goes to entries in proportion to their rank, keeping 5% of reads for entries with none.",
+        input: || args(json!({ "entries": { "type": "array", "items": s() } }), &["entries"]),
+        returns: || json!({ "type": "object", "additionalProperties": { "type": "object" } }),
+        sdk_ts: "coinRank",
+        sdk_py: "coin_rank",
+        run: |node, a| {
+            Box::pin(async move {
+                let ids: Vec<String> = arg(a, "entries")?;
+                let ids: Vec<alloy::primitives::FixedBytes<32>> = ids.iter().filter_map(|e| e.trim().parse().ok()).collect();
+                let got = chain::coins::ranks(&node.chain, &ids, chain::coins::RANK_WAIT).await;
+                out(got.into_iter().map(|(e, r)| (format!("{e:#x}"), r)).collect::<std::collections::BTreeMap<_, _>>())
+            })
+        },
     },
     // ---- domains (R4.14, R4.15) ----
     OwnerCommand {
@@ -1092,6 +1060,33 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "domainStatus",
         sdk_py: "domain_status",
         run: |node, a| Box::pin(async move { out(witness::status(node, arg(a, "domain")?).await?) }),
+    },
+    OwnerCommand {
+        name: "domain_recheck",
+        description: "Pays for a re-check of the HTTP witness binding of one of the owner's domains (R4.15 step 5), before the binding seasons: fresh witnesses fetch the file again, and a binding they don't confirm is overturned. It deposits UNB (RECHECK times the largest answer deposit the first witnesses still hold) and the re-check's witness fees in USDC, both approved exactly to the domain proofs and never sent twice; what the witnesses don't take comes back at the settle. The node only tells the owner when a binding took one of its domains; it never spends on a re-check by itself.",
+        input: || args(json!({ "domain": s() }), &["domain"]),
+        returns: tx,
+        sdk_ts: "domainRecheck",
+        sdk_py: "domain_recheck",
+        run: |node, a| Box::pin(async move { out(domain_recheck(node, arg(a, "domain")?).await?) }),
+    },
+    OwnerCommand {
+        name: "witness_lock",
+        description: "Locks `unb` of the wallet's UNB in the domain proofs as its witness pledge: the witness duty (Settings, `witness`) pledges all of it, and only an answer deposit of it is ever at risk. Approved exactly to the domain proofs, never sent twice.",
+        input: || args(json!({ "unb": num() }), &["unb"]),
+        returns: tx,
+        sdk_ts: "witnessLock",
+        sdk_py: "witness_lock",
+        run: |node, a| Box::pin(async move { out(done(node, witness::lock(&node.chain, node.key()?, arg(a, "unb")?).await).await?) }),
+    },
+    OwnerCommand {
+        name: "witness_unlock",
+        description: "Unlocks `unb` of the wallet's witness pledge back to it; refused while a round it is seated in still runs.",
+        input: || args(json!({ "unb": num() }), &["unb"]),
+        returns: tx,
+        sdk_ts: "witnessUnlock",
+        sdk_py: "witness_unlock",
+        run: |node, a| Box::pin(async move { out(done(node, witness::unlock(&node.chain, node.key()?, arg(a, "unb")?).await).await?) }),
     },
     OwnerCommand {
         name: "advance_day",
@@ -1130,17 +1125,8 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?) }),
     },
     OwnerCommand {
-        name: "hold_route",
-        description: "Says on the chain that this node holds a route, or no longer does.",
-        input: || args(json!({ "id": s(), "on": yes() }), &["id", "on"]),
-        returns: nothing,
-        sdk_ts: "holdRoute",
-        sdk_py: "hold_route",
-        run: |node, a| Box::pin(async move { out(hold_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
-    },
-    OwnerCommand {
         name: "routes_on_chain",
-        description: "What the chain says of each kept route: whether it is listed and live, its fee, and whether this node holds it.",
+        description: "What the chain says of each kept route: whether it is listed and live, its fee, whether this node holds it to serve, its entry's route coin, the owner's coins of it (staked and unstaked), and the entry's rank.",
         input: none,
         returns: || list(r("RouteChain")),
         sdk_ts: "routesOnChain",
@@ -1243,55 +1229,63 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_py: "checkout_release",
         run: |_, a| Box::pin(async move { out(crate::payhold::release_by(&arg::<String>(a, "site")?, &arg::<String>(a, "how")?)?) }),
     },
-    // ---- bounties (spec §80): UNB staked on a route that doesn't exist yet ----
+    // ---- bounties (spec ch. 8): UNB posted for a site no route answers yet, as a limit order ----
     OwnerCommand {
         name: "bounty_post",
-        description: "Stakes UNB from the wallet on an intent no route answers yet (\"index facebook\"), a whole number of 1,000 UNB, with no fee and no deadline. Only the owner's own passed paid call to a route a builder reports for it releases it: half to that builder, the rest staked on the route in the owner's name. Each report must be verified or declined within 30 epochs, or anyone may burn the stake.",
-        input: || args(json!({ "intent": s(), "amount": num() }), &["intent", "amount"]),
+        description: "Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which launches or buys that entry's coin, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land.",
+        input: || args(json!({ "site": s(), "amount": num(), "limit": { "type": ["number", "null"] }, "days": { "type": ["number", "null"] } }), &["site", "amount"]),
         returns: || r("BountyDone"),
         sdk_ts: "bountyPost",
         sdk_py: "bounty_post",
-        run: |node, a| Box::pin(async move { out(bounty::post(node, arg(a, "intent")?, arg(a, "amount")?).await?) }),
+        run: |node, a| {
+            Box::pin(async move {
+                let days = arg::<Option<f64>>(a, "days")?.unwrap_or((chain::BOUNTY_OPEN / 86_400) as f64);
+                if !(days > 0.0) || !days.is_finite() {
+                    return Err(OwnerError::Failed("days: a bounty stays open for some days above zero".into()));
+                }
+                out(bounty::post(node, arg(a, "site")?, arg(a, "amount")?, arg(a, "limit")?, (days * 86_400.0) as u64).await?)
+            })
+        },
     },
     OwnerCommand {
-        name: "bounty_report",
-        description: "Reports a route this node lists (or an entry id of the wallet's) against one bounty stake, as the answer to its intent. It posts nothing and nobody judges it; the wallet holds one live report on a stake. Only the stake's poster's own named call to the entry releases the stake.",
-        input: || args(json!({ "id": bounty_id(), "route": s() }), &["id", "route"]),
+        name: "bounty_confirm",
+        description: "Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it launches or buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, with nothing spent. Never sent twice.",
+        input: || args(json!({ "id": bounty_id(), "entry": s() }), &["id", "entry"]),
         returns: || r("BountyDone"),
-        sdk_ts: "bountyReport",
-        sdk_py: "bounty_report",
-        run: |node, a| Box::pin(async move { out(bounty::report(node, arg(a, "id")?, arg(a, "route")?).await?) }),
+        sdk_ts: "bountyConfirm",
+        sdk_py: "bounty_confirm",
+        run: |node, a| Box::pin(async move { out(bounty::confirm(node, arg(a, "id")?, entry_arg(a, "entry")?).await?) }),
     },
     OwnerCommand {
-        name: "bounty_verify",
-        description: "The owner's word to release one of its open bounty stakes on a live report: the node's next passed paid call from the owner's wallet to that report's entry names the stake and the report in its receipt line, and the stake is released when that line is claimed. Nothing is sent now. A declined report never releases; calls that name nothing, and anyone else's, never count.",
-        input: || args(json!({ "id": bounty_id(), "report": { "type": "integer", "minimum": 1 } }), &["id", "report"]),
-        returns: || r("BountyDone"),
-        sdk_ts: "bountyVerify",
-        sdk_py: "bounty_verify",
-        run: |node, a| Box::pin(async move { out(bounty::verify(node, arg(a, "id")?, arg(a, "report")?).await?) }),
-    },
-    OwnerCommand {
-        name: "bounty_decline",
-        description: "Declines one live report on one of the owner's open bounty stakes, or, when `report` is null, every live report on it in one batch decline: one transaction, free, final, public, and it stops those reports' silence burn.",
-        input: || args(json!({ "id": bounty_id(), "report": { "type": ["integer", "null"] } }), &["id"]),
-        returns: || r("BountyDone"),
-        sdk_ts: "bountyDecline",
-        sdk_py: "bounty_decline",
-        run: |node, a| Box::pin(async move { out(bounty::decline(node, arg(a, "id")?, arg(a, "report")?).await?) }),
-    },
-    OwnerCommand {
-        name: "bounty_withdraw",
-        description: "Withdraws one of the owner's open bounty stakes: the first call asks (the unstake period, 30 epochs), the next one after it takes the UNB back, once a batch decline answers every report filed before the ask. Reports filed after the ask neither hold it up nor can burn it; a release inside the wait still pays.",
+        name: "bounty_settle",
+        description: "After a bounty's deadline, fixes what its site's use by others releases (at most 5% of the USDC their counting lines paid while it was open, never more than the bounty); the rest becomes the poster's. Anyone may.",
         input: || args(json!({ "id": bounty_id() }), &["id"]),
         returns: || r("BountyDone"),
-        sdk_ts: "bountyWithdraw",
-        sdk_py: "bounty_withdraw",
-        run: |node, a| Box::pin(async move { out(bounty::withdraw(node, arg(a, "id")?).await?) }),
+        sdk_ts: "bountySettle",
+        sdk_py: "bounty_settle",
+        run: |node, a| Box::pin(async move { out(bounty::settle(node, arg(a, "id")?).await?) }),
+    },
+    OwnerCommand {
+        name: "bounty_release",
+        description: "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit. Anyone may, once per entry.",
+        input: || args(json!({ "id": bounty_id(), "entry": s() }), &["id", "entry"]),
+        returns: || r("BountyDone"),
+        sdk_ts: "bountyRelease",
+        sdk_py: "bounty_release",
+        run: |node, a| Box::pin(async move { out(bounty::release(node, arg(a, "id")?, entry_arg(a, "entry")?).await?) }),
+    },
+    OwnerCommand {
+        name: "bounty_refund",
+        description: "Takes back what is the owner's of one of its bounties: what a confirmation didn't fill, and after its deadline (settling it first) what nobody's use reserved.",
+        input: || args(json!({ "id": bounty_id() }), &["id"]),
+        returns: || r("BountyDone"),
+        sdk_ts: "bountyRefund",
+        sdk_py: "bounty_refund",
+        run: |node, a| Box::pin(async move { out(bounty::refund(node, arg(a, "id")?).await?) }),
     },
     OwnerCommand {
         name: "bounty_list",
-        description: "Every bounty stake on the network, newest first, each with its amount, state, reports, silence deadline and withdrawal; `mine` keeps the owner's own.",
+        description: "Every bounty on the network, newest first, each with its site, amount, limit, deadline, state (open, to settle, confirmed, settled), what use reserved and what its poster may take back; `mine` keeps the owner's own.",
         input: || args(json!({ "mine": { "type": ["boolean", "null"] } }), &[]),
         returns: || list(r("BountyView")),
         sdk_ts: "bountyList",
@@ -1300,7 +1294,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_show",
-        description: "One bounty stake: its intent, amount, state, the reports on its intent and which still owe an answer, the epoch after which silence lets anyone burn it, and where its withdrawal stands.",
+        description: "One bounty: its site, amount, limit, deadline, state, what use reserved and what its poster may take back.",
         input: || args(json!({ "id": bounty_id() }), &["id"]),
         returns: || r("BountyView"),
         sdk_ts: "bountyShow",
@@ -1309,7 +1303,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_auto",
-        description: "Whether the node takes the bounty steps for the owner (spec §88), off until the owner turns them on: it reports a route it lists when the owner's agent says the route does an open bounty's intent, releases the owner's bounty when the agent uses a reported route, says it does and the owner allows it, and declines unanswered reports at their window's end so the stake never burns by silence. `on` sets it; null only reads it. The other bounty commands work either way.",
+        description: "Whether the node takes the bounty steps for the owner, off until the owner turns them on: it asks the owner's agent, in the reply of its passed call on an entry of an open bounty's site, whether the entry answers the bounty; on the agent's yes and then the owner's own, it confirms the bounty once that call's line is claimed. Either way it settles the owner's bounties past their deadline, takes back what is the owner's, and releases by use the shares of entries the owner lists. `on` sets it; null only reads it. The other bounty commands work either way.",
         input: || args(json!({ "on": { "type": ["boolean", "null"] } }), &[]),
         returns: || r("BountyAuto"),
         sdk_ts: "bountyAuto",
@@ -1517,19 +1511,20 @@ mod tests {
         let mut raised = serde_json::to_value(store::load_settings()).unwrap();
         raised["max_fetch_usdc"] = json!(store::load_settings().max_fetch_usdc + 1.0);
         let every = json!({ "index": 1, "cap_usdc": 20.0, "site": "a.example", "account": "me", "words": "w", "backup": "b", "passphrase": "p",
-            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1 });
+            "name": "n", "days": 7, "owner": "0x0000000000000000000000000000000000000001", "nonce": "00", "signature": "00", "settings": raised, "id": 1, "report": 1,
+            "entry": format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(1)), "unb": store::load_settings().coin_dev_buy_unb + 50.0 });
         let mut asked: Vec<&str> = OWNER_COMMANDS.iter().filter(|c| asks_the_owner(c.name, &every).is_some()).map(|c| c.name).collect();
         asked.sort_unstable();
         let want = [
-            "agent_create", "agent_set_cap", "bounty_decline", "bounty_verify", "card_limit", "chain_kept_release", "checkout_release", "import_session", "link_wallet", "passkey_remove", "report_send",
+            "agent_create", "agent_set_cap", "bounty_confirm", "card_limit", "chain_kept_release", "checkout_release", "coin_dev_buy", "import_session", "link_wallet", "passkey_remove", "report_send",
             "save_settings", "vault_remove", "vault_reveal", "vault_rotate", "wallet_export", "wallet_import", "wallet_phrase", "wallet_restore", "wallet_send",
         ];
         assert_eq!(asked, want, "the commands the node asks the owner about");
-        // Turning bounty steps on, or raising the auto-stake budget, is asked about as `save_settings` asks it.
+        // Turning bounty steps on, or raising the coin listing default, is asked about; turning either down isn't.
         assert!(asks_the_owner("bounty_auto", &json!({ "on": true })).is_some_and(|q| q.contains("bounty")));
         assert!(asks_the_owner("bounty_auto", &json!({ "on": false })).is_none() && asks_the_owner("bounty_auto", &json!({ "on": null })).is_none());
-        assert!(asks_the_owner("earn_from_use", &json!({ "on": true, "budget_unb": store::load_settings().auto_stake_unb + 50.0 })).is_some_and(|q| q.contains("stakes on routes")));
-        assert!(asks_the_owner("earn_from_use", &json!({ "on": false })).is_none());
+        assert!(asks_the_owner("coin_dev_buy", &json!({ "unb": store::load_settings().coin_dev_buy_unb + 50.0 })).is_some_and(|q| q.contains("first buy")));
+        assert!(asks_the_owner("coin_dev_buy", &json!({ "unb": 0.0 })).is_none() && asks_the_owner("coin_dev_buy", &json!({ "unb": null })).is_none());
         // A passkey bound for a browser at a DevTools address is asked about whatever sends it; in the node's own
         // browser it isn't.
         for name in ["passkey_use", "passkey_enrol"] {
@@ -1650,16 +1645,17 @@ mod tests {
             ("withdraw", "writes to the chain"),
             ("chain_kept", "reads the chain for each kept write: a_kept_write_is_let_go_only_on_the_owners_yes keeps one"),
             ("chain_kept_release", "asks the owner: a_kept_write_is_let_go_only_on_the_owners_yes"),
-            ("withdraw_vested", "writes to the chain"),
             ("wallet_send", "asks the owner, then writes to the chain"),
-            ("unbond", "writes to the chain"),
-            ("leave", "writes to the chain"),
-            ("stake_route", "writes to the chain"),
-            ("unstake_route", "writes to the chain"),
-            ("collect_pool", "writes to the chain"),
-            ("release_route", "writes to the chain"),
-            ("check_route", "pays for a route on the chain"),
-            ("backing", "reads the chain"),
+            ("coin_holdings", "reads the chain"),
+            ("coin_launch", "writes to the chain"),
+            ("coin_buy", "writes to the chain"),
+            ("coin_sell", "writes to the chain"),
+            ("coin_stake", "writes to the chain"),
+            ("coin_unstake", "writes to the chain"),
+            ("coin_withdraw", "writes to the chain"),
+            ("coin_claim", "writes to the chain"),
+            ("coin_fetch_delay", "reads and writes the chain"),
+            ("coin_rank", "reads the chain"),
             ("wallet_grant", "reads the chain"),
             ("earnings", "reads the chain"),
             ("collect_earnings", "writes to the chain"),
@@ -1667,30 +1663,25 @@ mod tests {
             ("listings_to_sign", "reads the chain (checked in owner_nodes' Anvil test)"),
             ("listing_sign", "reads and writes the chain (checked in owner_nodes' Anvil test)"),
             ("owner_nodes", "reads the chain"),
-            ("fraud_commit", "writes to the chain"),
-            ("fraud_reveal", "writes to the chain"),
-            ("register_backers", "writes to the chain"),
-            ("fraud_close", "writes to the chain"),
-            ("mark_broken", "writes to the chain"),
             ("domain_prove_http", "reads the chain and fetches a site (its answer is checked in the witness Anvil test)"),
             ("domain_status", "reads the chain (its answer is checked in the witness Anvil test)"),
-            ("vote_commit", "writes to the chain"),
-            ("vote_reveal", "writes to the chain"),
+            ("domain_recheck", "writes to the chain"),
+            ("witness_lock", "writes to the chain"),
+            ("witness_unlock", "writes to the chain"),
             ("advance_day", "writes to the chain"),
             ("list_route", "writes to the chain"),
             ("set_pricing", "reads and writes the chain"),
             ("delist_route", "writes to the chain"),
-            ("hold_route", "writes to the chain"),
             ("routes_on_chain", "reads the chain"),
             ("agents_spend", "reads the chain"),
             ("claim_now", "reads and writes the chain"),
             ("board", "reads the chain"),
             ("entries", "reads the chain"),
-            ("bounty_post", "writes to the chain (its line and amount are checked in bounty.rs)"),
-            ("bounty_report", "writes to the chain"),
-            ("bounty_verify", "reads the receipts and writes to the chain"),
-            ("bounty_decline", "writes to the chain"),
-            ("bounty_withdraw", "writes to the chain"),
+            ("bounty_post", "writes to the chain"),
+            ("bounty_confirm", "asks the owner, then writes to the chain"),
+            ("bounty_settle", "writes to the chain"),
+            ("bounty_release", "writes to the chain"),
+            ("bounty_refund", "writes to the chain"),
             ("bounty_list", "reads the chain"),
             ("bounty_show", "reads the chain"),
             ("hands_watch", "drives a browser"),
@@ -1768,8 +1759,8 @@ mod tests {
             ("agent_create", json!({ "name": "second", "cap_usdc": 2.5, "days": 7 })),
             ("agent_revoke", json!({ "index": 0 })),
             ("agent_set_cap", json!({ "index": 1, "cap_usdc": 20.0 })),
-            ("earn_from_use", json!({ "on": true, "budget_unb": 1000.0 })),
-            ("earn_from_use", json!({ "on": false })),
+            ("coin_dev_buy", json!({ "unb": 0.0 })),
+            ("coin_dev_buy", json!({ "unb": null })),
             ("wallet_export", json!({ "passphrase": passphrase })),
             ("wallet_import", json!({ "backup": backup, "passphrase": passphrase })),
             ("vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2" })),
@@ -1926,7 +1917,7 @@ mod tests {
         let mut raised = serde_json::to_value(&kept).unwrap();
         raised["max_fetch_usdc"] = json!(kept.max_fetch_usdc + 50.0);
         let mut budget = serde_json::to_value(&kept).unwrap();
-        budget["check_budget_usdc"] = json!(kept.check_budget_usdc + 50.0);
+        budget["coin_dev_buy_unb"] = json!(kept.coin_dev_buy_unb + 50.0);
         let thief = alloy::signers::local::PrivateKeySigner::random();
         let me = crate::identity(&node).unwrap().address;
         let started = rt.block_on(owner(&node, "link_message", json!({ "owner": thief.address().to_checksum(None) }))).ok().unwrap();
@@ -1956,7 +1947,7 @@ mod tests {
         assert!(asked.iter().any(|q| q.contains(&thief.address().to_checksum(None))), "the question shows the wallet: {asked:?}");
         assert!(agents::list().is_empty(), "no agent key was made");
         assert_eq!(store::load_settings().max_fetch_usdc, kept.max_fetch_usdc, "the limit is the one it was");
-        assert_eq!(store::load_settings().check_budget_usdc, kept.check_budget_usdc);
+        assert_eq!(store::load_settings().coin_dev_buy_unb, kept.coin_dev_buy_unb);
         assert!(link::signed_in(&node).is_none(), "no wallet was linked");
         // Settings that raise nothing are kept with no question.
         let mut lower = serde_json::to_value(&kept).unwrap();
@@ -1964,13 +1955,14 @@ mod tests {
         assert!(rt.block_on(owner(&node, "save_settings", json!({ "settings": lower }))).is_ok());
         assert_eq!(crate::owner_dialog::asked_in_test().len(), 10, "nothing was asked for a lower limit");
         // Nor does a switch that lets routes reach this computer's network or puts the stake behind the node's own acts
-        // go on, or the auto-stake budget go up, without the owner's yes (external security review round 4).
+        // go on, or the coin listing default go up, without the owner's yes (external security review round 4).
         // Nor anything else that lets the node spend more, sooner, or on another chain (security re-audit CHAIN-6).
         for (k, v, says) in [
             ("private_network", json!(true), "own network"),
             ("witness", json!(true), "witness"),
             ("bounty_auto", json!(true), "bounty"),
-            ("auto_stake_unb", json!(kept.auto_stake_unb + 100.0), "stakes on routes"),
+            ("coin_dev_buy_unb", json!(kept.coin_dev_buy_unb + 100.0), "first buy of your UNB"),
+            ("coin_complete_others", json!(true), "parked coin buys"),
             ("deposit_floor_usdc", json!(kept.deposit_floor_usdc + 100.0), "into the deposit"),
             ("gas_reserve_usdc", json!(0.0), "keep less USDC back"),
             ("claim_gas_share", json!(kept.claim_gas_share + 10.0), "network fee take more"),
@@ -1985,7 +1977,7 @@ mod tests {
             assert!(crate::owner_dialog::asked_in_test().last().is_some_and(|q| q.contains(says)), "{k}");
         }
         let still = store::load_settings();
-        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.auto_stake_unb == kept.auto_stake_unb);
+        assert!(!still.private_network && !still.witness && !still.bounty_auto && still.coin_dev_buy_unb == kept.coin_dev_buy_unb && !still.coin_complete_others);
         assert!(still.deposit_floor_usdc == kept.deposit_floor_usdc && still.gas_reserve_usdc == kept.gas_reserve_usdc && still.chain == kept.chain);
         // The owner's yes lets each through.
         crate::owner_dialog::answer_in_test(Some(true));
@@ -2026,28 +2018,24 @@ mod tests {
         assert!(crate::inflight::all().unwrap().is_empty(), "let go on the owner's yes");
     }
 
-    /// External security review round 3, 2026-11-04. Releasing the owner's bounty stake to a builder, or declining a
-    /// report on it, waits on the owner's yes, whoever sends it with the owner's token: no dialog, or a no, and nothing
-    /// is sent to the chain.
+    /// Confirming one of the owner's bounties spends its UNB on a coin: it waits on the owner's yes, whoever sends it
+    /// with the owner's token. No dialog, or a no, and nothing is sent to the chain.
     #[test]
-    fn the_owners_token_alone_never_releases_or_declines_a_bounty() {
+    fn the_owners_token_alone_never_confirms_a_bounty() {
         let home = store::scratch_home("owner-token-bounty");
         let (rt, node) = scratch_node(&home);
-        let tries = [("bounty_verify", json!({ "id": 3, "report": 2 })), ("bounty_decline", json!({ "id": 3, "report": 2 })), ("bounty_decline", json!({ "id": 3, "report": null }))];
+        let entry = format!("{:#x}", alloy::primitives::FixedBytes::<32>::repeat_byte(7));
         for answer in [None, Some(false)] {
             crate::owner_dialog::answer_in_test(answer);
-            for (name, a) in &tries {
-                match rt.block_on(owner(&node, name, a.clone())) {
-                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog") || m.contains("said no"), "{name}: {m}"),
-                    Ok(v) => panic!("{name} ran with no yes from the owner: {v}"),
-                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
-                }
+            match rt.block_on(owner(&node, "bounty_confirm", json!({ "id": 3, "entry": entry }))) {
+                Err(OwnerError::Failed(m)) => assert!(m.contains("dialog") || m.contains("said no"), "{m}"),
+                Ok(v) => panic!("bounty_confirm ran with no yes from the owner: {v}"),
+                Err(OwnerError::Unknown) => panic!("bounty_confirm is unknown"),
             }
         }
         let asked = crate::owner_dialog::asked_in_test();
-        assert_eq!(asked.len(), 6, "{asked:?}");
-        assert!(asked.iter().any(|q| q.contains("release your bounty stake 3") && q.contains("report 2")), "{asked:?}");
-        assert!(asked.iter().any(|q| q.contains("every live report on your bounty stake 3")), "{asked:?}");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked.iter().all(|q| q.contains("confirm your bounty 3") && q.contains(&entry)), "{asked:?}");
     }
 
     /// External security review round 2, 2026-11-04, item 4 (Lewis: no screen must not simply mean refused). A node

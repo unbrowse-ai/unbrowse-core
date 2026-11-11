@@ -487,7 +487,21 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         Ok(payer) => chain::fail_free(&node.chain, payer, epoch).await.unwrap_or(false),
         Err(_) => false,
     };
-    let pick = rank::reputation::order(&ranking.standings, candidates, of, explores(unbrowse_learn::goal::asks_a_change(goal), fail_free), rank::reputation::draws(), |e| node.share.demoted(e));
+    let reads = explores(unbrowse_learn::goal::asks_a_change(goal), fail_free);
+    let pick = rank::reputation::order(&ranking.standings, candidates, of, reads, rank::reputation::draws(), |e| node.share.demoted(e));
+    // `rank.pick`: with any entry ranked by its coin (`rank.score`, read from the chain and kept a minute), the pick
+    // follows rank in proportion, keeping the exploration share for entries with no rank; the pass rate's order above
+    // stands among those, and for every entry when none is ranked. The pass rate is still reported.
+    let ids: Vec<alloy::primitives::B256> = pick.order.iter().map(|v| v.entry()).collect();
+    let scores: std::collections::HashMap<alloy::primitives::B256, f64> =
+        chain::coins::ranks(&node.chain, &ids, chain::coins::RANK_WAIT).await.into_iter().map(|(e, r)| (e, r.score)).collect();
+    let pick = if scores.values().any(|s| *s > 0.0) {
+        let (d0, d1) = rank::reputation::draws();
+        let mut next = rank::coin::draw;
+        rank::coin::order(&scores, pick.order, |v| v.entry(), reads, (d0, d1, &mut next), |e| node.share.demoted(e))
+    } else {
+        pick
+    };
     let mut skipped = Skipped { max: store::load_settings().max_fetch(), others, ..Skipped::default() };
     let mut failures = Vec::new();
     for v in pick.order {

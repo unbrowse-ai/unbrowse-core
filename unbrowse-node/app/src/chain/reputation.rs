@@ -12,13 +12,11 @@ pub(super) struct UseRecord {
     settlement: Address,
     /// The last block read.
     pub(super) to: u64,
-    platform: Address,
     /// Each entry's latest listing: contributor, domain, description, (block, log index).
     listed: std::collections::HashMap<FixedBytes<32>, (Address, String, String, (u64, u64))>,
-    /// Each entry's delistings, and each wallet's leavings, by block.
+    /// Each entry's delistings and relistings, by block.
     delisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
     relisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
-    left: std::collections::HashMap<Address, Vec<Mark>>,
     fees: std::collections::HashMap<Address, U256>,
     uses: Vec<crate::rank::reputation::Use>,
     /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
@@ -32,13 +30,13 @@ pub(super) struct UseRecord {
     claims: std::collections::HashMap<FixedBytes<32>, Address>,
 }
 
-/// Where a log stands in the chain: its block and its index there. A wallet can leave and list again in one block, so
-/// blocks alone don't order what ended an entry and what brought it back.
+/// Where a log stands in the chain: its block and its index there. An entry can be delisted and listed again in one
+/// block, so blocks alone don't order what ended it and what brought it back.
 type Mark = (u64, u64);
 
 /// Where an entry listed at `listed` stopped being live and stayed out: the first of `ends` after the last time it came
-/// back, or after the listing when it never did. `None` while it is live. `ends` are its delistings and its contributor's
-/// leavings and convictions, `backs` its relistings.
+/// back, or after the listing when it never did. `None` while it is live. `ends` are its delistings, `backs` its
+/// relistings.
 fn ended_at(listed: Mark, ends: impl Iterator<Item = Mark>, backs: &[Mark]) -> Option<Mark> {
     let from = backs.iter().copied().filter(|b| *b >= listed).max().unwrap_or(listed);
     ends.filter(|e| *e >= from).min()
@@ -184,23 +182,19 @@ pub(crate) fn age_disagreement(by: std::time::Duration) {
     }
 }
 
-/// What the chain shows for reputation, up to the block every node agrees on: entries as listed, delisted and left;
+/// What the chain shows for reputation, up to the block every node agrees on: entries as listed and delisted;
 /// each claimed line, every one paid from its payer's deposit; each agent key a wallet authorised; and
 /// USDC sent between wallets Settlement knows (payers and contributors), the edges an audit can link payers by (R6.13).
 /// Failure reports and canary sets have no place on the chain yet, so none are read.
 pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputation::History, String> {
     use crate::rank::reputation::{History, Link, Listed};
     let p = ProviderBuilder::new().connect_http(url());
-    let s = LeanSettlement::new(d.settlement, &p);
     // The record is read on into a copy, kept only once that read is whole: a read that fails halfway changes nothing,
     // and no line is counted twice.
     let mut held = RECORD.lock().await;
     let mut kept = match held.take() {
         Some(r) if r.settlement == d.settlement => r,
-        _ => {
-            let platform = s.platform().call().await.map_err(|e| e.to_string())?;
-            UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), platform, ..UseRecord::default() }
-        }
+        _ => UseRecord { settlement: d.settlement, to: d.block.saturating_sub(1), ..UseRecord::default() },
     };
     // Read on only to the head the node just followed (agreed by the second RPC when one is named), every log checked
     // against the second's over the same blocks, into a copy kept only once the whole read agrees (R10-CHAIN-2). A
@@ -240,12 +234,14 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     if r.listed.values().any(|e| e.1.is_empty() && e.2.is_empty()) {
         name_entries(r, &crate::listing::held_names(d));
     }
-    let mut h = History { canary_operator: Some(r.platform), ..History::default() };
+    // The canary operator was Settlement's platform (R5.9); Settlement has none since route coins (`fees.platform` = 0), so
+    // no operator is disclosed and no canary set counts until one is.
+    let mut h = History { canary_operator: None, ..History::default() };
     let mut ids: Vec<_> = r.listed.keys().copied().collect();
     ids.sort();
     for id in ids {
         let (contributor, domain, description, at) = r.listed[&id].clone();
-        let ends = r.delisted.get(&id).into_iter().flatten().chain(r.left.get(&contributor).into_iter().flatten()).copied();
+        let ends = r.delisted.get(&id).into_iter().flatten().copied();
         let ended = ended_at(at, ends, r.relisted.get(&id).map(|b| b.as_slice()).unwrap_or(&[])).map(|m| m.0);
         let listed_epoch = at.0 / d.blocks_per_epoch();
         let ended_epoch = ended.map(|b| b / d.blocks_per_epoch());
@@ -288,8 +284,6 @@ async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) 
     let wanted = vec![
         LeanSettlement::EntryDelisted::SIGNATURE_HASH,
         LeanSettlement::EntryRelisted::SIGNATURE_HASH,
-        LeanSettlement::Left::SIGNATURE_HASH,
-        LeanSettlement::Forfeited::SIGNATURE_HASH,
         LeanSettlement::FeeSet::SIGNATURE_HASH,
         LeanSettlement::Claimed::SIGNATURE_HASH,
         LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
@@ -303,14 +297,6 @@ async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) 
             r.delisted.entry(ev.entryId).or_default().push(mark);
         } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
             r.relisted.entry(ev.entryId).or_default().push(mark);
-        } else if let Ok(ev) = LeanSettlement::Left::decode_log(&l.inner) {
-            r.left.entry(ev.identity).or_default().push(mark);
-        } else if let Ok(ev) = LeanSettlement::Forfeited::decode_log(&l.inner) {
-            // A fraud proof ends the wallet's entries as leaving does (R6.16, R3.36). A backer's forfeit has no
-            // reporter and ends nothing.
-            if !ev.reporter.is_zero() {
-                r.left.entry(ev.who).or_default().push(mark);
-            }
         } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
             r.fees.insert(ev.contributor, ev.fee);
         } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {

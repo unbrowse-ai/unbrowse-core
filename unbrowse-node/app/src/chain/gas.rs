@@ -7,9 +7,10 @@ use super::*;
 /// its writes (`gas_short`). Each write is still checked against its own estimate as it is sent (`short_of`), and a
 /// claim is sized to what the node holds (`claim_fits`).
 pub(crate) const WRITE_GAS: u64 = 1_000_000;
-/// The gas deploying the tokens, the pool, seeding it and Settlement (with the DNSSEC verifier its constructor makes)
-/// take together, with room: about 11.6 million on a local Anvil.
-pub(super) const DEPLOY_GAS: u64 = 16_000_000;
+/// The gas deploying the tokens, the pool, seeding it, the domain proofs, the five route-coin contracts and Settlement
+/// (with the DNSSEC verifier, the listings and the failure cap their constructors make) take together, with room: seven
+/// contracts near EIP-170's size, about 4 million each. Re-measure with a devnet deploy (`a_deploy_run_again`).
+pub(super) const DEPLOY_GAS: u64 = 45_000_000;
 
 /// A provider that signs as `signer`, paying its own gas. Nothing is checked ahead: each write checks its own gas as
 /// it is sent (`rpc::mined!`).

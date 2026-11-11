@@ -595,50 +595,33 @@ fn max_held(storage_gb: f64) -> usize {
 pub static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The §6 serving role, run on a tick: when the owner has turned on holding, the node finds other contributors' routes
-/// for the sites it already touches, registers as a holder on-chain and stores each so it serves them (earning the
-/// serving share when a seeker names it). Over the `storage_gb` bound it drops the oldest; turned off, or in light mode
-/// (which serves nothing for others, R1.11), it releases all.
+/// for the sites it already touches and stores each so it serves them to seekers, and the peer network finds it as a
+/// provider for those sites. Over the `storage_gb` bound it drops the oldest; turned off, or in light mode (which
+/// serves nothing for others, R1.11), it drops all.
 ///
-/// `held.json` follows the chain: a hold is kept on record until its release is seen on the chain, so a release that
-/// failed is tried again next tick, and a route the chain already shows held (a hold whose record a crash lost) is
-/// recorded rather than sent again. The first tick after the node starts reconciles the record with the chain.
+/// Holding writes nothing to the chain: the public note that a node serves an entry was `RouteStakes.holdRoute`,
+/// which went with route stakes, and a serving node is paid no share of a fee (`fees.server` = 0, `coin.split`).
+/// `held.json` is the whole record.
 ///
 /// The pilot discovers routes for the sites the node already engages — its own routes and what it already holds —
 /// rather than by its exact DHT position; holding by position is a follow-up (§26, §53).
 pub async fn hold_tick(node: &Arc<Node>) {
     use std::collections::BTreeSet;
     let _one = HOLDS.lock().await;
-    /// The owners whose holds this process has reconciled with the chain.
-    static RECONCILED: std::sync::Mutex<BTreeSet<Address>> = std::sync::Mutex::new(BTreeSet::new());
     let s = store::load_settings();
-    let Ok(me) = chain::owner_address(node.keys.as_ref()) else { return };
     let mut held = store::load_held();
     let mut changed = false;
-    if !RECONCILED.locked().contains(&me) {
-        match reconcile(node, me, &mut held).await {
-            Ok(c) => {
-                if c {
-                    sut_reachable!("a node's held routes were reconciled with the holds the chain shows");
-                }
-                changed |= c;
-                RECONCILED.locked().insert(me);
-            }
-            Err(e) => eprintln!("holding: couldn't read the holds on the chain yet: {e}"),
-        }
-    }
     // A hold with no site to serve it under takes one of the node's places and serves nobody. A listing read later
     // holds it again, with its site.
     let (named, nameless): (Vec<_>, Vec<_>) = held.into_iter().partition(|h| unbrowse_net::site_of(&h.site).is_some());
     held = named;
     if !nameless.is_empty() {
-        held.extend(release_all(node, me, nameless).await);
+        drop(nameless);
         changed = true;
     }
     if !s.hold_routes || s.light {
-        let before = held.len();
-        held = release_all(node, me, held).await;
-        if held.len() != before || changed {
-            let _ = store::save_held(&held);
+        if !held.is_empty() || changed {
+            let _ = store::save_held(&[]);
         }
         return;
     }
@@ -662,14 +645,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
             if held.iter().any(|h| h.entry_id == r.entry_id) {
                 continue;
             }
-            // Held on the chain already (its record lost): the hold is recorded, not sent again to be refused.
-            let on_chain = chain::is_holding(&node.chain, me, &r.entry_id).await.unwrap_or(false);
-            if on_chain {
-                sut_reachable!("a hold the chain already had was recorded instead of sent again", &serde_json::json!({ "entry": r.entry_id }));
-            }
-            if !on_chain && chain::hold_entry(&node.chain, node.keys.as_ref(), &r.entry_id, true).await.is_err() {
-                continue;
-            }
             held.push(store::HeldRoute {
                 entry_id: r.entry_id,
                 site: site.clone(),
@@ -678,7 +653,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 fee: r.fee,
                 held_at: store::now(),
             });
-            // Kept at once: a hold on the chain is never left without its record by a later step of the tick.
             let _ = store::save_held(&held);
             changed = true;
             store::log_activity(&store::Activity {
@@ -686,21 +660,20 @@ pub async fn hold_tick(node: &Arc<Node>) {
                 who: "Node".into(),
                 site: site.clone(),
                 what: "Held a route to serve for others".into(),
-                kind: "bond".into(),
+                kind: "serve".into(),
                 result: "done".into(),
                 ms: None,
                 unb: None,
                 tx: None,
-                note: Some("Earns the 5% serving share when a seeker routes through this node".into()),
+                note: Some("Served to seekers that route through this node".into()),
             });
         }
     }
-    // Over the bound: drop the oldest, releasing each on-chain; one whose release fails stays held and on record.
+    // Over the bound: drop the oldest.
     if held.len() > cap {
         held.sort_by_key(|a| a.held_at);
         let drop = held.len() - cap;
-        let over: Vec<store::HeldRoute> = held.drain(0..drop).collect();
-        held.extend(release_all(node, me, over).await);
+        held.drain(0..drop);
         changed = true;
     }
     if changed {
@@ -712,50 +685,6 @@ pub async fn hold_tick(node: &Arc<Node>) {
             let _ = net.provide(&site).await;
         }
     }
-}
-
-/// Releases each hold on the chain. Returns those still held: a release that failed while the chain still shows the
-/// hold. One the chain no longer shows held is gone whether or not this release was the one that ended it.
-pub(crate) async fn release_all(node: &Node, me: Address, held: Vec<store::HeldRoute>) -> Vec<store::HeldRoute> {
-    let mut kept = Vec::new();
-    for h in held {
-        if let Err(e) = chain::hold_entry(&node.chain, node.keys.as_ref(), &h.entry_id, false).await {
-            if chain::is_holding(&node.chain, me, &h.entry_id).await.unwrap_or(true) {
-                sut_reachable!("a hold whose release failed stayed on record to be released again", &serde_json::json!({ "entry": h.entry_id }));
-                eprintln!("holding: couldn't release {}, tried again next tick: {e}", h.entry_id);
-                kept.push(h);
-            }
-        }
-    }
-    kept
-}
-
-/// Makes `held` what the chain holds for this node: a record the chain doesn't show held is dropped, and a hold the
-/// chain shows with no record (a crash between the hold and its record) is recorded, from the entry as listed, so it
-/// is served, or released when holding is off. Returns whether `held` changed.
-async fn reconcile(node: &Node, me: Address, held: &mut Vec<store::HeldRoute>) -> Result<bool, String> {
-    let on_chain = chain::holds_of(&node.chain, me).await?;
-    let before = held.len();
-    held.retain(|h| h.entry_id.parse::<FixedBytes<32>>().is_ok_and(|id| on_chain.contains(&id)));
-    let mut changed = held.len() != before;
-    let missing: Vec<FixedBytes<32>> =
-        on_chain.iter().filter(|id| !held.iter().any(|h| h.entry_id.parse::<FixedBytes<32>>().ok().as_ref() == Some(*id))).copied().collect();
-    if !missing.is_empty() {
-        let listed = chain::listed_entries(&node.chain).await?;
-        for id in missing {
-            let e = listed.iter().find(|e| e.entry_id == id);
-            held.push(store::HeldRoute {
-                entry_id: format!("{id:#x}"),
-                site: e.map(|e| e.domain.clone()).unwrap_or_default(),
-                contributor: e.map(|e| format!("{:#x}", e.contributor)).unwrap_or_default(),
-                description: e.map(|e| e.description.clone()).unwrap_or_default(),
-                fee: e.map(|e| e.fee).unwrap_or_default(),
-                held_at: store::now(),
-            });
-            changed = true;
-        }
-    }
-    Ok(changed)
 }
 
 /// What other contributors charge for routes to the sites this node lists: the median of their fees, as the peer
@@ -967,76 +896,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// What `held.json` records is what the chain holds once a tick has run: a hold whose record a crash lost is found
-    /// and released with holding off, a record of a hold the chain doesn't show is dropped, and a release that failed
-    /// is kept on record and done at a later tick. `cargo test -p unbrowse-node-app peers -- --ignored`
-    #[tokio::test]
-    #[ignore = "needs Anvil"]
-    async fn holding_on_chain_converges_to_held_json() {
-        use crate::testchain;
-        let _one = testchain::one_at_a_time().await;
-        let home = testchain::home("holding");
-        std::env::set_var("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string());
-        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
-        let n = testchain::node("h");
-        n.chain.start().await.expect("the devnet");
-        let cut = testchain::Cut::to(chain::url().port().unwrap());
-        std::env::set_var("UNBROWSE_DEVNET_PORT", cut.port.to_string());
-        let me = chain::owner_address(n.keys.as_ref()).unwrap();
-        let entry = |i: u8| format!("{:#x}", FixedBytes::<32>::repeat_byte(i));
-        let record = |id: String| store::HeldRoute { entry_id: id, site: "example.com".into(), contributor: String::new(), description: String::new(), fee: 0.0, held_at: 1 };
-        let holds = |id: String| {
-            let n = n.clone();
-            async move { chain::is_holding(&n.chain, me, &id).await.unwrap() }
-        };
-
-        // Held on the chain with no record (a crash between the hold and its record), and a record of a hold the chain
-        // doesn't show. Holding is off.
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(1), true).await.unwrap();
-        store::save_held(&[record(entry(2))]).unwrap();
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty());
-        assert!(!holds(entry(1)).await, "the lost hold is released");
-
-        // A release that fails while the chain is cut off stays on record, and is done once it answers.
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry(3), true).await.unwrap();
-        store::save_held(&[record(entry(3))]).unwrap();
-        cut.set(false);
-        hold_tick(&n).await;
-        assert_eq!(store::load_held().iter().map(|h| h.entry_id.clone()).collect::<Vec<_>>(), [entry(3)], "kept until it is released");
-        cut.set(true);
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty());
-        assert!(!holds(entry(3)).await);
-        drop(n);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// A hold whose record a crash lost, on an entry this node holds no listing of, has no site to serve it under. Kept,
-    /// it would take one of the node's places for good and serve nobody: it is released, and a listing read later
-    /// holds the route again whole.
-    #[tokio::test]
-    #[ignore = "needs Anvil"]
-    async fn a_hold_with_no_site_gives_its_place_back() {
-        use crate::testchain;
-        let _one = testchain::one_at_a_time().await;
-        let home = testchain::home("holding-nameless");
-        let _env = testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
-        let n = testchain::node("nameless");
-        n.chain.start().await.expect("the devnet");
-        let mut set = store::load_settings();
-        set.hold_routes = true;
-        store::save_settings(&set).unwrap();
-        let me = chain::owner_address(n.keys.as_ref()).unwrap();
-        let entry = format!("{:#x}", FixedBytes::<32>::repeat_byte(4));
-        chain::hold_entry(&n.chain, n.keys.as_ref(), &entry, true).await.unwrap();
-        hold_tick(&n).await;
-        assert!(store::load_held().is_empty(), "{:?}", store::load_held().iter().map(|h| h.site.clone()).collect::<Vec<_>>());
-        assert!(!chain::is_holding(&n.chain, me, &entry).await.unwrap(), "and the chain agrees");
-        drop(n);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
     /// A keeper serves what it can back, and only when its owner chose to: a body on disk, a listing still standing,
     /// and nothing in light mode.
     #[test]
@@ -1149,8 +1008,7 @@ mod tests {
         let (root, proofs) = chain::merkle(&[unposted.leaf, FixedBytes::repeat_byte(9)]);
         (unposted.root, unposted.proof) = (root, proofs[0].clone());
         assert!(listing::verify(&b.chain, &unposted).await.unwrap_err().contains("no posted root"));
-        // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder and
-        // it earns the serving share. b engages example.com (a walked profile), which seeds what it holds.
+        // b turns on the serving role (§6): it holds a's route and serves it, so a line it serves names it a holder. b engages example.com (a walked profile), which seeds what it holds.
         std::fs::create_dir_all(store::profiles_dir().join("example.com")).unwrap();
         let mut set = store::load_settings();
         set.hold_routes = true;
@@ -1160,8 +1018,6 @@ mod tests {
         let entry_hex = format!("{:#x}", chain::test_entry("route-flights"));
         assert_eq!(held.len(), 1, "b holds a's route");
         assert_eq!(held[0].entry_id, entry_hex);
-        let b_me = chain::owner_address(b.keys.as_ref()).unwrap();
-        assert!(chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "b is a holder on-chain");
         let served = ServedListings(b.clone()).site("example.com").await;
         assert!(served.iter().any(|l| l.entry_id == entry_hex), "b serves the held route to seekers");
 
@@ -1170,7 +1026,6 @@ mod tests {
         store::save_settings(&set).unwrap();
         hold_tick(&b).await;
         assert!(store::load_held().is_empty(), "b drops its held routes");
-        assert!(!chain::is_holding(&b.chain, b_me, &entry_hex).await.unwrap(), "and releases them on-chain");
 
         // Once a delists, its listing no longer checks.
         crate::delist_route(&a, "route-flights".into()).await.unwrap();

@@ -9,7 +9,6 @@ mod applinks;
 mod arc;
 mod autobounty;
 mod autolist;
-mod autostake;
 mod browse;
 mod browsers;
 mod build_config;
@@ -415,8 +414,9 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     // forgets every code as it goes off: a save from a stale read turns it neither way.
     settings.keep_card_codes = kept.keep_card_codes;
     store::check_max_fetch(settings.max_fetch_usdc)?;
-    store::check_auto_stake(settings.auto_stake_unb)?;
-    store::check_max_fetch(settings.check_budget_usdc).map_err(|_| "the check budget is a sum of USDC, zero or more".to_string())?;
+    if !(settings.coin_dev_buy_unb.is_finite() && settings.coin_dev_buy_unb >= 0.0) {
+        return Err("the coin listing default is some UNB, zero (none) or more".into());
+    }
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
             return Err(format!("{what} is a sum of USDC, zero or more"));
@@ -878,11 +878,9 @@ fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
         change(&mut s);
         Some(("save_settings", json!({ "settings": s })))
     };
-    let budget = |unb: &str| unb.trim().parse::<f64>().ok();
+    let unb = |unb: &str| unb.trim().parse::<f64>().ok();
     match argv {
-        ["auto-stake", "on"] => Some(("earn_from_use", json!({ "on": true, "budget_unb": null }))),
-        ["auto-stake", "on", unb] => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
-        ["auto-stake", unb] if !matches!(*unb, "off" | "0") => Some(("earn_from_use", json!({ "on": true, "budget_unb": budget(unb) }))),
+        ["coin", "dev-buy", amount] => Some(("coin_dev_buy", json!({ "unb": unb(amount) }))),
         ["share", mode] => build_config::share_mode(Some(mode)).and_then(|m| settings(&|s| s.share_routes = m)),
         ["update", "channel", which] if *which == "auto" || update::Channel::parse(which).is_some() => {
             settings(&|s| s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string()))
@@ -1170,264 +1168,52 @@ async fn wallet_send(node: St<'_>, to: String, amount: f64) -> Result<String, St
     done(node, chain::send_usdc(&node.chain, node.key()?, to, amount).await).await
 }
 
-async fn withdraw_vested(node: St<'_>) -> Result<String, String> {
-    let to = link::payout(node).await?;
-    let tx = chain::withdraw_vested_to(&node.chain, node.key()?, to).await?;
+// ---- route coins (spec ch. 6; `chain::coins`) ----
+
+/// An entry id as the owner names it, under `k`.
+fn entry_arg(a: &serde_json::Value, k: &str) -> Result<alloy::primitives::FixedBytes<32>, OwnerError> {
+    let s: String = arg(a, k)?;
+    s.trim().parse().map_err(|_| OwnerError::Failed(format!("{k}: {} isn't an entry id (0x and 64 hex digits)", s.trim())))
+}
+
+async fn coin_done(node: &Node, r: Result<chain::coins::CoinDone, String>) -> Result<chain::coins::CoinDone, String> {
     node.events.emit("activity", ());
-    Ok(tx.unwrap_or_default())
+    r
 }
 
-async fn stake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::stake_route(&node.chain, node.key()?, &id, amount).await).await
-}
-
-async fn unstake_route(node: St<'_>, id: String, amount: f64) -> Result<String, String> {
-    done(node, chain::unstake_route(&node.chain, node.key()?, &id, amount).await).await
-}
-
-async fn collect_pool(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::collect_pool(&node.chain, node.key()?, &id).await).await
-}
-
-async fn release_route(node: St<'_>, id: String) -> Result<String, String> {
-    done(node, chain::release_route(&node.chain, node.key()?, &id).await).await
-}
-
-/// What a check did: the paid fetch's line, and the claim that put it on chain (R6.27, R6.29).
+/// The listing default `coin_dev_buy_unb` (`open.coin-dev-buy-default`): 0, off, until the owner sets one.
 #[derive(Serialize)]
-pub(crate) struct Checked {
-    route: String,
-    entry: String,
-    claim: Option<String>,
-    stake: chain::RouteStake,
+struct DevBuy {
+    unb: f64,
 }
 
-/// Checks route `id` now (R6.27): a paid fetch of another identity's entry on it, at least at the price its signed
-/// listing lists, made by this node's first agent key and submitted by this node itself at once through the court's
-/// `check`, carrying that listing and its terms, so no payee can hold the check back (R6.29).
-async fn check_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    run_check_with(node, &id, inputs).await
-}
-
-async fn run_check(node: &Arc<Node>, id: &str) -> Result<Checked, String> {
-    run_check_with(node, id, HashMap::new()).await
-}
-
-async fn run_check_with(node: &Arc<Node>, id: &str, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    let key = chain::route_key(id)?;
-    run_check_through_with(node, id, check_through(node, &autostake::load()?, key), inputs).await
-}
-
-/// The entry route `key` is checked through: the one the agent picked, else a body listed for the route whose signed
-/// listing this node read, this run or kept from before (every entry is a body's, `Listings.entryIdOf`), else the
-/// route key itself, which names an entry only when nothing else is known and is refused as none.
-fn check_through(node: &Node, book: &autostake::Book, key: alloy::primitives::FixedBytes<32>) -> alloy::primitives::FixedBytes<32> {
-    book.picks
-        .get(&format!("{key:#x}"))
-        .and_then(|p| p.entry.parse().ok())
-        .or_else(|| node.share.entry_on(key))
-        .or_else(|| node.chain.deployed().ok().and_then(|d| listing::known_entry_on(&d, key)))
-        .unwrap_or(key)
-}
-
-/// A check of route `id` through entry `through` (R6.27).
-pub(crate) async fn run_check_through(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>) -> Result<Checked, String> {
-    run_check_through_with(node, id, through, HashMap::new()).await
-}
-
-async fn run_check_through_with(node: &Arc<Node>, id: &str, through: alloy::primitives::FixedBytes<32>, inputs: HashMap<String, String>) -> Result<Checked, String> {
-    let entry = format!("{through:#x}");
-    let me = chain::owner_address(node.key()?)?;
-    // An entry no claim has credited yet (every new listing, R2.18) is credited from its signed, rooted listing first:
-    // anyone may (`Listings.show`), and the check needs an entry on the chain to pay and to record.
-    let (contributor, ev) = match chain::entry_by_hash(&node.chain, through).await? {
-        Some(found) => found,
-        None => {
-            let listed = share::listing_of(node, through)
-                .await
-                .map_err(|e| format!("no live entry on that route to check through: search the route's site first, so this node reads its listing ({e})"))?;
-            // Refused before the show's gas is spent, as it is again below for a credited entry.
-            if listed.contributor == me || listed.contributor == listing::lister_wallet(&node.chain, node.key()?).await? {
-                return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
-            }
-            chain::show_listing(&node.chain, node.key()?, &listed.proven).await?;
-            chain::entry_by_hash(&node.chain, through).await?.ok_or("the entry's listing was shown, and the chain still holds no entry for it")?
-        }
-    };
-    if contributor == me || contributor == listing::lister_wallet(&node.chain, node.key()?).await? {
-        return Err("the route's entry is this node's own: a check pays another identity's entry (§73.5 item 2)".into());
+fn set_coin_dev_buy(unb: f64) -> Result<DevBuy, String> {
+    if !(unb >= 0.0) || !unb.is_finite() {
+        return Err("the default first buy is some UNB, or 0 for none".into());
     }
-    if !ev.live {
-        return Err("the route's entry is delisted".into());
-    }
-    // The key that lasts longest (zero never expires): one that has expired pays nobody, and a provider refuses it.
-    let a = agents::list()
-        .into_iter()
-        .filter(|a| !a.revoked)
-        .max_by_key(|a| if a.expires == 0 { u64::MAX } else { a.expires })
-        .ok_or("no agent key to pay with: make one first")?;
-    // The entry's signed listing: the check carries it, and the fetch pays at least the price it lists.
-    let listed = share::listing_of(node, through).await?;
-    let ran = api::call_entry(node, &a, &entry, inputs, "", true, Vec::new()).await.map_err(|(_, m)| m)?;
-    // A use that failed is a failed line, never a check: say so rather than answer a check with nothing claimed.
-    if ran["ok"] == serde_json::Value::Bool(false) {
-        return Err(format!("the check's call failed, so it checked nothing: {}", ran["error"].as_str().unwrap_or("the route failed")));
-    }
-    let epoch = chain::current_epoch(&node.chain).await?;
-    let claim = chain::check_lines(&node.chain, node.key()?, a.index, epoch, through, &listed.proven.listing).await?;
-    let stake = chain::route_stake(&node.chain, node.key()?, id).await?;
-    Ok(Checked { route: id.to_string(), entry, claim, stake })
+    let _held = store::settings_held();
+    let mut s = store::load_settings();
+    s.coin_dev_buy_unb = unb;
+    store::save_settings(&s)?;
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: "You".into(),
+        site: String::new(),
+        what: if unb > 0.0 { format!("Listing launches each entry's coin with a first buy of {unb} UNB") } else { "Listing launches no coin by itself".into() },
+        kind: "coin".into(),
+        result: "done".into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: Some("Once a claim credits an entry to this wallet, the node launches its coin with that buy, from your UNB".into()),
+    });
+    Ok(DevBuy { unb })
 }
 
-/// The verifier (R6.27): a route this node stakes on is checked while its stake there isn't counting
-/// (`chain::check_due`). One check is all it needs, so this spends nothing on a route already counted (spec §91). Runs
-/// with each claim pass.
-async fn verify_pass(node: &Arc<Node>) {
-    let Ok(epoch) = chain::current_epoch(&node.chain).await else { return };
-    for id in store::load_stakes() {
-        let Ok(st) = chain::route_stake(&node.chain, match node.key() { Ok(k) => k, Err(_) => return }, &id).await else { continue };
-        if !chain::check_due(&st) {
-            continue;
-        }
-        // The route's entry, by its key: the owner may have named the route by its id or by the key itself.
-        let Ok(key) = chain::route_key(&id) else { continue };
-        let Ok(book) = autostake::load() else { return };
-        // Checked through the entry the agent picked, if it picked the route, else one of the route's this node read.
-        let through = check_through(node, &book, key);
-        // A check pays the fee, never under the listed price (R6.29).
-        let price = match share::listing_of(node, through).await {
-            Ok(v) => v.fee,
-            _ => continue,
-        };
-        // A route the agent picked spends the check budget (§74.1 item 5).
-        let rk = format!("{key:#x}");
-        if book.picks.contains_key(&rk) {
-            let budget = store::load_settings().check_budget();
-            let fits = autostake::edit(|b| {
-                let fits = b.check_fits(epoch, price, budget);
-                if fits {
-                    *b.check_spent.entry(epoch).or_default() += price;
-                }
-                fits
-            });
-            if !fits.await.unwrap_or(false) {
-                continue;
-            }
-        }
-        match run_check(node, &id).await {
-            Ok(c) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Checked route {id}"),
-                kind: "bond".into(),
-                result: "done".into(),
-                ms: None,
-                unb: None,
-                tx: c.claim,
-                note: Some("its stake counts from the next epoch's close, until it is taken off".into()),
-            }),
-            Err(e) => store::log_activity(&store::Activity {
-                at: store::now(),
-                who: "verifier".into(),
-                site: String::new(),
-                what: format!("Couldn't check route {id}"),
-                kind: "bond".into(),
-                result: "failed".into(),
-                ms: None,
-                unb: None,
-                tx: None,
-                note: Some(e),
-            }),
-        }
-    }
-}
+// ---- domains (R4.15): a re-check of a binding that took one of the owner's domains ----
 
-/// The routes and entries this wallet backs, and the risk of backing them (spec §74.1 item 5).
-async fn backing(node: St<'_>) -> Result<autostake::Backing, String> {
-    autostake::backing(node).await
-}
-
-async fn fraud_commit(node: St<'_>, proof: chain::ProofListings) -> Result<FraudCommitted, String> {
-    let (tx, pair) = chain::fraud_commit(&node.chain, node.key()?, &proof).await?;
-    Ok(FraudCommitted { tx: done(node, Ok(tx)).await?, pair })
-}
-
-#[derive(Serialize)]
-struct FraudCommitted {
-    tx: String,
-    pair: String,
-}
-
-async fn fraud_reveal(node: St<'_>, proof: chain::ProofListings) -> Result<String, String> {
-    done(node, chain::fraud_reveal(&node.chain, node.key()?, &proof).await).await
-}
-
-async fn register_backers(node: St<'_>, id: String) -> Result<u32, String> {
-    chain::register_backers(&node.chain, node.key()?, &id).await
-}
-
-async fn fraud_close(node: St<'_>, pair: String, id: String) -> Result<String, String> {
-    done(node, chain::fraud_close(&node.chain, node.key()?, &pair, &id).await).await
-}
-
-async fn mark_broken(node: St<'_>, id: String, version: u64) -> Result<String, String> {
-    done(node, chain::mark_broken(&node.chain, node.key()?, &id, version).await).await
-}
-
-#[derive(Serialize)]
-struct VoteCommitted {
-    tx: String,
-    salt: String,
-}
-
-async fn vote_commit(node: St<'_>, pair: String, accidental: bool) -> Result<VoteCommitted, String> {
-    let (tx, salt) = chain::vote_commit(&node.chain, node.key()?, &pair, accidental).await?;
-    Ok(VoteCommitted { tx, salt })
-}
-
-async fn vote_reveal(node: St<'_>, pair: String, accidental: bool, salt: String) -> Result<String, String> {
-    chain::vote_reveal(&node.chain, node.key()?, &pair, accidental, &salt).await
-}
-
-async fn unbond(node: St<'_>) -> Result<String, String> {
-    done(node, chain::unbond(&node.chain, node.key()?).await).await
-}
-
-#[derive(Serialize)]
-struct LeftNetwork {
-    tx: String,
-    /// The epoch the stake has cooled off its routes by, and the node pays the UNB back.
-    back_at: u64,
-}
-
-/// The owner stops listing for good: every route stops being shared and spread, every route stake is taken off, and the
-/// wallet leaves (R6.14): the stake cools `claims.unbond` epochs off its routes, and the node pays it back then.
-async fn leave_network(node: St<'_>) -> Result<LeftNetwork, String> {
-    let (tx, back_at) = chain::leave(&node.chain, node.key()?).await?;
-    let listed: Vec<store::Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).collect();
-    for r in &listed {
-        // The wallet has left whatever one record does: the rest still stop, and the answer still names the transaction.
-        let marked = store::update_route(&r.id, |r| {
-            r.share = Some(false);
-            if let Some(l) = r.listing.as_mut() {
-                l.live = false;
-            }
-        });
-        if let Err(e) = marked {
-            eprintln!("leaving: {}: {e}", r.id);
-        }
-    }
-    peers::listings_changed().await;
-    // The nodes that keep a copy hear of it in seconds, as they do of a delist.
-    for r in &listed {
-        share::stop_serving_own(node, &r.id).await;
-        if let Some(e) = r.listing.as_ref().and_then(|l| l.entry_id.parse::<alloy::primitives::FixedBytes<32>>().ok()) {
-            share::announce_delist(node, &r.site, e).await;
-        }
-    }
-    node.events.emit("activity", ());
-    Ok(LeftNetwork { tx, back_at })
+async fn domain_recheck(node: St<'_>, domain: String) -> Result<String, String> {
+    done(node, witness::recheck(node, &domain).await).await
 }
 
 async fn advance_day(node: St<'_>) -> Result<(), String> {
@@ -1698,60 +1484,53 @@ async fn mend_listings(node: St<'_>) {
     }
 }
 
-async fn hold_route(node: St<'_>, id: String, on: bool) -> Result<(), String> {
-    let route = store::load_route(&id).ok_or("no such route")?;
-    let entry = route.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| route.fetched.as_ref().map(|f| f.entry_id.clone())).ok_or("the route has no entry: list it first")?;
-    chain::hold_entry(&node.chain, node.key()?, &entry, on).await?;
-    node.events.emit("activity", ());
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct RouteChain {
     id: String,
     listed: bool,
     live: bool,
     fee: f64,
+    /// Whether this node holds the route to serve for others (`held.json`; nothing on chain).
     held: bool,
-    /// This node's stake on the route (R6.24 to R6.27): UNB staked, whether it counts, USDC earned to collect, the epoch
-    /// of its last check, `lapse` (the chain's name for the epoch it began counting; stake doesn't lapse), and stake
-    /// taken off and still cooling.
+    /// The entry's route coin, once launched (`coin.per-entry`), the coins of it the owner's wallet holds staked and
+    /// unstaked, and the entry's rank (`rank.score`, in UNB; 0 is no rank).
+    coin: Option<String>,
     staked: f64,
-    stake_counts: bool,
-    pool_earned: f64,
-    last_check: u64,
-    lapse: u64,
-    cooling: f64,
+    held_coins: f64,
+    rank: f64,
 }
 
-/// What the chain says about each route: listed, its fee, held by this node, and this node's stake on it.
+/// What the chain says about each route: listed, its fee, held by this node, and its coin, the owner's stake in it and
+/// its rank.
 async fn routes_on_chain(node: St<'_>) -> Result<Vec<RouteChain>, String> {
     let mut out = Vec::new();
-    let me = chain::owner_address(node.key()?)?;
-    for r in store::load_routes() {
+    let held: std::collections::HashSet<String> = store::load_held().into_iter().map(|h| h.entry_id.to_ascii_lowercase()).collect();
+    let mine = chain::coins::holdings(&node.chain, node.key()?).await.unwrap_or_default();
+    let routes = store::load_routes();
+    let ids: Vec<alloy::primitives::FixedBytes<32>> = routes
+        .iter()
+        .filter_map(|r| r.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.clone())))
+        .filter_map(|e| e.parse().ok())
+        .collect();
+    let ranks = chain::coins::ranks(&node.chain, &ids, chain::coins::RANK_WAIT).await;
+    for r in routes {
         let entry = r.listing.as_ref().map(|l| l.entry_id.clone()).or_else(|| r.fetched.as_ref().map(|f| f.entry_id.clone()));
         let id = entry.as_deref().and_then(|e| e.parse::<alloy::primitives::FixedBytes<32>>().ok());
         let e = match id {
             Some(id) => chain::entry_by_hash(&node.chain, id).await?.map(|(_, e)| e),
             None => None,
         };
-        let held = match &entry {
-            Some(x) => chain::is_holding(&node.chain, me, x).await.unwrap_or(false),
-            None => false,
-        };
-        let st = chain::route_stake(&node.chain, node.key()?, &r.id).await.unwrap_or_default();
+        let h = id.and_then(|id| mine.coins.iter().find(|h| h.entry.parse::<alloy::primitives::FixedBytes<32>>().ok() == Some(id)));
         out.push(RouteChain {
             id: r.id,
             listed: e.is_some(),
             live: e.as_ref().is_some_and(|e| e.live),
             fee: e.map(|e| e.fee).unwrap_or(0.0),
-            held,
-            staked: st.staked,
-            stake_counts: st.counts,
-            pool_earned: st.earned,
-            last_check: st.last_check,
-            lapse: st.lapse,
-            cooling: st.cooling,
+            held: entry.as_ref().is_some_and(|x| held.contains(&x.to_ascii_lowercase())),
+            coin: h.map(|h| h.coin.clone()),
+            staked: h.map_or(0.0, |h| h.lots.iter().map(|l| l.earning + l.pending).sum()),
+            held_coins: h.map_or(0.0, |h| h.held),
+            rank: id.and_then(|id| ranks.get(&id)).map_or(0.0, |r| r.score),
         });
     }
     Ok(out)
@@ -1778,8 +1557,10 @@ async fn agents_spend(node: St<'_>) -> Result<Vec<AgentSpend>, String> {
 /// Claims every agent's passed lines for this epoch and the last (the claim window is one epoch), and the lines other
 /// nodes' agents sent for calls this node served, and those it holds as a watchtower: now, when the owner asks, or once
 /// they are worth their gas, as the claim loop does (`chain::ClaimWhen`), then the burn batch if this epoch's is due
-/// (`chain::burn_batch`) and any withheld USDC still waiting to be staked (`chain::stake_held`). One claim that fails
-/// doesn't hold up the others: each is tried, and the first failure is reported after.
+/// (`chain::burn_batch`); and for the owner's own payers, the coin buys a fetch parked (`coins::complete_own_buys`),
+/// route shares Settlement held (`coins::send_own_held`) and a sample of a held coin's price when one is due
+/// (`coins::poke_due`). One claim that fails doesn't hold up the others: each is tried, and the first failure is
+/// reported after.
 async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     let epoch = chain::current_epoch(&node.chain).await?;
     // The pass below visits only the windows still open. What closed unclaimed is said, or a node that was away never would.
@@ -1807,8 +1588,16 @@ async fn claim_all(node: &Node, when: chain::ClaimWhen) -> Result<u32, String> {
     if let Err(e) = chain::burn_batch(&node.chain, node.key()?, when).await {
         failed.get_or_insert(e);
     }
-    // Withheld USDC a claim couldn't swap waits until this wallet swaps it into stake (R6.9).
-    if let Err(e) = chain::stake_held(&node.chain, node.key()?).await {
+    // A fetch's buy that couldn't run in its claim is parked for (coin, payer): the owner's own are completed here, as
+    // the route shares Settlement held when the fetch's call failed are sent on, and the coins they buy are sampled for
+    // the fetch's drift bound (`chain::coins`). None of these is a claim, so none is counted; a failure is said.
+    if let Err(e) = chain::coins::send_own_held(&node.chain, node.key()?).await {
+        failed.get_or_insert(e);
+    }
+    if let Err(e) = chain::coins::complete_own_buys(&node.chain, node.key()?).await {
+        failed.get_or_insert(e);
+    }
+    if let Err(e) = chain::coins::poke_due(&node.chain, node.key()?).await {
         failed.get_or_insert(e);
     }
     if n > 0 {
@@ -2067,8 +1856,6 @@ fn browser_cli(args: &[String]) -> i32 {
     }
 }
 
-/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`), each with what is vesting,
-/// withdrawable, withdrawn, withheld into the bond, still to collect and held.
 /// `unbrowse-node money`: the balance in dollars, what agents can spend, what starts the node, each agent's daily
 /// limit, earnings, and where to add funds (`money`).
 fn money_cli() -> i32 {
@@ -2092,7 +1879,7 @@ fn money_cli() -> i32 {
                 println!("  {}: ${} of a ${} daily limit spent today", a["name"].as_str().unwrap_or_default(), s(&a["spent_today"]), s(&a["daily_limit"]));
             }
             let e = &v["earnings"];
-            println!("Earnings: ${} available, ${} on hold; security hold {} UNB", s(&e["available"]), s(&e["on_hold"]), s(&e["security_hold"]));
+            println!("Earnings: ${} ready to take (`unbrowse-node coin` lists your route coins and what their stake earned)", s(&e["available"]));
             if let Some(url) = v["add_funds_url"].as_str() {
                 println!("Add funds: {url}");
             }
@@ -2105,20 +1892,21 @@ fn money_cli() -> i32 {
     }
 }
 
+/// `unbrowse-node earnings`: what the wallet earned, by where it came from (`earnings::of`): its coin stakes, the fetch's
+/// fallback as a contributor, and the route share its entries sent to their coins; each claimed and still to take.
 fn earnings_cli() -> i32 {
     match owner_call("earnings", serde_json::json!({})) {
         Ok(v) => {
             let row = |name: &str, l: &serde_json::Value| {
                 let n = |k: &str| l[k].as_f64().unwrap_or(0.0);
-                println!(
-                    "{name:<16} earned {:>10.6}  vesting {:>10.6}  withdrawable {:>10.6}  withdrawn {:>10.6}  to bond {:>10.6}  to collect {:>10.6}  held {:>10.6}",
-                    n("earned"), n("vesting"), n("withdrawable"), n("withdrawn"), n("to_bond"), n("uncollected"), n("held")
-                );
+                println!("{name:<18} earned {:>10.6}  taken {:>10.6}  to take {:>10.6}", n("earned"), n("claimed"), n("to_claim"));
             };
-            row("from your routes", &v["routes"]);
-            row("from serving", &v["serving"]);
-            row("from verifying", &v["verifying"]);
-            println!("in all: ${} on hold, ${} available to cash out to your account (the Money screen's Cash out)", money::usdc(v["vesting"].as_f64().unwrap_or(0.0)), money::usdc(v["withdrawable"].as_f64().unwrap_or(0.0)));
+            row("from staking", &v["staking"]);
+            row("as contributor", &v["contributor"]);
+            let n = |k: &str| v[k].as_f64().unwrap_or(0.0);
+            println!("pool fees to your stake: {:.6} UNB and {:.6} coins", n("pool_fees_unb"), n("pool_fees_coins"));
+            println!("your entries' lines sent {} USDC to their coins, which pays whoever stakes them", money::usdc(n("routes_paid")));
+            println!("in all: ${} to take to your account (collect_earnings, or the Money screen's Cash out)", money::usdc(n("to_claim")));
             0
         }
         Err(e) => {
@@ -2870,95 +2658,46 @@ fn network_cli(args: &[String]) -> i32 {
     }
 }
 
-/// What "Earn from routes I use" asks for when it is turned on with no budget (spec §76.1 item 3): the budget is stake at
-/// risk (R6.35), so it starts at 0 and the node never picks one.
-pub const NEEDS_BUDGET: &str = "Earn from routes I use needs a budget: the most UNB of your bond the node may stake on the routes your agents use (budget_unb, above 0). It starts at 0, and the node never picks one, because that stake is at risk.";
-
-#[derive(Serialize)]
-struct Earning {
-    /// The most UNB of the bond the node stakes by its agents' use or pick; 0 is off.
-    budget_unb: f64,
-    /// What the stake risks, said whenever it is turned on.
-    risk: &'static str,
-}
-
-/// "Earn from routes I use" (spec §74, §75.3, §76.1 item 3): on with the budget the owner gives, or off. On with no
-/// budget, or with 0, is refused with `NEEDS_BUDGET`: the node never picks a budget for the owner. Off sets it to 0, and
-/// stake by use comes off at the next epoch close, and cools.
-fn earn_from_use(on: bool, budget_unb: Option<f64>) -> Result<Earning, String> {
-    let budget = match (on, budget_unb) {
-        (false, _) => 0.0,
-        (true, Some(b)) if b.is_finite() && b > 0.0 => b,
-        (true, _) => return Err(NEEDS_BUDGET.into()),
-    };
-    let _held = store::settings_held();
-    let mut s = store::load_settings();
-    let was = s.auto_stake();
-    s.auto_stake_unb = budget;
-    store::save_settings(&s)?;
-    if was != budget {
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: "You".into(),
-            site: String::new(),
-            what: if budget > 0.0 { "Turned on Earn from routes I use".into() } else { "Turned off Earn from routes I use".into() },
-            kind: "wallet".into(),
-            result: "done".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: Some(if budget > 0.0 { format!("A budget of {budget} UNB, from the next epoch close. {}", autostake::RISK) } else { "Stake by use comes off at the next epoch close, and cools".into() }),
-        });
-    }
-    Ok(Earning { budget_unb: budget, risk: autostake::RISK })
-}
-
-/// `unbrowse-node auto-stake [on <unb> | off | <unb>]`: Earn from routes I use (spec §74): the most UNB of the bond the
-/// node stakes on the routes its agents pay for, or pick, or setting it. `on` alone is refused: it needs a budget. Turning
-/// it on says the risk first.
-fn auto_stake_cli(args: &[String]) -> i32 {
-    let s = store::load_settings();
+/// `unbrowse-node coin ...`: the owner's route coins (spec ch. 6), each through its owner command (`coin_*`):
+/// - `coin` / `coin list`: what the wallet holds per coin, staked lots, earnings to claim and parked buys;
+/// - `coin launch <entry> <unb>`: launches an entry of this wallet's with that first buy;
+/// - `coin buy <entry> <unb>` / `coin sell <entry> <coins>`: a trade at the quote less 1%;
+/// - `coin stake <entry> <coins> [<delay seconds>]`, `coin unstake <entry> <delay seconds> <coins>`,
+///   `coin withdraw <entry> <delay seconds>`, `coin claim <entry>`;
+/// - `coin delay [<seconds>]`: the exit delay a fetch's stake for this wallet uses;
+/// - `coin dev-buy [<unb>]`: the first buy listing launches a newly credited entry's coin with; 0 is none (the default).
+fn coin_cli(args: &[String]) -> i32 {
+    use serde_json::json;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    let turn = |b: Option<&str>| -> Result<f64, String> {
-        let b = match b {
-            None => None,
-            Some(t) => Some(t.trim().parse::<f64>().map_err(|_| NEEDS_BUDGET.to_string())?),
-        };
-        earn_from_use(true, b).map(|e| e.budget_unb)
-    };
-    let said = match a.as_slice() {
-        [] => {
-            let b = s.auto_stake();
-            if b == 0.0 {
-                println!("off: the node stakes on no route by its agents' use (unbrowse-node auto-stake on <unb> turns it on with that budget)");
-            } else {
-                println!("{b} UNB: the most the node stakes on routes its agents use or pick; checks for picked routes spend at most {} USDC an epoch", s.check_budget());
-            }
-            return 0;
-        }
-        ["off"] | ["0"] => earn_from_use(false, None).map(|_| 0.0),
-        ["on"] => turn(None),
-        ["on", unb] | [unb] => turn(Some(unb)),
+    let n = |x: &str| x.trim().parse::<f64>().ok();
+    let secs = |x: &str| x.trim().parse::<u64>().ok();
+    let call = match a.as_slice() {
+        [] | ["list"] => ("coin_holdings", json!({})),
+        ["launch", e, unb] => ("coin_launch", json!({ "entry": e, "unb": n(unb) })),
+        ["buy", e, unb] => ("coin_buy", json!({ "entry": e, "unb": n(unb) })),
+        ["sell", e, coins] => ("coin_sell", json!({ "entry": e, "coins": n(coins) })),
+        ["stake", e, coins] => ("coin_stake", json!({ "entry": e, "coins": n(coins), "delay": null })),
+        ["stake", e, coins, delay] => ("coin_stake", json!({ "entry": e, "coins": n(coins), "delay": secs(delay) })),
+        ["unstake", e, delay, coins] => ("coin_unstake", json!({ "entry": e, "delay": secs(delay), "coins": n(coins) })),
+        ["withdraw", e, delay] => ("coin_withdraw", json!({ "entry": e, "delay": secs(delay) })),
+        ["claim", e] => ("coin_claim", json!({ "entry": e })),
+        ["delay"] => ("coin_fetch_delay", json!({ "delay": null })),
+        ["delay", d] => ("coin_fetch_delay", json!({ "delay": secs(d) })),
+        ["dev-buy"] => ("coin_dev_buy", json!({ "unb": null })),
+        ["dev-buy", unb] => ("coin_dev_buy", json!({ "unb": n(unb) })),
         _ => {
-            eprintln!("usage: unbrowse-node auto-stake [on <unb> | off]");
+            eprintln!("usage: unbrowse-node coin [list | launch <entry> <unb> | buy <entry> <unb> | sell <entry> <coins> | stake <entry> <coins> [<delay s>] | unstake <entry> <delay s> <coins> | withdraw <entry> <delay s> | claim <entry> | delay [<s>] | dev-buy [<unb>]]");
             return 2;
         }
     };
-    match said {
-        Ok(0.0) => {
-            println!("off: stake by use comes off at the next epoch close, and cools");
-            0
-        }
-        Ok(b) => {
-            if s.auto_stake() == 0.0 {
-                println!("{}", autostake::RISK);
-            }
-            println!("{b} UNB: from the next epoch close the node stakes it on the routes its agents use");
+    match owner_call(call.0, call.1) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             0
         }
         Err(e) => {
             eprintln!("{e}");
-            2
+            1
         }
     }
 }
@@ -3188,12 +2927,15 @@ fn sign_in_cli(args: &[String]) -> i32 {
 ///   unbrowse-node chain kept           the writes that must not go twice whose fate the node can't prove yet
 ///   unbrowse-node chain kept release <key>
 ///                                       forgets one after you checked the chain (asked in your own dialog)
-///   unbrowse-node chain deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
-///                                       deploys UNB, Settlement and the account delegate to the live chain, signed by
-///                                       the owner's key, and writes ~/.unbrowse/networks/<name>.json. The four values
+///   unbrowse-node chain deploy --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share>
+///                                       deploys the domain proofs, the five route-coin contracts and Settlement (and
+///                                       UNB and a pool where the network names none) to the live chain, signed by the
+///                                       owner's key, and writes ~/.unbrowse/networks/<name>.json. The three values
 ///                                       are the ones the papers leave OPEN (owner), fixed for the deployment's life:
-///                                       `fraud.juror_stake`, `domain.deposit`, `domain.witness_fee`,
-///                                       `domain.minority_loss`. Each is required; none has a default.
+///                                       `domain.deposit`, `domain.witness_fee`, `domain.minority_loss`. Each is
+///                                       required; none has a default. The chain's own v4 PoolManager and the curves'
+///                                       fee recipient come from the operator's machine (`UNBROWSE_<NET>_POOL_MANAGER`,
+///                                       `UNBROWSE_<NET>_FEE_RECIPIENT`).
 ///   unbrowse-node chain deploy … --pool <usdc> <unb>
 ///                                       the same, seeding the stand-in pool with that much of each from the owner's
 ///                                       own (minted where the owner deployed the token): needed beside a network's
@@ -3221,7 +2963,7 @@ fn chain_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "usage: unbrowse-node chain [{} | deploy --juror-stake <unb> --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
+                "usage: unbrowse-node chain [{} | deploy --domain-deposit <usdc> --witness-fee <usdc> --minority-loss <share> [--pool <usdc> <unb>]]",
                 chain::names().join(" | ")
             );
             return 2;
@@ -3265,7 +3007,7 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
     let num = |flag: &str, v: Option<&String>| -> Result<f64, String> {
         v.and_then(|v| v.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("{flag} takes a number above zero"))
     };
-    let (mut seed, mut juror, mut deposit, mut fee, mut loss) = (None, None, None, None, None);
+    let (mut seed, mut deposit, mut fee, mut loss) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -3276,7 +3018,6 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
                 i += 3;
                 continue;
             }
-            "--juror-stake" => juror = Some(num(flag, args.get(i + 1))?),
             "--domain-deposit" => deposit = Some(num(flag, args.get(i + 1))?),
             "--witness-fee" => fee = Some(num(flag, args.get(i + 1))?),
             "--minority-loss" => loss = Some(num(flag, args.get(i + 1))?),
@@ -3286,7 +3027,6 @@ fn deploy_args(args: &[String]) -> Result<(Option<chain::PoolSeed>, chain::OpenV
     }
     let need = |v: Option<f64>, flag: &str, what: &str| v.ok_or_else(|| format!("`chain deploy` needs {flag}: {what}, which the papers leave OPEN (owner) and has no default"));
     let open = chain::OpenValues {
-        juror_stake: need(juror, "--juror-stake", "fraud.juror_stake, the least own counted stake a juror holds, in UNB")?,
         domain_deposit: need(deposit, "--domain-deposit", "domain.deposit, an HTTP domain request's deposit, in USDC")?,
         witness_fee: need(fee, "--witness-fee", "domain.witness_fee, each revealing witness's fee, in USDC")?,
         minority_loss: need(loss, "--minority-loss", "domain.minority_loss, the share of an answer deposit a witness off the settled answer loses")?,
@@ -3303,25 +3043,25 @@ fn chain_deploy(seed: Option<chain::PoolSeed>, open: &chain::OpenValues) -> Resu
         return Err("`chain deploy` is for a live chain (`unbrowse-node chain arc-testnet` first); the devnet deploys its own contracts when it starts".into());
     };
     // The node writes with the key this deploy signs with (claims, stakes, its heartbeat). One of its writes landing
-    // between the contracts that name Settlement and Settlement itself takes the nonce Settlement was to go at.
+    // between the contracts that name each other takes a nonce the set counts on.
     if listening_here(store::api_port()) {
         return Err("the node is running here, and it writes with the key a deploy signs with: stop it first (quit the app, or stop its service), deploy, then start it again".into());
     }
     let keys = root_store()?;
     let owner = open_identity(keys.as_ref())?.address;
-    println!("deploying Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
+    println!("deploying the domain proofs, the route-coin contracts and Settlement, and the tokens and pool the network's file doesn't name, on {} ({}) as {owner}: its gas is paid from that address", l.net.name, l.rpc);
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let (path, file) = rt.block_on(chain::deploy_shared(&l, keys.as_ref(), seed, open))?;
     let d = file.deployment.as_ref().ok_or("the deployment wasn't recorded")?;
     println!(
-        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, bounties {}, in block {}",
+        "deployed on {}: Settlement {:#x}, USDC {:#x} ({} decimals), UNB {:#x}, pool {:#x}, route coins {:#x}, in block {}",
         l.net.name,
         d.settlement,
         d.usdc,
         d.usdc_decimals,
         d.unb,
         d.pool,
-        d.bounties.map(|b| format!("{b:#x}")).unwrap_or_else(|| "none".into()),
+        d.coins.route_coins,
         d.block
     );
     println!("wrote {}: this node uses it from its next start", path.display());
@@ -3952,9 +3692,9 @@ async fn watch_what_it_took(n: &Arc<Node>) {
 /// Whether the chain pass (`claim_loop`) runs: whenever the identity is unlocked, on the peer network or off it. The
 /// owner decided this (audit TRUST-03.6): switching the node off the network keeps what it shares on this machine, and
 /// leaves its chain work running, since stopping it would lose what is already earned or staked. Claims of what agents
-/// paid run before their window closes, `autostake` keeps the security hold's stake, `witness` finishes the domain
-/// rounds that drew this wallet (a commit never revealed loses its fee and can burn the requester's deposit) and
-/// `top_up` keeps the deposit funded.
+/// paid run before their window closes (and with them the coin buys a fetch parked for the owner's own payers),
+/// `witness` finishes the domain rounds that drew this wallet (a commit never revealed loses its fee and can burn the
+/// requester's deposit) and `top_up` keeps the deposit funded.
 /// Every standing is named, so a new one has to say whether it stops the pass.
 fn chain_pass_runs(unlocked: bool, standing: terms::Standing) -> bool {
     match standing {
@@ -3996,9 +3736,7 @@ async fn claim_loop(n: &Arc<Node>) {
         }
         #[allow(unused_variables)]
         let started = std::time::Instant::now();
-        autostake::pass(n).await;
-        // What became of the writes that must not go twice, after the stake pass has taken the ones it counts, and of a
-        // write holding back every one after it.
+        // What became of the writes that must not go twice, and of a write holding back every one after it.
         // The finalized chain is followed each pass, so the checkpoints a proof walks from stay close together.
         if let Ok(id) = n.chain.chain_id() {
             let _ = crate::anchor::advance(id).await;
@@ -4009,7 +3747,6 @@ async fn claim_loop(n: &Arc<Node>) {
                 eprintln!("writes: {e}");
             }
         }
-        verify_pass(n).await;
         let claimed = claim_all(n, chain::ClaimWhen::Worth(store::load_settings().claim_gas_share())).await;
         // The claim pass completes once the chain answers again, whatever held up the one before.
         sut_sometimes!(claimed.is_ok() && failed_before, "a claim pass completed after the one before it failed");
@@ -4026,7 +3763,6 @@ async fn claim_loop(n: &Arc<Node>) {
             eprintln!("pricing: {e}");
         }
         peers::hold_tick(n).await;
-        leak::pass(n).await;
         // Domain requests that drew this wallet as a witness, and the node's own (R4.15).
         witness::pass(n).await;
         // The policies of the sites the node's routes call, at most once an epoch (R4.17).
@@ -4036,28 +3772,16 @@ async fn claim_loop(n: &Arc<Node>) {
         share::trim(n).await;
         autolist::tick(n).await;
         mend_listings(n).await;
-        // Bounty reports, releases and answers the owner's agent judged, and declines before a window ends (spec §88).
+        // Bounties: the owner's agent's judgement asked, confirmations on the owner's yes, settling, releasing by use and
+        // taking back after a deadline (spec ch. 8).
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
-        // Void weight of convicted wallets on the routes this wallet stakes on stops taking from its pools.
+        // The coin the owner's listing default launches for each newly credited entry, when the owner set one
+        // (`coin_dev_buy_unb`, OFF until `open.coin-dev-buy-default` is answered).
         if let Ok(keys) = n.key() {
-            if let Err(e) = chain::clear_void_due(&n.chain, keys).await {
-                eprintln!("bond: {e}");
-            }
-        }
-        // What a fraud case needs after its commit: reveals, backers, the close, and this wallet's own frozen stake.
-        if let Ok(keys) = n.key() {
-            if let Err(e) = chain::cases_pass(&n.chain, keys).await {
-                eprintln!("court: {e}");
-            }
-        }
-        // Stake that finished cooling off its routes (R6.24) leaves the bond and comes back with no word from the owner.
-        if let Ok(keys) = n.key() {
-            match chain::unbond_due(&n.chain, keys).await {
-                Ok(Some(tx)) => eprintln!("bond: the unbonding was due and came back ({tx})"),
-                Ok(None) => {}
-                Err(e) => eprintln!("bond: {e}"),
+            if let Err(e) = chain::coins::launch_listed(&n.chain, keys).await {
+                eprintln!("coins: {e}");
             }
         }
         // Which deposit each key pays from, read again each pass: a wallet's deposit that ran dry moves its keys to the
@@ -4111,7 +3835,7 @@ use antithesis_instrumentation as _;
 
 /// The words `main` runs a command for, in the order it checks them.
 const NODE_COMMAND_WORDS: [&str; 27] = [
-    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "auto-stake", "max-fetch", "chain", "bounty",
+    "agent new", "agent token", "agent cap", "earnings", "nodes", "browser", "vault", "terms", "checkout", "network", "coin", "max-fetch", "chain", "bounty",
     "passkey", "session", "wallet", "share", "sign-in", "telemetry", "update", "restart", "reports", "passphrase", "confirm", "agent-user", "--help",
 ];
 
@@ -4162,8 +3886,8 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("network") {
         std::process::exit(network_cli(&args[2..]));
     }
-    if args.get(1).map(String::as_str) == Some("auto-stake") {
-        std::process::exit(auto_stake_cli(&args[2..]));
+    if args.get(1).map(String::as_str) == Some("coin") {
+        std::process::exit(coin_cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("max-fetch") {
         std::process::exit(max_fetch_cli(&args[2..]));
@@ -4491,7 +4215,7 @@ mod tests {
     }
 
     /// Every shell write that changes what the owner's window asks about maps to that command, and the owner is asked
-    /// the same question: turning stake by use on, sharing more, a canary channel, a session from a file, deleting or
+    /// the same question: a coin listing default raised, sharing more, a canary channel, a session from a file, deleting or
     /// moving a login, a card or a passkey, passkeys and kept routes on, a higher per-fetch maximum. The ones that only
     /// take away (off, lower) ask nothing, and a read asks nothing.
     #[test]
@@ -4503,9 +4227,7 @@ mod tests {
         store::save_settings(&s).unwrap();
         let asks = |argv: &[&str]| shell_write(argv).and_then(|(cmd, a)| commands::asks_the_owner(cmd, &a));
         for argv in [
-            &["auto-stake", "on", "500"][..],
-            &["auto-stake", "500"],
-            &["auto-stake", "on"],
+            &["coin", "dev-buy", "500"][..],
             &["share", "used"],
             &["share", "all"],
             &["update", "channel", "canary"],
@@ -4525,7 +4247,7 @@ mod tests {
             assert!(asks(argv).is_some(), "{argv:?} asks the owner");
         }
         assert!(asks(&["session", "import", "shop.example", "--from", "cookies.txt"]).is_some_and(|q| q.contains("may not be you")));
-        for argv in [&["auto-stake", "off"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"], &["checkout", "list"]] {
+        for argv in [&["coin", "dev-buy", "0"][..], &["share", "off"], &["update", "channel", "stable"], &["network", "kept", "off"], &["passkey", "off"], &["max-fetch", "0"], &["vault", "list"], &["share"], &["update"], &["checkout", "list"]] {
             assert!(asks(argv).is_none(), "{argv:?} takes away or reads, and asks nothing");
         }
         // The chain is a setting, asked about as the window's own `save_settings` asks it.
@@ -5021,21 +4743,22 @@ mod tests {
         assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
-    /// "Earn from routes I use" starts at 0 and turning it on without a budget is refused by name (spec §76.1 item 3);
-    /// on takes exactly the budget given, and off sets it back to 0.
+    /// The coin listing default starts at 0 (`open.coin-dev-buy-default`, OFF) and is a sum of UNB, zero or more.
     #[test]
-    fn earning_from_routes_i_use_needs_a_budget_the_node_never_picks() {
-        let _home = store::scratch_home("earn-budget");
-        assert_eq!(store::load_settings().auto_stake(), 0.0, "off by default");
-        for no in [None, Some(0.0), Some(-5.0), Some(f64::NAN)] {
-            let e = earn_from_use(true, no).err().unwrap();
-            assert!(e.contains("needs a budget") && e.contains("budget_unb"), "{e}");
+    fn the_coin_listing_default_is_off_and_some_unb_or_none() {
+        let _home = store::scratch_home("coin-dev-buy");
+        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0, "off by default");
+        for no in [-5.0, f64::NAN, f64::INFINITY] {
+            assert!(set_coin_dev_buy(no).is_err(), "{no}");
         }
-        assert_eq!(store::load_settings().auto_stake(), 0.0, "a refused switch stakes nothing");
-        assert_eq!(earn_from_use(true, Some(2500.0)).unwrap().budget_unb, 2500.0);
-        assert_eq!(store::load_settings().auto_stake(), 2500.0);
-        assert_eq!(earn_from_use(false, Some(9.0)).unwrap().budget_unb, 0.0);
-        assert_eq!(store::load_settings().auto_stake(), 0.0);
+        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0, "a refused value changes nothing");
+        assert_eq!(set_coin_dev_buy(2500.0).unwrap().unb, 2500.0);
+        assert_eq!(store::load_settings().coin_dev_buy_unb, 2500.0);
+        let mut bad = store::load_settings();
+        bad.coin_dev_buy_unb = f64::NAN;
+        assert!(save_settings(bad).is_err(), "a whole-settings save is held to the same");
+        assert_eq!(set_coin_dev_buy(0.0).unwrap().unb, 0.0);
+        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0);
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.

@@ -118,9 +118,9 @@ pub struct Receipt {
     /// none.
     #[serde(default)]
     pub holders: Option<Vec<Address>>,
-    /// The bounty stake and the report on it this line names, when the payer's call is its named call (R3.14, R8.26):
-    /// written with the line, before any voucher covers it, and never changed. None names nothing, as every line kept
-    /// from before did.
+    /// The old bounty stake and the report on it a line named, when the payer's call was its named call (R3.14, R8.26,
+    /// before route coins): kept as written, since the voucher's signature covers it, and read by nothing on chain now
+    /// (`LeanSettlement.Line.bounty`). A line written now names none: bounties release by confirmation and by use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounty: Option<[u64; 2]>,
     /// Its window closed with the line unpaid, and the owner was told (`tell_lapsed`): nothing can claim it now.
@@ -229,17 +229,11 @@ impl Reserved {
     /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
     /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
     /// agents.
-    pub fn network_line(self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
-        self.named_line(entry, server, passed, None)
-    }
-
-    /// The same, naming bounty stake `bounty.0` and report `bounty.1` on it when set: the line is then the payer's
-    /// named call, which releases the stake once it is claimed, if it counts (R8.26, R4.33).
-    pub fn named_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool, bounty: Option<[u64; 2]>) -> Result<Receipt, String> {
+    pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger()?;
         self.give_back();
-        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, bounty, self.spent, self.cap, self.deposit);
+        let written = write_line(self.agent, self.epoch, entry, server.into_iter().collect(), self.amount, passed, None, self.spent, self.cap, self.deposit);
         // The place was taken under the same lock before the call reached the site, so the cap and the deposit can't
         // refuse its line now: only a receipt file that can't be read or written can.
         if let Err(e) = &written {
@@ -469,7 +463,7 @@ pub(super) fn line_of(r: &Receipt, decimals: u8) -> LeanSettlement::Line {
         amount: usdc_fee_units(r.amount, decimals),
         passed: r.passed,
         holders: r.holders.clone().unwrap_or_default(),
-        bounty: r.bounty.map_or(U256::ZERO, |[id, rid]| super::naming(id, rid)),
+        bounty: r.bounty.map_or(U256::ZERO, |[id, rid]| naming(id, rid)),
     }
 }
 
@@ -481,82 +475,11 @@ pub fn line_leaf(l: &LeanSettlement::Line) -> FixedBytes<32> {
     keccak256(keccak256((l.index, l.entryId, l.amount, l.passed, keccak256(&packed), l.bounty).abi_encode_params()))
 }
 
-/// Submits this node's own passed, unclaimed lines on `entry` in agent `agent`'s stream for `epoch` as checks (R6.29):
-/// each through the court's `check`, which claims it for its payees exactly as a claim does and counts it as this
-/// wallet's check on the entry's route, carrying the entry's signed listing `listing` and its terms in full, so the
-/// contract reads the listed price from them. A line under that price, or one the court refuses, is left for the
-/// ordinary claim pass. Answers the last transaction sent.
-pub async fn check_lines(
-    chain: &Chain,
-    keys: &(dyn KeyStore + Sync),
-    agent: u32,
-    epoch: u64,
-    entry: FixedBytes<32>,
-    listing: &crate::listing::SignedListing,
-) -> Result<Option<String>, String> {
-    let _claiming = CLAIMING.lock().await;
-    let d = chain.deployed()?;
-    let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
-    let lines: Vec<Receipt> = receipts(agent, epoch)?.into_iter().take(run.lines.len()).collect();
-    let p = as_signer(owner_signer(keys)?).await?;
-    let me = p.default_signer_address();
-    let court = FraudCourt::new(court_of(&p, &d).await?, &p);
-    let terms = alloy::primitives::Bytes::from(listing.terms_bytes());
-    let l = FraudCourt::Listing {
-        routeId: listing.route_id.clone(),
-        site: listing.site.clone(),
-        contentId: listing.content_id.clone(),
-        agentId: listing.agent_id.clone(),
-        version: listing.version,
-        supersedes: listing.supersedes.clone().unwrap_or_default(),
-        terms: listing.terms_hash(),
-    };
-    let lsig = sig_bytes(&listing.sig)?;
-    let price = court.listedPrice(entry, l.clone(), lsig.clone(), terms.clone()).call().await.map_err(|e| format!("the entry's signed listing lists no price a check can be held to: {e}"))?;
-    let v = &run.voucher;
-    // The payer is the staker. A line paid from this node's own deposit carries its own signature linking the two
-    // (§73.5 item 5); one paid from the owner's wallet's deposit, which a key of this node's signed, is the wallet's
-    // check and needs none (spec §76.2 item 2): the wallet stakes, and anyone may send its check.
-    let staker = v.payer;
-    let staker_sig = if staker == me {
-        // The digest is made here, from the chain the node runs on and the route stakes the deployment check verified:
-        // the root key signs no hash an RPC hands it, which could be any other authorisation of the wallet's.
-        let chain_id = crate::rpc::signing_chain().ok_or("this node hasn't settled which chain it runs on, so nothing is signed")?;
-        let digest = payer_digest(chain_id, stakes_of(&p, &d).await?, me, me);
-        if court.payerDigest(me, me).call().await.map_err(|e| e.to_string())? != digest {
-            return Err("the fraud court's payer digest isn't the one this node makes for its chain and stakes, so nothing was signed".into());
-        }
-        alloy::primitives::Bytes::from(owner_signer(keys)?.sign_hash_sync(&digest).map_err(|e| e.to_string())?.as_bytes().to_vec())
-    } else {
-        alloy::primitives::Bytes::new()
-    };
-    let fv = FraudCourt::Voucher { payer: v.payer, agent: v.agent, epoch: v.epoch, cumulative: v.cumulative, lines: v.lines, passedLines: v.passedLines, receiptsRoot: v.receiptsRoot };
-    let mut tx = None;
-    let mut done = Vec::new();
-    for i in 0..lines.len() {
-        let r = &run.lines[i];
-        if !lines[i].passed || lines[i].claimed || r.entryId != entry || r.amount < price {
-            continue;
-        }
-        let fl = FraudCourt::Line { index: r.index, entryId: r.entryId, amount: r.amount, passed: r.passed, holders: r.holders.clone(), bounty: r.bounty };
-        let call = court.check(fv.clone(), run.sig.clone(), fl, run.proofs[i].clone(), staker, staker_sig.clone(), l.clone(), lsig.clone(), terms.clone());
-        if call.call().await.is_err() {
-            continue;
-        }
-        // The check claims the line, which may swap its withheld half through the pool (`gas::swap_limit`).
-        let call = match crate::chain::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
-        tx = Some(send!(call, "checking the route"));
-        done.push(i);
-    }
-    edit_receipts(agent, epoch, |all| {
-        for &i in &done {
-            if let Some(r) = all.get_mut(i) {
-                r.claimed = true;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(tx)
+/// The `bounty` field of a receipt line that named old bounty stake `id` and report `rid` on it (`Bounties.naming`,
+/// R3.14, before route coins): the stake's id in the high 128 bits, the report's in the low. Kept so a line written
+/// then hashes as it was signed.
+pub fn naming(id: u64, rid: u64) -> U256 {
+    (U256::from(id) << 128) | U256::from(rid)
 }
 
 /// One claim transaction: its lines, each with its voucher, signature and proof, and the signed listings it shows
@@ -680,14 +603,6 @@ impl Claim {
     }
 }
 
-
-/// What a staker signs to link a payer's checks to its stake (`FraudCourt.payerDigest`): the EIP-191 hash of
-/// ("unbrowse/check-payer", chain ID, route stakes, staker, payer), made from values the node holds.
-pub fn payer_digest(chain_id: u64, stakes: Address, staker: Address, payer: Address) -> FixedBytes<32> {
-    use alloy::sol_types::SolValue;
-    let h = keccak256(("unbrowse/check-payer".to_string(), U256::from(chain_id), stakes, staker, payer).abi_encode_params());
-    alloy::primitives::eip191_hash_message(h)
-}
 
 /// The key the contract marks a claimed line spent under (`spentLine`).
 pub fn spent_key(v: &LeanSettlement::Voucher, leaf: FixedBytes<32>) -> FixedBytes<32> {
@@ -919,49 +834,44 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
 pub const CLAIM_BATCH: usize = 40;
 
 /// What a claim transaction takes in gas: once for the call, once more for each line it carries, and once for each
-/// wallet it pays. A claim settles each earner once however many of its lines pay that earner (the withheld half of a
-/// listing wallet's claim bought through the pool in one swap and staked on the claim's routes, R6.9, the rest vested
-/// in one write), and buys the burn share in one
-/// swap, so a line in a batch costs a fraction of a claim of one line.
+/// entry and payer whose route share it sends to the entry's coin (`ClaimGas::of`). Settlement gathers a call's lines by
+/// (entry, payer) and calls the coin contracts once for each: the bounties' count, then the route share to `CoinFetch`,
+/// which pays the coin's earlier stake and swaps the rest through UNB's pool and buys and stakes for the payer
+/// (`coin.fetch-pays`); each line is then noted in `CoinStakes` (part of a line's gas). The site's share is a transfer a
+/// line and the burn one buffer write a call, so nobody else is paid and the model has no per-wallet term.
+///
+/// The gas a claim must be SENT with is more than it uses: Settlement gives each coin leg all of its gas or reverts the
+/// claim (`LowGas`: `FETCH_GAS` + a sixteenth + `ROUTE_OVERHEAD` for the route leg, about 2.1 million), so the node
+/// sends a claim at its own estimate plus an eighth plus `gas::FIRST_IN_BLOCK_GAS` (`gas::swap_limit`), never at this
+/// model.
 #[derive(Clone, Copy, Debug)]
 pub struct ClaimGas {
     pub call: u64,
     pub line: u64,
+    /// Each (entry, payer) leg: the bounties' count and the fetch's pay, swap, buy and stake.
     pub earner: u64,
 }
 
 impl ClaimGas {
-    /// The gas a claim of `lines` paying `earners` wallets takes. A claim costs as much paying one wallet as two
-    /// (measured: a line naming no server, 314,594 gas, beside 314,665 for one naming one), since every claim also
-    /// buys the burn and the withheld share through the pool: it is counted at two at least, so a batch is never sized
-    /// for less gas than it takes.
+    /// The gas a claim of `lines` over `earners` (entry, payer) legs uses; at least one leg for any line.
     pub fn of(self, lines: usize, earners: usize) -> u64 {
-        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(earners.max(2) as u64))
+        let legs = if lines == 0 { 0 } else { earners.max(1) };
+        self.call.saturating_add(self.line.saturating_mul(lines as u64)).saturating_add(self.earner.saturating_mul(legs as u64))
     }
 }
 
-/// The node's claim gas model, measured: the receipts' `gasUsed` of claims the node itself sent on local Anvil
-/// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above
-/// it). One contributor that lists, so each claim withholds half of its share, swaps it and stakes it on the route
-/// (R6.9, spec §85), and one server, each line counted by the free-failure cap (`FailureCap.count`, which reads both
-/// parties' controllers): 377,265 gas for 1 line, 974,489 for 10 and 3,017,835 for 40 (about 68,400 a line past the
-/// twentieth). Ten contributors and one server: 2,245,025 for 10 lines, some 141,000 for each wallet past the first two
-/// (11 November 2026, with the pool's price window, `UnbPool.WINDOW_BLOCKS`, and the swap's `LowGas` check; the model
-/// sits 1.0% to 2.2% above each). An earner's very first claim writes its storage fresh and costs about 320,000
-/// more, and its next, the first to renew the stake the first withheld onto its route, about 70,000 more, once each
-/// per route; the model leaves those out, and the write's own estimate, checked as it is sent, shrinks a batch that
-/// can't pay for them (`claim`). A first claim that shows a listing (`showAndClaim`) costs more again, once a body.
-pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 28_000, line: 69_000, earner: 142_000 };
+/// The node's claim gas model: the receipts' `gasUsed` of claims the node itself sent on local Anvil
+/// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above it).
+/// PROVISIONAL (11 November 2026, stage B): `call` and `line` are carried from the last measurement before route coins
+/// and `earner` is the coin leg's budget, `FETCH_GAS`'s order; re-measure against the final contracts and set all three
+/// from what the test prints.
+pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 28_000, line: 69_000, earner: 600_000 };
 
-/// The most wallets the lines can pay: each entry's contributor and each server named, counted once each. An entry
-/// is counted as a wallet of its own though two may share a contributor, so this is never below the true number.
+/// The (entry, payer) legs the lines make at most: each entry once. A claim the node sends carries one payer's lines
+/// (one voucher stream), and lines of several payers on one entry make one leg each, so an owed claim of many payers is
+/// counted by entry and may take a little more than this; the write's own estimate is what it is sent with.
 pub fn earners<'a>(lines: impl IntoIterator<Item = &'a LeanSettlement::Line>) -> usize {
-    let (mut entries, mut servers) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-    for l in lines {
-        entries.insert(l.entryId);
-        servers.extend(l.holders.iter().copied());
-    }
-    entries.len() + servers.len()
+    lines.into_iter().map(|l| l.entryId).collect::<std::collections::BTreeSet<_>>().len()
 }
 
 /// The share of what a batch pays its gas may cost before the claim loop sends it, until the owner says otherwise.
@@ -976,7 +886,7 @@ pub enum ClaimWhen {
     Worth(f64),
 }
 
-/// Whether a stream of `lines` paying `earners` wallets and `pays` USDC in all is sent now, at a gas price of
+/// Whether a stream of `lines` over `earners` legs paying `pays` USDC in all is sent now, at a gas price of
 /// `price` (wei, in the chain's native coin, which on Arc is USDC). Once its gas is at most `share` of what the lines
 /// pay; once the lines fill a batch, since more lines would only start another; and whatever they pay once the stream
 /// is `closed`, so that no line is lost by waiting.
@@ -996,9 +906,9 @@ pub fn claim_fits(have: U256, price: u128, earners: impl Fn(usize) -> usize) -> 
     (1..=CLAIM_BATCH).rev().find(|&n| at * U256::from(CLAIM_GAS.of(n, earners(n))) <= have).unwrap_or(0)
 }
 
-/// The gas the node keeps for its claims, in wei: what a full batch paying one contributor and one server takes at
-/// twice the gas price. A deposit never moves it out of the wallet (`deposit`, `top_up`), so the node can always
-/// claim what its agents signed; a batch paying more wallets than that is sent in smaller ones.
+/// The gas the node keeps for its claims, in wei: what a full batch on two entries takes at twice the gas price. A
+/// deposit never moves it out of the wallet (`deposit`, `top_up`), so the node can always claim what its agents signed;
+/// a batch over more entries than that is sent in smaller ones.
 pub fn claim_reserve(price: u128) -> U256 {
     U256::from(price) * U256::from(CLAIM_GAS.of(CLAIM_BATCH, 2)) * U256::from(2u64)
 }

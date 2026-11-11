@@ -1008,16 +1008,15 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
-    /// Earn from routes I use (`agent.auto_stake`, spec §74, R6.35): the most UNB of the wallet's bond the node assigns
-    /// across the routes its agents pay for, by paid use, rebalanced at each epoch close. 0, the default: off. The stake
-    /// is backing: a fraud proof on an entry the agents checked through can take it and mark the wallet
-    /// (`autostake::RISK`).
+    /// The first buy, in UNB of the owner's wallet, the node launches the route coin of each newly credited entry of the
+    /// wallet's with (`open.coin-dev-buy-default`, `chain::coins::launch_listed`). 0, the default: it launches none.
+    /// Changed only through `coin_dev_buy`, which asks the owner before raising it.
     #[serde(default)]
-    pub auto_stake_unb: f64,
-    /// `agent.check_budget`: the most USDC the node spends an epoch on check fetches for routes its agent picked to
-    /// verify but doesn't use (spec §74.1 item 5).
-    #[serde(default = "check_budget")]
-    pub check_budget_usdc: f64,
+    pub coin_dev_buy_unb: f64,
+    /// Whether the claim pass also completes other wallets' parked coin buys (`CoinFetch.completeBuy`), paying their
+    /// gas. Off by default: the node completes only its owner's own payers' (`chain::coins::complete_own_buys`).
+    #[serde(default)]
+    pub coin_complete_others: bool,
     /// Where the deposit's USDC is also the chain's gas (`chain::gas_is_usdc`), the USDC a top-up always leaves in the
     /// wallet so the node can still pay its writes.
     #[serde(default = "gas_reserve")]
@@ -1114,15 +1113,15 @@ pub enum Loosens {
 /// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
 pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
-    ("check_budget_usdc", Loosens::Up, "raise the budget for paying for checks"),
-    ("auto_stake_unb", Loosens::Up, "raise the UNB it stakes on routes by itself"),
+    ("coin_dev_buy_unb", Loosens::Up, "launch the coin of each entry it lists with a first buy of your UNB, by itself"),
+    ("coin_complete_others", Loosens::On, "pay the network fee to complete other wallets' parked coin buys"),
     ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
     ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
     ("max_gas_price_gwei", Loosens::Up, "raise the most it pays a unit of gas"),
     ("gas_budget_usdc_per_day", Loosens::Up, "raise what it spends on network fees a day"),
     ("list_per_day", Loosens::Up, "list more routes a day, each paying gas"),
     ("gas_reserve_usdc", Loosens::Down, "keep less USDC back for its own network fees"),
-    ("witness", Loosens::On, "put your stake behind its answers as a domain witness"),
+    ("witness", Loosens::On, "pledge the UNB you locked behind its answers as a domain witness"),
     ("bounty_auto", Loosens::On, "take bounty steps for you"),
     ("private_network", Loosens::On, "let routes reach addresses on this computer's own network"),
     ("chain", Loosens::Any, "move it to another chain, where it pays with that chain's money"),
@@ -1228,33 +1227,7 @@ pub fn check_max_fetch(usdc: f64) -> Result<f64, String> {
     }
 }
 
-/// What the node spends at most an epoch on checks for picked routes until its owner says otherwise.
-pub const CHECK_BUDGET_USDC: f64 = 0.10;
-
-fn check_budget() -> f64 {
-    CHECK_BUDGET_USDC
-}
-
-/// A verifying-by-use budget the owner may set: UNB, zero (off) or more.
-pub fn check_auto_stake(unb: f64) -> Result<f64, String> {
-    if unb.is_finite() && unb >= 0.0 {
-        Ok(unb)
-    } else {
-        Err("the most the node stakes on routes its agents use is an amount of UNB, zero (off) or more".into())
-    }
-}
-
 impl Settings {
-    /// The verifying-by-use budget the node holds to; one it can't read is off.
-    pub fn auto_stake(&self) -> f64 {
-        check_auto_stake(self.auto_stake_unb).unwrap_or(0.0)
-    }
-
-    /// The check budget the node holds to; one it can't read spends nothing.
-    pub fn check_budget(&self) -> f64 {
-        check_max_fetch(self.check_budget_usdc).unwrap_or(0.0)
-    }
-
     /// The per-fetch maximum the node holds to. One that isn't a sum of money (a file edited by hand) pays nothing:
     /// a maximum the node can't read is never one it pays past.
     pub fn max_fetch(&self) -> f64 {
@@ -1348,8 +1321,8 @@ impl Default for Settings {
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
-            auto_stake_unb: 0.0,
-            check_budget_usdc: CHECK_BUDGET_USDC,
+            coin_dev_buy_unb: 0.0,
+            coin_complete_others: false,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
             gas_budget_usdc_per_day: GAS_BUDGET_USDC_PER_DAY,
@@ -1427,25 +1400,6 @@ impl Pricing {
 /// price, 0 for one that lists none.
 pub fn moves_a_price(fee: f64, next: f64, listed: &[f64]) -> bool {
     listed.iter().any(|p| (p.max(fee) - p.max(next)).abs() > 1e-9)
-}
-
-/// The routes this node has staked on, by the id the owner named them with: the verifier checks each (R6.27).
-pub fn load_stakes() -> Vec<String> {
-    read_json(&home().join("stakes.json"), &unbrowse_files::STAKES)
-}
-
-/// Adds a route to the list, one writer at a time. A list that doesn't read is an error, never empty: writing over it
-/// would lose every route the verifier checks.
-pub fn remember_stake(route_id: &str) -> Result<(), String> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.locked();
-    let path = home().join("stakes.json");
-    let mut all: Vec<String> = read_json_strict(&path, &unbrowse_files::STAKES)?;
-    if all.iter().any(|r| r == route_id) {
-        return Ok(());
-    }
-    all.push(route_id.to_string());
-    write_json(&path, &unbrowse_files::STAKES, &all)
 }
 
 pub fn load_pricing() -> Pricing {
