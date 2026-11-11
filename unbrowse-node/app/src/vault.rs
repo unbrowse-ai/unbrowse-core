@@ -328,9 +328,10 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
 
 // ---- limits on card payments ----
 
-/// What the owner lets agents pay with a card on one site without asking them (spec §103). Cards are the one payment the
-/// node asks about, and it asks only for what is more than expected: past a limit, past the day's total, or with no
-/// amount stated. With no limit set it asks every time. The amounts are in whatever currency the site charges.
+/// A limit the owner saved for a card on one site (spec §103). It authorises nothing: the node can't bind an amount and a
+/// currency to what a page or a route charges, so every card fill and every card route call asks the owner whatever the
+/// limit says (`api/browse.rs` `approve_checkout`, `api/call.rs` `approve_route_payment`). The amounts are in whatever
+/// currency the site charges.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardLimit {
     pub card: String,
@@ -375,6 +376,12 @@ pub fn card_limits(keep: &Keep) -> Vec<CardLimit> {
     read_limits(keep).into_iter().map(|l| if l.day == day { l } else { CardLimit { day, spent: 0.0, ..l } }).collect()
 }
 
+/// The site a card limit asked for `site` is kept under: its registrable domain, as the owner is shown it before it is
+/// saved (`commands::asks_the_owner`), so what they approve is what is kept.
+pub fn limit_site(site: &str) -> Result<String, String> {
+    Ok(unbrowse_learn::identity::site_of(&clean_site(site)?))
+}
+
 /// Stores a limit for `card` on `site`; a `per_payment` of zero takes it away. Only the owner sets one. Card use still
 /// requires owner approval while the node cannot bind checkout amounts and currency to outgoing charges.
 pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per_day: f64, who: &str) -> Result<Option<CardLimit>, String> {
@@ -382,7 +389,7 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
     if !cards().iter().any(|c| c.label == card) {
         return Err(format!("no card named {card} in the vault"));
     }
-    let site = unbrowse_learn::identity::site_of(&clean_site(site)?);
+    let site = limit_site(site)?;
     if !per_payment.is_finite() || !per_day.is_finite() || per_payment < 0.0 || per_day < 0.0 {
         return Err("a limit is an amount of zero or more".into());
     }
@@ -929,6 +936,15 @@ pub fn fill_inputs(
             continue;
         }
         let Some(r) = Ref::parse(value) else { continue };
+        // Whether an input is a secret, and where it goes, is a route's own word. A route this node learned says what
+        // the owner's walk saw (a password typed into the site's own password field); one another node listed says
+        // what its contributor wrote, and could put a password in any field of the site, one it shows to others
+        // included. So a vault login fills only a route this node learned itself, as the node's own sign-in only ever
+        // runs one (`RouteClient::with_sign_in`); an agent signs in elsewhere on the page itself, where the node sees
+        // the field it fills.
+        if crate::share::egress(route) != unbrowse_learn::egress::Egress::Own {
+            return Err(format!("{} is a login from the vault, and this route came from another node: a login goes only into a route this node learned itself, where its own walk saw the password field. Sign in on the site's page (unbrowse_browse) instead", r.name()));
+        }
         if !i.secret {
             return Err(format!("{} isn't a secret input: a vault login goes only where the site checks it, never where it may show it", i.name));
         }
@@ -1662,6 +1678,20 @@ mod tests {
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
         assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
+    }
+
+    /// A route another node listed decides which of its inputs is a secret and where it goes: a password it marks
+    /// secret could land in a field the site shows. So no vault login fills it, whatever it marks, on the login's own
+    /// site included; the same route learned here takes it.
+    #[test]
+    fn a_strangers_route_never_decides_where_a_vault_login_goes() {
+        let keys = with_login();
+        let mut stranger = route_sending_pw(&["https://example.com/api"], None);
+        stranger.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "sign in".into(), fetched_at: 1 });
+        let refused = fill_inputs(&Keep::keychain(true), &keys, &stranger, &given("vault:example.com:me"), false, false);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("came from another node")), "{:?}", refused.map(|f| f.held));
+        let own = route_sending_pw(&["https://example.com/api"], None);
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &own, &given("vault:example.com:me"), false, false).is_ok(), "the node's own route");
     }
 
     #[test]
