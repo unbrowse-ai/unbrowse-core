@@ -59,7 +59,7 @@ contract ClaimLegsTest is LeanClaims {
         _authorize(payer, agent, 1_000e6);
     }
 
-    function _paidLine() internal view returns (Batch memory) {
+    function _paidLine() internal returns (Batch memory) {
         return _batch(payer, agentPk, _one(_line(0, entryA, PRICE, true, server)));
     }
 

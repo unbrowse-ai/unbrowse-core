@@ -122,7 +122,13 @@ abstract contract LeanClaims is LeanStack {
         bytes32[][] ps;
     }
 
-    function _batch(address payer, uint256 pk, LeanSettlement.Line[] memory ls) internal view returns (Batch memory b) {
+    /// @dev What each (payer, key, epoch) voucher stream has signed so far: a later voucher carries it forward, as an
+    ///      agent's running voucher does (R3.13).
+    mapping(bytes32 => uint256) internal _signedTotal;
+    mapping(bytes32 => uint64) internal _signedLines;
+    mapping(bytes32 => uint64) internal _signedPassed;
+
+    function _batch(address payer, uint256 pk, LeanSettlement.Line[] memory ls) internal returns (Batch memory b) {
         uint256 n = ls.length;
         bytes32[] memory leaves = new bytes32[](n);
         for (uint256 i; i < n; ++i) {
@@ -142,16 +148,18 @@ abstract contract LeanClaims is LeanStack {
     ///         key `pk`.
     function _voucherOver(address payer, uint256 pk, LeanSettlement.Line[] memory ls, bytes32 root)
         internal
-        view
         returns (LeanSettlement.Voucher memory v, bytes memory sig)
     {
-        uint256 total;
-        uint64 passed;
+        bytes32 k = keccak256(abi.encode(payer, vm.addr(pk), s.epoch()));
+        uint256 total = _signedTotal[k];
+        uint64 passed = _signedPassed[k];
         for (uint256 i; i < ls.length; ++i) {
             total += ls[i].amount;
             if (ls[i].passed) ++passed;
         }
-        v = LeanSettlement.Voucher(payer, vm.addr(pk), s.epoch(), total, uint64(ls.length), passed, root);
+        uint64 lines = _signedLines[k] + uint64(ls.length);
+        (_signedTotal[k], _signedLines[k], _signedPassed[k]) = (total, lines, passed);
+        v = LeanSettlement.Voucher(payer, vm.addr(pk), s.epoch(), total, lines, passed, root);
         (uint8 sv, bytes32 r, bytes32 ss) = vm.sign(pk, s.voucherDigest(v));
         sig = abi.encodePacked(r, ss, sv);
     }
