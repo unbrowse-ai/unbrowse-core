@@ -375,6 +375,12 @@ pub fn card_limits(keep: &Keep) -> Vec<CardLimit> {
     read_limits(keep).into_iter().map(|l| if l.day == day { l } else { CardLimit { day, spent: 0.0, ..l } }).collect()
 }
 
+/// The site a card limit asked for `site` is kept under: its registrable domain, as the owner is shown it before it is
+/// saved (`commands::asks_the_owner`), so what they approve is what is kept.
+pub fn limit_site(site: &str) -> Result<String, String> {
+    Ok(unbrowse_learn::identity::site_of(&clean_site(site)?))
+}
+
 /// Stores a limit for `card` on `site`; a `per_payment` of zero takes it away. Only the owner sets one. Card use still
 /// requires owner approval while the node cannot bind checkout amounts and currency to outgoing charges.
 pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per_day: f64, who: &str) -> Result<Option<CardLimit>, String> {
@@ -382,7 +388,7 @@ pub fn set_card_limit(keep: &Keep, card: &str, site: &str, per_payment: f64, per
     if !cards().iter().any(|c| c.label == card) {
         return Err(format!("no card named {card} in the vault"));
     }
-    let site = unbrowse_learn::identity::site_of(&clean_site(site)?);
+    let site = limit_site(site)?;
     if !per_payment.is_finite() || !per_day.is_finite() || per_payment < 0.0 || per_day < 0.0 {
         return Err("a limit is an amount of zero or more".into());
     }
