@@ -628,6 +628,7 @@ export type RouteInput = {
   secret: boolean;
   kind?: "text" | "file";
   optional?: boolean;
+  supply?: boolean;
   options?: { value: string; label?: string }[];
 };
 export type RouteStake = {

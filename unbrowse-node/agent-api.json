@@ -4027,6 +4027,9 @@
         "optional": {
           "type": "boolean"
         },
+        "supply": {
+          "type": "boolean"
+        },
         "options": {
           "type": "array",
           "items": {

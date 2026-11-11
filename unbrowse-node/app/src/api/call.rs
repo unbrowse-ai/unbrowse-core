@@ -7,7 +7,9 @@ use super::*;
 /// is called and nothing is paid; no value is revealed, only its class and where it came from.
 pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     use unbrowse_learn::graph::Class;
-    let route = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    let kept = store::load_route(&route_id).ok_or((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()))?;
+    // Shown as an agent is shown a kept route: nothing the owner's own session gave the page, whole or in an address.
+    let route = kept.shown_to_an_agent();
     let class = |c: &Class| -> &'static str {
         match c {
             Class::Input { .. } => "input",
@@ -49,7 +51,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .collect();
         steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "producer": p.producer })).collect::<Vec<_>>() }));
     }
-    Ok(json!({
+    Ok(said_to_an_agent(&kept, json!({
         "route": {
             "id": route.id,
             "site": route.site,
@@ -67,7 +69,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
         "scripts": { "count": route.graph.scripts.len(), "bytes": route.graph.scripts.iter().map(|s| s.body.len()).sum::<usize>() },
         "steps": steps,
         "describe": route.graph.describe(),
-    }))
+    })))
 }
 
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
@@ -92,7 +94,9 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     let called = match route {
         // A body this node keeps runs free, unless the owner gave its word to release a bounty on a report of this
         // entry: then the call is paid again, so its line can be the named call that releases it (R8.26, spec §88).
-        Some(route) if !named_call_due(node, a, &id).await => run_route(node, a, route, inputs, None, fields).await,
+        // An agent's call runs the route without what the owner's own session gave it (`Route::usable_by_an_agent`): the
+        // agent supplies such a value itself, or the call is refused for want of it.
+        Some(route) if !named_call_due(node, a, &id).await => run_route(node, a, route.usable_by_an_agent(), inputs, None, fields).await,
         _ => call_entry(node, a, &id, inputs, "", false, fields).await,
     };
     // A use that ran and failed demotes the entry in this node only (R5.4), as one a goal picked does.

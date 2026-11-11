@@ -254,6 +254,54 @@ fn step_of(method: &str, url: &str, fields: Value) -> Value {
     json!({ "exchange": 0, "method": method, "status": 200, "url": url, "fields": fields, "needs_browser": false })
 }
 
+/// What the owner's own browsing session gave a route's page is never said back to an agent as a value: not as an
+/// input's default (the input says the caller supplies it), not in the route's description or its path, not in a step's
+/// address or an address an earlier answer was read at, not in `inspect`. And an agent's call doesn't use it in the
+/// agent's place: left out, the input is refused for want of it. A value a caller named for a walk is their own word,
+/// and still said.
+#[test]
+fn what_the_owners_session_gave_is_never_said_to_an_agent() {
+    let _home = store::scratch_home("owners-own");
+    let private = "case-4471-private";
+    let mut r = route("owners", "shop.example", &format!("Read {private} on shop.example"), &["q"]);
+    r.inputs[0].default = Some(private.into());
+    r.given = vec!["q".into()];
+    r.session_gave = true;
+    let origin = json!({ "exchange": 0, "url": format!("https://www.shop.example/case/{private}?q={private}"), "at": { "from": "json", "pointer": "/id" } });
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+        step_of("GET", &format!("https://www.shop.example/case/{private}"), json!([
+            { "loc": { "in": "path", "key": 1 }, "class": "constant", "value": private, "origin": origin },
+        ])),
+        step_of("GET", &format!("https://www.shop.example/api/cases/{private}?q={{q}}"), json!([
+            { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": private },
+            { "loc": { "in": "path", "key": 2 }, "class": "constant", "value": private },
+        ])),
+    ] })).unwrap();
+    r.path = format!("/api/cases/{private}?q={{q}}");
+    let said = route_json(&r);
+    assert!(!said.to_string().contains(private), "{said}");
+    assert_eq!((said["inputs"][0]["default"].clone(), said["inputs"][0]["supply"].clone()), (Value::Null, json!(true)));
+    crate::apischema::check(&crate::apischema::types()["Route"], &said, &crate::apischema::types()).unwrap_or_else(|e| panic!("{e}"));
+    store::save_route(&r).unwrap();
+    let inspected = super::call::do_inspect(r.id.clone()).unwrap();
+    assert!(!inspected.to_string().contains(private), "{inspected}");
+    // An agent's call: the owner's value is no default.
+    let usable = r.usable_by_an_agent();
+    assert!(usable.inputs[0].default.is_none());
+    assert!(usable.graph.steps.iter().flat_map(|s| &s.fields).all(|f| !matches!(&f.class, unbrowse_learn::Class::Input { default: Some(_), .. })));
+    let refused = match crate::run::call_watched(usable, &crate::vault::Filled::plain(HashMap::new()), "an agent", None, &[], None) {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
+        Err(e) => e,
+    };
+    assert!(refused.contains("q") && !refused.contains(private), "{refused}");
+    assert_eq!(store::load_route("owners").unwrap().inputs[0].default.as_deref(), Some(private), "the owner's own record keeps it");
+    // A value a caller named for a walk is their own word.
+    let mut named = route("named", "shop.example", "search shop", &["q"]);
+    named.inputs[0].default = Some("lamps".into());
+    named.given = vec!["q".into()];
+    assert_eq!(route_json(&named)["inputs"][0]["default"], json!("lamps"));
+}
+
 /// A route's `method` and `path` speak for its last call, and every step runs on every call. What isn't a plain read is
 /// said, wherever a route is shown, so an agent can see it before a call: `write` stays what the rule says, so nothing
 /// here lets a read goal run a write it wouldn't have.
