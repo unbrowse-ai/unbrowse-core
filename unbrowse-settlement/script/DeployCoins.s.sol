@@ -393,8 +393,9 @@ abstract contract DeployCoins is Script {
 
     // ─────────────────────────────────────────────── internals
 
-    /// @dev Between deployments (step 0: before RouteCoins). Nothing here; a test overrides it to send an unplanned
-    ///      transaction and show the wiring checks catch it.
+    /// @dev Between deployments, in `DeployLean`'s numbering: 0 before Domains, 5 between Domains and RouteCoins, 1 to 4
+    ///      between the coin contracts, 6 before LeanSettlement. Nothing here; a test overrides it to send an unplanned
+    ///      transaction and show the nonce check (or, with it off, the next constructor's wiring check) catches it.
     function _between(uint256 step) internal virtual {}
 
     /// @dev The deployer has sent nothing unplanned: the contract about to be deployed lands where the others name it.

@@ -138,6 +138,10 @@ contract DeployLean is DeployCoins {
         _same(address(s.listings().settlement()), address(s), "Listings.settlement");
         _same(s.dnssec(), l.domains.dnssec(), "LeanSettlement.dnssec");
         _equal(s.epochBlocks(), EPOCH_BLOCKS, "LeanSettlement.epochBlocks");
+        // The DNSSEC verifier Domains made keeps ENS's `owner` field, renounced at construction: zero, so nobody can add
+        // or change its algorithms or digests.
+        (bool ok, bytes memory owner) = s.dnssec().staticcall(abi.encodeWithSignature("owner()"));
+        require(ok && abi.decode(owner, (address)) == address(0), "DeployLean: the DNSSEC verifier has an owner");
         address[4] memory all = [address(s), address(l.domains), address(s.listings()), address(s.failures())];
         string[4] memory names = ["LeanSettlement", "Domains", "Listings", "FailureCap"];
         for (uint256 i; i < all.length; ++i) {
