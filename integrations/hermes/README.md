@@ -60,8 +60,9 @@ asked: when it isn't running, a call says so.
 ## Tools
 
 Each tool is the node's MCP tool of the same name ([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools)
-lists them): `unbrowse_do`, `unbrowse_browse`, `unbrowse_search`, `unbrowse_call`, `unbrowse_logins`,
-`unbrowse_judge`, `unbrowse_whoami`, `unbrowse_report`, `unbrowse_verify` and `unbrowse_verify_candidates`.
+lists them): `unbrowse_search`, `unbrowse_do`, `unbrowse_walk`, `unbrowse_browse`, `unbrowse_challenge`,
+`unbrowse_observe`, `unbrowse_logins`, `unbrowse_open`, `unbrowse_call`, `unbrowse_inspect`, `unbrowse_judge`,
+`unbrowse_whoami` and `unbrowse_report`.
 `unbrowse_do` says what you want (`goal`) with the `url` of a page that does it; its reply's `how` says which way it
 went: `called`, `network` (another contributor's route, whose fee the node paid itself from its balance), `learned`,
 or `browse` when the page needs clicks or typing. Every call of the plugin shares one browsing session, so each

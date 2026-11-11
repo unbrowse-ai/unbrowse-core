@@ -48,8 +48,8 @@ function answer(req, body) {
       return [200, { ok: true, ms: 90, data: { hits: [{ title: body.inputs?.q }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" }];
     case "POST /v1/routes/post-listing/call":
       return [200, { ok: false, ms: 900, data: null, error: "the site answered 502", paid_unb: null, possible_commit: true, retry: "check_first" }];
-    case "POST /v1/verify":
-      return [200, { route: body.route, entry: body.entry, staked: body.amount }];
+    case "POST /v1/routes/r1/judge":
+      return [200, { route: "r1", verdict: body.verdict, bounty: body.bounty ?? null }];
     case "POST /v1/routes/paused/call":
       return [503, { error: "the node is paused by its owner" }];
     case "POST /v1/browse": {
@@ -179,15 +179,16 @@ test("parameters the planner gives are used as they are, with no model call", as
 });
 
 test("a number the conversation never named is not sent", async () => {
-  const rt = await runtime({ model: "<response><route>r1</route><entry>e1</entry><amount>50</amount></response>" });
-  const before = seen.length;
-  const { result } = await run(plugin.actions.find((a) => a.name === "UNBROWSE_VERIFY"), rt, message("stake on r1 through e1"));
-  assert.equal(result.success, false);
-  assert.match(result.text, /needs amount/);
-  assert.equal(seen.length, before);
-  const named = await runtime({ model: "<response><route>r1</route><entry>e1</entry><amount>5</amount></response>" });
-  const ok = await run(plugin.actions.find((a) => a.name === "UNBROWSE_VERIFY"), named, message("stake 5 on r1 through e1"));
-  assert.deepEqual(last().body, { route: "r1", entry: "e1", amount: 5 });
+  const judge = plugin.actions.find((a) => a.name === "UNBROWSE_JUDGE");
+  const said = "<response><route_id>r1</route_id><verdict>right</verdict><bounty>4</bounty><entry>e1</entry></response>";
+  const rt = await runtime({ model: said });
+  await run(judge, rt, message("r1's answer does the bounty, through entry e1"));
+  assert.equal(last().url, "/v1/routes/r1/judge");
+  assert.equal(last().body.bounty, undefined, "a bounty id the model made up is dropped");
+  assert.equal(last().body.entry, "e1");
+  const named = await runtime({ model: said });
+  const ok = await run(judge, named, message("r1's answer does bounty 4, through entry e1"));
+  assert.equal(last().body.bounty, 4);
   assert.equal(ok.result.success, true);
 });
 

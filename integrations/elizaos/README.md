@@ -66,12 +66,13 @@ effect without a restart.
 **`UnbrowseService`** (`unbrowse`) holds the client. Other plugins can reach it with
 `runtime.getService("unbrowse")` and use `service.node` (an `UnbrowseNode`).
 
-**Actions.** One for each agent tool the node serves, in the node's order: `UNBROWSE_DO`, `UNBROWSE_BROWSE`,
-`UNBROWSE_SEARCH`, `UNBROWSE_CALL`, `UNBROWSE_LOGINS`, `UNBROWSE_JUDGE`, `UNBROWSE_WHOAMI`, `UNBROWSE_REPORT`,
-`UNBROWSE_VERIFY` and `UNBROWSE_VERIFY_CANDIDATES` ([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) says
-what each does). Each reads its parameters, which are its tool's input schema, off the conversation with the agent's
+**Actions.** One for each agent tool the node serves, in the node's order: `UNBROWSE_SEARCH`, `UNBROWSE_DO`,
+`UNBROWSE_WALK`, `UNBROWSE_BROWSE`, `UNBROWSE_CHALLENGE`, `UNBROWSE_OBSERVE`, `UNBROWSE_LOGINS`, `UNBROWSE_OPEN`,
+`UNBROWSE_CALL`, `UNBROWSE_INSPECT`, `UNBROWSE_JUDGE`, `UNBROWSE_WHOAMI` and `UNBROWSE_REPORT`
+([CLI.md §5](../../docs/CLI.md#5-the-agent-api-and-mcp-tools) says what each does). Each reads its parameters, which are its tool's input schema, off the conversation with the agent's
 small text model. If the planner already gives them in `content.actionParams`, those are used as they are. A number
-the model reads off the conversation (an amount to stake) is dropped unless the conversation says that number.
+the model reads off the conversation (a bounty's id, a click's place) is dropped unless the conversation says that
+number.
 
 Each action answers in the chat with the node's JSON (cut at 4,000 characters) and returns an `ActionResult` with the
 whole reply in `data.reply`, so later actions in the same run can read it. A refusal from the node, or a node that
