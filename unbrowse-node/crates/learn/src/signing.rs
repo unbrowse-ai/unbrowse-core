@@ -29,6 +29,10 @@ pub struct Producer {
     pub script: String,
     /// Where in that script the value's own key sits: the code around it writes the value.
     pub at: usize,
+    /// The place is where the browser saw the call sent (a frame of its stack), not where the key is written: the
+    /// key is spelled nowhere in the page's code. The code around it is the function that sent the call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frame: bool,
 }
 
 /// A script the page loaded, kept on the route so a signing bridge can run it: its address, and its source.
@@ -118,6 +122,48 @@ fn samples_for(header: &str, call: &Exchange, trace: &Trace, probes: &[Probe], h
     }
     }
     out
+}
+
+/// The stack that sent `call`, from this walk or an earlier one of the page: the browser reports it with the request.
+fn sent_from(call: &Exchange, probes: &[Probe], history: &[(Trace, Vec<Probe>)]) -> Vec<crate::trace::Frame> {
+    std::iter::once(probes)
+        .chain(history.iter().map(|(_, p)| p.as_slice()))
+        .find_map(|ps| ps.iter().find(|p| !p.stack.is_empty() && same_call(&p.url, &call.url)))
+        .map(|p| p.stack.clone())
+        .unwrap_or_default()
+}
+
+/// Where the page's code writes `name`: the key as the site's code spells it, in quotes (`"x-traceid"` is not
+/// `"x-trace-id"`). A page loads many scripts and more than one may spell a header's name: an allow-list, a logger,
+/// another bundle's copy. With the stack that sent the call, the spelling in a script on that stack, nearest a frame
+/// of it, is the one that wrote the value. Without a stack, the first spelling in the page's code, as before.
+fn written_at(scripts: &[(&str, &str)], name: &str, stack: &[crate::trace::Frame]) -> Option<Producer> {
+    let quote = |c: char| c == '"' || c == '\'' || c == '`';
+    let spelled = |body: &str| -> Vec<usize> {
+        body.match_indices(name).map(|(at, _)| at).filter(|&at| body[..at].chars().next_back().is_some_and(quote) && body[at + name.len()..].chars().next().is_some_and(quote)).collect()
+    };
+    let near = scripts
+        .iter()
+        .flat_map(|(url, body)| {
+            let frames: Vec<usize> = stack.iter().filter(|f| f.script == *url).filter_map(|f| crate::slice::offset_at(body, f.line, f.column)).collect();
+            let places = if frames.is_empty() { Vec::new() } else { spelled(body) };
+            places.into_iter().filter_map(move |at| frames.iter().map(|f| f.abs_diff(at)).min().map(|far| (far, *url, at))).collect::<Vec<_>>()
+        })
+        .min_by_key(|(far, _, _)| *far);
+    if let Some((_, url, at)) = near {
+        return Some(Producer { script: url.to_string(), at, frame: false });
+    }
+    scripts.iter().find_map(|(url, body)| spelled(body).first().map(|&at| Producer { script: url.to_string(), at, frame: false }))
+}
+
+/// Where the call was sent from, when nothing in the page's code spells the value's key (a key built as the code runs,
+/// or read from a table of strings): the innermost frame of the stack in a script the walk kept. The function around
+/// it sent the call, and the code that made the value is what that function reaches.
+fn sent_at(scripts: &[(&str, &str)], stack: &[crate::trace::Frame]) -> Option<Producer> {
+    stack.iter().find_map(|f| {
+        let (url, body) = scripts.iter().find(|(url, _)| *url == f.script)?;
+        Some(Producer { script: url.to_string(), at: crate::slice::offset_at(body, f.line, f.column)?, frame: true })
+    })
 }
 
 /// The code a generator reads: the write site and the definitions of the names it uses, picked out by `slice` — the
@@ -244,15 +290,10 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
             if fitted {
                 continue;
             }
-            let producer = scripts.iter().find_map(|(url, body)| {
-                // The name as the site's code writes it, in quotes: `"x-traceid"` is not `"x-trace-id"`.
-                let at = body.find(name).filter(|&at| {
-                    let before = body[..at].chars().next_back();
-                    let after = body[at + name.len()..].chars().next();
-                    before.is_some_and(|c| c == '"' || c == '\'') && after.is_some_and(|c| c == '"' || c == '\'')
-                })?;
-                Some(Producer { script: url.to_string(), at })
-            });
+            // Where the browser saw this call sent, when the walk recorded it: the search for what wrote the value
+            // starts there, and falls back to the whole page's code.
+            let stack = call.map(|ex| sent_from(ex, probes, history)).unwrap_or_default();
+            let producer = written_at(&scripts, name, &stack).or_else(|| sent_at(&scripts, &stack));
             // A value no recipe fits: first the page's own code, lifted from the slice and run (no model), then — if
             // that doesn't run — an agent may write one from the walk's own sightings. The verifier decides what
             // ships; learn time only.
@@ -785,6 +826,27 @@ pub fn answers(trace: &Trace, site: &str) -> Vec<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two scripts spell the header's name: one lists it among the headers a logger may read, the other writes it.
+    /// With the stack that sent the call, the spelling in a script on that stack, nearest a frame, is the writer.
+    /// Without a stack the first spelling stands, as before; and a key spelled nowhere starts at the stack itself.
+    #[test]
+    fn the_stack_that_sent_the_call_says_which_spelling_wrote_the_value() {
+        let logger = r#"var allowed=["accept","x-sig","content-type"];function log(h){return allowed.filter(function(k){return h[k]})}"#;
+        let app = r#"function pad(){return 1}function send(req){req.headers["x-sig"]=seal(req.body);return fetch(req.url,req)}"#;
+        let scripts = vec![("https://cdn.example/logger.js", logger), ("https://cdn.example/app.js", app)];
+        let frame = crate::trace::Frame { script: "https://cdn.example/app.js".into(), line: 0, column: app.find("fetch(").unwrap() as u32, function: "send".into() };
+        let none = written_at(&scripts, "x-sig", &[]).expect("a spelling");
+        assert_eq!(none.script, "https://cdn.example/logger.js", "with no stack, the first spelling in the page's code");
+        let found = written_at(&scripts, "x-sig", std::slice::from_ref(&frame)).expect("a spelling");
+        assert_eq!((found.script.as_str(), found.at, found.frame), ("https://cdn.example/app.js", app.find("x-sig").unwrap(), false));
+        assert!(written_at(&scripts, "x-other", std::slice::from_ref(&frame)).is_none());
+        let sent = sent_at(&scripts, std::slice::from_ref(&frame)).expect("the frame's place");
+        assert_eq!((sent.script.as_str(), sent.at, sent.frame), ("https://cdn.example/app.js", app.find("fetch(").unwrap(), true));
+        // A producer written before stacks were kept reads as a write site, and one is saved as it always was.
+        assert_eq!(serde_json::to_value(&found).unwrap(), serde_json::json!({ "script": "https://cdn.example/app.js", "at": found.at }));
+        assert!(!serde_json::from_value::<Producer>(serde_json::json!({ "script": "a", "at": 3 })).unwrap().frame);
+    }
     use crate::graph::{Field, Step};
     use crate::slots::Loc;
     use crate::trace::Exchange;
@@ -949,8 +1011,8 @@ mod tests {
         };
         let trace = Trace { exchanges: vec![ex("s-1", "c-1", "{\"d\":1}"), ex("s-2", "c-2", "{\"d\":2}")], inputs: vec![] };
         let probes = vec![
-            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() },
-            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into(), pre: String::new() },
+            Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new(), stack: Vec::new() },
+            Probe { header: "x-sig".into(), value: "s-1".into(), url: "/api/search".into(), input: "one".into(), pre: String::new(), stack: Vec::new() },
         ];
         let samples = samples_for("x-sig", &trace.exchanges[0], &trace, &probes, &[]);
         assert_eq!(samples.len(), 2);
@@ -979,7 +1041,7 @@ mod tests {
             main_frame: Some(true),
         };
         let trace = Trace { exchanges: vec![ex("s-1", "{\"d\":1}", "c-1"), ex("s-2", "{\"d\":2}", "c-2")], inputs: vec![] };
-        let probe = Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new() };
+        let probe = Probe { header: "x-sig".into(), value: "s-2".into(), url: "/api/search".into(), input: "two".into(), pre: String::new(), stack: Vec::new() };
         let found = sighting(&trace, &trace.exchanges[0], "x-sig", &probe).expect("the call that carried it");
         assert_eq!(found.request_body.as_deref(), Some("{\"d\":2}"));
         assert_eq!(found.cookies(), vec![("sid".into(), "c-2".into())]);
@@ -1003,7 +1065,7 @@ mod tests {
         };
         let now = Trace { exchanges: vec![ex("s-1", "{\"d\":1}", "c-1")], inputs: vec![] };
         let past = Trace { exchanges: vec![ex("s-2", "{\"d\":2}", "c-2")], inputs: vec![] };
-        let probe = |v: &str| Probe { header: "x-sig".into(), value: v.into(), url: "/api/search".into(), input: v.into(), pre: String::new() };
+        let probe = |v: &str| Probe { header: "x-sig".into(), value: v.into(), url: "/api/search".into(), input: v.into(), pre: String::new(), stack: Vec::new() };
         let samples = samples_for("x-sig", &now.exchanges[0], &now, &[probe("s-1")], &[(past.clone(), vec![probe("s-2")])]);
         assert_eq!(samples.len(), 2, "{samples:?}");
         let of = |v: &str| samples.iter().find(|s| s.expected == v).expect("a sighting");
@@ -1020,7 +1082,7 @@ mod tests {
         let site = r#"(function(){var t=this;t.headers["w-payload-source"]=window.c_sign.toString(md5(t.body))})()"#;
         let module = r#"function c_sign(t){return "1.0.9@102!"+t}"#;
         let scripts = vec![("https://cdn.example/app.js", site), ("https://cdn.example/csign.js", module)];
-        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("w-payload-source").unwrap() };
+        let producer = Producer { script: "https://cdn.example/app.js".into(), at: site.find("w-payload-source").unwrap(), frame: false };
         let code = evidence_code(&scripts, &producer);
         assert!(code.contains("write site"), "{code}");
         assert!(code.contains("c_sign"), "the name the write site calls: {code}");
