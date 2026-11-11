@@ -174,6 +174,19 @@ mod addresses_tests {
         assert_eq!(walk(&[&doc, &nav, &call, &end(1, false)]), None, "a capture that doesn't say it records addresses");
     }
 
+    /// A message from the browser the walk can't read is an event it lost, counted with the relay's drops: one that isn't
+    /// JSON, or a frame that wasn't UTF-8, handed on with its bad bytes replaced, that no longer reads. One that reads is
+    /// read.
+    #[test]
+    fn a_message_the_walk_cannot_read_is_a_lost_event() {
+        use agent_browser_core::session::event_lost;
+        assert!(!event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.example/#t=1"}}"#));
+        assert!(event_lost(r#"{"method":"Page.navigatedWithinDocument","params":{"frameId":"F1","url":"https://a.exa"#), "cut short");
+        let mangled = String::from_utf8_lossy(&[b'{', 0xff, b'"', b'm']).into_owned();
+        assert!(event_lost(&mangled), "a frame that wasn't UTF-8");
+        assert!(event_lost(""));
+    }
+
     /// Every field the reader trusts reads as no record when it is absent, empty, duplicated, out of order or says
     /// otherwise than another line: events the walk knows it lost, a request with no frame, a line that isn't JSON, a
     /// second closing line, a request after the close or before the opening, an address with no address or no time, a
