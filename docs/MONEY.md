@@ -456,8 +456,10 @@ Arc's gas. Nobody is sent USDC to spend.
 **What the node signs, and what bounds it** (security re-audit, 10 November 2026):
 
 - **Allowances.** A token allowance goes only to one of the deployment's own contracts that pull tokens (Settlement,
-  its domain proofs, its bounties), at the addresses the deployment check verified when the node took the deployment
-  (`conform::check`), never at an address an RPC names later. It is for exactly what the one write pulls (a stake, a
+  its domain proofs, its bounties), at the addresses the network file names, once Settlement on the chain names the
+  same ones and the deployment check has verified their code (`chain::network::named_by_file`, `conform::check`). An
+  RPC's word alone never chooses one: a file that names a contract Settlement doesn't is refused whole, and a
+  contract the file doesn't name isn't used. It is for exactly what the one write pulls (a stake, a
   bounty post, a domain request's deposit), an older unlimited one brought down to it, and whatever the write didn't
   pull is taken back once the chain has said what became of it (`chain::approve`, `chain::take_back_allowance`).
   Each is confirmed at the chain's final block: an approval that doesn't read back as its amount sends nothing that
@@ -466,7 +468,11 @@ Arc's gas. Nobody is sent USDC to spend.
   domain witness keeps one answer deposit allowed while it is on the list, and none off it.
 - **Fees.** Every write's gas and fee are set by the node (`rpc::price`): twice the chain's base fee plus a tip,
   never more than `max_gas_price_gwei` (default 500 gwei, 25 times Arc's floor) a unit of gas, and no write takes more
-  than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. On a live network every write takes its most cost
+  than `rpc::MAX_WRITE_GAS`. A base fee above the cap sends nothing. The tip is paid to the chain whatever the block's
+  base fee, so an RPC that says the base fee is low and suggests a large tip could make every write pay up to the cap:
+  with a second RPC named, the base fee and tip are each the lower of what the two say (`rpc::agreed_fee`), so one RPC
+  alone never raises what a write pays. With one RPC, what remains is that RPC's word, held to the cap and the day's
+  budget below: name a second RPC (`check_rpc`) to close it. On a live network every write takes its most cost
   out of `gas_budget_usdc_per_day` (default 5 USDC) before it is signed, brought down to what it cost once its receipt
   is in (`<chain>/gas-spent.json`); a write past the day's budget waits for the next day. A watchtower spends at most
   `TOWER_GAS_PER_PAYER_USDC` (0.05) an epoch claiming any one payer's lines by itself, by the signed most of every write the claim makes (its gas limit at the most fee a unit it is signed at), taken before each is signed; the payer's whole allowance is set aside on disk before the claim and only what its writes took is counted after, so a restart never gives a payer a fresh one.

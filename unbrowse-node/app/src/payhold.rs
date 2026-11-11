@@ -80,6 +80,8 @@ pub struct Holds {
     seq: u64,
     path: Option<PathBuf>,
     key: Option<[u8; 32]>,
+    /// Why the record's lock couldn't be taken, if it couldn't: then nothing is begun or written (`unlocked`).
+    unlocked: Option<String>,
 }
 
 impl Holds {
@@ -87,12 +89,12 @@ impl Holds {
     /// and holds): a file gone, or older than that, is that record instead. A missing file with nothing known is none;
     /// a file that doesn't read, isn't sealed, or whose seal `key` doesn't make (or with no `key` to check it) is `Err`.
     pub fn load(path: &Path, key: Option<[u8; 32]>, known: Option<&(u64, Vec<Hold>)>) -> Holds {
-        let from_known = |k: &(u64, Vec<Hold>)| Holds { list: Ok(k.1.clone()), seq: k.0, path: Some(path.to_path_buf()), key };
+        let from_known = |k: &(u64, Vec<Hold>)| Holds { list: Ok(k.1.clone()), seq: k.0, path: Some(path.to_path_buf()), key, unlocked: None };
         let read = match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match known {
                     Some(k) => from_known(k),
-                    None => Holds { list: Ok(Vec::new()), seq: 0, path: Some(path.to_path_buf()), key },
+                    None => Holds { list: Ok(Vec::new()), seq: 0, path: Some(path.to_path_buf()), key, unlocked: None },
                 }
             }
             Err(e) => Err(e.to_string()),
@@ -108,15 +110,22 @@ impl Holds {
         });
         match (checked, known) {
             (Ok(r), Some(k)) if r.seq < k.0 => from_known(k),
-            (Ok(r), _) => Holds { list: Ok(r.holds), seq: r.seq, path: Some(path.to_path_buf()), key },
-            (Err(e), _) => Holds { list: Err(e), seq: known.map(|k| k.0).unwrap_or(0), path: Some(path.to_path_buf()), key },
+            (Ok(r), _) => Holds { list: Ok(r.holds), seq: r.seq, path: Some(path.to_path_buf()), key, unlocked: None },
+            (Err(e), _) => Holds { list: Err(e), seq: known.map(|k| k.0).unwrap_or(0), path: Some(path.to_path_buf()), key, unlocked: None },
         }
+    }
+
+    /// The record while another process holds its lock past the wait (`with`): it can't be read as it stands, so it
+    /// holds every site, and nothing is begun, released or written until the lock is free.
+    fn unlocked(path: &Path, key: Option<[u8; 32]>, why: &str) -> Holds {
+        let why = format!("the record of checkouts is being changed by another process and its lock couldn't be taken ({why})");
+        Holds { list: Err(why.clone()), seq: 0, path: Some(path.to_path_buf()), key, unlocked: Some(why) }
     }
 
     /// Holds kept in memory only: a test's, away from any home.
     #[cfg(test)]
     pub fn in_memory() -> Holds {
-        Holds { list: Ok(Vec::new()), seq: 0, path: None, key: None }
+        Holds { list: Ok(Vec::new()), seq: 0, path: None, key: None, unlocked: None }
     }
 
     /// What this record says, for the process to keep (`known`); `None` when it didn't read.
@@ -153,6 +162,9 @@ impl Holds {
 
     /// Begins a hold on `site`, or adds `hosts` to the one it has. Err when it can't be kept: the caller fills no card.
     pub fn begin(&mut self, site: &str, hosts: &[String], now: u64) -> Result<(), String> {
+        if let Some(why) = &self.unlocked {
+            return Err(why.clone());
+        }
         let Some(list) = self.live() else { return Ok(()) };
         let at = match list.iter().position(|h| h.site == site) {
             Some(at) => at,
@@ -216,6 +228,9 @@ impl Holds {
 
     /// Writes the record, sealed, with its sequence one higher. With no key to seal it, nothing is written: Err.
     fn save(&mut self) -> Result<(), String> {
+        if let Some(why) = &self.unlocked {
+            return Err(why.clone());
+        }
         let (Some(path), Ok(list)) = (&self.path, &self.list) else { return Ok(()) };
         let key = self.key.ok_or("the node's key isn't at hand to seal the record of checkouts")?;
         let seq = self.seq + 1;
@@ -286,6 +301,14 @@ thread_local! {
 /// The holds, read from disk each time: the node, the owner's window and the owner's shell (`checkout`) are one record,
 /// and a release from any of them holds at once everywhere. The file is small: a site or two.
 fn with<T>(f: impl FnOnce(&mut Holds) -> T) -> T {
+    with_waiting(store::MONEY_LOCK_WAIT, f)
+}
+
+/// `with`, waiting at most `wait` for the record's lock. The node and a shell's `checkout` are two processes that each
+/// read the record, change it and write it back, so each holds the lock across processes from the read to the write:
+/// otherwise a release in one, written over a hold begun in the other, would end a hold nobody released. A lock not
+/// taken in time fails closed (`Holds::unlocked`).
+fn with_waiting<T>(wait: std::time::Duration, f: impl FnOnce(&mut Holds) -> T) -> T {
     #[cfg(test)]
     if !store::has_scratch_home() {
         return MEMORY.with(|m| f(m.borrow_mut().get_or_insert_with(Holds::in_memory)));
@@ -293,9 +316,13 @@ fn with<T>(f: impl FnOnce(&mut Holds) -> T) -> T {
     let _one = ONE.locked();
     let key = seal_key();
     let path = file();
+    let file_lock = store::hold_money_file(&path, wait);
     let mut known = KNOWN.locked();
     let at = known.iter().position(|(p, _)| *p == path);
-    let mut holds = Holds::load(&path, key, at.map(|i| &known[i].1));
+    let mut holds = match &file_lock {
+        Ok(_) => Holds::load(&path, key, at.map(|i| &known[i].1)),
+        Err(e) => Holds::unlocked(&path, key, e),
+    };
     let out = f(&mut holds);
     if let Some(k) = holds.known() {
         match at {
@@ -498,6 +525,25 @@ mod tests {
         assert!(broken.release("payments.example").is_err());
         assert!(broken.release("*").is_ok());
         assert!(Holds::load(&path, key, None).held("payments.example").is_none());
+    }
+
+    /// The record is changed under a lock other processes take too (a shell's `checkout`), held from the read to the
+    /// write: while another holds it past the wait, every site is held, and nothing is begun, released or written, so a
+    /// release can never be written over a hold begun meanwhile. Once the lock is free, the record is as it was.
+    #[test]
+    fn a_checkout_hold_is_changed_only_under_its_lock_and_fails_closed_without_it() {
+        seal_for_tests();
+        let _home = store::scratch_home("payhold-locked");
+        let short = std::time::Duration::from_millis(50);
+        with(|h| h.begin("shop.example", &[], 1)).unwrap();
+        let other = store::hold_money_file(&file(), store::MONEY_LOCK_WAIT).unwrap();
+        assert!(with_waiting(short, |h| h.held("elsewhere.example")).is_some(), "every site is held");
+        assert!(with_waiting(short, |h| h.begin("new.example", &[], 2)).is_err(), "no hold is begun: the caller fills no card");
+        assert!(with_waiting(short, |h| h.release("*")).is_err(), "nothing is released");
+        drop(other);
+        assert!(with(|h| h.held("shop.example")).is_some(), "the hold stands");
+        assert!(with(|h| h.held("elsewhere.example")).is_none());
+        assert_eq!(with(|h| h.release("shop.example")), Ok(1));
     }
 
     /// A test's holds are its own: one kept in a scratch home is seen there alone, and a thread with no home has its

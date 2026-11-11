@@ -172,6 +172,11 @@ for skill in [REPO / "skills" / "unbrowse" / "SKILL.md", *HERE.glob("*/skills/un
     text = skill.read_text(encoding="utf-8") if skill.exists() else ""
     if not re.match(r"---\nname: unbrowse\ndescription: .{80,}\n", text):
         fail(f"{rel(skill)}: front matter should open with name: unbrowse and a description")
+    # A bounty is released or a report declined only on the owner's yes (`autobounty::answer`): the skill must never tell
+    # an agent its own word does it.
+    bounties = text.split("**Bounties**", 1)[1].split("\n\n", 1)[0] if "**Bounties**" in text else ""
+    if bounties and not ("your owner" in bounties and "their yes" in bounties):
+        fail(f"{rel(skill)}: the Bounties paragraph must say a release or a decline waits on the owner's yes")
 # The plugins' tool lists and the skill's copies are written by the generator, from agent-api.json and skills/unbrowse:
 # the same check CI's SDK job runs.
 r = subprocess.run([sys.executable, "-I", str(REPO / "unbrowse-sdk" / "codegen" / "generate.py"), "--check"], capture_output=True, text=True)

@@ -5012,6 +5012,9 @@
         },
         "code": {
           "type": "boolean"
+        },
+        "derivation": {
+          "type": "integer"
         }
       },
       "required": [
@@ -5020,7 +5023,8 @@
         "kind",
         "counter",
         "created",
-        "code"
+        "code",
+        "derivation"
       ],
       "additionalProperties": false
     },

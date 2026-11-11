@@ -61,7 +61,7 @@ use libp2p::{autonat, dcutr, identify, noise, ping, relay, tcp, yamux, Multiaddr
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::admission::{self, Claim, Refusal, Registry, Rules};
+use crate::admission::{self, Claim, Identity, Refusal, Registry, Rules};
 use crate::body::{self, BodyAnswer, BodyAsk, BodyCodec, Bodies, FetchError, NoBodies, BODY_TIMEOUT, MAX_BODY_PROVIDERS, SERVE_TIMEOUT};
 use crate::dial::OwnPort;
 use crate::budget::{self, Asked, Budget, Gated, KadGate, Payers, PerPeer, Slot, Slots, BODY_RATE, LISTINGS_RATE, SLOT_WAIT, STRANGERS_BODIES, STRANGERS_LISTINGS};
@@ -89,9 +89,10 @@ const MAX_PROVIDERS: usize = 4 * MAX_SOURCES;
 /// Providers met at once: enough that those not connected now are dialled together, so a provider that has gone costs
 /// a lookup one connect timeout, not one each.
 const ADMITTING: usize = 16;
-/// Listings taken from one provider's answer, and from one lookup's answers together, at most.
+/// Listings taken from one provider's answer, at most. Nothing here can check a listing's signature, so nothing here
+/// bounds what one lookup takes across providers: the reader does that over the listings that check, so one provider's
+/// junk never takes another's place (`interleaved`).
 const MAX_LISTINGS_PER_SOURCE: usize = 32;
-const MAX_LISTINGS: usize = 64;
 /// The most bytes a listings answer, and a listings or hello request, may hold.
 const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 const MAX_ASK_BYTES: u64 = 4 * 1024;
@@ -265,7 +266,10 @@ impl Config {
 /// What a site lookup found.
 #[derive(Clone, Debug, Default)]
 pub struct Found {
-    /// The site's listings, one per entry, only for the site asked about.
+    /// The site's listings, only for the site asked about, unchecked: each provider's answer at most
+    /// `MAX_LISTINGS_PER_SOURCE`, each listing once within it, the providers' answers taken in turn (first of each,
+    /// then second of each, ...). Two providers may carry the same listing, and either copy may be forged: only the
+    /// reader, checking signatures, can say which to keep, and bounds what it keeps by what checks.
     pub listings: Vec<Listing>,
     /// The identities that answered. Several nodes of one identity are one source.
     pub sources: Vec<String>,
@@ -682,12 +686,13 @@ impl Net {
         }
         let fetched = futures::future::join_all(by_identity.into_iter().take(MAX_SOURCES).map(|(id, p)| async move { (id, self.fetch(p, site).await) })).await;
         let mut found = Found::default();
-        let mut seen = HashSet::new();
+        let mut answers = Vec::new();
         for (id, answer) in fetched {
             let Ok(listings) = answer else { continue };
             found.sources.push(id);
-            found.listings.extend(kept(listings, site, &mut seen, MAX_LISTINGS - found.listings.len()));
+            answers.push(kept(listings, site));
         }
+        found.listings = interleaved(answers);
         found.checked = found.sources.len() >= self.sources;
         Ok(found)
     }
@@ -994,19 +999,34 @@ async fn watching(net: Net) {
 }
 
 /// The listings one provider's answer adds to a lookup: only for the site asked about (anything else it sends is
-/// dropped), each naming an entry id the chain could hold, none already taken, at most `MAX_LISTINGS_PER_SOURCE` and
-/// at most `room`.
-fn kept(listings: Vec<Listing>, site: &str, seen: &mut HashSet<String>, room: usize) -> Vec<Listing> {
+/// dropped), each naming an entry id the chain could hold, each once, at most `MAX_LISTINGS_PER_SOURCE`. Nothing is
+/// dropped for what another provider sent: that one's copy may be the forged one.
+fn kept(listings: Vec<Listing>, site: &str) -> Vec<Listing> {
     let entry_id = |id: &str| id.strip_prefix("0x").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let mut seen = HashSet::new();
     listings
         .into_iter()
         .filter(|l| l.site == site && entry_id(&l.entry_id))
         // Once per listing, not per entry: listings of one body are one entry (R2.4) and only accumulate (R2.16), and
-        // each contributor's words are what a goal finds its listing by (R2.22). The same listing from two providers
-        // is taken once.
+        // each contributor's words are what a goal finds its listing by (R2.22).
         .filter(|l| seen.insert(format!("{}|{}|{}", l.entry_id.to_ascii_lowercase(), l.contributor.to_ascii_lowercase(), l.description)))
-        .take(MAX_LISTINGS_PER_SOURCE.min(room))
+        .take(MAX_LISTINGS_PER_SOURCE)
         .collect()
+}
+
+/// The providers' answers taken in turn: the first listing of each, then the second of each, and so on. A reader that
+/// stops after some number of listings has then given every provider the same share, so one that sends a full answer
+/// of junk spends its own share and never another's.
+fn interleaved(answers: Vec<Vec<Listing>>) -> Vec<Listing> {
+    let mut answers: Vec<std::vec::IntoIter<Listing>> = answers.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        out.extend(answers.iter_mut().filter_map(Iterator::next));
+        if out.len() == before {
+            return out;
+        }
+    }
 }
 
 /// What of a node's listings one answer carries: in the order given, as many as fit the bounds the asker reads an answer
@@ -1218,6 +1238,68 @@ impl Lookups {
     }
 }
 
+/// How long the registry's answer about one identity stands before it is read again: short, so a node its identity
+/// has just added is admitted soon after, and long enough that peers naming one identity again and again (retries,
+/// several nodes, fresh keys) cost one read.
+const REGISTRY_FRESH: Duration = Duration::from_secs(10);
+/// Identities whose answers are remembered, at most.
+const REGISTRY_REMEMBERED: usize = 4096;
+/// Registry reads for identities with no fresh answer: a burst, then one a second, however many peers say hello. Keys
+/// and identity numbers cost a peer nothing, so without it peers naming a new one each time would have the node read
+/// the chain as fast as they connect, and the RPC the node pays and claims through would turn it away. Past it a hello
+/// is left unjudged and asked again later, as one whose read failed is.
+const REGISTRY_READ_BURST: f64 = 32.0;
+const REGISTRY_READS_PER_SECOND: f64 = 1.0;
+
+/// The registry's recent answers, by the identity as a peer named it, and the allowance for reads past them.
+struct Reads {
+    answers: HashMap<String, (Instant, Option<Identity>)>,
+    tokens: f64,
+    at: Instant,
+}
+
+#[derive(Debug)]
+enum Answer {
+    /// A fresh answer: no read.
+    Known(Option<Identity>),
+    /// Read the registry; the allowance is spent.
+    Read,
+    /// The allowance is spent: ask again later.
+    Later,
+}
+
+impl Reads {
+    fn new(now: Instant) -> Reads {
+        Reads { answers: HashMap::new(), tokens: REGISTRY_READ_BURST, at: now }
+    }
+
+    fn ask(&mut self, id: &str, now: Instant) -> Answer {
+        if let Some((at, answer)) = self.answers.get(id) {
+            if now.saturating_duration_since(*at) < REGISTRY_FRESH {
+                return Answer::Known(answer.clone());
+            }
+        }
+        self.tokens = (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * REGISTRY_READS_PER_SECOND).min(REGISTRY_READ_BURST);
+        self.at = now;
+        if self.tokens < 1.0 {
+            return Answer::Later;
+        }
+        self.tokens -= 1.0;
+        Answer::Read
+    }
+
+    /// Keeps what the registry answered for `id`. A failed read is never kept: it said nothing.
+    fn answered(&mut self, id: String, answer: Option<Identity>, now: Instant) {
+        if !self.answers.contains_key(&id) && self.answers.len() >= REGISTRY_REMEMBERED {
+            self.answers.retain(|_, (at, _)| now.saturating_duration_since(*at) < REGISTRY_FRESH);
+            if self.answers.len() >= REGISTRY_REMEMBERED {
+                return;
+            }
+        }
+        self.answers.insert(id, (now, answer));
+    }
+}
+
 /// Says the read for `peer` has ended when dropped, so a read that panics gives its place back too.
 struct LookupEnds(mpsc::UnboundedSender<Inner>, PeerId);
 
@@ -1235,10 +1317,27 @@ fn start_lookups<R: Registry>(swarm: &Swarm<Behaviour>, st: &mut State, registry
             st.lookups.done(peer);
             continue;
         }
-        let (registry, itx, rules, wait) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout);
+        let (registry, itx, rules, wait, reads) = (registry.clone(), itx.clone(), st.rules, st.registry_timeout, st.reads.clone());
         tokio::spawn(async move {
             let _ends = LookupEnds(itx.clone(), peer);
-            match tokio::time::timeout(wait, registry.identity(&claim.identity)).await {
+            let reads_now = || reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let asked = reads_now().ask(&claim.identity, Instant::now());
+            let answer = match asked {
+                Answer::Known(identity) => Ok(Ok(identity)),
+                Answer::Later => {
+                    sut_reachable!("a peer was left unjudged because the node had read the registry as often as it may", &serde_json::json!({ "peer": peer.to_string() }));
+                    let _ = itx.send(Inner::Unread(peer));
+                    return;
+                }
+                Answer::Read => {
+                    let answer = tokio::time::timeout(wait, registry.identity(&claim.identity)).await;
+                    if let Ok(Ok(identity)) = &answer {
+                        reads_now().answered(claim.identity.clone(), identity.clone(), Instant::now());
+                    }
+                    answer
+                }
+            };
+            match answer {
                 Ok(Ok(identity)) => {
                     let verdict = admission::admit(&peer, &claim, identity.as_ref(), rules);
                     // A peer counts under the identity as the registry names it, never as the peer spelled it:
@@ -1268,6 +1367,8 @@ struct State {
     registry_timeout: Duration,
     /// The registry reads for hellos, running and waiting (`Lookups`).
     lookups: Lookups,
+    /// The registry's recent answers and the allowance for reads past them (`Reads`).
+    reads: Arc<std::sync::Mutex<Reads>>,
     announce_listen: bool,
     announce: Vec<Multiaddr>,
     serve: Serve,
@@ -1360,6 +1461,7 @@ impl State {
             refusal_ttl: cfg.refusal_ttl,
             registry_timeout: cfg.registry_timeout,
             lookups: Lookups::default(),
+            reads: Arc::new(std::sync::Mutex::new(Reads::new(Instant::now()))),
             announce_listen: cfg.announce_listen,
             announce: cfg.announce.clone(),
             serve: cfg.serve,
@@ -2585,6 +2687,35 @@ mod tests {
         assert!(lookups.next_in_line.contains(&late));
     }
 
+    /// Peers can't have the node read the registry faster than its allowance, however many fresh keys or identity
+    /// numbers they name: an identity read lately is answered from that read, and past the burst a read waits its
+    /// turn at the steady rate. A failed read is never kept as an answer, and an answer is read afresh once it is old.
+    #[test]
+    fn peers_cannot_make_the_node_read_the_registry_past_its_rate() {
+        let t = Instant::now();
+        let mut reads = Reads::new(t);
+        let fresh_ids: Vec<Answer> = (0..1000).map(|n| reads.ask(&n.to_string(), t)).collect();
+        assert_eq!(fresh_ids.iter().filter(|r| matches!(r, Answer::Read)).count(), REGISTRY_READ_BURST as usize, "a burst, then nothing");
+        assert!(matches!(reads.ask("7", t + Duration::from_millis(500)), Answer::Later));
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1)), Answer::Read), "one a second");
+        let known = Identity { id: "7".into(), anchor: [1; 32], nodes: vec![] };
+        reads.answered("7".into(), Some(known), t + Duration::from_secs(1));
+        reads.answered("8".into(), None, t + Duration::from_secs(1));
+        // Asked again and again, by any number of peers, an identity read lately costs nothing.
+        for _ in 0..100 {
+            assert!(matches!(reads.ask("7", t + Duration::from_secs(2)), Answer::Known(Some(ref i)) if i.id == "7"));
+            assert!(matches!(reads.ask("8", t + Duration::from_secs(2)), Answer::Known(None)), "nobody there, lately");
+        }
+        assert!(matches!(reads.ask("9", t + Duration::from_secs(2)), Answer::Read), "the allowance wasn't spent on them");
+        // Once old it is read again, so a node an identity just added counts.
+        assert!(matches!(reads.ask("7", t + Duration::from_secs(1) + REGISTRY_FRESH + Duration::from_secs(5)), Answer::Read));
+        // What is remembered is bounded.
+        for n in 0..(2 * REGISTRY_REMEMBERED) {
+            reads.answered(format!("x{n}"), None, t + Duration::from_secs(30));
+        }
+        assert!(reads.answers.len() <= REGISTRY_REMEMBERED);
+    }
+
     /// Peers holding every registry read can't keep a peer that came meanwhile out: at most REGISTRY_LOOKUPS run, one
     /// per peer, and a freed place goes to the peer that has waited longest, ahead of the holders saying hello again.
     #[test]
@@ -2645,29 +2776,46 @@ mod tests {
     #[test]
     fn a_providers_answer_adds_bounded_listings_once_each() {
         let id = |n: usize| format!("0x{n:064x}");
-        let mut seen = HashSet::new();
         let answer: Vec<_> = (0..1000).map(|n| listing(&id(n % 40), "example.com")).collect();
-        let got = kept(answer, "example.com", &mut seen, MAX_LISTINGS);
+        let got = kept(answer, "example.com");
         assert_eq!(got.len(), MAX_LISTINGS_PER_SOURCE, "one provider's share");
         let ids: HashSet<_> = got.iter().map(|l| l.entry_id.clone()).collect();
         assert_eq!(ids.len(), got.len(), "each entry once");
-        // Another site's, or an id the chain can't hold, is dropped; one already taken isn't taken again.
+        // Another site's, or an id the chain can't hold, is dropped.
         let more = vec![listing(&id(1), "example.com"), listing(&id(99), "other.example"), listing("route-1", "example.com"), listing(&id(500), "example.com")];
-        assert_eq!(kept(more, "example.com", &mut seen, 1).iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(500)]);
-        assert!(kept(vec![listing(&id(501), "example.com")], "example.com", &mut seen, 0).is_empty(), "no room left");
+        assert_eq!(kept(more, "example.com").iter().map(|l| l.entry_id.clone()).collect::<Vec<_>>(), [id(1), id(500)]);
+    }
+
+    /// Limits on what a lookup takes can't be spent by a provider on another's behalf: nothing is checked here, so
+    /// providers that each send a full answer of junk, or a copy of an honest provider's listing, still leave the
+    /// honest provider's listings in the lookup, at the front, among the first of every provider's.
+    #[test]
+    fn one_providers_unchecked_listings_never_crowd_out_anothers() {
+        let id = |n: usize| format!("0x{n:064x}");
+        let by = |who: &str, n: usize| Listing { contributor: who.into(), ..listing(&id(n), "example.com") };
+        let junk = |who: &str| (0..MAX_LISTINGS_PER_SOURCE).map(|n| by(who, n)).collect::<Vec<_>>();
+        let honest = vec![by("0xh", 0), by("0xh", 1)];
+        let answers = vec![kept(junk("0xh"), "example.com"), kept(junk("0xm"), "example.com"), kept(honest.clone(), "example.com"), kept(junk("0xn"), "example.com")];
+        let got = interleaved(answers);
+        assert_eq!(got.len(), 3 * MAX_LISTINGS_PER_SOURCE + 2, "nothing is capped across providers before it is checked");
+        // A forged copy of the honest listing, with the honest contributor's name, from the first provider doesn't
+        // stand in for the honest provider's own: both are there, for the reader to check.
+        assert_eq!(got.iter().filter(|l| **l == honest[0]).count(), 2);
+        // Each provider's first listing comes before any provider's second: a reader that stops early stops fairly.
+        assert_eq!(&got[2], &honest[0]);
+        assert_eq!(&got[6], &honest[1]);
+        assert!(interleaved(vec![vec![], vec![]]).is_empty());
     }
 
     /// Two listings of one body are one entry (R2.4) and both stand (R2.16): an answer keeps each, by its own words
-    /// or its own contributor, and still takes a listing two providers both carry once.
+    /// or its own contributor, and takes one listing the answer repeats once.
     #[test]
     fn listings_that_share_a_body_are_each_kept() {
         let e = format!("0x{:064x}", 7);
         let said = |d: &str, by: &str| Listing { description: d.into(), contributor: by.into(), ..listing(&e, "example.com") };
-        let mut seen = HashSet::new();
-        let got = kept(vec![said("Look up items", "0xa"), said("Add to cart", "0xa"), said("Look up items", "0xb"), said("Add to cart", "0xA")], "example.com", &mut seen, MAX_LISTINGS);
+        let got = kept(vec![said("Look up items", "0xa"), said("Add to cart", "0xa"), said("Look up items", "0xb"), said("Add to cart", "0xA")], "example.com");
         let words: Vec<_> = got.iter().map(|l| (l.description.as_str(), l.contributor.as_str())).collect();
         assert_eq!(words, [("Look up items", "0xa"), ("Add to cart", "0xa"), ("Look up items", "0xb")]);
-        assert!(kept(vec![said("Add to cart", "0xa")], "example.com", &mut seen, MAX_LISTINGS).is_empty(), "a second provider's copy");
     }
 
     /// What a node answers always reads within the asker's bounds, keeping the listings it put first.

@@ -447,20 +447,21 @@ pub async fn lister_wallet(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -
 pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String> {
     let d = chain.deployed()?;
     let domain = chain::domain(&d);
-    let key = identity_key(chain, &p.listing.agent_id).await?;
     let signer = p.listing.signer(&domain)?;
+    // What needs no chain first, then the reads that turn a forged listing away soonest, so one costs a single read.
+    p.check(&domain, signer)?;
+    let key = identity_key(chain, &p.listing.agent_id).await?;
     let contributor = key;
-    let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
     // The identity's wallet signed it itself, as the chain requires when a claim shows it (R2.14,
     // `FraudCourt.signedFor`): a key the wallet granted signs no listing (issue #184).
     if signer != key {
         return Err("the listing isn't signed by its contributor's own key: a key its wallet granted signs no listing".into());
     }
-    p.check(&domain, signer)?;
     let root_block = chain::root_block(chain, p.root).await?;
     if root_block == 0 {
         return Err("the listing is in no posted root".into());
     }
+    let entry = chain::entry_by_hash(chain, p.listing.entry()).await?;
     let credited = match entry {
         None => false,
         Some((by, entry)) => {
@@ -482,6 +483,51 @@ pub async fn verify(chain: &chain::Chain, p: &Proven) -> Result<Verified, String
     }
     let (fee, fee_units) = price(chain, contributor, &p.listing).await?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
+}
+
+/// Listings one lookup keeps, at most: counted over those that check, so a listing that doesn't takes no place.
+pub const MAX_FOUND: usize = 64;
+/// Listings one lookup checks against the chain, at most. The network hands them over every provider's first before
+/// any provider's second (`unbrowse_net::Found`), so a provider that sends junk spends its own share of these.
+pub const MAX_CHECKED: usize = 2 * MAX_FOUND;
+
+/// Of the listings a lookup found for `site`, those that `check` (normally [`verify`]) passes, at most `MAX_FOUND`.
+/// What needs no chain goes first and costs no check: a listing filed under another site or entry than its own, whose
+/// signature doesn't recover, or whose leaf isn't under the root it names, is dropped as it is read. The rest are
+/// checked in the order given, at most `MAX_CHECKED`. A listing is kept once, by its entry, signer and words, and only
+/// a copy that checked has it kept: a forged copy that arrives first never stands in for a true one after it.
+pub async fn checked_found<F, Fut>(found: Vec<unbrowse_net::Listing>, site: &str, domain: &Eip712Domain, mut check: F) -> Vec<Verified>
+where
+    F: FnMut(Proven) -> Fut,
+    Fut: std::future::Future<Output = Result<Verified, String>>,
+{
+    let mut out = Vec::new();
+    let mut kept = std::collections::HashSet::new();
+    let mut checked = 0;
+    for l in found {
+        if out.len() >= MAX_FOUND || checked >= MAX_CHECKED {
+            break;
+        }
+        let Some(p) = l.signed.and_then(|v| serde_json::from_value::<Proven>(v).ok()) else { continue };
+        // The listing must be for the entry and site the answer files it under.
+        if unbrowse_net::site_of(&p.listing.site).as_deref() != Some(site) || format!("{:#x}", p.listing.entry()) != l.entry_id.to_lowercase() {
+            continue;
+        }
+        let Ok(signer) = p.listing.signer(domain) else { continue };
+        if p.check(domain, signer).is_err() {
+            continue;
+        }
+        let key = (p.listing.entry(), signer, p.listing.terms.description.clone());
+        if kept.contains(&key) {
+            continue;
+        }
+        checked += 1;
+        if let Ok(v) = check(p).await {
+            kept.insert(key);
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
@@ -1157,6 +1203,62 @@ mod tests {
         assert_eq!(book.current().len(), 1, "one route, served at its newest version");
         let contested: Vec<u64> = book.every_proven().iter().map(|p| p.listing.version).collect();
         assert_eq!(contested, vec![1, 2], "both bodies are watched for copies");
+    }
+
+    /// What a lookup keeps is bounded over listings that check, never over what peers sent: listings that don't
+    /// read cost no check, forged ones each cost one and take no place, and a forged copy of a true listing sent first
+    /// (its signature real, under a root nobody posted) doesn't stand in for the true one after it.
+    #[tokio::test]
+    async fn a_lookups_bound_counts_only_listings_that_check() {
+        let d = domain(31337, Address::repeat_byte(0x11));
+        let honest_key = PrivateKeySigner::random();
+        let honest = proven_alone(listing(1).signed(&honest_key, &d).unwrap(), &d);
+        // The same signed listing under a root of the forger's own making.
+        let (forged_root, proofs) = positional(&[honest.leaf, FixedBytes::repeat_byte(7)]);
+        let forged = Proven { root: forged_root, index: 0, proof: proofs[0].clone(), ..honest.clone() };
+        let on_wire = |p: &Proven| unbrowse_net::Listing {
+            entry_id: format!("{:#x}", p.listing.entry()),
+            site: p.listing.site.clone(),
+            description: p.listing.terms.description.clone(),
+            contributor: "0xh".into(),
+            fee: 0.0,
+            signed: Some(serde_json::to_value(p).unwrap()),
+        };
+        let unreadable = |n: usize| {
+            let mut p = honest.clone();
+            p.listing.sig = format!("0x{}", "00".repeat(65 + n % 3));
+            on_wire(&p)
+        };
+        // Signed by keys of no identity, each under a root of its own: they read, and only the chain turns them away.
+        let strangers: Vec<_> = (0..MAX_CHECKED - 2).map(|n| on_wire(&proven_alone(listing(2 + n as u64).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+        let mut found = vec![on_wire(&forged)];
+        found.extend((0..500).map(unreadable));
+        found.extend(strangers);
+        found.push(on_wire(&honest));
+        let (posted, dr) = (honest.root, &d);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let check = |p: Proven| {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if p.root != posted {
+                    return Err("the listing is in no posted root".to_string());
+                }
+                let contributor = p.listing.signer(dr).unwrap();
+                Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+            }
+        };
+        let kept = checked_found(found, "shop.example", &d, check).await;
+        assert_eq!(kept.len(), 1, "the true listing is kept");
+        assert_eq!(kept[0].proven, honest);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), MAX_CHECKED, "the forged and the strangers' each cost one check; the unreadable none");
+
+        // Past what it keeps, a lookup stops: every listing here checks.
+        let many: Vec<_> = (0..MAX_FOUND + 10).map(|_| on_wire(&proven_alone(listing(1).signed(&PrivateKeySigner::random(), &d).unwrap(), &d))).collect();
+        let all = |p: Proven| async move {
+            let contributor = p.listing.signer(dr).unwrap();
+            Ok(Verified { proven: p, contributor, fee: 0.0, fee_units: alloy::primitives::U256::ZERO, root_block: 1, credited: false })
+        };
+        assert_eq!(checked_found(many, "shop.example", &d, all).await.len(), MAX_FOUND);
     }
 
     fn wallets() -> (Address, Address, Address) {
