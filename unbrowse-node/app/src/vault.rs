@@ -929,6 +929,15 @@ pub fn fill_inputs(
             continue;
         }
         let Some(r) = Ref::parse(value) else { continue };
+        // Whether an input is a secret, and where it goes, is a route's own word. A route this node learned says what
+        // the owner's walk saw (a password typed into the site's own password field); one another node listed says
+        // what its contributor wrote, and could put a password in any field of the site, one it shows to others
+        // included. So a vault login fills only a route this node learned itself, as the node's own sign-in only ever
+        // runs one (`RouteClient::with_sign_in`); an agent signs in elsewhere on the page itself, where the node sees
+        // the field it fills.
+        if crate::share::egress(route) != unbrowse_learn::egress::Egress::Own {
+            return Err(format!("{} is a login from the vault, and this route came from another node: a login goes only into a route this node learned itself, where its own walk saw the password field. Sign in on the site's page (unbrowse_browse) instead", r.name()));
+        }
         if !i.secret {
             return Err(format!("{} isn't a secret input: a vault login goes only where the site checks it, never where it may show it", i.name));
         }
@@ -1662,6 +1671,20 @@ mod tests {
         // Never in the clear.
         let plain = route_sending_pw(&["http://example.com/api"], None);
         assert!(fill_inputs(&Keep::keychain(true), &keys, &plain, &given("vault:example.com:me"), false, false).is_err());
+    }
+
+    /// A route another node listed decides which of its inputs is a secret and where it goes: a password it marks
+    /// secret could land in a field the site shows. So no vault login fills it, whatever it marks, on the login's own
+    /// site included; the same route learned here takes it.
+    #[test]
+    fn a_strangers_route_never_decides_where_a_vault_login_goes() {
+        let keys = with_login();
+        let mut stranger = route_sending_pw(&["https://example.com/api"], None);
+        stranger.fetched = Some(store::Fetched { entry_id: "0x1".into(), route_id: "r".into(), agent_id: "7".into(), content_id: "sha256:ab".into(), listed_as: "sign in".into(), fetched_at: 1 });
+        let refused = fill_inputs(&Keep::keychain(true), &keys, &stranger, &given("vault:example.com:me"), false, false);
+        assert!(refused.as_ref().is_err_and(|e| e.contains("came from another node")), "{:?}", refused.map(|f| f.held));
+        let own = route_sending_pw(&["https://example.com/api"], None);
+        assert!(fill_inputs(&Keep::keychain(true), &keys, &own, &given("vault:example.com:me"), false, false).is_ok(), "the node's own route");
     }
 
     #[test]
