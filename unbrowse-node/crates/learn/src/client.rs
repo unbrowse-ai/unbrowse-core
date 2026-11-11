@@ -1058,6 +1058,10 @@ impl Fetch for Runner {
         }
         // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
         // is not signable by it later either.
+        if !self.scripts.is_empty() && !self.sandbox_off.get() && !crate::sandbox::available() {
+            eprintln!("   [sign] no signing runtime on this machine: the sandbox is skipped");
+            self.sandbox_off.set(true);
+        }
         if !self.scripts.is_empty() && !self.sandbox_off.get() {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
             // The cookie this request would carry, in a browser's order: the page is asked with the session the call

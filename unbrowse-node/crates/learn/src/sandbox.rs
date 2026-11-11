@@ -1803,8 +1803,10 @@ fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: 
             Ok((mut s, _)) => {
                 // The listener polls; the connection it hands over must wait for its line. Where an accepted socket
                 // inherits the listener's mode (macOS, the BSDs), a read before the line arrives fails at once and
-                // the page's fetch is dropped unanswered.
+                // the page's fetch is dropped unanswered, and an answer bigger than the line's buffer is cut where
+                // the buffer ends.
                 let _ = s.set_nonblocking(false);
+                let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(10)));
                 let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                 let mut line = String::new();
                 let cloned = s.try_clone().ok();
@@ -2164,6 +2166,45 @@ mod tests {
         assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
         assert_eq!(got("x-meta"), Some("https://shop.example/search"));
         assert!(signed.modules.iter().any(|m| m.ends_with("/producer.js")), "the chunk is traced: {:?}", signed.modules);
+    }
+
+    /// A chunk bigger than the line's own buffer arrives whole: a page's entry bundle is megabytes, and one cut short
+    /// reads to the page as a failed import, so it never reaches the call it signs.
+    #[test]
+    fn a_chunk_bigger_than_the_lines_buffer_arrives_whole() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var m = await import('/producer.js');
+                fetch('/api/search', { method: 'POST', headers: { 'x-sig': m.sign('k') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", Some("{}"));
+        let chunk = format!("/* {} */ self.sign = function (v) {{ return 'sig-' + v; }};", "x".repeat(4 * 1024 * 1024));
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() == "/producer.js" {
+                Ok(crate::trace::Exchange {
+                    method: "GET".into(),
+                    url: r.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("content-type".into(), "text/javascript".into())],
+                    response_body: Some(chunk.clone()),
+                    response_mime: "text/javascript".into(),
+                    resource_type: None,
+                    main_frame: None,
+                })
+            } else {
+                Err("not asked".into())
+            }
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's signed call");
+        let got = |n: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+        assert_eq!(got("x-sig"), Some("sig-k"), "{:?}", signed.headers);
     }
 
 
