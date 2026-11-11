@@ -960,8 +960,9 @@ impl RouteClient {
             self.save_fingerprint();
         }
         let facts = sighting.session.facts.clone();
+        let before = self.jar.clone();
         merge_sighting(&mut self.jar, home.as_deref(), &root, sighting.session, &minted_tokens(&self.graph), &mut self.jar_domains);
-        note_facts(&mut self.cookie_meta, &facts, &self.jar);
+        note_facts(&mut self.cookie_meta, &facts, &self.jar, &before);
         // What the sighting changed may be only the session (a door's credential): the same chain, called again with
         // it, is the cheapest answer. Only a chain that still fails is rebuilt from the sighting. Nothing was sent by
         // the failed call (the heal is reached only then), so this sends nothing twice.
@@ -1714,8 +1715,15 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
         };
         match value {
             Some(value) => {
+                // The same value set again: what was once hidden from a page's script stays hidden (`kept_from_script`).
+                let same = jar.get(&name) == Some(&value);
+                let had = meta.get(&name).map(|m| m.http_only);
+                let mut kept = CookieMeta::of(&change, meta);
+                if same {
+                    kept.http_only = kept_from_script(had.flatten(), had.is_some(), kept.http_only);
+                }
                 jar.insert(name.clone(), value);
-                meta.insert(name.clone(), CookieMeta::of(&change, meta));
+                meta.insert(name.clone(), kept);
                 match reach {
                     Some(d) => { jar_domains.insert(name, d); }
                     None => { jar_domains.remove(&name); }
@@ -2169,29 +2177,46 @@ impl CookieMeta {
 }
 
 /// Puts what a browser knew of each cookie the jar holds (its path, whether it is HttpOnly) into the jar's metadata. A
-/// cookie new to the metadata goes after every one already there, as one just set does.
-fn note_facts(meta: &mut HashMap<String, CookieMeta>, facts: &HashMap<String, agent_browser_core::session::CookieFacts>, jar: &HashMap<String, String>) {
+/// cookie new to the metadata goes after every one already there, as one just set does. `before` is the jar as it was
+/// before these facts' values joined it: a cookie whose value didn't change keeps what was known of it, only ever more
+/// hidden ([`kept_from_script`]).
+fn note_facts(meta: &mut HashMap<String, CookieMeta>, facts: &HashMap<String, agent_browser_core::session::CookieFacts>, jar: &HashMap<String, String>, before: &HashMap<String, String>) {
     for (name, f) in facts.iter().filter(|(k, _)| jar.contains_key(*k)) {
+        let same = before.get(name).is_some() && before.get(name) == jar.get(name);
+        let had = meta.get(name).map(|m| m.http_only);
         let next = meta.values().map(|m| m.order).max().unwrap_or(0) + 1;
         let m = meta.entry(name.clone()).or_insert_with(|| CookieMeta { path: root_path(), expires: None, order: next, http_only: None });
         if f.path.starts_with('/') {
             m.path = f.path.clone();
         }
-        m.http_only = Some(f.http_only);
+        m.http_only = if same { kept_from_script(had.flatten(), had.is_some(), Some(f.http_only)) } else { Some(f.http_only) };
+    }
+}
+
+/// What a cookie's HttpOnly is once a line or a browser says `said` of the same value the jar already held, when what
+/// was known of it was `had` (`known`: whether there was any record at all). What was once hidden from a page's script
+/// stays hidden for that value: a known HttpOnly stays so, and a value whose HttpOnly was never known stays unknown,
+/// which is hidden too. Only a value known to be readable takes what the new word says. A new value is a new cookie, and
+/// takes its own line's word, as a browser does.
+fn kept_from_script(had: Option<bool>, known: bool, said: Option<bool>) -> Option<bool> {
+    match (known, had) {
+        (true, Some(false)) => said,
+        (true, h) => h,
+        (false, _) => None,
     }
 }
 
 /// Writes what a walk's browser knew of the cookies it handed the jar `jar_name` (their paths, which are HttpOnly)
 /// beside the jar, in its metadata file: a call then sends each where the browser would, and a page's script is shown
 /// only what the browser would show it.
-pub fn note_cookie_facts(dir: &std::path::Path, jar_name: &str, facts: &HashMap<String, agent_browser_core::session::CookieFacts>) {
+pub fn note_cookie_facts(dir: &std::path::Path, jar_name: &str, facts: &HashMap<String, agent_browser_core::session::CookieFacts>, before: &HashMap<String, String>) {
     let path = meta_path(dir, jar_name);
     if facts.is_empty() || unbrowse_files::JAR.writable(&path).is_err() {
         return;
     }
     let jar: HashMap<String, String> = unbrowse_files::JAR.read_at(&dir.join(format!("{jar_name}.json"))).ok().flatten().unwrap_or_default();
     let mut meta: HashMap<String, CookieMeta> = unbrowse_files::JAR.read_at(&path).ok().flatten().unwrap_or_default();
-    note_facts(&mut meta, facts, &jar);
+    note_facts(&mut meta, facts, &jar, before);
     meta.retain(|k, _| jar.contains_key(k));
     if let Ok(json) = unbrowse_files::JAR.to_vec_pretty(&meta) {
         let _ = unbrowse_files::private::write(&path, &json);
@@ -3473,6 +3498,44 @@ mod tests {
         assert!(!old["sid"].shown_to_script(), "and is kept from a page's script");
     }
 
+    /// What the node once knew to be hidden from a page's script stays hidden for that value: the site setting the same
+    /// value again without HttpOnly, or a browser saying so of it, leaves it HttpOnly, and a value whose HttpOnly was
+    /// never known stays unknown, which is hidden. A new value is a new cookie and takes its own line's word.
+    #[test]
+    fn a_cookie_once_hidden_from_script_stays_hidden_for_its_value() {
+        let mut r = runner("https://www.shop.example/");
+        let set = |line: &str| Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), line.into())],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: None,
+            main_frame: None,
+        };
+        let page: url::Url = "https://www.shop.example/search".parse().unwrap();
+        r.keep_set_cookies(&set("token=v1; Path=/; HttpOnly"));
+        r.keep_set_cookies(&set("token=v1; Path=/"));
+        assert_eq!(r.cookie_meta["token"].http_only, Some(true), "the same value set again stays hidden");
+        assert!(!r.page_cookies(&page).contains("token="));
+        r.keep_set_cookies(&set("token=v2; Path=/"));
+        assert_eq!(r.cookie_meta["token"].http_only, Some(false), "a new value takes its own line's word");
+        // A value the jar held with nothing known of it stays unknown when set again as it was.
+        r.jar.insert("legacy".into(), "l".into());
+        r.keep_set_cookies(&set("legacy=l; Path=/"));
+        assert_eq!(r.cookie_meta["legacy"].http_only, None);
+        assert!(!r.page_cookies(&page).contains("legacy="));
+        // And a browser's word is held to the same rule.
+        let mut meta = HashMap::from([("sid".to_string(), CookieMeta { path: "/".into(), expires: None, order: 1, http_only: Some(true) })]);
+        let jar = jar_of(&[("sid", "s")]);
+        let facts = HashMap::from([("sid".to_string(), agent_browser_core::session::CookieFacts { path: "/".into(), http_only: false })]);
+        note_facts(&mut meta, &facts, &jar, &jar);
+        assert_eq!(meta["sid"].http_only, Some(true));
+    }
+
     /// What a walk's browser knew of each cookie (its path, whether it is HttpOnly) is kept beside the jar, for the
     /// cookies the jar holds, and a cookie already recorded keeps its place in the order.
     #[test]
@@ -3483,7 +3546,7 @@ mod tests {
         std::fs::write(dir.join("www.shop.example.json"), unbrowse_files::JAR.to_vec_pretty(&jar).unwrap()).unwrap();
         let fact = |path: &str, http_only: bool| agent_browser_core::session::CookieFacts { path: path.into(), http_only };
         let facts = HashMap::from([("sid".to_string(), fact("/", true)), ("pref".to_string(), fact("/app", false)), ("gone".to_string(), fact("/", false))]);
-        note_cookie_facts(&dir, "www.shop.example", &facts);
+        note_cookie_facts(&dir, "www.shop.example", &facts, &HashMap::new());
         let meta: HashMap<String, CookieMeta> = unbrowse_files::JAR.read_at(&meta_path(&dir, "www.shop.example")).unwrap().unwrap();
         assert_eq!((meta["sid"].http_only, meta["pref"].http_only, meta["pref"].path.as_str()), (Some(true), Some(false), "/app"));
         assert!(!meta.contains_key("gone"), "a cookie the jar doesn't hold has no record");
