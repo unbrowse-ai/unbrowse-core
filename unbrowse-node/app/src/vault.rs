@@ -328,9 +328,10 @@ pub fn rotate(site: &str, account: &str) -> Result<Login, String> {
 
 // ---- limits on card payments ----
 
-/// What the owner lets agents pay with a card on one site without asking them (spec §103). Cards are the one payment the
-/// node asks about, and it asks only for what is more than expected: past a limit, past the day's total, or with no
-/// amount stated. With no limit set it asks every time. The amounts are in whatever currency the site charges.
+/// A limit the owner saved for a card on one site (spec §103). It authorises nothing: the node can't bind an amount and a
+/// currency to what a page or a route charges, so every card fill and every card route call asks the owner whatever the
+/// limit says (`api/browse.rs` `approve_checkout`, `api/call.rs` `approve_route_payment`). The amounts are in whatever
+/// currency the site charges.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CardLimit {
     pub card: String,
