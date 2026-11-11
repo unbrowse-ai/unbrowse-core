@@ -13,7 +13,7 @@ import {CoinGraduation} from "../../../src/coins/CoinGraduation.sol";
 import {CoinInitGuardHook} from "../../../src/coins/CoinInitGuardHook.sol";
 import {CoinState, ICoinGraduation, ICoinSettlement, ICoinStakes} from "../../../src/coins/ICoins.sol";
 import {MockSettlement} from "./CoinsMocks.sol";
-import {GradStakesMock, HookedUNB, PoolActor} from "./GraduationMocks.sol";
+import {CallbackAttacker, GradStakesMock, HookedUNB, PoolActor} from "./GraduationMocks.sol";
 
 /// @notice Deploys the curve and graduation against a real v4-core PoolManager (vendored under `lib/v4-core`, BUSL-1.1
 ///         core built for tests only), in the order a deploy script must follow:
@@ -203,6 +203,20 @@ abstract contract GraduationBase is Test {
     /// @dev Buys the curve out (graduation runs inside that buy) and returns the coins bought.
     function _fill(address who, address coin) internal returns (uint256 out) {
         out = _buyCurve(who, coin, _fillAmount(coin) + 1 ether);
+    }
+
+    /// @dev Buys the curve out from inside another contract's PoolManager unlock, where graduation can't run (v4 allows
+    ///      one unlock at a time): the coin is left `SoldOut`, for a test that graduates it separately. (Every
+    ///      `GRADUATION_GAS` RouteCoins accepts covers graduation, so starving it is no longer a way to do this.)
+    function _fillSoldOut(address coin) internal returns (address buyer) {
+        uint256 amount = _fillAmount(coin) + 1 ether;
+        CallbackAttacker inside = new CallbackAttacker(manager);
+        buyer = address(inside);
+        _fund(buyer, amount);
+        vm.prank(buyer);
+        unb.approve(address(rc), type(uint256).max);
+        inside.viaUnlock(address(rc), abi.encodeCall(RouteCoins.buy, (coin, amount, 0, _now(), buyer)));
+        require(inside.hit(), "the filling buy ran");
     }
 
     /// @dev A coin launched by the lister and bought out by alice ten minutes later, graduated.

@@ -151,7 +151,7 @@ contract RouteCoinsHardeningTest is CoinsBase {
         c.snipeWindow = 1 days + 1;
         _bad(c);
         c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
-        c.graduationGas = 299_999;
+        c.graduationGas = 499_999;
         _bad(c);
         c = _config(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB);
         c.graduationGas = 10_000_001;

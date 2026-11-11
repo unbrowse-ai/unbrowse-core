@@ -75,8 +75,10 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     uint256 public constant MAX_TRADE_FEE_BPS = 1000;
     uint256 public constant MAX_SNIPE_START_BPS = 9000;
     uint256 public constant MAX_SNIPE_WINDOW = 1 days;
-    /// @notice Bounds on the gas a trade forwards to graduation (measured need: 446,215; tests forward 700,000).
-    uint256 public constant MIN_GRADUATION_GAS = 300_000;
+    /// @notice Bounds on the gas a trade forwards to graduation. The floor is the measured cold need (446,215,
+    ///      `test_gas_of_graduation_measured_cold`) with a margin, so no deployment within bounds starves every in-trade
+    ///      graduation (audit round 2 L-3); the deployment forwards 700,000.
+    uint256 public constant MIN_GRADUATION_GAS = 500_000;
     uint256 public constant MAX_GRADUATION_GAS = 10_000_000;
 
     address public immutable UNB;

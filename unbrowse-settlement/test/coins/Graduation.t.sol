@@ -684,11 +684,10 @@ contract GraduationTest is GraduationBase {
     /// @notice The gas the filling buy's try (`RouteCoins.graduateFromTrade`) needs, every storage slot cold, found by
     ///         bisection; and `graduate` measured cold. `GRADUATION_GAS` is set at about 1.5× the first.
     function test_gas_of_graduation_measured_cold() public {
-        graduationGas = 300_000; // the least RouteCoins takes, and too little: the coin stays sold out, to measure
-        _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB, false);
+        // The coin is left sold out (filled inside another unlock), to measure graduation alone.
         (address coin,) = _launch(lister, ENTRY, 3_000_000 ether);
         _warpBy(10 minutes);
-        _fill(alice, coin);
+        _fillSoldOut(coin);
         assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.SoldOut));
 
         uint256 lo = 100_000;
@@ -713,6 +712,18 @@ contract GraduationTest is GraduationBase {
         emit log_named_uint("graduate(coin), cold, as measured from the caller", g);
         assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
         assertGe(GRADUATION_GAS * 2, hi * 3, "GRADUATION_GAS is at least 1.5x the need");
+    }
+
+    /// @notice Audit round 2 L-3: the least `GRADUATION_GAS` RouteCoins accepts covers graduation inside a cold filling
+    ///         buy, so no deployment within bounds leaves every coin waiting for someone's `graduate`.
+    function test_the_least_graduation_gas_routecoins_takes_graduates_a_cold_fill() public {
+        graduationGas = rc.MIN_GRADUATION_GAS();
+        _deploy(SUPPLY, CURVE_SHARE_BPS, VIRTUAL_UNB, false);
+        (address coin,) = _launch(lister, ENTRY, 3_000_000 ether);
+        _warpBy(10 minutes);
+        _coolAll(coin);
+        _fill(alice, coin);
+        assertEq(uint8(rc.stateOf(coin)), uint8(CoinState.Graduated));
     }
 
     /// @notice With `GRADUATION_GAS`, the filling buy graduates in the same transaction.
