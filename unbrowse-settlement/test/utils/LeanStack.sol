@@ -55,6 +55,20 @@ abstract contract LeanStack is Test {
     /// @notice Who the curves' trade fee accrues to in these tests.
     address internal coinFeeRecipient = makeAddr("coinFeeRecipient");
 
+    /// @notice The route-coin numbers a deployment is made with: the spec's (`_specTerms`) unless a test names others,
+    ///         as the model's replay does.
+    struct CoinTerms {
+        uint256 supply;
+        uint256 virtualUnb;
+        uint256 window;
+        uint256 driftBps;
+        uint64 defaultDelay;
+    }
+
+    function _specTerms() internal pure returns (CoinTerms memory) {
+        return CoinTerms(COIN_SUPPLY, COIN_VIRTUAL_UNB, COIN_WINDOW, COIN_DRIFT_BPS, COIN_UNSTAKE_DELAY);
+    }
+
     /// @notice Deploys the set on `usdc`, `unb` and `pool` with the given epoch and domain terms, and returns Settlement
     ///         and Domains. The PoolManager is deployed first, then the seven from this contract's next nonces.
     function _deployLean(
@@ -65,6 +79,20 @@ abstract contract LeanStack is Test {
         bytes memory anchors,
         uint64 escrowWait,
         IIdentityRegistry identity
+    ) internal returns (LeanSettlement s, Domains d) {
+        return _deployLeanWith(usdc, unb, pool, epochBlocks, anchors, escrowWait, identity, _specTerms());
+    }
+
+    /// @notice `_deployLean` with the route-coin numbers `t`.
+    function _deployLeanWith(
+        IERC20 usdc,
+        IERC20 unb,
+        IUnbPool pool,
+        uint64 epochBlocks,
+        bytes memory anchors,
+        uint64 escrowWait,
+        IIdentityRegistry identity,
+        CoinTerms memory t
     ) internal returns (LeanSettlement s, Domains d) {
         poolManager = IPoolManager(deployCode(POOL_MANAGER_ARTIFACT, abi.encode(address(this))));
         uint64 n = vm.getNonce(address(this));
@@ -84,15 +112,15 @@ abstract contract LeanStack is Test {
                 feeRecipient: coinFeeRecipient,
                 graduation: ICoinGraduation(gradAt),
                 graduationGas: COIN_GRADUATION_GAS,
-                supply: COIN_SUPPLY,
+                supply: t.supply,
                 curveShareBps: COIN_CURVE_SHARE_BPS,
-                virtualUnb: COIN_VIRTUAL_UNB,
+                virtualUnb: t.virtualUnb,
                 tradeFeeBps: COIN_TRADE_FEE_BPS,
                 snipeStartBps: COIN_SNIPE_START_BPS,
                 snipeWindow: COIN_SNIPE_WINDOW
             })
         );
-        coinStakes = new CoinStakes(coins, usdc, ICoinSettlement(settlementAt), fetchAt, COIN_UNSTAKE_DELAY);
+        coinStakes = new CoinStakes(coins, usdc, ICoinSettlement(settlementAt), fetchAt, t.defaultDelay);
         coinFetch = new CoinFetch(
             CoinFetch.Config(
                 ICoinSettlement(settlementAt),
@@ -101,8 +129,8 @@ abstract contract LeanStack is Test {
                 pool,
                 usdc,
                 COIN_FETCH_GAS,
-                COIN_DRIFT_BPS,
-                COIN_WINDOW
+                t.driftBps,
+                t.window
             )
         );
         coinBounties = new CoinBounties(

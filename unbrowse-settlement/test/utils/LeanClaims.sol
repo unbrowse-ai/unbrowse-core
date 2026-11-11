@@ -31,6 +31,12 @@ abstract contract LeanClaims is LeanStack {
     /// @notice The set on a `usdcDecimals` USDC, its UNB pool seeded with `poolUsdc` against `poolUnb`, a price window
     ///         old, so its steady quotes answer.
     function _setUpLean(uint8 usdcDecimals, uint256 poolUsdc, uint256 poolUnb) internal {
+        _setUpTokens(usdcDecimals, poolUsdc, poolUnb);
+        (s, dm) = _deployLean(usdc, unb, pool, EPOCH, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
+    }
+
+    /// @notice The tokens and the seeded pool alone, for a test that deploys the rest itself.
+    function _setUpTokens(uint8 usdcDecimals, uint256 poolUsdc, uint256 poolUnb) internal {
         vm.warp(TestZone.T);
         vm.roll(TestZone.T);
         unb = new UNB();
@@ -44,7 +50,6 @@ abstract contract LeanClaims is LeanStack {
         pool.addLiquidity(poolUsdc, poolUnb, 0, lp);
         vm.stopPrank();
         vm.roll(vm.getBlockNumber() + 2 * 900);
-        (s, dm) = _deployLean(usdc, unb, pool, EPOCH, TestZone.anchors(), ESCROW_WAIT, IIdentityRegistry(address(0)));
         agent = vm.addr(agentPk);
     }
 

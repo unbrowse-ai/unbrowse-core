@@ -5,31 +5,38 @@ The node refuses a live network whose contracts aren't built from these sources 
 bytes straight off: a deployment's immutables differ, and the compiler's metadata at the end of the code changes with a
 comment. So for each contract a deployment is made of, this records the code's size, what to blank, and the SHA-256 of
 what is left. Some of those contracts are made by another's constructor and have no artifact in `app/contracts/`, so the
-record is made from the build: run it after copying the artifacts (README section 10). CI runs `--check`.
+record is made from the build: run it after copying the artifacts (README "Building and testing"), after
+`FOUNDRY_PROFILE=v4 forge build` and then `forge build`, or pass `--build` to run both first. CI runs `--check`.
 """
 import hashlib
 import json
+import os
 import pathlib
+import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
 
 # Every contract a shared deployment is made of: the node's name for it, then forge's source file and contract name.
-# The mock leak verifier is left out on purpose: it takes empty proofs, so no shared network may run it.
+# Listings and FailureCap are made by Settlement's constructor, FixedDNSSEC by Domains', RouteCoin (the implementation
+# every coin is a clone of) by RouteCoins', and CoinInitGuardHook by CoinGraduation's. ListingTerms is an internal
+# library, compiled into Listings, with no address of its own.
 CONTRACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Listings": ("Listings.sol", "Listings"),
     "FailureCap": ("FailureCap.sol", "FailureCap"),
-    "RouteStakes": ("RouteStakes.sol", "RouteStakes"),
-    "FraudCourt": ("FraudCourt.sol", "FraudCourt"),
-    "SP1VerifierGroth16": ("SP1VerifierGroth16.sol", "SP1Verifier"),
     "Domains": ("Domains.sol", "Domains"),
     "FixedDNSSEC": ("FixedDNSSEC.sol", "FixedDNSSEC"),
-    "Bounties": ("Bounties.sol", "Bounties"),
-    "Breaks": ("Breaks.sol", "Breaks"),
     "UnbPool": ("Pool.sol", "UnbPool"),
     "V4UnbPool": ("V4UnbPool.sol", "V4UnbPool"),
+    "RouteCoins": ("RouteCoins.sol", "RouteCoins"),
+    "RouteCoin": ("RouteCoin.sol", "RouteCoin"),
+    "CoinStakes": ("CoinStakes.sol", "CoinStakes"),
+    "CoinFetch": ("CoinFetch.sol", "CoinFetch"),
+    "CoinBounties": ("CoinBounties.sol", "CoinBounties"),
+    "CoinGraduation": ("CoinGraduation.sol", "CoinGraduation"),
+    "CoinInitGuardHook": ("CoinInitGuardHook.sol", "CoinInitGuardHook"),
 }
 
 ABOUT = (
@@ -60,6 +67,11 @@ def record(source, name):
 
 
 def main():
+    if "--build" in sys.argv:
+        subprocess.run(["forge", "build"], cwd=HERE, check=True, env={**os.environ, "FOUNDRY_PROFILE": "v4"})
+        subprocess.run(["forge", "build"], cwd=HERE, check=True)
+    if not (HERE / "out/v4/PoolManager.sol/PoolManager.json").exists():
+        raise SystemExit("run FOUNDRY_PROFILE=v4 forge build first (or pass --build): no out/v4/PoolManager.sol")
     made = {"about": ABOUT, "contracts": {n: record(*c) for n, c in CONTRACTS.items()}}
     text = json.dumps(made, indent=1) + "\n"
     if "--check" not in sys.argv:
