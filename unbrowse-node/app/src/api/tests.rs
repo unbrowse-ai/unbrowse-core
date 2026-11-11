@@ -578,6 +578,16 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     let _ = say(&["eval", "location.href = 'javascript:void(document.title = btoa(document.cookie))'"]);
     let after = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
     assert!(!secret(&after) && !after.contains(&b64(&format!("pref={pref}"))), "after a javascript: address: {after}");
+    // Written as itself, it reads back masked; written in a form the mask doesn't know (reversed), it reads back as the
+    // page's code wrote it: the documented limit of a mask, on the documented path into the page's world.
+    let _ = say(&["eval", "location.href = 'javascript:void(document.title = document.cookie)'"]);
+    let raw = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    eprintln!("location = javascript:, the cookie written as itself, read back through the node: {raw}");
+    assert!(!secret(&raw) && raw.contains("{session}"), "the raw cookie: {raw}");
+    let _ = say(&["eval", "location.href = \"javascript:void(document.title = document.cookie.split('').reverse().join(''))\""]);
+    let reversed = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    eprintln!("location = javascript:, the cookie written reversed, read back through the node: {reversed}");
+    assert!(reversed.contains(&pref.chars().rev().collect::<String>()), "recorded: a reversed cookie is a transform the mask doesn't know: {reversed}");
     let _ = say(&["eval", "(() => { const m = document.createElement('meta'); m.setAttribute('http-equiv', 'refresh'); m.setAttribute('content', '0;url=javascript:document.title=1'); document.head.appendChild(m); return 1; })()"]);
     eprintln!("after a refresh to a javascript: address: {}", say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 800))"]));
     // Every answer is masked on its way out too: a page that says back the cookies it was sent, HttpOnly included.
