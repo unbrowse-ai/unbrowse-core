@@ -25,7 +25,7 @@ export const ERRORS = [
   { code: "unprocessable", status: 422, class: "UnprocessableEntityError", means: "the browser or the learner couldn't do it; the message says why" },
   { code: "browser_missing", status: 422, class: "BrowserMissingError", means: "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it" },
   { code: "bad_gateway", status: 502, class: "", means: "the site, or the network a call went through, failed" },
-  { code: "unavailable", status: 503, class: "NodeUnavailableError", means: "the node is paused by its owner, or waiting for Keychain access" },
+  { code: "unavailable", status: 503, class: "NodeUnavailableError", means: "the node is paused by its owner, waiting for Keychain access, or unable to read the sessions it holds to keep them out of an answer" },
   { code: "unreachable", status: 0, class: "NodeConnectionError", means: "the node isn't running, or nothing answers at its address" },
   { code: "timeout", status: 0, class: "NodeTimeoutError", means: "the node didn't answer in time" },
 ] as const;

@@ -15,7 +15,7 @@ use unbrowse_learn::goal;
 use unbrowse_learn::mint::{BrowserMint, Mint};
 use unbrowse_learn::trace::{carries_text, Exchange, Input, Trace};
 use unbrowse_learn::identity::site_of;
-use unbrowse_learn::walk::trace_from_walk;
+
 
 use crate::rank;
 use crate::store::{self, Activity, Route};
@@ -3825,6 +3825,14 @@ fn header_tokens(host: &str) -> std::collections::HashSet<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The trace of a walk's capture, its session values noted for every answer to an agent to hide
+/// (`session_held::note_trace`): the one way the node reads a walk.
+fn trace_from_walk(capture_dir: &std::path::Path, session: &str) -> Option<unbrowse_learn::Trace> {
+    let trace = unbrowse_learn::walk::trace_from_walk(capture_dir, session)?;
+    crate::session_held::note_trace(&trace);
+    Some(trace)
 }
 
 /// The session the node keeps for `host`, for a walk's browser to start with: the cookies of its jar, each set where

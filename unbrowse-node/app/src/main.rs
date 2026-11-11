@@ -51,6 +51,7 @@ mod rpc;
 mod run;
 mod setups;
 mod share;
+mod session_held;
 mod socket;
 mod challenge;
 mod store;
