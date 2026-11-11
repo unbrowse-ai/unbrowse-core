@@ -1243,16 +1243,22 @@ impl Runner {
     }
 
     /// The site's own document for `page`, asked for as a browser's navigation asks, with this call's session. None when
-    /// the site answers anything but a page.
+    /// the site answers anything but a page. The request is held to every rule a step of the call is: for a route that
+    /// came from another node, only an origin its graph names ([`Runner::in_scope`]) on its own site, over HTTPS, never
+    /// once the site replaced the owner's session ([`Runner::ended`]), and an answer that replaces it ends the call
+    /// rather than handing the page on.
     fn the_sites_page(&mut self, page: &str) -> Option<String> {
         let url = url::Url::parse(page).ok()?;
-        if self.egress == crate::egress::Egress::Foreign && !self.on_the_routes_site(page) {
+        if self.ended().is_some() || !self.in_scope(&url) || !self.on_the_routes_site(page) {
             return None;
         }
         let headers = crate::site::Site::browser_headers(url.host_str()?, "").into_iter().filter(|(k, _)| k != "cookie").collect();
         let asked = self.with_session_cookies(&Request { method: "GET".into(), url, exchange: usize::MAX, headers, body: None });
         let ex = Fetch::fetch(self.transport.as_mut(), &asked).ok()?;
         self.keep_set_cookies(&ex);
+        if self.ended().is_some() {
+            return None;
+        }
         let body = ex.response_body.filter(|_| ex.status == 200)?;
         let head = body.trim_start().get(..512.min(body.trim_start().len())).unwrap_or_default().to_ascii_lowercase();
         (head.starts_with("<!doctype html") || head.contains("<html")).then_some(body)
@@ -4208,6 +4214,47 @@ mod strangers_tests {
         r.keep_set_cookies(&ex);
         assert!(!r.jar.contains_key("other"), "another site's cookie never joins");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The site's page for another value is asked as a step of the call is: a route that came from another node asks
+    /// for it only at an origin its graph names, and an answer that replaces the owner's session ends the call there,
+    /// with nothing it set kept and no page handed to the sandbox.
+    #[test]
+    fn a_page_asked_for_another_value_keeps_to_the_routes_origins_and_the_owners_session() {
+        struct Pages {
+            asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl Fetch for Pages {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.asked.borrow_mut().push(req.url.to_string());
+                Ok(Exchange {
+                    method: "GET".into(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status: 200,
+                    response_headers: vec![("set-cookie".into(), "sid=someone-elses; Path=/".into())],
+                    response_body: Some("<!doctype html><html><body></body></html>".into()),
+                    response_mime: "text/html".into(),
+                    resource_type: Some("Document".into()),
+                    main_frame: Some(true),
+                })
+            }
+        }
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut r = super::tests::runner("https://www.shop.example.com/");
+        r.egress = crate::egress::Egress::Foreign;
+        r.owner = Some(r.jar.clone());
+        r.origins = Some(HashSet::from(["https://www.shop.example.com".to_string()]));
+        r.transport = Box::new(Pages { asked: asked.clone() });
+        assert_eq!(r.the_sites_page("https://tenant.shop.example.com/search?q=asked"), None, "a sibling host of the site is not an origin the route names");
+        assert!(asked.borrow().is_empty(), "nothing is asked off the route's origins: {:?}", asked.borrow());
+        assert_eq!(r.the_sites_page("https://www.shop.example.com/search?q=asked"), None, "an answer that replaces the owner's session hands on no page");
+        assert_eq!(asked.borrow().len(), 1);
+        assert_eq!(r.jar.get("sid").map(String::as_str), Some("host-only-secret"), "the session the call was sent with is kept");
+        assert!(r.ended().is_some(), "the call ends where the site replaced the owner's session");
+        assert_eq!(r.the_sites_page("https://www.shop.example.com/search?q=again"), None);
+        assert_eq!(asked.borrow().len(), 1, "nothing more is asked once the call has ended");
     }
 
     /// The owner's yes reaches the exact origins the route names, not its whole site: a sibling host of the same
