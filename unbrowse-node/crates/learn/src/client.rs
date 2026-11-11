@@ -913,6 +913,22 @@ impl Runner {
     /// never goes. A recorded `Domain` widens a cookie across its site and no further — the host it reaches must
     /// share the jar's own site ([`crate::identity::same_site`]), so a scope the jar holds never carries this
     /// session to another site, and a cookie the jar set for one host alone stays on that host.
+    /// The site's own document for `page`, asked for as a browser's navigation asks, with this call's session. None when
+    /// the site answers anything but a page.
+    fn the_sites_page(&mut self, page: &str) -> Option<String> {
+        let url = url::Url::parse(page).ok()?;
+        if self.egress == crate::egress::Egress::Foreign && !self.on_the_routes_site(page) {
+            return None;
+        }
+        let headers = crate::site::Site::browser_headers(url.host_str()?, "").into_iter().filter(|(k, _)| k != "cookie").collect();
+        let asked = self.with_session_cookies(&Request { method: "GET".into(), url, exchange: usize::MAX, headers, body: None });
+        let ex = Fetch::fetch(self.transport.as_mut(), &asked).ok()?;
+        self.keep_set_cookies(&ex);
+        let body = ex.response_body.filter(|_| ex.status == 200)?;
+        let head = body.trim_start().get(..512.min(body.trim_start().len())).unwrap_or_default().to_ascii_lowercase();
+        (head.starts_with("<!doctype html") || head.contains("<html")).then_some(body)
+    }
+
     fn with_session_cookies(&self, req: &Request) -> Request {
         let mut req = req.clone();
         let (Some((scheme, home)), Some(to)) = (self.home.as_ref(), req.url.host_str()) else { return req };
@@ -1062,7 +1078,23 @@ impl Fetch for Runner {
             eprintln!("   [sign] no signing runtime on this machine: the sandbox is skipped");
             self.sandbox_off.set(true);
         }
-        if !self.scripts.is_empty() && !self.sandbox_off.get() {
+        // The walk's page carries what the walked page was asked, written into its document (a search the server
+        // rendered): booted at another value's address it signs the walked call again, and the caller is answered
+        // with the walk's data. A page opened for another value is the site's own document for that address; when the
+        // site won't hand one over, the browser reads the page.
+        let sandbox = !self.scripts.is_empty() && !self.sandbox_off.get();
+        let html = if !sandbox {
+            None
+        } else if for_another_value {
+            let asked = self.the_sites_page(&page);
+            if asked.is_none() {
+                eprintln!("   [sign] the site did not hand over the page for this value: the sandbox is skipped");
+            }
+            asked
+        } else {
+            Some(self.page_html.clone().unwrap_or_default())
+        };
+        if let Some(html) = html {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
             // The cookie this request would carry, in a browser's order: the page is asked with the session the call
             // sends, not with the jar wholesale (a header token is not a cookie).
@@ -1070,7 +1102,6 @@ impl Fetch for Runner {
             // cookie or a flag the page reads before its data layer runs is there. The request still sends only the
             // session the call carries; the page's view of the cookie jar is the walk's, not the call's.
             let page_cookies = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
-            let html = self.page_html.clone().unwrap_or_default();
             let storage = self.storage.clone();
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
@@ -2240,6 +2271,64 @@ mod tests {
                 main_frame: Some(true),
             })
         }
+    }
+
+    /// A site whose page carries the search it was asked, written into the document by the server.
+    struct RenderedSearch;
+    impl Fetch for RenderedSearch {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            let q = req.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.to_string());
+            let (status, body) = match (req.url.path(), q) {
+                ("/search", Some(q)) => (200, format!("<!doctype html><html><head><script>window.__SEARCH__ = {{ q: '{q}' }};</script></head><body></body></html>")),
+                _ => (404, String::new()),
+            };
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status,
+                response_headers: vec![],
+                response_body: Some(body),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            })
+        }
+    }
+
+    /// The walk's page holds the walked search in its document. Opened for another value, the sandbox boots the
+    /// site's own document for that address, so the page signs the call the caller asked for and not the walk's.
+    #[test]
+    fn a_page_opened_for_another_value_boots_the_sites_document_for_it() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let mut r = runner("https://www.shop.example/");
+        r.transport = Box::new(RenderedSearch);
+        r.page = Some("https://www.shop.example/search?q={q}".to_string());
+        r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'walked' };</script></head><body></body></html>".to_string());
+        r.scripts = vec![crate::signing::Script {
+            url: "https://cdn.shop.example/app.js".into(),
+            body: "fetch('/api/search', { method: 'POST', headers: { 'x-sig': 'sig-' + window.__SEARCH__.q }, body: JSON.stringify(window.__SEARCH__) });".into(),
+        }];
+        let asked = Request { method: "POST".into(), url: "https://www.shop.example/api/search".parse().unwrap(), exchange: 1, headers: vec![], body: None };
+        let signed = r.sign_request(&asked, &HashMap::from([("q".to_string(), "asked".to_string())])).expect("the page's signed call");
+        assert_eq!(signed.body.as_deref(), Some(br#"{"q":"asked"}"#.as_slice()), "{:?}", signed.body.as_deref().map(String::from_utf8_lossy));
+        assert!(signed.headers.iter().any(|(k, v)| k == "x-sig" && v == "sig-asked"), "{:?}", signed.headers);
+
+        // The walked value still boots the page the route carries: nothing is asked of the site for it.
+        let mut r = runner("https://www.shop.example/");
+        r.transport = Box::new(RenderedSearch);
+        r.page = Some("https://www.shop.example/search?q=walked".to_string());
+        r.page_html = Some("<!doctype html><html><head><script>window.__SEARCH__ = { q: 'carried' };</script></head><body></body></html>".to_string());
+        r.scripts = vec![crate::signing::Script {
+            url: "https://cdn.shop.example/app.js".into(),
+            body: "fetch('/api/search', { method: 'POST', headers: {}, body: JSON.stringify(window.__SEARCH__) });".into(),
+        }];
+        let signed = r.sign_request(&asked, &HashMap::new()).expect("the page's signed call");
+        assert_eq!(signed.body.as_deref(), Some(br#"{"q":"carried"}"#.as_slice()));
     }
 
     /// The same page, answering with the cookie it was sent: nothing new.
