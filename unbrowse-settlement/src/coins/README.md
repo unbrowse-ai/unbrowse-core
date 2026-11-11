@@ -28,18 +28,22 @@ blocks (R1.28); the snipe window, exit delays and price windows are in seconds.
 
 ## Deployment
 
-Five creates from one deployer, each address predicted from its nonce (the order `script/DeployCoins.s.sol` uses):
+The coin contracts are deployed with the rest of the set by `script/DeployLean.s.sol`, from one key, with its nonce
+checked before each create (`DeployCoins._expectNonce`), in this order:
 
 | Nonce | Contract | Names | Checks at construction |
 |---|---|---|---|
-| n | `RouteCoins` | `BOUNTIES` = n+3, `GRADUATION` = n+4, `FEE_RECIPIENT`, `SETTLEMENT`, `UNB` | every number in its bounds (below) |
-| n+1 | `CoinStakes` | `FETCH` = n+2; reads `BOUNTIES`, `GRADUATION`, `SUPPLY`, `UNB` from `RouteCoins` | `RouteCoins.SETTLEMENT()` is its Settlement; `FETCH` is neither `RouteCoins` nor `BOUNTIES`; USDC has code; `DEFAULT_DELAY` > 0 |
-| n+2 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes.FETCH()` is itself; `CoinStakes.COINS()`, `USDC()`, `SETTLEMENT()` and `RouteCoins.SETTLEMENT()` agree; the pool trades this USDC against this UNB |
-| n+3 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins.BOUNTIES()` and `CoinStakes.BOUNTIES()` are itself; `CoinStakes.COINS()` and `RouteCoins.SETTLEMENT()` agree |
-| n+4 | `CoinGraduation` | the PoolManager, `RouteCoins`, `CoinStakes`; deploys `CoinInitGuardHook` at a mined CREATE2 salt | `RouteCoins.GRADUATION()` and `CoinStakes.GRADUATION()` are itself; `CoinStakes.COINS()` is `RouteCoins`; the PoolManager answers `extsload`; the curve's terminal reserves can seed a pool in both token orders |
+| n | `Domains` | Settlement = n+6 | its own numbers |
+| n+1 | `RouteCoins` | `BOUNTIES` = n+4, `GRADUATION` = n+5, `SETTLEMENT` = n+6, `FEE_RECIPIENT`, `UNB` | every number in its bounds (below) |
+| n+2 | `CoinStakes` | `FETCH` = n+3; reads `BOUNTIES`, `GRADUATION`, `SUPPLY`, `UNB` from `RouteCoins` | `RouteCoins.SETTLEMENT()` is its Settlement; `FETCH` is neither `RouteCoins` nor `BOUNTIES`; USDC has code; `DEFAULT_DELAY` > 0 |
+| n+3 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes.FETCH()` is itself; `CoinStakes.COINS()`, `USDC()`, `SETTLEMENT()` and `RouteCoins.SETTLEMENT()` agree; the pool trades this USDC against this UNB |
+| n+4 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins.BOUNTIES()` and `CoinStakes.BOUNTIES()` are itself; `CoinStakes.COINS()` and `RouteCoins.SETTLEMENT()` agree |
+| n+5 | `CoinGraduation` | the PoolManager, `RouteCoins`, `CoinStakes`; deploys `CoinInitGuardHook` at a mined CREATE2 salt | `RouteCoins.GRADUATION()` and `CoinStakes.GRADUATION()` are itself; `CoinStakes.COINS()` is `RouteCoins`; the PoolManager answers `extsload`; the curve's terminal reserves can seed a pool in both token orders |
+| n+6 | `LeanSettlement` | `fetch`, `coinStakes`, `coinBounties`, `domains`, the pool; makes `Listings` and `FailureCap` | Domains names it; `CoinFetch`, `CoinStakes`, `CoinBounties` and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB (`NotWired`) |
 
-Any order works if each contract's predicted address is right; a wrong prediction fails the deploy at the first check,
-and a `RouteCoins` whose `GRADUATION` was never deployed launches nothing (`NotSeedable`), so it can't strand a coin.
+Settlement is deployed last, at the address everything before it names, so every link is checked by a constructor
+that can read the contract it links to. A transaction sent in between moves every later address and fails the next
+check. A `RouteCoins` whose `GRADUATION` was never deployed launches nothing (`NotSeedable`), so it can't strand a coin.
 
 ### Numbers
 
@@ -231,21 +235,28 @@ Events: `Seeded`, `FeesCollected`, `FeesPaid`, `FeesHeld`, `PoolBought`, `PoolSo
 point, `beforeInitialize`, answering only the PoolManager and refusing every opener but graduation; its address carries
 that one permission bit.
 
-## What Settlement calls inside `_claim` (stage B)
+## What Settlement calls inside `_claim`
 
-For each claimed line on an entry, after its existing checks and split (ideally once per (entry, payer) per claim
-call, summing the lines), in this order:
+Built in stage B (`src/lean/LeanSettlement.sol`). A claimed line of price `p` splits 65 / 30 / 5: the route's
+`⌊0.65p⌋`, the site's `⌊0.30p⌋` (to its escrow, or to the wallet `Domains.payee` names), and the remainder, at least
+`0.05p` and one unit, to the burn buffer. A claim settles its own books first (the line spent, the deposit debited, the
+site paid or escrowed, the burn buffered); then, in this order:
 
-1. If the line passed and counts (R4.33):
-   `ICoinBounties(bounties).onCountingLine(bytes32 entryId, address payer, uint256 usdcPaid)`.
-2. If the line pays the route (a passed line, or a failed line beyond the free-failure cap, R4.22):
-   `usdc.safeTransfer(fetch, routeShare)`, then `ICoinFetch(fetch).onLine(bytes32 entryId, address payer, uint256
-   routeShare)`. Send the estimate plus a margin, as for the withholding swap.
-3. Always: `ICoinStakes(stakes).noteLine(bytes32 entryId, address payer, address server, uint64 epoch, bool passed,
-   bool counting)`, with the voucher's epoch.
+1. For each entry and payer of the call, the price of its counting lines (passed, at least the contributor's fee,
+   paid): `ICoinBounties.onCountingLine(entryId, payer, usdc)`.
+2. For each entry and payer of the call, its route shares summed: `usdc.safeTransfer(fetch, share)` then
+   `ICoinFetch.onLine(entryId, payer, share)`, as one self-call that fails whole. Every paid line pays the route: a
+   passed line, and a failed line past the free-failure cap (R4.22).
+3. For every line, free failures included: `ICoinStakes.noteLine(entryId, payer, server, epoch, passed, counting)`,
+   `server` being the line's first holder, or the payer when it names none. After every payment, so a line's own check
+   never makes its payer or lister earn from that line.
 
-`noteLine` comes after `onLine`, as the model's `payLines` checks after it pays: a line's own check never makes its
-payer or lister earn from that line. The coins read `entry`, `controllerOf` and `epoch` back from Settlement.
+Each call gets all of its gas (`COUNT_GAS` 300,000, the route leg's `FETCH_GAS + FETCH_GAS/16 + ROUTE_OVERHEAD`, and
+`NOTE_GAS` 500,000) or the claim reverts whole with `LowGas`, so nobody can starve one to change what it does. Whatever a
+call does with that gas, the claim stands: a revert is caught (`LegFailed`), and a route share whose call failed waits in
+Settlement (`routeHeld`, `heldRoute`) for anyone to send on (`sendHeld`). Every Settlement entry point that changes
+state takes one transient lock, so a coin contract can't call back into Settlement while a claim runs. Tests:
+`test/lean/ClaimLegs.t.sol`, `test/lean/Claims.t.sol`, `test/lean/ClaimsInvariants.t.sol`.
 
 ## The model's numbers
 
@@ -344,8 +355,10 @@ through the pool; the invariant handler now keeps a failing graduation failing.
 - **`OpenZeppelin Checkpoints` uses assembly not marked memory-safe**, which stops via-IR moving variables to memory in
   `CoinBounties`. It compiles, but a change there can trip "stack too deep"; replacing it with an annotated copy would
   remove the risk.
-- **The deploy order is the script's** (graduation last); any order with correct predictions works, but the node's
-  `chain deploy` must use one.
+- **The node's `chain deploy` must deploy in `DeployLean`'s order** (Domains, the five coin contracts, Settlement last)
+  and mine the hook's salt as `DeployCoins.mineHookSalt` does.
+- **Nothing vests.** `CoinStakes.claim` and `CoinFetch.withdraw` pay at once; whether they should hold each payment for
+  `claims.vest` is the owner's open question (`open.claims-vest`).
 - **Unreleased by-use shares wait for ever**, releasable by anyone at any time; the poster can't take them back.
 - **`coin.claims` says "Merkle root" and `coin.holders-share` "running sum"** (brief Q1); the contracts use the sum.
 - **`params.toml` describes `route_coin.unstake_delay` as "unstaking takes this long"**; it is the default fetch delay.
@@ -361,4 +374,5 @@ and private devnets only) is built alone into `out/v4` and deployed from its art
 | `CoinStakes.t.sol`, `CoinFetch.t.sol`, `CoinBounties.t.sol`, `StackModel.t.sol`, `StackInvariants.t.sol`, `StackHardening.t.sol` | staking, the fetch, bounties (mock graduation) |
 | `Graduation.t.sol`, `GraduationAttacks.t.sol`, `GraduationFuzz.t.sol`, `GraduationInvariants.t.sol`, `GraduationModel.t.sol`, `SoldOut.t.sol` | graduation and the pool, with v4's PoolManager |
 | `RealStackInvariants.t.sol` | every contract real (v4 PoolManager, graduation, stakes, fetch, bounties) with a mock Settlement and UNB pool |
-| `DeployCoins.t.sol` | the deploy script |
+| `test/lean/Claims.t.sol`, `ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` | claims through Settlement and the real coin set, including the model's `pays_report`, and against a hostile coin set |
+| `test/lean/DeployLean.t.sol` | the deployment of the whole set |
