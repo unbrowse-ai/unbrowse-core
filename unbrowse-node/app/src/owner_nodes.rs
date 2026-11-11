@@ -12,14 +12,14 @@
 //!   grant and deposit. So a key the wallet granted pays from the wallet's deposit, which the owner funds and withdraws
 //!   from the wallet itself.
 //! - **The identity** (R1.12, R6.1, R7.22). Every node linked to the wallet lists, serves and earns under the wallet's
-//!   one identity, so its entries, reputation, bond and payouts are the wallet's (`listing::lister`). A listing is
-//!   still signed by the wallet's own key, never by a key the wallet granted (issue #184, `FraudCourt.signedFor`): a
-//!   key the wallet granted pays and signs nothing else, so a stolen node key costs at most its cap and never the
-//!   wallet's bond. A node that doesn't hold the wallet's key keeps each listing until the owner's wallet signs it
-//!   (`to_sign`, `sign_listing`), as the wallet sends its own grants.
-//! - **Checks** (spec §76.2 item 2). The wallet stakes, and a line paid from its deposit is its check, whichever of its
-//!   keys signed the voucher: the node sends the check (`chain::check_lines`) naming the wallet as staker, with no
-//!   signature of the wallet's, since nothing links the line to another staker.
+//!   one identity, so its entries, reputation, coins and payouts are the wallet's (`listing::lister`). A listing is
+//!   still signed by the wallet's own key, never by a key the wallet granted (issue #184): a key the wallet granted pays
+//!   and signs nothing else, so a stolen node key costs at most its cap and never the wallet's credit for an entry. A
+//!   node that doesn't hold the wallet's key keeps each listing until the owner's wallet signs it (`to_sign`,
+//!   `sign_listing`), as the wallet sends its own grants.
+//! - **Checks** (`coin.check`). The wallet stakes route coins, and a line paid from its deposit is its check, whichever
+//!   of its keys signed the voucher: Settlement's claim notes each line for its payer, the wallet
+//!   (`CoinStakes.noteLine`), so the node sends nothing for it.
 //!
 //! Peers that don't run this lose nothing: an old node keeps paying from its own deposit, and an old server checks the
 //! wallet's grant and deposit as it checks any payer's. *(contract for the grant and the deposit; client for which payer

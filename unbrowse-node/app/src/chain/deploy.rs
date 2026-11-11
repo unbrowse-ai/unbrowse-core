@@ -227,7 +227,7 @@ pub(super) async fn deploy_as(
         }
         want.pool = Some(adapter);
     }
-    // Fees settle in USDC and the bond in UNB (spec §41). Each is the network's own when its file names it, else the
+    // Fees settle in USDC, and route coins trade against UNB (spec §41). Each is the network's own when its file names it, else the
     // test token, on a live network too until it names one.
     let usdc_decimals = match want.usdc {
         Some(a) => USDC::new(a, &p).decimals().call().await.map_err(|e| format!("reading USDC's decimals: {e}"))?,
@@ -582,7 +582,7 @@ pub(super) fn v4_guard(net: &arc::Network, existing: &Existing, v4: &V4Pool, see
 }
 
 /// The epoch a live network's deploy fixes, from its file (R1.28). It has no default: it is the chain's own pace, fixed
-/// for good by the deploy, and a wrong one makes every delay, cap and vesting period run long or short.
+/// for good by the deploy, and a wrong one makes every delay, cap and exit delay run long or short.
 pub(super) fn epoch_blocks(net: &arc::Network, file: Option<u64>) -> Result<u64, String> {
     file.filter(|b| *b != 0).ok_or_else(|| {
         format!("{} has no `epoch_blocks` in its network file: set it to the blocks this chain makes in 24 hours, measured, before deploying", net.name)

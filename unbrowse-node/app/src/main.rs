@@ -749,7 +749,7 @@ struct BackupView {
 }
 
 /// An encrypted backup of the node's key (spec §76.1 item 1.4): the root key, which is the node's wallet with its
-/// identity, deposit, bond and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
+/// identity, deposit, route coins and earnings, under the owner's passphrase, as an Ethereum keystore file that also opens in
 /// any wallet that imports one. Shown to the owner only: no agent can ask for it.
 fn wallet_export(node: St, passphrase: String) -> Result<BackupView, String> {
     let root = unbrowse_core::RootKey::load(node.key()?).map_err(|e| e.to_string())?;

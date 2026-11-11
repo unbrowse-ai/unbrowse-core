@@ -662,7 +662,7 @@ mod tests {
             panic!("b never met c");
         });
         // What a is owed: its entry has no coin, so each line's route share is owed to it as its contributor.
-        let vesting = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().to_claim });
+        let to_claim = |p: &Peer| p.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap().to_claim });
         // b's deposit in Settlement, in USDC units, read through c: b may have gone by then.
         let deposit = || {
             c.on(move |n| async move {
@@ -671,7 +671,7 @@ mod tests {
                 (chain::LeanSettlement::new(d.settlement, &p).account(b_addr).call().await.unwrap().balance, d)
             })
         };
-        let a_before = vesting(&a);
+        let a_before = to_claim(&a);
 
         // Three uses, handed over as they are written; b claims them itself.
         let write = |n: usize| {
@@ -711,7 +711,7 @@ mod tests {
         });
         assert!(reverted.is_err(), "the contract refuses it: the proof doesn't take the changed line to the signed root");
         b.leave();
-        let ((b_deposit, d), a_mid) = (deposit(), vesting(&a));
+        let ((b_deposit, d), a_mid) = (deposit(), to_claim(&a));
         // 65% of each 0.25 is the route's, owed to a as the contributor of an entry with no coin (`coin.split`).
         assert!((a_mid - a_before - 3.0 * 0.1625).abs() < 1e-9, "b's own claim paid a for three: {a_before} then {a_mid}");
 
@@ -730,7 +730,7 @@ mod tests {
         assert!(c.on(|n| async move { claim_watched(&n, ClaimWhen::Now).await.unwrap() }).is_none(), "nothing is claimed twice");
 
         // a's route shares of the two lines.
-        let a_after = vesting(&a);
+        let a_after = to_claim(&a);
         assert!((a_after - a_mid - 2.0 * 0.1625).abs() < 1e-9, "a is paid for the two lines the tower claimed: {a_mid} then {a_after}");
         let claimed = c.on(move |n| async move {
             let d = n.chain.deployed().unwrap();

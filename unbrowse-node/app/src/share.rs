@@ -2783,7 +2783,7 @@ mod tests {
         run_as_own_in_tests(&cid);
         a.on(move |n| async move {
             let keys = n.keys.as_ref();
-            // The faucet's USDC and UNB; nothing is bonded up front (spec §85: the bond starts at zero).
+            // The faucet's USDC and UNB; there is no bond to post.
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             // Learned after its owner signed in, and the owner shown what it shares.

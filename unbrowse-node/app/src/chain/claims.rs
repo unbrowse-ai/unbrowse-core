@@ -830,8 +830,8 @@ pub async fn running_voucher(chain: &Chain, keys: &(dyn KeyStore + Sync), agent:
     Ok(Some(Running { voucher, sig: Bytes::from(sig.as_bytes().to_vec()), lines, proofs }))
 }
 
-/// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines paying one contributor and one server take
-/// about 3.1 million gas, well under a block, so a backlog is paid in several transactions rather than never.
+/// The most lines one claim transaction carries. By `CLAIM_GAS` 40 lines on one entry take about 3.4 million gas, well
+/// under a block, so a backlog is paid in several transactions rather than never.
 pub const CLAIM_BATCH: usize = 40;
 
 /// What a claim transaction takes in gas: once for the call, once more for each line it carries, and once for each
