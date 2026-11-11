@@ -161,35 +161,43 @@ static LAST: Mutex<Option<(u64, std::sync::Arc<Held>)>> = Mutex::new(None);
 
 /// Every value of every jar the node keeps: `<name>.json` (name to value), `<name>.json.only` (name to a value and
 /// how long it lasts) and `<name>.json.storage` (the page's storage). The jar's other files say where and how a cookie
-/// goes, never a value. No jar folder, or no such file, is nothing held; a folder or a file that is there and can't be
-/// read or parsed is an error: what it holds can't be hidden, so the answer isn't given.
+/// goes, never a value. No jar folder, or no such file, is nothing held. A folder or a file that is there and can't be
+/// read, isn't JSON, or was written by a newer build is an error: what it holds can't be hidden, so the answer isn't
+/// given. A file of the right name whose JSON isn't a jar's shape (a stale file of another kind left in the folder) is
+/// no jar: nothing this build sends as a session comes from it, and it is passed over.
 fn jar_values() -> Result<Vec<String>, String> {
+    use serde_json::Value;
     let unread = |what: &str, e: String| format!("the node couldn't read {what} ({e}), so it can't keep the session it holds out of this answer");
     let dir = match std::fs::read_dir(crate::store::jars_dir()) {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(unread("its session jars", e.to_string())),
     };
-    fn read<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> Result<T, String> {
-        unbrowse_files::JAR.read_at(path).map(Option::unwrap_or_default).map_err(|e| e.message(path))
-    }
+    let texts = |v: Option<&Value>| -> Option<Vec<String>> { v?.as_object()?.values().map(|x| x.as_str().map(String::from)).collect() };
     let mut out = Vec::new();
     for e in dir {
         let path = e.map_err(|e| unread("its session jars", e.to_string()))?.path();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let jar = |e: String| unread(&format!("the jar {name}"), e);
-        if name.ends_with(".json") {
-            let jar: std::collections::BTreeMap<String, String> = read(&path).map_err(jar)?;
-            out.extend(jar.into_values());
-        } else if name.ends_with(".json.only") {
-            let only: std::collections::BTreeMap<String, crate::store::JarOnly> = read(&path).map_err(jar)?;
-            out.extend(only.into_values().map(|o| o.value));
-        } else if name.ends_with(".json.storage") {
+        let kind = [".json", ".json.only", ".json.storage"].into_iter().find(|k| name.ends_with(k));
+        let Some(kind) = kind else { continue };
+        let v: Option<Value> = unbrowse_files::JAR.read_at(&path).map_err(|e| unread(&format!("the jar {name}"), e.message(&path)))?;
+        let Some(v) = v else { continue };
+        let found = match kind {
+            ".json" => texts(Some(&v)),
+            ".json.only" => v.as_object().and_then(|m| m.values().map(|o| o.get("value").and_then(Value::as_str).map(String::from)).collect()),
             // What the page kept in its storage when the session was minted, marked as the session's or not: a token a
             // page keeps in `localStorage` is held there, whatever the learner made of it.
-            let kept: unbrowse_learn::sandbox::Storage = read(&path).map_err(jar)?;
-            out.extend(kept.local.into_values().chain(kept.session.into_values()));
-        }
+            _ => match (texts(v.get("local")), texts(v.get("session"))) {
+                (Some(mut l), Some(s)) => {
+                    l.extend(s);
+                    Some(l)
+                }
+                (Some(l), None) if v.get("session").is_none() => Some(l),
+                (None, Some(s)) if v.get("local").is_none() => Some(s),
+                _ => None,
+            },
+        };
+        out.extend(found.unwrap_or_default());
     }
     Ok(out)
 }

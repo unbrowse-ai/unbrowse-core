@@ -439,6 +439,9 @@ fn a_session_the_node_cannot_read_refuses_the_answer() {
     let heard = heard_by_an_agent(&rt, &node, &agent, json!("plain words"));
     assert!(heard.contains("can't keep the session it holds out of this answer"), "{heard}");
     std::fs::remove_file(store::jar_path("shop.example")).unwrap();
+    // A file of a jar's name that holds JSON of another shape (a stale graph) is no jar, and holds nothing sent.
+    std::fs::write(store::jar_path("shop.example.graph"), br#"{"steps":[{"url":"https://shop.example/"}]}"#).unwrap();
+    assert_eq!(heard_by_an_agent(&rt, &node, &agent, json!("plain words")), "\"plain words\"");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
