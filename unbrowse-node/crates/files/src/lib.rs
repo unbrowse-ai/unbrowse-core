@@ -385,6 +385,8 @@ pub const UNWITNESSED: Format = items("unwitnessed", "<chain>/unwitnessed.json")
 /// (`app/src/chain/claims.rs`, R8-CHAIN-2).
 pub const EPOCH_FLOOR: Format = fields("epoch-floor", "<chain>/epoch-floor.json");
 pub const ALLOWANCE_RESETS: Format = items("allowance-resets", "<chain>/allowance-resets.json");
+/// The launches the listing's first buy made and the stakes of what they bought (`app/src/chain/coins.rs`).
+pub const COIN_FIRST_BUYS: Format = items("coin-first-buys", "<chain>/coin-first-buys.json");
 /// A domain witness's rounds and committed answers (`app/src/witness.rs`, R4.15).
 pub const WITNESS: Format = fields("witness", "<chain>/witness-<wallet>.json");
 /// What the owner's agent and the owner said about bounties, so it is never asked twice (`app/src/autobounty.rs`, spec
@@ -457,6 +459,7 @@ pub const ALL: &[&Format] = &[
     &SENDING,
     &GAS_SPENT,
     &ALLOWANCE_RESETS,
+    &COIN_FIRST_BUYS,
     &TOWER_GAS,
     &HEADER_CHAIN,
     &UNWITNESSED,

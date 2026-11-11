@@ -1731,6 +1731,61 @@
       ],
       "additionalProperties": false
     },
+    "FirstBuy": {
+      "title": "FirstBuy",
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "string"
+        },
+        "coin": {
+          "type": "string"
+        },
+        "bps": {
+          "type": "integer"
+        },
+        "unb": {
+          "type": "number"
+        },
+        "coins": {
+          "type": "number"
+        },
+        "units": {
+          "type": "string"
+        },
+        "delay": {
+          "type": "integer"
+        },
+        "launch_tx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stake_tx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entry",
+        "coin",
+        "bps",
+        "unb",
+        "coins",
+        "units",
+        "delay",
+        "launch_tx",
+        "stake_tx",
+        "at"
+      ],
+      "additionalProperties": false
+    },
     "Funding": {
       "title": "Funding",
       "type": "object",
@@ -2767,6 +2822,12 @@
             "available"
           ],
           "additionalProperties": false
+        },
+        "first_buys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/types/FirstBuy"
+          }
         }
       },
       "required": [
@@ -2777,7 +2838,8 @@
         "payments",
         "parts",
         "agents",
-        "earnings"
+        "earnings",
+        "first_buys"
       ],
       "additionalProperties": false
     },
@@ -3995,8 +4057,8 @@
         "deposit_floor_usdc": {
           "type": "number"
         },
-        "coin_dev_buy_unb": {
-          "type": "number"
+        "coin_dev_buy_bps": {
+          "type": "integer"
         },
         "coin_complete_others": {
           "type": "boolean"
@@ -4060,7 +4122,7 @@
         "chain",
         "max_fetch_usdc",
         "deposit_floor_usdc",
-        "coin_dev_buy_unb",
+        "coin_dev_buy_bps",
         "coin_complete_others",
         "gas_reserve_usdc",
         "max_gas_price_gwei",
@@ -6594,16 +6656,17 @@
     },
     {
       "command": "coin_dev_buy",
-      "description": "The first buy, in UNB, the node launches the coin of each newly credited entry of this wallet's with (`open.coin-dev-buy-default`): 0, the default, launches none. With `unb` it sets it (raising it is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
+      "description": "The listing's first buy: once an entry of this wallet's is credited, the node launches its coin with this share of the wallet's UNB at that moment, in basis points, and stakes the coins for the owner (`decide.dev-buy-default-on`). 100 (1%) by default; 0 turns it off. A wallet with no UNB, or too little for the curve to sell anything, launches nothing, and the route still lists. With `bps` it sets it (raising it past the default is asked in the owner's dialog: it spends UNB by itself); null only reads it.",
       "input": {
         "type": "object",
         "properties": {
-          "unb": {
+          "bps": {
             "type": [
-              "number",
+              "integer",
               "null"
             ],
-            "minimum": 0
+            "minimum": 0,
+            "maximum": 10000
           }
         },
         "required": []
@@ -6611,8 +6674,8 @@
       "returns": {
         "type": "object",
         "properties": {
-          "unb": {
-            "type": "number"
+          "bps": {
+            "type": "integer"
           }
         }
       },
@@ -8059,8 +8122,8 @@
               "deposit_floor_usdc": {
                 "type": "number"
               },
-              "coin_dev_buy_unb": {
-                "type": "number"
+              "coin_dev_buy_bps": {
+                "type": "integer"
               },
               "coin_complete_others": {
                 "type": "boolean"

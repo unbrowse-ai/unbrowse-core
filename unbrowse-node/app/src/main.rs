@@ -414,8 +414,8 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
     // forgets every code as it goes off: a save from a stale read turns it neither way.
     settings.keep_card_codes = kept.keep_card_codes;
     store::check_max_fetch(settings.max_fetch_usdc)?;
-    if !(settings.coin_dev_buy_unb.is_finite() && settings.coin_dev_buy_unb >= 0.0) {
-        return Err("the coin listing default is some UNB, zero (none) or more".into());
+    if settings.coin_dev_buy_bps > 10_000 {
+        return Err("the listing's first buy is a share of the wallet's UNB, in basis points: 0 (none) to 10,000 (all of it)".into());
     }
     for (what, v) in [("the deposit to keep", settings.deposit_floor_usdc), ("the gas to keep", settings.gas_reserve_usdc)] {
         if !(v.is_finite() && v >= 0.0) {
@@ -878,9 +878,9 @@ fn shell_write(argv: &[&str]) -> Option<(&'static str, serde_json::Value)> {
         change(&mut s);
         Some(("save_settings", json!({ "settings": s })))
     };
-    let unb = |unb: &str| unb.trim().parse::<f64>().ok();
+    let bps = |bps: &str| bps.trim().parse::<u32>().ok();
     match argv {
-        ["coin", "dev-buy", amount] => Some(("coin_dev_buy", json!({ "unb": unb(amount) }))),
+        ["coin", "dev-buy", share] => Some(("coin_dev_buy", json!({ "bps": bps(share) }))),
         ["share", mode] => build_config::share_mode(Some(mode)).and_then(|m| settings(&|s| s.share_routes = m)),
         ["update", "channel", which] if *which == "auto" || update::Channel::parse(which).is_some() => {
             settings(&|s| s.update_channel = update::Channel::parse(which).map(|c| c.name().to_string()))
@@ -1181,33 +1181,34 @@ async fn coin_done(node: &Node, r: Result<chain::coins::CoinDone, String>) -> Re
     r
 }
 
-/// The listing default `coin_dev_buy_unb` (`open.coin-dev-buy-default`): 0, off, until the owner sets one.
+/// The listing's first buy `coin_dev_buy_bps` (`decide.dev-buy-default-on`): a share of the wallet's UNB, in basis
+/// points, 100 (1%) by default and 0 for none.
 #[derive(Serialize)]
 struct DevBuy {
-    unb: f64,
+    bps: u32,
 }
 
-fn set_coin_dev_buy(unb: f64) -> Result<DevBuy, String> {
-    if !(unb >= 0.0) || !unb.is_finite() {
-        return Err("the default first buy is some UNB, or 0 for none".into());
+fn set_coin_dev_buy(bps: u32) -> Result<DevBuy, String> {
+    if bps > 10_000 {
+        return Err("the listing's first buy is a share of the wallet's UNB in basis points, 0 (none) to 10,000 (all of it)".into());
     }
     let _held = store::settings_held();
     let mut s = store::load_settings();
-    s.coin_dev_buy_unb = unb;
+    s.coin_dev_buy_bps = bps;
     store::save_settings(&s)?;
     store::log_activity(&store::Activity {
         at: store::now(),
         who: "You".into(),
         site: String::new(),
-        what: if unb > 0.0 { format!("Listing launches each entry's coin with a first buy of {unb} UNB") } else { "Listing launches no coin by itself".into() },
+        what: if bps > 0 { format!("Listing launches each entry's coin with a first buy of {}% of your UNB", f64::from(bps) / 100.0) } else { "Listing launches no coin by itself".into() },
         kind: "coin".into(),
         result: "done".into(),
         ms: None,
         unb: None,
         tx: None,
-        note: Some("Once a claim credits an entry to this wallet, the node launches its coin with that buy, from your UNB".into()),
+        note: Some("Once a claim credits an entry to this wallet, the node launches its coin with that share of the UNB the wallet holds then, and stakes the coins for you".into()),
     });
-    Ok(DevBuy { unb })
+    Ok(DevBuy { bps })
 }
 
 // ---- domains (R4.15): a re-check of a binding that took one of the owner's domains ----
@@ -2665,7 +2666,8 @@ fn network_cli(args: &[String]) -> i32 {
 /// - `coin stake <entry> <coins> [<delay seconds>]`, `coin unstake <entry> <delay seconds> <coins>`,
 ///   `coin withdraw <entry> <delay seconds>`, `coin claim <entry>`;
 /// - `coin delay [<seconds>]`: the exit delay a fetch's stake for this wallet uses;
-/// - `coin dev-buy [<unb>]`: the first buy listing launches a newly credited entry's coin with; 0 is none (the default).
+/// - `coin dev-buy [<basis points>]`: the share of the wallet's UNB listing launches a newly credited entry's coin with
+///   and stakes, 100 (1%) by default; 0 is none.
 fn coin_cli(args: &[String]) -> i32 {
     use serde_json::json;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2683,10 +2685,10 @@ fn coin_cli(args: &[String]) -> i32 {
         ["claim", e] => ("coin_claim", json!({ "entry": e })),
         ["delay"] => ("coin_fetch_delay", json!({ "delay": null })),
         ["delay", d] => ("coin_fetch_delay", json!({ "delay": secs(d) })),
-        ["dev-buy"] => ("coin_dev_buy", json!({ "unb": null })),
-        ["dev-buy", unb] => ("coin_dev_buy", json!({ "unb": n(unb) })),
+        ["dev-buy"] => ("coin_dev_buy", json!({ "bps": null })),
+        ["dev-buy", bps] => ("coin_dev_buy", json!({ "bps": bps.trim().parse::<u32>().ok() })),
         _ => {
-            eprintln!("usage: unbrowse-node coin [list | launch <entry> <unb> | buy <entry> <unb> | sell <entry> <coins> | stake <entry> <coins> [<delay s>] | unstake <entry> <delay s> <coins> | withdraw <entry> <delay s> | claim <entry> | delay [<s>] | dev-buy [<unb>]]");
+            eprintln!("usage: unbrowse-node coin [list | launch <entry> <unb> | buy <entry> <unb> | sell <entry> <coins> | stake <entry> <coins> [<delay s>] | unstake <entry> <delay s> <coins> | withdraw <entry> <delay s> | claim <entry> | delay [<s>] | dev-buy [<basis points>]]");
             return 2;
         }
     };
@@ -2995,7 +2997,7 @@ fn chain_show() -> Result<(), String> {
                     "Settlement {:#x}, USDC {:#x}, UNB {:#x}, pool {:#x}, from block {} ({from})",
                     d.settlement, d.usdc, d.unb, d.pool, d.block
                 ),
-                None => println!("Settlement isn't deployed on {} yet ({from}); the owner deploys it with `unbrowse-node chain deploy`", l.net.name),
+                None => println!("{} ({from})", chain::not_deployed(l.net.name)),
             }
         }
     }
@@ -3777,8 +3779,8 @@ async fn claim_loop(n: &Arc<Node>) {
         autobounty::pass(n).await;
         // Roots for listings that wait on the reserve's poster, and, on the poster, its root when one is due (R2.20).
         reserve::tick(n).await;
-        // The coin the owner's listing default launches for each newly credited entry, when the owner set one
-        // (`coin_dev_buy_unb`, OFF until `open.coin-dev-buy-default` is answered).
+        // The coin the listing's first buy launches for each newly credited entry and stakes for the owner
+        // (`coin_dev_buy_bps`, 1% of the wallet's UNB by default, `decide.dev-buy-default-on`).
         if let Ok(keys) = n.key() {
             if let Err(e) = chain::coins::launch_listed(&n.chain, keys).await {
                 eprintln!("coins: {e}");
@@ -4743,22 +4745,21 @@ mod tests {
         assert!(e.contains("12 words") && e.contains("24 words") && e.contains("this is 11"), "{e}");
     }
 
-    /// The coin listing default starts at 0 (`open.coin-dev-buy-default`, OFF) and is a sum of UNB, zero or more.
+    /// The listing's first buy is on by default, at 1% of the wallet's UNB (`decide.dev-buy-default-on`), and is a share
+    /// in basis points from 0 (none) to all of it.
     #[test]
-    fn the_coin_listing_default_is_off_and_some_unb_or_none() {
+    fn the_listings_first_buy_is_on_at_one_percent_and_a_share_or_none() {
         let _home = store::scratch_home("coin-dev-buy");
-        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0, "off by default");
-        for no in [-5.0, f64::NAN, f64::INFINITY] {
-            assert!(set_coin_dev_buy(no).is_err(), "{no}");
-        }
-        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0, "a refused value changes nothing");
-        assert_eq!(set_coin_dev_buy(2500.0).unwrap().unb, 2500.0);
-        assert_eq!(store::load_settings().coin_dev_buy_unb, 2500.0);
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 100, "on by default, at 1%");
+        assert!(set_coin_dev_buy(10_001).is_err(), "past all of it");
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 100, "a refused value changes nothing");
+        assert_eq!(set_coin_dev_buy(250).unwrap().bps, 250);
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 250);
         let mut bad = store::load_settings();
-        bad.coin_dev_buy_unb = f64::NAN;
+        bad.coin_dev_buy_bps = 20_000;
         assert!(save_settings(bad).is_err(), "a whole-settings save is held to the same");
-        assert_eq!(set_coin_dev_buy(0.0).unwrap().unb, 0.0);
-        assert_eq!(store::load_settings().coin_dev_buy_unb, 0.0);
+        assert_eq!(set_coin_dev_buy(0).unwrap().bps, 0, "off");
+        assert_eq!(store::load_settings().coin_dev_buy_bps, 0);
     }
 
     /// Reads this machine's real profiles and jars; prints what the window would get.

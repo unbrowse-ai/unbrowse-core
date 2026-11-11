@@ -503,7 +503,7 @@ test "nothing waits on the owner: an older node's approval event brings no sheet
     try std.testing.expect(!t.containsText("Waiting on you"));
 }
 
-test "the first buy when launching my entries' coins is none by default, says the node spends it by itself, and saves through its own command" {
+test "the first buy when launching my entries' coins is on at 1% by default, says the node spends it by itself, and saves through its own command" {
     const a = try std.testing.allocator.create(App);
     defer std.testing.allocator.destroy(a);
     a.init(std.testing.allocator, null, null);
@@ -518,19 +518,19 @@ test "the first buy when launching my entries' coins is none by default, says th
     try std.testing.expect(!t.hasText("Launch my entries' coins"));
     a.settings_advanced = true;
     t.settle(1);
-    // An older node's settings leave it out: none, the node's default.
-    try std.testing.expectEqual(@as(f64, 0), a.store.get(.settings).?.coin_dev_buy_unb);
+    // Settings that leave it out read as the node's default: on, at 1% (100 basis points).
+    try std.testing.expectEqual(@as(u32, 100), a.store.get(.settings).?.coin_dev_buy_bps);
     try std.testing.expect(t.hasText("Launch my entries' coins"));
-    try std.testing.expect(t.hasText("Off: the node launches no coin by itself."));
+    try std.testing.expect(t.hasText("On: for each entry newly credited to you, the node launches its coin with a first buy of 1% of the UNB your wallet holds then, and stakes the coins for you, by itself."));
     try std.testing.expect(t.hasText(@import("screens/settings.zig").devBuySaid));
-    try std.testing.expect(t.hasText("0, the default, launches none."));
+    try std.testing.expect(t.hasText("1, the default; 0 launches none."));
     try std.testing.expect(!t.containsText("security hold"));
     try std.testing.expect(!t.containsText("fraud"));
-    a.dev_buy_field.set("5000");
+    a.dev_buy_field.set("2");
     t.settle(1);
     try t.clickText("Save first buy");
-    // Its own command, never a settings save: the node asks the owner before it is raised.
-    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":5000}", a.store.lastLog());
+    // Its own command, never a settings save: the node asks the owner before it is raised past the default.
+    try std.testing.expectEqualStrings("coin_dev_buy {\"bps\":200}", a.store.lastLog());
 }
 
 test "the per-fetch maximum shows in Settings and saves into the node's own settings" {
@@ -1436,14 +1436,14 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     a.init(std.testing.allocator, null, null);
     defer a.deinit();
     load(a);
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_unb\":0}");
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":100}");
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(a, shell.view), .{ .width = 1280, .height = 2800 });
     defer t.deinit();
     a.go(.settings);
     a.settings_advanced = true;
     t.settle(1);
-    try std.testing.expectEqualStrings("0", a.dev_buy_field.text());
+    try std.testing.expectEqualStrings("1", a.dev_buy_field.text());
     const before = a.store.log.items.len;
     // At what the node has already, and at what isn't a number, nothing is sent.
     _ = t.clickText("Save first buy") catch {};
@@ -1452,20 +1452,24 @@ test "the first buy starts at 0, goes up only with a number the owner gives, and
     t.settle(1);
     _ = t.clickText("Save first buy") catch {};
     try std.testing.expectEqual(before, a.store.log.items.len);
-    a.dev_buy_field.set("2500");
+    a.dev_buy_field.set("150");
+    t.settle(1);
+    _ = t.clickText("Save first buy") catch {};
+    try std.testing.expectEqual(before, a.store.log.items.len);
+    a.dev_buy_field.set("2.5");
     t.settle(1);
     try t.clickText("Save first buy");
-    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":2500}", a.store.lastLog());
-    // The node's answer: on, and it says plainly that the node spends that UNB by itself, for each new entry.
-    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_unb\":2500}");
+    try std.testing.expectEqualStrings("coin_dev_buy {\"bps\":250}", a.store.lastLog());
+    // The node's answer: a larger share, and it says plainly that the node spends it by itself, for each new entry.
+    a.store.put(.settings, "{\"terms_accepted\":\"2026-11-01\",\"map_while_browsing\":true,\"paused\":false,\"api_port\":7788,\"excluded\":[],\"share_routes\":\"used\",\"share_notice_seen\":true,\"coin_dev_buy_bps\":250}");
     a.store.running_n = 0;
     t.settle(1);
-    try std.testing.expect(t.containsText("On: for each entry newly credited to you, the node launches its coin with a first buy of 2,500.00 UNB from your wallet, by itself."));
-    // 0 launches none again.
+    try std.testing.expect(t.containsText("a first buy of 2.5% of the UNB your wallet holds then"));
+    // 0 turns it off.
     a.dev_buy_field.set("0");
     t.settle(1);
     try t.clickText("Save first buy");
-    try std.testing.expectEqualStrings("coin_dev_buy {\"unb\":0}", a.store.lastLog());
+    try std.testing.expectEqualStrings("coin_dev_buy {\"bps\":0}", a.store.lastLog());
 }
 
 test "Keeping card security codes is off until the owner turns it on, and says what it costs" {

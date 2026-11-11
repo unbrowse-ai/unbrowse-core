@@ -67,7 +67,7 @@ pub fn view(a: *App, c: *ui.Context) void {
         if (look.ghost(c, if (a.settings_advanced) "Advanced  ▾" else "Advanced  ›", .{})) a.settings_advanced = !a.settings_advanced;
         look.small(c, "Launching your entries' coins, which spends your UNB by itself");
     }
-    if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_unb);
+    if (a.settings_advanced) devBuy(a, c, s.coin_dev_buy_bps);
 }
 
 /// A linked wallet, which is optional: signed in with email or Google in the browser, linked to this node by one
@@ -191,29 +191,37 @@ fn cardCodes(a: *App, c: *ui.Context, on: bool) void {
 /// What keeping card security codes costs (the node's `vault::KEEPING_CODES_COSTS`).
 pub const codesCost = "Card rules (PCI DSS) forbid keeping a card's security code after a payment is authorised, even encrypted. On, the vault keeps it beside the card so agents can pay where a checkout asks for it without you; off, you type it at each checkout.";
 
-/// The first buy the node launches the route coin of each entry newly credited to the owner's wallet with, in UNB from
-/// that wallet (`coin_dev_buy`). It starts at 0, which launches none, and the node never picks one: with a number above
-/// 0 the owner types, the node spends that UNB by itself, once for each entry newly credited. Raising it is asked in the
-/// node's own dialog, so it goes through its own command, never a settings save.
-fn devBuy(a: *App, c: *ui.Context, unb: f64) void {
+/// The listing's first buy (`coin_dev_buy`): the share of the owner's UNB the node launches the route coin of each entry
+/// newly credited to the wallet with, and stakes for the owner. On at 1% by default (the owner's decision,
+/// `decide.dev-buy-default-on`); typed and shown as a percent, kept by the node in basis points. Raising it past the
+/// default is asked in the node's own dialog, so it goes through its own command, never a settings save.
+fn devBuy(a: *App, c: *ui.Context, bps: u32) void {
     const sec = section(c, "Launch my entries' coins", "Each entry you list can have its own route coin. Once it is launched, the entry's share of each paid fetch pays whoever stakes the coin; until then that share is yours. A first buy launches the coin and makes you its first holder.");
     defer sec.end();
-    App.seed(&a.dev_buy_field, &a.dev_buy_seen, c.print("{d}", .{unb}));
-    look.status(c, if (unb > 0) .warn else .idle, if (unb > 0) c.print("On: for each entry newly credited to you, the node launches its coin with a first buy of {s} UNB from your wallet, by itself.", .{fmt.unb(c.alloc(), unb)}) else "Off: the node launches no coin by itself.");
+    const pct = @as(f64, @floatFromInt(bps)) / 100;
+    App.seed(&a.dev_buy_field, &a.dev_buy_seen, c.print("{d}", .{pct}));
+    look.status(c, if (bps > 0) .ok else .idle, if (bps > 0) c.print("On: for each entry newly credited to you, the node launches its coin with a first buy of {d}% of the UNB your wallet holds then, and stakes the coins for you, by itself.", .{pct}) else "Off: the node launches no coin by itself.");
     look.small(c, devBuySaid);
-    const f = kit.field(c, "First buy when launching my entries' coins, UNB", .{ .hint = "0, the default, launches none." });
+    const f = kit.field(c, "First buy when launching my entries' coins, % of your UNB", .{ .hint = "1, the default; 0 launches none." });
     defer f.end();
     const r = ui.div(c).row().gap(8).itemsCenter();
     defer r.end();
     const res = ui.textField(c, &a.dev_buy_field, .{ .width = .{ .px = 120 } });
-    const n = maxFetch(a.dev_buy_field.text());
-    const ok = if (n) |v| v != unb else false;
+    const n = sharePct(a.dev_buy_field.text());
+    const ok = if (n) |v| v != bps else false;
     if ((look.secondary(c, "Save first buy", .{ .disabled = !ok, .loading = a.store.isBusy("coin_dev_buy") }) or (res.submitted and ok)))
-        a.store.actWith(.generic, "coin_dev_buy", "coin_dev_buy", .{ .unb = n.? });
+        a.store.actWith(.generic, "coin_dev_buy", "coin_dev_buy", .{ .bps = n.? });
 }
 
 /// What the first buy does, said beside it.
-pub const devBuySaid = "Above 0, the node spends that much of your UNB by itself, once for each entry newly credited to you. Raising it asks you first.";
+pub const devBuySaid = "The node spends that share of your UNB by itself, once for each entry newly credited to you, and stakes the coins it buys for you. With no UNB in the wallet it launches nothing, and the route still lists. Raising it past 1% asks you first.";
+
+/// A share the owner typed as a percent, 0 to 100, in basis points; anything else is none.
+pub fn sharePct(text: []const u8) ?u32 {
+    const v = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " \t%")) catch return null;
+    if (!std.math.isFinite(v) or v < 0 or v > 100) return null;
+    return @intFromFloat(@round(v * 100));
+}
 
 /// A per-fetch maximum the owner typed: a sum of USDC, zero or more; anything else is none.
 pub fn maxFetch(text: []const u8) ?f64 {

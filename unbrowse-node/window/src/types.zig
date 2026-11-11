@@ -41,10 +41,10 @@ pub const Settings = struct {
     /// The most the node pays, in USDC, to fetch one route another contributor lists: agents spend up to it on their
     /// own, and a route that costs more is passed over. 0: only free routes and the node's own.
     max_fetch_usdc: f64 = 0.05,
-    /// The first buy, in UNB of the owner's wallet, the node launches the route coin of each entry newly credited to the
-    /// wallet with, by itself. 0, the default: it launches none. Changed only through its own command (`coin_dev_buy`),
-    /// which asks the owner before raising it.
-    coin_dev_buy_unb: f64 = 0,
+    /// The listing's first buy: the share of the wallet's UNB, in basis points, the node launches the route coin of each
+    /// entry newly credited to the wallet with, and stakes what it buys, by itself. 100 (1%) by default; 0 is none.
+    /// Changed only through its own command (`coin_dev_buy`), which asks the owner before raising it past the default.
+    coin_dev_buy_bps: u32 = 100,
     /// The node takes the bounty steps for the owner as its agent judges (spec §88): off until the owner turns them on.
     bounty_auto: bool = false,
     /// The vault keeps cards' security codes, so agents pay where a checkout asks for one without the owner: off until

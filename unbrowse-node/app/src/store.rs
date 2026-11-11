@@ -1010,11 +1010,12 @@ pub struct Settings {
     /// (`chain::top_up`). 0: the node never deposits by itself.
     #[serde(default = "deposit_floor")]
     pub deposit_floor_usdc: f64,
-    /// The first buy, in UNB of the owner's wallet, the node launches the route coin of each newly credited entry of the
-    /// wallet's with (`open.coin-dev-buy-default`, `chain::coins::launch_listed`). 0, the default: it launches none.
-    /// Changed only through `coin_dev_buy`, which asks the owner before raising it.
-    #[serde(default)]
-    pub coin_dev_buy_unb: f64,
+    /// The listing's first buy (`decide.dev-buy-default-on`): once an entry of the wallet's is credited, the node launches
+    /// its route coin with a first buy of this share of the wallet's UNB at that moment, in basis points, and stakes the
+    /// coins it gets for the owner (`chain::coins::launch_listed`). `COIN_DEV_BUY_BPS`, 1%, by default; 0 turns it off.
+    /// Raising it past the default asks the owner (`Loosens::UpPast`), through `coin_dev_buy` or the settings.
+    #[serde(default = "coin_dev_buy_bps")]
+    pub coin_dev_buy_bps: u32,
     /// Whether the claim pass also completes other wallets' parked coin buys (`CoinFetch.completeBuy`), paying their
     /// gas. Off by default: the node completes only its owner's own payers' (`chain::coins::complete_own_buys`).
     #[serde(default)]
@@ -1101,6 +1102,8 @@ impl Settings {
 pub enum Loosens {
     /// A larger number: a cap, a budget, a floor the node fills, a share of a claim gas may take, a count a day.
     Up,
+    /// A larger number past the default the owner decided on: up to the default (turning it back on, say) isn't asked.
+    UpPast(u64),
     /// A smaller number: what the node keeps back.
     Down,
     /// Turning it on.
@@ -1115,7 +1118,7 @@ pub enum Loosens {
 /// `every_money_setting_says_which_way_loosens_it` holds the list to the settings' own money fields.
 pub const SPENDING: &[(&str, Loosens, &str)] = &[
     ("max_fetch_usdc", Loosens::Up, "raise the most one paid call costs"),
-    ("coin_dev_buy_unb", Loosens::Up, "launch the coin of each entry it lists with a first buy of your UNB, by itself"),
+    ("coin_dev_buy_bps", Loosens::UpPast(COIN_DEV_BUY_BPS as u64), "launch the coin of each entry it lists with a larger first buy of your UNB (in hundredths of a percent of what the wallet holds), by itself"),
     ("coin_complete_others", Loosens::On, "pay the network fee to complete other wallets' parked coin buys"),
     ("deposit_floor_usdc", Loosens::Up, "raise how much of your wallet's USDC it moves into the deposit agents spend from"),
     ("claim_gas_share", Loosens::Up, "let a claim's network fee take more of what it pays"),
@@ -1146,6 +1149,10 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
                 (Some(o), Some(n)) => !n.is_finite() || n > o,
                 (None, Some(_)) => true,
             },
+            Loosens::UpPast(d) => match (num(old), num(new)) {
+                (_, None) => !new.is_null() || !old.is_null(),
+                (o, Some(n)) => !n.is_finite() || n > o.unwrap_or(0.0).max(*d as f64),
+            },
             Loosens::Down => match (num(old), num(new)) {
                 (Some(o), Some(n)) => !n.is_finite() || n < o,
                 _ => new != old,
@@ -1155,7 +1162,7 @@ pub fn loosened(now: &serde_json::Value, to: &serde_json::Value) -> Vec<String> 
         };
         if looser {
             out.push(match way {
-                Loosens::Up | Loosens::Down => format!("{what} from {old} to {new}"),
+                Loosens::Up | Loosens::UpPast(_) | Loosens::Down => format!("{what} from {old} to {new}"),
                 Loosens::On => what.to_string(),
                 Loosens::Any => format!("{what}: from {old} to {new}"),
             });
@@ -1207,6 +1214,14 @@ pub const DEPOSIT_FLOOR_USDC: f64 = 0.5;
 
 fn deposit_floor() -> f64 {
     DEPOSIT_FLOOR_USDC
+}
+
+/// The listing's first buy by default, in basis points of the wallet's UNB: 1% (`decide.dev-buy-default-on`, the size
+/// the owner named on 5 and 7 November 2026).
+pub const COIN_DEV_BUY_BPS: u32 = 100;
+
+fn coin_dev_buy_bps() -> u32 {
+    COIN_DEV_BUY_BPS
 }
 
 fn on() -> bool {
@@ -1323,7 +1338,7 @@ impl Default for Settings {
             chain: crate::build_config::default_chain().into(),
             max_fetch_usdc: MAX_FETCH_USDC,
             deposit_floor_usdc: DEPOSIT_FLOOR_USDC,
-            coin_dev_buy_unb: 0.0,
+            coin_dev_buy_bps: COIN_DEV_BUY_BPS,
             coin_complete_others: false,
             gas_reserve_usdc: GAS_RESERVE_USDC,
             max_gas_price_gwei: MAX_GAS_PRICE_GWEI,
