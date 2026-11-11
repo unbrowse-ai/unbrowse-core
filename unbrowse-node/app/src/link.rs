@@ -524,7 +524,7 @@ pub fn signed_in_note(mode: store::ShareMode) -> String {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
         _ => "Withdrawals now go to the linked wallet. Joining needed no link: the node is on the network with its own wallet, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
     };
-    format!("{listing} {}", crate::autolist::BOND_NOTE)
+    format!("{listing} {}", crate::autolist::EARNING_NOTE)
 }
 
 /// `link_message`: the message the owner's own wallet signs to sign in without the website (R1.13), with a nonce the

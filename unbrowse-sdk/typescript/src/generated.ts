@@ -2053,12 +2053,12 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"vault_rotate">>("vault_rotate", { site, account });
   }
 
-  /** The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split. */
+  /** The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split. */
   wallet(): Promise<Wallet> {
     return this.command<OwnerResult<"wallet">>("wallet");
   }
 
-  /** An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. */
+  /** An encrypted backup of this node's key, its wallet with the identity, deposit, route coins and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens. */
   walletExport(passphrase: string): Promise<KeyBackup> {
     return this.command<OwnerResult<"wallet_export">>("wallet_export", { passphrase });
   }

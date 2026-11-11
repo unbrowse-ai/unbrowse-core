@@ -104,9 +104,9 @@ pub fn preview_done(s: &Settings, now: u64) -> bool {
     s.share_previewed || s.share_preview_told.is_some_and(|t| now >= t + PREVIEW_GRACE_SECS)
 }
 
-/// What the owner is told once, before the first payout from a listed route (R1.35, R6.8): the bond fills from
-/// payouts, so it needs nothing up front.
-pub const BOND_NOTE: &str = "Earning needs nothing up front: until your bond is full, up to half of each payout fills it in UNB, and the rest is paid in USDC.";
+/// What the owner is told once, before the first payout from a listed route (R1.35): earning needs nothing up front,
+/// and a route's share is paid whole until its coin is launched (`coin.split`).
+pub const EARNING_NOTE: &str = "Earning needs nothing up front: a route's share of each paid use is yours in USDC, paid whole, until the route's coin is launched; from then on it pays whoever stakes the coin.";
 
 /// The routes as this deployment lists them. A listing is signed under one deployment, and its book is that
 /// deployment's (`listing::load_book`): a route listed under contracts the network has since deployed again isn't

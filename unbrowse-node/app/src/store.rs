@@ -853,7 +853,8 @@ pub fn over_bound(stored: &[Stored], bound: u64) -> Vec<String> {
 }
 
 /// One thing the node did. Amounts are what moved (negative out, positive in): USDC for fees, deposits and earnings,
-/// UNB for the bond. The field is still named `unb` for the files and replies that already carry it.
+/// UNB for a route coin, a bounty or a witness pledge. The field is still named `unb` for the files and replies that
+/// already carry it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Activity {
     pub at: u64,
@@ -861,7 +862,8 @@ pub struct Activity {
     pub who: String,
     pub site: String,
     pub what: String,
-    /// call, learn, list, deposit, withdraw, bond, key, claim, approval, vault
+    /// call, learn, list, deposit, withdraw, coin, bounty, witness, key, claim, approval, vault; "bond", from before
+    /// route coins, still names the node's second look at a write it kept (`inflight`)
     pub kind: String,
     /// passed, failed, waiting, declined, done
     pub result: String,
@@ -1044,11 +1046,11 @@ pub struct Settings {
     /// owner's claim sends them whatever they pay.
     #[serde(default = "claim_gas_share")]
     pub claim_gas_share: f64,
-    /// Whether the node is a domain witness (R4.15, `witness.rs`): with its bond filled it enlists, and it answers the
-    /// requests that draw its wallet, staking part of the bond on each answer and paid a fee for it. Off until the
-    /// owner turns it on (`unbrowse-node domain witness on`): it puts the wallet's counted stake behind its answers,
-    /// which a site that shows witnesses different files can make the losing ones (external security review round 3,
-    /// 2026-11-04). Off, it leaves the list.
+    /// Whether the node is a domain witness (R4.15, `witness.rs`): with UNB the owner locked as its pledge
+    /// (`witness_lock`) it enlists, and it answers the requests that draw its wallet, an answer deposit taken from the
+    /// lock for each answer and a fee paid for it. Off until the owner turns it on (`unbrowse-node domain witness on`):
+    /// it puts the locked UNB behind its answers, which a site that shows witnesses different files can make the losing
+    /// ones (external security review round 3, 2026-11-04). Off, it leaves the list.
     #[serde(default)]
     pub witness: bool,
     /// Whether the node takes the bounty steps for its owner (spec §88, R8.32 to R8.35): it reports a listed route its

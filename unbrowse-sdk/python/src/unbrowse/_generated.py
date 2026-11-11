@@ -2147,11 +2147,11 @@ class OwnerCommands:
         return self.command("vault_rotate", {"site": site, "account": account})
 
     def wallet(self) -> Wallet:
-        """The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split."""
+        """The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split."""
         return self.command("wallet")
 
     def wallet_export(self, passphrase: str) -> KeyBackup:
-        """An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens."""
+        """An encrypted backup of this node's key, its wallet with the identity, deposit, route coins and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens."""
         return self.command("wallet_export", {"passphrase": passphrase})
 
     def wallet_grant(self) -> WalletGrant:

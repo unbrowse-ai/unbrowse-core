@@ -768,7 +768,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "wallet_export",
-        description: "An encrypted backup of this node's key, its wallet with the identity, deposit, bond and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
+        description: "An encrypted backup of this node's key, its wallet with the identity, deposit, route coins and earnings on it, under the owner's passphrase (10 characters or more): an Ethereum keystore file, which any wallet that imports one also opens.",
         input: || args(json!({ "passphrase": s() }), &["passphrase"]),
         returns: || r("KeyBackup"),
         sdk_ts: "walletExport",
@@ -815,7 +815,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "wallet",
-        description: "The owner's wallet on the chain: what it holds, the deposit, the bond, earnings, and the node's fee and how it is split.",
+        description: "The owner's wallet on the chain: what it holds, the deposit, earnings and what is ready to take, and the node's fee and how it is split.",
         input: none,
         returns: || r("Wallet"),
         sdk_ts: "wallet",
