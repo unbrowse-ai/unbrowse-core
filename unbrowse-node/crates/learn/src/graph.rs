@@ -1269,8 +1269,17 @@ fn classify_single(a: &Trace, i: usize, value: &str, host: Option<&str>) -> Clas
 /// browserless path can close it. Cookies are the jar's, and the caller's own values are theirs; neither is the page's
 /// to compute.
 pub fn unsourced(a: &Trace, i: usize, host: Option<&str>) -> Vec<Loc> {
+    unsourced_among(a, i, host, |_| true)
+}
+
+/// `unsourced`, asked only of the values at the places `of` names. Sourcing a value reads every answer the walk holds,
+/// so a caller that cares about a few keys says which before that reading starts: asked of every value of every
+/// candidate, a walk of a busy page (hundreds of calls, megabytes of answers) spent minutes here and the ask that
+/// waited on it timed out.
+pub fn unsourced_among(a: &Trace, i: usize, host: Option<&str>, of: impl Fn(&Loc) -> bool) -> Vec<Loc> {
     let all = slots(&a.exchanges[i]);
     all.iter()
+        .filter(|s| of(&s.loc))
         .filter(|s| !matches!(s.loc, Loc::Cookie(_)))
         // The browser's own shape is the walk's, not the page's: its client hints, fetch metadata, priority and
         // languages are the transport's word about itself, and nothing on the page computes them.
