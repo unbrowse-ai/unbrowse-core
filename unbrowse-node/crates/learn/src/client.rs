@@ -1776,6 +1776,12 @@ fn said(fell_back: &std::sync::Mutex<Vec<String>>, what: String) {
 }
 
 impl Fetch for Runner {
+    /// A check of where a page lands is answered by the call's own fetch: every request of the call goes through the
+    /// call's transport (`Held`), whose redirect hops are each held to the call's rule ([`Fetch::fetch_within`]).
+    fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+        self.fetch(req)
+    }
+
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
         self.transport.allows(req)
     }
@@ -3133,6 +3139,11 @@ mod tests {
     /// A page that hands a session value back: the fetch sees the jar's cookie and answers with a new one.
     struct HandingBack(Option<u16>);
     impl Fetch for HandingBack {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
             assert_eq!(sent, "sid=old", "the page is asked with the session the call holds");
@@ -3154,6 +3165,11 @@ mod tests {
     /// A site whose page carries the search it was asked, written into the document by the server.
     struct RenderedSearch;
     impl Fetch for RenderedSearch {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let q = req.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.to_string());
             let (status, body) = match (req.url.path(), q) {
@@ -3236,6 +3252,11 @@ mod tests {
     /// a script the page names; with it, the page.
     struct ScriptDoor;
     impl Fetch for ScriptDoor {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let sent = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
             let (status, mime, body) = match req.url.path() {
@@ -3346,6 +3367,11 @@ mod tests {
     /// The same page, answering with the cookie it was sent: nothing new.
     struct Same;
     impl Fetch for Same {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             Ok(Exchange {
                 method: "GET".into(),
@@ -3828,6 +3854,11 @@ mod tests {
     fn a_session_cookie_a_listed_body_names_goes_only_to_the_jars_host() {
         struct Sent(std::sync::Arc<std::sync::Mutex<Vec<Request>>>);
         impl Fetch for Sent {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.lock().unwrap().push(req.clone());
                 Ok(Exchange {
@@ -3906,6 +3937,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         struct Walls(std::sync::Arc<std::sync::Mutex<usize>>);
         impl Fetch for Walls {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0.lock().unwrap() += 1;
                 Ok(Exchange {
@@ -4020,6 +4056,11 @@ mod tests {
     fn a_session_step_the_jar_cant_answer_goes_out() {
         struct Answers(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
         impl Fetch for Answers {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.lock().unwrap().push(req.url.path().to_string());
                 let visitor = req.url.path().ends_with("visitor");
@@ -4233,6 +4274,11 @@ mod tests {
     /// The site as a fake: what each path answers (a status, and a cookie it sets), and the paths it was sent, in order.
     struct Site(std::sync::Arc<std::sync::Mutex<Vec<String>>>, fn(&str) -> (u16, Option<&'static str>));
     impl Fetch for Site {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let path = req.url.path().to_string();
             self.0.lock().unwrap().push(path.clone());
@@ -4495,6 +4541,11 @@ mod strangers_tests {
     }
 
     impl Fetch for Shop {
+        /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+        fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.fetch(req)
+        }
+
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             let path = req.url.path().to_string();
             let cookie = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()).unwrap_or_default();
@@ -4828,6 +4879,11 @@ mod strangers_tests {
             asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
         }
         impl Fetch for Pages {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.asked.borrow_mut().push(req.url.to_string());
                 Ok(Exchange {
@@ -4870,6 +4926,11 @@ mod strangers_tests {
             asked: std::rc::Rc<std::cell::RefCell<Vec<(String, Option<String>)>>>,
         }
         impl Fetch for Pages {
+            /// This runner follows no redirect itself: its plain fetch is the unredirected one.
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.fetch(req)
+            }
+
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 let cookie = req.headers.iter().find(|(k, _)| k == "cookie").map(|(_, v)| v.clone());
                 self.asked.borrow_mut().push((req.url.to_string(), cookie));
