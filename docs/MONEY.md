@@ -212,11 +212,11 @@ turns that on (`bounty_auto`; off by default).
 | Post a bounty | `UNB.approve`, then `CoinBounties.post(site, amount, limit, deadline)` | the amount, UNB, held by the contract | Any UNB holder (`bounty_post`): `limit` is the most it pays a coin, fees and tax included; open 30 days unless named |
 | Confirm an entry | `CoinBounties.confirm(id, entry, …)` | buys the entry's coin within the limit, launching it if it has none; the coins are split between the lister and the poster and staked for each in its own lot | The poster only, after its own paid call on that entry passed and was claimed since posting (`bounty_confirm`). A buy above the limit doesn't fill |
 | Settle after the deadline | `CoinBounties.settle(id)` | fixes what use by others released: at most 5% of the USDC their counting lines paid while it was open, never more than the bounty | Anyone (`bounty_settle`) |
-| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid | Anyone, once per entry (`bounty_release`) |
+| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price); refused otherwise, to be sent again later. What the limit doesn't fill stays the entry's for a later release | Anyone (`bounty_release`) |
 | Take back what is the poster's | `CoinBounties.refund(id)` | what a confirmation didn't fill, and after settling what nobody's use reserved | The poster (`bounty_refund`) |
 
 Nothing burns a bounty for silence, nobody but the poster confirms, and a share that use earned waits for whoever
-releases it: the poster's refund can't take it.
+releases it: the poster's refund can't take it, even when its limit fills none of it.
 
 ### The operator's actions
 
@@ -742,6 +742,8 @@ Found while measuring.
   link has those lines count: they check the entry for that wallet, open the listing's credit window and add to a
   bounty's release by use. Each such line costs it the site's 30% and the burn's 5%, and a bounty releases by use at
   most 5% of the USDC those lines paid, so the wash costs seven times what it can release.
+- **A by-use share under a limit the price has passed never fills.** It stays reserved for its entry and is not the
+  poster's to take back, so a poster who sets a limit should expect to lose that part if the coin's price stays above it.
 - **A parked buy can be bought ahead of, within 1%.** A fetch's buy that waits (`parked`) is completed later at the
   price then. Anyone but the payer completes it only at or below the settled price of two blocks back, so nobody can
   push the price and complete in one transaction; a buyer who holds a position in the open for two blocks can still
