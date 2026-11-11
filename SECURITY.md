@@ -227,6 +227,13 @@ owner's own account.
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace
   it ([MONEY.md](docs/MONEY.md)).
+- **A cookie's path in an older jar.** The jar keeps each cookie's path beside it (`jars/<host>.json.meta`), from the
+  line that set it or the walk's browser. A cookie the jar held before paths were kept has none recorded, and goes as
+  a root-path cookie: to every path of its host, as a browser sends a cookie set with `Path=/`. One the site meant for
+  a single path (`/admin`) can then reach the host's other paths until the next walk or answer records its path. Its
+  HttpOnly is never assumed the same way: unknown is hidden from a page's script. The jar holds one entry per name,
+  so two cookies of one name (two paths, two domains) keep one value with the tighter of their facts
+  (`mint::tighter`); which value is kept is the browser's or the site's order, not the node's choice.
 
 ### References
 

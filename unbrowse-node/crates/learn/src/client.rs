@@ -1693,10 +1693,15 @@ impl Sent<'_> {
 
 /// [`Runner::keep_set_cookies`] as one step, shared with the browserless re-mint ([`RouteClient::refresh_session`]):
 /// the same rules keep a cookie whichever way the site handed it over.
+///
+/// The jar holds one entry per name. When one answer sets two cookies of a name (two paths, two domains), the entry
+/// keeps the most restrictive of their facts: HttpOnly if any line said so, the narrowest path, and the host alone if
+/// any line set it for the host alone (`mint::tighter`).
 fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domains: &mut HashMap<String, String>, meta: &mut HashMap<String, CookieMeta>, ex: &Exchange) {
     let host = ex.url.host_str().unwrap_or_default();
     let own = host.eq_ignore_ascii_case(home);
-    for change in ex.cookie_changes_whole() {
+    let changes = ex.cookie_changes_whole();
+    for change in &changes {
         let (name, value, domain) = (change.name.clone(), change.value.clone(), change.domain.clone());
         let reach = match domain {
             Some(d) => {
@@ -1718,7 +1723,7 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
                 // The same value set again: what was once hidden from a page's script stays hidden (`kept_from_script`).
                 let same = jar.get(&name) == Some(&value);
                 let had = meta.get(&name).map(|m| m.http_only);
-                let mut kept = CookieMeta::of(&change, meta);
+                let mut kept = CookieMeta::of(change, meta);
                 if same {
                     kept.http_only = kept_from_script(had.flatten(), had.is_some(), kept.http_only);
                 }
@@ -1734,6 +1739,29 @@ fn keep_set_cookies_of(home: &str, jar: &mut HashMap<String, String>, jar_domain
                 jar_domains.remove(&name);
                 meta.remove(&name);
             }
+        }
+    }
+    // Two cookies of one name in this answer collapse into the jar's one entry: it keeps the tighter of their facts.
+    let mut names: Vec<&String> = changes.iter().filter(|c| c.value.is_some()).map(|c| &c.name).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let lines: Vec<&crate::trace::CookieChange> = changes.iter().filter(|c| &c.name == name && c.value.is_some()).collect();
+        let pairs: HashSet<(Option<String>, &str)> = lines.iter().map(|c| (c.domain.clone(), c.path.as_str())).collect();
+        if pairs.len() < 2 || !jar.contains_key(name) {
+            continue;
+        }
+        if let Some(m) = meta.get_mut(name) {
+            let facts = lines.iter().map(|c| agent_browser_core::session::CookieFacts { path: c.path.clone(), http_only: c.http_only }).reduce(|a, b| crate::mint::tighter(&a, &b));
+            if let Some(f) = facts {
+                m.path = if f.path.len() > m.path.len() { f.path } else { m.path.clone() };
+                if f.http_only || m.http_only.is_none() {
+                    m.http_only = if m.http_only.is_none() { None } else { Some(true) };
+                }
+            }
+        }
+        if lines.iter().any(|c| c.domain.is_none()) {
+            jar_domains.remove(name);
         }
     }
 }
@@ -2155,6 +2183,9 @@ pub fn storage_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
 /// alone (names and values) can't say it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CookieMeta {
+    /// The path it goes to. A record written before paths were kept has none and reads as `/`, the widest: such a
+    /// cookie goes to every path of its host until a line or a walk records its own (SECURITY.md, "What isn't
+    /// defended").
     #[serde(default = "root_path")]
     pub path: String,
     /// When it runs out, in Unix seconds, from the line's `Max-Age`.
@@ -3496,6 +3527,30 @@ mod tests {
         let old: HashMap<String, CookieMeta> = serde_json::from_str(r#"{"sid": {"path": "/", "order": 1}}"#).unwrap();
         assert_eq!(old["sid"].http_only, None, "an older record says nothing of HttpOnly");
         assert!(!old["sid"].shown_to_script(), "and is kept from a page's script");
+    }
+
+    /// The jar holds one entry per cookie name. When an answer sets two cookies of a name (two paths, two domains, one
+    /// HttpOnly and one not), the entry keeps the tighter of their facts: HttpOnly, the narrower path, the host alone.
+    #[test]
+    fn two_cookies_of_one_name_keep_the_tighter_facts() {
+        let mut r = runner("https://www.shop.example/");
+        let ex = Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("set-cookie".into(), "pair=narrow; Path=/admin; HttpOnly".into()), ("set-cookie".into(), "pair=wide; Path=/; Domain=.shop.example".into())],
+            response_body: None,
+            response_mime: String::new(),
+            resource_type: None,
+            main_frame: None,
+        };
+        r.keep_set_cookies(&ex);
+        assert_eq!((r.cookie_meta["pair"].path.as_str(), r.cookie_meta["pair"].http_only), ("/admin", Some(true)));
+        assert!(!r.jar_domains.contains_key("pair"), "the host alone, as one of them was");
+        assert!(!r.page_cookies(&"https://www.shop.example/admin/x".parse().unwrap()).contains("pair="));
+        assert!(cookie(&r.with_session_cookies(&get("https://www.shop.example/public"))).is_none_or(|c| !c.contains("pair=")), "nor sent off the narrower path");
     }
 
     /// What the node once knew to be hidden from a page's script stays hidden for that value: the site setting the same
