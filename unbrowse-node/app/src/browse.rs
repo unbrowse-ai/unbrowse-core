@@ -2057,9 +2057,22 @@ static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     let since = std::time::Instant::now();
     let mut held = PROFILES.locked();
-    while held.iter().any(|p| p.0 == profile) {
-        let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else { return ProfileHeld(None) };
+    // A wait is said once, with who is waited for: a walk that sits behind another for two minutes otherwise reads as a
+    // slow site, and nothing in the log says the browser was never asked.
+    let mut said = false;
+    while let Some((_, holder, held_since)) = held.iter().find(|p| p.0 == profile) {
+        if !said {
+            eprintln!("   [profile] {what} waits for {holder} ({} s so far) to give the profile back", held_since.elapsed().as_secs());
+            said = true;
+        }
+        let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else {
+            eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
+            return ProfileHeld(None);
+        };
         held = PROFILE_FREED.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+    }
+    if said {
+        eprintln!("   [profile] {what} has the profile after {} s", since.elapsed().as_secs());
     }
     held.push((profile.to_path_buf(), what.to_string(), std::time::Instant::now()));
     ProfileHeld(Some(profile.to_path_buf()))

@@ -432,6 +432,10 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
         unbrowse_learn::slots::Loc::Json(p) => p.rsplit('/').next().map(|k| k.replace("~1", "/").replace("~0", "~")),
         _ => None,
     };
+    // Each answer's values are read once for the whole list, as a graph build reads them: without it every value of
+    // every candidate read every answer of the walk again, and a busy page's walk (hundreds of calls, megabytes of
+    // answers) spent minutes here while the ask that waited on it timed out.
+    let _memo = unbrowse_learn::provenance::Memo::start();
     let mut candidates = trace
         .exchanges
         .iter()
@@ -439,12 +443,10 @@ fn view_of(id: &str, url: &str, site: &str, trace: &Trace, cookies: usize) -> Wa
         .filter(|(i, e)| !door.contains(i) && is_candidate(e, site))
         .map(|(index, e)| {
             let mut c = candidate(index, e);
-            let named = unbrowse_learn::slots::slots(e).iter().filter_map(|s| key(&s.loc)).any(|k| written.contains(&k));
-            c.writes = named
-                && unbrowse_learn::graph::unsourced(trace, index, Some(&c.host))
-                    .iter()
-                    .filter_map(&key)
-                    .any(|k| written.contains(&k));
+            // Only the values under a name the page's scripts write are asked where they came from: sourcing one reads
+            // the whole walk, and the rest of the call's values change nothing here.
+            let written_here = |loc: &unbrowse_learn::slots::Loc| key(loc).is_some_and(|k| written.contains(&k));
+            c.writes = !unbrowse_learn::graph::unsourced_among(trace, index, Some(&c.host), written_here).is_empty();
             c
         })
         .collect::<Vec<Candidate>>();
