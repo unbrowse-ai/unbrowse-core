@@ -1,7 +1,7 @@
 {
   "repo": "lekt9/unbrowse-papers",
-  "ref": "origin/docs/route-coin-decisions-2026-11-11",
-  "commit": "33e14c74b7c2c93160245ca4618bdfc1b34c2203",
+  "ref": "origin/staging",
+  "commit": "7cffc258af960d5c167b8fa3ed54bd026f817525",
   "files": {
     "abstract.md": {
       "from": "papers/build/abstract.md",
