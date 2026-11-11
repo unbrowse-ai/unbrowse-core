@@ -59,7 +59,7 @@ LONG_PAGE_LINES = 20
 MIN_RECORDS = 3  # one record is a config object, not a list
 MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
 FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
-FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs")  # per site, from the Eden report
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless")  # per site, from the Eden report
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -1033,6 +1033,19 @@ def check_odd_links(node):
     return out
 
 
+def browserless_finding(warm_checks):
+    """Whether the warm calls answered with no browser. A route that answers only through the node's browser reads
+    right and costs a page visit a call: it is not the route the bank is here to find, whatever its other checks say.
+    A node that doesn't say (an older one) leaves this not run."""
+    told = [c for c in warm_checks if c.get("result_ok") is True and c.get("browser") is not None]
+    if not told:
+        return {"outcome": "not_run", "why": "no_answered_warm_call_said"}
+    used = [c["step"] for c in told if c["browser"] is True]
+    if used:
+        return {"outcome": "fail", "why": "the_browser_ran_" + "_".join(used)}
+    return {"outcome": "pass", "why": None}
+
+
 def record_step(step, value, status, reply, route, kept):
     """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
     result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
@@ -1381,6 +1394,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             "sse": sse_finding(walked, offered, bool(lines)),
             "short_values": short_values_finding(route, url_for(case, values[0])),
             "inputs": inputs_finding(route, input_name, added),
+            "browserless": browserless_finding(warm_checks),
         }
     site_result["findings"] = findings
     site_result["model"] = {
