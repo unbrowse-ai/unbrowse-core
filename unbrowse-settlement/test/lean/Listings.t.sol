@@ -1282,7 +1282,8 @@ contract ListingsFraudTest is ListingsBase {
         st.unfreeze(route, k, payer);
         assertEq(supply, unb.totalSupply(), "its check came after the fraud was known: nothing burns");
         assertFalse(st.marked(payer));
-        assertEq(st.cooling(payer), 6 ether, "its stake comes back, cooling");
+        (uint256 back,,) = st.stakeOf(route, payer);
+        assertEq(back, 6 ether, "its stake comes back on the route, as it stood");
     }
 
     /// A commitment not revealed in time is void (R6.16), and it may be made again: the same hash, renewed from now.

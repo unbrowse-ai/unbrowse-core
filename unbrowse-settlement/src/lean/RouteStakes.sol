@@ -436,7 +436,7 @@ contract RouteStakes {
     ///         again. Anyone may.
     function unfreeze(bytes32 route, uint32 k, address wallet) external {
         uint256 frozen = _book.frozen[route][k][wallet].stake;
-        (uint256 burn, uint64 until, bool own) = _book.unfreeze(route, k, wallet, epoch());
+        (uint256 burn, uint64 until, bool own, uint256 live, uint256 weight) = _book.unfreeze(route, k, wallet, epoch());
         // The bounty part of what was frozen is spared (R8.30): verifying a builder by use is not backing it. It goes back
         // on the route as bounty stake, so the bounty can still take it back when the route has failed (R8.5). Stake a
         // conviction since took with the wallet's bond has nothing to go back.
@@ -444,9 +444,17 @@ contract RouteStakes {
         if (d > frozen) d = frozen;
         burn -= burn * d / frozen;
         if (d != 0) _book.stake(route, wallet, d, type(uint256).max, epoch());
+        // A backer the proof takes nothing from has the stake that was on the route back there, at the weight it had
+        // (R6.38): a spared backer keeps what its early stake earned it, and the stake is as reachable as it was.
+        uint256 rest = own ? frozen - burn - d : 0;
+        if (burn == 0 && live > d && rest != 0) {
+            uint256 on = live - d;
+            if (on > rest) on = rest;
+            _book.stake(route, wallet, on, weight * on / live, type(uint256).max, epoch());
+            rest -= on;
+        }
         // The rest is the wallet's again, as stake taken off the route: it cools for `claims.unbond` before it leaves
         // the bond (R6.24), so a proof about another of the route's entries still reaches it meanwhile.
-        uint256 rest = own ? frozen - burn - d : 0;
         if (rest != 0) _book.coolBack(route, wallet, rest, epoch(), epoch() + settlement.unbondEpochs());
         uint64 markedUntil;
         if (burn != 0) {

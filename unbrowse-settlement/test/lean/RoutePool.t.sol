@@ -93,7 +93,7 @@ contract BookHarness {
     }
 
     function unfreeze(bytes32 r, uint32 k, address w) external returns (uint256 burn, uint64 until) {
-        (burn, until,) = _bk.unfreeze(r, k, w, _now);
+        (burn, until,,,) = _bk.unfreeze(r, k, w, _now);
     }
 
     function frozen(bytes32 r, uint32 k, address w) external view returns (uint256) {
