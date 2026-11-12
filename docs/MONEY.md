@@ -218,6 +218,11 @@ turns that on (`bounty_auto`; off by default).
 Nothing burns a bounty for silence, nobody but the poster confirms, and a share that use earned waits for whoever
 releases it: the poster's refund can't take it, even when its limit fills none of it.
 
+A poster's node that already keeps an entry's route would run it free and never make that paid call. So while the
+owner has an open bounty for the entry's site and no counting line of its own on the entry since posting, the node
+pays that one call (`decide.poster-pays-once-to-confirm`, `autobounty::confirm_line_due`); after it, the kept route
+runs free again. If the paid call can't start, the call runs free and nothing is held up.
+
 ### The operator's actions
 
 | Action | Call | Gas (measured) | ≈ USDC | When |
