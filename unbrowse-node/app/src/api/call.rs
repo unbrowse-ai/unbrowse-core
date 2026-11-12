@@ -70,6 +70,19 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     }))
 }
 
+/// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
+/// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
+/// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
+pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    if let Some(root) = store::load_route(&id).map(|r| r.root) {
+        let waited = std::time::Instant::now();
+        while crate::learn::verifying(&root) && waited.elapsed() < std::time::Duration::from_secs(300) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    do_call_fields(node, a, id, inputs, fields).await
+}
+
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
 /// whose body this node fetched before runs from that copy, with no new payment (R3.12); else its body is fetched and
 /// its fee paid by the node, within the key's cap and the owner's per-fetch maximum (`call_entry`).
