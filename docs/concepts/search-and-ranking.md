@@ -30,8 +30,8 @@ holders sell.
 
 ## If a pick fails
 
-The caller tries the next entry, then the next, and finally its own browser (R3.19). A failed call is free within the
-payer's free-failure cap (R4.20). An entry none of whose providers served it in an epoch is **dark**: it is off the
+The caller tries the next entry, then the next, and finally its own browser (R3.19). A failed call costs its payer
+nothing. An entry none of whose providers served it in an epoch is **dark**: it is off the
 ranking for one epoch, then two, four and so on up to 32 (R7.11, R7.12). A route that stops working stops being picked,
 quickly.
 

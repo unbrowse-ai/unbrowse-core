@@ -209,7 +209,7 @@ signatures don't cover is refused; a domain without DNSSEC can't be proven and i
 once, and a policy lists only exact lowercase hosts. `DomainsInvariants` checks that USDC is conserved with domain
 proofs in play, that each domain's escrow is what accrued less what was released, and that a release pays all of it
 and `Domains` itself holds no token. `ControllersTest` checks that agent keys joined both ways or in a chain have one
-controller, and that the free-failure cap counts by it. In the node, `domains.rs` has
+controller. In the node, `domains.rs` has
 `an_unproven_domain_is_told_only_dnssec_proves_one` and `a_domain_has_one_canonical_form`. The site policy the node honours (R4.17) has `sitepolicy.rs`
 `a_policy_refuses_entries_under_its_floor_and_every_entry_once_delisted`, `a_declared_host_counts_only_exactly_and_under_its_path`
 and `a_policy_is_read_at_most_once_an_epoch`, `share.rs` `a_host_the_sites_policy_declares_may_take_the_session`, and the

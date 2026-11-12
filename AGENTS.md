@@ -221,7 +221,7 @@ The papers repo's `AGENTS.md` says the same.
   and allocation, the fee split, route coins and the burn, and the constitution.
 - **Everything else is Lewis's, even when it touches money.** That covers building a decision Lewis already made (an
   adopted spec section, or his word in a session) into the node, the contracts or the SDKs; a parameter, cap or rule
-  detail inside a direction already set (a bounty's size, a free-failure count, who may call a setter); how to build a
+  detail inside a direction already set (a bounty's size, a key's cap, who may call a setter); how to build a
   rule; a design or security trade-off; and a gap you found. Ask Lewis in the session.
 - **If you're unsure whether it's important, it isn't.** Ask Lewis; he brings steefpls in when it needs him.
 - **One ping per PR.** @-mention steefpls once, in the PR's description, with every question he needs to answer listed

@@ -33,13 +33,11 @@ is 24 hours.
 ## When a use fails
 
 The caller's client checks each answer mechanically (status, final host, answer shape) and signs the result into the
-line (R3.17). A failed line pays nobody and costs its payer nothing while the payer is within the **free-failure cap**:
-its failed lines over the last 30 epochs are at most 25% of its paid lines, or of 20 lines if it has fewer. So a fresh
-payer fails for free at most 5 times before its 20th paid line. Beyond the cap a failed line pays as a passed one
-(R4.20, R4.22). The contract counts paid lines from what is claimed, never from what a voucher says, so a payer can't
-buy free failures by signing a count (R4.21). Each voucher carries its count of lines and passed lines, so every
-payer's failure rate is public, and servers may refuse a payer whose estimated false-fail rate is above 10% (R3.13,
-R4.27).
+line (R3.17). A failed line pays nobody and costs its payer nothing, however many of its lines fail. The contract
+keeps no count of failures. Since the payer signs pass or fail itself, a payer that marks every use failed gets every
+answer unpaid, and nothing on chain stops it: the owner accepted that cost on 12 Nov 2026. Each voucher carries the
+payer's own count of lines and passed lines, which the contract doesn't read. A server is paid nothing for a failed
+use and may stop serving a payer from what it saw itself; that choice is each server's own.
 
 ## Route coins
 
@@ -161,8 +159,7 @@ Nothing here is an offer of any token or a promise of any price or return.
   a running sum (`CoinStakes`); the fetch that pays earlier stake and buys and stakes for the payer, held and completed
   later when a buy can't run safely (`CoinFetch`); bounties as limit orders with release by use (`CoinBounties`). The
   reference is [`unbrowse-settlement/src/coins/README.md`](../../unbrowse-settlement/src/coins/README.md).
-- **Free failures.** `FailureCap`: the floor of free failures, and past it failed value free only within 5% of counted
-  paid value.
+- **Failed lines.** Free whatever their share: a claim marks a failed line spent and pays nobody from it.
 - **Website escrow.** A domain claims with a DNSSEC proof (`Domains`); there are no HTTP witnesses.
 - **The node.** It launches its listing's coin with a first buy of 1% of the wallet's UNB by default, shows what each
   fetch bought and staked, stakes, asks back, withdraws and claims on the owner's word, completes its own held buys,
