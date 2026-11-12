@@ -1163,6 +1163,66 @@ fn the_call_alone(graph: &unbrowse_learn::Graph) -> Option<unbrowse_learn::Graph
     Some(alone)
 }
 
+/// `graph` cut down to the steps its answer needs: the target, and the reads on its own site whose answers fill its
+/// address or its body (the page it was learned on, a config it reads). A step that only filled a header, one on
+/// another site (an advert service whose answer happened to hold a number the call sends), and a post the route
+/// cannot justify (a sensor's report) are left out; what the target took from them is sent as the walk sent it,
+/// and a header from them is not sent. None when nothing would be left out, or a walked value cannot be found.
+fn the_least_chain(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbrowse_learn::Graph> {
+    use unbrowse_learn::graph::Class;
+    use unbrowse_learn::slots::Loc;
+    let target = graph.steps.last()?;
+    let home = unbrowse_learn::replay::step_host(&target.url)?;
+    let mut kept: Vec<usize> = vec![target.exchange];
+    let mut at = 0;
+    while at < kept.len() {
+        let step = graph.steps.iter().find(|s| s.exchange == kept[at])?;
+        for f in step.fields.iter().filter(|f| !matches!(f.loc, Loc::Header(_) | Loc::Cookie(_))) {
+            let Class::Derived { origin } = &f.class else { continue };
+            let Some(source) = graph.steps.iter().find(|s| s.exchange == origin.exchange) else { continue };
+            let own = unbrowse_learn::replay::step_host(&source.url).is_some_and(|h| unbrowse_learn::identity::same_site(&h, &home));
+            let read = source.method.eq_ignore_ascii_case("GET") && !matches!(origin.at, unbrowse_learn::provenance::At::Text { .. });
+            if own && read && !kept.contains(&source.exchange) {
+                kept.push(source.exchange);
+            }
+        }
+        at += 1;
+    }
+    if kept.len() == graph.steps.len() {
+        return None;
+    }
+    let sent = |step: &unbrowse_learn::Step, loc: &Loc| -> Option<String> {
+        let path = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok()?.path().split('/').count();
+        // The walk's own sighting of this step is the one that sends something there: another call at an address of
+        // the same shape (the next operation under the same path) does not.
+        walked
+            .exchanges
+            .iter()
+            .filter(|e| e.method.eq_ignore_ascii_case(&step.method) && e.url.host_str().map(str::to_ascii_lowercase) == unbrowse_learn::replay::step_host(&step.url) && e.url.path().split('/').count() == path && (200..300).contains(&e.status))
+            .find_map(|e| unbrowse_learn::slots::slots(e).into_iter().find(|s| s.loc == *loc).map(|s| s.value))
+    };
+    let mut least = graph.clone();
+    least.steps.retain(|s| kept.contains(&s.exchange));
+    for step in least.steps.iter_mut() {
+        let own = step.clone();
+        let mut fields = Vec::new();
+        for mut f in std::mem::take(&mut step.fields) {
+            if let Class::Derived { origin } = &f.class {
+                if !kept.contains(&origin.exchange) {
+                    match f.loc.clone() {
+                        Loc::Header(_) => continue,
+                        Loc::Cookie(name) => f.class = Class::Minted { name },
+                        loc => f.class = Class::Unconfirmed { value: sent(&own, &loc)? },
+                    }
+                }
+            }
+            fields.push(f);
+        }
+        step.fields = fields;
+    }
+    Some(least)
+}
+
 /// The trial itself, with the site's answer as a parameter: a test decides it without a site.
 fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> bool) -> Route {
     use unbrowse_learn::graph::{Class, Field};
@@ -1219,7 +1279,18 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
     let mut plain = route.graph.clone();
     strip(&mut plain);
     if answers(&plain, &inputs) {
-        route.graph = plain;
+        // It answers plain. Fewer steps still answer where the rest were only tied to it by the walk: each step left
+        // in is one more thing that can fail on a later call (another site's service refusing its own request).
+        let least = (!route.write).then(|| the_least_chain(&plain, walked)).flatten();
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [route] the least chain of {} steps: {}", plain.steps.len(), least.as_ref().map_or("none shorter, or a walked value was not found".to_string(), |l| format!("{} steps", l.steps.len())));
+        }
+        let least = least.filter(|least| answers(least, &inputs));
+        if let Some(least) = &least {
+            eprintln!("   [route] the call answers with {} of its {} steps: the rest are dropped", least.steps.len(), plain.steps.len());
+            route.steps = least.steps.len();
+        }
+        route.graph = least.unwrap_or(plain);
         route.browser_assisted = false;
         route.plain_trial = Some(true);
         eprintln!("   [route] the page's own value(s) are not in the call: the step is plain ({} dropped)", produced.len());
@@ -1235,6 +1306,22 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
                 eprintln!("   [route] the call answers alone: {} earlier step(s) and the headers they filled are dropped", plain.steps.len() - 1);
                 route.graph = alone;
                 route.steps = 1;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
+    }
+    // Or the least chain: the target and the reads on its own site that fill its address and its body. A walk of a
+    // busy page ties a call to whatever answered before it with a value the call also sends (a sensor's post, an
+    // advert service), and a route that carries those fails when any of them does. Tried on a moved input: the
+    // site's answer says whether the call needed them.
+    if !route.write {
+        if let Some(least) = the_least_chain(&plain, walked) {
+            if answers(&least, &inputs) {
+                eprintln!("   [route] the call answers with {} of its {} steps: the rest are dropped", least.steps.len(), plain.steps.len());
+                route.steps = least.steps.len();
+                route.graph = least;
                 route.browser_assisted = false;
                 route.plain_trial = Some(true);
                 return route;
@@ -3553,6 +3640,15 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let _ = store::retire_route(&first.id);
             eprintln!("   [verify] {} {}{} takes the place of {} {}{}, by {by}", route.method, route.site, route.path.chars().take(40).collect::<String>(), first.method, first.site, first.path.chars().take(40).collect::<String>());
         }
+        // The same call, learned again behind the first answer: its trials ran a second time, against a site that
+        // has now been asked a good deal. Where the first came out plain and this one needs the page, the site's
+        // refusal of the second trial is all that changed, and the route that answered is put back.
+        Ok((route, _)) if needs_the_page(&route) && !needs_the_page(first) => {
+            let mut kept = first.clone();
+            kept.heard = if route.heard.probed { route.heard.clone() } else { first.heard.clone() };
+            let _ = store::save_route(&kept);
+            eprintln!("   [verify] {} {} stands as first learned: plain, where the second look's trial was refused", first.method, first.site);
+        }
         Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
     }
@@ -5555,6 +5651,40 @@ mod tests {
         assert_eq!(unbrowse_learn::graph::swapped("!1sramen!7i20", "ramen", "dim sum"), "!1sdim sum!7i20");
         let mut reads_only_q = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| if i["search"] == "ramen" { places("noodle") } else { places("unrelated") };
         assert!(held_where_with(route, &mut reads_only_q).graph.steps[0].held.is_empty());
+    }
+
+    /// The walk that exposed it: a hotel search whose call takes its operation from the page it was learned on, and
+    /// which the walk also tied to a sensor's post and to an advert service that happened to answer with a number
+    /// the call sends. The route carried all of them and failed when one did. The least chain is the page and the
+    /// call; the number goes as the walk sent it; the site's answer decides.
+    #[test]
+    fn a_route_is_tried_with_only_the_steps_its_answer_needs() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://www.stay.example/search?dest={dest}", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "query", "key": "dest" }, "class": "input", "name": "dest", "secret": false, "default": "paris" }] },
+                { "exchange": 1, "method": "POST", "status": 200, "url": "https://www.stay.example/_s/report", "needs_browser": false, "fields": [] },
+                { "exchange": 2, "method": "POST", "status": 200, "url": "https://ads.example/deliver", "needs_browser": false, "fields": [] },
+                { "exchange": 3, "method": "POST", "status": 200, "url": "https://www.stay.example/query/{path[1]}", "needs_browser": false,
+                  "body": { "kind": "json", "template": { "distance": null, "dest": null }, "types": { "/distance": "number", "/dest": "string" } },
+                  "fields": [
+                    { "loc": { "in": "path", "key": 1 }, "class": "derived", "origin": { "exchange": 0, "url": "https://www.stay.example/search", "at": { "from": "json", "pointer": "/props/signature" } } },
+                    { "loc": { "in": "json", "key": "/dest" }, "class": "input", "name": "dest", "secret": false, "default": "paris" },
+                    { "loc": { "in": "json", "key": "/distance" }, "class": "derived", "origin": { "exchange": 2, "url": "https://ads.example/deliver", "at": { "from": "text", "before": "\"d\":", "after": ",", "nth": 0 } } },
+                    { "loc": { "in": "header", "key": "x-request-id" }, "class": "derived", "origin": { "exchange": 1, "url": "https://www.stay.example/_s/report", "at": { "from": "header", "name": "x-request-id" } } }
+                  ] }
+            ]
+        }))
+        .unwrap();
+        let mut call = walked("POST", "https://www.stay.example/query/abc123", r#"{"hotels":[{"name":"a"}]}"#, false);
+        call.request_body = Some(r#"{"distance":50,"dest":"paris"}"#.into());
+        let least = the_least_chain(&graph, &Trace { exchanges: vec![call], inputs: Vec::new() }).expect("a shorter chain");
+        assert_eq!(least.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), [0, 3]);
+        let target = least.steps.last().unwrap();
+        assert!(target.fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Json("/distance".into()) && f.class == unbrowse_learn::Class::Unconfirmed { value: "50".into() }));
+        assert!(!target.fields.iter().any(|f| matches!(f.loc, unbrowse_learn::Loc::Header(_))));
+        assert!(target.fields.iter().any(|f| matches!(f.class, unbrowse_learn::Class::Derived { .. })), "the page's own value is still read from the page");
     }
 
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
