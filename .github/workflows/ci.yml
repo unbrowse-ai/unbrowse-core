@@ -188,6 +188,22 @@ jobs:
           test_failed_lightpanda_initialization_disconnects_before_retry
           cross_origin_command_post_is_rejected_without_relaying_to_daemon
           same_origin_command_post_relays_without_wildcard_cors
+      # What an agent's script and an agent's commands can reach in a signed-in page, against a real browser: the
+      # session read as a stand-in, no markup or code sink into the page's own world, the activation guard under a
+      # poisoned page and a race, access keys. These are `#[ignore]`d with the rest of the e2e set, which needs things
+      # a runner doesn't have; they need only Chrome. A refactor once dropped one of these refusals and nothing that ran
+      # here noticed (the `srcdoc` property), so they run here by name. The larger stack is the e2e harness's need.
+      - name: Test what an agent can reach in a signed-in page, in a real browser
+        working-directory: unbrowse-browser/cli
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: >-
+          cargo test --locked -- --ignored --test-threads=1
+          e2e_a_callers_script_reads_the_session_as_a_stand_in
+          e2e_an_access_key_reaches_no_script_address_in_any_frame
+          e2e_the_race_between_the_guard_and_the_click
+          e2e_what_the_agents_world_reaches_beyond_its_setters
+          e2e_no_markup_or_code_sink_reaches_the_pages_world
 
   node:
     permissions:
