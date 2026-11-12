@@ -335,6 +335,11 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
                 // A site that has rested is forgotten as the next is noted: the list holds only sites still resting.
                 let mut resting = REFUSED.locked();
                 resting.retain(|_, at| rest_left(at.elapsed()).is_some());
+                // And never more than a bound of them: past it the list starts over, and a site forgotten is asked
+                // again once sooner than its rest.
+                if resting.len() >= RESTING_SITES_MOST {
+                    resting.clear();
+                }
                 resting.insert(walked.clone(), std::time::Instant::now());
                 drop(resting);
                 format!("the walk failed: {e}; the door is {}", d.said())
@@ -396,6 +401,8 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
 
 /// How long a site is rested after its door refuses a walk.
 const REST_AFTER_REFUSAL: Duration = Duration::from_secs(300);
+/// How many sites rest at once.
+const RESTING_SITES_MOST: usize = 4096;
 
 /// When each site's door last refused a walk of this node's, while it runs.
 static REFUSED: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
@@ -4762,8 +4769,9 @@ fn learn_from_session(
     // sent then (a search page that asks for an empty word before one is typed, then asks again in place), is that
     // same read. Only what was typed may differ: a call that differs in anything else (the operation it names, an
     // action, an id it was not given) is another call on the same address, and is held to the write rules.
-    let typed: Vec<String> = session.actions.iter().filter(|a| within(a.t) && matches!(a.kind.as_str(), "fill" | "type" | "select")).filter_map(|a| a.value.clone()).collect();
-    let on_load = (0..session.trace.exchanges.len()).any(|i| asked_again_with_what_was_typed(&session.trace.exchanges[i], target, &typed) && sent_by_a_page_since_loaded(session, i, until));
+    let typed = typed_words(session, within);
+    let addressed = addressed_values(&session.trace);
+    let on_load = (0..session.trace.exchanges.len()).any(|i| asked_again_with_what_was_typed(&session.trace.exchanges[i], target, &typed, &addressed) && sent_by_a_page_since_loaded(session, i, until));
     let mut route = route_of(&upto, last, goal.unwrap_or_default(), &page, on_load, &session.probes, &[], None)?;
     // What the owner's session gave the page (typed, selected, or chosen by a click): a shared route carries none of it.
     route.given = session.actions.iter().filter(|a| within(a.t) && a.gives_a_value()).filter_map(|a| a.field.clone().or_else(|| a.selector.clone())).collect();
@@ -4787,16 +4795,42 @@ fn same_call_but_its_values(a: &Exchange, b: &Exchange) -> bool {
     a.method == b.method && a.url.host_str() == b.url.host_str() && a.url.path() == b.url.path() && keys(a) == keys(b) && body(a) == body(b)
 }
 
+/// What a session typed as free text (`fill`, `type`), in the steps `within` says count. A choice among the page's
+/// own options (a select, a box, a button) is not here: the page wrote those values, and one of them may name what
+/// to do.
+fn typed_words(session: &unbrowse_learn::session::Session, within: impl Fn(f64) -> bool) -> Vec<String> {
+    session.actions.iter().filter(|a| within(a.t) && !a.secret && matches!(a.kind.as_str(), "fill" | "type")).filter_map(|a| a.value.clone()).filter(|v| !v.trim().is_empty()).collect()
+}
+
+/// Every value the addresses of the session's pages carried (their query values and path pieces): what each page
+/// was asked by its address.
+fn addressed_values(trace: &Trace) -> Vec<String> {
+    trace
+        .exchanges
+        .iter()
+        .filter(|e| e.is_main_document())
+        .flat_map(|e| {
+            let query = e.url.query_pairs().map(|(_, v)| v.into_owned());
+            let path = e.url.path_segments().into_iter().flatten().map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned());
+            query.chain(path).collect::<Vec<_>>()
+        })
+        .filter(|v| !v.trim().is_empty())
+        .collect()
+}
+
 /// Whether `target` is the call `loaded` asked again with what was typed: one call but for its values
-/// (`same_call_but_its_values`), and every value of `target` that differs from `loaded`'s, at the same place, is one
-/// the session typed or selected. A call on the same address that differs in anything else is not the page's own
-/// read asked with another word: an operation, an action or an id nobody typed names another thing to do.
-fn asked_again_with_what_was_typed(loaded: &Exchange, target: &Exchange, typed: &[String]) -> bool {
+/// (`same_call_but_its_values`), where each value of `target` that differs from `loaded`'s, at the same place, is a
+/// word the session typed as free text, put where `loaded` sent nothing or sent what its page's address carried: the
+/// place the page puts what it is asked. A call on the same address that differs anywhere else is not the page's own
+/// read asked with another word. An operation, an action or an id names another thing to do, whether nobody typed
+/// it, it was chosen from the page's options, or it was typed where the page had written its own word.
+fn asked_again_with_what_was_typed(loaded: &Exchange, target: &Exchange, typed: &[String], addressed: &[String]) -> bool {
     if !same_call_but_its_values(loaded, target) {
         return false;
     }
+    let is_in = |values: &[String], v: &str| values.iter().any(|t| t.trim().eq_ignore_ascii_case(v.trim()));
     let (then, now) = (sitegraph::parts(loaded), sitegraph::parts(target));
-    then.len() == now.len() && then.iter().zip(&now).all(|((at_a, a), (at_b, b))| at_a == at_b && (a == b || typed.iter().any(|t| t.trim().eq_ignore_ascii_case(b.trim()))))
+    then.len() == now.len() && then.iter().zip(&now).all(|((at_a, a), (at_b, b))| at_a == at_b && (a == b || (is_in(typed, b) && (a.trim().is_empty() || is_in(addressed, a)))))
 }
 
 /// Whether the call at `index` was sent by a page the browser fetched as anyone visiting would (a GET document,
@@ -7814,8 +7848,8 @@ $(document).ready(function() {
             let session = browsed_session(log).unwrap();
             let index = session.trace.exchanges.iter().rposition(|e| e.method == "POST").expect("the search call");
             let target = &session.trace.exchanges[index];
-            let typed: Vec<String> = session.actions.iter().filter(|a| matches!(a.kind.as_str(), "fill" | "type" | "select")).filter_map(|a| a.value.clone()).collect();
-            let on_load = (0..session.trace.exchanges.len()).any(|i| asked_again_with_what_was_typed(&session.trace.exchanges[i], target, &typed) && sent_by_a_page_since_loaded(&session, i, f64::INFINITY));
+            let (typed, addressed) = (typed_words(&session, |_| true), addressed_values(&session.trace));
+            let on_load = (0..session.trace.exchanges.len()).any(|i| asked_again_with_what_was_typed(&session.trace.exchanges[i], target, &typed, &addressed) && sent_by_a_page_since_loaded(&session, i, f64::INFINITY));
             let root = "https://www.corp.example/en/searchresult?keywords=solar";
             let trace = Trace { exchanges: session.trace.exchanges.clone(), inputs: walk_inputs(root, &[], &session.trace.exchanges) };
             !route_of(&trace, index, "search corp.example for solar", root, on_load, &[], &[], None).unwrap().write
@@ -7834,6 +7868,12 @@ $(document).ready(function() {
         let another: String = in_place.lines().flat_map(|l| if l.contains(r#""action":"fill""#) { vec![loads.clone(), l.to_string()] } else if l.contains("searchTxt") { vec![acts.clone()] } else { vec![l.to_string()] }).collect::<Vec<_>>().join("\n");
         assert!(another.contains("removeItem") && !another.contains("searchTxt"), "{another}");
         assert!(!read(&another), "another operation on the address the page reads from is still a write");
+        // The operation typed as a word, where the page had written its own: still another thing to do. And one chosen
+        // from the page's options is the page's value, not a word of the caller's.
+        let typed_op = another.replace(r#""value":"solar""#, r#""value":"removeItem""#);
+        assert!(typed_op.contains(r#""action":"fill""#) && !read(&typed_op), "an operation typed over the page's own word is still a write");
+        let chosen = asks_first.replace(r#""action":"fill""#, r#""action":"select""#);
+        assert!(!read(&chosen), "a value chosen from the page's options is not a typed word");
         // And of the two, the route is the one that carries the word: the first already sent the address's language.
         let session = browsed_session(&asks_first.replace(r#"{"searchTxt":"","pageNum":1}"#, r#"{"searchTxt":"","site":"en","pageNum":1}"#).replace(sent, r#"{"searchTxt":"solar","site":"en","pageNum":1}"#)).unwrap();
         let trace = Trace { exchanges: session.trace.exchanges.clone(), inputs: vec![unbrowse_learn::Input::new("part0", "en"), unbrowse_learn::Input::new("q", "solar")] };
