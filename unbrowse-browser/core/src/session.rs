@@ -131,6 +131,27 @@ mod tests {
         assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
     }
 
+    /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
+    /// then the frames that scheduled it. Code with no address names no script, and a request the parser made has
+    /// no stack at all.
+    #[test]
+    fn a_request_says_where_in_the_pages_code_it_was_sent() {
+        let event = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"initiator": {"type": "script", "stack": {
+            "callFrames": [
+                {"functionName": "send", "url": "https://cdn.example/http.js", "lineNumber": 0, "columnNumber": 4812},
+                {"functionName": "", "url": "", "lineNumber": 3, "columnNumber": 1},
+                {"functionName": "search", "url": "https://cdn.example/app.js", "lineNumber": 12, "columnNumber": 40},
+            ],
+            "parent": {"description": "await", "callFrames": [{"functionName": "onSubmit", "url": "https://cdn.example/app.js", "lineNumber": 80, "columnNumber": 2}]},
+        }}}});
+        let frames = sent_by(&event);
+        let said: Vec<(&str, u64, u64)> = frames.iter().map(|f| (f["function"].as_str().unwrap(), f["line"].as_u64().unwrap(), f["column"].as_u64().unwrap())).collect();
+        assert_eq!(said, vec![("send", 0, 4812), ("search", 12, 40), ("onSubmit", 80, 2)]);
+        assert_eq!(frames[0]["url"], "https://cdn.example/http.js");
+        let parsed = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"initiator": {"type": "parser", "url": "https://shop.example/"}}});
+        assert!(sent_by(&parsed).is_empty());
+    }
+
     /// Data is data under any type: a stream's one long event, JSON behind a guard and JSON inside a callback are kept
     /// whole like a JSON answer, since each cut short parses as nothing.
     #[test]
@@ -1851,6 +1872,9 @@ async fn walk_tab(
                                 // guessed from the answer's type. The walk's first document is the main frame.
                                 "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
                                 "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
+                                // Where in the page's code the request was made, when its code made it: the place a
+                                // search for what wrote the request's values starts.
+                                "sentBy": sent_by(&v),
                             }));
                         }
                     }
@@ -2390,6 +2414,33 @@ fn answer_line(request_id: &str, resp: &serde_json::Value, body: String) -> serd
 /// The walk as HAR 1.2: the capture's request/response lines paired into
 /// entries. This is the harness-level hand-off — a mint produces a trace that
 /// route learning can build a graph from, with no CLI and no daemon involved.
+/// Who sent a request, as the browser reports it with `Network.requestWillBeSent`: the frames of the stack when the
+/// page's own code made the call, innermost first, then the frames that scheduled it where the browser kept them
+/// (`parent`). Each is a script's address and a zero-based line and column in it. A request the parser made (a tag
+/// in the markup) has none, and a frame of code with no address (an `eval`, the console) names no script to read.
+fn sent_by(event: &serde_json::Value) -> Vec<serde_json::Value> {
+    /// A deep stack is a framework's own layers: the frames nearest the send are the ones that say who sent it.
+    const MOST: usize = 24;
+    let mut frames = Vec::new();
+    let mut stack = event.pointer("/params/initiator/stack");
+    while let Some(s) = stack {
+        for f in s.get("callFrames").and_then(|f| f.as_array()).into_iter().flatten() {
+            let url = f.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+            if url.is_empty() || frames.len() >= MOST {
+                continue;
+            }
+            frames.push(serde_json::json!({
+                "url": url,
+                "line": f.get("lineNumber").and_then(|n| n.as_u64()).unwrap_or_default(),
+                "column": f.get("columnNumber").and_then(|n| n.as_u64()).unwrap_or_default(),
+                "function": f.get("functionName").and_then(|n| n.as_str()).unwrap_or_default(),
+            }));
+        }
+        stack = s.get("parent");
+    }
+    frames
+}
+
 pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
     let lines = read_capture(&capture_path(capture_dir, session));
     let mut pending: std::collections::HashMap<String, serde_json::Value> =
