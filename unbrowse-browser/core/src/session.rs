@@ -1764,9 +1764,16 @@ async fn walk_tab(
             break;
         }
         if opts.browse && nudges < 4 && now >= next_nudge {
-            let _ = client
+            let did = client
                 .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": NUDGE, "returnByValue": true })), Some(&session_id))
-                .await;
+                .await
+                .ok()
+                .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from));
+            // What the walk did to the page, beside what the page then sent: a call made only after a nudge is the
+            // page reading on, and a nudge that did nothing says the page had no more to give.
+            if let Some(log) = log.as_mut() {
+                log.write(serde_json::json!({ "type": "nudge", "t": now_secs(), "did": did.unwrap_or_else(|| "nothing: the page did not answer".into()) }));
+            }
             nudges += 1;
             next_nudge = now + nudge_every;
             deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
