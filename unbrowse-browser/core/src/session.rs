@@ -96,6 +96,50 @@ mod tests {
         assert_eq!(js["body"].as_str().unwrap().chars().count(), BODY_CAP);
     }
 
+    /// A walk whose settle time is up waits on while the page is plainly still asking: a call that sends what its
+    /// address was asked and has no answer yet, an answer still arriving, a script not yet arrived, and a moment after
+    /// each ends. Another call on its way holds it a short while, as before, and nothing open ends it.
+    #[test]
+    fn a_walk_waits_while_the_page_is_still_asking() {
+        let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://air.example/flights/showfarefirst?dcity=bjs&acity=sin&n=2";
+        let asked = asked_of(PAGE);
+        assert!(asked.contains(&"bjs".to_string()) && !asked.contains(&"2".to_string()), "{asked:?}");
+        let (secs, t0) = (std::time::Duration::from_secs, tokio::time::Instant::now());
+        let mut open = Open::default();
+        assert!(!open.holds(secs(0), t0), "nothing open");
+        // An ad's call, on its way: a short while.
+        open.note(&sent("ad", "XHR", "https://ads.example/bid?slot=top"), PAGE, &asked, t0);
+        assert!(open.holds(secs(4), t0) && !open.holds(secs(6), t0));
+        // The page asking for its answer: longer, and through the answer's arriving.
+        let body = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "list", "type": "Fetch", "request": {"url": "https://air.example/api/FlightListSearch", "postData": "{\"dcity\":\"BJS\"}"}}});
+        open.note(&body, PAGE, &asked, t0);
+        assert!(open.holds(secs(12), t0));
+        open.note(&said("Network.responseReceived", "list"), PAGE, &asked, t0);
+        assert!(open.holds(secs(20), t0) && !open.holds(secs(26), t0), "bounded");
+        open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFailed", "ad"), PAGE, &asked, t0);
+        assert!(open.holds(secs(12), t0), "a moment for the page to act on its answer");
+        assert!(!open.holds(secs(14), t0 + secs(2)), "then the page has been answered");
+        // A script still arriving: the page has not asked yet. One that never arrives is not waited for long, and one
+        // the page made itself is not waited for at all.
+        open.note(&sent("app", "Script", "https://cdn.example/app.js"), PAGE, &asked, t0);
+        open.note(&sent("made", "Script", "blob:https://air.example/3857b677"), PAGE, &asked, t0);
+        assert!(open.holds(secs(7), t0 + secs(2)) && !open.holds(secs(9), t0 + secs(2)));
+        // A report of the page carries what it was asked, inside its address: it is not the page asking.
+        let mut report = Open::default();
+        report.note(&sent("err", "Fetch", "https://errors.example/envelope?page=https%3A%2F%2Fair.example%2Fflights%2Fshowfarefirst%3Fdcity%3Dbjs%26acity%3Dsin%26n%3D2"), PAGE, &asked, t0);
+        assert!(!report.holds(secs(6), t0));
+        // A stream that has begun holds whatever it carries; a call that has not begun and carries nothing does not.
+        let mut other = Open::default();
+        other.note(&sent("feed", "Fetch", "https://air.example/api/feed"), PAGE, &asked, t0);
+        assert!(!other.holds(secs(6), t0));
+        other.note(&said("Network.responseReceived", "feed"), PAGE, &asked, t0);
+        assert!(other.holds(secs(6), t0));
+        assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
+    }
+
     /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
     /// then the frames that scheduled it. Code with no address names no script, and a request the parser made has
     /// no stack at all.
@@ -1203,6 +1247,104 @@ fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// How long past its settle time a walk waits for the page's data calls already sent to answer.
 const IN_FLIGHT_GRACE: std::time::Duration = std::time::Duration::from_millis(5_000);
 
+/// How long past its settle time a walk waits for what the page is plainly still doing (`Open::still_asking`).
+const ASKING_GRACE: std::time::Duration = std::time::Duration::from_millis(25_000);
+
+/// How long past its settle time a walk waits for the page's scripts still arriving. Shorter: a script the network
+/// never delivers (a host that does not resolve) says nothing more by being waited for.
+const SCRIPT_GRACE: std::time::Duration = std::time::Duration::from_millis(8_000);
+
+/// How long after one of those ends the page is given to act on it: a script that has arrived runs and sends the
+/// page's calls, and an answer that has arrived may be followed by the next call.
+const ACT_ON_IT: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
+/// ends on its clock alone learns from the page's shell on a slow load: the call that answers was sent and not yet
+/// answered, or its scripts had not all arrived and it was never sent.
+#[derive(Default)]
+struct Open {
+    /// Every data call sent and not yet finished.
+    calls: std::collections::HashSet<String>,
+    /// Of what is open, what says the page is still asking: a data call that sends what the page's address was asked
+    /// (the page asking for its answer), and a data call whose answer has begun and is still arriving (a stream). A
+    /// call that sends the page's whole address is reporting the page, not asking for it.
+    asking: std::collections::HashSet<String>,
+    /// The page's scripts still arriving over the network: it has not run them yet. A script the page made itself
+    /// (`blob:`) arrives from nowhere and is never reported as finished.
+    scripts: std::collections::HashSet<String>,
+    /// When the last of those ended.
+    last_done: Option<tokio::time::Instant>,
+}
+
+impl Open {
+    /// Notes one of the browser's network events. `asked` is what the walked address holds (`asked_of`).
+    fn note(&mut self, v: &serde_json::Value, page: &str, asked: &[String], now: tokio::time::Instant) {
+        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
+            "Network.requestWillBeSent" => match v.pointer("/params/type").and_then(|t| t.as_str()) {
+                Some("XHR" | "Fetch") => {
+                    let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+                    if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
+                        self.asking.insert(id.clone());
+                    }
+                    self.calls.insert(id);
+                }
+                Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
+                    self.scripts.insert(id);
+                }
+                _ => {}
+            },
+            // An answer that has begun: until it ends, it is arriving.
+            "Network.responseReceived" if self.calls.contains(&id) => {
+                self.asking.insert(id);
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                self.calls.remove(&id);
+                if self.asking.remove(&id) | self.scripts.remove(&id) {
+                    self.last_done = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
+    /// ends, up to `ASKING_GRACE`; for any other data call on its way, up to `IN_FLIGHT_GRACE`.
+    fn holds(&self, past: std::time::Duration, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        ((!self.asking.is_empty() || acting) && past < ASKING_GRACE) || (!self.scripts.is_empty() && past < SCRIPT_GRACE) || (!self.calls.is_empty() && past < IN_FLIGHT_GRACE)
+    }
+}
+
+/// What a page's address was asked: each value of its query and each piece of its path, of three characters or more.
+/// Shorter says nothing: any call may send a `2` or an `en`.
+fn asked_of(url: &str) -> Vec<String> {
+    let Ok(u) = url::Url::parse(url) else { return Vec::new() };
+    let pieces = u.path_segments().into_iter().flatten().map(|p| percent_decoded(p));
+    u.query_pairs().map(|(_, v)| v.into_owned()).chain(pieces).map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 3).collect()
+}
+
+fn percent_decoded(text: &str) -> String {
+    url::form_urlencoded::parse(format!("v={}", text.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+/// Whether a request sends the walked page's own address, as it is or encoded: an error report, a beacon, an ad
+/// request. It tells someone about the page; it does not ask for the page's answer.
+fn reports_the_page(sent: &str, page: &str) -> bool {
+    let Some((_, address)) = page.split_once("://") else { return false };
+    let address = address.to_lowercase();
+    let plain = sent.to_lowercase();
+    plain.contains(&address) || percent_decoded(&plain.replace('+', " ")).contains(&percent_decoded(&address))
+}
+
+/// Whether a request, as its address and its body, sends one of the values the page was asked, however it is
+/// written: as it is, or encoded for an address.
+fn carries_what_was_asked(sent: &str, asked: &[String]) -> bool {
+    let plain = sent.to_lowercase();
+    let decoded = percent_decoded(&plain.replace('+', " "));
+    asked.iter().any(|v| plain.contains(v.as_str()) || decoded.contains(v.as_str()))
+}
+
 /// Mint a session: walk one URL in a real browser and hand back everything the
 /// walk issued — cookies and widget tokens — for plain HTTP to carry.
 ///
@@ -1608,13 +1750,15 @@ async fn walk_tab(
     let mut next_try = tokio::time::Instant::now();
     // The page's own data calls still on their way: the walk waits for them past its settle time, up to
     // `IN_FLIGHT_GRACE`, so a page that asks for its data a moment late is learned from its data, not its shell.
-    let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let grace_until = deadline + IN_FLIGHT_GRACE;
+    // And for what the page is plainly still doing, longer (`Open`): the walk ends when the page has been answered.
+    let mut open = Open::default();
+    let page_asked = asked_of(&opts.url);
+    let settle_at = deadline;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            if !in_flight.is_empty() && now < grace_until {
-                deadline = (now + std::time::Duration::from_millis(250)).min(grace_until);
+            if open.holds(now.saturating_duration_since(settle_at), now) && !events.line_closed() {
+                deadline = now + std::time::Duration::from_millis(250);
                 continue;
             }
             break;
@@ -1677,16 +1821,7 @@ async fn walk_tab(
                 }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
-                        match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
-                            "Network.requestWillBeSent" if matches!(v.pointer("/params/type").and_then(|t| t.as_str()), Some("XHR" | "Fetch")) => {
-                                in_flight.insert(id);
-                            }
-                            "Network.loadingFinished" | "Network.loadingFailed" => {
-                                in_flight.remove(&id);
-                            }
-                            _ => {}
-                        }
+                        open.note(&v, &opts.url, &page_asked, now);
                     }
                 }
                 if let Some(c) = cast.as_mut() {
