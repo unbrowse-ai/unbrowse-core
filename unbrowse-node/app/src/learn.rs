@@ -2935,6 +2935,13 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     };
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
     let mut stands_deaf = false;
+    // The page walked for a second word, and the answer the two walks agree on: what a learn with a node is judged
+    // by. One walk ranks calls by what they carry and how they are named; two measure which one answers.
+    let second = match (&callers_path, node) {
+        (Some((in_path, _)), Some(_)) => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
+        _ => None,
+    };
+    let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
     let (route, by) = loop {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
@@ -2971,6 +2978,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
         let (index, by, reasons) = if let Some((i, _)) = &settled {
             (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
+        } else if let Some(i) = agreed.take().filter(|&i| passes(i)) {
+            (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()])
         } else {
             match walk_pick(trace, &view, goal, &query_values, scores, &passes, model) {
                 Some(pick) => pick,
@@ -2990,6 +2999,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 },
             }
         };
+        let picked_the_page = trace.exchanges[index].is_main_document();
         drop(guard);
         if let Some(c) = at(index) {
             eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
@@ -3025,7 +3035,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     // It hears a word nobody searches for. Whether it answers another word someone does is asked of
                     // the site too, with a word the page itself offers; a route that does not gives way to the call
                     // the page makes for that word, when that one answers this page's word as well.
-                    route = trial::with_another_word(walks, route, &view.walk, url, goal, id, who, &in_path);
+                    route = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page);
                 }
                 Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
             },

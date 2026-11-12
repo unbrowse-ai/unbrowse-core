@@ -58,19 +58,16 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
 
 /// What a proposer is asked for a second word: a search a person would plainly make on this site that has nothing to
 /// do with the first, so the page it leads to is the site's ordinary one and not a view made for the first word.
-const SECOND_WORD: &str = "A website was asked for one thing. Propose one other thing a person would plainly ask this same page for, from a different category altogether (not the same kind of product, place or topic), so the site's ordinary answer is seen and not a view special to the first word; the call the page answered the first word with is named, and its name may say what was special. Answer with JSON only: {\"second_word\": \"...\"}. One to three plain words, in the language of the first.";
+const SECOND_WORD: &str = "A page of a website was asked for one value (asked), for the goal given. Propose one other value a person would plainly put in the same place on this same site, and that this site certainly has many results for: for a place, another well-known place; for a product, a common product of an unrelated category; for a topic, another common topic. It must not be a variant, a model or a sibling of the first, so the site's ordinary answer is seen and not a view special to the first. Answer with JSON only: {\"second_word\": \"...\"}. One to three plain words, in the language of the first.";
 
 /// A second word from the proposer the owner configured (`UNBROWSE_PROPOSE_PROGRAM`: a command that reads the ask as
 /// JSON on stdin and answers JSON), when there is one. It is told the goal, the page, what the page was asked and
 /// the words the site itself offers; it is told nothing the session holds. Generation proposes: the word is only
 /// ever used to ask the site, and what the site answers decides.
-fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String], kept: &Route) -> Option<String> {
+fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<String> {
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
     let page = url::Url::parse(url).ok().map(|u| format!("{}{}", u.host_str().unwrap_or_default(), u.path()))?;
-    // What the page answered the first word with, by its call's own name: a proposer that sees a view special to
-    // the first word (`certified-search`, `flights`) can name a word that leaves it.
-    let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered,
-        "the_page_answered_with": { "call": format!("{} {}", kept.method, kept.path.split('?').next().unwrap_or_default()), "said": kept.fields.iter().take(8).collect::<Vec<_>>() } });
+    let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered });
     let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
     let word = word_in(&said)?;
     let fits = (2..=40).contains(&word.chars().count()) && word.chars().any(char::is_alphabetic) && !asked.iter().any(|a| a.eq_ignore_ascii_case(&word));
@@ -167,35 +164,71 @@ fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>
     client.call_with_ledger(inputs).0.ok()
 }
 
+/// The page walked a second time, for another word: the experiment a learn is judged by.
+pub(super) struct Second {
+    pub word: String,
+    pub url: String,
+    pub view: WalkView,
+}
+
+/// Walks the page of `url` for a second word: a proposer's when one is configured, else one the page offers. None
+/// when there is no word to ask or the walk fails: then one walk is all there is.
+pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Option<Second> {
+    let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
+    let offered: Vec<String> = another_word(&walks.0.locked().get(first)?.trace, url, &asked).into_iter().collect();
+    let word = proposed_word(url, goal, &asked, &offered).or_else(|| offered.first().cloned())?;
+    let other = experiment::for_another_word(url, &asked, &word)?;
+    match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
+        Ok(view) => Some(Second { word, url: other, view }),
+        Err(why) => {
+            eprintln!("   [trial] the page was not walked for \"{word}\": {why}");
+            None
+        }
+    }
+}
+
+/// The answer the two walks agree on, as a candidate of the first (`experiment::answer_of_two`), among those that may
+/// answer the goal at all.
+pub(super) fn agreed(walks: &Walks, first: &WalkView, url: &str, goal: &str, second: &Second) -> Option<usize> {
+    let guard = walks.0.locked();
+    let (a, b) = (&guard.get(&first.walk)?.trace, &guard.get(&second.view.walk)?.trace);
+    let (asked, other) = experiment::asked_apart(url, &second.url);
+    let shown = page_shown(&a.exchanges, url, &[]);
+    let candidates: Vec<(usize, bool)> = first.candidates.iter().filter(|c| may_answer(a, c.index, goal, url, &asked, &shown, &first.site)).map(|c| (c.index, c.page)).collect();
+    experiment::answer_of_two(a, &candidates, &asked, b, &other)
+}
+
 /// `route`, just learned from walk `walk` of `url`, held to a second word. Answering it, the route is marked as
 /// having said it back. Not answering it, the page is walked for that word; the call that walk picks is kept in
 /// `route`'s place when the site answers it for this page's word too, and dropped when it does not. With no other
 /// word on the page, or a route that cannot be asked, `route` stands as it was.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Route {
+pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal: &str, who: &str, in_path: &[(String, String)], second: Option<&Second>, is_the_page: bool) -> Route {
     let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
-    let word = {
-        let guard = walks.0.locked();
-        let Some(w) = guard.get(walk) else { return route };
-        // A proposer's word first, when one is configured: it can name a search of another kind, where the page's
-        // own offers stay close to what it was asked. Else a word the page offers.
-        let offered: Vec<String> = another_word(&w.trace, url, &asked).into_iter().collect();
-        match proposed_word(url, goal, &asked, &offered, &route).or_else(|| offered.first().cloned()) {
-            Some(word) => word,
-            None => return route,
-        }
-    };
+    let Some(second) = second else { return route };
+    let word = second.word.clone();
     match says_back(&route, &asked, &word, &mut asks_the_site) {
         None => route,
         Some(true) => {
             eprintln!("   [trial] {} {} answers \"{word}\" too", route.method, route.site);
             route.heard.said_back = Some(word);
             let _ = store::save_route(&route);
-            route
+            // The page answers both words. A data call the page made for the second word is the same answer
+            // without the page around it, when the site answers that call for the first word too: the calls of
+            // both walks are the site's, not only the first walk's.
+            match is_the_page.then(|| from_the_page_for(walks, &route, url, goal, who, second, true)).flatten() {
+                Some(call) => {
+                    if call.id != route.id {
+                        let _ = store::delete_route(&route.id);
+                    }
+                    call
+                }
+                None => route,
+            }
         }
         Some(false) => {
             eprintln!("   [trial] {} {} does not answer \"{word}\": walking the page for it", route.method, route.site);
-            match from_the_page_for(walks, &route, url, goal, id, who, &asked, &word) {
+            match from_the_page_for(walks, &route, url, goal, who, second, false) {
                 Some(other) => {
                     if other.id != route.id {
                         let _ = store::delete_route(&route.id);
@@ -210,10 +243,8 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url
 
 /// The call the page makes for `word`, kept as a route, when the site answers it for the first page's words too
 /// (`asked`): a call found on one walk, verified on the other's value. None, with nothing kept, otherwise.
-#[allow(clippy::too_many_arguments)]
-fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, id: &str, who: &str, asked: &[String], word: &str) -> Option<Route> {
-    let other_url = experiment::for_another_word(url, asked, word)?;
-    let view = walk_as(walks, &other_url, &format!("{id}c"), who, &|_| {}).ok()?;
+fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, who: &str, second: &Second, calls_only: bool) -> Option<Route> {
+    let (other_url, view, word) = (second.url.clone(), &second.view, &second.word);
     let (index, in_path) = {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk)?.trace;
@@ -222,10 +253,16 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, id: &s
         let (_, differs) = experiment::asked_apart(url, &other_url);
         let in_path: Vec<(String, String)> = path_inputs(&other_url, goal, trace).0.into_iter().filter(|(_, value)| differs.contains(value)).collect();
         let query_values = asked_values(&other_url, &in_path);
-        let scores = rule_scores(trace, &view, goal, &query_values, &[]);
+        let scores = rule_scores(trace, view, goal, &query_values, &[]);
         let shown = page_shown(&trace.exchanges, &other_url, &[]);
         let passes = |i: usize| may_answer(trace, i, goal, &other_url, &query_values, &shown, &view.site);
-        (walk_pick(trace, &view, goal, &query_values, scores, &passes, None)?.0, in_path)
+        // `calls_only`: a data call or nothing. The page is what the first route already is.
+        let scores: Vec<_> = scores.into_iter().filter(|(_, i, _, _)| !calls_only || !trace.exchanges[*i].is_main_document()).collect();
+        let index = walk_pick(trace, view, goal, &query_values, scores, &passes, None)?.0;
+        if calls_only && trace.exchanges[index].is_main_document() {
+            return None;
+        }
+        (index, in_path)
     };
     let other = keep_as(walks, &view.walk, index, goal, &in_path, who, true).ok()?;
     // The same call again is no other call: the first route already did not answer this word.
