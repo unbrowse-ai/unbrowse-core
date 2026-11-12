@@ -120,6 +120,9 @@ pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(Str
         return in_path;
     }
     eprintln!("   [trial] {} of the path {} the page's address, not the caller's: the site has no page without {}", address.join(", "), if address.len() == 1 { "is" } else { "are" }, if address.len() == 1 { "it" } else { "them" });
+    // Every later reading of this site's addresses agrees with what it just said: the route builder reads the
+    // page's path again, and would bind the word again.
+    note_address(url, &address);
     renamed(url, in_path, &address)
 }
 
@@ -355,6 +358,19 @@ mod tests {
         assert_eq!(word_in("Here you go:\n```json\n{\"second_word\": \" sofa \"}\n```").as_deref(), Some("sofa"));
         assert_eq!(word_in("I would search for a sofa"), None);
         assert_eq!(word_in(r#"{"second_word": ""}"#), None);
+    }
+
+    /// Once a site has said a word is its address, no reading of its paths takes that word for a value again: the
+    /// page hands `search` on to its own call, and one walk would bind it.
+    #[test]
+    fn a_word_the_site_called_its_address_is_never_bound_again() {
+        let url = "https://market.example/search/desk%20lamp/";
+        let call = seen("POST", "https://market.example/api/find?kind=search&q=desk%20lamp", r#"{"kind":"search","results":[{"title":"desk lamp one"},{"title":"desk lamp two"}]}"#, false);
+        let trace = Trace { exchanges: vec![seen("GET", url, "<html><body>desk lamp</body></html>", true), call], inputs: Vec::new() };
+        let before = path_inputs(url, "search the market", &trace).0;
+        assert!(before.iter().any(|(_, v)| v == "search"), "one walk takes the address word for a value: {before:?}");
+        note_address(url, &["search".to_string()]);
+        assert_eq!(path_inputs(url, "search the market", &trace).0, vec![("search".to_string(), "desk lamp".to_string())]);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
