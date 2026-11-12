@@ -8,7 +8,7 @@ use super::*;
 /// claim is sized to what the node holds (`claim_fits`).
 pub(crate) const WRITE_GAS: u64 = 1_000_000;
 /// The gas deploying the tokens, the pool, seeding it, the domain proofs, the four route-coin contracts and Settlement
-/// (with the DNSSEC verifier, the listings and the failure cap their constructors make) take together, with room: six
+/// (with the DNSSEC verifier and the listings their constructors make) take together, with room: six
 /// contracts, the largest near EIP-170's size, about 4 million each. Re-measure with a devnet deploy (`a_deploy_run_again`).
 pub(super) const DEPLOY_GAS: u64 = 45_000_000;
 

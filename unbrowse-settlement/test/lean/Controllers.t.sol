@@ -4,7 +4,7 @@ pragma solidity 0.8.28;
 import {LeanClaims} from "../utils/LeanClaims.sol";
 
 /// `LeanSettlement.controllerOf`: the one controller the chain can see behind a wallet, the canonical root of the set
-/// its agent keys join, which FailureCap, Settlement's counting rule and the coin contracts count parties by.
+/// its agent keys join, which Settlement's counting rule and the coin contracts count parties by.
 contract ControllersTest is LeanClaims {
     uint256 internal constant FEE = 1e6; // one USDC, Arc's 6 decimals
     uint256 internal constant PRICE = 10 * FEE;
@@ -60,24 +60,5 @@ contract ControllersTest is LeanClaims {
         for (uint256 i; i < 5; ++i) {
             assertEq(s.controllerOf(ws[i]), s.controllerOf(ws[0]), "one set, one root");
         }
-    }
-
-    /// FailureCap counts only paid use the chain can't link to the payer, by the canonical controller: a payer's line to
-    /// the entry of a wallet at the far end of a key chain is its own use, and counts nothing.
-    function test_failure_cap_links_transitive_agent_controllers() public {
-        _wallets(3);
-        _keyOf(ws[1], ws[2]); // ws[2] a key of ws[1]
-        _keyOf(ws[0], ws[1]); // ws[1] a key of ws[0]
-        bytes32 far = s.listings().entryIdOf("wit2"); // ws[2]'s own entry
-        uint64 e = s.epoch();
-        _authorize(ws[0], vm.addr(0xFA11), 100e6);
-        _pay(ws[0], 0xFA11, far);
-        vm.roll(vm.getBlockNumber() + 2 * EPOCH);
-        (uint256 lines,,) = s.failures().countsOf(ws[0], e + 2);
-        assertEq(
-            lines,
-            1,
-            "only the line to the builder's entry (`_keyOf`) counts: one to its own set's entry is no paid use"
-        );
     }
 }

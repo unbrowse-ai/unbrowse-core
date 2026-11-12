@@ -495,7 +495,6 @@ async fn a_live_network_is_judged_by_the_code_on_it() {
     let every = [
         ("LeanSettlement", d.settlement),
         ("Listings", s.listings().call().await.unwrap()),
-        ("FailureCap", s.failures().call().await.unwrap()),
         ("Domains", d.domains),
         ("FixedDNSSEC", d.dnssec),
         ("UnbPool", d.pool),
@@ -1235,12 +1234,13 @@ fn a_line_is_never_signed_past_the_payers_deposit() {
         lapsed: false,
         unwitnessed: false,
     };
-    store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(0.0, false, false), line(50.0, true, true)]).unwrap();
+    store::write_json(&folder.join("0-9.json"), &unbrowse_files::RECEIPTS, &vec![line(4.0, true, false), line(2.0, false, false), line(50.0, true, true)]).unwrap();
     store::write_json(&folder.join("1-10.json"), &unbrowse_files::RECEIPTS, &vec![line(3.0, true, false)]).unwrap();
     store::write_json(&folder.join("1-8.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // its window has closed
     store::write_json(&folder.join("1-20764.json"), &unbrowse_files::RECEIPTS, &vec![line(100.0, true, false)]).unwrap(); // another deployment's epochs: R1.28
     let none = std::collections::BTreeMap::new();
     let all = |_: u32, _: u64| true;
+    // The failed line of 2.0 is never charged, so it draws nothing.
     assert_eq!(unclaimed(&folder, 10, all), Ok(7.0));
     assert_eq!(unclaimed(&folder, 10, |a, _| a == 1), Ok(3.0), "one payer's streams");
     assert!(covered_by(&folder, 10, 3.0, 10.0, &none, all).is_ok());
@@ -1323,14 +1323,16 @@ fn no_passed_line_past_the_cap() {
     let mut indexes: Vec<u64> = lines.iter().map(|r| r.index).collect();
     indexes.sort();
     assert_eq!(indexes, [0, 1, 2], "indexes stay dense and unique");
-    // A failed use writes its line at its fee: past the free-failure cap it is charged (R4.22), so it keeps its room.
+    // A failed use writes its line at its fee, and holds no room once written: it is never charged.
     let failed = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).unwrap().network_line(test_entry("route-a"), None, false).unwrap();
     assert!(!failed.passed && (failed.amount - 0.1).abs() < 1e-9);
-    assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "1.0 signed, a failure included: nothing more fits");
+    let last = reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).expect("0.9 passed, so 0.1 more fits beside the failure");
+    assert!(reserve(agent, epoch, 0.1, 0.0, 1.0, 100.0).is_err(), "the last place is taken: nothing more fits");
+    drop(last);
 }
 
-/// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too, so
-/// a failure past the free-failure cap can be charged (R4.22).
+/// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too. The
+/// contract charges only the passed ones against it.
 #[test]
 fn a_voucher_counts_its_lines_and_covers_its_failures() {
     let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![], bounty: U256::ZERO };
@@ -1373,19 +1375,6 @@ fn the_voucher_digest_is_the_contracts() {
     let mut fewer = v.clone();
     fewer.passedLines = 3;
     assert_ne!(voucher_digest(&d, &fewer), voucher_digest(&d, &v), "the counts are signed");
-}
-
-/// A claim sends every passed line and only as many failed ones as the chain says are past the payer's cap,
-/// oldest first; the rest are free and never sent.
-#[test]
-fn a_claim_sends_only_the_failures_past_the_cap() {
-    let r = |index: u64, passed: bool| Receipt { index, ..line(0.1, passed, false) };
-    let all = [r(0, true), r(1, false), r(2, true), r(3, false), r(4, false)];
-    let picked = |n: usize| chargeable(&all, n).iter().map(|r| r.index).collect::<Vec<_>>();
-    assert_eq!(picked(0), [0, 2], "within the cap no failure goes");
-    assert_eq!(picked(1), [0, 1, 2]);
-    assert_eq!(picked(2), [0, 1, 2, 3]);
-    assert_eq!(picked(9), [0, 1, 2, 3, 4]);
 }
 
 /// Every entry is a body's (`Listings.entryIdOf`), never a route's: two routes listing one body are one entry, and
@@ -1694,7 +1683,7 @@ async fn pays_and_claims(decimals: u8) {
 
     let w = wallet(&chain, &keys).await.unwrap();
     println!("after claim: deposit {} earned entries {} to claim {} lines {}", w.deposit, w.earned.entries, w.to_claim, w.earned.lines);
-    // Two passed lines of 0.5: 1.0 left the deposit. The failed line is free within its payer's cap (R4.20). Of each
+    // Two passed lines of 0.5: 1.0 left the deposit. The failed line is never charged or sent. Of each
     // claimed line 65% is the route's (`coin.split`): route-a has no coin, so the fetch owes it to the entry's credited
     // contributor, this node, to take whole (no vesting); 30% went to the site escrow and 5% to the burn buffer. The USDC
     // balance is just faucet − deposit.
@@ -1919,14 +1908,14 @@ async fn a_deposit_goes_in_after_the_devnet_clock_moves_on() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The node claims a failed line only past its payer's free-failure cap, read from the chain's `FailureCap`
-/// (R4.20 to R4.22): a fresh payer fails free 5 times, and the 6th is charged as a passed line. The free ones are
-/// never sent and stay unclaimed. `cargo test -p unbrowse-node-app only_failures_past_the_cap -- --ignored`
+/// The node never claims a failed line (`decide.failed-fetch-always-free`): it pays nobody and takes nothing from the
+/// deposit or the key's cap, however many of the payer's lines fail. Only the passed lines are sent, and the failed
+/// ones stay unclaimed. `cargo test -p unbrowse-node-app a_failed_line_is_never_claimed -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
-async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
+async fn a_failed_line_is_never_claimed_on_a_local_chain() {
     let _one = crate::testchain::one_at_a_time().await;
-    let (home, _env, chain, keys) = payer_on_a_devnet("free-failures", 0.01, 1).await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("failed-lines", 0.01, 1).await;
     let d = chain.deployed().unwrap();
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
@@ -1935,22 +1924,19 @@ async fn only_failures_past_the_cap_are_claimed_on_a_local_chain() {
     let epoch = current_epoch(&chain).await.unwrap();
     let claimed_on_chain = || async { d.usdc_f(s.claimedOf(me, a, epoch).call().await.unwrap()) };
     let settled = || receipts(0, epoch).unwrap().iter().filter(|r| r.claimed).map(|r| r.index).collect::<Vec<_>>();
+    let before = s.account(me).call().await.unwrap().balance;
     for passed in [true, false, false, false, false, false, false, true] {
         add_receipt(0, epoch, "route-a", 0.01, passed, 0.0, 100.0, 1_000.0).unwrap();
     }
-    // 8 lines, 6 failed: max(8, 20) · 25% = 5 are free, so one failed line is charged, the oldest.
     claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
-    assert!((claimed_on_chain().await - 0.03).abs() < 1e-9, "two passed lines and one failed past the cap");
-    assert_eq!(settled(), [0, 1, 7]);
-    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the free failures are never sent");
-    // A 7th failure is past the cap too.
+    assert!((claimed_on_chain().await - 0.02).abs() < 1e-9, "the two passed lines, and no failed one");
+    assert_eq!(settled(), [0, 7]);
+    assert_eq!(before - s.account(me).call().await.unwrap().balance, d.fee_units(0.01) * U256::from(2u64), "only the passed lines left the deposit");
+    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none(), "the failed lines are never sent");
+    // A stream of failures alone sends nothing.
     add_receipt(0, epoch, "route-a", 0.01, false, 0.0, 100.0, 1_000.0).unwrap();
-    claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
-    assert!((claimed_on_chain().await - 0.04).abs() < 1e-9);
-    assert_eq!(settled(), [0, 1, 2, 7]);
-    let cap = s.failures().call().await.unwrap();
-    let left = FailureCap::new(cap, &p).chargeableFailures(me, a, epoch, 9, 2).call().await.unwrap();
-    assert!(left.is_zero(), "nothing more to charge");
+    assert!(claim(&chain, &keys, 0, epoch, ClaimWhen::Now).await.unwrap().is_none());
+    assert!((claimed_on_chain().await - 0.02).abs() < 1e-9);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -1985,34 +1971,30 @@ async fn a_server_of(chain: &Chain, route: &str) -> (unbrowse_core::MemoryStore,
     (server, addr)
 }
 
-/// Whether a failed line may be charged is the chain's answer about that line's own voucher (`chargeableFailures`), so
-/// a stream whose failures are all free says nothing of another's: the failed line past the cap goes, whichever line
-/// the pass read first. `cargo test -p unbrowse-node-app a_free_failure_of_one_stream -- --ignored`
+/// A server never claims a failed line it holds (`decide.failed-fetch-always-free`): it keeps it only for the counts
+/// its stream signs, and sends only the passed ones. `cargo test -p unbrowse-node-app a_server_never_claims_a_failed_line -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
-async fn a_free_failure_of_one_stream_leaves_anothers_charge_standing() {
+async fn a_server_never_claims_a_failed_line() {
     let _one = crate::testchain::one_at_a_time().await;
-    let (home, _env, chain, keys) = payer_on_a_devnet("charge-per-stream", 0.25, 2).await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("server-failed-line", 0.25, 2).await;
     let (server, s_addr) = a_server_of(&chain, "route-r").await;
     let d = chain.deployed().unwrap();
     let epoch = current_epoch(&chain).await.unwrap();
     let entry = test_entry("route-r");
-    // Agent 0's one failure is free. Agent 1's stream carries 10 failures in 30 lines: 7 are free, so 3 are charged.
-    let free = add_network_receipt(0, epoch, entry, Some(s_addr), 0.25, false, 0.0, 100.0, 20_000.0).unwrap();
-    let mut failed = None;
-    for i in 0..30 {
-        let line = add_network_receipt(1, epoch, entry, Some(s_addr), 0.25, i >= 10, f64::from(i) * 0.25, 100.0, 20_000.0).unwrap();
-        failed.get_or_insert(line);
-    }
-    let failed = failed.unwrap();
+    let failed = add_network_receipt(0, epoch, entry, Some(s_addr), 0.25, false, 0.0, 100.0, 20_000.0).unwrap();
+    let passed = add_network_receipt(1, epoch, entry, Some(s_addr), 0.25, true, 0.0, 100.0, 20_000.0).unwrap();
     let (run0, run1) = (running_voucher(&chain, &keys, 0, epoch).await.unwrap().unwrap(), running_voucher(&chain, &keys, 1, epoch).await.unwrap().unwrap());
-    owe(PaidLine::of(&run0, free.index as usize).unwrap(), || true).unwrap();
-    owe(PaidLine::of(&run1, failed.index as usize).unwrap(), || true).unwrap();
-    claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the charged failure goes");
+    owe(PaidLine::of(&run0, failed.index as usize).unwrap(), || true).unwrap();
+    assert!(claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().is_none(), "a failed line alone sends nothing");
+    owe(PaidLine::of(&run1, passed.index as usize).unwrap(), || true).unwrap();
+    claim_owed(&chain, &server, ClaimWhen::Now).await.unwrap().expect("the passed line goes");
     let p = ProviderBuilder::new().connect_http(url());
-    let a1 = agent_signer(&keys, 1).unwrap().address();
-    let paid = d.usdc_f(LeanSettlement::new(d.settlement, &p).claimedOf(owner_address(&keys).unwrap(), a1, epoch).call().await.unwrap());
-    assert!((paid - 0.25).abs() < 1e-9, "the failed line past the cap was paid: {paid}");
+    let s = LeanSettlement::new(d.settlement, &p);
+    let me = owner_address(&keys).unwrap();
+    let (a0, a1) = (agent_signer(&keys, 0).unwrap().address(), agent_signer(&keys, 1).unwrap().address());
+    assert!(s.claimedOf(me, a0, epoch).call().await.unwrap().is_zero(), "the failed line was never charged");
+    assert!((d.usdc_f(s.claimedOf(me, a1, epoch).call().await.unwrap()) - 0.25).abs() < 1e-9, "the passed line was paid");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -185,7 +185,7 @@ abstract contract StackBase is Test {
         vm.stopPrank();
     }
 
-    /// @dev A failed line within the free-failure cap: it pays nobody, and only marks the payer's own latest call.
+    /// @dev A failed line: it pays nobody, and only marks the payer's own latest call.
     function _fail(bytes32 entryId, address payer, address server) internal {
         uint64 ep = settlement.epoch(); // read first: an argument's call would spend the prank
         vm.prank(address(settlement));

@@ -16,7 +16,7 @@ import {TestZone} from "./fixtures/TestZone.sol";
 
 /// @notice Claims through the real coin contracts, end to end, at the spec's numbers: the 65 / 30 / 5 split, the route
 ///         share paying earlier stake and buying the coin for the payer, the fallback to the credited contributor, the
-///         calls summed per entry and payer, failed lines within and past the free-failure cap, and the claim's gas.
+///         calls summed per entry and payer, failed lines, which are always free, and the claim's gas.
 contract ClaimsTest is LeanClaims {
     address internal payer = makeAddr("payer");
     address internal payer2 = makeAddr("payer2");
@@ -166,9 +166,9 @@ contract ClaimsTest is LeanClaims {
 
     // ─────────────────────────────────────────────────────────────── failed lines
 
-    /// @notice A failed line within the free-failure cap pays nobody: no deposit, no site, no burn, no route share, no
+    /// @notice A failed line pays nobody: no deposit, no site, no burn, no route share, no
     ///         bounty count; it clears its payer's latest-passed flag.
-    function test_a_failed_line_within_the_cap_pays_nobody_and_clears_the_flag() public {
+    function test_a_failed_line_pays_nobody_and_clears_the_flag() public {
         _claimLines(payer, _one(_line(0, entryA, PRICE, true, server)));
         (bool passed,) = coinStakes.latestPassed(entryA, payer);
         assertTrue(passed);
@@ -185,18 +185,19 @@ contract ClaimsTest is LeanClaims {
         assertFalse(passed, "the failed line is noted");
     }
 
-    /// @notice Past the cap (five failures for a payer with no paid lines, `ρ·N`), a failed line pays like a passed one:
-    ///         site, burn and route share. It counts for no bounty and checks nobody.
-    function test_a_failed_line_past_the_cap_pays_like_a_passed_one_and_counts_for_nothing() public {
+    /// @notice A failed line is free however many fail (`decide.failed-fetch-always-free`): six of six failed lines
+    ///         pay nobody, count for no bounty and check nobody.
+    function test_every_failed_line_is_free_and_counts_for_nothing() public {
         LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](6);
         for (uint256 i; i < 6; ++i) {
             ls[i] = _line(i, entryA, PRICE, false, server);
         }
         _claimLines(payer, ls);
         (uint256 bal,,) = s.account(payer);
-        assertEq(bal, 1_000e6 - PRICE, "exactly one of six failures is charged");
-        assertEq(coinFetch.owedOf(lister), PRICE * 65 / 100, "its route share is paid");
-        assertEq(_escrowOf(entryA), PRICE * 30 / 100, "and its site share");
+        assertEq(bal, 1_000e6, "none of six failures is charged");
+        assertEq(coinFetch.owedOf(lister), 0, "no route share");
+        assertEq(_escrowOf(entryA), 0, "no site share");
+        assertEq(s.burnBuffer(), 0, "no burn");
         assertEq(coinBounties.lastCounted(entryA, payer), 0, "no bounty counts it");
         assertFalse(coinStakes.checked(entryA, payer), "it checks nobody");
         (bool passed,) = coinStakes.latestPassed(entryA, payer);
@@ -270,10 +271,9 @@ contract ClaimsTest is LeanClaims {
     }
 
     function _coolAll() internal {
-        address[12] memory all = [
+        address[11] memory all = [
             address(s),
             address(s.listings()),
-            address(s.failures()),
             address(dm),
             address(coins),
             address(coinStakes),
@@ -464,7 +464,7 @@ contract ClaimsModelTest is LeanStack {
         assertGe(held2, 68 + 152, "paid2 152");
         assertLe(held2 - (68 + 152), 5, "and under a unit of dust per holder per payout");
 
-        // The route breaks; A3's failed line, within its cap, pays nobody and costs A3 nothing.
+        // The route breaks; A3's failed line pays nobody and costs A3 nothing.
         _tickMinutes(EPOCH_MIN);
         uint256 before = usdc.balanceOf(address(coinStakes));
         (uint256 bal,,) = s.account(A3);

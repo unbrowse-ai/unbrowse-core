@@ -145,16 +145,6 @@ sol! {
         function anchors() external view returns (bytes);
     }
 }
-sol! {
-    /// What the node reads of Settlement's free-failure cap (`FailureCap`, made by Settlement's own constructor,
-    /// at `failures()`): how many of a payer's failed lines a claim may charge now, and whether a payer's
-    /// next failure would be free (R4.21).
-    #[sol(rpc)]
-    interface FailureCap {
-        function chargeableFailures(address payer, address agent, uint64 epoch, uint64 lines, uint64 passedLines) external view returns (uint256);
-        function failFree(address payer, uint64 epoch) external view returns (bool);
-    }
-}
 
 /// The devnet's port; `UNBROWSE_DEVNET_PORT` moves it (tests run their own chain beside the app's).
 fn port() -> u16 {

@@ -128,8 +128,8 @@ claim_one "claim: a line that checks the lister (it served its own listing)" 4 $
 warp_days 1
 claim_one "claim: a line that pays earlier checked stake and buys" 0 $(entry r1) $CENT "[$SERVER]" $CENT
 claim_one "claim: a line on the other body (owed, no coin)" 1 $(entry r2) $CENT "[$SERVER]" $((2 * CENT))
-FAILED=6
-claim_one "claim: a failed line past the free-failure cap (R4.22)" 8 $(entry r1) $CENT "[]" $((9 * CENT)) false
+FAILED=1
+claim_one "claim: a failed line (free; it is only noted)" 8 $(entry r1) $CENT "[]" $((9 * CENT)) false
 FAILED=0
 send "delistEntry" $K1 $SET "delistEntry(bytes32)" $(entry r2)
 send "relistEntry" $K1 $SET "relistEntry(bytes32)" $(entry r2)

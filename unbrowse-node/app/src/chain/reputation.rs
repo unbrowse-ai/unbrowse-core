@@ -19,7 +19,8 @@ pub(super) struct UseRecord {
     relisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
     fees: std::collections::HashMap<Address, U256>,
     uses: Vec<crate::rank::reputation::Use>,
-    /// Failed lines claimed past their payer's free-failure cap: paid as passed ones, but no pass of the entry.
+    /// Claimed lines whose event marks them failed: no pass of the entry. Settlement emits `Claimed` only for passed
+    /// lines, as a failed line pays nobody, so on it this stays empty.
     failures: Vec<crate::rank::reputation::Failure>,
     keys: std::collections::BTreeSet<(Address, Address)>,
     sent: std::collections::BTreeSet<(Address, Address)>,
@@ -51,8 +52,8 @@ fn record_domain_event(r: &mut UseRecord, log: &alloy::primitives::Log) {
     }
 }
 
-/// One claimed line into the record: a use that passed, or, for a failed line claimed past its payer's free-failure
-/// cap (paid like a passed one, R4.22, and marked failed by its event), a failure of the entry, never a pass (R5.2).
+/// One claimed line into the record: a use that passed, or, for a line its event marks failed, a failure of the entry,
+/// never a pass (R5.2).
 fn record_claim(r: &mut UseRecord, ev: &LeanSettlement::Claimed, amount: f64, epoch: u64) {
     if ev.passed {
         r.uses.push(crate::rank::reputation::Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount, epoch });

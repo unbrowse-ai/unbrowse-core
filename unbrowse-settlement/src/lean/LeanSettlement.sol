@@ -11,7 +11,6 @@ import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/Reentrancy
 import {IUnbPool} from "./IUnbPool.sol";
 import {Domains} from "./Domains.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
-import {FailureCap} from "./FailureCap.sol";
 import {ICoinFetch, ICoinStakes, ICoinBounties} from "../coins/ICoins.sol";
 
 /// @dev The EIP-3009 pull USDC has on Arc (FiatTokenV2_2), in its `bytes` form: an account with code (a smart
@@ -66,9 +65,10 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
 
     /// @notice A running voucher, signed by the agent key (R3.13). `cumulative` only grows within an epoch and
     ///         `receiptsRoot` covers every receipt line so far, so the latest voucher proves every line before it.
-    ///         `cumulative` totals every line's amount, failed lines included, since a failed line past the free-failure
-    ///         cap is charged like a passed one (R4.22). `lines` counts every line so far and `passedLines` the passed
-    ///         ones: the failed lines they say count toward the cap, as do the failed lines claimed (R4.21).
+    ///         `cumulative` is the most the claimed lines' amounts may add up to. `lines` counts every line so far and
+    ///         `passedLines` the passed ones: the payer's own word on how many failed. The contract reads neither count:
+    ///         a failed line is free whatever they say (`decide.failed-fetch-always-free`); a server may judge a payer
+    ///         by them.
     struct Voucher {
         address payer;
         address agent;
@@ -223,10 +223,6 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice Where listings shown at first claim are checked and credited (R2.14 to R2.18). Made by this contract's
     ///         constructor; the only caller of `creditEntry`.
     Listings public immutable listings;
-    /// @notice The free-failure cap claims are judged by (R4.20 to R4.25): made by this contract's constructor, which
-    ///         alone writes to it, in claims. Its `failFree` and `chargeableFailures` say whether a payer's failed line
-    ///         is free.
-    FailureCap public immutable failures;
     /// @notice Where each line's route share goes (`coin.fetch-pays`, `coin.fetch-buys`, `coin.split`).
     ICoinFetch public immutable fetch;
     /// @notice Where each line is noted for checks and the latest-passed flag (`coin.check`, `rank.counted-stake`).
@@ -297,8 +293,8 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice `entryId` came back into the live set (`relistEntry`): the event that undoes an `EntryDelisted` for
     ///         readers of the record, who otherwise read the entry as ended for good.
     event EntryRelisted(bytes32 indexed entryId, address indexed contributor);
-    /// @notice A receipt line was claimed: `passed` says whether the use passed or is a failed line past the payer's
-    ///         free-failure cap, which pays as a passed one but is no pass of the entry (R4.22, R5.2).
+    /// @notice A passed receipt line was claimed and paid. A failed line pays nobody and emits nothing here: it is
+    ///         only noted (`ICoinStakes.noteLine`).
     event Claimed(
         address indexed payer,
         address indexed agent,
@@ -395,7 +391,6 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         uint256 fg = fetch_.FETCH_GAS();
         _routeGas = fg + fg / 16 + ROUTE_OVERHEAD;
         listings = new Listings(this, identity_);
-        failures = new FailureCap(address(this));
     }
 
     // ─────────────────────────────────────────────────────────────── the pool (R9.27)
@@ -839,18 +834,16 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
         // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, counts
-        // for no bounty and is none of the payer's paid lines (R4.20, R4.33). The fee is read now, at the claim: a line
+        // for no bounty (R4.33). The fee is read now, at the claim: a line
         // signed before a raise doesn't count (docs/MONEY.md §7, a known gap; raise fees with notice).
         // A line its contributor's own party paid (`controllerOf`) moves money between one party's pockets: it is paid,
         // but counts for nothing either: no check, no flag, no bounty use, no credit window (R6.38).
         bool counts = line.passed && amount != 0 && amount >= feeOf[contributor]
             && controllerOf(v.payer) != controllerOf(contributor);
-        // Counts the line, and lets a failed one be paid only past its payer's cap (R4.20, R4.22). Within it the line is
-        // recorded as shown and pays nobody, so a free failure takes nothing from the deposit or the key's cap; it is
-        // still noted (a failed line clears its payer's latest-passed flag).
-        if (!failures.count(
-                v.payer, v.agent, v.epoch, v.lines, v.passedLines, line.passed, counts, contributor, amount
-            )) return;
+        // A failed line is free, whatever share of its payer's lines fail (`decide.failed-fetch-always-free`): it pays
+        // nobody and takes nothing from the deposit or the key's cap. It is still noted (a failed line clears its
+        // payer's latest-passed flag).
+        if (!line.passed) return;
 
         uint256 claimed = _claimed[v.payer][v.agent][v.epoch] + amount;
         if (claimed > v.cumulative) revert OverCumulative();

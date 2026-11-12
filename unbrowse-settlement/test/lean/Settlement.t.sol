@@ -20,7 +20,6 @@ import {Digest} from "@ensdomains/dnssec-oracle/digests/Digest.sol";
 import {DNSSEC} from "@ensdomains/dnssec-oracle/DNSSEC.sol";
 import {TestZone} from "./fixtures/TestZone.sol";
 import {IIdentityRegistry, Listings} from "../../src/lean/Listings.sol";
-import {FailureCap} from "../../src/lean/FailureCap.sol";
 import {RealDnssec} from "./fixtures/RealDnssec.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinStakes} from "../../src/coins/CoinStakes.sol";
@@ -463,25 +462,16 @@ contract LeanSettlementTest is LeanStack {
         return _streamOn(ENTRY_A, pk, epoch_, n, failedFrom, usd(10 ether));
     }
 
-    /// How many of its payer's failed lines a claim under `v` may charge, as the node reads it.
-    function _chargeable(LeanSettlement.Voucher memory v) internal view returns (uint256) {
-        return s.failures().chargeableFailures(v.payer, v.agent, v.epoch, v.lines, v.passedLines);
-    }
-
-    function _failCounts(uint64 e) internal view returns (uint256 lines, uint256 failed, uint256 charged) {
-        return s.failures().countsOf(payer, e);
-    }
-
-    /// Claims line `i` of `x`, a failed line within its payer's cap, and checks it paid nobody: the deposit and the key's
-    /// cap are untouched, and the line is spent, shown to the cap.
+    /// Claims line `i` of `x`, a failed line, and checks it paid nobody: the deposit and the key's cap are untouched, and
+    /// the line is spent.
     function _expectFree(Signed memory x, uint256 i) internal {
         (uint256 bal,,) = s.account(x.v.payer);
         uint256 claimed = s.claimedOf(x.v.payer, x.v.agent, x.v.epoch);
         _claim(x, i);
         (uint256 after_,,) = s.account(x.v.payer);
-        assertEq(after_, bal, "a free failure takes nothing from the deposit");
+        assertEq(after_, bal, "a failed line takes nothing from the deposit");
         assertEq(s.claimedOf(x.v.payer, x.v.agent, x.v.epoch), claimed, "nor from the key's cap");
-        assertTrue(s.spentLine(keccak256(abi.encode(x.v.payer, x.v.agent, x.v.epoch, x.leaves[i]))), "it is shown");
+        assertTrue(s.spentLine(keccak256(abi.encode(x.v.payer, x.v.agent, x.v.epoch, x.leaves[i]))), "it is spent");
     }
 
     /// Claims lines `from` to `to` of `x` in one batch.
@@ -498,355 +488,89 @@ contract LeanSettlementTest is LeanStack {
         s.claimBatch(vs, sigs, ls, ps);
     }
 
-    /// `n` passed lines of one USDC, the contributor's fee, signed by the second key for `epoch_` and claimed: paid
-    /// lines, which count toward the payer's free failures once their epoch's claims have closed.
-    function _paidLines(uint64 epoch_, uint256 n) internal {
-        Signed memory x = _streamOn(ENTRY_A, otherPk, epoch_, n, n, usd(1 ether));
-        _claimRange(x, 0, n);
+    /// What the claims have paid out so far: the route's, the site's and the burn's shares.
+    function _paidOut() internal view returns (uint256) {
+        return earned(contributor) + s.escrow(keccak256(bytes(DOMAIN))) + _burnedUsdc();
     }
 
-    function test_freeFailure_constantsAreTheSpecs() public view {
-        FailureCap f = s.failures();
-        assertEq(f.FAIL_RATE_BPS(), 2500); // ρ = refund.max_fail_rate
-        assertEq(f.FAIL_MIN_LINES(), 20); // N = refund.min_lines
-        assertEq(f.FAIL_WINDOW(), 30); // refund.window
-        assertEq(f.FAIL_OPEN(), s.CLAIM_WINDOW() + 1, "the epochs whose passed lines may still be claimed");
-        assertEq(f.settlement(), address(s));
-    }
-
-    /// Only Settlement counts lines, in a claim it has checked: no one else can raise a payer's counts or charge it.
-    function test_freeFailure_onlySettlementCounts() public {
-        FailureCap f = s.failures();
-        vm.expectRevert(FailureCap.NotSettlement.selector);
-        f.count(payer, agent, e0, 1_000, 1_000, true, true, contributor, 1);
-        vm.prank(payer);
-        vm.expectRevert(FailureCap.NotSettlement.selector);
-        f.count(payer, agent, e0, 100, 0, false, false, contributor, 1);
-    }
-
-    /// Within the cap a failed line pays nobody and costs its payer nothing: 20 lines, 5 failed, 5·10000 <= 2500·20.
-    /// It is recorded, so it can't be claimed again.
-    function test_freeFailure_withinTheCapPaysNobody() public {
-        Signed memory x = _stream(agentPk, e0, 20, 15);
-        assertEq(_chargeable(x.v), 0);
-        _claim(x, 0);
-        for (uint256 i = 15; i < 20; ++i) {
+    /// A failed line is free whatever share of its payer's lines fail (`decide.failed-fetch-always-free`): a payer
+    /// whose every line failed, forty of them, pays for none. Each is recorded, so it can't be claimed again.
+    function test_failedLine_isFreeWhenEveryLineFails() public {
+        Signed memory x = _stream(agentPk, e0, 40, 0);
+        for (uint256 i; i < 40; ++i) {
             _expectFree(x, i);
         }
         (uint256 bal,,) = s.account(payer);
-        assertEq(bal, usd(990 ether), "only the passed line was paid");
-        assertEq(s.claimedOf(payer, agent, e0), usd(10 ether));
-        (, uint256 failed, uint256 charged) = _failCounts(e0);
-        assertEq(failed, 5);
-        assertEq(charged, 0);
-        assertFalse(s.failures().failFree(payer, e0), "a sixth failure would be past the cap");
-        bytes32[] memory p = Merkle.proof(x.leaves, 19);
+        assertEq(bal, usd(1000 ether), "the deposit is whole");
+        assertEq(s.claimedOf(payer, agent, e0), 0, "the key's cap is untouched");
+        assertEq(_paidOut(), 0, "nobody was paid");
+        bytes32[] memory p = Merkle.proof(x.leaves, 39);
         vm.expectRevert(LeanSettlement.LineSpent.selector);
-        _claimLine(x.v, x.sig, x.lines[19], p);
+        _claimLine(x.v, x.sig, x.lines[39], p);
     }
 
-    /// Past the cap a failed line pays as a passed one, under the full split (R4.22); only the failures past ρ·max(n, N)
-    /// are charged, whichever is claimed first: 20 lines, 6 failed, one charged.
-    function test_freeFailure_pastTheCapPaysAsAPassedLine() public {
-        Signed memory x = _stream(agentPk, e0, 20, 14);
-        assertEq(_chargeable(x.v), 1);
-        vm.expectEmit(true, true, true, true, address(s));
-        // It pays as a passed line, and the event says it failed, so no reader counts it as a pass of the entry.
-        emit LeanSettlement.Claimed(payer, agent, ENTRY_A, usd(10 ether), 17, false);
-        _claim(x, 17);
-        assertEq(earned(contributor), usd(6.5 ether)); // 65%, the route's share
-        assertEq(s.escrow(keccak256(bytes(DOMAIN))), usd(3 ether)); // 30%
-        assertEq(earned(holder1) + earned(holder2), 0, "the servers it names take no share");
-        assertEq(_burnedUsdc(), usd(0.5 ether)); // 5% waits to be bought and burned
+    /// Passed lines beside failed ones pay as they always do, and the failed ones stay free: 20 lines, 14 failed.
+    function test_failedLine_isFreeBesidePaidLines() public {
+        Signed memory x = _stream(agentPk, e0, 20, 6);
+        _claimRange(x, 0, 6);
+        for (uint256 i = 6; i < 20; ++i) {
+            _expectFree(x, i);
+        }
         (uint256 bal,,) = s.account(payer);
-        assertEq(bal, usd(990 ether));
-        assertEq(s.claimedOf(payer, agent, e0), usd(10 ether));
-        assertEq(_chargeable(x.v), 0);
-        // The other five failures are the free ones.
-        for (uint256 i = 14; i < 20; ++i) {
-            if (i != 17) _expectFree(x, i);
+        assertEq(bal, usd(940 ether), "only the six passed lines were paid");
+        assertEq(s.claimedOf(payer, agent, e0), usd(60 ether));
+        assertEq(_paidOut(), usd(60 ether));
+    }
+
+    /// Failed lines stay free epoch after epoch and across the payer's keys: no record of them builds up.
+    function test_failedLine_isFreeAcrossEpochsAndKeys() public {
+        _authorize(payer, other, usd(1000 ether), 0);
+        for (uint64 k; k < 4; ++k) {
+            if (k != 0) _warpEpochs(1);
+            Signed memory x = _stream(k % 2 == 0 ? agentPk : otherPk, e0 + k, 12, 0);
+            _claimRange(x, 0, 12);
         }
-        (,, uint256 charged) = _failCounts(e0);
-        assertEq(charged, 1);
-    }
-
-    /// No record is needed: a fresh payer fails free five times before it has 20 lines, and its sixth failure is
-    /// charged (`UnbLaunch.fresh_payer_free_failures`). Each running voucher counts the failures so far.
-    function test_freeFailure_aFreshPayerFailsFreeFiveTimesThenPays() public {
-        assertTrue(s.failures().failFree(payer, e0));
-        for (uint256 k = 1; k <= 5; ++k) {
-            Signed memory x = _stream(agentPk, e0, k, 0);
-            assertEq(_chargeable(x.v), 0);
-            _expectFree(x, k - 1);
-        }
-        Signed memory sixth = _stream(agentPk, e0, 6, 0);
-        assertEq(_chargeable(sixth.v), 1);
-        _claim(sixth, 5);
-        assertEq(s.claimedOf(payer, agent, e0), usd(10 ether));
-        assertEq(earned(contributor), usd(6.5 ether));
-        // The chain now knows of six failures in six lines: a seventh would be charged too.
-        assertFalse(s.failures().failFree(payer, e0));
-    }
-
-    /// The counts are the payer's, summed over its agent keys: two keys each within the cap alone are past it
-    /// together. 10 lines and 3 failures each: 3 is free alone (3 <= 5), 6 together is one past.
-    function test_freeFailure_countsSumOverThePayersAgentKeys() public {
-        _authorize(payer, other, usd(100 ether), 0);
-        Signed memory a = _stream(agentPk, e0, 10, 7);
-        Signed memory b = _stream(otherPk, e0, 10, 7);
-        assertEq(_chargeable(b.v), 0, "the second key alone is within the cap");
-        _claim(a, 0); // carries the first key's counts
-        assertEq(_chargeable(b.v), 1);
-        _claim(b, 9);
-        assertEq(s.claimedOf(payer, other, e0), usd(10 ether));
-        _expectFree(a, 8);
-        _expectFree(b, 8);
-        (, uint256 failed, uint256 charged) = _failCounts(e0);
-        assertEq(failed, 6);
-        assertEq(charged, 1);
-    }
-
-    /// The window is the 30 voucher epochs ending with the voucher's: failures 29 epochs back still count, 30 back
-    /// don't.
-    function test_freeFailure_countsLeaveTheWindowAfterThirtyEpochs() public {
-        Signed memory x = _stream(agentPk, e0, 20, 15); // 5 failures: the cap is full
-        _claim(x, 0);
-        uint256 snap = vm.snapshotState();
-
-        _warpEpochs(29);
-        Signed memory late = _stream(agentPk, e0 + 29, 1, 0);
-        assertEq(_chargeable(late.v), 1, "6 failed, e0 still in the window");
-        _claim(late, 0);
-
-        vm.revertToState(snap);
-        _warpEpochs(30);
-        Signed memory later = _stream(agentPk, e0 + 30, 1, 0);
-        assertEq(_chargeable(later.v), 0, "e0 has left the window");
-        _expectFree(later, 0);
-        assertTrue(s.failures().failFree(payer, e0 + 30));
-    }
-
-    /// Paid lines count once their epoch's claims have closed (issue #180): 28 lines paid in e0 make 7 failures free
-    /// from e0 + 2 on, and only the floor's 5 before, while e0's lines may still be claimed. Paying for more lines never
-    /// takes free failures away (`UnbLaunch.passed_lines_keep_free`).
-    function test_freeFailure_paidLinesCountOnceTheirClaimsHaveClosed() public {
-        _authorize(payer, other, usd(100 ether), 0);
-        _paidLines(e0, 28);
-        (uint256 lines,,) = _failCounts(e0);
-        assertEq(lines, 0, "e0's own lines aren't counted for e0");
-        uint256 snap = vm.snapshotState();
-
-        _warpEpochs(1);
-        Signed memory x = _stream(agentPk, e0 + 1, 7, 0);
-        assertEq(_chargeable(x.v), 2, "e0 may still be claimed: 7 failures over the floor's 5");
-
-        vm.revertToState(snap);
-        _warpEpochs(2);
-        (lines,,) = _failCounts(e0 + 2);
-        assertEq(lines, 28);
-        // Failures of a tenth of a USDC: the two past the floor are covered by 28 USDC of paid use (FAIL_VALUE_BPS).
-        x = _streamOn(ENTRY_A, agentPk, e0 + 2, 7, 0, usd(0.1 ether));
-        assertEq(_chargeable(x.v), 0, "2500 * 28 / 10000 = 7 free");
-        for (uint256 i; i < 7; ++i) {
-            _expectFree(x, i);
-        }
-        assertFalse(s.failures().failFree(payer, e0 + 2));
-    }
-
-    /// When a failed line is claimed doesn't change what it costs (issue #180): the paid lines it is judged against are
-    /// those of epochs whose claims have closed, so claiming its stream's passed lines first or last charges the same.
-    function test_freeFailure_aFailedLineCostsTheSameWheneverItIsClaimed() public {
-        Signed memory x = _streamOn(ENTRY_A, agentPk, e0, 30, 24, usd(1 ether)); // 24 passed, 6 failed
-        uint256 snap = vm.snapshotState();
-        _claimRange(x, 24, 30);
-        uint256 failedFirst = s.claimedOf(payer, agent, e0);
-        _claimRange(x, 0, 24);
-        (,, uint256 chargedFirst) = _failCounts(e0);
-
-        vm.revertToState(snap);
-        _claimRange(x, 0, 24);
-        _claimRange(x, 24, 30);
-        (,, uint256 chargedLast) = _failCounts(e0);
-        assertEq(failedFirst, usd(1 ether), "one failure past the floor's 5");
-        assertEq(chargedFirst, 1);
-        assertEq(chargedLast, chargedFirst);
-    }
-
-    /// A payer can't raise its free failures by paying itself: one-unit lines to an entry of its own at a zero fee are
-    /// paid lines no party apart from the payer was paid for, so they count nothing. A fresh payer still fails free only
-    /// the floor's five times.
-    function test_freeFailure_linesAPayerPaysItsOwnEntryBuyNoFreeFailures() public {
-        bytes32 own = _id("the payer's own entry");
-        _ownerKeys[payer] = uint256(keccak256("payer"));
-        _list(payer, own, DOMAIN, 0);
-        Signed memory pad = _streamOn(own, agentPk, e0, 40, 40, 1);
-        _claimRange(pad, 0, 40);
-        _warpEpochs(2);
-        (uint256 lines,,) = _failCounts(e0 + 2);
-        assertEq(lines, 0, "a line to its own entry is no paid use");
-        Signed memory x = _stream(agentPk, e0 + 2, 6, 0);
-        assertEq(_chargeable(x.v), 1, "six failures: the floor's five free, one charged");
-        uint256 before = s.claimedOf(payer, agent, e0 + 2);
-        _claim(x, 0);
-        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "the first claimed is the charged one");
-        for (uint256 i = 1; i < 6; ++i) {
-            _expectFree(x, i);
-        }
-    }
-
-    /// Paid use counts by what it paid (10 November 2026). Forty one-unit lines to another wallet's entry at a zero fee
-    /// raise the count's cap to ten, but past the floor's five a failure is free only while the free failures' value
-    /// stays within `FAIL_VALUE_BPS` (5%) of the paid lines': forty units pay for no 10-USDC failure, so the sixth is
-    /// charged. A payer padding through a wallet the chain can't link loses at least the 5% burn of what it pays, which
-    /// is all the cap then lets it fail free.
-    function test_freeFailure_paidUseCountsByWhatItPaid() public {
-        assertEq(s.failures().FAIL_VALUE_BPS(), 500);
-        address w = _named("an unlinked wallet");
-        bytes32 cheap = _id("an entry at no fee");
-        _list(w, cheap, DOMAIN, 0);
-        Signed memory pad = _streamOn(cheap, agentPk, e0, 40, 40, 1);
-        _claimRange(pad, 0, 40);
-        _warpEpochs(2);
-        (uint256 lines,,) = _failCounts(e0 + 2);
-        assertEq(lines, 40, "use the chain can't link counts toward the count");
-        Signed memory x = _stream(agentPk, e0 + 2, 6, 0);
-        assertEq(_chargeable(x.v), 0, "the count alone would let ten fail free");
-        for (uint256 i; i < 5; ++i) {
-            _expectFree(x, i);
-        }
-        uint256 before = s.claimedOf(payer, agent, e0 + 2);
-        _claim(x, 5);
-        assertEq(
-            s.claimedOf(payer, agent, e0 + 2) - before, usd(10 ether), "but forty units pay for no 10-USDC failure"
-        );
-    }
-
-    /// The value cap is what a self-dealer can never get back (owner, `decide.fail-value-five`). A payer paying its own
-    /// route through a wallet the chain can't link, on a site it owns, gets the route's 65% and the site's 30% back and
-    /// loses only the 5% burn; past the floor every payer has, its free failed value is at most 5 per 100 of its counted
-    /// paid value: exactly what it burned. Here 100 USDC of paid use burns 5 USDC, and past the floor's five free
-    /// failures exactly 5 USDC more of failures go free; the next is charged. (At 10% it would fail 10 free for 5 burned.)
-    function test_freeFailure_aSelfDealerFailsFreeNoMoreThanItBurns() public {
-        assertEq(s.failures().FAIL_VALUE_BPS(), 500);
-        address w = _named("the payer's unlinked wallet");
-        bytes32 own = _id("an entry of the payer's own, through another wallet");
-        _list(w, own, DOMAIN, usd(1 ether));
-        uint256 burned = s.burnBuffer();
-        Signed memory pay = _streamOn(own, agentPk, e0, 100, 100, usd(1 ether));
-        _claimRange(pay, 0, 100);
-        burned = s.burnBuffer() - burned;
-        assertEq(burned, usd(5 ether), "100 USDC of counted paid use burns 5");
-        assertEq(coinFetch.owedOf(w), usd(65 ether), "the route's 65 comes back to the payer's own wallet");
-        _warpEpochs(2);
-        (uint256 lines,,) = _failCounts(e0 + 2);
-        assertEq(lines, 100, "counted: the chain can't link the wallet");
-        Signed memory x = _streamOn(ENTRY_A, agentPk, e0 + 2, 12, 0, usd(1 ether));
-        assertEq(_chargeable(x.v), 0, "the count alone would let 25 fail free");
-        for (uint256 i; i < 10; ++i) {
-            _expectFree(x, i); // the floor's five, then five of one USDC: 5 per 100 of the paid value, what it burned
-        }
-        uint256 before = s.claimedOf(payer, agent, e0 + 2);
-        _claim(x, 10);
-        assertEq(s.claimedOf(payer, agent, e0 + 2) - before, usd(1 ether), "the sixth USDC past the floor is charged");
-    }
-
-    /// A line count the payer signs buys nothing (issue #180, CHAIN-11): a voucher of nothing saying a billion lines,
-    /// claimed, adds no paid line, so a fresh payer still fails free only five times.
-    function test_freeFailure_aSignedLineCountBuysNoFreeFailures() public {
-        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
-        ls[0] = LeanSettlement.Line(0, ENTRY_A, 0, true, _noHolders(), 0);
-        bytes32[] memory leaves = _tree(ls);
-        LeanSettlement.Voucher memory v = _counted(e0, 0, 1e9, 1e9, Merkle.root(leaves));
-        _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
-        _warpEpochs(2);
-        (uint256 lines,,) = _failCounts(e0 + 2);
-        assertEq(lines, 0, "a line of nothing is no paid line");
-        Signed memory x = _stream(agentPk, e0 + 2, 6, 0);
-        assertEq(_chargeable(x.v), 1);
-        _claim(x, 0);
-        assertEq(s.claimedOf(payer, agent, e0 + 2), usd(10 ether), "the sixth failure is charged");
-    }
-
-    /// A failed line its voucher's counts left out still counts once claimed (issue #180, CHAIN-11): vouchers saying
-    /// `passedLines` equals `lines` hide no failure from a server holding the lines. Its five free ones pay nothing, and
-    /// the sixth is charged.
-    function test_freeFailure_failedLinesTheCountsLeftOutCountOnceShown() public {
-        Signed memory x = _stream(agentPk, e0, 6, 0);
-        x.v.passedLines = x.v.lines; // the voucher says nothing failed
-        x.sig = _sign(agentPk, x.v);
-        assertEq(_chargeable(x.v), 0, "the counts alone say no failure");
-        for (uint256 i; i < 5; ++i) {
-            _expectFree(x, i);
-        }
-        assertFalse(s.failures().failFree(payer, e0));
-        _claim(x, 5);
-        assertEq(s.claimedOf(payer, agent, e0), usd(10 ether), "the sixth shown is charged");
-        (, uint256 failed, uint256 charged) = _failCounts(e0);
-        assertEq(failed, 6);
-        assertEq(charged, 1);
-    }
-
-    /// A stream's failures are the higher of what its vouchers signed and what was shown, and only rise: an older
-    /// voucher with fewer adds nothing, nor does a shown line the signed count already has.
-    function test_freeFailure_aStreamsFailuresOnlyRise() public {
-        Signed memory x = _stream(agentPk, e0, 20, 16); // 4 failed
-        _claim(x, 0);
-        _expectFree(x, 16); // shown, but within what the voucher signed
-        (, uint256 failed,) = _failCounts(e0);
-        assertEq(failed, 4);
-        Signed memory older = _stream(agentPk, e0, 10, 9); // 1 failed: an earlier voucher of the same stream
-        older.lines[9].holders = _noHolders(); // not x's line 9
-        older.leaves = _tree(older.lines);
-        older.v.receiptsRoot = Merkle.root(older.leaves);
-        older.sig = _sign(agentPk, older.v);
-        _expectFree(older, 9);
-        (, failed,) = _failCounts(e0);
-        assertEq(failed, 4, "four signed, two shown");
-    }
-
-    /// The total covers failures, but only lines paid count against the deposit and the key's cap.
-    function test_freeFailure_theTotalCoversFailuresButOnlyPaidLinesCount() public {
-        Signed memory x = _stream(agentPk, e0, 20, 15); // 5 failures, all free; the total, 200, covers them
-        for (uint256 i; i < 10; ++i) {
-            _claim(x, i);
-        }
-        assertEq(s.claimedOf(payer, agent, e0), usd(100 ether)); // the key's cap, all of it passed lines
         (uint256 bal,,) = s.account(payer);
-        assertEq(bal, usd(900 ether));
-        assertEq(s.spendable(payer), usd(900 ether));
-        _expectFree(x, 19);
+        assertEq(bal, usd(1000 ether));
+        assertEq(_paidOut(), 0);
     }
 
-    /// No count an agent signs keeps a passed line from being paid: counts that make no sense, or at their maximum on
-    /// several keys at once, are recorded saturated, never reverted on.
-    function test_freeFailure_noCountsBlockAPassedLine() public {
-        _authorize(payer, other, usd(100 ether), 0);
-        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](1);
+    /// The counts a voucher signs change nothing: one that says no line failed, or that every line did, pays the same.
+    function test_failedLine_theSignedCountsChangeNothing() public {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](2);
         ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1 ether), true, _noHolders(), 0);
+        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(1 ether), false, _noHolders(), 0);
         bytes32[] memory leaves = _tree(ls);
         uint64 max = type(uint64).max;
-        LeanSettlement.Voucher memory v = _counted(e0, usd(1 ether), 0, 7, Merkle.root(leaves)); // more passed than lines
+        // More passed than lines, then every line failed at the largest count there is.
+        LeanSettlement.Voucher memory v = _counted(e0, usd(2 ether), 0, 7, Merkle.root(leaves));
         _claimLine(v, _sign(agentPk, v), ls[0], Merkle.proof(leaves, 0));
+        _claimLine(v, _sign(agentPk, v), ls[1], Merkle.proof(leaves, 1));
+        _authorize(payer, other, usd(100 ether), 0);
         v = _counted(e0, usd(2 ether), max, 0, Merkle.root(leaves));
         v.agent = other;
         _claimLine(v, _sign(otherPk, v), ls[0], Merkle.proof(leaves, 0));
-        address third = vm.addr(0xC0C);
-        _authorize(payer, third, usd(100 ether), 0);
-        v.agent = third;
-        _claimLine(v, _sign(0xC0C, v), ls[0], Merkle.proof(leaves, 0));
-        (, uint256 failed,) = _failCounts(e0);
-        assertEq(failed, 2 * uint256(max));
-        assertEq(s.claimedOf(payer, third, e0), usd(1 ether));
+        _claimLine(v, _sign(otherPk, v), ls[1], Merkle.proof(leaves, 1));
+        assertEq(s.claimedOf(payer, agent, e0), usd(1 ether), "the passed line, once");
+        assertEq(s.claimedOf(payer, other, e0), usd(1 ether));
+        assertEq(_paidOut(), usd(2 ether), "two passed lines paid; the two failed ones free");
     }
 
-    /// A failed line past the cap pays the route like a passed one, but is never a check (`coin.check`): the line is
-    /// noted as failed, so neither its payer nor the server it names is checked on the entry.
-    function test_freeFailure_aChargedFailureIsNeverACheck() public {
-        Signed memory x = _stream(agentPk, e0, 6, 0); // six failures: one charged
+    /// A failed line is never a check (`coin.check`) and emits no `Claimed`: it is noted as failed, so neither its
+    /// payer nor the server it names is checked on the entry, and a passed line's check is cleared by a later failure.
+    function test_failedLine_isNotedAndChecksNothing() public {
+        Signed memory x = _stream(agentPk, e0, 6, 1);
+        _claim(x, 0);
+        assertTrue(coinStakes.checked(ENTRY_A, payer), "the passed line checks its payer");
+        vm.recordLogs();
         _claim(x, 5);
-        assertFalse(coinStakes.checked(ENTRY_A, payer), "paying for a failed line checks nothing");
-        assertFalse(coinStakes.checked(ENTRY_A, holder1), "nor does serving it");
-        assertEq(earned(contributor), usd(6.5 ether), "and the route is paid its whole share");
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != LeanSettlement.Claimed.selector, "a failed line emits no Claimed");
+        }
+        (bool passed,) = coinStakes.latestPassed(ENTRY_A, payer);
+        assertFalse(passed, "the payer's latest paid call on the entry no longer passed");
+        assertEq(earned(contributor), usd(6.5 ether), "only the passed line paid the route");
     }
 
     /// A listing names the site its route calls: one naming no site is refused (`skills.none`), so no entry is ever
@@ -1241,7 +965,6 @@ contract LeanSettlementTest is LeanStack {
         vm.cool(address(coinStakes));
         vm.cool(address(coinBounties));
         vm.cool(address(coins));
-        vm.cool(address(s.failures()));
         vm.cool(address(s.listings()));
         vm.cool(address(dm));
         uint256 g = gasleft();
@@ -1358,7 +1081,7 @@ contract LeanSettlementTest is LeanStack {
         assertEq(s.claimedOf(payer, agent, e0), usd(20 ether));
     }
 
-    /// A failed line within the cap is recorded and pays nobody (R4.20); the fixture's counts say no line failed.
+    /// A failed line is recorded and pays nobody; the fixture's counts say no line failed.
     function test_claim_aFreeFailedLinePaysNobody() public {
         Signed memory x = _signed();
         _expectFree(x, 1);

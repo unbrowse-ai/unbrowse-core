@@ -22,7 +22,7 @@ import {DeployCoins} from "./DeployCoins.s.sol";
 ///           n+2    CoinStakes       naming CoinFetch (n+3) and Settlement
 ///           n+3    CoinFetch        naming Settlement; checks CoinStakes names it
 ///           n+4    CoinBounties     naming Settlement; checks RouteCoins and CoinStakes name it
-///           n+5    LeanSettlement   checks Domains and the coin contracts name it; makes Listings and FailureCap
+///           n+5    LeanSettlement   checks Domains and the coin contracts name it; makes Listings
 ///
 ///         The key's nonce is checked before each, so a transaction sent in between fails the run instead of wiring the
 ///         set to an address nobody holds; after it, every link and the absence of any owner, admin, pause or upgrade
@@ -128,8 +128,8 @@ contract DeployLean is DeployCoins {
         // or change its algorithms or digests.
         (bool ok, bytes memory owner) = s.dnssec().staticcall(abi.encodeWithSignature("owner()"));
         require(ok && abi.decode(owner, (address)) == address(0), "DeployLean: the DNSSEC verifier has an owner");
-        address[4] memory all = [address(s), address(l.domains), address(s.listings()), address(s.failures())];
-        string[4] memory names = ["LeanSettlement", "Domains", "Listings", "FailureCap"];
+        address[3] memory all = [address(s), address(l.domains), address(s.listings())];
+        string[3] memory names = ["LeanSettlement", "Domains", "Listings"];
         for (uint256 i; i < all.length; ++i) {
             noAdmin(all[i], names[i]);
             require(
@@ -146,7 +146,6 @@ contract DeployLean is DeployCoins {
         console.log("FixedDNSSEC:", l.settlement.dnssec());
         console.log("LeanSettlement:", address(l.settlement));
         console.log("Listings:", address(l.settlement.listings()));
-        console.log("FailureCap:", address(l.settlement.failures()));
         console.log("Domains:", address(l.domains));
         print(l.coins);
     }

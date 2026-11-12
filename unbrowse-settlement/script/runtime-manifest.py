@@ -18,13 +18,12 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 MANIFEST = HERE.parent / "unbrowse-node/app/contracts/runtime.json"
 
 # Every contract a shared deployment is made of: the node's name for it, then forge's source file and contract name.
-# Listings and FailureCap are made by Settlement's constructor, FixedDNSSEC by Domains', RouteCoin (the implementation
+# Listings is made by Settlement's constructor, FixedDNSSEC by Domains', RouteCoin (the implementation
 # every coin is a clone of) by RouteCoins'. ListingTerms is an internal library, compiled into Listings, with no address
 # of its own.
 CONTRACTS = {
     "LeanSettlement": ("LeanSettlement.sol", "LeanSettlement"),
     "Listings": ("Listings.sol", "Listings"),
-    "FailureCap": ("FailureCap.sol", "FailureCap"),
     "Domains": ("Domains.sol", "Domains"),
     "FixedDNSSEC": ("FixedDNSSEC.sol", "FixedDNSSEC"),
     "UnbPool": ("Pool.sol", "UnbPool"),

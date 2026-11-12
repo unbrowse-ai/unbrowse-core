@@ -601,7 +601,7 @@ module coins {
   def unbSpot(w: World, usdc: int): int = usdc * w.unb.get("swap") / max(1, w.usdc.get("swap"))
   def usdcSpot(w: World, unb: int): int = unb * w.usdc.get("swap") / max(1, w.unb.get("swap"))
   /// One claimed batch of `n` detail lines by `payer` on entry `e`, served by `server` (R3.14, R4.1, R6.8, R6.9, R8.2,
-  /// R8.3). A failed line inside the free-failure cap pays nothing and marks the payer's latest call failed.
+  /// R8.3). A failed line pays nothing and marks the payer's latest call failed.
   def payLines(s: Sys, payer: str, e: str, server: str, n: int): Sys = {
     val w = s.w
     val en = w.entries.get(e)
@@ -1406,8 +1406,8 @@ module coins {
       last' = { ...NO_ACT, kind: "proveFraud", who: prover, entry: e, key: coinKey(e), n: s.honest + s.attacker, ok: s.honest + s.attacker > 0 } }
   }
 
-  /// `open.fail-keep-body` (R4.20, R4.25): an attacker's payer fetches a working body, keeps it, and marks the line
-  /// failed. Inside the free-failure cap it pays nothing (the cap's count isn't modelled: every failed line is free).
+  /// `attack.fail-keep-body`: an attacker's payer fetches a working body, keeps it, and marks the line failed. It pays
+  /// nothing, however often: every failed line is free (`decide.failed-fetch-always-free`, Lewis, 12 Nov 2026).
   /// Its own latest call on the entry is now failed, so its own stake there stops counting; nobody else's changes.
   action falseFail = {
     nondet x = ATTACKERS.oneOf()
@@ -2433,7 +2433,7 @@ module coins {
   /// Equivocation: A1 lists b1n beside b1 (bonding, under B), launches it with 300 and stakes it a day. P, S and U fetch
   /// it ten minutes apart, and a day later ten more lines come (P's, standing for ten new users), which pay the stake
   /// before them. With `exitFirst` A1 then unstakes, waits its day, and sells everything. Then A1 equivocates: the
-  /// three users' refetches fail (free, R4.20), and `prover` submits the proof (L, an honest wallet that doesn't use b1n,
+  /// three users' refetches fail (free), and `prover` submits the proof (L, an honest wallet that doesn't use b1n,
   /// or A2 for a self-report). `uValue` is P's coins of b1n at what they would sell for.
   def gEquivocation(exitFirst: bool, prover: str): { usersFees: int, usersPaidOnFail: int, usersCoinsBefore: int,
       usersCoinsAfter: int, usersValueBefore: int, usersValueAfter: int, uValueBefore: int, uValueAfter: int,
@@ -2465,7 +2465,7 @@ module coins {
     exit: gEquivocation(true, "L"), exitSelf: gEquivocation(true, "A2"),
   }
   /// Every design: an equivocating lister earns nothing from the calls after it equivocates, and they cost the users
-  /// nothing (a body that doesn't match its listing is never paid, R7.19; a failed line is free, R4.20).
+  /// nothing (a body that doesn't match its listing is never paid, R7.19; a failed line is free).
   run g_an_equivocating_lister_earns_nothing_once_it_equivocates = init.expect(
     equivocation_report.stay.a1Income > 0 and equivocation_report.stay.a1IncomeAfterEquivocation == 0
     and equivocation_report.stay.usersPaidOnFail == 0 and equivocation_report.exit.usersPaidOnFail == 0)

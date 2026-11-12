@@ -40,7 +40,7 @@ creations (`script/DeployLean.s.sol` on a devnet, `unbrowse-node chain deploy` o
 | n+2 | `CoinStakes` | `FETCH` = n+3, Settlement; reads `BOUNTIES` and `SUPPLY` from `RouteCoins` | `RouteCoins.SETTLEMENT()` is its Settlement; `FETCH` is neither `RouteCoins` nor `BOUNTIES`; USDC has code; `DEFAULT_DELAY` in (0, 2^32 − 1] |
 | n+3 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes.FETCH()` is itself; `CoinStakes.COINS()`, `USDC()`, `SETTLEMENT()` and `RouteCoins.SETTLEMENT()` agree; the pool trades this USDC against this UNB |
 | n+4 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins.BOUNTIES()` and `CoinStakes.BOUNTIES()` are itself; `CoinStakes.COINS()` and `RouteCoins.SETTLEMENT()` agree; the pool's UNB is `RouteCoins`'; the UNB pool answers `meanQuoteUnbOut` |
-| n+5 | `LeanSettlement` | `Domains` and the four coin contracts; makes `Listings` and `FailureCap` | each of them names it back, and they name one another (`NotWired`) |
+| n+5 | `LeanSettlement` | `Domains` and the four coin contracts; makes `Listings` | each of them names it back, and they name one another (`NotWired`) |
 
 A transaction sent between the six moves every later address and fails the next check; the script checks the key's
 nonce before each creation, so it fails before sending.
@@ -201,8 +201,7 @@ however many bounties its site has, for however long. Events: `Posted`, `Release
 `Settled`, `Refunded`. Immutables `COINS`, `STAKES`, `SETTLEMENT`, `POOL`, `UNB`, `LISTER_SHARE_BPS`, `USE_CAP_BPS`.
 
 **The 5% use cap.** `USE_CAP_BPS` is 500: a release by use is at most 5% of the USDC the site's counting lines paid,
-the burn's part of each line, the one part a self-dealing payer can't get back. Settlement's `FailureCap` holds free
-failed value to the same 5% (`FAIL_VALUE_BPS`, `decide.fail-value-five`).
+the burn's part of each line, the one part a self-dealing payer can't get back.
 
 ## What a claim calls
 
@@ -212,11 +211,11 @@ site paid or escrowed, burn buffered), and in this order:
 1. For each (entry, payer) of the call, with the summed price of its counting lines (R4.33: passed, at least the
    contributor's fee, paid by a payer not of the contributor's party):
    `ICoinBounties.onCountingLine(bytes32 entryId, address payer, uint256 usdc)`, with `COUNT_GAS` (300,000).
-2. For the same (entry, payer), with its summed route share (65% of every paid line, failed lines past the free-failure
-   cap included, R4.22): a self-call that transfers the USDC to `CoinFetch` and calls
+2. For the same (entry, payer), with its summed route share (65% of every passed line; a failed line pays
+   nothing): a self-call that transfers the USDC to `CoinFetch` and calls
    `ICoinFetch.onLine(bytes32 entryId, address payer, uint256 usdc)`, with `FETCH_GAS + FETCH_GAS/16 + 500,000`
    (2,093,750 at the deployed `FETCH_GAS`).
-3. For every line, free failures included: `ICoinStakes.noteLine(bytes32 entryId, address payer, address server,
+3. For every line, failed ones included: `ICoinStakes.noteLine(bytes32 entryId, address payer, address server,
    uint64 epoch, bool passed, bool counting)`, with `NOTE_GAS` (1,400,000, twice the dearest note measured: audit round 3 L-1) and the voucher's epoch; the server is the
    line's first holder, or the payer when it names none.
 

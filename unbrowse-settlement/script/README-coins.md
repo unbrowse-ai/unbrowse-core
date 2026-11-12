@@ -11,7 +11,7 @@ Settlement names them in its constructor, so they are always deployed in the sam
 | n+2 | `CoinStakes` | `deployCoins` |
 | n+3 | `CoinFetch` | `deployCoins` |
 | n+4 | `CoinBounties` | `deployCoins` |
-| n+5 | `LeanSettlement` (makes `Listings` and `FailureCap`) | `DeployLean` |
+| n+5 | `LeanSettlement` (makes `Listings`) | `DeployLean` |
 
 `script/DeployLean.s.sol` inherits the module and is the one script: it runs on a local devnet only (chain 31337 or
 1337). A live network is deployed by `unbrowse-node chain deploy`, in the same order. None of the four coin contracts
@@ -35,8 +35,8 @@ the six creations.
 | `artifact(deployment)` | public | the `coins` object alone |
 
 `DeployLean` adds `run`, `runFrom(deployer)`, `checkLean` (Settlement's links to `Domains`, the coins, `Listings` and
-the DNSSEC verifier, whose owner must be zero; `noAdmin` and EIP-170 for Settlement, `Domains`, `Listings` and
-`FailureCap`) and `printLean`. Its environment is optional: `IDENTITY_REGISTRY` (the chain's ERC-8004 registry; unset,
+the DNSSEC verifier, whose owner must be zero; `noAdmin` and EIP-170 for Settlement, `Domains` and `Listings`)
+and `printLean`. Its environment is optional: `IDENTITY_REGISTRY` (the chain's ERC-8004 registry; unset,
 a listing names its contributor by wallet) and `COINS_FEE_RECIPIENT` (who the curves' trade fee accrues to; unset, the
 deployer).
 
