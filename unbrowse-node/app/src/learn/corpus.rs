@@ -119,6 +119,45 @@ fn the_corpus_reads_as_it_was_kept() {
     assert!(changed.is_empty(), "walks that read otherwise than they were kept:\n{}", changed.join("\n"));
 }
 
+/// Each site's two walks held against each other: for the first walk's candidates, what the second walk says of
+/// them, and what the first walk alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
+#[test]
+fn what_a_second_walk_says_of_each_sites_calls() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-pairs");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+    }
+    for (site, walks) in &by_site {
+        let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
+        let (a, b) = experiment::asked_apart(url, other_url);
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let view = view_of("pairs", url, &walked_site(&first.exchanges, &host), first, 0);
+        let picked = read(url, goal, first.clone(), &[]);
+        let mut tally = [0usize; 3];
+        let mut hears = Vec::new();
+        for c in &view.candidates {
+            let t = experiment::told(first, c.index, &a, second, &b);
+            tally[t as usize] += 1;
+            if t == experiment::Told::Hears {
+                hears.push(format!("{} {}{}", c.method, c.host, bare(&c.path)));
+            }
+        }
+        let its = view.candidates.iter().find(|c| picked.call == format!("{} {}{}", c.method, c.host, bare(&c.path))).map(|c| experiment::told(first, c.index, &a, second, &b));
+        println!("{site}: asked {a:?} then {b:?}; picked {} ({its:?}); hears {} deaf {} unseen {}", if picked.call.is_empty() { "nothing" } else { &picked.call }, tally[0], tally[1], tally[2]);
+        for h in hears.iter().take(4) {
+            println!("    hears: {h}");
+        }
+    }
+}
+
 /// The reader itself, on a walk small enough to read by eye: the site's search call is kept over the page that
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]

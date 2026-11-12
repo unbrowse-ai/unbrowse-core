@@ -1134,34 +1134,41 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
     // No answer to a word nobody searches for is an answer: the site heard it.
     let Some(second) = answers(&route.graph, &moved) else { return Hears::Yes };
-    // What each answer says, line by line, with the word it was asked struck out wherever it stands: an answer that
-    // only says the ask back (in a title, in its own address) then reads the same for any word, and one whose every
-    // record names the word still reads as its records.
-    let says = |v: &serde_json::Value, words: &[&str]| -> std::collections::BTreeSet<String> {
-        unbrowse_learn::slots::json_leaves(v)
-            .into_iter()
-            .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
-            .map(|l| words.iter().fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
-            .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
-            .collect()
-    };
     let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
-    let (was, now) = (says(&first, &walked_words), says(&second, &[NOBODYS_WORD]));
-    if was.len() < 5 {
+    let (was, now) = (said_lines(&first, &walked_words), said_lines(&second, &[NOBODYS_WORD]));
+    if was.len() < TOO_LITTLE_TO_TELL {
         return Hears::Unasked("its answer says too little to tell two apart");
     }
-    let same = was.intersection(&now).count();
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", same, was.len(), now.len());
+        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", was.intersection(&now).count(), was.len(), now.len());
     }
-    // Deaf is an answer with nothing of its own: a line or two may differ by a clock or an id, never the records. A
-    // share of what the two have in common says little, since a results page is mostly its filters and its menus
-    // whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
-    let own = was.len() - same;
-    match own <= (was.len() / 50).max(2) {
+    match nothing_of_its_own(&was, &now) {
         true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
         false => Hears::Yes,
     }
+}
+
+/// An answer with fewer lines than this says too little to tell two answers apart.
+const TOO_LITTLE_TO_TELL: usize = 5;
+
+/// What an answer says, line by line, with the words it was asked struck out wherever they stand: an answer that only
+/// says the ask back (in a title, in its own address) then reads the same for any word, and one whose every record
+/// names the word still reads as its records. One reader for the probe with a word nobody searches for (`hears`) and
+/// for two walks of one page (`experiment`).
+fn said_lines(v: &serde_json::Value, words: &[&str]) -> std::collections::BTreeSet<String> {
+    unbrowse_learn::slots::json_leaves(v)
+        .into_iter()
+        .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
+        .map(|l| words.iter().filter(|w| !w.is_empty()).fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
+        .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+        .collect()
+}
+
+/// Whether `was` has nothing of its own beside `now`: a line or two may differ by a clock or an id, never the
+/// records. A share of what the two have in common says little, since a results page is mostly its filters and its
+/// menus whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
+fn nothing_of_its_own(was: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>) -> bool {
+    was.len() - was.intersection(now).count() <= (was.len() / 50).max(2)
 }
 
 /// Whether the site answers this call: the trial's oracle.
@@ -4121,6 +4128,10 @@ pub fn doc_of(r: &Route) -> rank::Doc {
     }
     rank::Doc::new(&format!("{} {} {}", r.what, r.site, r.path), fields)
 }
+
+// Read over kept walks only, until a learn makes its second walk: then it is the live learn's too.
+#[cfg(test)]
+mod experiment;
 
 #[cfg(test)]
 mod corpus;
