@@ -610,6 +610,49 @@ impl BrowserMint {
             let out = bounded(cmd, CLI_WAIT).ok_or_else(|| MintError::Browser("the browser didn't answer".into()))?;
             Ok(out)
         };
+        // A step that is a page is run by going to it, as the walk did and as a person would: a door that lets a
+        // browser navigate to a page refuses the same address asked for by a script on another page, so fetching it
+        // from the page's context met the wall the browser had just passed.
+        if navigates(req) {
+            if !warm {
+                ab(&["close"])?;
+                std::thread::sleep(CLOSE_WAIT);
+            }
+            let mut page = None;
+            for attempt in 0..if warm { 1 } else { 4 } {
+                match warm {
+                    true => ab(&["open", req.url.as_str()])?,
+                    false => ab(&opening(req.url.as_str(), attempt, windows(), &[]))?,
+                };
+                std::thread::sleep(PAGE_WAIT);
+                let out = ab(&["eval", "document.documentElement.outerHTML"])?;
+                let html = serde_json::from_str::<String>(out.trim()).unwrap_or_else(|_| out.trim().to_string());
+                if !crate::page::a_door(200, &html, &req.url) {
+                    page = Some(html);
+                    break;
+                }
+            }
+            let Some(html) = page else { return Err(MintError::Browser("the site kept challenging the browser".into())) };
+            let landed = ab(&["get", "url"]).ok().and_then(|u| url::Url::parse(u.trim().trim_matches('"')).ok()).unwrap_or_else(|| req.url.clone());
+            let mut response_headers = Vec::new();
+            if let Ok(cookies) = ab(&["--json", "cookies", "get"]) {
+                for (k, v) in cookies_sent_to(&cookies, req.url.host_str().unwrap_or_default()) {
+                    response_headers.push(("set-cookie".to_string(), format!("{k}={v}; Path=/")));
+                }
+            }
+            return Ok(crate::trace::Exchange {
+                method: req.method.clone(),
+                url: landed,
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers,
+                response_body: Some(html),
+                response_mime: "text/html".into(),
+                resource_type: Some("Document".into()),
+                main_frame: Some(true),
+            });
+        }
         if !warm {
             ab(&["close"])?;
             std::thread::sleep(CLOSE_WAIT);
@@ -693,6 +736,25 @@ impl BrowserMint {
             resource_type: None,
             main_frame: None,
         })
+    }
+}
+
+/// Whether a request is a browser going to a page: a GET with no body whose own headers say it navigates, as the
+/// walk recorded them for a document a person opened.
+fn navigates(req: &crate::replay::Request) -> bool {
+    let says = |name: &str, value: &str| req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v.eq_ignore_ascii_case(value));
+    req.method.eq_ignore_ascii_case("GET") && req.body.is_none() && (says("sec-fetch-mode", "navigate") || says("sec-fetch-dest", "document"))
+}
+
+#[cfg(test)]
+mod navigates_tests {
+    /// A page a person opened is gone to; a call a script made is fetched from the page, as before.
+    #[test]
+    fn a_step_that_is_a_page_is_one_the_browser_goes_to() {
+        let req = |method: &str, headers: &[(&str, &str)]| crate::replay::Request { method: method.into(), url: "https://shop.example/sch?q=lamp".parse().unwrap(), exchange: 0, headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: None };
+        assert!(super::navigates(&req("GET", &[("Sec-Fetch-Mode", "navigate"), ("sec-fetch-dest", "document")])));
+        assert!(!super::navigates(&req("GET", &[("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")])));
+        assert!(!super::navigates(&req("POST", &[("sec-fetch-mode", "navigate")])));
     }
 }
 
