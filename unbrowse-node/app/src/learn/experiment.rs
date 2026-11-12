@@ -119,6 +119,18 @@ fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
     asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
 }
 
+/// Whether two walks speak against call `i` of the first as an answer: the second walk made it too, and either it
+/// answered the same for both values, or its answer changed and still says nothing of what its own page was asked
+/// (a map beside the results changes with the city and names no hotel). A call the second walk never made is not
+/// spoken against: the experiment says nothing of it.
+pub(super) fn speaks_against(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> bool {
+    match told(first, i, asked, second, other) {
+        Told::Deaf => true,
+        Told::Hears => says_back(first, i, asked) < 2,
+        Told::Unseen => false,
+    }
+}
+
 /// The answer two walks of a page agree on: of the first walk's candidates (`candidates`, each with whether it is the
 /// page itself), the one the second walk also made, whose answer changed with the value, and which says back what
 /// its own page was asked on the most lines. One walk ranks calls by what they carry and how they are named; two
@@ -133,7 +145,11 @@ pub(super) fn answer_of_two(first: &Trace, candidates: &[(usize, bool)], asked: 
         .filter(|(_, _, lines)| *lines >= 2)
         .collect();
     let most = heard.iter().map(|(_, _, lines)| *lines).max()?;
-    let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(_, _, lines)| *lines);
+    // Of the data calls that say it back at least half as often as the best does, one that only reads (a GET) before
+    // one that sends a body: a goal that reads is answered by a call that reads, and a page often posts what it
+    // showed to a call that records it.
+    let reads = |i: usize| first.exchanges[i].method.eq_ignore_ascii_case("GET");
+    let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(i, _, lines)| (reads(*i), *lines));
     call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).map(|(i, _, _)| *i)
 }
 
@@ -210,6 +226,20 @@ mod tests {
         let page_only = [(0, true), (1, false)];
         assert_eq!(answer_of_two(&walk("brass", false, 12), &page_only, &a, &walk("glass", false, 12), &b), Some(0), "the page, when it alone holds the records");
         assert_eq!(answer_of_two(&walk("brass", false, 0), &page_only, &a, &walk("glass", false, 0), &b), None, "nothing hears: nothing is settled");
+        // What the second walk speaks against: the strip that answers the same for both, never the search it bears
+        // out, and never a call it did not make.
+        let (one, two) = (walk("brass", true, 12), walk("glass", true, 12));
+        assert!(speaks_against(&one, 2, &a, &two, &b) && !speaks_against(&one, 1, &a, &two, &b));
+        assert!(!speaks_against(&one, 1, &a, &walk("glass", false, 12), &b), "a call the second walk never made is not spoken against");
+        // A call that posts what the page showed says the value back as often as the search that read it: the read.
+        let posted = |word: &str| {
+            let mut t = walk(word, true, 12);
+            let mut log = call("POST", "https://shop.example/api/seen/create", &records(word));
+            log.request_body = Some(format!(r#"{{"shown":"{word}"}}"#));
+            t.exchanges.push(log);
+            t
+        };
+        assert_eq!(answer_of_two(&posted("brass"), &[(0, true), (1, false), (2, false), (3, false)], &a, &posted("glass"), &b), Some(1), "the call that reads, before the one that posts as much");
     }
 
     /// What two addresses were asked is what they differ by, wherever it sits: a query value, a piece of the path,
