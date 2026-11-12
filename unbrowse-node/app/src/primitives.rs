@@ -110,11 +110,15 @@ fn now_ish(ts: &str) -> bool {
     ts.parse::<i128>().is_ok_and(|t| (now - t).abs() < 600_000)
 }
 
-/// A row's page: a list for the results, the helpers every row's script uses, and the row's own script.
+/// A row's page: what any search page has (links to the rest of the site, a box to type in), a list for the results,
+/// the helpers every row's script uses, and the row's own script. A page with a script, nothing to type in and no
+/// link home is what a site's check for a person looks like (`page::a_door`), and these are pages.
 fn page(title: &str, extra: &str, script: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>{extra}</head>\
-         <body><h1>{title}</h1><ul id=\"results\"></ul><script>\n\
+         <body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+         <h1>{title}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form>\
+         <ul id=\"results\"></ul><script>\n\
          function show(data) {{ var ul = document.getElementById('results'); (data.results || []).forEach(function (r) {{ var li = document.createElement('li'); li.textContent = r.title + ' ' + r.price; ul.appendChild(li); }}); }}\n\
          function json(r) {{ return r.json(); }}\n\
          var q = new URLSearchParams(location.search).get('q') || '';\n\
@@ -325,6 +329,8 @@ pub fn site() -> String {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
             tx.send(listener.local_addr().expect("its address")).expect("the test waits for it");
             let app = Router::new()
+                .route("/", get(|| async { Html("<!doctype html><html><head><title>A shop</title></head><body><h1>A shop</h1><p>Pots, pans and things to boil water in.</p><a href=\"/p/plain\">Search</a></body></html>") }))
+                .route("/about", get(|| async { Html("<!doctype html><html><head><title>About this shop</title></head><body><h1>About this shop</h1><p>It sells nothing: it is a fixture.</p><a href=\"/\">Home</a></body></html>") }))
                 .route("/p/{id}", get(a_page))
                 .route("/s/{name}", get(a_script))
                 .route("/api/{id}/search", get(search))
