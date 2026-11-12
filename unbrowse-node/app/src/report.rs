@@ -1,7 +1,9 @@
 //! Bug reports: an agent says what went wrong (`unbrowse_report`), or the node notices it itself (a panic, an internal
-//! error, a route that still failed after its page was walked again), and the node sends a scrubbed report to the
-//! report relay (`unbrowse-telemetry/`, `POST /v1/reports`). The relay files it as a public issue on
-//! unbrowse-ai/unbrowse, or counts it on the issue its problem already has.
+//! error, a route that still failed after its page was walked again, a route made from another identity's body that
+//! ran and failed), and the node sends a scrubbed report to the report relay (`unbrowse-telemetry/`,
+//! `POST /v1/reports`). The relay files it as a public issue on unbrowse-ai/unbrowse, or counts it on the issue its
+//! problem already has. A failed fetch is reported here and in telemetry, never on the chain
+//! (`decide.failures-reported-off-chain`): see [`failed_use`].
 //!
 //! What a report holds is fixed ([`FIELDS`], the relay's `schema.json` `reports`), and every value is scrubbed here
 //! before it leaves, then again by the relay: text is decoded first; a URL keeps its scheme, site and path (ids in the
@@ -1110,8 +1112,9 @@ fn still_on(cfg: &Config) -> bool {
 /// What a report holds, in one line, for `unbrowse-node reports` and the first-run notice.
 pub const WHAT: &str = "what the agent says went wrong (scrubbed: no query strings, emails, numbers, tokens, secrets, vault references \
 or your names), the route's shape (method, site, plain path words, input names: never input values, cookies, headers or bodies), \
-the status or kind of the agent's last error (never what the site said), the node's version and OS. It becomes a public GitHub \
-issue on unbrowse-ai/unbrowse";
+the status or kind of the agent's last error (never what the site said), the node's version and OS; and, made by the node itself, \
+a route call or paid fetch of another contributor's route that failed, by its kind of failure, step and status and the route's shape. \
+It becomes a public GitHub issue on unbrowse-ai/unbrowse";
 pub const HOW_TO_STOP: &str = "turn them off with `unbrowse-node reports off` or UNBROWSE_REPORTS=0 (telemetry off turns them off too)";
 
 /// `unbrowse-node reports [on|off]`.
@@ -1568,6 +1571,51 @@ pub fn by_node(kind: &str, summary: &str, tool: Option<&'static str>, route: Opt
     enqueue(&report, now);
     if let Some(w) = WAKE.get() {
         w.notify_one();
+    }
+}
+
+/// Whether a route use that ran and failed becomes a report of the node's own: a route made from another identity's
+/// body (`fetched`), which this node can't walk again as its own, so the rule for its own routes (still failing after
+/// a walk) never reaches it; and failed as `api::call::use_failed` judges a use, the judgment that demotes the entry
+/// (R5.4). Not when its variant is `Transport`: the node's own connection failed, which says nothing of the route.
+pub fn reports_failed_use(fetched: bool, variant: Option<&str>) -> bool {
+    fetched && variant.is_some_and(|v| telemetry::failure_class(Some(v)) != "transport")
+}
+
+#[cfg(test)]
+mod failed_use_tests {
+    use super::*;
+
+    /// A failed use of a route made from another identity's body is reported by the node; one of its own route, or a
+    /// connection of the node's own that failed, isn't (its own route is reported once a walk of its page still fails).
+    #[test]
+    fn a_failed_network_route_is_reported_and_a_connection_of_the_nodes_own_is_not() {
+        assert!(reports_failed_use(true, Some("Failed: step 1 of 2 answered 500")));
+        assert!(reports_failed_use(true, Some("NotAnAnswer: the target answered 200, not with an answer")));
+        assert!(!reports_failed_use(false, Some("Failed: step 1 of 2 answered 500")), "a route of its own");
+        assert!(!reports_failed_use(true, Some("Transport")), "the node's own connection");
+        assert!(!reports_failed_use(true, None), "nothing to say of it");
+    }
+}
+
+/// What a failed route use told each channel, for a test: the route's id, the telemetry event and class, and whether
+/// a report was asked for.
+#[cfg(test)]
+pub static FAILED_USES: Mutex<Vec<(String, &'static str, &'static str, bool)>> = Mutex::new(Vec::new());
+
+/// A route use an agent made that ran and failed (`api::call::use_failed`): counted in telemetry, by its event
+/// (`fetch_failed` when `paid`, a fetch of another identity's entry; else `route_failed`) and its failure's class alone,
+/// and, for a route made from another identity's body (`reports_failed_use`), reported as the node's own: its variant
+/// and status and the route's shape, never what the site said. Each goes only as its own switch allows, and one
+/// problem is reported at most once a day (`by_node`). Nothing is said of the entry, its contributor or the payment.
+pub fn failed_use(route: &store::Route, paid: bool, ms: u64, variant: Option<&str>) {
+    let class = telemetry::failure_class(variant);
+    telemetry::failed_use(paid, Some(Duration::from_millis(ms)), class);
+    let report = reports_failed_use(route.fetched.is_some(), variant);
+    #[cfg(test)]
+    FAILED_USES.locked().push((route.id.clone(), telemetry::failed_use_event(paid), class, report));
+    if let (true, Some(v)) = (report, variant) {
+        by_node("failed", "a route made from another contributor's body ran and failed", None, Some(route), v);
     }
 }
 

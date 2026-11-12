@@ -332,6 +332,26 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u3
     Ok(owed)
 }
 
+/// Whether the streams `counts` names (in `folder`) hold a passed line on `entry` that a bounty posted before `after`
+/// (this machine's clock, as the line's own time is) counts. A bounty counts a line when it is claimed
+/// (`CoinBounties.lastCounted`, which a claim sets): so a line still unclaimed and not lapsed counts, as does one
+/// written after `after`, claimed or not. A file that doesn't read answers yes: the node never pays for a line on a
+/// doubt (`autobounty::line_due`).
+pub fn counted_line_since(folder: &std::path::Path, entry: FixedBytes<32>, after: u64, counts: impl Fn(u32, u64) -> bool) -> bool {
+    let Ok(files) = std::fs::read_dir(folder) else { return false };
+    for f in files {
+        let Ok(f) = f else { return true };
+        if !file_stream(&f.file_name().to_string_lossy()).is_some_and(|(a, e)| counts(a, e)) {
+            continue;
+        }
+        let Ok(lines) = store::read_json_strict::<Vec<Receipt>>(&f.path(), &unbrowse_files::RECEIPTS) else { return true };
+        if lines.iter().any(|r| r.entry == Some(entry) && r.passed && !r.lapsed && (!r.claimed || r.at > after)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The decimals of the USDC the deployment the node runs on counts in, as its lines are made in units of it
 /// (`line_of`): what the cap and the deposit are judged in before a line is signed. Set when the deployment is taken.
 static LINE_DECIMALS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(18);

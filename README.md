@@ -172,11 +172,11 @@ UNBROWSE_TELEMETRY=0             # in the environment: off, whatever the file sa
 
 | Field | What it is |
 |---|---|
-| `event` | `node_start` (the node started) or `tool_call` (an agent called a tool) |
+| `event` | `node_start` (the node started), `tool_call` (an agent called a tool), `route_failed` (a route the node keeps ran and failed) or `fetch_failed` (a paid fetch of another node's route failed) |
 | `version`, `os` | the node's version, and `macos`, `linux` or `windows` |
 | `install_id` | a random id drawn once for this install, tied to nothing else: not your identity, account, machine or name |
 | `tool` | which agent tool or API route: `unbrowse_do`, `unbrowse_call`, `/v1/routes/{id}/call`, … (never which route) |
-| `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, … |
+| `outcome`, `error_class` | `ok`, `failed` (the site's call failed) or `error` (the node refused it), and a coarse class: `not_found`, `forbidden`, `site`, …; for a failed route or fetch, the kind of failure from a fixed list (`http`, `door`, `shape_mismatch`, `no_body`, …) |
 | `duration_ms` | how long the call took |
 
 **Never sent:** URLs, sites or host names, page content, requests or answers, route ids, goals or inputs, cookies,

@@ -318,6 +318,14 @@ pub async fn bounty_share_left(chain: &Chain, id: u64, entry: FixedBytes<32>) ->
     Ok(!left.is_zero())
 }
 
+/// When `payer`'s latest counting line on `entry` was claimed, while a bounty for its site was open: the chain's
+/// timestamp (`CoinBounties.lastCounted`), 0 for none. A bounty posted before it can be confirmed by `payer`.
+pub async fn bounty_last_counted(chain: &Chain, entry: FixedBytes<32>, payer: Address) -> Result<u64, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    CoinBounties::new(bounties_of(&d)?, &p).lastCounted(entry, payer).call().await.map_err(|e| e.to_string())
+}
+
 /// The entries of the bounty's site this node knows of that a use counted for while it was open, by the USDC
 /// `CoinBounties.useOf` reads: those `releaseByUse` releases a share to.
 pub async fn bounty_used_entries(chain: &Chain, id: u64) -> Result<Vec<(FixedBytes<32>, f64)>, String> {

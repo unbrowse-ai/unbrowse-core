@@ -318,6 +318,12 @@ choice, kept in `~/.unbrowse/telemetry.json` with the random install id; `UNBROW
 OS and the install id: the full list, and what is never sent, is in the [README](../README.md#usage-telemetry). The
 code is `app/src/telemetry.rs`; the worker that takes the events is [`unbrowse-telemetry`](../unbrowse-telemetry).
 
+A failed call is never reported on the chain. A route call or paid fetch that ran and failed is counted here instead
+(`route_failed`, or `fetch_failed` for a paid fetch of another identity's entry), by its kind of failure alone. With
+bug reports on (`unbrowse-node reports on`), a failed call of a route made from another contributor's body is also
+filed by the node as an issue on unbrowse-ai/unbrowse: its kind of failure, step and status and the route's shape,
+never what the site said, at most once a day for one problem.
+
 A node whose owner has linked their wallet (signed in with Privy) also tells the site three events while telemetry is
 on: `node_started`, `owner_linked` and `owner_unlinked`. Each is signed by the node's key and carries the owner's link,
 so the site counts only events a node really sent, under the wallet that owns it (`link::tell`). These name the node's
