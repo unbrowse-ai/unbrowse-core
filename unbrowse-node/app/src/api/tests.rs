@@ -492,6 +492,35 @@ fn fake_browser(home: &std::path::Path, name: &str, reply: Value) -> std::path::
     door
 }
 
+#[cfg(unix)]
+fn fake_browser_fault(home: &std::path::Path, name: &str, delay: bool) -> std::path::PathBuf {
+    use std::io::{BufRead, Write};
+    let ws = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = ws.local_addr().unwrap().port();
+    std::thread::spawn(move || for stream in ws.incoming().flatten() {
+        std::thread::spawn(move || {
+            let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+            while let Ok(msg) = socket.read() {
+                let Ok(text) = msg.to_text() else { continue };
+                let Ok(cmd) = serde_json::from_str::<Value>(text) else { continue };
+                if cmd["method"] == "Storage.getCookies" {
+                    if delay { std::thread::sleep(std::time::Duration::from_secs(11)); }
+                    else { return; }
+                }
+                let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(json!({"id":cmd["id"],"result":{"cookies":[]}}).to_string()));
+            }
+        });
+    });
+    let dir=home.join("browser"); std::fs::create_dir_all(&dir).unwrap();
+    let door=dir.join(format!("{name}.sock"));
+    let listener=std::os::unix::net::UnixListener::bind(&door).unwrap();
+    std::thread::spawn(move || for stream in listener.incoming().flatten() {
+        let mut reader=std::io::BufReader::new(stream.try_clone().unwrap()); let mut line=String::new(); let _=reader.read_line(&mut line);
+        let mut out=stream; let _=writeln!(out,"{}",json!({"success":true,"data":{"cdpUrl":format!("ws://127.0.0.1:{port}/devtools/browser/fault")}}));
+    });
+    door
+}
+
 /// Only a session read whole lets an agent's answer out. A browser's reply to which cookies it holds lets it out when
 /// it is a list of cookies (an empty one included), and its values are masked; a reply of another shape (no list, a
 /// cookie with no value) refuses the answer. A jar written as this build writes one lets it out, masked, and so does a
@@ -535,6 +564,11 @@ fn only_a_session_read_whole_lets_an_answer_out() {
         } else {
             refused(r, what);
         }
+    }
+    for (name, delay) in [("slow", true), ("dropped", false)] {
+        let door=fake_browser_fault(&home,name,delay);
+        refused(answer("a blocked browser inventory still refuses"),name);
+        let _=std::fs::remove_file(door);
     }
     // The jars.
     std::fs::create_dir_all(store::jars_dir()).unwrap();
