@@ -339,15 +339,13 @@ fn richest_list<'f>(fields: &[&'f Field]) -> Option<&'f str> {
     by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
 }
 
-/// The words of a key that say its number is what the thing costs.
-const COSTS: [&str; 5] = ["price", "fare", "cost", "amount", "fee"];
 
 /// Whether a field is a price: text that shows an amount of money, or a number whose own key names one
 /// (`totalPrice`, `fare`, `amount`), as an API hands a price over without its currency sign.
 fn priced(f: &Field) -> bool {
     let figure = f.kind == "number" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
     // By its own key: a discount or a tax kept under `price` is a part of the price, not the price.
-    f.kind == "money" || (figure && name_words(leaf(&f.path)).iter().any(|w| COSTS.contains(&singular(w))))
+    f.kind == "money" || (figure && name_words(leaf(&f.path)).iter().any(|w| crate::goal::names_a_cost(w)))
 }
 
 /// How deep a field sits in its record: the keys between the record and it (`items[].title` is 1, `items[].price.label.title` 3).

@@ -87,21 +87,19 @@ fn word_in(said: &str) -> Option<String> {
 /// its address. One walk cannot tell `/search/lamps/` from `/lamps/search/`: a page hands both words on to its calls.
 /// The site can: the page is asked for with one piece at a time replaced by a word nobody searches for, and a piece
 /// whose replacement is no page at all (404, 410) while another's still is one is part of the address, not a value.
-/// With one piece, or when every replacement is gone or none is, nothing is concluded. `status_of` is the site's
-/// status for an address, None when it did not answer.
-pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], status_of: &mut impl FnMut(&str) -> Option<u16>) -> Vec<String> {
-    if in_path.len() < 2 {
+/// A lone piece is told from a word the page was asked in its query (`asked_in_query`): `/search/?q=lamps` is still
+/// a page for another `q`, and no page at all without `search`. With nothing to tell a piece from, or when every
+/// replacement is gone or none is, nothing is concluded. `status_of` is the site's status for an address, None when
+/// it did not answer.
+pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_query: &[String], status_of: &mut impl FnMut(&str) -> Option<u16>) -> Vec<String> {
+    if in_path.is_empty() || in_path.len() + asked_in_query.len().min(1) < 2 {
         return Vec::new();
     }
-    let gone: Vec<(String, Option<bool>)> = in_path
-        .iter()
-        .map(|(_, value)| {
-            let there = experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other));
-            (value.clone(), there.map(|status| matches!(status, 404 | 410)))
-        })
-        .collect();
-    let (is_gone, stays) = (gone.iter().any(|(_, g)| *g == Some(true)), gone.iter().any(|(_, g)| *g == Some(false)));
-    if !(is_gone && stays) {
+    let mut gone_at = |value: &String| experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other)).map(|status| matches!(status, 404 | 410));
+    let gone: Vec<(String, Option<bool>)> = in_path.iter().map(|(_, value)| (value.clone(), gone_at(value))).collect();
+    // The page for another value in its query, asked only when the path's own pieces do not already show one staying.
+    let stays = gone.iter().any(|(_, g)| *g == Some(false)) || asked_in_query.first().is_some_and(|word| gone_at(word) == Some(false));
+    if !(gone.iter().any(|(_, g)| *g == Some(true)) && stays) {
         return Vec::new();
     }
     gone.into_iter().filter(|(_, g)| *g == Some(true)).map(|(value, _)| value).collect()
@@ -115,7 +113,9 @@ pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(Str
         let req = unbrowse_learn::replay::Request { method: "GET".into(), url: address.parse().ok()?, exchange: 0, headers: Vec::new(), body: None };
         unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok().map(|got| got.status)
     };
-    let address = of_the_address(url, &in_path, &mut status_of);
+    // The words the page's query was asked, less any the path holds too.
+    let in_query: Vec<String> = walk_inputs(url, &[], &[]).into_iter().map(|i| i.value).filter(|v| v.chars().count() >= 2 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && !in_path.iter().any(|(_, p)| p == v)).collect();
+    let address = of_the_address(url, &in_path, &in_query, &mut status_of);
     if address.is_empty() {
         return in_path;
     }
@@ -199,6 +199,34 @@ pub(super) fn agreed(walks: &Walks, first: &WalkView, url: &str, goal: &str, sec
     let shown = page_shown(&a.exchanges, url, &[]);
     let candidates: Vec<(usize, bool)> = first.candidates.iter().filter(|c| may_answer(a, c.index, goal, url, &asked, &shown, &first.site)).map(|c| (c.index, c.page)).collect();
     experiment::answer_of_two(a, &candidates, &asked, b, &other)
+}
+
+/// What a proposer is asked for the answer.
+const ANSWER: &str = "This is one page of a website walked twice in a browser, for two values (walks a and b), for the goal given. Each call lists what it sent, what it answered, how many lines of its answer say the asked value, and what the other walk says of it (hears: its answer changed with the value; deaf: it did not; unseen: the other walk has no such call). Name the one call of walk a that a person asking for the goal came for: the list of results itself, not suggestions, a completion, tracking, configuration, a side panel, or the details of one result. The page itself is a valid answer when it holds the results and no call does. Answer with JSON only: {\"answer\": \"<the id of the call in walk a, such as a:123>\", \"why\": \"<one sentence>\"}.";
+
+/// The call a proposer names as the answer, as a candidate of the first walk, when a proposer is configured: it is
+/// shown both walks of the page as one graph (`sitegraph`), with nothing the session holds. None when there is no
+/// proposer, it names no call of the first walk's, or what it names is no candidate.
+pub(super) fn proposed_answer(walks: &Walks, first: &WalkView, url: &str, goal: &str, second: &Second) -> Option<usize> {
+    let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
+    let graph = {
+        let guard = walks.0.locked();
+        let (a, b) = (&guard.get(&first.walk)?.trace, &guard.get(&second.view.walk)?.trace);
+        sitegraph::for_a_proposer(sitegraph::of_two_walks(goal, (url, a), (&second.url, b), None))
+    };
+    let ask = serde_json::json!({ "ask": "answer", "instruction": ANSWER, "graph": graph });
+    let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
+    let index = answer_in(&said)?;
+    let known = first.candidates.iter().any(|c| c.index == index);
+    eprintln!("   [trial] the proposer names call {index} as the answer{}", if known { "" } else { ": no candidate of this walk" });
+    known.then_some(index)
+}
+
+/// The call in a proposer's answer: `{"answer": "a:123"}`, wherever it sits in what it wrote. Only a call of the
+/// first walk is one the learn can keep.
+fn answer_in(said: &str) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_str(said.get(said.find('{')?..=said.rfind('}')?)?).ok()?;
+    v.get("answer")?.as_str()?.trim().strip_prefix("a:")?.parse().ok()
 }
 
 /// `route`, just learned from a walk of `url`, held to the second walk's word. Answering it, the route is marked as
@@ -374,16 +402,22 @@ mod tests {
         let url = "https://shop.example/search/iphone%2015/";
         let in_path = vec![("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())];
         let mut site = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
-        let address = of_the_address(url, &in_path, &mut site);
+        let address = of_the_address(url, &in_path, &[], &mut site);
         assert_eq!(address, vec!["search".to_string()]);
         assert_eq!(renamed(url, in_path.clone(), &address), vec![("search".to_string(), "iphone 15".to_string())]);
         let mut all_gone = |_: &str| Some(404);
-        assert!(of_the_address(url, &in_path, &mut all_gone).is_empty(), "every replacement gone says nothing");
+        assert!(of_the_address(url, &in_path, &[], &mut all_gone).is_empty(), "every replacement gone says nothing");
         let mut refused = |_: &str| Some(403);
-        assert!(of_the_address(url, &in_path, &mut refused).is_empty(), "a door says nothing");
+        assert!(of_the_address(url, &in_path, &[], &mut refused).is_empty(), "a door says nothing");
         let mut silent = |_: &str| None;
-        assert!(of_the_address(url, &in_path, &mut silent).is_empty());
-        assert!(of_the_address(url, &in_path[1..], &mut site).is_empty(), "one piece has nothing to be told from");
+        assert!(of_the_address(url, &in_path, &[], &mut silent).is_empty());
+        assert!(of_the_address(url, &in_path[1..], &[], &mut site).is_empty(), "one piece has nothing to be told from");
+        // A lone piece beside a value in the query: the page is still one for another query, and none without the piece.
+        let page = "https://shop.example/search/?q=lamps";
+        let lone = vec![("part0".to_string(), "search".to_string())];
+        let mut by_query = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
+        assert_eq!(of_the_address(page, &lone, &["lamps".to_string()], &mut by_query), vec!["search".to_string()]);
+        assert!(of_the_address(page, &lone, &[], &mut by_query).is_empty());
     }
 
     /// A proposer's answer is read for its word wherever it sits in what it wrote, and nothing else of it is used.
@@ -406,6 +440,16 @@ mod tests {
         assert!(before.iter().any(|(_, v)| v == "search"), "one walk takes the address word for a value: {before:?}");
         note_address(url, &["search".to_string()]);
         assert_eq!(path_inputs(url, "search the market", &trace).0, vec![("search".to_string(), "desk lamp".to_string())]);
+    }
+
+    /// A proposer's answer names a call of the first walk by its id; anything else names nothing.
+    #[test]
+    fn a_proposers_answer_names_a_call_of_the_first_walk() {
+        assert_eq!(answer_in(r#"{"answer": "a:123", "why": "the list"}"#), Some(123));
+        assert_eq!(answer_in("```json\n{\"answer\":\"a:7\"}\n```"), Some(7));
+        assert_eq!(answer_in(r#"{"answer": "b:9"}"#), None, "a call of the second walk is not one the learn can keep");
+        assert_eq!(answer_in(r#"{"answer": "GET shop.example/api"}"#), None);
+        assert_eq!(answer_in("the search call"), None);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
