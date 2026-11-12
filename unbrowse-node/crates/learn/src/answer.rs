@@ -133,7 +133,10 @@ pub fn said_failure(body: &Value) -> Option<String> {
     // A GraphQL answer says how it went in its own shape: errors and no data is a request that failed, whatever its
     // extensions say about how long it took.
     let graphql = o.keys().all(|k| matches!(k.as_str(), "errors" | "data" | "extensions"));
-    if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(Value::is_null) {
+    // Data whose every field came back null is no data either: each field the request asked for failed, and the
+    // answer names them only to say so (`{"searchPosts": null}` beside "Access denied").
+    let no_data = |d: &Value| d.is_null() || d.as_object().is_some_and(|m| m.values().all(Value::is_null));
+    if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(no_data) {
         return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)));
     }
     let failed: Vec<(&String, &Value)> = o.iter().filter(|(k, v)| says_failed(k, v)).collect();
@@ -332,6 +335,12 @@ mod tests {
         assert!(said_failure(&keyless).is_some_and(|m| m.contains("valid auth key")));
         let graphql = json!({ "data": null, "errors": [{ "message": "Cannot query field" }] });
         assert_eq!(said_failure(&graphql).as_deref(), Some("Cannot query field"));
+        // Every field asked for came back null: refused, however the answer names them.
+        let refused = json!({ "errors": [{ "message": "Access denied", "extensions": {} }], "data": { "searchPosts": null } });
+        assert_eq!(said_failure(&refused).as_deref(), Some("Access denied"));
+        // One field failed beside one that answered: a partial result is still an answer.
+        let partial = json!({ "errors": [{ "message": "Timeout" }], "data": { "ads": null, "posts": [{ "title": "a" }] } });
+        assert_eq!(said_failure(&partial), None);
         // A gateway that answers 200 with its outcome as a list of codes, under a name of its own, and an empty data
         // member: the code says it failed (a search kept as a route answered "the token is empty" to every call).
         let coded = json!({ "api": "shop.search.recommend", "data": {}, "ret": ["FAIL_SYS_TOKEN_EMPTY::the token is empty"], "traceId": "d74c5c5217943804162331588e6264", "v": "1.0" });
