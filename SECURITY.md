@@ -367,6 +367,21 @@ owner's own account.
   (`mint::browser_cookie_list`): a query that failed, timed out or answered in another shape is asked again, up to
   three times, and a walk that still has no answer fails plainly; a heal then changes none of the jar's cookies. No
   cookie is ever kept on the capture's word alone.
+- **A proposer program the owner configures is shown the walk it is asked about.** With `UNBROWSE_PROPOSE_PROGRAM`
+  set (off unless the owner sets it), the learner hands that command, at learn time, the goal, the page's address,
+  what the page was asked, the words the page offers, and for each call that could be the answer its place, the
+  names of its answer's fields and what it sent, each value cut to 80 characters (`learn/sitegraph.rs`,
+  `learn/trial.rs`). What the site gave the session to hand back (a cookie's value, a token an answer delivered:
+  `provenance::session_values`) is named `{session}` there, a value of the address's query that was not asked is
+  named by its key alone, and no header or cookie is included. What still reaches it: the caller's own values, the
+  address's path, and values a call sent that the walk cannot trace to the session (shorter than six characters, a
+  plain word, or made by the page's code). Words the page offers are the page's text, so a page can write to that
+  program's input; its answer is used only as a word to ask the site or as the number of a call the walk already
+  holds. The program runs as the owner and sends what it is given wherever the owner pointed it.
+- **A learn walks the page twice.** A page learned for a caller's value is walked a second time for another word
+  (one the page offers, or the proposer's), in the same browser profile as the first. That is one more load of the
+  same site's page with one value of its address changed, by the same caller; an agent that may learn a page could
+  already load it, and what a signed-in page's own code sends when it loads is the page's (the first limit above).
 
 ### References
 
