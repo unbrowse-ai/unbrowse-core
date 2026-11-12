@@ -241,6 +241,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         b
     };
+    // A route judged wrong for a page (by an agent, or by the node when the site showed it deaf to what was asked) is
+    // never handed over as what the browsing learned or as the route for its goal.
+    let routes: Vec<store::Route> = routes.into_iter().filter(|r| r.judged.wrong.is_empty()).collect();
     let learned: Vec<Value> = crate::browse::learned(&on, &session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
