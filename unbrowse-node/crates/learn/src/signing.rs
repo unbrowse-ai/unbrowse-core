@@ -246,10 +246,23 @@ pub fn discover(graph: &mut Graph, trace: &Trace, probes: &[Probe], env: &crate:
     let mut kept: Vec<Script> = Vec::new();
     for step in &mut graph.steps {
         let mut page_producers: Vec<crate::graph::PageProducer> = Vec::new();
+        let (step_method, step_url) = (step.method.clone(), step.url.clone());
         for field in &mut step.fields {
             // A value the page's code makes is either what the graph knows is computed, or one it saw once with no
             // source of its own (`Unconfirmed`): a signature is exactly that — a value that changed every walk.
             if !matches!(field.class, Class::Computed | Class::Unconfirmed { .. }) {
+                continue;
+            }
+            // A value in the call's own address that reads as a hash: where the walks hold the call more than once,
+            // its recipe is searched for among what the call itself carries, and kept when it rebuilds every sighting.
+            if let crate::slots::Loc::Query(key) = &field.loc {
+                if let Some(recipe) = searched(&step_method, &step_url, key, trace, history) {
+                    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                        eprintln!("   [sign] recipe at query {key}, by search: {:?} over {} parts", recipe.algo, recipe.parts.len());
+                    }
+                    field.class = Class::Recipe { recipe };
+                    found += 1;
+                }
                 continue;
             }
             let Some(name) = named(&field.loc) else { continue };
@@ -526,6 +539,12 @@ pub enum Part {
     Fresh { template: String },
     /// A literal, kept as it was. Only an empty one is fitted: any other could be a per-call value frozen.
     Constant { value: String },
+    /// A value the call's own address sends, by its key: the request's as it stands when the value is made, so a
+    /// caller's word and the call's own time are hashed as they are sent.
+    Query { key: String },
+    /// One piece of a session value, by cookie name: the cookie split at `separator`, counted from zero. A site
+    /// hands a token and its expiry over in one cookie and signs with the token alone.
+    CookiePiece { name: String, separator: String, index: usize },
 }
 
 /// A producer expressed as what it is: a hash over a joined tuple of the call and the session, fitted from what the
@@ -550,6 +569,8 @@ fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>,
         Part::Cookie { name } => cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))?.1.clone(),
         Part::Constant { value } => value.clone(),
         Part::Fresh { template } => render(template, now_ms, digits),
+        Part::Query { key } => request.url.query_pairs().find(|(k, _)| k == key)?.1.into_owned(),
+        Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name)?.1.split(separator.as_str()).nth(*index)?.to_string(),
     })
 }
 
@@ -574,6 +595,123 @@ fn render(template: &str, now_ms: u64, digits: &mut impl FnMut(usize) -> String)
 }
 
 /// The recipe's value for a call: the parts joined and hashed.
+/// The recipe for the value a step's call sends under `key` in its address, searched for over every sighting of
+/// that call in this walk and the page's earlier ones (`fit_by_search`). None when the call was seen once, its
+/// values under `key` never differ, or nothing the call carries makes them.
+fn searched(method: &str, address: &str, key: &str, trace: &Trace, history: &[(Trace, Vec<Probe>)]) -> Option<Recipe> {
+    let path = url::Url::parse(address).map(|u| u.path().to_string()).unwrap_or_else(|_| address.split('?').next().unwrap_or_default().to_string());
+    // Each sighting: the value, the request as sent, its body and its cookies.
+    let seen: Vec<(String, crate::replay::Request, Option<String>, Vec<(String, String)>)> = std::iter::once(trace)
+        .chain(history.iter().map(|(t, _)| t))
+        .flat_map(|t| t.exchanges.iter())
+        .filter(|e| e.method == method && e.url.path() == path)
+        .filter_map(|e| {
+            let value = e.url.query_pairs().find(|(k, _)| k == key)?.1.into_owned();
+            let request = crate::replay::Request { method: e.method.clone(), url: e.url.clone(), exchange: 0, headers: Vec::new(), body: None };
+            Some((value, request, e.request_body.clone(), e.cookies()))
+        })
+        .collect();
+    let distinct: std::collections::BTreeSet<&str> = seen.iter().map(|(v, ..)| v.as_str()).collect();
+    if distinct.len() < 2 {
+        return None;
+    }
+    let sightings: Vec<Sighting<'_>> = seen.iter().map(|(value, request, body, cookies)| Sighting { value, request, body: body.as_deref(), cookies }).collect();
+    fit_by_search(&sightings, key)
+}
+
+/// One sighting of a value the page's code made: the value, and the request that carried it.
+pub struct Sighting<'a> {
+    pub value: &'a str,
+    pub request: &'a crate::replay::Request,
+    pub body: Option<&'a str>,
+    pub cookies: &'a [(String, String)],
+}
+
+/// The most candidates a search hashes: enough for four parts of a busy call, and over in a moment.
+const MOST_TRIED: usize = 6_000_000;
+
+/// A recipe for a value the page's code made, found by search where no probe saw what was hashed: the value is a
+/// hash by its length, and what a page hashes into a signature is what the call itself carries (its query values,
+/// its body, the pieces of its session's cookies), joined by a separator. Every ordered choice of two to four of
+/// those is hashed and held against the first sighting; one that matches is kept only if it rebuilds every other
+/// sighting too, and there must be another: one sighting could be a coincidence of parts. `own` is the key the value
+/// itself sits under, which a page cannot have hashed. Search proposes; the walk's own values verify.
+pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
+    let (first, rest) = sightings.split_first()?;
+    if rest.is_empty() || !first.value.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let algo = match first.value.len() {
+        32 => Algo::Md5,
+        40 => Algo::Sha1,
+        64 => Algo::Sha256,
+        _ => return None,
+    };
+    let upper = first.value.chars().any(|c| c.is_ascii_uppercase());
+    if upper {
+        return None;
+    }
+    // What the call carries, each with how a recipe names it.
+    let mut held: Vec<(Part, String)> = first.request.url.query_pairs().filter(|(k, v)| k != own && !v.is_empty()).map(|(k, v)| (Part::Query { key: k.into_owned() }, v.into_owned())).collect();
+    held.truncate(16);
+    if let Some(body) = first.body.filter(|b| !b.is_empty()) {
+        held.push((Part::Body, body.to_string()));
+    }
+    for (name, value) in first.cookies.iter().filter(|(_, v)| v.len() >= 8).take(24) {
+        held.push((Part::Cookie { name: name.clone() }, value.clone()));
+        for separator in ["_", ".", "|"] {
+            if value.contains(separator) {
+                held.push((Part::CookiePiece { name: name.clone(), separator: separator.into(), index: 0 }, value.split(separator).next().unwrap_or_default().to_string()));
+            }
+        }
+    }
+    held.retain(|(_, v)| !v.is_empty());
+    let mut tried = 0usize;
+    let holds = |recipe: &Recipe| rest.iter().all(|s| compute_with(recipe, s.request, s.body, s.cookies, 0, |_| String::new()).as_deref() == Some(s.value));
+    for count in 2..=4usize.min(held.len()) {
+        let mut at = vec![0usize; count];
+        loop {
+            // No part twice: a page hashes each thing it carries once.
+            if (0..count).all(|i| (0..i).all(|j| at[i] != at[j])) {
+                for separator in ["&", "", "|", ":"] {
+                    tried += 1;
+                    let text = at.iter().map(|&i| held[i].1.as_str()).collect::<Vec<_>>().join(separator);
+                    if algo.hash(&text) == first.value {
+                        let recipe = Recipe { algo, separator: separator.to_string(), parts: at.iter().map(|&i| held[i].0.clone()).collect() };
+                        if holds(&recipe) {
+                            return Some(recipe);
+                        }
+                    }
+                }
+                if tried > MOST_TRIED {
+                    return None;
+                }
+            }
+            // The next choice, as a number counted in base `held.len()`.
+            let mut place = count;
+            loop {
+                if place == 0 {
+                    break;
+                }
+                place -= 1;
+                at[place] += 1;
+                if at[place] < held.len() {
+                    break;
+                }
+                at[place] = 0;
+                if place == 0 {
+                    place = usize::MAX;
+                    break;
+                }
+            }
+            if place == usize::MAX {
+                break;
+            }
+        }
+    }
+    None
+}
+
 pub fn compute_with(recipe: &Recipe, request: &crate::replay::Request, body: Option<&str>, cookies: &[(String, String)], now_ms: u64, mut digits: impl FnMut(usize) -> String) -> Option<String> {
     let parts: Option<Vec<String>> = recipe.parts.iter().map(|p| part_value(p, request, body, cookies, now_ms, &mut digits)).collect();
     Some(recipe.algo.hash(&parts?.join(&recipe.separator)))
@@ -826,6 +964,35 @@ pub fn answers(trace: &Trace, site: &str) -> Vec<Answer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signature no probe saw the making of is found from the call's own parts: a hash over a piece of a session
+    /// cookie, the call's time, its key and its data, proven on a second sighting with another time and other data.
+    /// One sighting proves nothing, and a value that is no hash is not searched for.
+    #[test]
+    fn a_signature_is_fitted_from_what_the_call_itself_carries() {
+        let made = |token: &str, t: &str, data: &str| Algo::Md5.hash(&format!("{token}&{t}&24677475&{data}"));
+        let call = |t: &str, data: &str, sign: &str| crate::replay::Request {
+            method: "GET".into(),
+            url: url::Url::parse_with_params("https://api.shop.example/h5/find/1.0/", &[("jsv", "2.7.2"), ("appKey", "24677475"), ("t", t), ("sign", sign), ("api", "find"), ("data", data)]).unwrap(),
+            exchange: 0,
+            headers: Vec::new(),
+            body: None,
+        };
+        let cookies = vec![("_tk".to_string(), "5f3a9c21e4d7b8a6_1794402700000".to_string()), ("lang".to_string(), "en-SG-long".to_string())];
+        let (one, two) = (made("5f3a9c21e4d7b8a6", "1794402610160", r#"{"q":"lamps"}"#), made("5f3a9c21e4d7b8a6", "1794402629232", r#"{"q":"kettles"}"#));
+        let (first, second) = (call("1794402610160", r#"{"q":"lamps"}"#, &one), call("1794402629232", r#"{"q":"kettles"}"#, &two));
+        let sightings = [Sighting { value: &one, request: &first, body: None, cookies: &cookies }, Sighting { value: &two, request: &second, body: None, cookies: &cookies }];
+        let recipe = fit_by_search(&sightings, "sign").expect("a recipe");
+        assert_eq!(recipe.algo, Algo::Md5);
+        assert_eq!(recipe.separator, "&");
+        assert_eq!(recipe.parts, vec![Part::CookiePiece { name: "_tk".into(), separator: "_".into(), index: 0 }, Part::Query { key: "t".into() }, Part::Query { key: "appKey".into() }, Part::Query { key: "data".into() }]);
+        // A third call, never seen: the recipe makes what the page would have.
+        let third = call("1794402699999", r#"{"q":"sofas"}"#, "");
+        assert_eq!(compute_with(&recipe, &third, None, &cookies, 0, |_| String::new()), Some(made("5f3a9c21e4d7b8a6", "1794402699999", r#"{"q":"sofas"}"#)));
+        assert!(fit_by_search(&sightings[..1], "sign").is_none(), "one sighting proves nothing");
+        let plain = [Sighting { value: "not-a-hash", request: &first, body: None, cookies: &cookies }, Sighting { value: "not-a-hash", request: &second, body: None, cookies: &cookies }];
+        assert!(fit_by_search(&plain, "sign").is_none());
+    }
 
     /// Two scripts spell the header's name: one lists it among the headers a logger may read, the other writes it.
     /// With the stack that sent the call, the spelling in a script on that stack, nearest a frame, is the writer.

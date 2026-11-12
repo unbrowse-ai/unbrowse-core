@@ -18,6 +18,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     }
     let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let url = body.url.trim().to_string();
+    // A route of this site learned a moment ago is being held to a second walk: this ask waits for the verdict, so
+    // it is answered by the route that stood. Bounded: an experiment that hangs holds no one for long.
+    let waited = std::time::Instant::now();
+    while learn::verifying(&url) && waited.elapsed() < std::time::Duration::from_secs(300) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
     let routes = store::load_routes();
     // A route learned on another page holds that page's item: it does this url only where the two differ in what the
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
@@ -1138,6 +1144,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
 }
 
 pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
+    let (asked_by, page, wanted) = (who.to_string(), url.to_string(), goal.to_string());
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     let out = tokio::task::spawn_blocking(move || {
         let events = n.events.clone();
@@ -1147,11 +1154,19 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
             _ => events.tell("eye", &e),
         };
         // `learn::save_learned` logs what became of the route: learned, or an old record that stood.
-        learn::learn_goal_as(&n.walks, &url, &goal, &who, &eye, Some(&n))
+        learn::learn_goal_walked(&n.walks, &url, &goal, &who, &eye, Some(&n))
     })
     .await
     .map_err(|e| Unlearned::Hands(e.to_string()))?;
     node.events.emit("activity", ());
-    out
+    let (route, by, walk) = out?;
+    // The route answers now. Behind the answer it is held to a second walk of the page (`learn::verify_learned`):
+    // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict.
+    if !cfg!(test) {
+        let (n, who, url, goal, first) = (node.clone(), asked_by, page, wanted, route.clone());
+        learn::verification_begins(&url);
+        std::thread::spawn(move || learn::verify_learned(&n.walks, &url, &goal, &who, &walk, &first, Some(&n)));
+    }
+    Ok((route, by))
 }
 

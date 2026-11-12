@@ -132,7 +132,48 @@ pub fn context_of(method: &str, url: &str, body: Option<&str>, cookies: &[(Strin
         "body": body,
         "cookies": cookie_map,
         "headers": header_map,
+        // The time the request says it was made, when it says one: a program that reads the clock is run at that
+        // time, so a value the page mixed its clock into is rebuilt as the page built it.
+        "sent_at": time_it_carries(url, body, headers),
     })
+}
+
+/// The moment a request carries as its own, in milliseconds: the one number in its address, body or headers that
+/// reads as a time of this era (thirteen digits of milliseconds, or ten of seconds). A request that carries none,
+/// or two that differ, says nothing: the clock is then the engine's own.
+pub fn time_it_carries(url: &str, body: Option<&str>, headers: &[(String, String)]) -> Option<u64> {
+    let text = format!("{url} {} {}", body.unwrap_or_default(), headers.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(" "));
+    let mut millis: std::collections::BTreeSet<u64> = Default::default();
+    let mut seconds: std::collections::BTreeSet<u64> = Default::default();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        // A run of digits on its own: not part of a longer number, a decimal or an id with letters.
+        let alone = (start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'.')) && (i == bytes.len() || !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.'));
+        let Some(n) = alone.then(|| text[start..i].parse::<u64>().ok()).flatten() else { continue };
+        match i - start {
+            13 if (1_500_000_000_000..2_100_000_000_000).contains(&n) => {
+                millis.insert(n);
+            }
+            10 if (1_500_000_000..2_100_000_000).contains(&n) => {
+                seconds.insert(n);
+            }
+            _ => {}
+        }
+    }
+    match (millis.len(), seconds.len()) {
+        (1, _) => millis.first().copied(),
+        (0, 1) => seconds.first().map(|s| s * 1000),
+        _ => None,
+    }
 }
 
 /// The context for one sighting.
@@ -416,6 +457,48 @@ fn code_of(said: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that says when it was made is replayed at that time: a program that mixes the clock into its value
+    /// rebuilds the walk's value, and reads the page's cookies as the request carried them. A request that carries
+    /// no time, or two, leaves the clock to the engine.
+    #[test]
+    fn a_program_that_reads_the_clock_is_run_at_the_time_its_request_carries() {
+        assert_eq!(time_it_carries("https://a.example/api?t=1794402610160&appKey=24677475", None, &[]), Some(1_794_402_610_160));
+        assert_eq!(time_it_carries("https://a.example/api", Some(r#"{"ts":1794402610}"#), &[]), Some(1_794_402_610_000));
+        assert_eq!(time_it_carries("https://a.example/api?t=1794402610160&u=1794402699999", None, &[]), None, "two times say nothing");
+        assert_eq!(time_it_carries("https://a.example/api?id=17944026101601&v=3.14", None, &[]), None, "an id is no time");
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let program = "function sign(ctx) { var tk = (document.cookie.match(/tk=([^;]+)/) || [])[1]; return md5(tk + '&' + Date.now() + '&' + ctx.body); }";
+        let ctx = context_of("POST", "https://a.example/api?t=1794402610160", Some("q=lamps"), &[("tk".into(), "s3cr3t".into())], &[]);
+        let (answer, read) = crate::sandbox::run_program_read(program, &ctx, &serde_json::Value::Null, &Default::default());
+        // The same hash of the same text with the time written out: what the page would have built at that moment.
+        let written = "function sign(ctx) { return md5('s3cr3t&1794402610160&q=lamps'); }";
+        let expected = crate::sandbox::run_program(written, &serde_json::json!({}), &serde_json::Value::Null, &Default::default()).expect("the engine hashes");
+        assert_eq!(answer.as_deref(), Ok(expected.as_str()));
+        assert!(read.unanswered.is_empty(), "the cookie the request carried answers the page's read: {:?}", read.unanswered);
+    }
+
+    /// A program's reads of the world are said back with its answer: the clock, randomness, storage, the browser,
+    /// the document. A read nothing answered is named, and a program that then fails says so in its error.
+    #[test]
+    fn a_program_says_what_it_read_and_what_nothing_answered() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let storage: crate::sandbox::Storage = serde_json::from_value(serde_json::json!({ "local": { "deviceId": "d-7f3a" } })).unwrap_or_default();
+        let program = "function sign(ctx) { var t = Date.now(); var r = Math.random(); return [localStorage.getItem('deviceId'), localStorage.getItem('visit'), navigator.userAgent, document.cookie, String(t > 0 && r < 1)].join('|'); }";
+        let (answer, read) = crate::sandbox::run_program_read(program, &serde_json::json!({}), &serde_json::Value::Null, &storage);
+        assert!(answer.as_deref().is_ok_and(|v| v.starts_with("d-7f3a||")), "{answer:?}");
+        for what in ["the clock", "randomness", "localStorage deviceId", "localStorage visit", "navigator.userAgent", "document.cookie"] {
+            assert!(read.read.iter().any(|r| r == what), "{what} in {:?}", read.read);
+        }
+        assert_eq!(read.unanswered, vec!["localStorage visit".to_string(), "document.cookie".to_string()]);
+        let failing = "function sign(ctx) { return sessionStorage.getItem('token').slice(0, 4); }";
+        let error = crate::sandbox::run_program(failing, &serde_json::json!({}), &serde_json::Value::Null, &Default::default()).unwrap_err();
+        assert!(error.contains("sessionStorage token"), "the missing read is named: {error}");
+    }
 
     fn sample(url: &str, body: Option<&str>, expected: &str) -> Sample {
         Sample {
