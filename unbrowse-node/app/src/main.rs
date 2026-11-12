@@ -34,6 +34,8 @@ mod tty;
 mod owner_nodes;
 mod earnings;
 mod passkey;
+#[cfg(test)]
+mod primitives;
 mod peers;
 mod rank;
 mod recipe;
