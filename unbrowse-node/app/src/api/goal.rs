@@ -1230,7 +1230,17 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     if !cfg!(test) {
         let (n, who, url, goal, first) = (node.clone(), asked_by, page, wanted, route.clone());
         learn::verification_begins(&url);
-        std::thread::spawn(move || learn::verify_learned(&n.walks, &url, &goal, &who, &walk, &first, Some(&n)));
+        std::thread::spawn(move || {
+            // The first answer goes first. The route was learned for an ask that is being answered now, and a route
+            // that runs through the site's one browser found it held by this second walk: the answer timed out behind
+            // the experiment it was meant not to wait for. Bounded, so a route nobody calls is still checked.
+            let asked = std::time::Instant::now();
+            let called = |id: &str| store::load_route(id).is_none_or(|r| r.stats.calls > first.stats.calls);
+            while !called(&first.id) && asked.elapsed() < std::time::Duration::from_secs(90) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            learn::verify_learned(&n.walks, &url, &goal, &who, &walk, &first, Some(&n))
+        });
     }
     Ok((route, by))
 }
