@@ -92,6 +92,9 @@ fn a_chrome_shaped_transport_is_built_in_known_places() {
             "crates/learn/src/site.rs",
             // A plain request for a page nobody has walked yet: there is no sample, and the transport sends its own.
             "app/src/learn.rs",
+            // Whether an address is a page at all, with a word nobody searches for in one piece of its path: only the
+            // status is read, of an address no walk has seen.
+            "app/src/learn/trial.rs",
         ],
     );
     assert!(found.is_empty(), "a Chrome-shaped transport built in a new place; give it the walk's sample (`ChromeFetch::as_sampled`) or add the place here with why it has none:\n{}", found.join("\n"));
