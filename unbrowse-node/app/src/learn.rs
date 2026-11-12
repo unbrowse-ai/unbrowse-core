@@ -1270,24 +1270,35 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         return Hears::Unasked("none of its inputs is a word the page was asked");
     }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
-    let mut moved = walked.clone();
-    for i in &probed {
-        moved.insert(i.name.clone(), NOBODYS_WORD.to_string());
-    }
     let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
-    // No answer to a word nobody searches for is an answer: the site heard it.
-    let Some(second) = answers(&route.graph, &moved) else { return Hears::Yes };
     let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
-    let (was, now) = (said_lines(&first, &walked_words), said_lines(&second, &[NOBODYS_WORD]));
-    if was.len() < TOO_LITTLE_TO_TELL {
-        return Hears::Unasked("its answer says too little to tell two apart");
+    let was = said_lines(&first, &walked_words);
+    // Each word is moved by itself. Moved together, a setting among them (`tbm=map`) breaks the call, and a call
+    // that breaks reads as one that heard: the word beside it was never asked.
+    let mut deaf: Vec<String> = Vec::new();
+    for i in &probed {
+        let mut moved = walked.clone();
+        moved.insert(i.name.clone(), NOBODYS_WORD.to_string());
+        // No answer to a word nobody searches for says nothing of this word: the site heard it, or a setting broke.
+        let Some(second) = answers(&route.graph, &moved) else { continue };
+        let now = said_lines(&second, &[NOBODYS_WORD]);
+        if was.len() < TOO_LITTLE_TO_TELL {
+            return Hears::Unasked("its answer says too little to tell two apart");
+        }
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [hears] {}: {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", i.name, was.intersection(&now).count(), was.len(), now.len());
+        }
+        match nothing_of_its_own(&was, &now) {
+            true => deaf.push(i.name.clone()),
+            // One word changes the answer: the route hears its caller.
+            false => return Hears::Yes,
+        }
     }
-    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", was.intersection(&now).count(), was.len(), now.len());
-    }
-    match nothing_of_its_own(&was, &now) {
-        true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
-        false => Hears::Yes,
+    // Deaf only where a word that was answered left the answer as it was; where none answered, the site heard.
+    if deaf.is_empty() {
+        Hears::Yes
+    } else {
+        Hears::Deaf(deaf)
     }
 }
 
@@ -4629,6 +4640,16 @@ mod tests {
             Some(v)
         };
         assert_eq!(hears_with(&route(false), &asked, &mut echoes), Hears::Deaf(vec!["q".to_string()]));
+        // A setting beside the word (`kind=shop`) breaks the call when it is moved; the word moved by itself leaves
+        // the answer as it was. The broken call says nothing: the route is deaf to the word.
+        let two = {
+            let mut r = route(false);
+            r.inputs.push(store::RouteInput { name: "kind".into(), secret: false, default: Some("shop".into()), file: false, optional: false, options: Vec::new() });
+            r
+        };
+        let both = vec!["flask".to_string(), "shop".to_string()];
+        let mut setting = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| (i["kind"] == "shop").then(|| list("popular lamp"));
+        assert_eq!(hears_with(&two, &both, &mut setting), Hears::Deaf(vec!["q".to_string()]));
         // Not asked: the page makes the call, or the page was asked nothing the route takes.
         let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("a route that is not asked sends nothing") };
         assert!(matches!(hears_with(&route(true), &asked, &mut never), Hears::Unasked(_)));
