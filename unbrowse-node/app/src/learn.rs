@@ -2977,6 +2977,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         _ => None,
     };
     let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
+    // And the call a proposer names from the two walks laid out as one graph, when one is configured: which of the
+    // calls that answer is the one a person came for is not in the traffic. It is held to the same tests as any pick.
+    let mut proposed = second.as_ref().and_then(|second| trial::proposed_answer(walks, &view, url, goal, second));
     let (route, by) = loop {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
@@ -3029,7 +3032,16 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 _ => false,
             };
             let overruled = if spoken_against { agreed.take().filter(|&i| passes(i)) } else { None };
-            match overruled.map(|i| (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()])).or(one_walk) {
+            // A proposer's pick comes before both, unless the second walk made the call and it answered the same. An
+            // answer that changed and never spells the value is left to the proposer's reading: a flight list names
+            // cities and airports, never the code the page was asked with.
+            let named = proposed.take().filter(|&i| passes(i)).filter(|&i| {
+                second.as_ref().and_then(|second| guard.get(&second.view.walk).map(|other| (second, other))).is_none_or(|(second, other)| {
+                    let (asked, others) = experiment::asked_apart(url, &second.url);
+                    experiment::told(trace, i, &asked, &other.trace, &others) != experiment::Told::Deaf
+                })
+            });
+            match named.map(|i| (i, "the proposer", vec!["a proposer shown both walks of the page named this call as the answer, and the second walk does not show it deaf".to_string()])).or(overruled.map(|i| (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()]))).or(one_walk) {
                 Some(pick) => pick,
                 // Every call that answered was shown deaf: the first of them still answers this page.
                 None => match unheard.first().cloned() {
@@ -4251,7 +4263,6 @@ mod trial;
 #[cfg(test)]
 mod corpus;
 
-#[cfg(test)]
 mod sitegraph;
 
 #[cfg(test)]

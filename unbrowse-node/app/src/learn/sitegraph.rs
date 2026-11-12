@@ -144,11 +144,10 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
 /// The graph of one page walked for two values, with the engine's draft and what the experiment settled about the
 /// drafted call: each part of its request that differs between the walks, what the draft made of it, and, where the
 /// value was seen in an earlier answer on both walks at the same place, that place.
-pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Trace)) -> Value {
+pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Trace), draft: Option<&str>) -> Value {
     let (asked, other_asked) = experiment::asked_apart(first.0, second.0);
     let layers = [walk_layer("a", first.0, first.1, &asked, second.1, &other_asked), walk_layer("b", second.0, second.1, &other_asked, first.1, &asked)];
-    let draft = corpus::read(first.0, goal, first.1.clone(), &[]);
-    let at = |t: &Trace| t.exchanges.iter().rposition(|e| place_of(e).eq_ignore_ascii_case(&draft.call));
+    let at = |t: &Trace| draft.and_then(|call| t.exchanges.iter().rposition(|e| place_of(e).eq_ignore_ascii_case(call)));
     let mut settled = Vec::new();
     if let (Some(i), Some(j)) = (at(first.1), at(second.1)) {
         let (pa, pb) = (parts(&first.1.exchanges[i]), parts(&second.1.exchanges[j]));
@@ -169,15 +168,38 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
     json!({
         "goal": goal,
         "walks": layers,
-        "draft": { "answer": draft.call, "picked_by": draft.by, "inputs": draft.inputs, "nothing_kept_because": draft.none },
+        "draft": { "answer": draft },
         "differs_between_the_walks_in_the_drafted_call": settled,
     })
+}
+
+/// The graph as a proposer is sent it: the calls that could be an answer, most promising first, each cut to what
+/// tells them apart. A walk of a busy page makes hundreds of calls; a proposer asked to read them all reads none well.
+pub(super) fn for_a_proposer(mut graph: Value) -> Value {
+    for walk in graph["walks"].as_array_mut().into_iter().flatten() {
+        if let Some(obj) = walk.as_object_mut() {
+            obj.remove("session");
+        }
+        let Some(calls) = walk["calls"].as_array_mut() else { continue };
+        calls.sort_by_key(|c| std::cmp::Reverse((c["answer"]["lines_saying_the_asked_value"].as_u64().unwrap_or(0), c["answer"]["bytes"].as_u64().unwrap_or(0))));
+        calls.truncate(14);
+        for call in calls.iter_mut() {
+            if let Some(sends) = call["sends"].as_array_mut() {
+                sends.truncate(10);
+            }
+            if let Some(fields) = call["answer"]["fields"].as_array_mut() {
+                fields.truncate(10);
+            }
+        }
+    }
+    graph
 }
 
 /// What the walk did to the page and what the page then sent, and who in the page's code sent each call: the two
 /// layers a trace does not hold, read from the walk's own log. An action is a nudge (a scroll, a press of a control
 /// that asks for more) with the calls first sent within two seconds of it; a sender is the innermost frame of the
 /// stack the browser reported with the request. A log from before either was recorded yields nothing.
+#[cfg(test)]
 pub(super) fn actions_and_senders(log: &str) -> (Vec<Value>, std::collections::BTreeMap<String, String>) {
     let lines: Vec<Value> = log.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let at = |v: &Value| v.get("t").and_then(|t| t.as_f64()).unwrap_or_default();
@@ -229,7 +251,8 @@ fn the_graph_of_a_site_walked_twice() {
     }
     for (site, walks) in &by_site {
         let [(url, goal, first, log), (other_url, _, second, other_log)] = &walks[..] else { continue };
-        let mut graph = of_two_walks(goal, (url, first), (other_url, second));
+        let draft = corpus::read(url, goal, first.clone(), &[]);
+        let mut graph = of_two_walks(goal, (url, first), (other_url, second), Some(&draft.call).filter(|c| !c.is_empty()).map(String::as_str));
         // The layers a trace does not hold, laid on each walk: what the walk did, and who sent each call.
         for (n, log) in [log, other_log].into_iter().enumerate() {
             let (actions, senders) = actions_and_senders(log);
