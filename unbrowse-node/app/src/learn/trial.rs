@@ -201,21 +201,21 @@ pub(super) fn agreed(walks: &Walks, first: &WalkView, url: &str, goal: &str, sec
     experiment::answer_of_two(a, &candidates, &asked, b, &other)
 }
 
-/// `route`, just learned from walk `walk` of `url`, held to a second word. Answering it, the route is marked as
-/// having said it back. Not answering it, the page is walked for that word; the call that walk picks is kept in
-/// `route`'s place when the site answers it for this page's word too, and dropped when it does not. With no other
-/// word on the page, or a route that cannot be asked, `route` stands as it was.
+/// `route`, just learned from a walk of `url`, held to the second walk's word. Answering it, the route is marked as
+/// having said it back. Not answering it, the call the page made for that word is kept in `route`'s place when the
+/// site answers that call for this page's word too. Says, beside the route, whether the site answered a second
+/// word for it: then it hears its caller, and no other probe need ask. With no second walk, or a route that cannot
+/// be asked, `route` stands as it was and nothing is said.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal: &str, who: &str, in_path: &[(String, String)], second: Option<&Second>, is_the_page: bool) -> Route {
-    // Only the words are wanted here, not what the walk made of them: no exchanges are read.
+pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal: &str, who: &str, in_path: &[(String, String)], second: Option<&Second>, is_the_page: bool) -> (Route, bool) {
     let asked: Vec<String> = walk_inputs(url, in_path, &[]).into_iter().map(|i| i.value).collect();
-    let Some(second) = second else { return route };
+    let Some(second) = second else { return (route, false) };
     let word = second.word.clone();
     match says_back(&route, &asked, &word, &mut asks_the_site) {
-        None => route,
+        None => (route, false),
         Some(true) => {
             eprintln!("   [trial] {} {} answers \"{word}\" too", route.method, route.site);
-            route.heard.said_back = Some(word);
+            route.heard = store::Heard { probed: true, said_back: Some(word), ..Default::default() };
             let _ = store::save_route(&route);
             // The page answers both words. A data call the page made for the second word is the same answer
             // without the page around it, when the site answers that call for the first word too: the calls of
@@ -225,21 +225,21 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
                     if call.id != route.id {
                         let _ = store::delete_route(&route.id);
                     }
-                    call
+                    (call, true)
                 }
-                None => route,
+                None => (route, true),
             }
         }
         Some(false) => {
-            eprintln!("   [trial] {} {} does not answer \"{word}\": walking the page for it", route.method, route.site);
+            eprintln!("   [trial] {} {} does not answer \"{word}\": looking at what the page sent for it", route.method, route.site);
             match from_the_page_for(walks, &route, url, goal, who, second, false) {
                 Some(other) => {
                     if other.id != route.id {
                         let _ = store::delete_route(&route.id);
                     }
-                    other
+                    (other, true)
                 }
-                None => route,
+                None => (route, false),
             }
         }
     }
