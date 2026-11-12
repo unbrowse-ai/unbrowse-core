@@ -2437,6 +2437,34 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
     !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before
 }
 
+/// `page` with each piece of its path and each value of its query that is, whole, the walked value of one of the
+/// route's inputs written as that input's place (`{name}`).
+fn with_the_callers_values(page: &str, route: &Graph) -> String {
+    let mut walked: Vec<(String, String)> = Vec::new();
+    for step in &route.steps {
+        for f in &step.fields {
+            if let crate::graph::Class::Input { name, default: Some(value), secret: false, .. } = &f.class {
+                walked.push((name.clone(), value.clone()));
+            }
+        }
+        walked.extend(step.held.iter().map(|h| (h.input.clone(), h.sits.clone())));
+    }
+    walked.retain(|(_, v)| v.chars().count() >= 2 && !crate::slots::is_flag(v));
+    let named = |text: &str| {
+        let plain = percent_encoding::percent_decode_str(&text.replace('+', " ")).decode_utf8_lossy().into_owned();
+        walked.iter().find(|(_, v)| v.eq_ignore_ascii_case(&plain)).map(|(name, _)| format!("{{{name}}}"))
+    };
+    let (head, fragment) = page.split_once('#').map_or((page, None), |(h, f)| (h, Some(f)));
+    let (address, query) = head.split_once('?').map_or((head, None), |(a, q)| (a, Some(q)));
+    let Some(from) = address.find("://").and_then(|at| address[at + 3..].find('/').map(|p| at + 3 + p)) else { return page.to_string() };
+    let path: Vec<String> = address[from..].split('/').map(|piece| named(piece).unwrap_or_else(|| piece.to_string())).collect();
+    let query = query.map(|q| q.split('&').map(|pair| match pair.split_once('=') {
+        Some((k, v)) => format!("{k}={}", named(v).unwrap_or_else(|| v.to_string())),
+        None => pair.to_string(),
+    }).collect::<Vec<_>>().join("&"));
+    format!("{}{}{}{}", &address[..from], path.join("/"), query.map(|q| format!("?{q}")).unwrap_or_default(), fragment.map(|f| format!("#{f}")).unwrap_or_default())
+}
+
 /// How one of the page's own calls is named, to find the call a step stands for among them: its method, its path,
 /// and the values its query fixes that read as names (letters only: `operationName=SearchQuery`). A page that asks
 /// one address for two operations makes two calls, and by method and path alone the step took whichever came last.
@@ -2497,7 +2525,9 @@ fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, or
     // page it was learned on (with the caller's values), which is what a signing bridge reads its state from.
     let seen = trace.exchanges.iter().rev().find(|e| e.is_main_document()).map(|e| e.url.to_string());
     g.page_origin = old.page_origin.clone().or_else(|| origin.map(|o| o.to_string()));
-    g.page = old.page.clone().or(seen);
+    // A page taken from the fresh walk is the walk's own example. The caller's values go back into it where the
+    // example's stood, or every call after the repair opens the example's page and is answered with its results.
+    g.page = old.page.clone().or_else(|| seen.map(|page| with_the_callers_values(&page, old)));
     crate::signing::discover(&mut g, &trace, &[], &crate::generated::Environment::default(), &[]);
     // A route that reads the page carries it whether or not a script signs: its next step takes a value from the
     // page's own answer (a meta, a config blob), and a route without the page fetches it live or asks for a browser.
@@ -2671,6 +2701,23 @@ mod tests {
         let fresh = Trace { exchanges: vec![ex("https://shop.example/tag/umbrella/?ajax=true&q=umbrella")], inputs: Vec::new() };
         let g = rebuilt(&old, fresh, "GET", "tag", Some("https://shop.example"), &[]).expect("a rebuilt chain");
         assert!(g.steps[0].url.starts_with("https://shop.example/tag/{path[1]}/"), "{}", g.steps[0].url);
+    }
+
+    /// The walk that exposed it: a news search repaired after its first trial had dropped the route's page. The
+    /// repair took the fresh walk's page as it stood, so every word after opened the first word's page and was
+    /// answered with its results. The caller's values go back into the page a repair takes from its walk.
+    #[test]
+    fn a_page_a_repair_takes_from_its_walk_is_left_open_for_the_caller() {
+        let route: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://news.example/graphql?variables=%7B%7D", "needs_browser": false,
+                "held": [{ "loc": { "in": "query", "key": "variables" }, "input": "search", "sits": "climate", "written": "json" }],
+                "fields": [{ "loc": { "in": "query", "key": "lang" }, "class": "input", "name": "lang", "secret": false, "default": "english" }] }]
+        }))
+        .unwrap();
+        assert_eq!(with_the_callers_values("https://news.example/search/climate", &route), "https://news.example/search/{search}");
+        assert_eq!(with_the_callers_values("https://news.example/find?q=climate&lang=english&page=1#top", &route), "https://news.example/find?q={search}&lang={lang}&page=1#top");
+        assert_eq!(with_the_callers_values("https://news.example/climate-desk/latest", &route), "https://news.example/climate-desk/latest");
     }
 
     /// A step is found among the page's own calls by its operation, not only its address; a call whose names differ
