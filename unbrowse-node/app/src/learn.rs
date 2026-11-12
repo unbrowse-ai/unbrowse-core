@@ -3186,6 +3186,17 @@ pub fn verification_begins(url: &str) {
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
     match verdict {
+        // A route that answers over plain calls, and that the site shows hears its caller, is not given up for one
+        // only the page can make: whoever named the other (a proposer reads two walks, never the cost of a call), the
+        // first already does the goal, faster, for every value.
+        Ok((route, by)) if route.id != first.id && needs_the_page(&route) && !needs_the_page(first) && {
+            let asked: Vec<String> = first.inputs.iter().filter_map(|i| i.default.clone()).collect();
+            hears(first, &asked) == Hears::Yes
+        } => {
+            let _ = store::delete_route(&route.id);
+            let _ = store::save_route(first);
+            eprintln!("   [verify] {} {}{} stands: it answers plain and hears its caller, and the call {by} named needs the page", first.method, first.site, first.path.chars().take(40).collect::<String>());
+        }
         Ok((route, by)) if route.id != first.id => {
             let _ = store::retire_route(&first.id);
             eprintln!("   [verify] {} {}{} takes the place of {} {}{}, by {by}", route.method, route.site, route.path.chars().take(40).collect::<String>(), first.method, first.site, first.path.chars().take(40).collect::<String>());
@@ -3196,6 +3207,11 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
         VERIFYING.locked().remove(&site);
     }
+}
+
+/// Whether a route runs only with the page: a step of it is the page's own to make.
+fn needs_the_page(route: &Route) -> bool {
+    route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed())
 }
 
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
