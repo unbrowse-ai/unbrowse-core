@@ -1199,10 +1199,20 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     }
 }
 
+/// Whether a value the page was asked is a word: letters in it, no flag. Two characters is a word in many scripts, and
+/// a short one in any (`5G`).
+fn a_word(v: &str) -> bool {
+    v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2
+}
+
+/// The words among what the page was asked.
+fn words_of(asked: &[String]) -> Vec<String> {
+    asked.iter().filter(|v| a_word(v)).cloned().collect()
+}
+
 /// The route's inputs that carry a word the page was asked (`asked` holds no flag and no bare number): what a trial
-/// puts another word in place of. Two characters is a word in many scripts, and a short one in any (`5G`).
+/// puts another word in place of.
 fn words_asked<'r>(route: &'r Route, asked: &[String]) -> Vec<&'r store::RouteInput> {
-    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
     route.inputs.iter().filter(|i| !i.secret && !i.file).filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d)))).collect()
 }
 
@@ -1590,8 +1600,11 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
     use unbrowse_learn::slots::slots;
     // A repeat that answered with nothing (a challenge's first load of the page, an interstitial the page replaced at
     // once) isn't the call, whatever it sent: the copy that answered is.
-    let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty());
-    let any_answered = answered(picked);
+    // Nor is one the site held back (a 202 with a check's script in it, before the same address answered): what it
+    // sent is no answer (`answer::not_an_answer`), though it is not empty.
+    let answered = |e: &unbrowse_learn::Exchange| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && unbrowse_learn::answer::not_an_answer(e, false).is_none();
+    let same = |e: &unbrowse_learn::Exchange| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path();
+    let any_answered = answered(picked) || trace.exchanges.iter().any(|e| same(e) && answered(e));
     // A value too short to say anything (`slots::bound_by_key`) never tells one repeat from another: `page=2` is the
     // reader's next page, whatever `adults=2` asked.
     let asked: Vec<&str> = trace.inputs.iter().map(|i| i.value.as_str()).filter(|v| !v.is_empty() && !unbrowse_learn::slots::bound_by_key(v)).collect();
@@ -3178,6 +3191,16 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 eprintln!("   [second walk] no call on the page hears the caller: {} {} stands for this page alone", route.method, route.site);
                 route.heard = store::Heard { probed: true, deaf: deaf_names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
+            }
+            // The page was asked a word and the route has no slot for it (the word reached its call as something
+            // the page worked out: a place's id, a category): it answers this word and can be asked no other. It
+            // gives way to the next call, as one the site showed deaf does, and stands only when none takes the word.
+            None if unheard.len() < 2 && words_asked(&route, &query_values).is_empty() && !words_of(&query_values).is_empty() && !route.write && route.socket.is_none() => {
+                let words = words_of(&query_values);
+                eprintln!("   [hears] {} {}{}: no input of it takes {}, so it can be asked no other", route.method, route.site, route.path.chars().take(60).collect::<String>(), words.join(", "));
+                let _ = store::delete_route(&route.id);
+                unheard.push((index, words));
+                continue;
             }
             // A route that answers a real second word hears its caller: the site is not asked again with a word
             // nobody searches for. Every plain call at learn time is one more ask of a site that counts them.
@@ -5532,6 +5555,21 @@ mod tests {
             response_mime: if doc { "text/html".into() } else { "application/json".into() },
             resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
             main_frame: Some(true),
+        }
+    }
+
+    /// The walk that exposed it: a hotel search whose page the site first held back (202, a check's script in it) and
+    /// then served at the same address. The route for the page is the copy that answered, not the first the walk saw.
+    #[test]
+    fn of_a_page_held_back_and_then_served_the_route_is_the_copy_that_answered() {
+        let url = "https://www.stays.example/searchresults.html?ss=Lisbon";
+        let mut held = walked("GET", url, "<html><script>check()</script></html>", true);
+        held.status = 202;
+        let served = walked("GET", url, "<html><body><h3>Hotel Avenida</h3><span>S$ 210</span></body></html>", true);
+        let trace = Trace { exchanges: vec![held.clone(), served.clone()], inputs: walk_inputs(url, &[]) };
+        for picked in [&held, &served] {
+            let (first, _) = first_of_repeats(&trace, picked);
+            assert_eq!(first.status, 200, "whichever copy was picked");
         }
     }
 
