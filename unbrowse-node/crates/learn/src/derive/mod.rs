@@ -198,6 +198,43 @@ mod tests {
         assert!(derivation.holds(std::slice::from_ref(&theirs)), "{derivation:?}");
     }
 
+    /// A route checks its own derivations with no site to ask: each is run on the pairs it carries. A route with none
+    /// has nothing to fail, and one written to disk and read back checks the same.
+    #[test]
+    fn a_route_checks_its_own_derivations_offline() {
+        let walk = signed_walk(WALKED_AT, "kettle");
+        let mut g = graph_of(&walk);
+        assert_eq!(check(&g), Ok(()), "a route with no derivation has none to fail");
+        discover(&mut g, &walk, &walk);
+        assert_eq!(check(&g), Ok(()));
+        let read_back: Graph = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert!(matches!(class_at(&read_back, "x-sig"), Class::Made { vectors, .. } if vectors.len() == 1), "the pair rides with the route");
+        assert_eq!(check(&read_back), Ok(()));
+    }
+
+    /// A route written before derivations existed still loads, and runs as it did: a value with a producer in the
+    /// page's script stays that, and nothing about it is a derivation.
+    #[test]
+    fn an_old_route_with_script_fields_still_loads() {
+        let old: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/search", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "header", "key": "x-sig" }, "class": "script", "producer": { "script": "https://cdn.shop.example/app.js", "at": 42 } },
+                    { "loc": { "in": "header", "key": "x-key" }, "class": "computed" },
+                    { "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }
+                ]
+            }],
+            "provisional": false
+        }))
+        .expect("an old route reads");
+        assert!(matches!(class_at(&old, "x-sig"), Class::Script { .. }));
+        assert!(matches!(class_at(&old, "x-key"), Class::Computed));
+        assert_eq!(check(&old), Ok(()));
+        let again = serde_json::to_value(&old).unwrap();
+        assert!(!again.to_string().contains("derivation"), "writing it back adds nothing: {again}");
+    }
+
     /// A derivation is kept only while it reproduces every pair it carries: one whose pair says another value fails
     /// the route's own check, with no site asked.
     #[test]
