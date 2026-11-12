@@ -388,6 +388,10 @@ pub struct Heard {
     /// ask for another value is never answered by it (`goal::unreached`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deaf: Vec<String>,
+    /// Another word the route was called with, taken from the page it was learned on, whose answer said that word
+    /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_back: Option<String>,
 }
 
 impl Heard {
