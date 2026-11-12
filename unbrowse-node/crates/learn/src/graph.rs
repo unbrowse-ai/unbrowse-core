@@ -192,6 +192,8 @@ pub enum Written {
     Upper,
     /// In small letters, where the page writes it in capitals.
     Lower,
+    /// Its words joined by dashes, as an address that names a thing by its words writes them (`apple-pie`).
+    Dashed,
 }
 
 impl Written {
@@ -204,6 +206,7 @@ impl Written {
             Written::Plus => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string().replace("%20", "+"),
             Written::Upper => value.to_uppercase(),
             Written::Lower => value.to_lowercase(),
+            Written::Dashed => percent_encoding::utf8_percent_encode(&value.split_whitespace().collect::<Vec<_>>().join("-"), ADDRESS).to_string(),
         }
     }
 }
@@ -217,6 +220,11 @@ fn stands_in(value: &str, part: &str) -> Vec<usize> {
 
 /// `value` with each whole `part` as `now`.
 pub fn swapped(value: &str, part: &str, now: &str) -> String {
+    // A part that stands whole nowhere but occurs once is one a learner proposed and the site verified (a word after
+    // a type mark in a packed value): that one occurrence is it.
+    if stands_in(value, part).is_empty() && value.matches(part).count() == 1 {
+        return value.replacen(part, now, 1);
+    }
     let mut out = String::with_capacity(value.len());
     let mut from = 0;
     for at in stands_in(value, part) {
