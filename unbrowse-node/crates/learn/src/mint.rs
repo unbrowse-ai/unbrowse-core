@@ -559,13 +559,26 @@ impl BrowserMint {
             }
             let mut page = None;
             for attempt in 0..if warm { 1 } else { 4 } {
-                match warm {
-                    true => ab(&["open", req.url.as_str()])?,
-                    false => ab(&opening(req.url.as_str(), attempt, windows(), &[]))?,
+                // A page heavy with other sites' frames may never finish loading by the browser's count, and the
+                // command to open it then gives up waiting. The page is there all the same: it is read, and what it
+                // holds decides, not whether its last advert arrived.
+                let opened = match warm {
+                    true => ab(&["open", req.url.as_str()]),
+                    false => ab(&opening(req.url.as_str(), attempt, windows(), &[])),
                 };
+                let _ = opened;
                 std::thread::sleep(PAGE_WAIT);
-                let out = ab(&["eval", "document.documentElement.outerHTML"])?;
-                let html = serde_json::from_str::<String>(out.trim()).unwrap_or_else(|_| out.trim().to_string());
+                // Read until the page has something on it: one still blank a moment after it was opened is on its
+                // way, not a wall.
+                let mut html = String::new();
+                for _ in 0..4 {
+                    let out = ab(&["eval", "document.documentElement.outerHTML"])?;
+                    html = serde_json::from_str::<String>(out.trim()).unwrap_or_else(|_| out.trim().to_string());
+                    if html.len() > 2_000 {
+                        break;
+                    }
+                    std::thread::sleep(PAGE_WAIT / 2);
+                }
                 if !crate::page::a_door(200, &html, &req.url) {
                     page = Some(html);
                     break;
