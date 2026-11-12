@@ -301,6 +301,20 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, who: &
     }
     eprintln!("   [trial] {} {}{} answers both \"{word}\" and this page's word: kept in its place", other.method, other.site, other.path.chars().take(50).collect::<String>());
     let mut other = other;
+    // The route is kept for the page that was asked: what it sends when the caller says nothing is that page's
+    // word, not the word the experiment walked.
+    if let Some(first_word) = was.first() {
+        for input in other.inputs.iter_mut().filter(|i| i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(word))) {
+            input.default = Some(first_word.clone());
+        }
+        for field in other.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if let unbrowse_learn::graph::Class::Input { default, .. } = &mut field.class {
+                if default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(word)) {
+                    *default = Some(first_word.clone());
+                }
+            }
+        }
+    }
     other.heard = store::Heard { probed: true, said_back: was.first().cloned(), ..Default::default() };
     let _ = store::save_route(&other);
     Some(other)
