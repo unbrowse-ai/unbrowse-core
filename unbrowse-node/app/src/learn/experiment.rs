@@ -44,6 +44,28 @@ pub(super) fn asked_apart(first: &str, second: &str) -> (Vec<String>, Vec<String
     out
 }
 
+/// The page's address asked for `word` in place of each word it was asked (`values`): in the query under the same
+/// key, and in the path at the same place. A flag, a number or a single letter is no word and stays: a guest count
+/// asked as a nonsense word is another page, not another search. None when the address holds no word to replace.
+pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Option<String> {
+    let mut u = url::Url::parse(url).ok()?;
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2 && values.iter().any(|x| x == v);
+    let mut replaced = false;
+    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if pairs.iter().any(|(_, v)| a_word(v)) {
+        replaced = true;
+        let moved: Vec<(String, String)> = pairs.into_iter().map(|(k, v)| if a_word(&v) { (k, word.to_string()) } else { (k, v) }).collect();
+        u.query_pairs_mut().clear().extend_pairs(moved);
+    }
+    let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    if segments.iter().any(|p| a_word(p)) {
+        replaced = true;
+        let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { p }).collect();
+        u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
+    }
+    replaced.then(|| u.to_string())
+}
+
 /// A call's address with the value the page was asked struck out of its path, so the same call made for another
 /// value (`/search/chicken-`, `/search/pasta-`) is found again.
 fn place(e: &Exchange, asked: &[String]) -> String {
@@ -145,6 +167,16 @@ mod tests {
         assert_eq!(asked_apart("https://a.example/search/iphone%2015/", "https://a.example/search/macbook%20air/"), (vec!["iphone 15".to_string()], vec!["macbook air".to_string()]));
         assert_eq!(asked_apart("https://a.example/find#q=brass", "https://a.example/find#q=glass").0, vec!["brass".to_string()]);
         assert_eq!(asked_apart("https://a.example/s?q=brass", "https://a.example/s?q=brass"), (vec![], vec![]));
+    }
+
+    /// The second walk's address asks a word nobody searches for wherever the first asked a word, and leaves the
+    /// rest: a count, a flag, a route word the caller never gave.
+    #[test]
+    fn the_second_walk_asks_another_word_where_the_first_asked_one() {
+        let asked = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(for_another_word("https://a.example/s?q=brass&adults=2&sort=new", &asked(&["brass", "2"]), "zqx").as_deref(), Some("https://a.example/s?q=zqx&adults=2&sort=new"));
+        assert_eq!(for_another_word("https://a.example/search/iphone%2015/", &asked(&["iphone 15"]), "zqx").as_deref(), Some("https://a.example/search/zqx/"));
+        assert_eq!(for_another_word("https://a.example/s?adults=2", &asked(&["2"]), "zqx"), None, "no word was asked");
     }
 
     /// An answer that only says the ask back changes with the value and still has nothing of its own: the value is
