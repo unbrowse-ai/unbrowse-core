@@ -87,21 +87,19 @@ fn word_in(said: &str) -> Option<String> {
 /// its address. One walk cannot tell `/search/lamps/` from `/lamps/search/`: a page hands both words on to its calls.
 /// The site can: the page is asked for with one piece at a time replaced by a word nobody searches for, and a piece
 /// whose replacement is no page at all (404, 410) while another's still is one is part of the address, not a value.
-/// With one piece, or when every replacement is gone or none is, nothing is concluded. `status_of` is the site's
-/// status for an address, None when it did not answer.
-pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], status_of: &mut impl FnMut(&str) -> Option<u16>) -> Vec<String> {
-    if in_path.len() < 2 {
+/// A lone piece is told from a word the page was asked in its query (`asked_in_query`): `/search/?q=lamps` is still
+/// a page for another `q`, and no page at all without `search`. With nothing to tell a piece from, or when every
+/// replacement is gone or none is, nothing is concluded. `status_of` is the site's status for an address, None when
+/// it did not answer.
+pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_query: &[String], status_of: &mut impl FnMut(&str) -> Option<u16>) -> Vec<String> {
+    if in_path.is_empty() || in_path.len() + asked_in_query.len().min(1) < 2 {
         return Vec::new();
     }
-    let gone: Vec<(String, Option<bool>)> = in_path
-        .iter()
-        .map(|(_, value)| {
-            let there = experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other));
-            (value.clone(), there.map(|status| matches!(status, 404 | 410)))
-        })
-        .collect();
-    let (is_gone, stays) = (gone.iter().any(|(_, g)| *g == Some(true)), gone.iter().any(|(_, g)| *g == Some(false)));
-    if !(is_gone && stays) {
+    let mut gone_at = |value: &String| experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other)).map(|status| matches!(status, 404 | 410));
+    let gone: Vec<(String, Option<bool>)> = in_path.iter().map(|(_, value)| (value.clone(), gone_at(value))).collect();
+    // The page for another value in its query, asked only when the path's own pieces do not already show one staying.
+    let stays = gone.iter().any(|(_, g)| *g == Some(false)) || asked_in_query.first().is_some_and(|word| gone_at(word) == Some(false));
+    if !(gone.iter().any(|(_, g)| *g == Some(true)) && stays) {
         return Vec::new();
     }
     gone.into_iter().filter(|(_, g)| *g == Some(true)).map(|(value, _)| value).collect()
@@ -115,7 +113,9 @@ pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(Str
         let req = unbrowse_learn::replay::Request { method: "GET".into(), url: address.parse().ok()?, exchange: 0, headers: Vec::new(), body: None };
         unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok().map(|got| got.status)
     };
-    let address = of_the_address(url, &in_path, &mut status_of);
+    // The words the page's query was asked, less any the path holds too.
+    let in_query: Vec<String> = walk_inputs(url, &[]).into_iter().map(|i| i.value).filter(|v| v.chars().count() >= 2 && v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && !in_path.iter().any(|(_, p)| p == v)).collect();
+    let address = of_the_address(url, &in_path, &in_query, &mut status_of);
     if address.is_empty() {
         return in_path;
     }
@@ -402,16 +402,22 @@ mod tests {
         let url = "https://shop.example/search/iphone%2015/";
         let in_path = vec![("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())];
         let mut site = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
-        let address = of_the_address(url, &in_path, &mut site);
+        let address = of_the_address(url, &in_path, &[], &mut site);
         assert_eq!(address, vec!["search".to_string()]);
         assert_eq!(renamed(url, in_path.clone(), &address), vec![("search".to_string(), "iphone 15".to_string())]);
         let mut all_gone = |_: &str| Some(404);
-        assert!(of_the_address(url, &in_path, &mut all_gone).is_empty(), "every replacement gone says nothing");
+        assert!(of_the_address(url, &in_path, &[], &mut all_gone).is_empty(), "every replacement gone says nothing");
         let mut refused = |_: &str| Some(403);
-        assert!(of_the_address(url, &in_path, &mut refused).is_empty(), "a door says nothing");
+        assert!(of_the_address(url, &in_path, &[], &mut refused).is_empty(), "a door says nothing");
         let mut silent = |_: &str| None;
-        assert!(of_the_address(url, &in_path, &mut silent).is_empty());
-        assert!(of_the_address(url, &in_path[1..], &mut site).is_empty(), "one piece has nothing to be told from");
+        assert!(of_the_address(url, &in_path, &[], &mut silent).is_empty());
+        assert!(of_the_address(url, &in_path[1..], &[], &mut site).is_empty(), "one piece has nothing to be told from");
+        // A lone piece beside a value in the query: the page is still one for another query, and none without the piece.
+        let page = "https://shop.example/search/?q=lamps";
+        let lone = vec![("part0".to_string(), "search".to_string())];
+        let mut by_query = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
+        assert_eq!(of_the_address(page, &lone, &["lamps".to_string()], &mut by_query), vec!["search".to_string()]);
+        assert!(of_the_address(page, &lone, &[], &mut by_query).is_empty());
     }
 
     /// A proposer's answer is read for its word wherever it sits in what it wrote, and nothing else of it is used.
