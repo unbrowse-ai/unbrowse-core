@@ -66,6 +66,33 @@ fn seen_before(trace: &Trace, before: usize, value: &str) -> Vec<(usize, String)
     out
 }
 
+/// A page's address as a proposer is shown it: what the page was asked stays as it is; any other value of its query
+/// is named by its key alone, and a piece of its path the session holds is named, not shown. An address can carry
+/// what only its owner should hold (a token in its query), and a proposer needs the place, not that.
+fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
+    let Ok(mut u) = url::Url::parse(url) else { return String::new() };
+    let is_asked = |v: &str| asked.iter().any(|a| a.eq_ignore_ascii_case(v));
+    let of_the_session = |v: &str| held.iter().any(|h| v.contains(h.as_str()));
+    let query: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), if is_asked(&v) { v.into_owned() } else { "{value}".to_string() })).collect();
+    let path: Vec<String> = u
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let said = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
+            if !is_asked(&said) && of_the_session(&said) { "{session}".to_string() } else { p.to_string() }
+        })
+        .collect();
+    u.set_path(&path.join("/"));
+    u.set_fragment(None);
+    if query.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    u.to_string()
+}
+
 fn place_of(e: &Exchange) -> String {
     format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path())
 }
@@ -135,7 +162,7 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
         "walk": tag,
         "asked": asked,
         "page": {
-            "address": url,
+            "address": address_shown(url, asked, &held),
             "status": page.map(|e| e.status),
             "lines_saying_the_asked_value": page_text.as_ref().map(says).unwrap_or(0),
             "offers": trial::another_word(trace, url, asked),
@@ -152,6 +179,7 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
     let (asked, other_asked) = experiment::asked_apart(first.0, second.0);
     let layers = [walk_layer("a", first.0, first.1, &asked, second.1, &other_asked), walk_layer("b", second.0, second.1, &other_asked, first.1, &asked)];
     let at = |t: &Trace| draft.and_then(|call| t.exchanges.iter().rposition(|e| place_of(e).eq_ignore_ascii_case(call)));
+    let held = (unbrowse_learn::provenance::session_values(first.1), unbrowse_learn::provenance::session_values(second.1));
     let mut settled = Vec::new();
     if let (Some(i), Some(j)) = (at(first.1), at(second.1)) {
         let (pa, pb) = (parts(&first.1.exchanges[i]), parts(&second.1.exchanges[j]));
@@ -166,7 +194,8 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
                 let on_other = second.1.exchanges[..j].iter().rev().filter(|e| place_of(e) == there).filter_map(data_of).any(|v| v.pointer(&pointer).is_some_and(|leaf| is_value(leaf.to_string().trim_matches('"'), vb)));
                 on_other.then(|| json!({ "call": there, "pointer": pointer }))
             });
-            settled.push(json!({ "at": key, "on_a": shown(va), "on_b": shown(vb), "comes_from": from }));
+            let seen = |v: &str, held: &[String]| if held.iter().any(|h| v.contains(h.as_str())) { "{session}".to_string() } else { shown(v) };
+            settled.push(json!({ "at": key, "on_a": seen(va, &held.0), "on_b": seen(vb, &held.1), "comes_from": from }));
         }
     }
     json!({
@@ -383,5 +412,11 @@ mod tests {
         let graph = for_a_proposer(of_two_walks("search the shop", ("https://shop.example/s?q=brass", &a), ("https://shop.example/s?q=glass", &b), None)).to_string();
         assert!(!graph.contains("tok9f3aQ77zLm21xP") && !graph.contains("tok5c8dR02yKn64wS"), "{graph}");
         assert!(graph.contains("{session}") && graph.contains("brass") && graph.contains("glass"), "{graph}");
+        // The address itself: what was asked is shown, any other value of its query is named by its key alone.
+        let shown = address_shown("https://shop.example/s?q=brass&reset=Zx81kQ0pLm#frag", &["brass".to_string()], &[]);
+        assert!(shown.contains("q=brass") && shown.contains("reset=") && !shown.contains("Zx81kQ0pLm") && !shown.contains("frag"), "{shown}");
+        // And the drafted call's parts that differ between the walks: a token each walk was given is named.
+        let drafted = of_two_walks("search the shop", ("https://shop.example/s?q=brass", &a), ("https://shop.example/s?q=glass", &b), Some("GET shop.example/api/search")).to_string();
+        assert!(!drafted.contains("tok9f3aQ77zLm21xP") && !drafted.contains("tok5c8dR02yKn64wS"), "{drafted}");
     }
 }

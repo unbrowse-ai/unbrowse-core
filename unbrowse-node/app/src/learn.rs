@@ -332,7 +332,11 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         match door {
             Some(d) => {
                 store::note_door(&walked, &d);
-                REFUSED.locked().insert(walked.clone(), std::time::Instant::now());
+                // A site that has rested is forgotten as the next is noted: the list holds only sites still resting.
+                let mut resting = REFUSED.locked();
+                resting.retain(|_, at| rest_left(at.elapsed()).is_some());
+                resting.insert(walked.clone(), std::time::Instant::now());
+                drop(resting);
                 format!("the walk failed: {e}; the door is {}", d.said())
             }
             None => format!("the walk failed: {e}"),
@@ -761,8 +765,24 @@ static ADDRESS_WORDS: std::sync::LazyLock<Mutex<HashMap<String, HashSet<String>>
 /// Notes that `words` are part of `url`'s site's page addresses.
 pub(crate) fn note_address(url: &str, words: &[String]) {
     let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) else { return };
-    ADDRESS_WORDS.locked().entry(site).or_default().extend(words.iter().map(|w| w.to_lowercase()));
+    let mut known = ADDRESS_WORDS.locked();
+    // What is kept is what the site can be asked again: past its bounds the oldest reading is no better than a new
+    // one, so the list starts over rather than grow with every site and word a caller names.
+    if known.len() >= ADDRESS_SITES_MOST && !known.contains_key(&site) {
+        known.clear();
+    }
+    let of_the_site = known.entry(site).or_default();
+    for word in words {
+        if of_the_site.len() >= ADDRESS_WORDS_A_SITE_MOST {
+            break;
+        }
+        of_the_site.insert(word.to_lowercase());
+    }
 }
+
+/// How many sites' address words are kept at once, and how many words of one site.
+const ADDRESS_SITES_MOST: usize = 2048;
+const ADDRESS_WORDS_A_SITE_MOST: usize = 64;
 
 fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
