@@ -1065,6 +1065,31 @@ fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
     mint_trial(route, walked, &mut answers)
 }
 
+/// `graph`'s last step by itself, without the headers earlier steps filled, when it takes nothing else from them (a
+/// value in its address or body that an earlier answer gave is the call's own ask, and keeps the chain). A cookie an
+/// earlier step set is the session's, named for the jar. None for a route of one step with no such header.
+fn the_call_alone(graph: &unbrowse_learn::Graph) -> Option<unbrowse_learn::Graph> {
+    use unbrowse_learn::graph::Class;
+    use unbrowse_learn::slots::Loc;
+    let mut target = graph.steps.last()?.clone();
+    let filled = |f: &unbrowse_learn::graph::Field| matches!(f.class, Class::Derived { .. });
+    if graph.steps.len() < 2 && !target.fields.iter().any(|f| filled(f) && matches!(f.loc, Loc::Header(_))) {
+        return None;
+    }
+    if target.fields.iter().any(|f| filled(f) && !matches!(f.loc, Loc::Header(_) | Loc::Cookie(_))) {
+        return None;
+    }
+    target.fields.retain(|f| !(filled(f) && matches!(f.loc, Loc::Header(_))));
+    for f in target.fields.iter_mut() {
+        if let (Loc::Cookie(name), true) = (f.loc.clone(), filled(f)) {
+            f.class = Class::Minted { name };
+        }
+    }
+    let mut alone = graph.clone();
+    alone.steps = vec![target];
+    Some(alone)
+}
+
 /// The trial itself, with the site's answer as a parameter: a test decides it without a site.
 fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> bool) -> Route {
     use unbrowse_learn::graph::{Class, Field};
@@ -1126,6 +1151,22 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
         route.plain_trial = Some(true);
         eprintln!("   [route] the page's own value(s) are not in the call: the step is plain ({} dropped)", produced.len());
         return route;
+    }
+    // Next: the call alone. A header an earlier call's answer filled (an installation id, an experiment's
+    // fingerprint) keeps that call in the route, and a chain that cannot source it again fails before the site is
+    // asked. Where a read's target takes nothing else from the steps before it, it is tried without them and without
+    // those headers: a site that answers needed neither. Cookies stay the jar's.
+    if !route.write {
+        if let Some(alone) = the_call_alone(&plain) {
+            if answers(&alone, &inputs) {
+                eprintln!("   [route] the call answers alone: {} earlier step(s) and the headers they filled are dropped", plain.steps.len() - 1);
+                route.graph = alone;
+                route.steps = 1;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
     }
     // Then: the walk's values as they were. A site that answers on a moved input has not checked them against the
     // call; they are the session's, kept by name, and the step needs no page.
@@ -4659,6 +4700,41 @@ mod tests {
         store::scratch_home("issued-this-visit");
         let kept = mint_trial(route(), &Trace { exchanges: vec![search], inputs: vec![] }, &mut answers);
         assert!(!kept.graph.steps[0].is_page_signed(), "no call issued it: the session's, as before");
+    }
+
+    /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer
+    /// and a tracing header the page writes. Asked plainly the site answers the search by itself, but the trial kept
+    /// the earlier call, could not source the id again, and never asked. The call is tried alone; a site that needs
+    /// the id keeps its chain.
+    #[test]
+    fn a_read_whose_headers_earlier_steps_filled_is_tried_alone() {
+        let route = || {
+            let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "page": "https://chat.example/servers?query={query}",
+                "scripts": [{ "url": "https://chat.example/app.js", "body": "headers['trace']=id()" }],
+                "steps": [
+                    { "exchange": 0, "method": "GET", "status": 200, "url": "https://chat.example/api/experiments", "needs_browser": false, "fields": [] },
+                    { "exchange": 1, "method": "GET", "status": 200, "url": "https://chat.example/api/servers/search?query={query}", "needs_browser": true, "page_signed": true,
+                      "page_producers": [{ "loc": { "in": "header", "key": "trace" }, "producer": { "script": "https://chat.example/app.js", "at": 1 } }],
+                      "fields": [
+                        { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "query", "secret": false, "default": "minecraft" },
+                        { "loc": { "in": "header", "key": "x-installation-id" }, "class": "derived", "origin": { "exchange": 0, "url": "https://chat.example/api/experiments", "at": { "from": "json", "pointer": "/fingerprint" } } }
+                      ] }
+                ]
+            }))
+            .unwrap();
+            Route::from_graph("r".into(), "search servers".into(), "https://chat.example/servers?query=minecraft".into(), graph).unwrap()
+        };
+        let trace = || Trace { exchanges: vec![], inputs: vec![] };
+        // The site answers the search whenever it is asked by itself; the chain cannot be made again.
+        let mut alone = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.len() == 1;
+        let out = mint_trial(route(), &trace(), &mut alone);
+        assert_eq!((out.graph.steps.len(), out.steps, out.plain_trial), (1, 1, Some(true)));
+        assert!(!out.graph.steps[0].is_page_signed() && !out.graph.steps[0].fields.iter().any(|f| matches!(f.loc, unbrowse_learn::Loc::Header(_))));
+        // A site that never answers the bare call keeps what it had.
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| false;
+        assert_eq!(mint_trial(route(), &trace(), &mut never).graph.steps.len(), 2);
     }
 
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
