@@ -70,6 +70,13 @@ pub enum Class {
     Fresh { value: String, id: String, clock: crate::fresh::Clock },
     /// A fact about the file the caller passes as input `name` (its size, its file name), read from that file.
     File { name: String, of: crate::upload::FileFact },
+    /// Made by the page's own code in a way the walk showed (`learn.derivation`): the node makes it again for each
+    /// call from what that call's request sends, and `vectors` are the recorded pairs that prove the way holds.
+    Made {
+        derivation: crate::derive::Derivation,
+        #[serde(default)]
+        vectors: Vec<crate::derive::Vector>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1295,6 +1302,7 @@ impl Graph {
                         format!("from step {} ({at}){wrap}", from.map_or("?".into(), |f| f.to_string()))
                     }
                     Class::Computed => "computed by the page".into(),
+                    Class::Made { derivation, .. } => format!("made for each call, at rung {}", derivation.rung().number()),
                     Class::Script { producer } => format!("made by the page's code ({} @ {})", producer.script, producer.at),
                     Class::Minted { name } => format!("browser-minted `{name}` (from the node's session)"),
                     Class::Unconfirmed { value } => format!("provisional constant {value}: needs a second sighting"),

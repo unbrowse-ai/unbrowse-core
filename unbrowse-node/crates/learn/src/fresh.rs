@@ -108,6 +108,14 @@ fn near(reading: &str, clock: Clock, at: i64) -> bool {
     }
 }
 
+/// The clock a value reads, when the whole of it is a reading taken as exchange `i` was sent, which no answer before
+/// it carried: the page's code read the clock for this request, and a call reads it anew (`learn.derivation`).
+pub(crate) fn a_reading_at(t: &Trace, i: usize, value: &str) -> Option<Clock> {
+    let read = readings(value);
+    let [(reading, clock)] = read.as_slice() else { return None };
+    (reading == value && near(reading, *clock, sent_at(t, i)) && !t.exchanges[..i.min(t.exchanges.len())].iter().any(|e| answered(e, reading))).then_some(*clock)
+}
+
 /// The values a request sends that an id could sit in: everything but its cookies, which are the session's.
 fn sent(ex: &Exchange) -> Vec<String> {
     slots(ex).into_iter().filter(|s| !matches!(s.loc, Loc::Cookie(_))).map(|s| s.value).collect()

@@ -30,6 +30,9 @@ wreq-util = { version = "3.0.0-rc.14", features = ["emulation-compression"] }
 scraper = "0.20"
 # The bundled roots the test CA is added to (feature `test-roots` only).
 webpki-root-certs = { version = "1.0.11", optional = true }
+md-5 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
 
 [dev-dependencies]
 webpki-roots = "1.0.11"

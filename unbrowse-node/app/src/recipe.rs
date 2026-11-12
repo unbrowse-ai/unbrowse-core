@@ -302,6 +302,9 @@ pub fn compile_with(route: &store::Route, detect: bool) -> Result<Recipe, String
                 // A producer is this node's own capture: a shared route says the value is the page's to make, and the
                 // node that receives it runs the step in its browser as it would for any computed value.
                 Class::Script { .. } => Source::Browser,
+                // A derivation is this node's own reading of its walk (`learn.derivation`). Until a body can carry one
+                // with the pairs that prove it, a shared route says the value is the page's to make.
+                Class::Made { .. } => Source::Browser,
                 // An upload reads a file on this machine and makes a new id for every call: the owner's alone,
                 // so the route stays on this node (`run::call_with` refuses one this node didn't learn).
                 Class::File { .. } | Class::Fresh { .. } => return Err(refuse(format!("{at} belongs to an upload from this machine: a route that uploads isn't shared"))),

@@ -1,14 +1,14 @@
 {
   "about": "Which rows of the matrix passed when the_matrix_baseline_is_written last ran.",
-  "passed": 13,
+  "passed": 15,
   "rows": {
     "plain": "pass",
     "html-token": "pass",
     "storage-token": "pass",
     "packed-json": "pass",
-    "packed-base64": "fail: the route takes no input for the value: [(\"p\", Some(\"packed-base64\"))]",
+    "packed-base64": "pass",
     "lookup": "pass",
-    "signed-standard": "fail: the call failed: a request did not complete",
+    "signed-standard": "pass",
     "signed-own": "fail: the call failed: a request did not complete",
     "post-json": "pass",
     "events": "pass",

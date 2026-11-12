@@ -711,6 +711,10 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool) 
             }
         }
     }
+    // A value the page's own code made, seen once, is read off the walk before anything takes it for the session's:
+    // a clock reading is made anew on each call, and a digest the walk explains is made again from each call's own
+    // request (`learn.derivation`). What neither explains stays as it was.
+    unbrowse_learn::derive::discover(&mut graph, trace, walked);
     // A header value seen once with no source (a bearer token the page held) is the session's: the jar keeps it,
     // beside the cookies, and the route on disk only names it.
     let held = unbrowse_learn::graph::session_headers(&mut graph);

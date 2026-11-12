@@ -413,7 +413,7 @@ pub fn replay_ledgered(
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
         // The step's values so far are the walk's own; a value the page's code makes lifts it to whichever maker made it.
-        let mut rung = Rung::Walk;
+        let mut rung = step.fields.iter().filter_map(|f| if let Class::Made { derivation, .. } = &f.class { Some(derivation.rung()) } else { None }).max().unwrap_or(Rung::Walk);
         // A value the page's own code makes is asked of the transport now that the request stands: a signing bridge
         // runs the page and reads the call it makes — its address, body and signatures together. That covers both a
         // value whose producer the walk named (`Class::Script`) and one it couldn't place (`Class::Computed`): the
@@ -660,6 +660,8 @@ fn realize(
     let mut out = Vec::new();
     for f in &step.fields {
         let value = match &f.class {
+            // Made from what the rest of this request sends: once everything else stands (below).
+            Class::Made { .. } => continue,
             Class::Input { name, default, optional, .. } => match inputs.get(name).cloned().or_else(|| default.clone()) {
                 Some(v) => v,
                 None if *optional => continue,
@@ -751,6 +753,18 @@ fn realize(
             }
             None if !v.contains(&now) => *v = crate::graph::swapped(v, &h.sits, &now),
             None => {}
+        }
+    }
+    // What the page's code made from the request is made again from this call's request, now that the rest of it
+    // stands (`learn.derivation`). A value that can't be made this way is the page's to make, as a computed one is.
+    for f in &step.fields {
+        let Class::Made { derivation, .. } = &f.class else { continue };
+        let url = request_url(step, &out)?;
+        let body = request_body(n, step, &out)?;
+        let made = derivation.make(&crate::derive::Request { method: &step.method, url: &url, body: body.as_deref(), sent: &out });
+        match made {
+            Some(value) => out.push((f.loc.clone(), value)),
+            None => return Err(ReplayError::NeedsBrowser { step: n, url: url.to_string(), loc: f.loc.clone() }),
         }
     }
     Ok(out)
