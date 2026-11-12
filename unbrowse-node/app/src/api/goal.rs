@@ -29,6 +29,20 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // route takes as inputs. Else the url's page is learned, and never answered with the other page's item.
     let found: Vec<&store::Route> =
         reads_only(routes_for(&routes, &goal, &url).into_iter().filter(|r| url.is_empty() || fits(r, &url)).collect(), &goal);
+    // The goal a route was learned for, said with another value where that goal spelled the route's own (`search the
+    // shop for lamps` learned, `search the shop for chairs` asked): the route's slot is the caller's to write into, and
+    // the goal says what goes in it. Nothing is guessed: every other word of the two goals is the same.
+    let mut body = body;
+    let found = match found.is_empty() {
+        true => {
+            let said = said_with_another_value(&routes, &goal, &url);
+            for (_, name, value) in &said {
+                body.inputs.entry(name.clone()).or_insert(value.clone());
+            }
+            said.into_iter().map(|(route, ..)| route).collect()
+        }
+        false => found,
+    };
     // A read of a page that a route was learned on, in other words: that route, when the two goals share what they ask
     // for. Its answer is checked against this goal before it is handed back (`holds_goal`).
     let reworded = found.is_empty() && !url.is_empty() && unbrowse_learn::goal::only_reads(&goal);
@@ -187,6 +201,25 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     let mut again = 1;
     let learned = loop {
         let deafened = match learned {
+            // The site was asked at learn time and answered the same for a word nobody searches for: where that word
+            // is one the goal itself spells, the caller came for it and the route cannot hear it. An answer handed
+            // back as learned would say nothing of the ask and look as if it had.
+            Ok((route, _)) if unbrowse_learn::goal::only_reads(&goal) && !route.write && deaf_to_the_goal(&route, &goal).is_some() => {
+                let name = deaf_to_the_goal(&route, &goal).unwrap_or_default();
+                // Kept, judged wrong for the page, as an agent's verdict is (`rejected_calls`): a route dropped is
+                // learned straight back by the next walk or the browsing that follows, and handed over as the answer.
+                let judged = store::page_key(&url).map(|page| {
+                    store::update_route(&route.id, |r| {
+                        let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, &page)).cloned().collect();
+                        r.judged.wrong = kept;
+                        r.judged.wrong.push(store::WrongPage { page: page.clone(), why: format!("it answers the same whatever {name} is"), by: "the node".into(), at: store::now() });
+                    })
+                });
+                if !matches!(judged, Some(Ok(Some(_)))) {
+                    let _ = store::drop_learned(&route.id);
+                }
+                Err(format!("the page answers the same whatever {name} is, and that is what you asked for: its address does not hand the value to the page. Drive the page (type it where the page takes it), and the call your steps send becomes the route").into())
+            }
             Ok((route, by)) if unbrowse_learn::goal::only_reads(&goal) && !route.write => match deaf_to(node, a, &route, &inputs_for(&route, &url, body.inputs.clone()), &url).await {
                 Some(name) => {
                     let _ = store::drop_learned(&route.id);
@@ -576,6 +609,48 @@ pub(super) fn routes_for<'a>(routes: &'a [store::Route], goal: &str, url: &str) 
         .collect()
 }
 
+/// The route whose goal is `goal` but for one of its inputs' own values, with that input's name and the value `goal`
+/// says in its place: the two goals read word for word the same before and after it, and say at least two words
+/// besides. On the page the route was learned on when `url` is given (its host and path), never a route judged wrong
+/// for a page, a write, or a secret.
+/// Several may: one typed word leaves a page by more than one call (a search, and a lookup of a card for it), each
+/// kept. For a goal that asks for a list, those whose walked answer listed records come first; each is still held to
+/// its answer when called.
+pub(super) fn said_with_another_value<'a>(routes: &'a [store::Route], goal: &str, url: &str) -> Vec<(&'a store::Route, String, String)> {
+    fn lists(shape: &Value) -> bool {
+        match shape {
+            Value::Array(items) => items.iter().any(Value::is_object) || items.iter().any(lists),
+            Value::Object(map) => map.values().any(lists),
+            _ => false,
+        }
+    }
+    let words = |t: &str| t.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    let asked: Vec<&str> = goal.split_whitespace().collect();
+    let said = words(goal);
+    let page = url::Url::parse(url).ok();
+    let same_page = |r: &store::Route| match (&page, url::Url::parse(&r.root)) {
+        (Some(u), Ok(root)) => u.host_str() == root.host_str() && u.path().trim_end_matches('/') == root.path().trim_end_matches('/'),
+        (None, _) => true,
+        _ => false,
+    };
+    let mut found: Vec<(&store::Route, String, String)> = routes.iter().filter(|r| !r.write && r.fetched.is_none() && r.judged.wrong.is_empty() && same_page(r)).filter_map(|r| {
+        let what = words(&r.what);
+        r.inputs.iter().filter(|i| !i.secret && !i.file).find_map(|i| {
+            let own = words(i.default.as_deref()?);
+            let at: Vec<usize> = (0..what.len().saturating_sub(own.len().saturating_sub(1))).filter(|&p| !own.is_empty() && what[p..p + own.len()] == own[..]).collect();
+            let [at] = at[..] else { return None };
+            let (before, after) = (&what[..at], &what[at + own.len()..]);
+            let fits = before.len() + after.len() >= 2 && said.len() > before.len() + after.len() && said.starts_with(before) && said.ends_with(after);
+            let value = asked[before.len()..asked.len() - after.len()].join(" ");
+            (fits && !value.eq_ignore_ascii_case(i.default.as_deref()?)).then(|| (r, i.name.clone(), value))
+        })
+    }).collect();
+    if !learn::wants_one(goal) {
+        found.sort_by_key(|(r, ..)| !r.graph.steps.last().and_then(|s| s.response_shape.as_ref()).is_some_and(lists));
+    }
+    found
+}
+
 /// The routes learned on the page `url` names (`fits`), for a read goal worded another way: those whose goal shares
 /// one of this goal's fields (`goal::fields`: "get live bitcoin price" and "get live coin price in USD" share price),
 /// most shared first. Writes never answer a read, and a route an agent named (`unbrowse_judge`) is found by the
@@ -702,6 +777,13 @@ pub(super) fn same_answer(a: &Value, b: &Value, asked: &[&str]) -> bool {
     let both = x.intersection(&y).count();
     let all = x.union(&y).count();
     all > 0 && both * 100 >= all * 95
+}
+
+/// The input of `route` the site showed it does not hear (`Route::heard`) whose value the goal itself spells: the
+/// word the caller came for. A value the goal never says (a page number, a locale) may go unheard and the page still
+/// be the answer.
+pub(super) fn deaf_to_the_goal(route: &store::Route, goal: &str) -> Option<String> {
+    route.inputs.iter().find(|i| route.heard.deaf.contains(&i.name) && i.default.as_deref().is_some_and(|v| !unbrowse_learn::slots::is_flag(v) && unbrowse_learn::trace::carries_whole(goal, v))).map(|i| i.name.clone())
 }
 
 /// The input of `route` a second value changes nothing of, when a call with one answers as the first did and never says
