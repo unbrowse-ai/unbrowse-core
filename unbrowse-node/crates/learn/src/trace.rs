@@ -847,7 +847,19 @@ pub struct Trace {
     pub inputs: Vec<Input>,
 }
 
-/// A header the page's own code set, with the string it built just before: what a recipe is fitted from.
+/// One frame of the stack that sent a request, as the browser reports it: the script, and a zero-based line and
+/// column in it (the column in UTF-16 units, as the browser counts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub script: String,
+    pub line: u32,
+    pub column: u32,
+    pub function: String,
+}
+
+/// What the browser saw the page's own code do for one call (`url`). Either a header it set, with the string it built
+/// just before: what a recipe is fitted from. Or, with no header named, the stack that sent the call (`stack`): where
+/// in the page's code the request was made, which is where a search for what wrote its values starts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
     pub header: String,
@@ -857,6 +869,9 @@ pub struct Probe {
     /// What the header's payload was before the page encoded it, when the probe could see it (a `btoa` call). Empty
     /// otherwise: a custom encoder is not a library call, and its input is not observable without hooking it.
     pub pre: String,
+    /// The frames that sent the call, innermost first, then those that scheduled it where the browser kept them.
+    /// Empty on a probe of a header.
+    pub stack: Vec<Frame>,
 }
 
 impl Exchange {

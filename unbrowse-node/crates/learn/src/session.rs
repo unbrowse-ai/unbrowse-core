@@ -131,7 +131,7 @@ impl Session {
                 Line::SignProbe { probes: said } => {
                     for p in said {
                         let at = |n: usize| p.get(n).cloned().unwrap_or_default();
-                        let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3), pre: at(4) };
+                        let probe = crate::trace::Probe { header: at(0), value: at(1), url: at(2), input: at(3), pre: at(4), stack: Vec::new() };
                         if !probe.header.is_empty() && !probe.value.is_empty() && !probe.input.is_empty() {
                             probes.push(probe);
                         }

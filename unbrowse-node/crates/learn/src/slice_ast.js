@@ -11,12 +11,18 @@ const scriptUrl = spec.script || '';
 const WHOLE = 128 * 1024;
 
 const done = (v) => { process.stdout.write(JSON.stringify(v)); process.exit(0); };
+// A script is read as the page's document would run it, and the document's word for it is not kept with its source:
+// as a classic script first, then as a module. `import` and `export` are errors in a classic script, so a module
+// read as one does not parse at all, and its code was left to the text scanner.
 const parse = (src) => {
-  try {
-    return acorn.parse(src, { ecmaVersion: 'latest', sourceType: 'script', allowHashBang: true, allowReturnOutsideFunction: true });
-  } catch (e) {
-    return null;
+  for (const sourceType of ['script', 'module']) {
+    try {
+      return acorn.parse(src, { ecmaVersion: 'latest', sourceType, allowHashBang: true, allowReturnOutsideFunction: sourceType === 'script' });
+    } catch (e) {
+      // the next reading
+    }
   }
+  return null;
 };
 
 function walk(node, cb, ancestors) {
@@ -65,16 +71,27 @@ const toUnits = (src, byte) => {
 };
 const at16 = toUnits(target.body, at);
 
+// The slice starts at a write of the value's key (the one nearest the offset), or, when the offset is a frame of the
+// stack that sent the call, at the function that frame is in: the innermost one around it.
 let best = null;
-walk(ast, (node, ancestors) => {
-  if (!isWrite(node)) return;
-  const d = Math.abs(node.start - at16);
-  if (!best || d < best.d) best = { node, ancestors: ancestors.concat([node]), d };
-}, []);
-if (!best) done({ error: 'no write site near the offset' });
-
-const fn = best.ancestors.slice().reverse().find(isFn);
-const write = fn || best.node;
+let fn = null;
+let write = null;
+if (spec.frame) {
+  walk(ast, (node) => {
+    if (isFn(node) && node.start <= at16 && at16 < node.end && (!fn || node.end - node.start <= fn.end - fn.start)) fn = node;
+  }, []);
+  write = fn || (ast.body || []).find((s) => s.start <= at16 && at16 < s.end);
+  if (!write) done({ error: 'no code at the frame' });
+} else {
+  walk(ast, (node, ancestors) => {
+    if (!isWrite(node)) return;
+    const d = Math.abs(node.start - at16);
+    if (!best || d < best.d) best = { node, ancestors: ancestors.concat([node]), d };
+  }, []);
+  if (!best) done({ error: 'no write site near the offset' });
+  fn = best.ancestors.slice().reverse().find(isFn);
+  write = fn || best.node;
+}
 
 // The names a function uses that it does not declare: the code it calls, from elsewhere.
 function freeNames(root) {
@@ -140,7 +157,7 @@ function topStatement(tree, pos) {
   return null;
 }
 
-const pieces = [{ url: scriptUrl, from: toBytes(target.body, write.start), to: toBytes(target.body, write.end), name: 'write site' }];
+const pieces = [{ url: scriptUrl, from: toBytes(target.body, write.start), to: toBytes(target.body, write.end), name: spec.frame ? 'where the call was sent' : 'write site' }];
 const parsed = new Map();
 scripts.forEach((s) => parsed.set(s.url, parse(s.body)));
 const order = scripts.slice().sort((a, b) => a.body.length - b.body.length);
@@ -165,6 +182,7 @@ for (const name of names) {
 }
 // How the function is called: which variable holds the request (the object of `<x>.headers[...] = …`), where it
 // comes from (`this`, a parameter, or a local alias), and the function's parameters in order.
+if (!best) done({ pieces });
 let reqExpr = best.node.left.object;
 while (reqExpr && reqExpr.type === 'MemberExpression') reqExpr = reqExpr.object;
 let request = reqExpr && reqExpr.type === 'Identifier' ? reqExpr.name : reqExpr && reqExpr.type === 'ThisExpression' ? 'this' : '';

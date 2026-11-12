@@ -233,7 +233,11 @@ owner's own account.
   - **the page's own code and server**, which can read the cookie, change it (split it, reverse it, encode it) and put
     the result in the page or send it over the network; what lands in the page meets only the answer's mask, which
     reads a value whole and in the forms it knows but not every transform, and what is sent over the network meets
-    nothing of the node's;
+    nothing of the node's. A site that writes what it is sent back into its page as markup or script (a reflected
+    injection flaw of the site's own) is this case: an agent that points a frame, a link or a form at such an address
+    chooses the code the site's page then runs, and that code can read a script-readable cookie and send it away.
+    Measured: a fixture that reflects its query ran the agent's text and its collector received the cookie; the
+    agent's own reads of that page still said `{session}`. The node doesn't find a site's flaws for it;
   - **a `javascript:` address the agent's script assigns to the page's own `location`** (`location = …`,
     `location.href`, `assign`, `replace`, on this window or a frame's), which is unforgeable, so no world can wrap it:
     that code runs in the page's own world, and what it writes into the page or sends over the network is held only as

@@ -1174,34 +1174,41 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
     // No answer to a word nobody searches for is an answer: the site heard it.
     let Some(second) = answers(&route.graph, &moved) else { return Hears::Yes };
-    // What each answer says, line by line, with the word it was asked struck out wherever it stands: an answer that
-    // only says the ask back (in a title, in its own address) then reads the same for any word, and one whose every
-    // record names the word still reads as its records.
-    let says = |v: &serde_json::Value, words: &[&str]| -> std::collections::BTreeSet<String> {
-        unbrowse_learn::slots::json_leaves(v)
-            .into_iter()
-            .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
-            .map(|l| words.iter().fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
-            .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
-            .collect()
-    };
     let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
-    let (was, now) = (says(&first, &walked_words), says(&second, &[NOBODYS_WORD]));
-    if was.len() < 5 {
+    let (was, now) = (said_lines(&first, &walked_words), said_lines(&second, &[NOBODYS_WORD]));
+    if was.len() < TOO_LITTLE_TO_TELL {
         return Hears::Unasked("its answer says too little to tell two apart");
     }
-    let same = was.intersection(&now).count();
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", same, was.len(), now.len());
+        eprintln!("   [hears] {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", was.intersection(&now).count(), was.len(), now.len());
     }
-    // Deaf is an answer with nothing of its own: a line or two may differ by a clock or an id, never the records. A
-    // share of what the two have in common says little, since a results page is mostly its filters and its menus
-    // whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
-    let own = was.len() - same;
-    match own <= (was.len() / 50).max(2) {
+    match nothing_of_its_own(&was, &now) {
         true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
         false => Hears::Yes,
     }
+}
+
+/// An answer with fewer lines than this says too little to tell two answers apart.
+const TOO_LITTLE_TO_TELL: usize = 5;
+
+/// What an answer says, line by line, with the words it was asked struck out wherever they stand: an answer that only
+/// says the ask back (in a title, in its own address) then reads the same for any word, and one whose every record
+/// names the word still reads as its records. One reader for the probe with a word nobody searches for (`hears`) and
+/// for two walks of one page (`experiment`).
+fn said_lines(v: &serde_json::Value, words: &[&str]) -> std::collections::BTreeSet<String> {
+    unbrowse_learn::slots::json_leaves(v)
+        .into_iter()
+        .flat_map(|(_, leaf)| leaf.lines().map(|l| l.trim().to_lowercase()).collect::<Vec<_>>())
+        .map(|l| words.iter().filter(|w| !w.is_empty()).fold(l, |l, w| l.replace(&w.to_lowercase(), "\u{a7}")))
+        .filter(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+        .collect()
+}
+
+/// Whether `was` has nothing of its own beside `now`: a line or two may differ by a clock or an id, never the
+/// records. A share of what the two have in common says little, since a results page is mostly its filters and its
+/// menus whatever was asked (a package index's page shares nine lines in ten with its own "nothing found").
+fn nothing_of_its_own(was: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>) -> bool {
+    was.len() - was.intersection(now).count() <= (was.len() / 50).max(2)
 }
 
 /// Whether the site answers this call: the trial's oracle.
@@ -3135,6 +3142,41 @@ fn walk_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
     }
 }
 
+/// Whether a learn walks its page a second time, for a word nobody searches for, before it keeps a call
+/// (`UNBROWSE_SECOND_WALK`). Off unless asked for: it is a page load nobody asked the node to make. The test bank
+/// turns it on; a route learned without it is held to the caller's own second value when that comes.
+fn second_walk() -> bool {
+    std::env::var("UNBROWSE_SECOND_WALK").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "0")
+}
+
+/// The first walk's candidates a second walk shows deaf, with the names of the inputs they ignore: the page is walked
+/// again with every word it was asked replaced by one nobody searches for, and a call the page makes both times with
+/// the same answer does not hear the caller (`experiment::told`). Nothing when the page was asked no word, or the
+/// second walk fails: then nothing was learned, and the first walk stands as it would have.
+fn deaf_on_a_second_walk(walks: &Walks, view: &WalkView, url: &str, goal: &str, id: &str, who: &str) -> (Vec<usize>, Vec<String>) {
+    let asked = {
+        let guard = walks.0.locked();
+        let Some(w) = guard.get(&view.walk) else { return Default::default() };
+        walk_inputs(url, &path_inputs(url, goal, &w.trace).0, &w.trace.exchanges)
+    };
+    let values: Vec<String> = asked.iter().map(|i| i.value.clone()).collect();
+    let Some(other) = experiment::for_another_word(url, &values, NOBODYS_WORD) else { return Default::default() };
+    let (was, now) = experiment::asked_apart(url, &other);
+    let names: Vec<String> = asked.iter().filter(|i| was.contains(&i.value)).map(|i| i.name.clone()).collect();
+    let second = match walk_as(walks, &other, &format!("{id}b"), who, &|_| {}) {
+        Ok(second) => second,
+        Err(why) => {
+            eprintln!("   [second walk] not made: {why}");
+            return Default::default();
+        }
+    };
+    let guard = walks.0.locked();
+    let (Some(first), Some(second)) = (guard.get(&view.walk), guard.get(&second.walk)) else { return Default::default() };
+    let deaf: Vec<usize> = view.candidates.iter().map(|c| c.index).filter(|&i| experiment::told(&first.trace, i, &was, &second.trace, &now) == experiment::Told::Deaf).collect();
+    eprintln!("   [second walk] {} of {} candidates answer the same for a word nobody searches for", deaf.len(), view.candidates.len());
+    (deaf, names)
+}
+
 fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(Unlearned::Unwalkable(why));
@@ -3170,6 +3212,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // when none of the rest hears.
     let mut unheard: Vec<(usize, Vec<String>)> = Vec::new();
     let mut settled: Option<(usize, Vec<String>)> = None;
+    // The calls a second walk of the page, for a word nobody searches for, showed deaf (`second_walk`): none is a
+    // candidate while another call passes. When no other does, the pick is made among them all and stands marked deaf.
+    let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, goal, id, who) } else { Default::default() };
+    let mut stands_deaf = false;
     let (route, by) = loop {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
@@ -3183,7 +3229,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
         let query_values = asked_values(url, &in_path);
         // A call the site has just shown not to hear the caller (`unheard`) is no candidate for this page.
-        let scores: Vec<_> = rule_scores(trace, &view, goal, &query_values, &[]).into_iter().filter(|(_, i, _, _)| !unheard.iter().any(|(j, _)| j == i)).collect();
+        let scores: Vec<_> = rule_scores(trace, &view, goal, &query_values, &[]).into_iter().filter(|(_, i, _, _)| !unheard.iter().any(|(j, _)| j == i) && !walk_deaf.contains(i)).collect();
         let at = |i: usize| view.candidates.iter().find(|c| c.index == i);
         if unheard.is_empty() {
         eye(Eye::Scored {
@@ -3202,7 +3248,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         // Whoever picks, the pick is kept only when its answer answers the goal (`may_answer`), and never a call an
         // agent rejected or the site has just shown deaf.
         let shown = page_shown(&trace.exchanges, url, &[]);
-        let passes = |i: usize| !is_rejected(&rejected, &trace.exchanges[i]) && !unheard.iter().any(|(j, _)| *j == i) && may_answer(trace, i, goal, url, &query_values, &shown, &view.site);
+        let passes = |i: usize| !is_rejected(&rejected, &trace.exchanges[i]) && !unheard.iter().any(|(j, _)| *j == i) && !walk_deaf.contains(&i) && may_answer(trace, i, goal, url, &query_values, &shown, &view.site);
         let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
         let (index, by, reasons) = if let Some((i, _)) = &settled {
             (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
@@ -3213,6 +3259,12 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 None => match unheard.first().cloned() {
                     Some(first) => {
                         settled = Some(first);
+                        continue;
+                    }
+                    // Every call the second walk left was no answer: the pick is made among the deaf ones too.
+                    None if !walk_deaf.is_empty() => {
+                        walk_deaf.clear();
+                        stands_deaf = true;
                         continue;
                     }
                     None => return Err(Unlearned::Loading),
@@ -3230,6 +3282,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         match &settled {
             Some((_, names)) => {
                 route.heard = store::Heard { probed: true, deaf: names.clone() };
+                let _ = store::save_route(&route);
+            }
+            None if stands_deaf => {
+                eprintln!("   [second walk] no call on the page hears the caller: {} {} stands for this page alone", route.method, route.site);
+                route.heard = store::Heard { probed: true, deaf: deaf_names.clone() };
                 let _ = store::save_route(&route);
             }
             None => match hears(&route, &query_values) {
@@ -4441,6 +4498,8 @@ pub fn doc_of(r: &Route) -> rank::Doc {
     }
     rank::Doc::new(&format!("{} {} {}", r.what, r.site, r.path), fields)
 }
+
+mod experiment;
 
 #[cfg(test)]
 mod corpus;
