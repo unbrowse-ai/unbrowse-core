@@ -1224,7 +1224,7 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
 }
 
 /// A learn lands on the record already under its call, so the route its second look would drop for another call may
-/// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::give_way`)
+/// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::drop_learned`)
 /// leaves each of those where it is, and takes only a route nothing stands on.
 #[test]
 fn a_learners_second_look_never_drops_a_route_that_stands() {
@@ -1241,12 +1241,12 @@ fn a_learners_second_look_never_drops_a_route_that_stands() {
         store::save_route(r).unwrap();
     }
     for id in ["listed-way", "mine-way", "judged-way"] {
-        assert_eq!(store::give_way(id), Ok(false), "{id} stands");
+        assert_eq!(store::drop_learned(id), Ok(false), "{id} stands");
         assert!(store::load_route(id).is_some(), "{id} is still kept");
     }
-    assert_eq!(store::give_way("plain-way"), Ok(true));
+    assert_eq!(store::drop_learned("plain-way"), Ok(true));
     assert!(store::load_route("plain-way").is_none());
-    assert_eq!(store::give_way("never-kept"), Ok(false));
+    assert_eq!(store::drop_learned("never-kept"), Ok(false));
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1686,6 +1686,47 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     assert_eq!((r["ok"].clone(), r["data"]["items"][0]["name"].clone()), (json!(true), json!("desk lamp")), "{r}");
     assert_eq!((r["network"]["cached"].clone(), r["paid_unb"].clone()), (json!(true), Value::Null), "the copy pays nothing");
     assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
+}
+
+/// A route learned by typing takes its word from a box, not from the page's address, so an address says nothing of
+/// what to put in it. The goal does: said again with another word where the learned goal spelled the route's own, it
+/// names the input and its value. A goal that differs anywhere else, or says nothing in the word's place, names none.
+#[test]
+fn a_goal_said_with_another_value_fills_the_routes_slot() {
+    let mut route = route("typed", "corp.example", "search corp.example for solar panels", &[]);
+    route.root = "https://www.corp.example/en/searchresult?keyword=solar".into();
+    route.inputs = vec![
+        store::RouteInput { name: "part0".into(), secret: false, default: Some("en".into()), file: false, optional: false, options: Vec::new() },
+        store::RouteInput { name: "b-search".into(), secret: false, default: Some("solar panels".into()), file: false, optional: false, options: Vec::new() },
+    ];
+    let routes = vec![route];
+    let found = |goal: &str, url: &str| goal::said_with_another_value(&routes, goal, url).into_iter().next().map(|(r, n, v)| (r.id.clone(), n, v));
+    let page = "https://www.corp.example/en/searchresult?keyword=watch&pageIndex=1";
+    assert_eq!(found("Search corp.example for smart watch", page), Some((routes[0].id.clone(), "b-search".into(), "smart watch".into())));
+    assert_eq!(found("search corp.example for watch", ""), Some((routes[0].id.clone(), "b-search".into(), "watch".into())));
+    assert_eq!(found("search corp.example for", page), None, "nothing said in its place");
+    assert_eq!(found("read corp.example news about watch", page), None, "another goal");
+    assert_eq!(found("search corp.example for watch", "https://www.corp.example/en/newsroom"), None, "another page");
+    assert_eq!(found("search corp.example for solar panels", page), None, "the same value is the same goal");
+}
+
+/// The walk that exposed it: a company's search page whose address named the word under a key the page never reads.
+/// The page was kept, the site answered the same for a word nobody searches for, and the caller was told it was
+/// learned. A route deaf to a word the goal spells does not do the goal; one deaf to a page number the goal never
+/// says still may.
+#[test]
+fn a_route_deaf_to_the_word_the_goal_spells_is_not_learned() {
+    let mut route = route("deafgoal", "corp.example", "search corp.example for solar", &[]);
+    route.inputs = vec![
+        store::RouteInput { name: "keyword".into(), secret: false, default: Some("solar".into()), file: false, optional: false, options: Vec::new() },
+        store::RouteInput { name: "pageIndex".into(), secret: false, default: Some("1".into()), file: false, optional: false, options: Vec::new() },
+    ];
+    assert_eq!(goal::deaf_to_the_goal(&route, "search corp.example for solar"), None, "nothing was asked of the site yet");
+    route.heard = store::Heard { probed: true, deaf: vec!["pageIndex".into()], ..Default::default() };
+    assert_eq!(goal::deaf_to_the_goal(&route, "search corp.example for solar"), None);
+    route.heard = store::Heard { probed: true, deaf: vec!["keyword".into(), "pageIndex".into()], ..Default::default() };
+    assert_eq!(goal::deaf_to_the_goal(&route, "search corp.example for solar").as_deref(), Some("keyword"));
+    assert_eq!(goal::deaf_to_the_goal(&route, "read the corp.example newsroom"), None, "a goal that never says the word");
 }
 
 /// A value that goes only to a page the answer takes nothing from can't change the answer. The caller hears so, as it

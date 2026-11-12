@@ -1038,17 +1038,6 @@ pub fn restore_retired(id: &str) -> Option<Route> {
     load_route(id)
 }
 
-/// Drops route `id` because the learner found another call does its work, unless, as it is on disk now, it
-/// `stands`: a learn lands on the record already under its call, so the route it is about to drop may be one listed
-/// on the chain, the owner's own, or one an agent judged, and a learn never removes those. Whether it was dropped.
-pub fn give_way(id: &str) -> Result<bool, String> {
-    let _held = routes_held();
-    match load_route(id) {
-        Some(r) if !r.stands() => fs::remove_file(routes_dir().join(format!("{id}.json"))).map(|_| true).map_err(|e| e.to_string()),
-        _ => Ok(false),
-    }
-}
-
 pub fn delete_route(id: &str) -> Result<(), String> {
     let _held = routes_held();
     if load_route(id).is_none() {
