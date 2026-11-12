@@ -2790,6 +2790,8 @@ mod tests {
             p.on(|n| async move { n.chain.start().await.expect("the same chain") });
         }
         d.settings(|s| s.light = true);
+        // b's owner serves the routes it keeps, so b seeds the body it pays for (`peers::announces_kept`).
+        b.settings(|s| s.serve_kept = true);
         // The callers' owners let the node pay up to a's fee for one fetch; b's owner starts below it.
         for p in [&c, &d] {
             p.settings(|s| s.max_fetch_usdc = 0.5);
