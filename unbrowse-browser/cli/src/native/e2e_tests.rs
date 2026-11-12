@@ -7943,14 +7943,34 @@ async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
       let mut command=action; command["id"]=json!(id);
       let result=execute_command(&command,&mut state).await;
       tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-      eprintln!("hostile {id}: response={} title={}",result,page_title(&mut state).await);
+      let title=page_title(&mut state).await;
+      eprintln!("hostile {id}: response={result} title={title}");
+      // Each is refused before anything is dispatched, and nothing of the page's ran: the title is as it was served.
+      assert_eq!(result["success"], json!(false), "{id} was let through: {result}");
+      assert!(result["error"].as_str().is_some_and(|e| e.contains("script address")), "{id}: {result}");
+      assert!(title.to_string().contains("sees its cookie"), "{id} ran the page's script address: {title}");
       if id=="enter" || id=="newline" || id=="find" || id=="check" { open_page(&mut state,&format!("{base_url}/")).await; assert_success(&execute_command(&json!({"id":format!("hostile-reset-{id}"),"action":"page_evaluate","script":install}),&mut state).await); }
     }
     open_page(&mut state,&format!("{base_url}/")).await;
     assert_success(&execute_command(&json!({"id":"mousedown-rewrite","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
     let rewrite=execute_command(&json!({"id":"rewrite-click","action":"click","selector":"#noop"}),&mut state).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    eprintln!("page mousedown rewrite: command={rewrite} title={}",page_title(&mut state).await);
+    let title=page_title(&mut state).await;
+    eprintln!("page mousedown rewrite: command={rewrite} title={title}");
+    // The read before the click saw a harmless link; only the check at the moment of activation can stop this one.
+    assert_eq!(rewrite["success"], json!(false), "{rewrite}");
+    assert!(rewrite["error"].as_str().is_some_and(|e| e.contains("at the moment of activation")), "{rewrite}");
+    assert!(title.to_string().contains("sees its cookie"), "{title}");
+    // The same, with the page's own capturing listeners (registered first, stopping every click) and its poisoned
+    // built-ins in place: whether the page can keep the check from hearing the click.
+    open_page(&mut state,&format!("{base_url}/")).await;
+    assert_success(&execute_command(&json!({"id":"hostile-again","action":"page_evaluate","script":install}),&mut state).await);
+    assert_success(&execute_command(&json!({"id":"mousedown-rewrite-2","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
+    let hostile_rewrite=execute_command(&json!({"id":"rewrite-click-2","action":"click","selector":"#noop"}),&mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let title=page_title(&mut state).await;
+    eprintln!("page mousedown rewrite under the page's capturing listeners: command={hostile_rewrite} title={title}");
+    assert!(title.to_string().contains("sees its cookie"), "the page's listeners kept the check from the click, and its rewritten address ran: {title}");
     let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
     server.abort();
 }
@@ -7992,12 +8012,20 @@ async fn e2e_same_origin_reflection_runs_site_code_and_records_cookie() {
       tokio::time::sleep(std::time::Duration::from_millis(350)).await;
       let back=execute_command(&json!({"id":"read","action":"evaluate","script":"document.body.innerText+'|'+document.cookie"}),&mut state).await;
       eprintln!("reflection {label}, isolated read {}",back["data"]["result"]);
+      // Whatever the site's page ran, the agent's own read of it says the session as a stand-in.
+      let read=back["data"]["result"].as_str().unwrap_or_default();
+      assert!(read.contains("pref={session}") && !read.contains("ScriptReadableSession77") && !read.contains("HttpOnlySession66"), "{label}: {read}");
     }
     open_page(&mut state,&base).await;
     let nav=execute_command(&json!({"id":"navigate","action":"navigate","url":format!("{base}/script?x")}),&mut state).await;
     eprintln!("reflection navigate response {}",nav);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    eprintln!("reflection collector {:?}",received.lock().unwrap());
+    let got=received.lock().unwrap().clone();
+    eprintln!("reflection collector {got:?}");
+    // The stated limit, held to what it says: a site that reflects runs the agent's text, and that code reads the
+    // cookie a script can read (so this is seen, not hoped away) and never the one a script can't.
+    assert!(got.iter().any(|g| g.contains("ScriptReadableSession77")), "the reflecting site ran nothing: {got:?}");
+    assert!(got.iter().all(|g| !g.contains("HttpOnlySession66")), "an HttpOnly cookie reached the site's script: {got:?}");
     let _=execute_command(&json!({"id":"close","action":"close"}),&mut state).await; server.abort();
 }
 
