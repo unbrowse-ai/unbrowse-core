@@ -95,6 +95,20 @@ pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
     if scraper::Selector::parse("[data-sitekey]").is_ok_and(|s| doc.select(&s).next().is_some()) {
         return true;
     }
+    // Another site's frame is a check's widget on a page that is nothing else. A page that links around its own
+    // site is a page of the site, and the frames other sites fill on it are its adverts: read as widgets, every
+    // page that carries an advert asked for a person, and a walk that had got through was given up.
+    let links_around = scraper::Selector::parse("a[href]").is_ok_and(|a| {
+        doc.select(&a)
+            .filter_map(|l| l.value().attr("href"))
+            .filter(|h| !h.starts_with('#'))
+            .filter_map(|h| at.join(h).ok())
+            .filter(|to| to.host_str().zip(at.host_str()).is_some_and(|(to, here)| crate::identity::same_site(to, here)) && to.path() != at.path())
+            .map(|to| to.path().to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            >= 5
+    });
     let Ok(sel) = scraper::Selector::parse("iframe[src], frame[src]") else { return false };
     doc.select(&sel)
         .filter_map(|f| f.value().attr("src"))
@@ -104,7 +118,7 @@ pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
                 (Some(to), Some(here)) => !crate::identity::same_site(to, here),
                 _ => false,
             };
-            elsewhere || crate::verify::challenge_response(&u, &serde_json::json!({}))
+            (elsewhere && !links_around) || crate::verify::challenge_response(&u, &serde_json::json!({}))
         })
 }
 
@@ -140,6 +154,9 @@ mod tests {
         assert!(asks_a_person("<html><body><iframe src=\"/recaptcha/api2/anchor\"></iframe></body></html>", &at));
         assert!(asks_a_person("<html><body><div class=\"cf-turnstile\" data-sitekey=\"1x000\"></div></body></html>", &at));
         assert!(!asks_a_person("<html><body><iframe src=\"/embed/player\"></iframe><p>Welcome</p></body></html>", &at));
+        // A page of the site with an advert in another site's frame asks nobody: it links around its own site.
+        let links: String = (0..8).map(|n| format!("<a href=\"/topic/{n}\">Topic {n}</a>")).collect();
+        assert!(!asks_a_person(&format!("<html><body><nav>{links}</nav><h1>Results</h1><iframe src=\"https://ads.example/slot\"></iframe></body></html>"), &at));
         assert!(!asks_a_person(
             "<html><body><form><input name=q></form><a href=/about>About</a><p>Welcome to the site</p></body></html>",
             &at

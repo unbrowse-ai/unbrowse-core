@@ -98,6 +98,10 @@ fn show(who: &str, site: &str, session: &str, url: &str, act: Option<Act>) -> Re
     if done && !state.asks_a_person {
         forget(&site, session);
     }
+    // Whoever looked, a page that asks nobody is a door passed: a walk of the site need not wait out its rest.
+    if !state.asks_a_person {
+        crate::learn::the_door_was_met(&site);
+    }
     Ok(reply)
 }
 
