@@ -2537,6 +2537,32 @@ fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
             None => return false,
         }
     }
+    // The caller's words held inside longer values go back too, where the fresh call still has those values.
+    for h in &o.held {
+        if n.fields.iter().any(|f| f.loc == h.loc) && !n.held.contains(h) {
+            n.held.push(h.clone());
+        }
+    }
+    // And the address is left open again wherever a piece of it is the caller's: the fresh walk wrote its own example
+    // there, and a call that sent the example in its path answered the example for every value after the repair.
+    let open: Vec<usize> = n
+        .fields
+        .iter()
+        .filter(|f| matches!(f.class, crate::graph::Class::Input { .. }))
+        .map(|f| &f.loc)
+        .chain(n.held.iter().map(|h| &h.loc))
+        .filter_map(|loc| if let Loc::Path(i) = loc { Some(*i) } else { None })
+        .collect();
+    if !open.is_empty() {
+        let (head, tail) = match n.url.find(['?', '#']) {
+            Some(at) => (n.url[..at].to_string(), n.url[at..].to_string()),
+            None => (n.url.clone(), String::new()),
+        };
+        if let Some(from) = head.find("://").and_then(|at| head[at + 3..].find('/').map(|p| at + 3 + p)) {
+            let pieces: Vec<String> = head[from + 1..].split('/').enumerate().map(|(i, p)| if open.contains(&i) { format!("{{path[{i}]}}") } else { p.to_string() }).collect();
+            n.url = format!("{}/{}{tail}", &head[..from], pieces.join("/"));
+        }
+    }
     // What the walk read at a place the caller fills is the caller's now: a value only the page could make, or one seen
     // once, no longer stands there. The marker is recomputed from what is left, never from the old step's flag.
     let signed = n.page_signed || n.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Script { .. } | crate::graph::Class::Computed));
@@ -2620,6 +2646,31 @@ mod tests {
         // A route saved before the page field existed still gets the page the sighting walked.
         let g = rebuilt(&old(None), trace(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
         assert_eq!(g.page.as_deref(), Some("https://shop.example/search"));
+    }
+
+    /// The walk that exposed it: a shop search at `/tag/<word>/?q=<word>`. A call for a word the site had no page for
+    /// was repaired from a fresh walk of the first word's page; the rebuilt route kept that word in its path and
+    /// answered it for every word after. The address is left open again where a piece of it is the caller's.
+    #[test]
+    fn a_repair_leaves_the_address_open_where_the_caller_fills_it() {
+        let ex = |url: &str| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(r#"{"items":[{"name":"a"}]}"#.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let learned = Trace { exchanges: vec![ex("https://shop.example/tag/umbrella/?ajax=true&q=umbrella")], inputs: vec![crate::trace::Input::new("q", "umbrella")] };
+        let old = build(&[learned], |_| true).unwrap();
+        assert_eq!(old.steps[0].url, "https://shop.example/tag/{path[1]}/?ajax=true&q={q}");
+        let fresh = Trace { exchanges: vec![ex("https://shop.example/tag/umbrella/?ajax=true&q=umbrella")], inputs: Vec::new() };
+        let g = rebuilt(&old, fresh, "GET", "tag", Some("https://shop.example"), &[]).expect("a rebuilt chain");
+        assert!(g.steps[0].url.starts_with("https://shop.example/tag/{path[1]}/"), "{}", g.steps[0].url);
     }
 
     /// A step is found among the page's own calls by its operation, not only its address; a call whose names differ
