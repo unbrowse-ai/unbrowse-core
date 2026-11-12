@@ -47,6 +47,9 @@ impl Exchange {
         if let Some(v) = event_stream_json(body) {
             return Some(v);
         }
+        if let Some(v) = encoded_json(body) {
+            return Some(v);
+        }
         let embedded = embedded_json_like(body, like)?;
         serde_json::from_str(&embedded).ok()
     }
@@ -282,6 +285,27 @@ pub fn embedded_json(body: &str) -> Option<String> {
 /// each of its events that is JSON, in order, as one list. Read from the body's own shape, whatever its type says:
 /// every line is a field of an event (`data:`, `event:`, `id:`, `retry:`) or a comment (`:`), and a blank line ends one.
 /// None for any other body, and for a stream none of whose events holds JSON.
+/// The data a body holds when the whole of it is that data encoded again as text: base64, in either alphabet, of a
+/// JSON object or list. A site sends an answer this way to keep it out of plain sight, and the page decodes it before
+/// it shows anything. Read from the body alone: it is one run of the encoding's own characters, long enough to hold
+/// something, and what it decodes to is JSON whole. A word, an id or a token decodes to no JSON and is left as it is.
+pub fn encoded_json(body: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let text = body.trim();
+    let in_alphabet = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '=');
+    if text.len() < 24 || !text.chars().all(in_alphabet) {
+        return None;
+    }
+    let bare = text.trim_end_matches('=');
+    let engines = [base64::engine::general_purpose::STANDARD_NO_PAD, base64::engine::general_purpose::URL_SAFE_NO_PAD];
+    let decoded = engines.iter().find_map(|e| e.decode(bare).ok())?;
+    let inner = std::str::from_utf8(&decoded).ok()?.trim();
+    if !inner.starts_with(['{', '[']) {
+        return None;
+    }
+    serde_json::from_str(inner).ok()
+}
+
 pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
     let lines: Vec<&str> = body.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let field = |l: &str| ["data:", "event:", "id:", "retry:", ":"].iter().any(|f| l.starts_with(f)) || ["data", "event", "id", "retry"].contains(&l);
@@ -670,6 +694,25 @@ mod tests {
             let e = script(url, body);
             assert!(e.is_asset() && e.is_static_code(), "{url} {body}");
             assert!(e.json_body().is_none(), "{url} {body}");
+        }
+    }
+
+    /// An answer that is its data encoded again as text is read as the data: the whole body is one run of the
+    /// encoding's characters and decodes to JSON whole. A token, an id or a word decodes to no JSON, and stays text.
+    #[test]
+    fn an_answer_encoded_as_text_is_read_as_the_data_it_holds() {
+        use base64::Engine;
+        let data = r#"{"query":"kettle","results":[{"title":"kettle one","price":12}]}"#;
+        for engine in [base64::engine::general_purpose::STANDARD, base64::engine::general_purpose::URL_SAFE_NO_PAD] {
+            let read = super::encoded_json(&format!("  {}\n", engine.encode(data))).expect("the data it holds");
+            assert_eq!(read["results"][0]["title"], "kettle one");
+        }
+        let list = base64::engine::general_purpose::STANDARD.encode(r#"[{"title":"kettle one"},{"title":"kettle two"}]"#);
+        assert!(super::encoded_json(&list).is_some_and(|v| v.as_array().is_some_and(|a| a.len() == 2)));
+        // What isn't data encoded: a token, an id, words, a number encoded, and data cut short.
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        for not_data in ["eyJhbGciOiJIUzI1NiJ9", "0123456789abcdef0123456789abcdef", &b64("just some words, encoded for no reason"), &b64("12345678901234567890"), &b64(&data[..data.len() - 3]), "{\"already\":\"json\", \"not\":\"encoded\"}", ""] {
+            assert_eq!(super::encoded_json(not_data), None, "{not_data}");
         }
     }
 

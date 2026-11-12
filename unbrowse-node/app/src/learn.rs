@@ -434,10 +434,11 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
             return false;
         }
     }
-    // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), or one
-    // read back inside the name its own address gave it, answers with them as much as one that sends them at once.
+    // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), one
+    // read back inside the name its own address gave it, or one whose whole body is the data encoded again as text
+    // (`trace::encoded_json`), answers with them as much as one that sends them at once.
     let json = e.response_mime.contains("json")
-        || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']) || unbrowse_learn::trace::event_stream_json(b).is_some())
+        || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '[']) || unbrowse_learn::trace::event_stream_json(b).is_some() || unbrowse_learn::trace::encoded_json(b).is_some())
         || e.padded_json().is_some();
     // And it answers in a form the route's call can read back (`RouteClient`): JSON, events of it, a page's state, or text
     // the site serves as data. One read as none of them (chunks of markup joined by a separator) would answer every
