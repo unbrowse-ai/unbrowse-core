@@ -1223,6 +1223,33 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     assert_eq!(gone, ["plain"]);
 }
 
+/// A learn lands on the record already under its call, so the route its second look would drop for another call may
+/// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::give_way`)
+/// leaves each of those where it is, and takes only a route nothing stands on.
+#[test]
+fn a_learners_second_look_never_drops_a_route_that_stands() {
+    let home = store::scratch_home("second-look-gives-way");
+    store::use_home(&home);
+    let mut listed = route("listed-way", "shop.example", "list items", &[]);
+    listed.listing = Some(store::Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+    let mut mine = route("mine-way", "shop.example", "list items", &[]);
+    mine.yours = true;
+    let mut judged = route("judged-way", "shop.example", "list items", &[]);
+    judged.judged.fields = true;
+    let plain = route("plain-way", "shop.example", "list items", &[]);
+    for r in [&listed, &mine, &judged, &plain] {
+        store::save_route(r).unwrap();
+    }
+    for id in ["listed-way", "mine-way", "judged-way"] {
+        assert_eq!(store::give_way(id), Ok(false), "{id} stands");
+        assert!(store::load_route(id).is_some(), "{id} is still kept");
+    }
+    assert_eq!(store::give_way("plain-way"), Ok(true));
+    assert!(store::load_route("plain-way").is_none());
+    assert_eq!(store::give_way("never-kept"), Ok(false));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A learn lands on the record already under its call. When a read goal then turns out to have found a write, the
 /// record goes only if nothing stands on it: a verdict that the call changes the site outlives the read that found it,
 /// or the next learn of the call would read it as harmless and a read goal could run it.

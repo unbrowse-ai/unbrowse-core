@@ -990,7 +990,11 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
         .map(|(_, w)| w)
         .filter(|w| {
             let Ok(u) = url::Url::parse(&w.url) else { return false };
-            u.host_str().map(site_of).as_deref() == Some(site.as_str()) && u.path() == path
+            // The same page: its address, or the same address asked for another value in its path (as many pieces,
+            // most of them the same). A walk of the page for a second word is a second sighting of its calls.
+            let (here, there): (Vec<&str>, Vec<&str>) = (path.split('/').collect(), u.path().split('/').collect());
+            let alike = here.len() == there.len() && here.iter().zip(&there).filter(|(a, b)| a == b).count() * 2 >= here.len();
+            u.host_str().map(site_of).as_deref() == Some(site.as_str()) && (u.path() == path || alike)
         })
         .collect();
     found.sort_by_key(|w| std::cmp::Reverse(w.at));
@@ -3010,7 +3014,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
         Ok(route) => match hears(&route, &asked_values(url, &in_path)) {
             Hears::Deaf(names) => {
                 eprintln!("   [hears] a plain request for {} answers the same whatever {} says: the page is walked", route.path.chars().take(60).collect::<String>(), names.join(", "));
-                let _ = store::delete_route(&route.id);
+                let _ = store::give_way(&route.id);
                 Plain::Page(None)
             }
             Hears::Yes => {
@@ -3071,14 +3075,69 @@ pub fn learn_goal(walks: &Walks, url: &str, goal: &str) -> Result<(Route, &'stat
 
 /// The same, for agent `who`, with the walk reported to `eye` as it happens.
 /// `node` opens the vault, should the walk find the site asking for a sign-in the node knows.
+#[cfg(test)]
 pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
+    learn_goal_walked(walks, url, goal, who, eye, node).map(|(route, by, _)| (route, by))
+}
+
+/// `learn_goal_as`, saying also which walk the route was learned from: the walk the experiment is then run on
+/// (`verify_learned`).
+pub fn learn_goal_walked(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str, String), Unlearned> {
     let id = walk_id(url);
+    let r = learn_goal_from(walks, url, goal, who, eye, node, &id);
+    r.map(|(route, by)| (route, by, id))
+}
+
+/// The sites whose just-learned route is being held to a second walk (`verify_learned`), while the node runs: an ask
+/// of one waits for the verdict, so it is answered by the route that stood and not the one about to be replaced.
+static VERIFYING: std::sync::LazyLock<Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a route of `url`'s site is being verified now.
+pub fn verifying(url: &str) -> bool {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).is_some_and(|site| VERIFYING.locked().contains(&site))
+}
+
+/// Marks `url`'s site as being verified; `verify_learned` clears it.
+pub fn verification_begins(url: &str) {
+    if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
+        VERIFYING.locked().insert(site);
+    }
+}
+
+/// Holds `first`, just learned from walk `id` of `url` and already answering, to the experiment: the page is walked
+/// for a second word and the pick is made again with both walks in hand (`pick_and_keep`). The first ask was
+/// answered after one walk; this runs behind it. A route that comes out another call takes `first`'s place.
+pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
+    // The mark goes when this look ends, however it ends: one that failed part way must not leave the site's asks
+    // waiting on a verdict that will never come.
+    struct Over(Option<String>);
+    impl Drop for Over {
+        fn drop(&mut self) {
+            if let Some(site) = self.0.take() {
+                VERIFYING.locked().remove(&site);
+            }
+        }
+    }
+    let _over = Over(url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)));
+    let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
+    match verdict {
+        Ok((route, by)) if route.id != first.id => {
+            let _ = store::retire_route(&first.id);
+            eprintln!("   [verify] {} {}{} takes the place of {} {}{}, by {by}", route.method, route.site, route.path.chars().take(40).collect::<String>(), first.method, first.site, first.path.chars().take(40).collect::<String>());
+        }
+        Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
+        Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
+    }
+}
+
+fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
+    let id = id.to_string();
     eye(Eye::Started { walk: id.clone(), url: url.to_string(), goal: goal.to_string(), agent: who.to_string() });
-    let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node);
+    let mut r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     // A cold browser can end its walk before the page's script asks for anything. The page is walked once more, warm,
     // before it is handed over: what it asked for may have been a moment away.
     if matches!(r, Err(Unlearned::Loading)) && unbrowse_learn::goal::only_reads(goal) && !asked_values(url, &[]).is_empty() {
-        r = pick_and_keep(walks, url, goal, who, &id, eye, node);
+        r = pick_and_keep(walks, url, goal, who, &id, eye, node, false);
     }
     if let Err(e) = &r {
         eye(Eye::Failed { walk: id, error: e.to_string() });
@@ -3251,11 +3310,14 @@ fn deaf_on_a_second_walk(walks: &Walks, view: &WalkView, url: &str, in_path: &[(
     (deaf, names)
 }
 
-fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str), Unlearned> {
+/// `experiment` says the walk `id` was already made and its route already answers: the pick is made again from that
+/// same walk with a second walk of the page beside it (`trial`), never walking the first page twice.
+#[allow(clippy::too_many_arguments)]
+fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye: Sink, node: Option<&crate::Node>, experiment: bool) -> Result<(Route, &'static str), Unlearned> {
     if let Some(why) = unwalkable(url, &store::load_settings().excluded) {
         return Err(Unlearned::Unwalkable(why));
     }
-    let mut view = walk_as(walks, url, id, who, eye)?;
+    let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_as(walks, url, id, who, eye)? };
     if by_loading(goal).is_err() {
         return Err(Unlearned::Loading);
     }
@@ -3263,7 +3325,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // It is answered the same way, in the browser the walk then runs in, so the walk reads what that leads to.
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     let site = site_of(&host);
-    let asked = {
+    let asked = if experiment {
+        None
+    } else {
         let guard = walks.0.locked();
         guard.get(&view.walk).and_then(|w| choice_asked(&w.trace, &site).or_else(|| node.and_then(|_| sign_in_asked(&w.trace, url, &site))))
     };
@@ -3298,8 +3362,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let mut stands_deaf = false;
     // The page walked for a second word, and the answer the two walks agree on: what a learn with a node is judged
     // by. One walk ranks calls by what they carry and how they are named; two measure which one answers.
+    // The first ask is answered after one walk. The second walk is made behind it (`experiment`), on the walk the
+    // route was learned from.
     let second = match (&callers_path, node) {
-        (Some((in_path, _)), Some(_)) => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
+        (Some((in_path, _)), Some(_)) if experiment => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
         _ => None,
     };
     let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
@@ -3415,7 +3481,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 Hears::Deaf(names) => {
                     eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
                     if unheard.len() < 2 {
-                        let _ = store::delete_route(&route.id);
+                        let _ = store::give_way(&route.id);
                         unheard.push((index, names));
                         continue;
                     }
