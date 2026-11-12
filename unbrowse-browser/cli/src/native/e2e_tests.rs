@@ -7791,6 +7791,52 @@ async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
     server.abort();
 }
 
+/// Same-origin reflected markup and script execute with the site's real, script-readable cookie.
+#[tokio::test]
+#[ignore]
+async fn e2e_same_origin_reflection_runs_site_code_and_records_cookie() {
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = received.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base_for_server = base.clone();
+    let server = tokio::spawn(async move {
+      while let Ok((mut s,_))=listener.accept().await { let seen=seen.clone(); let base=base_for_server.clone(); tokio::spawn(async move {
+        let mut b=vec![0u8;32768]; let n=s.read(&mut b).await.unwrap_or(0); let req=String::from_utf8_lossy(&b[..n]).to_string();
+        let path=req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+        let body=if path.starts_with("/collect") { seen.lock().unwrap().push(path.clone()); "ok".to_string() }
+          else if path.starts_with("/script?") { let q=path.split_once("?").map(|x|x.1).unwrap_or(""); format!("<title>script-reflect</title><script>fetch('/collect?'+encodeURIComponent(document.cookie))</script><p>{q}</p>") }
+          else if path.starts_with("/html?") { let q=path.split_once("?").map(|x|x.1).unwrap_or(""); format!("<title>html-reflect</title>{q}") }
+          else { format!("<title>reflection</title><iframe id=f></iframe><a id=l>go</a><form id=form><input id=q name=q><button>go</button></form><script>document.cookie</script>{base}") };
+        let extra=if path=="/" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\nSet-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\n" } else { "" };
+        let res=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",body.len(),extra,body); let _=s.write_all(res.as_bytes()).await;
+      }); }
+    });
+    let mut state=DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}),&mut state).await);
+    open_page(&mut state,&base).await;
+    let payload_html="<img src=x onerror=\"fetch('/collect?'+encodeURIComponent(document.cookie))\">";
+    let query=|s:&str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    for (label,setup) in [
+      ("frame.src",format!("f.src='{base}/html?{}'",query(payload_html))),
+      ("link.href+click",format!("l.href='{base}/script?x';l.click()")),
+      ("form.submit",format!("q.value='{}';form.action='{base}/html';form.method='get';form.submit()",payload_html)),
+    ] {
+      open_page(&mut state,&base).await;
+      let r=execute_command(&json!({"id":"attack","action":"evaluate","script":setup}),&mut state).await;
+      eprintln!("reflection {label}, agent result {}",r["data"]["result"]);
+      tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      let back=execute_command(&json!({"id":"read","action":"evaluate","script":"document.body.innerText+'|'+document.cookie"}),&mut state).await;
+      eprintln!("reflection {label}, isolated read {}",back["data"]["result"]);
+    }
+    open_page(&mut state,&base).await;
+    let nav=execute_command(&json!({"id":"navigate","action":"navigate","url":format!("{base}/script?x")}),&mut state).await;
+    eprintln!("reflection navigate response {}",nav);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    eprintln!("reflection collector {:?}",received.lock().unwrap());
+    let _=execute_command(&json!({"id":"close","action":"close"}),&mut state).await; server.abort();
+}
+
 /// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
 /// and the cookies it sent.
 #[tokio::test]
