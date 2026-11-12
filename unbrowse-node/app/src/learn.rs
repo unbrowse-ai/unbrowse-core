@@ -1286,7 +1286,7 @@ fn dashed_in_the_pages_links(walked: &str, before: &str) -> bool {
     let pieces: std::collections::BTreeSet<&str> = walked
         .match_indices(before)
         .map(|(at, _)| &walked[at + before.len()..])
-        .map(|rest| &rest[..rest.find(|c: char| matches!(c, '/' | '"' | '\'' | '?' | '#' | '\\' | '<' | ' ')).unwrap_or(rest.len().min(80))])
+        .map(|rest| &rest[..rest.find(['/', '"', '\'', '?', '#', '\\', '<', ' ']).unwrap_or(rest.len().min(80))])
         .filter(|p| p.len() >= 3 && p.len() <= 60)
         .collect();
     let worded = |p: &str, join: &str| p.split(join).count() >= 2 && p.split(join).all(|w| w.chars().count() >= 2 && w.chars().all(char::is_alphabetic));
