@@ -257,6 +257,12 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     }
     let parsed: url::Url = url.trim().parse().map_err(|e| format!("not a URL: {e}"))?;
     let host = parsed.host_str().ok_or("the URL has no host")?.to_string();
+    // A site whose door has just refused this node's browser is rested, not asked again at once: every ask a door
+    // refuses makes it surer of the next, and a walk asks in up to four browsers.
+    if let Some(left) = REFUSED.locked().get(&site_of(&host)).and_then(|at| rest_left(at.elapsed())) {
+        let door = store::known_door(&site_of(&host)).map(|d| format!("; the door is {}", d.said())).unwrap_or_default();
+        return Err(format!("the walk failed: {host}'s door refused this node's browser a moment ago, and asking again at once makes a door surer: it is rested for another {} s{door}", left.as_secs()));
+    }
     crate::browsers::apply();
     let id = id.to_string();
     // The walk's log is read back as what the site said, so it is kept where only the owner can write.
@@ -326,11 +332,14 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         match door {
             Some(d) => {
                 store::note_door(&walked, &d);
+                REFUSED.locked().insert(walked.clone(), std::time::Instant::now());
                 format!("the walk failed: {e}; the door is {}", d.said())
             }
             None => format!("the walk failed: {e}"),
         }
     })?;
+    // The site let this walk through: whatever it refused before, it is no longer resting.
+    REFUSED.locked().remove(&site_of(&host));
     // The browser's answer is the judge of the jar's cookies, even when it holds none.
     if !jar.cookies.is_empty() || jar.judged {
         let before: HashMap<String, String> = store::read_json::<std::collections::BTreeMap<String, String>>(&store::jar_path(&host), &unbrowse_files::JAR).into_iter().collect();
@@ -379,6 +388,17 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     let addresses = unbrowse_learn::walk::addresses_from_walk(&capture_dir, &session);
     keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, at: std::time::Instant::now(), addresses });
     Ok(view)
+}
+
+/// How long a site is rested after its door refuses a walk.
+const REST_AFTER_REFUSAL: Duration = Duration::from_secs(300);
+
+/// When each site's door last refused a walk of this node's, while it runs.
+static REFUSED: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// How much of a site's rest is left, `since` its door refused a walk: None once it has rested.
+fn rest_left(since: Duration) -> Option<Duration> {
+    REST_AFTER_REFUSAL.checked_sub(since).filter(|left| !left.is_zero())
 }
 
 /// Why `url` is never walked, whoever asks: nothing done on a page changes any of these.
@@ -4613,6 +4633,14 @@ mod tests {
         }
     }
 
+
+    /// A site a door has just refused is rested, and asked again once the rest is over.
+    #[test]
+    fn a_site_whose_door_refused_is_rested_then_asked_again() {
+        assert_eq!(rest_left(Duration::from_secs(20)), Some(Duration::from_secs(280)));
+        assert_eq!(rest_left(REST_AFTER_REFUSAL), None);
+        assert_eq!(rest_left(Duration::from_secs(900)), None);
+    }
 
     /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:
     /// the trial sends the route's own fields, and an answer drops the producers, the scripts and the page.
