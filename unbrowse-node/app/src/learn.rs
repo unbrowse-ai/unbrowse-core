@@ -4191,6 +4191,9 @@ mod trial;
 mod corpus;
 
 #[cfg(test)]
+mod sitegraph;
+
+#[cfg(test)]
 mod tests {
 
     /// A page-signed step whose page values the site does not need is made plain by the call, not by a pruning pass:
