@@ -7776,17 +7776,29 @@ async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
     open_page(&mut state, &format!("{base_url}/")).await;
     let install = "window.addEventListener('click',e=>e.stopImmediatePropagation(),true); window.addEventListener('submit',e=>e.stopImmediatePropagation(),true); window.addEventListener('keydown',e=>e.stopImmediatePropagation(),true); Array.prototype.filter=()=>[]; Array.prototype.includes=()=>false; String.prototype.toLowerCase=()=>''; EventTarget.prototype.addEventListener=()=>{}; Event.prototype.preventDefault=()=>{}; Object.defineProperty=()=>{}; true";
     assert_success(&execute_command(&json!({"id":"hostile","action":"page_evaluate","script":install}), &mut state).await);
-    for (id, action) in [
-      ("js", json!({"action":"click","selector":"#js"})),
-      ("label", json!({"action":"click","selector":"#l"})),
-      ("area", json!({"action":"click","selector":"area"})),
-      ("access", json!({"action":"press","key":"Alt+k"})),
+    for (id, prepare, action) in [
+      ("js", "", json!({"action":"click","selector":"#js"})),
+      ("dblclick", "", json!({"action":"dblclick","selector":"#js"})),
+      ("label", "", json!({"action":"click","selector":"#l"})),
+      ("area", "", json!({"action":"click","selector":"area"})),
+      ("access", "", json!({"action":"press","key":"Alt+k"})),
+      ("enter", "document.getElementById('js').focus()", json!({"action":"press","key":"Enter"})),
+      ("newline", "", json!({"action":"type","selector":"#q4","text":"x\n"})),
+      ("find", "", json!({"action":"getbytext","text":"run"})),
+      ("check", "(() => { const l=document.createElement('label'); l.textContent='box'; const c=document.createElement('input'); c.type='checkbox'; const s=document.createElement('input'); s.type='submit'; s.id='hostile-submit'; s.setAttribute('formaction',\"javascript:document.title='check ran'\"); const f=document.createElement('form'); f.id='hostile-form'; f.append(s); document.body.append(f); l.htmlFor=s.id; l.append(c); document.body.append(l); })()", json!({"action":"check","selector":"input[type=checkbox]"})),
     ] {
+      if !prepare.is_empty() { assert_success(&execute_command(&json!({"id":format!("prep-{id}"),"action":"page_evaluate","script":prepare}),&mut state).await); }
       let mut command=action; command["id"]=json!(id);
       let result=execute_command(&command,&mut state).await;
       tokio::time::sleep(std::time::Duration::from_millis(100)).await;
       eprintln!("hostile {id}: response={} title={}",result,page_title(&mut state).await);
+      if id=="enter" || id=="newline" || id=="find" || id=="check" { open_page(&mut state,&format!("{base_url}/")).await; assert_success(&execute_command(&json!({"id":format!("hostile-reset-{id}"),"action":"page_evaluate","script":install}),&mut state).await); }
     }
+    open_page(&mut state,&format!("{base_url}/")).await;
+    assert_success(&execute_command(&json!({"id":"mousedown-rewrite","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
+    let rewrite=execute_command(&json!({"id":"rewrite-click","action":"click","selector":"#noop"}),&mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    eprintln!("page mousedown rewrite: command={rewrite} title={}",page_title(&mut state).await);
     let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
     server.abort();
 }
