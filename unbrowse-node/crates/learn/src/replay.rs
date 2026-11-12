@@ -1011,6 +1011,10 @@ fn realize(
                         // state out this time (a query it doesn't render), and a call that cannot re-derive it sends
                         // the template's null rather than failing at a value the request never needed.
                         _ if template_is_null(step, &f.loc) => continue,
+                        // A list the walk read off a list in an earlier answer, one element each: this answer's
+                        // list is shorter (a search that found twelve where the walk's found eighteen), and the
+                        // list sent is as long as the list read. Its end is cut where the body is written.
+                        _ if follows_a_list(step, &f.loc, origin.exchange) && responses.contains_key(&origin.exchange) => continue,
                         _ => {
                             // Name what a page that answered didn't hold: a page whose state moved is diagnosed from
                             // the pointer, not from the step it landed in. (A step with no answer yet is the fast
@@ -1065,6 +1069,45 @@ fn realize(
         }
     }
     Ok(out)
+}
+
+/// A JSON pointer's list and place in it: `/variables/ids/3` is (`/variables/ids`, 3).
+fn place_in_a_list(pointer: &str) -> Option<(&str, usize)> {
+    let (parent, last) = pointer.rsplit_once('/')?;
+    Some((parent, last.parse().ok()?))
+}
+
+/// Whether the value at `loc` is an element, past the first, of a list whose first element the step also takes from
+/// an answer of `exchange`: a list read off a list.
+fn follows_a_list(step: &Step, loc: &Loc, exchange: usize) -> bool {
+    let Loc::Json(pointer) = loc else { return false };
+    let Some((parent, at)) = place_in_a_list(pointer) else { return false };
+    at >= 1 && followed_lists_from(step, Some(exchange)).iter().any(|p| p == parent)
+}
+
+/// The lists in a step's body that follow a list in an earlier answer: two or more of their elements, the first
+/// among them, are taken from one exchange's answer.
+fn followed_lists(step: &Step) -> Vec<String> {
+    followed_lists_from(step, None)
+}
+
+fn followed_lists_from(step: &Step, exchange: Option<usize>) -> Vec<String> {
+    let mut lists: std::collections::BTreeMap<String, Vec<(usize, usize)>> = Default::default();
+    for f in &step.fields {
+        if let (Loc::Json(pointer), Class::Derived { origin }) = (&f.loc, &f.class) {
+            if let Some((parent, at)) = place_in_a_list(pointer) {
+                lists.entry(parent.to_string()).or_default().push((at, origin.exchange));
+            }
+        }
+    }
+    lists
+        .into_iter()
+        .filter(|(_, items)| {
+            let Some(&(_, first)) = items.iter().find(|(at, _)| *at == 0) else { return false };
+            items.len() >= 2 && items.iter().filter(|(_, from)| *from == first).count() >= 2 && exchange.is_none_or(|e| items.iter().any(|(_, from)| *from == e))
+        })
+        .map(|(parent, _)| parent)
+        .collect()
 }
 
 /// The cookies a request carries, by name: what a recipe's parts read, exactly as the call sends them.
@@ -1214,6 +1257,16 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
             // or a token stood: a site reads that as a malformed call (OpenTable answers 400 to a `restaurantIds` list
             // with a hole), and the refusal says nothing about the client. An object key left null is a value the site
             // may read as absent (`template_is_null`); an array's element is never absent, only wrong.
+            // A list that follows a list in an earlier answer ends where that one ended: the elements this call had
+            // no source for are its tail, cut, never holes. One left with nothing is still a hole: the earlier answer
+            // held no list at all.
+            for parent in followed_lists(step) {
+                if let Some(Value::Array(items)) = body.pointer_mut(&parent) {
+                    while items.len() > 1 && items.last().is_some_and(Value::is_null) {
+                        items.pop();
+                    }
+                }
+            }
             if let Some(pointer) = hole_in_a_list(&body, types) {
                 return Err(ReplayError::SourceMissing { step: n, url: step.url.clone(), loc: Loc::Json(pointer) });
             }
@@ -2297,6 +2350,31 @@ mod rekey_tests {
         let err = request_body(0, &list, &one).expect_err("a hole in the list is not a narrower call");
         assert!(matches!(err, ReplayError::SourceMissing { .. }), "{err:?}");
         assert!(err.to_string().contains("/ids/1"), "{err}");
+    }
+
+    /// The walk that exposed it: a restaurant search whose availability call sends the ids of the restaurants the
+    /// page listed, eighteen of them, each read from its place in the page's list. A page for another word lists
+    /// twelve, and the call failed at the thirteenth. A list read off a list is as long as the list read: its tail is
+    /// cut. A hole inside it, with elements after, is still a hole.
+    #[test]
+    fn a_list_read_off_a_list_is_as_long_as_the_list_read() {
+        use crate::graph::{Body, Class, Field, Step};
+        use crate::provenance::{At, Origin};
+        let from = |n: usize| Field { loc: Loc::Json(format!("/ids/{n}")), class: Class::Derived { origin: Origin { exchange: 0, url: "https://book.example/s".into(), at: At::Json { pointer: format!("/list/{n}/id") }, wrap: None } } };
+        let step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
+            exchange: 1, method: "POST".into(), status: 200, url: "https://book.example/api".into(), fields: (0..4).map(from).collect(),
+            body: Some(Body::Json {
+                template: serde_json::json!({"ids": [null, null, null, null]}),
+                types: (0..4).map(|n| (format!("/ids/{n}"), "number".to_string())).collect(),
+            }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        assert!(follows_a_list(&step, &Loc::Json("/ids/2".into()), 0) && !follows_a_list(&step, &Loc::Json("/ids/0".into()), 0));
+        let read = |ns: &[usize]| ns.iter().map(|n| (Loc::Json(format!("/ids/{n}")), (n + 7).to_string())).collect::<Vec<_>>();
+        assert_eq!(request_body(1, &step, &read(&[0, 1])).unwrap().unwrap(), r#"{"ids":[7,8]}"#);
+        assert!(request_body(1, &step, &read(&[0, 3])).is_err(), "a hole with an element after it");
     }
 
     #[test]

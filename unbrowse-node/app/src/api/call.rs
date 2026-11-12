@@ -82,7 +82,17 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
-    do_call_fields(node, a, id, inputs, fields).await
+    let asked = inputs.clone();
+    let mut called = do_call_fields(node, a, id.clone(), inputs, fields).await;
+    // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
+    // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
+    if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
+        if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
+            reply["ok"] = json!(false);
+            reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
+        }
+    }
+    called
 }
 
 /// Calls route `id`, or another contributor's entry by its id, at once: nothing waits for the owner. A network entry
