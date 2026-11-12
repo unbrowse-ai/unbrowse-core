@@ -4829,11 +4829,16 @@ fn learn_from_session(
         let no_answer = e.response_body.as_deref().map(|b| b.trim().is_empty()).unwrap_or(true);
         e.method.eq_ignore_ascii_case("POST") && off_site && root && no_answer
     };
+    // Under a goal that only reads, the page a typed word lands on is the answer only where it answers: a page as
+    // served that says nothing of the word (a chat's empty frame, a shell its script fills) carried the word in its
+    // address and nothing else, and the call that answers comes after it.
+    let reads = goal.filter(|g| unbrowse_learn::goal::only_reads(g));
+    let an_empty_landing = |e: &Exchange, value: &String| reads.is_some_and(|g| e.is_main_document() && fails_goal(e, g, &page, std::slice::from_ref(value), &landed(trace), trace).is_some());
     let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
         let value = a.value.clone().unwrap_or_default();
         let call = (0..trace.exchanges.len()).find(|&i| {
             let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e)
+            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
         });
         let frame = session.sockets.iter().position(|f| {
             f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
@@ -8271,6 +8276,30 @@ $(document).ready(function() {
         let trace = Trace { exchanges: session.trace.exchanges.clone(), inputs: vec![unbrowse_learn::Input::new("part0", "en"), unbrowse_learn::Input::new("q", "solar")] };
         let (first, _) = first_of_repeats(&trace, trace.exchanges.last().unwrap());
         assert!(first.request_body.as_deref().is_some_and(|b| b.contains("solar")), "{:?}", first.request_body);
+    }
+
+    /// The walk that exposed it: a news site whose search box hands the word to a chat page, in its address. That
+    /// page as served says nothing of the word, and it was kept as the search: the same frame for every word. Under
+    /// a goal that reads, a page the word lands on is the route only where it says something of it.
+    #[test]
+    fn a_page_a_typed_word_lands_on_is_the_route_only_where_it_answers() {
+        let doc = |t: f64, url: &str, body: &str| format!(
+            r#"{{"type":"exchange","t":{t},"resourceType":"Document","entry":{{"_resourceType":"Document","request":{{"method":"GET","url":"{url}","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"text/html","text":{}}}}}}}}}"#,
+            serde_json::to_string(body).unwrap()
+        );
+        let act = |t: f64, action: &str, field: &str, value: &str| format!(r#"{{"type":"action","t":{t},"action":"{action}","selector":"@e1","field":"{field}","value":"{value}","secret":false}}"#);
+        let log = |landing: &str| [
+            act(1.0, "navigate", "", "https://www.news.example/search"),
+            doc(1.2, "https://www.news.example/search", "<html><body><input name=\"q\"><a href=\"/\">Home</a></body></html>"),
+            act(2.0, "fill", "q", "league"),
+            act(2.5, "press", "", "Enter"),
+            doc(3.0, "https://chat.news.example/ask?prompt=league", landing),
+        ].join("\n");
+        let learn = |landing: &str| learn_from_session(&browsed_session(&log(landing)).unwrap(), "news.example", Some("search the news for league"), 0.0, 0.0, f64::INFINITY, "w", &no_eye, None);
+        let rows: String = (0..12).map(|n| format!("<li><a href=\"/a/{n}\">League round {n} report</a></li>")).collect();
+        assert!(matches!(learn(&format!("<html><body><ul>{rows}</ul></body></html>")), Ok(Outcome::Route { by: "what was typed", .. })));
+        let empty = "<html><head><script>boot()</script></head><body><p>Sign up for free to keep your chats.</p><a href=\"/terms\">Terms</a></body></html>";
+        assert!(!matches!(learn(empty), Ok(Outcome::Route { .. })), "an empty frame is no search");
     }
 
     /// A message sent by hand: the call that carries what the agent typed is the route, though it answers with
