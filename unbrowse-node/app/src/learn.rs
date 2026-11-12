@@ -1114,15 +1114,7 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     if route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return Hears::Unasked("the page makes its call");
     }
-    // A word someone searches for, among what the page was asked (`asked` holds no flag and no bare number): two
-    // characters is a word in many scripts, and a short one in any (`5G`).
-    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
-    let probed: Vec<&store::RouteInput> = route
-        .inputs
-        .iter()
-        .filter(|i| !i.secret && !i.file)
-        .filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d))))
-        .collect();
+    let probed = words_asked(route, asked);
     if probed.is_empty() {
         return Hears::Unasked("none of its inputs is a word the page was asked");
     }
@@ -1146,6 +1138,13 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
         false => Hears::Yes,
     }
+}
+
+/// The route's inputs that carry a word the page was asked (`asked` holds no flag and no bare number): what a trial
+/// puts another word in place of. Two characters is a word in many scripts, and a short one in any (`5G`).
+fn words_asked<'r>(route: &'r Route, asked: &[String]) -> Vec<&'r store::RouteInput> {
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
+    route.inputs.iter().filter(|i| !i.secret && !i.file).filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d)))).collect()
 }
 
 /// An answer with fewer lines than this says too little to tell two answers apart.
@@ -2659,7 +2658,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
             }
             Hears::Yes => {
                 let mut route = route;
-                route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                 let _ = store::save_route(&route);
                 Plain::Route(route)
             }
@@ -2999,12 +2998,12 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         // first stands marked deaf: it answers this page, and an ask for another value walks that page.
         match &settled {
             Some((_, names)) => {
-                route.heard = store::Heard { probed: true, deaf: names.clone() };
+                route.heard = store::Heard { probed: true, deaf: names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
             }
             None if stands_deaf => {
                 eprintln!("   [second walk] no call on the page hears the caller: {} {} stands for this page alone", route.method, route.site);
-                route.heard = store::Heard { probed: true, deaf: deaf_names.clone() };
+                route.heard = store::Heard { probed: true, deaf: deaf_names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
             }
             None => match hears(&route, &query_values) {
@@ -3015,12 +3014,16 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                         unheard.push((index, names));
                         continue;
                     }
-                    route.heard = store::Heard { probed: true, deaf: names };
+                    route.heard = store::Heard { probed: true, deaf: names, ..Default::default() };
                     let _ = store::save_route(&route);
                 }
                 Hears::Yes => {
-                    route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                    route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
+                    // It hears a word nobody searches for. Whether it answers another word someone does is asked of
+                    // the site too, with a word the page itself offers; a route that does not gives way to the call
+                    // the page makes for that word, when that one answers this page's word as well.
+                    route = trial::with_another_word(walks, route, &view.walk, url, goal, id, who);
                 }
                 Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
             },
@@ -4180,6 +4183,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod experiment;
+mod trial;
 
 #[cfg(test)]
 mod corpus;
