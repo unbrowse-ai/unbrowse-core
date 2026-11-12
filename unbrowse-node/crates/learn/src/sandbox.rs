@@ -1413,6 +1413,15 @@ const base64 = (v) => Buffer.from(String(v), 'utf8').toString('base64');
 const base64url = (v) => Buffer.from(String(v), 'utf8').toString('base64url');
 const hex = (v) => Buffer.from(String(v), 'utf8').toString('hex');
 const quiet = () => {};
+// Every read the program makes of the world outside its own arithmetic goes through here: the clock, randomness,
+// the page's cookies and storage, the browser it runs in, the document. What it read is said back with its answer,
+// and a read nothing here could answer is named, so a value that comes out wrong says what it was missing.
+const reads = [];
+const unanswered = [];
+const read = (what, answered) => {
+  if (reads.length < 60 && !reads.includes(what)) reads.push(what);
+  if (!answered && unanswered.length < 30 && !unanswered.includes(what)) unanswered.push(what);
+};
 const el = () => ({ style: {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, getContext() { return null; }, innerHTML: '', textContent: '' });
 const webglOf = () => ({
   getParameter: (n) => (F.webgl && F.webgl[String(n)] !== undefined ? F.webgl[String(n)] : null),
@@ -1426,8 +1435,8 @@ const ctx2d = () => ({
 });
 const canvasEl = () => { const c = el(); c.width = 300; c.height = 150; c.getContext = (k) => (String(k).toLowerCase().indexOf('webgl') === 0 ? webglOf() : ctx2d()); c.toDataURL = () => (F.canvas && F.canvas[0]) || 'data:,'; c.toBlob = (f) => { try { f(null); } catch (e) {} }; return c; };
 const create = (tag) => { const e = String(tag).toLowerCase() === 'canvas' ? canvasEl() : el(); e.tagName = String(tag).toUpperCase(); e.nodeName = e.tagName; e.nodeType = 1; return e; };
-const storeOf = (seed) => ({ getItem: (k) => (seed[String(k)] === undefined ? null : String(seed[String(k)])), setItem: (k, v) => { seed[String(k)] = String(v); }, removeItem: (k) => { delete seed[String(k)]; }, clear: () => { for (const k of Object.keys(seed)) delete seed[k]; }, key: () => null, length: 0 });
-const out = { ok: false, value: null, error: '' };
+const storeOf = (seed, kind) => ({ getItem: (k) => { read(kind + ' ' + String(k), seed[String(k)] !== undefined); return seed[String(k)] === undefined ? null : String(seed[String(k)]); }, setItem: (k, v) => { seed[String(k)] = String(v); }, removeItem: (k) => { delete seed[String(k)]; }, clear: () => { for (const k of Object.keys(seed)) delete seed[k]; }, key: () => null, length: 0 });
+const out = { ok: false, value: null, error: '', reads, unanswered };
 let g = {
   ctx,
   crypto: safeCrypto,
@@ -1456,14 +1465,32 @@ Object.assign(g, {
   innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800, devicePixelRatio: F.dpr || 2, screenX: 0, screenY: 0,
   chrome: { runtime: {}, loadTimes: quiet, csi: quiet, app: { isInstalled: false } },
   history: { length: 1, state: null, pushState: quiet, replaceState: quiet, back: quiet, forward: quiet, go: quiet },
-  localStorage: storeOf(storage.local || {}),
-  sessionStorage: storeOf(storage.session || {}),
+  localStorage: storeOf(storage.local || {}, 'localStorage'),
+  sessionStorage: storeOf(storage.session || {}, 'sessionStorage'),
   Storage: function Storage() {},
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
 });
 const classes = ['HTMLElement','Element','HTMLCanvasElement','HTMLDivElement','HTMLSpanElement','HTMLIFrameElement','HTMLInputElement','HTMLTextAreaElement','HTMLSelectElement','HTMLFormElement','HTMLScriptElement','HTMLStyleElement','HTMLDivElement','HTMLCollection','NodeList','DocumentFragment','CanvasRenderingContext2D','WebGLRenderingContext','AudioContext','OfflineAudioContext','Image','Document','HTMLDocument','Window','Location','History','MouseEvent','KeyboardEvent','Event','CustomEvent','MutationObserver','IntersectionObserver','ResizeObserver','Storage'];
 for (const name of classes) { const f = function () {}; Object.defineProperty(f, 'name', { value: name }); g[name] = f; }
 g.document.defaultView = g;
+// The clock and randomness are the engine's own and fresh on every run; that the program read them is what a
+// reader needs to know of a value that differs from the walk's.
+g.Date = new Proxy(Date, {
+  construct(target, args) { if (!args.length) read('the clock', true); return new target(...args); },
+  apply(target, _, args) { read('the clock', true); return target(...args); },
+  get(target, key) { if (key === 'now') return () => { read('the clock', true); return target.now(); }; return target[key]; },
+});
+g.Math = new Proxy(Math, { get(target, key) { if (key === 'random') return () => { read('randomness', true); return target.random(); }; return target[key]; } });
+g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'string') read('navigator.' + key, target[key] !== undefined); return target[key]; } });
+{
+  const doc = g.document;
+  for (const find of ['querySelector', 'querySelectorAll', 'getElementById', 'getElementsByName']) {
+    const was = doc[find];
+    doc[find] = (sel) => { read('document.' + find + ' ' + String(sel).slice(0, 60), false); return typeof was === 'function' ? was(sel) : null; };
+  }
+  let cookie = doc.cookie || '';
+  Object.defineProperty(doc, 'cookie', { get() { read('document.cookie', cookie !== ''); return cookie; }, set(v) { cookie = String(v); }, configurable: true });
+}
 g.window = g;
 try {
   vm.createContext(g);
@@ -1493,6 +1520,27 @@ fn program_budget_ms() -> u64 {
 /// against a page and not over the signing bridge. A machine without a runtime answers so, and a call that needs
 /// the value falls back to the browser.
 pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage) -> Result<String, String> {
+    let (answer, read) = run_program_read(program, ctx, fingerprint, storage);
+    // A program that failed says what it read that nothing here answered: the missing piece, by name.
+    answer.map_err(|why| if read.unanswered.is_empty() { why } else { format!("{why}; it read what nothing here answers: {}", read.unanswered.join(", ")) })
+}
+
+/// What a program read of the world outside its own arithmetic while it ran: the clock, randomness, cookies,
+/// storage, the browser, the document. `unanswered` are the reads the engine had nothing to answer with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reads {
+    pub read: Vec<String>,
+    pub unanswered: Vec<String>,
+}
+
+/// `run_program`, with what the program read beside its answer.
+pub fn run_program_read(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage) -> (Result<String, String>, Reads) {
+    let mut read = Reads::default();
+    let answer = run_program_in(program, ctx, fingerprint, storage, &mut read);
+    (answer, read)
+}
+
+fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, read: &mut Reads) -> Result<String, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1535,6 +1583,8 @@ pub fn run_program(program: &str, ctx: &serde_json::Value, fingerprint: &serde_j
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [program] {:?}", said);
         }
+        let names = |key: &str| said.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+        *read = Reads { read: names("reads"), unanswered: names("unanswered") };
         if said.get("ok").and_then(|o| o.as_bool()) == Some(true) {
             said.get("value").and_then(|v| v.as_str()).map(String::from).ok_or_else(|| "the program answered no value".into())
         } else {
