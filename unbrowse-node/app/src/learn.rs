@@ -685,6 +685,41 @@ fn asked_values(url: &str, extra: &[(String, String)]) -> Vec<String> {
 /// way, a piece the page hands on to a call whose answer says it back is the caller's (`said_back`). Each is named for
 /// the path word before it, or for its place when that word is a caller's value too.
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
+    let (found, by) = path_inputs_read(url, goal, trace);
+    // A piece the site itself has said is its address (`note_address`) is no value, whatever one walk suggests.
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+    let known = ADDRESS_WORDS.locked().get(&site).cloned().unwrap_or_default();
+    if known.is_empty() || !found.iter().any(|(_, value)| known.contains(&value.to_lowercase())) {
+        return (found, by);
+    }
+    let segments: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())).unwrap_or_default();
+    let kept = found
+        .into_iter()
+        .filter(|(_, value)| !known.contains(&value.to_lowercase()))
+        .map(|(name, value)| {
+            // Named for its place because the word before it was taken for a value too: named for that word now.
+            let before = segments.iter().position(|p| p.eq_ignore_ascii_case(&value)).and_then(|at| at.checked_sub(1)).map(|at| segments[at].to_lowercase());
+            match before {
+                Some(word) if name.starts_with("part") && known.contains(&word) => (word.replace('-', "_"), value),
+                _ => (name, value),
+            }
+        })
+        .collect();
+    (kept, by)
+}
+
+/// The words of each site's page addresses, as the site itself answered when asked (`trial::of_the_address`): a
+/// page asked for without one is no page at all. Kept while the node runs, so every later reading of that site's
+/// addresses, in the learner and in the route builder, agrees with the site.
+static ADDRESS_WORDS: std::sync::LazyLock<Mutex<HashMap<String, HashSet<String>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Notes that `words` are part of `url`'s site's page addresses.
+pub(crate) fn note_address(url: &str, words: &[String]) {
+    let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) else { return };
+    ADDRESS_WORDS.locked().entry(site).or_default().extend(words.iter().map(|w| w.to_lowercase()));
+}
+
+fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let mut segs: Vec<String> = u
         .path_segments()
