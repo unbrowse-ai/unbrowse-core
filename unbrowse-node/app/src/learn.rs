@@ -1335,15 +1335,34 @@ pub(crate) fn hears(route: &Route, asked: &[String]) -> Hears {
 /// address writes a space (escaped, a plus, a dash), and the first writing whose answer has something of its own
 /// beside the answer to a word nobody searches for is kept. Learn time only; a route that holds no such word, or
 /// whose walked value already has two words, is left as it is.
-pub(crate) fn spaced_as_the_site_writes(route: Route) -> Route {
+pub(crate) fn spaced_as_the_site_writes(route: Route, walked: &str) -> Route {
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
         let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
         client.call_with_ledger(i).0.ok()
     };
-    spaced_with(route, &mut answers)
+    spaced_with(route, walked, &mut answers)
 }
 
-fn spaced_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
+/// How the walked page's own links write two words in the piece of the address `before` leads to: joined by dashes,
+/// where at least two links there do and none writes a space any other way. The site's own writing, read off its
+/// page: for an address with no page for a made-up pair of words (a tag, a category), asking it shows nothing.
+fn dashed_in_the_pages_links(walked: &str, before: &str) -> bool {
+    if before.len() < 3 {
+        return false;
+    }
+    let pieces: std::collections::BTreeSet<&str> = walked
+        .match_indices(before)
+        .map(|(at, _)| &walked[at + before.len()..])
+        .map(|rest| &rest[..rest.find(['/', '"', '\'', '?', '#', '\\', '<', ' ']).unwrap_or(rest.len().min(80))])
+        .filter(|p| p.len() >= 3 && p.len() <= 60)
+        .collect();
+    let worded = |p: &str, join: &str| p.split(join).count() >= 2 && p.split(join).all(|w| w.chars().count() >= 2 && w.chars().all(char::is_alphabetic));
+    let dashed = pieces.iter().filter(|p| worded(p, "-")).count();
+    let otherwise = pieces.iter().filter(|p| worded(p, "%20") || worded(p, "+") || worded(p, "_")).count();
+    dashed >= 2 && otherwise == 0
+}
+
+fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
     use unbrowse_learn::graph::{Class, Held, Written};
     use unbrowse_learn::Loc;
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
@@ -1402,6 +1421,16 @@ fn spaced_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph
         Some((_, written)) => {
             eprintln!("   [route] two words go into the address as {written:?}: the site answered them so");
             route.graph.steps[step].held[at].written = written;
+            route
+        }
+        // The site answered no writing of a made-up pair. Its own page may still show how it writes one.
+        None if best.is_none() && {
+            let address = &route.graph.steps[step].url;
+            let before = address.find("{path[").and_then(|hole| address[..hole].find("://").map(|s| &address[s + 3..hole])).and_then(|a| a.find('/').map(|p| &a[p..]));
+            before.is_some_and(|b| dashed_in_the_pages_links(walked, b))
+        } => {
+            eprintln!("   [route] two words go into the address joined by dashes: the page's own links write them so");
+            route.graph.steps[step].held[at].written = Written::Dashed;
             route
         }
         None => learned,
@@ -3361,7 +3390,10 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     let body = got.response_body.clone().unwrap_or_default();
     let content_type = got.response_header("content-type").unwrap_or_default().to_string();
     let page = unbrowse_learn::page::is_html(&body) || content_type.to_ascii_lowercase().contains("html");
-    let data = !page && (got.own_json().is_some() || unbrowse_learn::answer::text_answer(&content_type, &body).is_some());
+    // Data holds something: an object or a list with something in it, or text of more than a bare line. A site that
+    // answers a request it does not take for a browser with an acknowledgement (`200-OK`, under a JSON content type)
+    // has said nothing, and kept as the route it answered every value with those six characters.
+    let data = !page && plain_data(got.own_json().as_ref(), unbrowse_learn::answer::text_answer(&content_type, &body).is_some(), &body);
     let said = unbrowse_learn::answer::site_said(&body);
     if got.status >= 400 {
         let told = if said.is_empty() { format!("the site answered {}", got.status) } else { format!("the site answered {}: {said}", got.status) };
@@ -3524,6 +3556,23 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
     }
+}
+
+/// Whether a plain request's answer is data: JSON holding something, or text that says more than one bare line.
+fn plain_data(json: Option<&serde_json::Value>, text: bool, body: &str) -> bool {
+    match json {
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(_) => false,
+        None => text && (body.trim().lines().count() > 1 || body.trim().chars().count() >= 64),
+    }
+}
+
+/// What a walk's own site answered with, as text: where the page's links are read from.
+fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
+    walks.0.locked().get(walk).map(|w| {
+        w.trace.exchanges.iter().filter(|e| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))).filter_map(|e| e.response_body.as_deref()).filter(|b| b.len() < 2_000_000).collect::<Vec<_>>().join("\n")
+    }).unwrap_or_default()
 }
 
 /// Whether a route runs only with the page: a step of it is the page's own to make.
@@ -3887,7 +3936,15 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 let (tried, answered) = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page, by == "two walks of the page");
                 route = tried;
                 answered
-            } => {}
+            } => {
+                // It hears its caller. How it writes a value of two words in its address is still to learn.
+                let walked = walked_text(walks, &view.walk, &view.site);
+                let written = spaced_as_the_site_writes(route.clone(), &walked);
+                if written.graph.steps.last().map(|s| &s.held) != route.graph.steps.last().map(|s| &s.held) {
+                    route = written;
+                    let _ = store::save_route(&route);
+                }
+            }
             None => match hears(&route, &query_values) {
                 Hears::Deaf(names) => {
                     eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
@@ -3900,7 +3957,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     let _ = store::save_route(&route);
                 }
                 Hears::Yes => {
-                    route = spaced_as_the_site_writes(held_where_the_site_hears(route));
+                    let walked = walked_text(walks, &view.walk, &view.site);
+                    route = spaced_as_the_site_writes(held_where_the_site_hears(route), &walked);
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
@@ -5446,12 +5504,12 @@ mod tests {
             (Written::Dashed, "chicken chicken") => page("roast chicken recipe"),
             _ => page("nothing matched, try these"),
         };
-        assert_eq!(spaced_with(route.clone(), &mut dashes).graph.steps[0].held[0].written, Written::Dashed);
+        assert_eq!(spaced_with(route.clone(), "", &mut dashes).graph.steps[0].held[0].written, Written::Dashed);
         // A site that answers the escaped space keeps it, and one that answers no writing is left as learned.
         let mut escaped = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| if i["search"] == "chicken chicken" { page("roast chicken recipe") } else { page("nothing matched, try these") };
-        assert_eq!(spaced_with(route.clone(), &mut escaped).graph.steps[0].held[0].written, Written::Plain);
+        assert_eq!(spaced_with(route.clone(), "", &mut escaped).graph.steps[0].held[0].written, Written::Plain);
         let mut none = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| page("nothing matched, try these");
-        assert_eq!(spaced_with(route.clone(), &mut none).graph.steps[0].held[0].written, Written::Plain);
+        assert_eq!(spaced_with(route.clone(), "", &mut none).graph.steps[0].held[0].written, Written::Plain);
         // A piece that is the word itself (`/tag/<word>/`), on a site with no page at all for a word it does not
         // know: asked the same way, and the piece becomes the walked word with the caller's held in it.
         let mut whole = route;
@@ -5461,8 +5519,14 @@ mod tests {
             (Some(Written::Dashed), "chicken chicken") => page("roast chicken recipe"),
             _ => None,
         };
-        let out = spaced_with(whole, &mut tags);
+        let out = spaced_with(whole.clone(), "", &mut tags);
         assert_eq!(out.graph.steps[0].held.iter().map(|h| h.written).collect::<Vec<_>>(), [Written::Dashed]);
+        // A site with no page for a made-up pair answers no writing of it: its own links say how it joins words.
+        let mut no_such_tag = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+        let links = r#"<a href="/search/rice-cooker/">Rice cookers</a> <a href="/search/phone-case/">Cases</a> <a href="/search/lamp/">Lamps</a>"#;
+        let out = spaced_with(whole.clone(), links, &mut no_such_tag);
+        assert_eq!(out.graph.steps[0].held.iter().map(|h| h.written).collect::<Vec<_>>(), [Written::Dashed]);
+        assert!(spaced_with(whole, r#"<a href="/search/lamp/">Lamps</a>"#, &mut no_such_tag).graph.steps[0].held.is_empty(), "nothing shows it");
     }
 
     /// The walk that exposed it: a places search whose call sends the word as `q` and again inside a packed value,
@@ -6861,6 +6925,17 @@ mod tests {
         assert_eq!(route.method, "GET");
         assert!(route.graph.steps.last().unwrap().body.is_none() && !route.write);
         assert!(route.inputs.iter().any(|i| i.name == "query"));
+    }
+
+    /// The walk that exposed it: a travel site that answers a request it does not take for a browser with the six
+    /// characters `200-OK`, under a JSON content type. It was kept as the page's data and answered every search.
+    #[test]
+    fn a_bare_acknowledgement_is_not_a_plain_requests_data() {
+        assert!(!plain_data(None, true, "200-OK"));
+        assert!(!plain_data(Some(&serde_json::json!("ok")), true, "\"ok\""));
+        assert!(!plain_data(Some(&serde_json::json!({})), false, "{}"));
+        assert!(plain_data(Some(&serde_json::json!({"hotels": [{"name": "a"}]})), false, ""));
+        assert!(plain_data(None, true, "id,name\n1,Avenida\n2,Baixa"));
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
