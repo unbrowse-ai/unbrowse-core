@@ -7553,7 +7553,7 @@ async fn e2e_the_race_between_the_guard_and_the_click() {
         setInterval(() => { (b2.parentNode === safe2 ? js : safe2).append(b2); if (s.parentNode === l2) document.body.append(s); else l2.append(s); }, 0); return 1; })()";
     assert_success(&execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await);
     let (mut before, mut at_activation, mut clicked) = (0, 0, 0);
-    for i in 0..40 {
+    for i in 0..200 {
         for selector in ["#b2", "#l2"] {
             let resp = execute_command(&json!({ "id": format!("r{i}"), "action": "click", "selector": selector }), &mut state).await;
             let said = resp.to_string();
