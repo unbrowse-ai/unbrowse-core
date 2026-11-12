@@ -179,6 +179,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         return Err(format!("{} is a login from this node's vault: only its owner or an agent of theirs can call with it", i.name));
     }
     let t0 = Instant::now();
+    // What the call costs the owner's machine (`learn.rung`), and the model requests made before it began.
+    let mut made = unbrowse_learn::Made::default();
+    let model_before = unbrowse_learn::judge::requests_made();
     // Whether the call failed even after the node walked the route's page again and rebuilt its chain: the site
     // answered the walk, so the node, not the site, is the likelier fault, and it reports that itself.
     let mut rewalked = false;
@@ -192,6 +195,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let called = crate::socket::call(&mut route, &values, who);
         let socket_url = route.socket.as_ref().map(|s| s.url.clone()).unwrap_or_default();
         let mut ledger = unbrowse_learn::Ledger::frame(&socket_url, route.write);
+        // A socket that had to be found again was found by the node's browser opening the route's page.
+        if route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok()) != socket_before {
+            made.reach(unbrowse_learn::Rung::Browser);
+        }
         match called.answer {
             Ok(v) => {
                 ledger.confirmed(1);
@@ -257,6 +264,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
             let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
+        }
+        made = client.made().clone();
+        // A choice made again on the page, or a sign-in, was the browser's work for this call.
+        if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
+            made.reach(unbrowse_learn::Rung::Browser);
         }
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         healed = client.healed().cloned();
@@ -327,6 +339,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
+    log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
@@ -346,6 +359,51 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         note: whole,
     });
     Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more })
+}
+
+/// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
+/// rung of each step of the run that answered, whether a browser ran, and how many requests it sent to a model. It
+/// names the route and its site and nothing the call sent or was answered with.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallMade {
+    pub at: u64,
+    pub route: String,
+    pub site: String,
+    pub ok: bool,
+    pub ms: u64,
+    /// The highest rung anything done for the call reached, 0 to 5.
+    pub rung: unbrowse_learn::Rung,
+    /// The rung of each step of the run that answered; empty when none did.
+    #[serde(default)]
+    pub steps: Vec<unbrowse_learn::Rung>,
+    /// Whether a browser process ran for the call.
+    pub browser: bool,
+    /// Requests sent to a model while the call ran (`learn.proposer`: none).
+    #[serde(default)]
+    pub model_requests: u64,
+}
+
+impl CallMade {
+    pub fn of(route: &store::Route, ok: bool, ms: u64, made: &unbrowse_learn::Made, model_requests: u64) -> Self {
+        Self { at: store::now(), route: route.id.clone(), site: route.site.clone(), ok, ms, rung: made.reached, steps: made.steps.clone(), browser: made.browser(), model_requests }
+    }
+}
+
+/// Appends a call's line to `made.jsonl` in the node's home. Like the activity log it is appended to, never written
+/// over, and a line that can't be written costs the call nothing.
+pub fn log_made(m: &CallMade) {
+    use std::io::Write;
+    let dir = store::home();
+    let _ = unbrowse_files::private::dir_at(&dir);
+    if let (Ok(mut f), Ok(line)) = (unbrowse_files::private::open(&dir.join("made.jsonl"), true), unbrowse_files::MADE.to_vec(m)) {
+        let _ = writeln!(f, "{}", String::from_utf8_lossy(&line));
+    }
+}
+
+/// Every line of `made.jsonl` in `dir` that reads, oldest first: what the census counts.
+pub fn made_log_in(dir: &std::path::Path) -> Vec<CallMade> {
+    let Ok(text) = std::fs::read_to_string(dir.join("made.jsonl")) else { return Vec::new() };
+    text.lines().filter_map(|l| unbrowse_files::MADE.read(l.as_bytes()).ok()).collect()
 }
 
 /// Whether a call of `route` may change the site: any step that writes makes it a write, as the client that runs it
@@ -852,6 +910,41 @@ mod tests {
 
     /// A list longer than 25 comes back whole when the answer fits a reply (183 rows of a day's numbers); one too big
     /// for a reply is cut down, and the reply says where, how much of how much, and where the whole of it is.
+    /// Every call leaves one line saying what it cost (`learn.rung`): the highest rung it reached, each answering
+    /// step's rung, whether a browser ran and how many requests it sent to a model. A plain route against a site that
+    /// answers is the first rung, with no browser and no model; the line names the route and site, nothing it sent.
+    #[test]
+    fn a_calls_log_line_says_its_highest_rung_and_whether_a_browser_ran() {
+        let home = store::scratch_home("run-made");
+        let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "count": 2, "rows": [{ "day": "2026-04-01" }, { "day": "2026-04-02" }] }).to_string())]);
+        read_route("rows", &format!("http://127.0.0.1:{port}/rows"));
+        assert!(made_log_in(&home).is_empty(), "nothing is logged before a call");
+        let r = call("rows", &HashMap::new(), "You").unwrap();
+        assert!(r.ok, "{:?}", r.error);
+        let lines = made_log_in(&home);
+        assert_eq!(lines.len(), 1, "one line per call");
+        let line = &lines[0];
+        assert_eq!((line.route.as_str(), line.ok), ("rows", true));
+        assert_eq!(line.rung, unbrowse_learn::Rung::Walk);
+        assert_eq!(line.steps, vec![unbrowse_learn::Rung::Walk]);
+        assert!(!line.browser, "a plain call opens no browser");
+        assert_eq!(line.model_requests, 0, "a call asks no model");
+        let raw = std::fs::read_to_string(home.join("made.jsonl")).unwrap();
+        assert!(!raw.contains("127.0.0.1") || line.site.contains("127.0.0.1"), "the line holds no address but the route's own site: {raw}");
+        assert!(!raw.contains("2026-04-01"), "nothing the site answered is in the line: {raw}");
+
+        // A second call adds a second line, and a call a walk had to mend says the browser ran though its steps were plain.
+        call("rows", &HashMap::new(), "You").unwrap();
+        assert_eq!(made_log_in(&home).len(), 2);
+        let mut mended = unbrowse_learn::Made::default();
+        mended.reach(unbrowse_learn::Rung::Browser);
+        mended.answered(vec![unbrowse_learn::Rung::Walk]);
+        let line = CallMade::of(&store::load_route("rows").unwrap(), true, 9, &mended, 0);
+        assert_eq!((line.rung, line.browser), (unbrowse_learn::Rung::Browser, true));
+        log_made(&line);
+        assert_eq!(made_log_in(&home).last(), Some(&line), "the line reads back as it was written");
+    }
+
     #[test]
     fn an_answer_is_whole_or_says_what_was_cut() {
         store::scratch_home("run-truncated");

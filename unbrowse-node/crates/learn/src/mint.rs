@@ -427,6 +427,7 @@ impl BrowserMint {
                         url: url.to_string(),
                         headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
                         body: r.get("postData").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+                        by: crate::rung::Rung::Page,
                     },
                 ))
             })

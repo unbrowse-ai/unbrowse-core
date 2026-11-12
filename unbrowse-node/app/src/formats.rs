@@ -40,6 +40,7 @@ fn checks() -> Vec<Check> {
         Check { format: &f::SETTINGS, at: "settings.json", round: round::<store::Settings>, found: |v| v["paused"] == true && v["share_routes"] == "off" && v["api_port"] == 7790 && v.get("auto_buy").is_none() },
         Check { format: &f::ROUTE, at: "routes/route-items.json", round: round::<store::Route>, found: |v| v["id"] == "route-items" && v["stats"]["calls"] == 3 && v["graph"]["steps"][0]["status"] == 200 },
         Check { format: &f::ACTIVITY, at: "activity-line.json", round: round::<store::Activity>, found: |v| v["what"] == "Called Search items" && v["ms"] == 120 },
+        Check { format: &f::MADE, at: "made-line.json", round: round::<crate::run::CallMade>, found: |v| v["rung"] == 3 && v["steps"][1] == 3 && v["browser"] == false },
         Check { format: &f::PRICING, at: "pricing.json", round: round::<store::Pricing>, found: |v| v["auto"] == false && v["lines"] == 7 },
         Check { format: &f::HELD, at: "held.json", round: round::<Vec<store::HeldRoute>>, found: |v| v[0]["site"] == "shop.example" && v[0]["fee"] == 0.02 },
         // A threshold keys no longer carry is read past.

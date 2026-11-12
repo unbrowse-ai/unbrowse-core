@@ -106,6 +106,8 @@ pub struct Signed {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Which maker made it (`learn.rung`): the bundle booted here, or a page the browser kept open.
+    pub by: crate::rung::Rung,
 }
 
 /// The request the page's scripts make when booted at `page_url`, read as the answer to `asked`: the call at the same
@@ -159,6 +161,7 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             url: url.to_string(),
             headers: headers.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect(),
             body: made.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
+            by: crate::rung::Rung::Bundle,
         })
     })();
     let _ = std::fs::remove_dir_all(&dir);

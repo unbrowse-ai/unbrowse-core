@@ -358,11 +358,23 @@ impl TypesafeJudge {
     }
 }
 
+thread_local! {
+    /// How many requests this thread has sent to a model: what a call is measured against (`learn.proposer`: no call
+    /// asks a model). A judge's requests are blocking, so they are counted on the thread that asked.
+    static REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The requests this thread has sent to a model so far. The difference across a piece of work is what it asked.
+pub fn requests_made() -> u64 {
+    REQUESTS.with(|n| n.get())
+}
+
 impl TypesafeJudge {
     /// One request to the endpoint, and its answers. An answer that can't be read (the endpoint refused, or answered
     /// in another shape: an answer without its `type`) is no answer, and the rule decides; the node's log says why, so
     /// an endpoint that answers in another shape is found from the log, not from the source.
     fn post(&self, req: &SystemOneRequest) -> Option<SystemOneResult> {
+        REQUESTS.with(|n| n.set(n.get() + 1));
         let mut builder = self.client.post(format!("{}/v1/systemone", self.api_base)).json(req);
         if let Some(key) = &self.api_key {
             builder = builder.bearer_auth(key);

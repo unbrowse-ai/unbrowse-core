@@ -65,6 +65,8 @@ pub struct RouteClient {
     excluded: Vec<String>,
     /// The chain a heal found and a retry proved, for the caller to keep as the route.
     healed: Option<Graph>,
+    /// What the last call cost (`learn.rung`): the rung of each step that answered, and the highest it reached.
+    made: crate::rung::Made,
     /// The browser already running to walk in, and where pictures of a walk go, kept here so the order the builder's
     /// calls come in doesn't matter: `with_browser` takes them up whenever it comes.
     cdp: Option<String>,
@@ -79,7 +81,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, made: Default::default() }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -294,9 +296,16 @@ impl RouteClient {
         self.healed.as_ref()
     }
 
+    /// What the last call cost: the rung that made each step of the run that answered, and the highest rung anything
+    /// done for the call reached (`learn.rung`). A walk to mend the route, or a sign-in, is the browser's work.
+    pub fn made(&self) -> &crate::rung::Made {
+        &self.made
+    }
+
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        self.made = Default::default();
         self.writes = self.judged_write || route_writes(&self.graph);
         // Every step the route says enough about is checked against the call's rule before any is sent: a step the
         // rule refuses fails the call with nothing sent, not after the steps before it ran.
@@ -366,6 +375,7 @@ impl RouteClient {
         // page. A retry that may have written stands as it is, as anywhere else.
         if first.as_ref().err().is_some_and(session_gone) {
             if let Some(jar) = self.sign_in.as_mut().and_then(|sign_in| sign_in()) {
+                self.made.reach(crate::rung::Rung::Browser);
                 self.jar.extend(jar);
                 let (again, ledger) = self.run(inputs);
                 if again.is_ok() || ledger.retry(self.writes) != Retry::AsIs {
@@ -374,6 +384,7 @@ impl RouteClient {
             }
         }
         let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
+        self.made.reach(crate::rung::Rung::Browser);
         let sighting = mint.sight(&root);
         let _ = std::fs::remove_dir_all(&mint.capture_dir);
         let sighting = match sighting {
@@ -450,8 +461,12 @@ impl RouteClient {
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
+            reached: std::cell::Cell::new(crate::rung::Rung::Walk),
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
+        // What the run reached counts whether or not it answered: a page opened to sign a call that then failed was
+        // still opened.
+        self.made.reach(runner.reached.get());
         // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
         // call opens its own, so this one is closed with the run.
         if !runner.walled.is_empty() {
@@ -467,6 +482,7 @@ impl RouteClient {
             Ok(r) => r,
             Err(e) => return (Err(e), ledger),
         };
+        self.made.answered(run.rungs.clone());
         let body = run.target.response_body.as_deref().unwrap_or_default();
         let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
         // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer
@@ -556,9 +572,16 @@ struct Runner {
     page_read: std::cell::Cell<bool>,
     /// The sandbox could not sign this bundle: it answers the same nothing for every later step of this run.
     sandbox_off: std::cell::Cell<bool>,
+    /// The highest rung anything this run did reached (`learn.rung`), answered or not.
+    reached: std::cell::Cell<crate::rung::Rung>,
 }
 
 impl Runner {
+    /// Counts something this run did at `rung`, answered or not (`learn.rung`).
+    fn reach(&self, rung: crate::rung::Rung) {
+        self.reached.set(self.reached.get().max(rung));
+    }
+
     /// The session's cookies as a browser sends what it holds: to the session's own host whole, and down the site
     /// from it as far as each cookie's own `Domain` reaches — the walk and the site's own answers recorded that
     /// beside the value, so the clearance a site set for its whole site rides every step of a chain under that
@@ -672,7 +695,11 @@ impl Fetch for Runner {
             let bundle: crate::sandbox::Bundle = self.scripts.iter().map(|s| (s.url.clone(), s.body.clone())).collect();
             let cookies: String = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
             match crate::sandbox::sign(&bundle, &page, req, &cookies) {
-                Some(signed) => { eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path()); return Some(signed) }
+                Some(signed) => {
+                    eprintln!("   [sign] sandbox signed {} {}", req.method, req.url.path());
+                    self.reach(signed.by);
+                    return Some(signed);
+                }
                 None => {
                     eprintln!("   [sign] sandbox made no matching call for {} {}", req.method, req.url.path());
                     self.sandbox_off.set(true);
@@ -687,6 +714,7 @@ impl Fetch for Runner {
         }
         let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
         let made = browser.signed_page(&page);
+        self.reach(crate::rung::Rung::Page);
         // The page has been read for this run whether or not it made the call asked about: asking it again would
         // load the same page and make the same calls, which is a visit's cost for no new answer.
         self.page_read.set(true);
@@ -721,10 +749,17 @@ impl Fetch for Runner {
         // The site walls this step: the browser runs it, in the site's own origin. Each request goes this way by itself:
         // the chunks of an upload share an exchange, and each has its own bytes to send. A browser that failed may have
         // sent the request first, so it fails as a request that may have left, never as one that couldn't be made.
+        if self.browser.is_some() {
+            self.reach(crate::rung::Rung::Browser);
+        }
         let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
         let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
         self.walled.insert(req.exchange);
         Ok(ex)
+    }
+
+    fn browser_made(&self, exchange: usize) -> bool {
+        self.walled.contains(&exchange)
     }
 
     fn minted(&self, name: &str) -> Option<String> {
@@ -1477,6 +1512,7 @@ mod tests {
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
+            reached: std::cell::Cell::new(crate::rung::Rung::Walk),
         }
     }
 

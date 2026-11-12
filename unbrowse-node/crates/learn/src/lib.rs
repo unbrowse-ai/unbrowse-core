@@ -3,9 +3,11 @@
 //! secrets.
 
 pub mod answer;
+pub mod blobs;
 pub mod client;
 pub mod controls;
 pub mod decision;
+pub mod derive;
 pub mod egress;
 pub mod fields;
 pub mod files;
@@ -14,15 +16,21 @@ pub mod goal;
 pub mod graph;
 pub mod http;
 pub mod identity;
+pub mod isolate;
 pub mod judge;
+pub mod lab;
 pub mod ledger;
+pub mod lifetime;
 pub mod mint;
 pub mod page;
 pub mod paging;
+pub mod propose;
 pub mod provenance;
 pub mod proxy;
+pub mod recording;
 pub mod replay;
 pub mod robots;
+pub mod rung;
 pub mod sandbox;
 /// Pictures of a walk, from the engine: what the browser shows while it walks.
 pub use agent_browser_core::screencast;
@@ -47,6 +55,7 @@ pub use identity::{at_or_under, on_site, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
 pub use mint::{BrowserMint, Mint, MintError, MintedSession};
 pub use replay::{HttpReplay, ReplayError};
+pub use rung::{Made, Rung};
 pub use session::{Action, Segment, Session, SocketEvent};
 pub use slots::Loc;
 pub use trace::{Exchange, Input, Trace, TraceError};

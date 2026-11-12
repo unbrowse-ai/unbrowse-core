@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::graph::{shape, Body, Class, Graph, Step};
 use crate::provenance::{extract, At};
+use crate::rung::Rung;
 use crate::slots::Loc;
 use crate::trace::Exchange;
 
@@ -133,6 +134,12 @@ pub trait Fetch {
 
     /// The node's browser-minted session value for a cookie, if this runner holds one.
     /// A browser runner answers from its live cookie jar; plain HTTP holds none.
+    /// Whether the transport had its browser make the request of this exchange, having been refused plainly: the
+    /// step was the browser's, the last rung (`learn.rung`).
+    fn browser_made(&self, _exchange: usize) -> bool {
+        false
+    }
+
     fn minted(&self, _name: &str) -> Option<String> {
         None
     }
@@ -240,6 +247,8 @@ impl Fetch for HttpFetch {
 pub struct HttpReplay {
     /// Each step's request URL and status, in order.
     pub steps: Vec<(String, u16)>,
+    /// The rung that made each of those steps (`learn.rung`), in the same order.
+    pub rungs: Vec<crate::rung::Rung>,
     /// The target's response.
     pub target: Exchange,
     /// What the run did to the site: the commit marks it read from the route, and how far each got.
@@ -339,6 +348,7 @@ pub fn replay_ledgered(
 ) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
+    let mut rungs = Vec::new();
     // One new id for each the page made up when the route was learned, the same in every step of this call.
     let fresh = fresh_values(graph);
     for (n, step) in graph.steps.iter().enumerate() {
@@ -360,6 +370,7 @@ pub fn replay_ledgered(
                 main_frame: None,
             };
             steps.push((step.url.clone(), 200));
+            rungs.push(Rung::Walk);
             responses.insert(step.exchange, ex);
             continue;
         }
@@ -395,11 +406,14 @@ pub fn replay_ledgered(
             let base = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body: None };
             let ex = upload(n, step, &base, input, raw, protocol, fetch, ledger)?;
             steps.push((base.url.to_string(), ex.status));
+            rungs.push(if fetch.browser_made(step.exchange) { Rung::Browser } else { Rung::Walk });
             responses.insert(step.exchange, ex);
             continue;
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // The step's values so far are the walk's own; a value the page's code makes lifts it to whichever maker made it.
+        let mut rung = Rung::Walk;
         // A value the page's own code makes is asked of the transport now that the request stands: a signing bridge
         // runs the page and reads the call it makes — its address, body and signatures together. That covers both a
         // value whose producer the walk named (`Class::Script`) and one it couldn't place (`Class::Computed`): the
@@ -410,6 +424,7 @@ pub fn replay_ledgered(
         if script_signed {
             match fetch.sign_request(&req, inputs) {
                 Some(signed) => {
+                    rung = rung.max(signed.by);
                     // The page's own request, as it made it: its address, body and signatures travel together. A
                     // header the page set is *that* header, not a second copy beside the route's own value: a stale
                     // value left in front of a signature is a signature the site reads as wrong.
@@ -460,6 +475,7 @@ pub fn replay_ledgered(
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
         }
         steps.push((req.url.to_string(), ex.status));
+        rungs.push(if fetch.browser_made(step.exchange) { Rung::Browser } else { rung });
         responses.insert(step.exchange, ex);
     }
 
@@ -482,7 +498,7 @@ pub fn replay_ledgered(
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
-    Ok(HttpReplay { steps, target, ledger: ledger.clone() })
+    Ok(HttpReplay { steps, rungs, target, ledger: ledger.clone() })
 }
 
 /// Whether the target's answer is the same API's answer: at the top, most of the recorded keys with the same kind
@@ -1123,6 +1139,7 @@ mod signing_tests {
                     ("content-type".into(), "text/event-stream".into()),
                 ],
                 body: None,
+                by: Rung::Bundle,
             })
         }
     }
@@ -1260,6 +1277,57 @@ mod signing_tests {
         // A header the page set is one header, its value: the route's own is replaced, not left in front of it.
         let types: Vec<&str> = sent[0].headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).collect();
         assert_eq!(types, vec!["text/event-stream"], "{:?}", sent[0].headers);
+    }
+
+    /// A route of two plain steps: a list whose first id the second step sends.
+    fn plain() -> Graph {
+        serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/list", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/item", "needs_browser": false, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap()
+    }
+
+    /// Every step says which rung made it (`learn.rung`), in step order. One whose values are all the walk's own
+    /// (constants, the caller's, an earlier answer's) is the first rung: nothing of the page's ran.
+    #[test]
+    fn a_step_made_from_the_walks_own_values_reports_rung_zero() {
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        let run = replay(&plain(), &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Walk, Rung::Walk]);
+        assert_eq!(run.rungs.len(), run.steps.len(), "one rung per step made");
+        assert!(bridge.signed.borrow().is_empty(), "nothing asked the page's code for a value");
+    }
+
+    /// A step whose value the page's whole script made, booted without a browser, reports that rung: the bridge says
+    /// which maker it was, and the step carries it.
+    #[test]
+    fn a_step_the_bundle_signed_reports_rung_three() {
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        let run = replay(&signed(), &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Bundle]);
+        assert!(!run.rungs[0].needs_browser());
+    }
+
+    /// A step the transport's browser had to make, refused plainly, is the browser's however its values were made.
+    #[test]
+    fn a_step_the_browser_made_reports_rung_five() {
+        struct Walled(Signs);
+        impl Fetch for Walled {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.fetch(req)
+            }
+            fn browser_made(&self, exchange: usize) -> bool {
+                exchange == 1
+            }
+        }
+        let mut walled = Walled(Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) });
+        let run = replay(&plain(), &HashMap::new(), &mut walled).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Walk, Rung::Browser], "only the walled step is the browser's");
+        assert!(run.rungs[1].needs_browser());
     }
 
     /// A transport with no signing bridge says so, and the step goes to the browser exactly as a computed value always

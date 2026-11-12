@@ -296,6 +296,8 @@ pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", s
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
+/// One line of what each call cost (`app/src/run.rs`): the rung it reached, and whether a browser ran.
+pub const MADE: Format = fields("made", "made.jsonl (each line)");
 pub const PRICING: Format = fields("pricing", "pricing.json");
 pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
@@ -373,6 +375,7 @@ pub const ALL: &[&Format] = &[
     &SETTINGS,
     &ROUTE,
     &ACTIVITY,
+    &MADE,
     &PRICING,
     &HELD,
     &AGENTS,
