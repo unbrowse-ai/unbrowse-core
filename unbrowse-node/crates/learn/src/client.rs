@@ -462,6 +462,7 @@ impl RouteClient {
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
             reached: std::cell::Cell::new(crate::rung::Rung::Walk),
+            foreign: self.egress == crate::egress::Egress::Foreign,
         };
         let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
         // What the run reached counts whether or not it answered: a page opened to sign a call that then failed was
@@ -574,6 +575,9 @@ struct Runner {
     sandbox_off: std::cell::Cell<bool>,
     /// The highest rung anything this run did reached (`learn.rung`), answered or not.
     reached: std::cell::Cell<crate::rung::Rung>,
+    /// The route is someone else's: code it carries is a peer's word for the site's, and is never run (`learn.isolate`,
+    /// `learn.reference`).
+    foreign: bool,
 }
 
 impl Runner {
@@ -688,6 +692,12 @@ impl Fetch for Runner {
         let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
         if let Some(found) = self.signed.borrow().get(&key) {
             return Some(found.clone());
+        }
+        // Scripts a route someone else sent carries are that peer's word for the site's code. They are never run: a
+        // script runs here only when this node got it from the site (`learn.reference`).
+        if self.foreign && !self.scripts.is_empty() {
+            eprintln!("   [sign] the route is someone else's: the scripts it carries are not run");
+            return None;
         }
         // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
         // is not signable by it later either.
@@ -1496,6 +1506,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A route another node sent may carry scripts, and they are that peer's word for the site's code: this node
+    /// never runs them, sealed or not. The same scripts on a route this node learned are run (where a seal holds).
+    #[test]
+    fn a_route_someone_else_sent_never_runs_code_it_carried() {
+        let script = crate::signing::Script {
+            url: "https://cdn.shop.example/app.js".into(),
+            body: "fetch('/api/search', { method: 'POST', headers: { 'x-sig': 'made-by-carried-code' }, body: '{}' });".into(),
+        };
+        let asked = Request { method: "POST".into(), url: "https://shop.example/api/search".parse().unwrap(), exchange: 0, headers: vec![], body: Some(b"{}".to_vec()) };
+        let mut theirs = runner("https://shop.example/");
+        theirs.page = Some("https://shop.example/search".into());
+        theirs.scripts = vec![script.clone()];
+        theirs.foreign = true;
+        assert!(theirs.sign_request(&asked, &HashMap::new()).is_none(), "carried code ran");
+        assert!(!theirs.sandbox_off.get() && !theirs.page_read.get(), "it was refused before any runtime or page was tried");
+
+        // The control: the same scripts on the node's own route are run, wherever a seal holds a runtime.
+        let mut own = runner("https://shop.example/");
+        own.page = Some("https://shop.example/search".into());
+        own.scripts = vec![script];
+        let signed = own.sign_request(&asked, &HashMap::new());
+        if crate::sandbox::available() {
+            let sig = signed.and_then(|s| s.headers.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("x-sig")).map(|(_, v)| v));
+            assert_eq!(sig.as_deref(), Some("made-by-carried-code"), "the node's own route runs its scripts");
+        }
+    }
+
     fn runner(home: &str) -> Runner {
         Runner {
             transport: Box::new(HttpFetch::new().unwrap()),
@@ -1513,6 +1550,7 @@ mod tests {
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
             reached: std::cell::Cell::new(crate::rung::Rung::Walk),
+            foreign: false,
         }
     }
 

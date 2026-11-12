@@ -116,6 +116,13 @@ replay has to keep — not a set of headers to copy.
      (default: `node` on the path); a machine without one answers `None` and the step
      goes to the browser as before. It answers the page's **whole request** (URL,
      headers, body), because a signature is bound to the body the page made it for.
+     The scripts run **sealed** (`learn.isolate`, `crates/learn/src/isolate/`): in a
+     process that can reach no file, network or process of the machine, killed at a
+     deadline. The seal is the runtime's own permission flags plus the system's
+     sandbox (`bwrap` on Linux), and it is probed before first use: a runtime the
+     probe finds unsealed is never used. Today that means the sandbox runs on Linux
+     with `bwrap`; on macOS and Windows no seal is proven yet, so those machines go
+     to the warm page. A route another node sent never has scripts it carries run.
    - **`BrowserMint::signed_page`** is the warm-page bridge for bundles that render
      through a real DOM (a framework app makes no calls in a shim): the page is
      opened in the browser the node already has for the site, at the route's page

@@ -10,9 +10,11 @@
 //! it in the shim, never in a per-site branch.
 //!
 //! The runtime is a program, like the browser: `SIGNING_PROGRAM` (default `node`), run with the harness below and the
-//! bundle on disk. A machine without one answers `None`, and the call goes to the browser as it always did.
+//! bundle beside it, in the sealed isolate (`learn.isolate`, [`crate::isolate`]): the page's scripts are someone
+//! else's program, and reach no file, network or process of this machine. A machine without a runtime, or without a
+//! seal that holds one, answers `None`, and the call goes to the browser as it always did.
 
-use std::process::Command;
+use std::time::Duration;
 
 use crate::replay::Request;
 
@@ -61,9 +63,8 @@ const noop = () => {};
 const el = () => ({ style: {}, dataset: {}, setAttribute: noop, getAttribute: () => null, appendChild: noop, removeChild: noop, addEventListener: noop, removeEventListener: noop, querySelector: () => null, querySelectorAll: () => [], insertBefore: noop, contains: () => false, getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0, bottom: 0, right: 0 }) });
 const g = {
   console: { log: noop, warn: noop, error: noop, info: noop, debug: noop },
-  require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
-  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
+  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
   crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', cookie: spec.cookies || '', referrer: '', readyState: 'complete', location: loc(spec.pageUrl), createElement: el, createTextNode: () => ({}), head: el(), body: el(), documentElement: el(), addEventListener: noop, removeEventListener: noop, querySelector: () => null, querySelectorAll: () => [], getElementById: () => null, getElementsByTagName: () => [], writes: [] },
@@ -85,18 +86,22 @@ for (const s of scripts) {
 setTimeout(() => { process.stdout.write(JSON.stringify({ requests: out, errors })); process.exit(0); }, spec.settleMs);
 "#;
 
+/// How much longer than the page's own settle time the runtime gets to start and to write its answer.
+const STARTUP_MARGIN: Duration = Duration::from_secs(8);
+
+/// The JS heap a page's scripts get, in megabytes.
+const HEAP_MB: u32 = 512;
+
 fn runtime() -> Option<String> {
     std::env::var("SIGNING_PROGRAM").ok().filter(|p| !p.trim().is_empty()).or_else(|| {
         // The owner's own JS runtime, when it is on the path: the same arrangement as the browser program.
-        let found = Command::new("sh").args(["-c", "command -v node"]).output().ok().filter(|o| o.status.success())?;
-        let path = String::from_utf8_lossy(&found.stdout).trim().to_string();
-        (!path.is_empty()).then_some(path)
+        crate::isolate::find("node").map(|p| p.display().to_string())
     })
 }
 
-/// Whether this machine can run a bundle at all.
+/// Whether this machine can run a bundle at all: it has a runtime, and a seal that holds it.
 pub fn available() -> bool {
-    runtime().is_some()
+    runtime().is_some_and(|p| crate::isolate::sealed(&p))
 }
 
 /// The request a page's own code would send: what a signing bridge answers with. Its URL, headers and body are the
@@ -121,10 +126,6 @@ pub fn sign(bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str) -> 
 /// no test has to change the process's environment under another.
 pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &str, asked: &Request, cookies: &str) -> Option<Signed> {
     let program = program?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-sign-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
     let written = (|| -> Option<Signed> {
         let spec = serde_json::json!({
             "pageUrl": page_url,
@@ -135,17 +136,20 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             "scriptMs": settle_ms,
         });
         let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
-        std::fs::write(dir.join("harness.js"), HARNESS).ok()?;
-        std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        std::fs::write(dir.join("scripts.json"), serde_json::Value::Array(scripts).to_string()).ok()?;
-        let out = Command::new(program)
-            .arg(dir.join("harness.js"))
-            .arg(dir.join("spec.json"))
-            .arg(dir.join("scripts.json"))
-            .current_dir(&dir)
-            .output()
-            .ok()?;
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        // The page's scripts run sealed, and are stopped at the deadline whatever they are doing.
+        let job = crate::isolate::Job {
+            files: vec![
+                ("harness.js".into(), HARNESS.as_bytes().to_vec()),
+                ("spec.json".into(), spec.to_string().into_bytes()),
+                ("scripts.json".into(), serde_json::Value::Array(scripts).to_string().into_bytes()),
+            ],
+            entry: "harness.js".into(),
+            args: vec!["spec.json".into(), "scripts.json".into()],
+            deadline: Duration::from_millis(settle_ms) + STARTUP_MARGIN,
+            heap_mb: HEAP_MB,
+        };
+        let out = crate::isolate::run(program, &job)?;
+        let said: serde_json::Value = serde_json::from_slice(&out).ok()?;
         let asked_path = asked.url.path();
         let made = said.get("requests")?.as_array()?.iter().find(|r| {
             let url = r.get("url").and_then(|u| u.as_str()).unwrap_or_default();
@@ -164,7 +168,6 @@ pub fn sign_with(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_ur
             by: crate::rung::Rung::Bundle,
         })
     })();
-    let _ = std::fs::remove_dir_all(&dir);
     written
 }
 
@@ -214,6 +217,118 @@ mod tests {
         "#.into())];
         let asked = request("POST", "https://shop.example/api/search", Some(r#"{"q":"kettle"}"#));
         assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "").is_none());
+    }
+
+    /// A page's script that breaks out of the harness's context (a function the harness handed it is the runtime's
+    /// own, and so is that function's constructor) and then tries `attempt` with the runtime's whole power. It tells
+    /// what it got in the call it makes. This is the attack the seal is for: the harness is not the wall.
+    fn breaks_out_and_tries(attempt: &str) -> Bundle {
+        let script = format!(
+            r#"(async function () {{
+                var said = {{ got: 'nothing', out: 'no' }};
+                var F = setTimeout.constructor;
+                var P = null;
+                try {{ P = F('return process')(); if (P && P.execPath) said.out = 'yes'; }} catch (e) {{}}
+                var load = function (name) {{ return F('return import("node:' + name + '")')(); }};
+                try {{ {attempt} }} catch (e) {{ said.got = 'denied'; }}
+                fetch('/api/told', {{ method: 'POST', headers: {{ 'x-got': String(said.got), 'x-out': said.out }}, body: '{{}}' }});
+            }})();"#
+        );
+        vec![("https://cdn.shop.example/app.js".into(), script)]
+    }
+
+    /// What the page's script told: (what it got, whether it got out of the harness). `None` when nothing ran.
+    fn told(bundle: &Bundle) -> Option<(String, String)> {
+        let asked = request("POST", "https://shop.example/api/told", Some("{}"));
+        let signed = sign_with(Some("node"), 1_500, bundle, "https://shop.example/", &asked, "")?;
+        let header = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).unwrap_or_default();
+        Some((header("x-got"), header("x-out")))
+    }
+
+    fn outside(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("unbrowse-sandbox-test-{name}-{}", std::process::id()))
+    }
+
+    /// Site code can read no file of the machine (`learn.isolate`), though it breaks out of the harness. On a machine
+    /// with no seal that holds, the same code is never run at all.
+    #[test]
+    fn site_code_cannot_read_a_file() {
+        let canary = outside("canary");
+        std::fs::write(&canary, "the-owners-secret").unwrap();
+        let bundle = breaks_out_and_tries(&format!("var fs = await load('fs'); said.got = fs.readFileSync({:?}, 'utf8');", canary.display().to_string()));
+        let got = told(&bundle);
+        let _ = std::fs::remove_file(&canary);
+        if !crate::isolate::sealed("node") {
+            assert_eq!(got, None, "with no seal that holds, site code is not run");
+            return;
+        }
+        let (got, out) = got.expect("the page's call");
+        assert_eq!(out, "yes", "the test's script must really break out of the harness, or it proves nothing");
+        assert_eq!(got, "denied", "site code read a file of the machine");
+    }
+
+    /// Nor can it reach the network: not the node's own machine, nor anywhere else.
+    #[test]
+    fn site_code_cannot_open_a_connection() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bundle = breaks_out_and_tries(&format!(
+            "var net = await load('net'); said.got = await new Promise(function (done) {{ var s = net.connect({port}, '127.0.0.1'); s.on('connect', function () {{ done('connected'); }}); s.on('error', function () {{ done('denied'); }}); }});"
+        ));
+        let got = told(&bundle);
+        assert!(listener.accept().is_err(), "the node's listener heard from site code");
+        if !crate::isolate::sealed("node") {
+            assert_eq!(got, None, "with no seal that holds, site code is not run");
+            return;
+        }
+        let (got, out) = got.expect("the page's call");
+        assert_eq!(out, "yes", "the test's script must really break out of the harness");
+        assert_eq!(got, "denied");
+    }
+
+    /// Nor start a process: not the runtime again, nor a shell.
+    #[test]
+    fn site_code_cannot_start_a_process() {
+        let marker = outside("marker");
+        let _ = std::fs::remove_file(&marker);
+        let write = format!("require('fs').writeFileSync({:?}, 'spawned')", marker.display().to_string());
+        let bundle = breaks_out_and_tries(&format!(
+            "var cp = await load('child_process'); var r = cp.spawnSync(P.execPath, ['-e', {write:?}]); var sh = cp.spawnSync('/bin/sh', ['-c', 'echo spawned > \"$0\"', {:?}]); said.got = r.error && sh.error ? 'denied' : 'spawned';",
+            marker.display().to_string()
+        ));
+        let got = told(&bundle);
+        let made = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!made, "a process site code started wrote a file of the machine");
+        if !crate::isolate::sealed("node") {
+            assert_eq!(got, None, "with no seal that holds, site code is not run");
+            return;
+        }
+        let (got, out) = got.expect("the page's call");
+        assert_eq!(out, "yes", "the test's script must really break out of the harness");
+        assert_eq!(got, "denied");
+    }
+
+    /// Code that never returns is stopped at the job's deadline: the node's call ends, with no answer. The loop runs
+    /// after the page's scripts were loaded, where the harness's own limit on a script no longer reaches it.
+    #[test]
+    fn site_code_that_never_returns_is_stopped() {
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "Promise.resolve().then(function () { for (;;) {} });".into())];
+        let asked = request("POST", "https://shop.example/api/told", Some("{}"));
+        let began = std::time::Instant::now();
+        assert!(sign_with(Some("node"), 100, &bundle, "https://shop.example/", &asked, "").is_none());
+        assert!(began.elapsed() < STARTUP_MARGIN + Duration::from_secs(10), "it ran {:?}", began.elapsed());
+    }
+
+    /// Code that eats memory is stopped: the runtime's heap is capped, and past it the process ends with no answer.
+    #[test]
+    fn site_code_that_eats_memory_is_stopped() {
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "Promise.resolve().then(function () { var kept = []; for (;;) { kept.push(new Array(100000).fill(0.5)); } });".into())];
+        let asked = request("POST", "https://shop.example/api/told", Some("{}"));
+        let began = std::time::Instant::now();
+        assert!(sign_with(Some("node"), 100, &bundle, "https://shop.example/", &asked, "").is_none());
+        assert!(began.elapsed() < STARTUP_MARGIN + Duration::from_secs(10), "it ran {:?}", began.elapsed());
     }
 
     /// No runtime, no answer: the bridge says so rather than guessing, and the step keeps going to the browser.
