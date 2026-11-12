@@ -7720,8 +7720,8 @@ async fn e2e_agent_world_setter_and_mutation_fuzz() {
     open_page(&mut state, &format!("{base_url}/")).await;
     let payload = "top.document.title='fuzz:'+document.cookie";
     let script = format!(r#"(() => {{
-      const code = {payload:?}, attempts = [], accepted = [];
-      const interfaces = Object.getOwnPropertyNames(window).filter(n => typeof window[n] === 'function');
+      const code = {payload:?}, attempts = [], accepted = [], interfaces = [];
+      for (const n of Object.getOwnPropertyNames(window)) {{ try {{ if (typeof window[n] === 'function') interfaces.push(n); }} catch (_) {{}} }}
       const el = document.createElement('div');
       for (const name of interfaces) {{
         let ctor; try {{ ctor = window[name]; }} catch (_) {{ continue; }}
@@ -7756,6 +7756,7 @@ async fn e2e_agent_world_setter_and_mutation_fuzz() {
       return JSON.stringify({{interfaces:interfaces.length,attempts:attempts.length,accepted}});
     }})()"#);
     let resp = execute_command(&json!({"id":"fuzz","action":"evaluate","script":script}), &mut state).await;
+    assert_success(&resp);
     eprintln!("fuzz inventory: {}", resp["data"]["result"]);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let title = page_title(&mut state).await;
