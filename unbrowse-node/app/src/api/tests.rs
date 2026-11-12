@@ -1223,6 +1223,42 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
     assert_eq!(gone, ["plain"]);
 }
 
+/// A route is kept under its call's name, and a learn working behind an answer may write another body under that
+/// name. A goal that chose a route as a read never runs it once it changes the site: the record is read again when
+/// the call runs, and one that became a write since is refused there, with nothing sent.
+#[test]
+fn a_route_chosen_as_a_read_is_not_run_once_it_writes() {
+    let home = store::scratch_home("chosen-read-now-writes");
+    let (rt, node, agent) = agent_node(&home);
+    let (port, _) = hearing_site(json!({ "title": "a case" }).to_string());
+    store::save_settings(&store::Settings { private_network: true, ..store::Settings::default() }).unwrap();
+    let mut r = route("swapped", "127.0.0.1", "Read a case", &["q"]);
+    r.root = format!("http://127.0.0.1:{port}/cases");
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [step_of("GET", &format!("http://127.0.0.1:{port}/cases?q={{q}}"), json!([
+        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
+    ]))] }))
+    .unwrap();
+    store::save_route(&r).unwrap();
+    let call = |seen: Option<bool>| {
+        let (at, agent) = (node.clone(), agent.clone());
+        rt.block_on(async move { super::call::do_call_as_seen(&at, &agent, "swapped".into(), HashMap::from([("q".to_string(), "lamps".to_string())]), Vec::new(), seen).await })
+    };
+    assert!(call(Some(false)).is_ok_and(|v| v.to_string().contains("a case")), "a read chosen as a read runs");
+    // The record under the same name now changes the site: its call is one that writes.
+    r.write = true;
+    r.method = "POST".into();
+    r.graph = serde_json::from_value(json!({ "provisional": false, "steps": [step_of("POST", &format!("http://127.0.0.1:{port}/cases/remove?q={{q}}"), json!([
+        { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" },
+    ]))] }))
+    .unwrap();
+    store::save_route(&r).unwrap();
+    assert!(store::load_route("swapped").is_some_and(|kept| kept.write), "the record is kept as a write");
+    let refused = call(Some(false)).unwrap_err();
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+    assert!(refused.1.contains("Nothing was sent"), "{refused:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A learn lands on the record already under its call, so the route its second look would drop for another call may
 /// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::drop_learned`)
 /// leaves each of those where it is, and takes only a route nothing stands on.

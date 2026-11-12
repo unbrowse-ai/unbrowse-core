@@ -102,9 +102,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             continue;
         }
         let asked = inputs.clone();
-        let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+        let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
         if came_back_empty(&called, &route, &url) {
-            called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+            called = do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write)).await;
         }
         let this = match called {
             Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
@@ -235,9 +235,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 let inputs = inputs_for(&route, &url, body.inputs.clone());
                 let given = inputs.clone();
                 let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
-                let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
+                let mut called = do_call_as_seen(node, a, route.id.clone(), inputs.clone(), body.fields.clone(), Some(route.write)).await;
                 if came_back_empty(&called, &route, &url) {
-                    called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
+                    called = do_call_as_seen(node, a, route.id.clone(), inputs, body.fields.clone(), Some(route.write)).await;
                 }
                 match called {
                     Ok(r) => match unanswered(&r, &route, &ask) {
@@ -803,7 +803,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
     if tries.is_empty() {
         return None;
     }
-    let first = do_call_fields(node, a, route.id.clone(), given.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+    let first = do_call_as_seen(node, a, route.id.clone(), given.clone(), Vec::new(), Some(route.write)).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
     let was_of = |n: &str| given.get(n).or(route.inputs.iter().find(|i| i.name == n).and_then(|i| i.default.as_ref())).cloned();
     for (name, value) in &tries {
         let was = was_of(name).unwrap_or_default();
@@ -814,7 +814,7 @@ async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &Hash
                 other.insert(i.name.clone(), value.clone());
             }
         }
-        let second = do_call_fields(node, a, route.id.clone(), other.clone(), Vec::new()).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
+        let second = do_call_as_seen(node, a, route.id.clone(), other.clone(), Vec::new(), Some(route.write)).await.ok().filter(|r| r["ok"].as_bool() == Some(true))?;
         let says_it = second["data"].to_string().to_lowercase().contains(&value.to_lowercase());
         let stale = answers_the_walk(route, &other, &second["data"]);
         if !(stale || (!says_it && same_answer(&first["data"], &second["data"], &[&was, value]))) {

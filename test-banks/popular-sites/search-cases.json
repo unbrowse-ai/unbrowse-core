@@ -58,7 +58,7 @@
   {
    "site": "huawei.com",
    "goal": "search Huawei site",
-   "url": "https://www.huawei.com/en/searchresult?keyword={q}&pageIndex=1",
+   "url": "https://www.huawei.com/en/searchresult?pageIndex=1&keywords={q}",
    "values": [
     "5G",
     "router",
@@ -718,7 +718,7 @@
   {
    "site": "google.com",
    "goal": "search Google Maps places",
-   "url": "https://www.google.com/search?tbm=map&q={q}",
+   "url": "https://www.google.com/maps/search/{q}",
    "values": [
     "ramen tokyo",
     "bookstore taipei",

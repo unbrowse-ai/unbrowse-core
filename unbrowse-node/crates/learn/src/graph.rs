@@ -269,6 +269,17 @@ pub fn reaches_the_answer(graph: &Graph, input: &str) -> bool {
 /// a secret never stays in a route, so none of those is read as one. A cookie is the session's, and an address piece
 /// stands alone or not at all.
 fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
+    // An address piece stands alone, but for one case: the caller's word in marks the site puts around it
+    // (`/search/chicken-`). The piece is then the word and the marks, nothing else, and the word is swapped inside it.
+    if let Loc::Path(_) = slot.loc {
+        let core = slot.value.trim_matches(|c: char| !c.is_alphanumeric());
+        return inputs
+            .iter()
+            .filter(|i| !i.secret && i.value != slot.value && i.value.chars().count() >= 2 && i.value.eq_ignore_ascii_case(core))
+            .take(1)
+            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Percent })
+            .collect();
+    }
     if !matches!(slot.loc, Loc::Query(_) | Loc::Form(_) | Loc::Json(_) | Loc::Header(_)) {
         return Vec::new();
     }
@@ -632,6 +643,16 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
                     }
                 }
             }
+            // And a value read from the answer to a call whose body the route cannot write (a challenge's reload, its
+            // request an opaque blob) is one only the page can get: it is the page's to make, and the call that
+            // carries it needs the page, rather than a route that fails at a step it could never send.
+            for f in &mut fields {
+                if let (false, Class::Derived { origin }) = (matches!(f.loc, Loc::Cookie(_)), &f.class) {
+                    if unwritable(a, b, origin.exchange, pairs.get(&origin.exchange).copied(), host, &walk) {
+                        f.class = Class::Computed;
+                    }
+                }
+            }
             let mut prior = BTreeSet::new();
             for f in &fields {
                 match &f.class {
@@ -700,13 +721,31 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         .map(|i| {
             let fields = fields_by_step.remove(&i).unwrap_or_default();
             let ex = &a.exchanges[i];
+            // A piece of the address that holds the caller's word in the site's marks is a hole too: its recorded
+            // value is written there with the word swapped (`Step::held`).
+            let held_pieces: Vec<usize> = slots(ex)
+                .iter()
+                .filter(|s| !fields.iter().any(|f| f.loc == s.loc && matches!(f.class, Class::Input { .. })))
+                .flat_map(|s| held_in(s, &a.inputs))
+                .filter_map(|h| if let Loc::Path(n) = h.loc { Some(n) } else { None })
+                .collect();
+            let address = url_template(ex, &fields);
+            let address = match held_pieces.is_empty() {
+                true => address,
+                false => {
+                    let (head, query) = address.split_once('?').map(|(h, q)| (h.to_string(), Some(q.to_string()))).unwrap_or((address.clone(), None));
+                    let (origin, path) = head.split_at(head.find("://").map(|at| head[at + 3..].find('/').map_or(head.len(), |p| at + 3 + p)).unwrap_or(0));
+                    let pieces: Vec<String> = path.split('/').skip(1).enumerate().map(|(n, p)| if held_pieces.contains(&n) { format!("{{path[{n}]}}") } else { p.to_string() }).collect();
+                    format!("{origin}/{}{}", pieces.join("/"), query.map(|q| format!("?{q}")).unwrap_or_default())
+                }
+            };
             Step {
                 page_signed: false,
                 page_producers: Vec::new(),
                 exchange: i,
                 method: ex.method.clone(),
                 status: ex.status,
-                url: url_template(ex, &fields),
+                url: address,
                 body: match walk.uploads.get(&i) {
                     Some(u) => Some(Body::Upload { input: u.input.clone(), protocol: u.protocol.clone(), content_type: u.content_type.clone() }),
                     None => body_template(ex, &fields),
@@ -903,6 +942,14 @@ fn browser_made(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: 
     let opaque = ex.request_body.as_deref().is_some_and(|b| !b.is_empty())
         && matches!(crate::slots::body_kind(ex), crate::slots::BodyKind::Other);
     opaque || fields.iter().any(|f| matches!(f.class, Class::Computed | Class::Unconfirmed { .. }))
+}
+
+/// Whether a step is one the route cannot send: its body is one it cannot read, so cannot write, and nothing of the
+/// caller's goes into it. An upload is written from the caller's file, and is not such a step.
+fn unwritable(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> bool {
+    let ex = &a.exchanges[i];
+    let opaque = ex.request_body.as_deref().is_some_and(|b| !b.is_empty()) && matches!(crate::slots::body_kind(ex), crate::slots::BodyKind::Other);
+    opaque && !walk.uploads.contains_key(&i) && !classify(a, b, i, j, host, walk).iter().any(|f| matches!(f.class, Class::Input { .. }))
 }
 
 /// What the walk as a whole says about its values: its uploads, by the exchange that stands for each, and the ids
@@ -1346,6 +1393,9 @@ pub fn walked_cookies(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)>
     out
 }
 
+/// A value shorter than this is found in some answer by chance, and says nothing of where it came from.
+const MIN_ISSUED: usize = 16;
+
 pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
     // What the walk sent for each header, across every request it made: a name whose value held is the session's (a
     // bearer token, an API key it kept); one whose value changed per call is the page's to compute — a signature —
@@ -1362,6 +1412,22 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
                 held.1.insert(s.value.clone());
             }
         }
+    }
+    // A value a call handed the page during this very visit (a challenge's answer, in the response that issued it)
+    // was made for the visit, not kept from before it: sent again later it is refused. It is the page's to make, so
+    // the step needs the page, and the jar never holds it.
+    let issued = |value: &str| value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)));
+    for step in graph.steps.iter_mut() {
+        let mut made = false;
+        for f in step.fields.iter_mut() {
+            if let (Loc::Header(_), Class::Unconfirmed { value }) = (&f.loc, &f.class) {
+                if issued(value) {
+                    f.class = Class::Computed;
+                    made = true;
+                }
+            }
+        }
+        step.needs_browser |= made;
     }
     let mut seen: HashMap<String, Option<String>> = HashMap::new();
     for f in graph.steps.iter().flat_map(|s| &s.fields) {
@@ -1422,6 +1488,46 @@ mod session_header_tests {
         let graph = build(&[Trace { exchanges: vec![call("fr-FR-9")], inputs: vec![] }], |e| e.url.path() == "/api/search").expect("a graph");
         let field = graph.steps.iter().flat_map(|s| &s.fields).find(|f| matches!(&f.loc, Loc::Header(h) if h == "x-detected-locale")).expect("the header is a field");
         assert!(matches!(field.class, Class::Unconfirmed { .. }), "a value no cookie holds is the page's: {:?}", field.class);
+    }
+
+    /// A header value some answer in the walk handed the page (a challenge's token) was issued for the visit: it is
+    /// the page's to make and the step needs the page. The same header with no answer that issued it is the
+    /// session's, as before.
+    #[test]
+    fn a_header_a_call_issued_during_the_visit_is_the_pages_to_make() {
+        let token = "03AFcWeA7mG2kq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eK";
+        let ex = |url: &str, sent: Option<&str>, answer: String| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: sent.map(|v| ("challenge-token".to_string(), v.to_string())).into_iter().collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(answer),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let search = ex("https://news.example/graphql?q=climate", Some(token), r#"{"data":{"posts":[{"title":"a"}]}}"#.into());
+        let step = |g: &Graph| g.steps.last().unwrap().clone();
+        let field = |g: &Graph| step(g).fields.into_iter().find(|f| matches!(&f.loc, Loc::Header(h) if h == "challenge-token")).map(|f| f.class);
+        let unconfirmed = |g: &mut Graph| {
+            for f in g.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+                if matches!(&f.loc, Loc::Header(h) if h == "challenge-token") {
+                    f.class = Class::Unconfirmed { value: token.into() };
+                }
+            }
+        };
+        let issued = Trace { exchanges: vec![ex("https://challenge.example/reload", None, format!(r#"["rresp","{token}",null,120]"#)), search.clone()], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&issued), |e| e.url.path() == "/graphql").expect("a graph");
+        unconfirmed(&mut g);
+        assert!(session_headers(&mut g, &issued).is_empty(), "the jar never holds it");
+        assert!(step(&g).needs_browser && field(&g) == Some(Class::Computed), "{:?}", field(&g));
+        let kept = Trace { exchanges: vec![search], inputs: vec![] };
+        let mut g = build(std::slice::from_ref(&kept), |e| e.url.path() == "/graphql").expect("a graph");
+        unconfirmed(&mut g);
+        assert_eq!(session_headers(&mut g, &kept).len(), 1, "no call issued it: the session's");
+        assert!(matches!(field(&g), Some(Class::Minted { .. })));
     }
 
     /// A value the page kept in its storage under the same name a request sends is the session's too: the page read
@@ -2159,6 +2265,34 @@ mod tests {
         assert_eq!(g.steps.len(), 1, "the door's step is not replayed");
         let field = g.steps[0].fields.iter().find(|f| f.loc == Loc::Cookie("clear".into())).unwrap();
         assert_eq!(field.class, Class::Minted { name: "clear".into() });
+    }
+
+    /// The walk that exposed it: a news search that sends, in a header, a token the page got from a challenge's
+    /// reload, a call whose body is an opaque blob. The route had that reload as a step and failed at it every time.
+    /// A value from a call the route cannot write is the page's to make: the reload is no step, and the search needs
+    /// the page.
+    #[test]
+    fn a_value_from_a_call_the_route_cannot_write_is_the_pages_to_make() {
+        let token = "03AFcWeA7mG2kq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eK";
+        let mut reload = call("POST", "https://challenge.example/reload?k=site", None, Some(("application/x-protobuffer", "\u{1}\u{8}opaque\u{0}blob\u{7f}")), None);
+        reload.response_body = Some(format!(r#"["rresp","{token}",null,120]"#));
+        let search = walked("GET", "https://news.example/graphql?operationName=Search", &[("challenge-token", token)], None, r#"{"data":{"posts":[{"title":"a"}]}}"#);
+        let trace = Trace { exchanges: vec![reload, search], inputs: vec![] };
+        let g = build(&[trace], |e| e.url.path() == "/graphql").unwrap();
+        assert_eq!(g.steps.len(), 1, "the reload is not replayed");
+        assert!(g.steps[0].needs_browser, "the search needs the page");
+    }
+
+    /// The walk that exposed it: a recipe search at `/search/chicken-`, the site's own dash after the word. The piece
+    /// is a hole that holds the word: the route's address leaves it open, and the word is swapped inside the marks.
+    #[test]
+    fn a_word_in_the_sites_own_marks_is_held_in_its_piece_of_the_address() {
+        let page = call("GET", "https://www.recipes.example/search/chicken-", None, None, None);
+        let trace = Trace { exchanges: vec![page], inputs: vec![crate::trace::Input::new("search", "chicken")] };
+        let g = build(&[trace], |e| e.url.path().starts_with("/search/")).unwrap();
+        let step = g.steps.last().unwrap();
+        assert_eq!(step.url, "https://www.recipes.example/search/{path[1]}");
+        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Percent }]);
     }
 
     /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
