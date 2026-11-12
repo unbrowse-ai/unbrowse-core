@@ -207,7 +207,7 @@ pub(super) fn agreed(walks: &Walks, first: &WalkView, url: &str, goal: &str, sec
 /// word for it: then it hears its caller, and no other probe need ask. With no second walk, or a route that cannot
 /// be asked, `route` stands as it was and nothing is said.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal: &str, who: &str, in_path: &[(String, String)], second: Option<&Second>, is_the_page: bool) -> (Route, bool) {
+pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal: &str, who: &str, in_path: &[(String, String)], second: Option<&Second>, is_the_page: bool, agreed: bool) -> (Route, bool) {
     let asked: Vec<String> = walk_inputs(url, in_path, &[]).into_iter().map(|i| i.value).collect();
     let Some(second) = second else { return (route, false) };
     let word = second.word.clone();
@@ -229,6 +229,12 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
                 }
                 None => (route, true),
             }
+        }
+        // The two walks agreed on this call: the page made it for this very word and it answered. A plain call that
+        // says less is a call the route does not yet reproduce, not another call's turn.
+        Some(false) if agreed => {
+            eprintln!("   [trial] {} {} answered \"{word}\" on its walk and not to a plain call: the route stands, unverified", route.method, route.site);
+            (route, false)
         }
         Some(false) => {
             eprintln!("   [trial] {} {} does not answer \"{word}\": looking at what the page sent for it", route.method, route.site);
@@ -272,7 +278,21 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, who: &
     // The same call again is no other call: the first route already did not answer this word.
     let same = other.method == first.method && other.site == first.site && other.path == first.path;
     let (was, now) = experiment::asked_apart(url, &other_url);
-    let verified = !same && was.first().is_some_and(|first_word| says_back(&other, &now, first_word, &mut asks_the_site) == Some(true));
+    // The site answers it for this page's word, and that answer is its own: beside the answer to the second word
+    // it holds more than the word said back (a page that only echoes what it was asked reads the same for both).
+    let verified = !same
+        && was.first().is_some_and(|first_word| {
+            let mut answers = Vec::new();
+            let mut asks = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+                let got = asks_the_site(g, i);
+                answers.extend(got.clone());
+                got
+            };
+            says_back(&other, &now, first_word, &mut asks) == Some(true) && says_back(&other, &now, word, &mut asks).is_some() && {
+                let [a, b] = &answers[..] else { return false };
+                !nothing_of_its_own(&said_lines(a, &[first_word.as_str()]), &said_lines(b, &[word.as_str()]))
+            }
+        });
     if !verified {
         // A route is named for its call: the same call learned again took the first route's place in the store, so
         // the first is put back as it was; another call is dropped.
@@ -281,6 +301,20 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, who: &
     }
     eprintln!("   [trial] {} {}{} answers both \"{word}\" and this page's word: kept in its place", other.method, other.site, other.path.chars().take(50).collect::<String>());
     let mut other = other;
+    // The route is kept for the page that was asked: what it sends when the caller says nothing is that page's
+    // word, not the word the experiment walked.
+    if let Some(first_word) = was.first() {
+        for input in other.inputs.iter_mut().filter(|i| i.default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(word))) {
+            input.default = Some(first_word.clone());
+        }
+        for field in other.graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
+            if let unbrowse_learn::graph::Class::Input { default, .. } = &mut field.class {
+                if default.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(word)) {
+                    *default = Some(first_word.clone());
+                }
+            }
+        }
+    }
     other.heard = store::Heard { probed: true, said_back: was.first().cloned(), ..Default::default() };
     let _ = store::save_route(&other);
     Some(other)
