@@ -192,6 +192,8 @@ pub enum Written {
     Upper,
     /// In small letters, where the page writes it in capitals.
     Lower,
+    /// Its words joined by dashes, as an address that names a thing by its words writes them (`apple-pie`).
+    Dashed,
 }
 
 impl Written {
@@ -204,6 +206,8 @@ impl Written {
             Written::Plus => percent_encoding::utf8_percent_encode(value, ADDRESS).to_string().replace("%20", "+"),
             Written::Upper => value.to_uppercase(),
             Written::Lower => value.to_lowercase(),
+            // As it is but for the joins: where it sits (a piece of an address, a query value) is escaped as any value there is.
+            Written::Dashed => value.split_whitespace().collect::<Vec<_>>().join("-"),
         }
     }
 }
@@ -217,6 +221,11 @@ fn stands_in(value: &str, part: &str) -> Vec<usize> {
 
 /// `value` with each whole `part` as `now`.
 pub fn swapped(value: &str, part: &str, now: &str) -> String {
+    // A part that stands whole nowhere but occurs once is one a learner proposed and the site verified (a word after
+    // a type mark in a packed value): that one occurrence is it.
+    if stands_in(value, part).is_empty() && value.matches(part).count() == 1 {
+        return value.replacen(part, now, 1);
+    }
     let mut out = String::with_capacity(value.len());
     let mut from = 0;
     for at in stands_in(value, part) {
@@ -277,7 +286,8 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
             .iter()
             .filter(|i| !i.secret && i.value != slot.value && i.value.chars().count() >= 2 && i.value.eq_ignore_ascii_case(core))
             .take(1)
-            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Percent })
+            // As it is: a piece of an address is escaped when the address is written.
+            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Plain })
             .collect();
     }
     if !matches!(slot.loc, Loc::Query(_) | Loc::Form(_) | Loc::Json(_) | Loc::Header(_)) {
@@ -2292,7 +2302,7 @@ mod tests {
         let g = build(&[trace], |e| e.url.path().starts_with("/search/")).unwrap();
         let step = g.steps.last().unwrap();
         assert_eq!(step.url, "https://www.recipes.example/search/{path[1]}");
-        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Percent }]);
+        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Plain }]);
     }
 
     /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
