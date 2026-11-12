@@ -14,6 +14,14 @@
 //!   waiting. With the steps on, the share of each settled bounty that the use of an entry this wallet lists earned is
 //!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet.
 //!
+//! - **A line to confirm by (`coin.bounty-confirm`)**, with the steps on or off: confirming needs the poster's own paid,
+//!   counting line on the entry since the bounty was posted (`CoinBounties.NotUsedByPoster`). A call to another
+//!   identity's entry whose body this node already keeps runs free and makes none, so while the owner has an open
+//!   bounty for the entry's site and no such line, the call is made once as a paid fetch (`line_due`): one fee,
+//!   most of it buying the entry's coin for the owner, against a bounty it can then confirm. The board is the one the
+//!   pass last read, with what the chain said then of the owner's counting lines on the entries this node keeps
+//!   (`CoinBounties.lastCounted`); none read, or none that says so, and the call runs free.
+//!
 //! What the agent and the owner said is kept per wallet (`<chain>/bounty-auto-<wallet>.json`), so nothing is asked
 //! twice.
 
@@ -116,10 +124,16 @@ pub fn confirm_asks(board: &Board, said: &Memory, entry: FixedBytes<32>, site: &
         .collect()
 }
 
-/// What the node read last: the board and the deployment it was read on, for the agents' replies.
+/// What the node read last: the board and the deployment it was read on, for the agents' replies and `line_due`, and
+/// whether the steps were on when it was read (only then are agents asked). For `line_due` too: this machine's time
+/// when it was read (every bounty on the board was posted before it), and the owner's bounties a counting line of the
+/// owner's on a kept entry was claimed for since they were posted, by (bounty, entry).
 struct Now {
     board: Board,
     deployment: chain::Deployment,
+    on: bool,
+    read_at: u64,
+    counted: BTreeSet<(u64, FixedBytes<32>)>,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -203,6 +217,8 @@ pub async fn pass(node: &Arc<Node>) {
     let (Ok(keys), Ok(d)) = (node.key(), node.chain.deployed()) else { return };
     let on = store::load_settings().bounty_auto;
     let result = tick(&node.chain, keys, on).await;
+    // After the board was read: every bounty on it was posted before this.
+    let read_at = store::now();
     let wait = match &result {
         Ok(None) => NONE_SECS,
         _ if !on => NONE_SECS,
@@ -214,7 +230,11 @@ pub async fn pass(node: &Arc<Node>) {
             if !(done.confirmed.is_empty() && done.settled.is_empty() && done.refunded.is_empty() && done.released.is_empty()) {
                 node.events.emit("activity", ());
             }
-            on.then_some(Now { board, deployment: d })
+            let counted = match chain::owner_address(keys) {
+                Ok(me) => counted_on_kept(&node.chain, &board, &d, me).await,
+                Err(_) => BTreeSet::new(),
+            };
+            Some(Now { board, deployment: d, on, read_at, counted })
         }
         Ok(None) => None,
         Err(e) => {
@@ -223,6 +243,65 @@ pub async fn pass(node: &Arc<Node>) {
         }
     };
     *NOW.locked() = kept;
+}
+
+// ---- a line to confirm by ----
+
+/// The owner's bounty a call to an entry must be paid for so it can be confirmed, when one is: an open one of the
+/// owner's (`board`, the one the pass last read; none read is none due) for the entry's `site`, not past its
+/// `deadline` at `now`, for an entry that isn't the owner's own (a line of the owner's on it counts for nothing,
+/// R6.38), with no counting line of the owner's on the entry since it was posted (`counted(id)`).
+pub fn confirm_line_due(board: Option<&Board>, site: &str, own_entry: bool, now: u64, counted: impl Fn(u64) -> bool) -> Option<u64> {
+    if own_entry {
+        return None;
+    }
+    board?
+        .mine()
+        .filter(|b| b.state == "open" && !b.confirmed && now <= b.deadline && b.site.eq_ignore_ascii_case(site))
+        .find(|b| !counted(b.id))
+        .map(|b| b.id)
+}
+
+/// The owner's open bounties a counting line of the owner's was claimed for since each was posted, among the entries
+/// this node keeps a body of for their sites (`CoinBounties.lastCounted`, read once a pass): what `line_due` can't
+/// tell from its receipts, a line claimed before the board was read. A read that fails counts the line, so nothing is
+/// paid on a doubt.
+async fn counted_on_kept(chain_: &chain::Chain, board: &Board, d: &chain::Deployment, me: Address) -> BTreeSet<(u64, FixedBytes<32>)> {
+    let mut out = BTreeSet::new();
+    let open: Vec<_> = board.mine().filter(|b| b.state == "open").collect();
+    if open.is_empty() {
+        return out;
+    }
+    for r in store::load_routes() {
+        let Some(entry) = r.fetched.as_ref().and_then(|f| f.entry_id.parse::<FixedBytes<32>>().ok()) else { continue };
+        let Some((site, _)) = listed_site(d, entry) else { continue };
+        let on_site: Vec<_> = open.iter().filter(|b| b.site.eq_ignore_ascii_case(&site)).collect();
+        if on_site.is_empty() {
+            continue;
+        }
+        let last = chain::bounty_last_counted(chain_, entry, me).await.unwrap_or(u64::MAX);
+        out.extend(on_site.iter().filter(|b| last > b.posted_at).map(|b| (b.id, entry)));
+    }
+    out
+}
+
+/// `confirm_line_due` for a call to `entry` by an agent key that pays from `payer`, owned by `me`: read from the board
+/// and deployment the pass keeps and this node's own receipts, never the chain. Only a key paying from the owner's own
+/// deposit makes the owner's line; another payer's line counts for that payer.
+pub fn line_due(entry: FixedBytes<32>, me: Address, payer: Address) -> Option<u64> {
+    if payer != me {
+        return None;
+    }
+    let (board, d, read_at, counted) = {
+        let now = NOW.lock().ok()?;
+        let n = now.as_ref()?;
+        (n.board.clone(), n.deployment.clone(), n.read_at, n.counted.clone())
+    };
+    let (site, contributor) = listed_site(&d, entry)?;
+    let mine = |a: u32, e: u64| crate::agents::payer_at(a, e).is_none();
+    // Read once: whether this node's own receipts hold a line every bounty on the board counts (`counted_line_since`).
+    let since_read = chain::counted_line_since(&chain::dir().join("receipts"), entry, read_at, mine);
+    confirm_line_due(Some(&board), &site, contributor == me, store::now(), |id| since_read || counted.contains(&(id, entry)))
 }
 
 // ---- the agent's side: what replies ask, and its answer ----
@@ -238,7 +317,7 @@ fn listed_site(d: &chain::Deployment, entry: FixedBytes<32>) -> Option<(String, 
 /// What a passed call's reply on `entry` asks the agent about bounties, when anything.
 pub fn asks(entry: Option<&str>, me: Option<Address>) -> Option<Value> {
     let now = NOW.lock().ok()?;
-    let n = now.as_ref()?;
+    let n = now.as_ref().filter(|n| n.on)?;
     let entry: FixedBytes<32> = entry?.parse().ok()?;
     let me = me?;
     let said = load(me).ok()?;
@@ -420,6 +499,30 @@ mod tests {
         said.said.insert(key(0, &entry), Said { does: false, by: "a".into(), at: 1 });
         assert!(confirm_asks(&board, &said, entry, site, false).is_empty(), "never asked twice");
         assert_eq!(confirm_asks(&board, &said, FixedBytes::repeat_byte(8), site, false).len(), 1, "another entry of the site is asked");
+    }
+
+    /// A call is paid for a bounty's sake only for the owner's open bounty on the entry's site, posted after the owner's
+    /// last counting line on another identity's entry: never for the owner's own entry, once a line counts since
+    /// posting, for a bounty past its deadline or confirmed, or with no board read.
+    #[test]
+    fn a_call_is_paid_once_so_a_bounty_can_be_confirmed() {
+        let site = "0xaa";
+        let posted = |id: u64, at: u64| BountyView { posted_at: at, deadline: 100, ..bounty(id, site, true, "open") };
+        let board = Board { bounties: vec![posted(4, 10), bounty(5, site, false, "open"), BountyView { deadline: 100, ..bounty(6, "0xbb", true, "open") }] };
+        let never = |_: u64| false;
+        assert_eq!(confirm_line_due(Some(&board), site, false, 50, never), Some(4), "the owner's open bounty, another's entry, no line since");
+        assert_eq!(confirm_line_due(Some(&board), site, true, 50, never), None, "the owner's own entry");
+        assert_eq!(confirm_line_due(Some(&board), site, false, 50, |id| id == 4), None, "a counting line since it was posted");
+        assert_eq!(confirm_line_due(Some(&board), site, false, 101, never), None, "past its deadline");
+        let confirmed = Board { bounties: vec![BountyView { confirmed: true, state: "confirmed".into(), ..posted(4, 10) }] };
+        assert_eq!(confirm_line_due(Some(&confirmed), site, false, 50, never), None, "confirmed");
+        let to_settle = Board { bounties: vec![BountyView { state: "to settle".into(), ..posted(4, 10) }] };
+        assert_eq!(confirm_line_due(Some(&to_settle), site, false, 50, never), None, "closed");
+        assert_eq!(confirm_line_due(None, site, false, 50, never), None, "no board read");
+        assert_eq!(confirm_line_due(Some(&board), "0xcc", false, 50, never), None, "no bounty for the site");
+        // A line that counts for the first bounty doesn't for one posted after it.
+        let two = Board { bounties: vec![posted(4, 10), posted(7, 30)] };
+        assert_eq!(confirm_line_due(Some(&two), site, false, 50, |id| id == 4), Some(7));
     }
 
     #[test]

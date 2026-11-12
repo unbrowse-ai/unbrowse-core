@@ -32,6 +32,10 @@ pub struct CallResult {
     /// this is the node's own mark of it.
     #[serde(skip)]
     pub refused: Option<String>,
+    /// How a failed call failed, as a bug report may say it (`failure_variant`): its variant, step and status, and
+    /// nothing the site said. None when it passed. The node's own mark, never said to the caller.
+    #[serde(skip)]
+    pub variant: Option<String>,
     /// When the answer was over the reply's size and was cut down: where, how much, and where the whole of it is.
     /// None when `data` is the whole answer.
     #[serde(default)]
@@ -402,7 +406,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back })
+    let variant = variant.filter(|_| !ok);
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, variant, fields: shown, more, browser: browser_used, fell_back })
 }
 
 /// What the owner is asked before a route that came from another node runs: a write of it sends a value an earlier step
@@ -1141,7 +1146,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new() };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, variant: None, fields: None, more: None, browser: false, fell_back: Vec::new() };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);
@@ -1243,6 +1248,11 @@ mod tests {
         assert_eq!(failure_variant(&errors[0], 2), "Failed: step 2 of 2 answered 403");
         assert_eq!(failure_variant(&errors[1], 2), "NotAnAnswer: the target answered 200, not with an answer");
         assert!(told(&errors[0], 2).contains("DUMMY-SITE-WORDS"), "the caller is still told the target's answer");
+        // Each counts in telemetry under its variant's own class, from the fixed list, and never as a plain `site`.
+        let classes: Vec<&str> = errors.iter().map(|e| crate::telemetry::failure_class(Some(&failure_variant(e, 2)))).collect();
+        assert_eq!(classes, ["step_status", "not_an_answer", "missing_input", "missing_minted", "refused", "transport", "needs_browser"]);
+        assert_eq!(crate::telemetry::failure_class(Some("Socket: the socket call failed")), "socket");
+        assert!(classes.iter().all(|c| crate::telemetry::ERROR_CLASSES.contains(c)));
     }
 
     /// An earlier step that writes makes the call a write: the retry advice never says "as it was" once it may have

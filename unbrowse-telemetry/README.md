@@ -21,14 +21,14 @@ Eight fields, and no others ([schema.json](schema.json), which the worker's and 
 
 | Field | Values |
 |---|---|
-| `event` | `node_start`, `tool_call` |
+| `event` | `node_start`, `tool_call`, `route_failed` (a route the node keeps ran and failed), `fetch_failed` (a paid fetch of another identity's entry failed, or no node served its body) |
 | `version` | the node's version, `X.Y.Z` |
 | `os` | `macos`, `linux`, `windows`, `other` |
 | `install_id` | 32 hex characters, drawn at random once per install and tied to nothing else |
 | `tool` | an agent API tool (`unbrowse_search`, `unbrowse_do`, `unbrowse_browse`, `unbrowse_call`) or route template (`/v1/do`, `/v1/routes/{id}/call`, …); never a route's id |
 | `outcome` | `ok`, `failed` (the site's call failed), `error` (the node refused the call) |
 | `duration_ms` | a whole number, up to a day |
-| `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other` |
+| `error_class` | `bad_request`, `unauthorized`, `payment_required`, `forbidden`, `not_found`, `conflict`, `unavailable`, `internal`, `site`, `other`; for a failed route use, how it failed: `step_status`, `door`, `not_an_answer`, `needs_browser`, `source_missing`, `unsupported_body`, `breaks_body`, `missing_input`, `missing_minted`, `shape_mismatch`, `http`, `transport`, `bad_url`, `refused`, `refused_hop`, `file`, `socket`, `no_body` |
 
 A batch holds at most 100 events and 64 KiB. One event with a field off the list, a value off its list, or a value
 that looks like an address (a URL, host, host and port, email or IP address) refuses the whole batch.

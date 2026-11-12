@@ -2047,6 +2047,61 @@ async fn a_late_backstop_paid_by_a_tower_ends_the_refusal() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A poster's line on an entry claimed before its bounty was posted doesn't let it confirm (`NotUsedByPoster`), and the
+/// node's rule reads it the same way: a call is due to be paid (`autobounty::confirm_line_due`). After one paid line,
+/// unclaimed, nothing more is due; once it is claimed the chain counts it (`lastCounted`), so still nothing is, and the
+/// bounty confirms. The devnet's clock runs ahead of this machine's: the rule never compares the two.
+/// `cargo test -p unbrowse-node-app a_poster_pays_once_to_confirm -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_poster_pays_once_to_confirm_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-line", 0.01, 1).await;
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    let site = format!("{:#x}", domain_hash("news.example"));
+    // The poster's call on the entry, the one its kept body came from, claimed before any bounty.
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let posted = bounty_post(&chain, &poster, "news.example", 50.0, None, 2 * 86_400).await.expect("posted");
+    let receipts = dir().join("receipts");
+    // As the node's pass and `autobounty::line_due` read it: the board, this machine's time after it, what the chain
+    // says of the poster's last counting line, and the poster's own receipts.
+    let due = async || {
+        let board = bounty_board(&chain, me).await.unwrap().expect("a board");
+        let read_at = store::now();
+        let last = bounty_last_counted(&chain, entry, me).await.unwrap();
+        let since = counted_line_since(&receipts, entry, read_at, |_, _| true);
+        crate::autobounty::confirm_line_due(Some(&board), &site, false, store::now(), |id| since || board.bounties.iter().any(|b| b.id == id && last > b.posted_at))
+    };
+    assert_eq!(due().await, Some(posted.id), "the line from before the post doesn't count");
+    assert!(bounty_confirm(&chain, &poster, posted.id, entry).await.is_err(), "and the contract agrees");
+    // The one paid call: its line, unclaimed, will count once claimed, so nothing more is due.
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    assert_eq!(due().await, None, "one paid line is enough");
+    // The devnet's clock stands still between these writes; a live chain's moves on between a post and a claim. The
+    // chain says a claim's second only, so one in the post's own second is read as not counted: one more fee at worst,
+    // never a bounty that can't be confirmed.
+    let p = ProviderBuilder::new().connect_http(url());
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (1u64,)).await.unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    assert!(bounty_last_counted(&chain, entry, me).await.unwrap() > bounty_show(&chain, &poster, posted.id).await.unwrap().posted_at);
+    assert_eq!(due().await, None, "claimed after the post, it counts");
+    bounty_confirm(&chain, &poster, posted.id, entry).await.expect("confirmed after one paid call");
+    assert_eq!(due().await, None);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A new deployment restarts the chain's ids and counts, so what a node remembers of the last one mustn't read as this
 /// one's: a bounty id of the old bounties would match a new bounty, and the node would confirm one its owner never
 /// allowed. Lines signed for the old contracts leave the sums too. What was kept is set aside, not lost, and
@@ -3238,6 +3293,30 @@ fn a_body_is_refused_when_the_deposit_cannot_cover_its_stream_and_what_is_owed()
     assert!(covers(u(13), u(100), &streams, fresh, u(6)).is_ok(), "6 + 3 + 4");
     assert!(covers(u(12), u(100), &streams, fresh, u(6)).is_err());
     assert!(covers(u(5), u(5), &[], fresh, u(5)).is_ok(), "nothing owed: the fee alone");
+}
+
+/// A bounty counts a line of the poster's on its entry once it is claimed after the bounty was posted: so a passed
+/// line still unclaimed counts, as does one written after the board was read (on this machine's clock, as the line's
+/// own time); a claimed one from before, a failed one, a lapsed one, another entry's or another payer's stream
+/// doesn't. A ledger that doesn't read says yes, so nothing is paid on a doubt.
+#[test]
+fn a_bounty_counts_a_passed_line_claimed_after_it_was_posted() {
+    let folder = std::env::temp_dir().join(format!("unbrowse-counted-since-{}", std::process::id()));
+    let entry = test_entry("route-a");
+    let at = |at: u64, passed: bool, claimed: bool| Receipt { at, entry: Some(entry), ..line(0.1, passed, claimed) };
+    let write = |name: &str, lines: Vec<Receipt>| store::write_json(&folder.join(name), &unbrowse_files::RECEIPTS, &lines).unwrap();
+    let mine = |a: u32, _: u64| a == 0;
+    write("0-9.json", vec![at(5, true, true), at(50, false, false), Receipt { lapsed: true, ..at(5, true, false) }, Receipt { entry: Some(test_entry("route-b")), ..at(50, true, false) }]);
+    write("1-9.json", vec![at(50, true, false)]);
+    assert!(!counted_line_since(&folder, entry, 10, mine), "claimed before, failed, lapsed, another entry, another payer");
+    write("0-10.json", vec![at(5, true, false)]);
+    assert!(counted_line_since(&folder, entry, 10, mine), "unclaimed: its claim comes after the post");
+    write("0-10.json", vec![at(20, true, true)]);
+    assert!(counted_line_since(&folder, entry, 10, mine), "written after the board was read");
+    assert!(!counted_line_since(&folder.join("none"), entry, 10, mine), "no ledger, no line");
+    std::fs::write(folder.join("0-11.json"), "not a ledger").unwrap();
+    assert!(counted_line_since(&folder, entry, 10, mine), "a ledger that doesn't read");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// A key with a cap of 1.00 makes four fetches of 0.25 from one server, and all four fail: the chain charged nothing,
