@@ -600,7 +600,8 @@ it.
 ## Results
 
 **The whole of `check.sh` has run on this model**, on 11 November 2026 with Quint 0.33.1 (simulator backend rust),
-at `SAMPLES=2000 STEPS=20` (the script's default is 10,000 runs of 25 steps, which has not been run on this model).
+at `SAMPLES=2000 STEPS=20`, the size CI runs, and on 12 November at the script's default of 10,000 runs of 25 steps, with
+the same verdicts in every section.
 Every run gave the verdict the script expects:
 
 | Section | Runs | Result |
