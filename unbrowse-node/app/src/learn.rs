@@ -710,6 +710,41 @@ fn asked_values(url: &str, extra: &[(String, String)]) -> Vec<String> {
 /// way, a piece the page hands on to a call whose answer says it back is the caller's (`said_back`). Each is named for
 /// the path word before it, or for its place when that word is a caller's value too.
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
+    let (found, by) = path_inputs_read(url, goal, trace);
+    // A piece the site itself has said is its address (`note_address`) is no value, whatever one walk suggests.
+    let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+    let known = ADDRESS_WORDS.locked().get(&site).cloned().unwrap_or_default();
+    if known.is_empty() || !found.iter().any(|(_, value)| known.contains(&value.to_lowercase())) {
+        return (found, by);
+    }
+    let segments: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())).unwrap_or_default();
+    let kept = found
+        .into_iter()
+        .filter(|(_, value)| !known.contains(&value.to_lowercase()))
+        .map(|(name, value)| {
+            // Named for its place because the word before it was taken for a value too: named for that word now.
+            let before = segments.iter().position(|p| p.eq_ignore_ascii_case(&value)).and_then(|at| at.checked_sub(1)).map(|at| segments[at].to_lowercase());
+            match before {
+                Some(word) if name.starts_with("part") && known.contains(&word) => (word.replace('-', "_"), value),
+                _ => (name, value),
+            }
+        })
+        .collect();
+    (kept, by)
+}
+
+/// The words of each site's page addresses, as the site itself answered when asked (`trial::of_the_address`): a
+/// page asked for without one is no page at all. Kept while the node runs, so every later reading of that site's
+/// addresses, in the learner and in the route builder, agrees with the site.
+static ADDRESS_WORDS: std::sync::LazyLock<Mutex<HashMap<String, HashSet<String>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Notes that `words` are part of `url`'s site's page addresses.
+pub(crate) fn note_address(url: &str, words: &[String]) {
+    let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) else { return };
+    ADDRESS_WORDS.locked().entry(site).or_default().extend(words.iter().map(|w| w.to_lowercase()));
+}
+
+fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let mut segs: Vec<String> = u
         .path_segments()
@@ -1154,15 +1189,7 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     if route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return Hears::Unasked("the page makes its call");
     }
-    // A word someone searches for, among what the page was asked (`asked` holds no flag and no bare number): two
-    // characters is a word in many scripts, and a short one in any (`5G`).
-    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
-    let probed: Vec<&store::RouteInput> = route
-        .inputs
-        .iter()
-        .filter(|i| !i.secret && !i.file)
-        .filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d))))
-        .collect();
+    let probed = words_asked(route, asked);
     if probed.is_empty() {
         return Hears::Unasked("none of its inputs is a word the page was asked");
     }
@@ -1186,6 +1213,13 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         true => Hears::Deaf(probed.iter().map(|i| i.name.clone()).collect()),
         false => Hears::Yes,
     }
+}
+
+/// The route's inputs that carry a word the page was asked (`asked` holds no flag and no bare number): what a trial
+/// puts another word in place of. Two characters is a word in many scripts, and a short one in any (`5G`).
+fn words_asked<'r>(route: &'r Route, asked: &[String]) -> Vec<&'r store::RouteInput> {
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2;
+    route.inputs.iter().filter(|i| !i.secret && !i.file).filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d)))).collect()
 }
 
 /// An answer with fewer lines than this says too little to tell two answers apart.
@@ -2941,7 +2975,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
             }
             Hears::Yes => {
                 let mut route = route;
-                route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                 let _ = store::save_route(&route);
                 Plain::Route(route)
             }
@@ -3153,11 +3187,11 @@ fn second_walk() -> bool {
 /// again with every word it was asked replaced by one nobody searches for, and a call the page makes both times with
 /// the same answer does not hear the caller (`experiment::told`). Nothing when the page was asked no word, or the
 /// second walk fails: then nothing was learned, and the first walk stands as it would have.
-fn deaf_on_a_second_walk(walks: &Walks, view: &WalkView, url: &str, goal: &str, id: &str, who: &str) -> (Vec<usize>, Vec<String>) {
+fn deaf_on_a_second_walk(walks: &Walks, view: &WalkView, url: &str, in_path: &[(String, String)], id: &str, who: &str) -> (Vec<usize>, Vec<String>) {
     let asked = {
         let guard = walks.0.locked();
         let Some(w) = guard.get(&view.walk) else { return Default::default() };
-        walk_inputs(url, &path_inputs(url, goal, &w.trace).0, &w.trace.exchanges)
+        walk_inputs(url, in_path, &w.trace.exchanges)
     };
     let values: Vec<String> = asked.iter().map(|i| i.value.clone()).collect();
     let Some(other) = experiment::for_another_word(url, &values, NOBODYS_WORD) else { return Default::default() };
@@ -3214,8 +3248,21 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     let mut settled: Option<(usize, Vec<String>)> = None;
     // The calls a second walk of the page, for a word nobody searches for, showed deaf (`second_walk`): none is a
     // candidate while another call passes. When no other does, the pick is made among them all and stands marked deaf.
-    let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, goal, id, who) } else { Default::default() };
+    // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
+    // before anything is probed with them, so no probe replaces a word of the address.
+    let callers_path = {
+        let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
+        read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
+    };
+    let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
     let mut stands_deaf = false;
+    // The page walked for a second word, and the answer the two walks agree on: what a learn with a node is judged
+    // by. One walk ranks calls by what they carry and how they are named; two measure which one answers.
+    let second = match (&callers_path, node) {
+        (Some((in_path, _)), Some(_)) => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
+        _ => None,
+    };
+    let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
     let (route, by) = loop {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk).ok_or("the walk vanished")?.trace;
@@ -3225,7 +3272,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         // A call an agent rejected for this page, or renamed as something else, is no candidate (`rejected_calls`).
         let rejected = rejected_calls(url, Some(goal));
         pass_over(&mut view, trace, &rejected);
-        let (in_path, inputs_by) = path_inputs(url, goal, trace);
+        let (in_path, inputs_by) = callers_path.clone().unwrap_or_else(|| path_inputs(url, goal, trace));
         let in_path = with_other_pages(url, in_path, &pages_learned_for(url, goal));
         let query_values = asked_values(url, &in_path);
         // A call the site has just shown not to hear the caller (`unheard`) is no candidate for this page.
@@ -3252,6 +3299,8 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
         let (index, by, reasons) = if let Some((i, _)) = &settled {
             (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
+        } else if let Some(i) = agreed.take().filter(|&i| passes(i)) {
+            (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()])
         } else {
             match walk_pick(trace, &view, goal, &query_values, scores, &passes, model) {
                 Some(pick) => pick,
@@ -3271,6 +3320,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 },
             }
         };
+        let picked_the_page = trace.exchanges[index].is_main_document();
         drop(guard);
         if let Some(c) = at(index) {
             eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
@@ -3281,14 +3331,21 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         // first stands marked deaf: it answers this page, and an ask for another value walks that page.
         match &settled {
             Some((_, names)) => {
-                route.heard = store::Heard { probed: true, deaf: names.clone() };
+                route.heard = store::Heard { probed: true, deaf: names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
             }
             None if stands_deaf => {
                 eprintln!("   [second walk] no call on the page hears the caller: {} {} stands for this page alone", route.method, route.site);
-                route.heard = store::Heard { probed: true, deaf: deaf_names.clone() };
+                route.heard = store::Heard { probed: true, deaf: deaf_names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
             }
+            // A route that answers a real second word hears its caller: the site is not asked again with a word
+            // nobody searches for. Every plain call at learn time is one more ask of a site that counts them.
+            None if {
+                let (tried, answered) = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page);
+                route = tried;
+                answered
+            } => {}
             None => match hears(&route, &query_values) {
                 Hears::Deaf(names) => {
                     eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
@@ -3297,11 +3354,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                         unheard.push((index, names));
                         continue;
                     }
-                    route.heard = store::Heard { probed: true, deaf: names };
+                    route.heard = store::Heard { probed: true, deaf: names, ..Default::default() };
                     let _ = store::save_route(&route);
                 }
                 Hears::Yes => {
-                    route.heard = store::Heard { probed: true, deaf: Vec::new() };
+                    route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
                 Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
@@ -4500,9 +4557,13 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod experiment;
+mod trial;
 
 #[cfg(test)]
 mod corpus;
+
+#[cfg(test)]
+mod sitegraph;
 
 #[cfg(test)]
 mod tests {

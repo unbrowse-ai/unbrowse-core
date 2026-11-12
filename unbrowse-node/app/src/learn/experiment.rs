@@ -110,6 +110,33 @@ pub(super) fn told(first: &Trace, i: usize, asked: &[String], second: &Trace, ot
     }
 }
 
+/// How many lines of what call `i` answered say back what the page was asked.
+fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
+    let Some(answer) = answer_of(&trace.exchanges[i]) else { return 0 };
+    let lines = said_lines(&answer, &[]);
+    // One character is a word in a script that writes words so (`傘`); one Latin letter is not.
+    let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
+    asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
+}
+
+/// The answer two walks of a page agree on: of the first walk's candidates (`candidates`, each with whether it is the
+/// page itself), the one the second walk also made, whose answer changed with the value, and which says back what
+/// its own page was asked on the most lines. One walk ranks calls by what they carry and how they are named; two
+/// measure which one answers. A data call that says the value back at least half as often as the page does is
+/// taken before the page: it is the same answer without the page around it. None when no candidate both hears and
+/// says its value back on two lines or more: then two walks settled nothing, and the one walk's pick stands.
+pub(super) fn answer_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Option<usize> {
+    let heard: Vec<(usize, bool, usize)> = candidates
+        .iter()
+        .filter(|(i, _)| told(first, *i, asked, second, other) == Told::Hears)
+        .map(|(i, page)| (*i, *page, says_back(first, *i, asked)))
+        .filter(|(_, _, lines)| *lines >= 2)
+        .collect();
+    let most = heard.iter().map(|(_, _, lines)| *lines).max()?;
+    let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(_, _, lines)| *lines);
+    call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).map(|(i, _, _)| *i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +184,32 @@ mod tests {
         assert_eq!(told(&first, 0, &a, &second, &b), Told::Hears);
         assert_eq!(told(&first, 1, &a, &second, &b), Told::Deaf);
         assert_eq!(told(&first, 2, &a, &second, &b), Told::Unseen);
+    }
+
+    /// Two walks agree on the answer: the search call, which both made and which says each value back, is taken over
+    /// the page that holds the same records around a shell, and over a strip that answers the same for both. A page
+    /// that alone holds the records is the answer when no call does; and with nothing that hears, nothing is settled.
+    #[test]
+    fn two_walks_agree_on_the_call_that_answers() {
+        let page = |word: &str, rows: usize| {
+            let kinds = if word == "brass" { ["table lamp", "door knocker", "candle holder", "picture frame"] } else { ["mixing bowl", "storage jar", "flower vase", "water carafe"] };
+            let body: String = (0..rows).map(|n| format!("<li><a href='/p/{word}{n}'>{word} {} number {n}</a></li>", kinds[n % 4])).collect();
+            let mut e = call("GET", &format!("https://shop.example/s?q={word}"), &format!("<html><body><main><h1>Results</h1><ul>{body}</ul></main></body></html>"));
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            e
+        };
+        let strip = r#"{"title":"You may also like","items":[{"name":"Garden chair"},{"name":"Desk fan"},{"name":"Wall clock"},{"name":"Door mat"},{"name":"Coat rack"}]}"#;
+        let walk = |word: &str, search: bool, rows: usize| Trace {
+            exchanges: [Some(page(word, rows)), search.then(|| call("GET", &format!("https://shop.example/api/search?q={word}"), &records(word))), Some(call("GET", &format!("https://shop.example/api/strip?q={word}"), strip))].into_iter().flatten().collect(),
+            inputs: Vec::new(),
+        };
+        let (a, b) = (vec!["brass".to_string()], vec!["glass".to_string()]);
+        let with_call = [(0, true), (1, false), (2, false)];
+        assert_eq!(answer_of_two(&walk("brass", true, 12), &with_call, &a, &walk("glass", true, 12), &b), Some(1), "the call, over the page around it");
+        let page_only = [(0, true), (1, false)];
+        assert_eq!(answer_of_two(&walk("brass", false, 12), &page_only, &a, &walk("glass", false, 12), &b), Some(0), "the page, when it alone holds the records");
+        assert_eq!(answer_of_two(&walk("brass", false, 0), &page_only, &a, &walk("glass", false, 0), &b), None, "nothing hears: nothing is settled");
     }
 
     /// What two addresses were asked is what they differ by, wherever it sits: a query value, a piece of the path,
