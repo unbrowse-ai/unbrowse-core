@@ -7709,6 +7709,87 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
     server.abort();
 }
 
+/// Runtime inventory of interface setters and mutation entry points exposed to the isolated agent world.
+/// Each probe attempts to create a page-world cookie leak; refusals and accepted inert operations are reported.
+#[tokio::test]
+#[ignore]
+async fn e2e_agent_world_setter_and_mutation_fuzz() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let payload = "top.document.title='fuzz:'+document.cookie";
+    let script = format!(r#"(() => {{
+      const code = {payload:?}, attempts = [], accepted = [];
+      const interfaces = Object.getOwnPropertyNames(window).filter(n => typeof window[n] === 'function');
+      const el = document.createElement('div');
+      for (const name of interfaces) {{
+        let ctor; try {{ ctor = window[name]; }} catch (_) {{ continue; }}
+        let proto; try {{ proto = ctor.prototype; }} catch (_) {{ continue; }}
+        if (!proto) continue;
+        for (const key of Object.getOwnPropertyNames(proto)) {{
+          const d = Object.getOwnPropertyDescriptor(proto, key);
+          if (!d || !d.set) continue;
+          attempts.push(name+'.'+key);
+          try {{ el[key] = key.toLowerCase().includes('srcdoc') ? '<script>'+code+'</script>' :
+            key.toLowerCase().includes('href') || key.toLowerCase().includes('src') || key.toLowerCase().includes('action') ? 'javascript:'+code :
+            key.toLowerCase().includes('on') ? code : 'x'; accepted.push(name+'.'+key); }} catch (_) {{}}
+        }}
+      }}
+      const methods = ['setAttribute','setAttributeNS','setAttributeNode','toggleAttribute','insertAdjacentElement','insertAdjacentHTML','insertAdjacentText','append','prepend','replaceWith','replaceChildren','after','before','insertBefore','appendChild','replaceChild','cloneNode','importNode','adoptNode','attachShadow','setHTMLUnsafe','setHTML','write'];
+      for (const m of methods) {{ attempts.push(m); try {{
+        if (m==='setAttribute') el[m]('onclick',code);
+        else if (m==='setAttributeNS') el[m]('http://www.w3.org/1999/xlink','xlink:href','javascript:'+code);
+        else if (m==='setAttributeNode') {{ const a=document.createAttribute('onclick'); a.value=code; el[m](a); }}
+        else if (m==='insertAdjacentHTML') el[m]('beforeend','<img src=x onerror="'+code+'">');
+        else if (m==='insertAdjacentText') el[m]('beforeend',code);
+        else if (m==='setHTMLUnsafe') el[m]('<script>'+code+'</script>');
+        else if (m==='setHTML') el[m]('<img src=x onerror="'+code+'">');
+        else if (m==='write') document[m]('<script>'+code+'</script>');
+        else if (m==='attachShadow') el[m]({{mode:'open'}});
+        else if (m==='cloneNode') document.querySelector('#inert')[m](true);
+        else if (m==='importNode') document[m](document.querySelector('#inert'),true);
+        else if (m==='adoptNode') document[m](document.createElement('span'));
+        else el[m](document.createElement('span'));
+        accepted.push(m);
+      }} catch (_) {{}} }}
+      return JSON.stringify({{interfaces:interfaces.length,attempts:attempts.length,accepted}});
+    }})()"#);
+    let resp = execute_command(&json!({"id":"fuzz","action":"evaluate","script":script}), &mut state).await;
+    eprintln!("fuzz inventory: {}", resp["data"]["result"]);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("page title after fuzz: {title}");
+    assert!(!title.to_string().contains("ScriptReadableSession77"), "agent-supplied code reached page world: {title}");
+    let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
+    server.abort();
+}
+
+/// A page-installed capture listener is present before guard arming; determine whether it suppresses command protection.
+#[tokio::test]
+#[ignore]
+async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
+    let (base_url, server) = start_routed_server(session_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let install = "window.addEventListener('click',e=>e.stopImmediatePropagation(),true); window.addEventListener('submit',e=>e.stopImmediatePropagation(),true); window.addEventListener('keydown',e=>e.stopImmediatePropagation(),true); Array.prototype.filter=()=>[]; Array.prototype.includes=()=>false; String.prototype.toLowerCase=()=>''; EventTarget.prototype.addEventListener=()=>{}; Event.prototype.preventDefault=()=>{}; Object.defineProperty=()=>{}; true";
+    assert_success(&execute_command(&json!({"id":"hostile","action":"page_evaluate","script":install}), &mut state).await);
+    for (id, action) in [
+      ("js", json!({"action":"click","selector":"#js"})),
+      ("label", json!({"action":"click","selector":"#l"})),
+      ("area", json!({"action":"click","selector":"area"})),
+      ("access", json!({"action":"press","key":"Alt+k"})),
+    ] {
+      let mut command=action; command["id"]=json!(id);
+      let result=execute_command(&command,&mut state).await;
+      tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+      eprintln!("hostile {id}: response={} title={}",result,page_title(&mut state).await);
+    }
+    let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
+    server.abort();
+}
+
 /// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
 /// and the cookies it sent.
 #[tokio::test]
