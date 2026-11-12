@@ -1,0 +1,148 @@
+{
+ "calls": 109,
+ "answered": 51,
+ "browserless_answered": 51,
+ "by_rung": {
+  "0": 95,
+  "1": 0,
+  "2": 0,
+  "3": 0,
+  "4": 4,
+  "5": 10
+ },
+ "browser_calls": [
+  {
+   "case": "www.ebay.de",
+   "route": "0d9633cf1fc07dbb",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.ebay.de",
+   "route": "0d9633cf1fc07dbb",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.ebay.de",
+   "route": "0d9633cf1fc07dbb",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.canva.com",
+   "route": "c23da1db2cc1fdd6",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.canva.com",
+   "route": "c23da1db2cc1fdd6",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.canva.com",
+   "route": "c23da1db2cc1fdd6",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "substack.com",
+   "route": "e4121f1a17f3f7d9",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "unplaced"
+  },
+  {
+   "case": "www.ebay.com",
+   "route": "63ec23462a7652db",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.ebay.com",
+   "route": "63ec23462a7652db",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "door"
+  },
+  {
+   "case": "www.trip.com",
+   "route": "59de59132fd39d4a",
+   "rung": 4,
+   "ok": false,
+   "bound_by": "unplaced"
+  },
+  {
+   "case": "www.trip.com",
+   "route": "59de59132fd39d4a",
+   "rung": 4,
+   "ok": false,
+   "bound_by": "unplaced"
+  },
+  {
+   "case": "www.trip.com",
+   "route": "59de59132fd39d4a",
+   "rung": 4,
+   "ok": false,
+   "bound_by": "unplaced"
+  },
+  {
+   "case": "www.trip.com",
+   "route": "59de59132fd39d4a",
+   "rung": 5,
+   "ok": false,
+   "bound_by": "unplaced"
+  },
+  {
+   "case": "www.trip.com",
+   "route": "59de59132fd39d4a",
+   "rung": 4,
+   "ok": false,
+   "bound_by": "unplaced"
+  }
+ ],
+ "model_calls": 0,
+ "from": {
+  "node_home": [
+   "/home/owner/work/.ubk-base/home/node"
+  ],
+  "run": [
+   "/home/owner/work/.ubk-base/reads.json"
+  ],
+  "commit": "c713c848"
+ },
+ "sites": {
+  "pypi.org": "pass",
+  "ebay.de": "blocked",
+  "nasa.gov": "pass",
+  "mayoclinic.org": "pass",
+  "pexels.com": "blocked",
+  "usatoday.com": "pass",
+  "canva.com": "blocked",
+  "substack.com": "fail",
+  "wordpress.com": "ok_but_wrong",
+  "foodnetwork.com": "ok_but_wrong",
+  "accuweather.com": "pass",
+  "postgresql.org": "pass",
+  "mastodon.social": "pass",
+  "ebay.com": "blocked",
+  "booking.com": "ok_but_wrong",
+  "airbnb.com": "ok_but_wrong",
+  "google.com": "ok_but_wrong",
+  "trip.com": "ok_but_wrong",
+  "lazada.com": "fail",
+  "www.google.com": "pass",
+  "carousell.sg": "ok_but_wrong",
+  "amazon.com": "pass",
+  "opentable.sg": "blocked"
+ }
+}

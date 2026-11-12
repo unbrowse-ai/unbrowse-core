@@ -15,6 +15,11 @@ cd "$root"
 cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node 2>&1 | tail -1
 [ -x unbrowse-browser/cli/target/debug/agent-browser ] || cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml 2>&1 | tail -1
 
+# A node already on the scratch port would answer this run's calls from another build and another home.
+if curl -s -o /dev/null -m 3 "http://127.0.0.1:${PORT:-17810}/v1/health"; then
+  echo "a node already answers on port ${PORT:-17810}: stop it first" >&2
+  exit 1
+fi
 rm -rf "$dir"
 sh "$bank/scratch-node.sh" "$dir"
 trap 'kill "$(cat "$dir/node.pid")" 2>/dev/null || true' EXIT

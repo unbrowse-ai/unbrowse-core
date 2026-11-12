@@ -35,6 +35,13 @@ class CensusTests(unittest.TestCase):
         result = census(lines, {"shop.example": "blocked", "example": "pass"})
         self.assertEqual(result["answered"], 2, "the three hosts of the blocked site answered nothing; the longest name decides")
 
+    def test_a_route_the_run_called_takes_its_sites_outcome_wherever_the_site_sent_it(self):
+        # shop.example sends its visitors to shop.example.sg: the route's host names another site, the route is the same.
+        lines = [line("www.shop.example.sg", 0), line("www.shop.example.sg", 0), line("www.other.example", 0)]
+        lines[0]["route"] = lines[1]["route"] = "r-shop"
+        result = census(lines, {"shop.example": "ok_but_wrong"}, {"r-shop": "ok_but_wrong"})
+        self.assertEqual(result["answered"], 1, "only the call the run says nothing of is taken at its word")
+
     def test_a_site_the_node_could_not_do_answered_nothing_though_its_calls_said_ok(self):
         result = census([line("a.example", 0), line("b.example", 0), line("c.example", 0)], {"a.example": "fail", "b.example": "false_failure", "c.example": "pass_after_retry"})
         self.assertEqual((result["answered"], result["browserless_answered"]), (2, 2))

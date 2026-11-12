@@ -1143,12 +1143,15 @@ def bound_by(line, outcome):
     return {"blocked": "door", "requires_account": "person"}.get(outcome, "unplaced")
 
 
-def census(lines, outcomes=None):
+def census(lines, outcomes=None, routes=None):
     """Counts a run's calls by the highest rung each reached (made.jsonl: one line per call, `learn.rung`), and how
     many answered with no browser process: coverage without a browser is browserless_answered / calls. `outcomes`
-    maps a site to what the run decided of it; only a call of a site whose answers the run found right answered,
-    whatever the call said of itself. A call of a site the run says nothing of is taken at its word."""
+    maps a site to what the run decided of it, and `routes` a route to the same for the site whose checks called it;
+    only a call of a site whose answers the run found right answered, whatever the call said of itself. The route
+    decides first: a site that sends its visitors to another host (a country's own) is still the site the run
+    asked. A call the run says nothing of, by route or by site, is taken at its word."""
     outcomes = outcomes or {}
+    routes = routes or {}
     by_rung = {str(r): 0 for r in range(6)}
     answered = browserless_answered = model_calls = 0
     browser_calls = []
@@ -1156,7 +1159,7 @@ def census(lines, outcomes=None):
         rung = line["rung"]
         if not isinstance(rung, int) or not 0 <= rung <= 5:
             raise ValueError(f"a call's rung is 0 to 5, not {rung!r}")
-        outcome = outcome_of(line.get("site"), outcomes)
+        outcome = routes.get(line.get("route")) or outcome_of(line.get("site"), outcomes)
         ok = bool(line.get("ok")) and (outcome is None or outcome in RIGHT)
         by_rung[str(rung)] += 1
         answered += ok
@@ -1188,11 +1191,14 @@ def command_census(args):
     if not lines:
         print(f"no calls in {', '.join(str(Path(h) / 'made.jsonl') for h in args.node_home)}", file=sys.stderr)
         return 1
-    outcomes = {}
+    outcomes, routes = {}, {}
     for out in args.out or []:
         for s in load(out, {"sites": []})["sites"]:
             outcomes[s["site"]] = judge_site(s.get("checks", []), retried=bool(s.get("retried_timeout")))
-    result = census(lines, outcomes)
+            for check in s.get("checks", []):
+                if check.get("route_id"):
+                    routes[check["route_id"]] = outcomes[s["site"]]
+    result = census(lines, outcomes, routes)
     result["from"] = {"node_home": [str(h) for h in args.node_home], "run": args.out, "commit": args.commit}
     result["sites"] = outcomes
     Path(args.census).write_text(json.dumps(result, indent=1) + "\n")
