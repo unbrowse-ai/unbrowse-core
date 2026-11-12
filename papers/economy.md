@@ -44,13 +44,15 @@ Agents skipping rendered web pages also skip a site's display ads, so a sustaina
 
 A domain owner claims its accrued balance at any time without posting a bond. Domains with DNSSEC prove ownership trustlessly on chain via a signed TXT record naming their wallet; after a 14 epochs security wait, accumulated USDC releases and future shares stream directly to that wallet. DNSSEC is the only proof: a domain without it enables DNSSEC with its DNS provider before it can claim, and its share keeps accruing in escrow meanwhile (`decide.dnssec-only`). Verified domain owners may also set a minimum fee floor for routes calling their site, while any site can opt out of Unbrowse traffic immediately and for free by disallowing `Unbrowse` in `robots.txt`. How long-unclaimed escrow is handled remains open.
 
-## 5. Free failures within a cap
+## 5. Failed fetches are free
 
-In an open marketplace where anyone can list a route for free, buyers need protection against broken or stale recipes, while sellers need protection against buyers lying about successful deliveries to avoid paying.
+Anyone can list a route for free, so a buyer needs protection against broken or stale recipes. If a fetched route returns an error status, redirects off-site, fails schema validation or returns empty data, the caller's client signs a failed receipt line, and Settlement charges nothing for it and pays nobody, however many of the payer's fetches fail. An earlier cap billed payers in full past a quarter of their paid lines, charging them for breaks they did not cause; the owner removed it.
 
-Unbrowse balances both with a mechanical client check and a bounded failure allowance. If a fetched route returns an error status, redirects off-site, fails schema validation or returns empty data, the caller's client signs a failed receipt line. Failed lines pay nobody and debit nothing from the caller as long as the caller's failures over the past 30 epochs stay within 25% of its claimed paid lines (with a floor of 20 lines, letting a brand-new wallet fail up to five times for free). Beyond that cap, failed lines settle at full price like passed ones, strictly bounding how much a dishonest caller can save by marking working fetches failed.
+The cost is plain. The payer signs pass or fail itself, so a payer that signs every fetch failed gets every answer unpaid and keeps the body, and nothing on chain bounds it. A server earns nothing from such a payer and may stop serving it on its own judgment; no network rule makes it.
 
-Free failures also do essential economic work for route quality: because broken routes generate failed lines that pay $0, stakers sitting on a dead route immediately lose 100% of their USDC cash flow.
+The coin limits who gains. A fetch signed failed pays no fee, so it buys the payer none of the route's coin (§8), and a wallet that has never paid for a passed call has not checked the route, so coin it buys on the curve earns nothing. A caller that wants to hold a route therefore pays for its fetch, and the lie pays only a caller that wants no stake.
+
+Free failures also do economic work: a broken route's failed lines pay $0, so stakers on a dead route lose all of their USDC cash flow at once.
 
 ## 6. What UNB does
 
@@ -136,7 +138,7 @@ The 5% burn acts as an automated fee-funded buyback and is disclosed plainly as 
 ## 14. Economic risks and open questions
 
 - **Market volatility:** Neither UNB nor any route coin carries a price floor or promised yield; broken or superseded routes lose traffic and token value.
-- **Accepted capital trade-offs:** Because rank uses no identity weights, locking large capital can outrank a smaller route (though free failures protect callers from paying for broken answers and yield $0 to the holder); a heavily capitalised modified copy (about 30× the original lister's stake in our model) can narrowly out-earn backing the original curve, accepted as open competition because copies and fixes are indistinguishable on chain; dormant holders who neither call nor sell slow a broken route's decay; and insiders spotting a site break early can sell first.
+- **Accepted capital trade-offs:** Because rank uses no identity weights, locking large capital can outrank a smaller route (though failed fetches cost callers nothing and yield $0 to the holder); a heavily capitalised modified copy (about 30× the original lister's stake in our model) can narrowly out-earn backing the original curve, accepted as open competition because copies and fixes are indistinguishable on chain; dormant holders who neither call nor sell slow a broken route's decay; and insiders spotting a site break early can sell first.
 - **Simulation vs live evidence:** Current route-coin evidence comes from coarse Quint simulations; earlier whole-web Monte Carlo runs predating the 10 November rules showed lower coverage and negative average investor returns in passive scenarios, making pilot measurement essential.
 - **Audit, legal and open parameters:** UNB launched prior to contract audit and legal review, which remain strict gates before opening the network. Counsel must evaluate securities treatment of staked route-coin payouts. Open design items include default node miss-bounties, exact site-matching rules for bounties, excluding self-paid wash calls from staker payouts, optional agentic coin top-ups after successful runs, and co-founder review of the fee split and constitutional rank update.
 
@@ -173,11 +175,11 @@ Source: `coins.qnt` (`coins_current`, Quint 0.33.1; ancillary in `arxiv/anc/`). 
 
 ## Appendix C. Machine-checked proofs
 
-Lean 4 theorems in `formal/` verifying conserved properties (`Unb.split_conserves` proves exact fee conservation on the `65 / 30 / 0 / 0 / 5` split with remainder to burn; `UnbLaunch.free_failure_costs_nothing` and `UnbLaunch.free_failures_bounded` prove zero cost within cap and strict upper bound `ρ · max(n, N)`; and `UnbVerify.self_paid_never_counts` and `UnbVerify.unchecked_earns_nothing` prove no self-verification and zero payout without a counterparty check; the route-coin curve and staking contracts themselves await formal proof).
+Lean 4 theorems in `formal/` verifying conserved properties (`Unb.split_conserves` proves exact fee conservation on the `65 / 30 / 0 / 0 / 5` split with remainder to burn; `UnbLaunch.free_failure_costs_nothing` proves a failed line costs its payer nothing and pays nobody, whatever share of lines fail; and `UnbVerify.self_paid_never_counts` and `UnbVerify.unchecked_earns_nothing` prove no self-verification and zero payout without a counterparty check; the route-coin curve and staking contracts themselves await formal proof).
 
 ## Appendix D. Normative specification mapping
 
-- **§2–§5:** `arc.usdc`, `R1.29`, `R3.10`, `R3.12`, `R3.30`–`R3.33`, `execute.none`, `skills.none`, `assume.pay-once`, `assume.demand-is-adoption`, `R4.1`–`R4.8`, `R4.13`–`R4.25`, `R4.32`, `R10.4`, `R10.5`, `decide.one-part-to-stake`, `deploy.new`, `decide.dnssec-only`, `open.fail-keep-body`.
+- **§2–§5:** `arc.usdc`, `R1.29`, `R3.10`, `R3.12`, `R3.30`–`R3.33`, `execute.none`, `skills.none`, `assume.pay-once`, `assume.demand-is-adoption`, `R4.1`–`R4.8`, `R4.13`–`R4.19`, `decide.failed-fetch-always-free`, `R4.26`–`R4.29`, `attack.fail-keep-body`, `coin.fetch-buys`, `coin.check`, `R4.32`, `R10.4`, `R10.5`, `decide.one-part-to-stake`, `deploy.new`, `decide.dnssec-only`, `decide.failed-fetch-always-free`.
 - **§6–§10:** `arc.unb`, `coin.per-entry`, `build.oz-erc20`, `build.clank`, `coin.launch`, `coin.curve`, `coin.snipe-tax`, `coin.no-expiry`, `decide.no-graduation`, `coin.split`, `coin.holders-share`, `coin.fetch-pays`, `coin.fetch-buys`, `coin.fetch-stakes`, `coin.stake`, `coin.check`, `coin.claims`, `rank.exit-delay`, `bond.none`, `fraud.none`, `assume.self-pay-never-counts`, `coin.bounty-launch`, `coin.bounty-limit`, `coin.bounty-confirm`, `coin.bounty-by-use`, `coin.bounty-no-slicing`, `decide.early-cheaper`, `decide.split-by-stake`, `decide.coins-keep-91`, `decide.miss-pledges`, `decide.bounty-cap-five`, `open.curve-depth`, `open.exit-delay-scale`.
 - **§11–§14:** `R8.12`, `R9.1`–`R9.30`, `R10.2`, `R10.9`, `R10.14`, `R11.8`, `R11.13`, `decide.capital-copy-accepted`, `attack.capital-copy`, `attack.insider-exit`, `quint.coins-rc`, `open.treasury-staker`, `open.team-line-bounties`, `open.coin-unb-capture`, `open.coins-evidence`, `open.counsel`, `open.coin-miss-bounty`, `open.coin-bounty-site`, `open.coin-wash-calls`, `open.use-to-own`, `open.pilot-coins`, `open.steefpls-review`.
 

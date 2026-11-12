@@ -10,7 +10,7 @@ Every website already exposes a structured API to its own pages: the HTTP reques
 
 ## Who pays, and in what
 
-Agents pay in dollars (USDC), never in UNB. Each lister prices its own route down to $0.000001 with no protocol floor, so equivalent routes compete on price. A caller pays once to fetch a route version and reuses its cached copy for free while it works. Failed fetches cost nothing within a 25% failure allowance, removing the risk of trying an unfamiliar route. Every passed fee splits in the settlement contract:
+Agents pay in dollars (USDC), never in UNB. Each lister prices its own route down to $0.000001 with no protocol floor, so equivalent routes compete on price. A caller pays once to fetch a route version and reuses its cached copy for free while it works. A failed fetch costs nothing, however many fail, so trying an unfamiliar route carries no risk; the cost is that a payer that falsely marks fetches failed is not stopped on chain. Every passed fee splits in the settlement contract:
 
 | Share | Recipient and purpose |
 |---|---|
