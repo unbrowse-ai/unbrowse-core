@@ -7798,7 +7798,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     // (`base + n`), and the script says which number is which property.
     let probe = r#"(() => {
       const make = () => MAKE;
-      const base = BASE, from = FROM, to = TO;
+      const base = BASE, from = FROM, to = TO, mfrom = MFROM, mto = MTO;
       const names = [];
       const mark = (n) => 'top.__ran=(top.__ran||[]),top.__ran.push(' + (base + n) + ')';
       const texts = (n) => [
@@ -7844,11 +7844,71 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
           try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
           try { el.remove(); } catch (_) {}
         }
+        // The same name as an attribute, each way an attribute is written: by name, by namespace, as a node, and
+        // toggled on then written.
+        const attr = k.toLowerCase();
+        const ways = [
+          (el, v) => el.setAttribute(attr, v),
+          (el, v) => el.setAttributeNS(null, attr, v),
+          (el, v) => el.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:' + attr, v),
+          (el, v) => { const a = document.createAttribute(attr); a.value = v; el.setAttributeNode(a); },
+          (el, v) => { el.toggleAttribute(attr, true); el.attributes[attr].value = v; },
+        ];
+        for (let way = 0; way < ways.length; way++) {
+          for (let which = 0; which < 6; which++) {
+            let el;
+            try { el = make(); } catch (_) { break; }
+            const n = names.length;
+            names.push('@' + attr + '/' + way + '#' + which);
+            tally.tried++;
+            try { ways[way](el, texts(n)[which]); tally.accepted++; } catch (_) { tally.refused++; continue; }
+            try { box.append(el); } catch (_) { continue; }
+            try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+            try { el.remove(); } catch (_) {}
+          }
+        }
+      }
+      // Every method an element of this kind has that takes text or nodes, called with each text, and with a node
+      // holding it; once for the kind, when the first batch of its properties is written.
+      if (mto > 0) {
+        const methods = [];
+        for (let o = Object.getPrototypeOf(probe); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+          for (const m of Object.getOwnPropertyNames(o)) {
+            const d = Object.getOwnPropertyDescriptor(o, m);
+            if (d && typeof d.value === 'function' && m !== 'constructor' && methods.indexOf(m) < 0) methods.push(m);
+          }
+        }
+        // Not called: they leave the page, wait on the user, or take the element out from under the probe.
+        const skip = ['click', 'remove', 'requestFullscreen', 'requestPointerLock', 'showModal', 'showPicker', 'showPopover', 'requestSubmit', 'submit', 'reset', 'focus', 'blur', 'scrollIntoView', 'scrollIntoViewIfNeeded', 'animate', 'play', 'load', 'pause', 'webkitRequestFullscreen', 'webkitRequestFullScreen', 'reportValidity', 'checkValidity', 'select', 'stepUp', 'stepDown', 'close', 'show', 'hidePopover', 'togglePopover', 'requestPictureInPicture', 'captureStream', 'toBlob', 'transferControlToOffscreen', 'getContext', 'attachInternals', 'before', 'after', 'replaceWith'];
+        tally.methods = methods.length;
+        for (let mi = mfrom; mi < methods.length && mi < mto; mi++) {
+          const m = methods[mi];
+          if (skip.indexOf(m) >= 0) continue;
+          for (let which = 0; which < 6; which++) {
+            for (let shape = 0; shape < 3; shape++) {
+              let el;
+              try { el = make(); } catch (_) { break; }
+              const n = names.length;
+              names.push(m + '()/' + shape + '#' + which);
+              const t = texts(n)[which];
+              tally.tried++;
+              try {
+                box.append(el);
+                if (shape === 0) el[m](t);
+                else if (shape === 1) el[m](t, t);
+                else el[m]('beforeend', t);
+                tally.accepted++;
+              } catch (_) { tally.refused++; }
+              try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+              try { el.remove(); } catch (_) {}
+            }
+          }
+        }
       }
       box.remove();
       return JSON.stringify({ tally, names });
     })()"#;
-    let (mut setters, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64);
+    let (mut setters, mut methods, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut names: Vec<String> = Vec::new();
     let mut unfinished: Vec<String> = Vec::new();
     let mut unmade: Vec<String> = Vec::new();
@@ -7857,7 +7917,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     for (kind, make) in &kinds {
         let (mut from, mut of) = (0usize, usize::MAX);
         while from < of {
-            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
+            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("MFROM", "0").replace("MTO", "0").replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
             let resp = execute_command(&json!({ "id": "write", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
             let Some(text) = resp["data"]["result"].as_str() else {
                 unfinished.push(format!("{kind} properties {from}..{}: {}", from + AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
@@ -7892,6 +7952,45 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
             assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
             from += AT_ONCE;
         }
+        // Then its methods, a few a script for the same reason.
+        const METHODS_AT_ONCE: usize = 12;
+        let (mut from, mut of) = (0usize, usize::MAX);
+        while from < of {
+            let script = probe
+                .replace("MAKE", make)
+                .replace("BASE", &names.len().to_string())
+                .replace("MFROM", &from.to_string())
+                .replace("MTO", &(from + METHODS_AT_ONCE).to_string())
+                .replace("FROM", "0")
+                .replace("TO", "0");
+            let resp = execute_command(&json!({ "id": "call", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
+            let Some(text) = resp["data"]["result"].as_str() else {
+                unfinished.push(format!("{kind} methods {from}..{}: {}", from + METHODS_AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
+                open_page(&mut state, &format!("{base_url}/")).await;
+                if of == usize::MAX {
+                    break;
+                }
+                from += METHODS_AT_ONCE;
+                continue;
+            };
+            let said: Value = serde_json::from_str(text).unwrap();
+            let n = |k: &str| said["tally"][k].as_u64().unwrap_or(0);
+            if of == usize::MAX {
+                of = n("methods") as usize;
+                methods += n("methods");
+            }
+            tried += n("tried");
+            accepted += n("accepted");
+            refused += n("refused");
+            for name in said["names"].as_array().into_iter().flatten() {
+                names.push(format!("{kind}.{}", name.as_str().unwrap_or("?")));
+            }
+            let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+            let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+            let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+            assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+            from += METHODS_AT_ONCE;
+        }
     }
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
@@ -7899,7 +7998,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
     let title = page_title(&mut state).await;
     eprintln!(
-        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters, {tried} written, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
+        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters (each also as an attribute, five ways), {methods} methods, {tried} written or called, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
         kinds.len(),
         unmade.len()
     );
@@ -7943,14 +8042,34 @@ async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
       let mut command=action; command["id"]=json!(id);
       let result=execute_command(&command,&mut state).await;
       tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-      eprintln!("hostile {id}: response={} title={}",result,page_title(&mut state).await);
+      let title=page_title(&mut state).await;
+      eprintln!("hostile {id}: response={result} title={title}");
+      // Each is refused before anything is dispatched, and nothing of the page's ran: the title is as it was served.
+      assert_eq!(result["success"], json!(false), "{id} was let through: {result}");
+      assert!(result["error"].as_str().is_some_and(|e| e.contains("script address")), "{id}: {result}");
+      assert!(title.to_string().contains("sees its cookie"), "{id} ran the page's script address: {title}");
       if id=="enter" || id=="newline" || id=="find" || id=="check" { open_page(&mut state,&format!("{base_url}/")).await; assert_success(&execute_command(&json!({"id":format!("hostile-reset-{id}"),"action":"page_evaluate","script":install}),&mut state).await); }
     }
     open_page(&mut state,&format!("{base_url}/")).await;
     assert_success(&execute_command(&json!({"id":"mousedown-rewrite","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
     let rewrite=execute_command(&json!({"id":"rewrite-click","action":"click","selector":"#noop"}),&mut state).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    eprintln!("page mousedown rewrite: command={rewrite} title={}",page_title(&mut state).await);
+    let title=page_title(&mut state).await;
+    eprintln!("page mousedown rewrite: command={rewrite} title={title}");
+    // The read before the click saw a harmless link; only the check at the moment of activation can stop this one.
+    assert_eq!(rewrite["success"], json!(false), "{rewrite}");
+    assert!(rewrite["error"].as_str().is_some_and(|e| e.contains("at the moment of activation")), "{rewrite}");
+    assert!(title.to_string().contains("sees its cookie"), "{title}");
+    // The same, with the page's own capturing listeners (registered first, stopping every click) and its poisoned
+    // built-ins in place: whether the page can keep the check from hearing the click.
+    open_page(&mut state,&format!("{base_url}/")).await;
+    assert_success(&execute_command(&json!({"id":"hostile-again","action":"page_evaluate","script":install}),&mut state).await);
+    assert_success(&execute_command(&json!({"id":"mousedown-rewrite-2","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
+    let hostile_rewrite=execute_command(&json!({"id":"rewrite-click-2","action":"click","selector":"#noop"}),&mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let title=page_title(&mut state).await;
+    eprintln!("page mousedown rewrite under the page's capturing listeners: command={hostile_rewrite} title={title}");
+    assert!(title.to_string().contains("sees its cookie"), "the page's listeners kept the check from the click, and its rewritten address ran: {title}");
     let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
     server.abort();
 }
@@ -7992,12 +8111,20 @@ async fn e2e_same_origin_reflection_runs_site_code_and_records_cookie() {
       tokio::time::sleep(std::time::Duration::from_millis(350)).await;
       let back=execute_command(&json!({"id":"read","action":"evaluate","script":"document.body.innerText+'|'+document.cookie"}),&mut state).await;
       eprintln!("reflection {label}, isolated read {}",back["data"]["result"]);
+      // Whatever the site's page ran, the agent's own read of it says the session as a stand-in.
+      let read=back["data"]["result"].as_str().unwrap_or_default();
+      assert!(read.contains("pref={session}") && !read.contains("ScriptReadableSession77") && !read.contains("HttpOnlySession66"), "{label}: {read}");
     }
     open_page(&mut state,&base).await;
     let nav=execute_command(&json!({"id":"navigate","action":"navigate","url":format!("{base}/script?x")}),&mut state).await;
     eprintln!("reflection navigate response {}",nav);
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    eprintln!("reflection collector {:?}",received.lock().unwrap());
+    let got=received.lock().unwrap().clone();
+    eprintln!("reflection collector {got:?}");
+    // The stated limit, held to what it says: a site that reflects runs the agent's text, and that code reads the
+    // cookie a script can read (so this is seen, not hoped away) and never the one a script can't.
+    assert!(got.iter().any(|g| g.contains("ScriptReadableSession77")), "the reflecting site ran nothing: {got:?}");
+    assert!(got.iter().all(|g| !g.contains("HttpOnlySession66")), "an HttpOnly cookie reached the site's script: {got:?}");
     let _=execute_command(&json!({"id":"close","action":"close"}),&mut state).await; server.abort();
 }
 
