@@ -1475,10 +1475,12 @@ for (const name of classes) { const f = function () {}; Object.defineProperty(f,
 g.document.defaultView = g;
 // The clock and randomness are the engine's own and fresh on every run; that the program read them is what a
 // reader needs to know of a value that differs from the walk's.
+// A request that says when it was made (`ctx.sent_at`) is run at that time; any other at the engine's own.
+const sentAt = Number(ctx.sent_at) || 0;
 g.Date = new Proxy(Date, {
-  construct(target, args) { if (!args.length) read('the clock', true); return new target(...args); },
-  apply(target, _, args) { read('the clock', true); return target(...args); },
-  get(target, key) { if (key === 'now') return () => { read('the clock', true); return target.now(); }; return target[key]; },
+  construct(target, args) { if (!args.length) { read('the clock', true); return sentAt ? new target(sentAt) : new target(); } return new target(...args); },
+  apply(target, _, args) { read('the clock', true); return sentAt ? new target(sentAt).toString() : target(...args); },
+  get(target, key) { if (key === 'now') return () => { read('the clock', true); return sentAt || target.now(); }; return target[key]; },
 });
 g.Math = new Proxy(Math, { get(target, key) { if (key === 'random') return () => { read('randomness', true); return target.random(); }; return target[key]; } });
 g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'string') read('navigator.' + key, target[key] !== undefined); return target[key]; } });
@@ -1488,7 +1490,8 @@ g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'st
     const was = doc[find];
     doc[find] = (sel) => { read('document.' + find + ' ' + String(sel).slice(0, 60), false); return typeof was === 'function' ? was(sel) : null; };
   }
-  let cookie = doc.cookie || '';
+  // The page's cookies are the ones the request carried.
+  let cookie = Object.entries(ctx.cookies || {}).map(([k, v]) => k + '=' + v).join('; ');
   Object.defineProperty(doc, 'cookie', { get() { read('document.cookie', cookie !== ''); return cookie; }, set(v) { cookie = String(v); }, configurable: true });
 }
 g.window = g;
