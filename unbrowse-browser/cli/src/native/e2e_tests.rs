@@ -7757,7 +7757,13 @@ async fn e2e_agent_world_setter_and_mutation_fuzz() {
     }})()"#);
     let resp = execute_command(&json!({"id":"fuzz","action":"evaluate","script":script}), &mut state).await;
     assert_success(&resp);
-    eprintln!("fuzz inventory: {}", resp["data"]["result"]);
+    let fuzz: Value = serde_json::from_str(resp["data"]["result"].as_str().expect("fuzz JSON result")).unwrap();
+    let accepted = fuzz["accepted"].as_array().expect("accepted operation list");
+    let inventory_dir = tempfile::tempdir().unwrap();
+    let inventory_path = inventory_dir.path().join("accepted-operations.json");
+    std::fs::write(&inventory_path, serde_json::to_vec_pretty(accepted).unwrap()).unwrap();
+    eprintln!("fuzz interfaces={} attempts={} accepted={} list={}", fuzz["interfaces"], fuzz["attempts"], accepted.len(), inventory_path.display());
+    for item in accepted { eprintln!("accepted operation: {}", item.as_str().unwrap_or("?")); }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let title = page_title(&mut state).await;
     eprintln!("page title after fuzz: {title}");
