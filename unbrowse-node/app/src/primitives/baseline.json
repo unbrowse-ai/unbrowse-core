@@ -1,6 +1,6 @@
 {
   "about": "Which rows of the matrix passed when the_matrix_baseline_is_written last ran.",
-  "passed": 12,
+  "passed": 13,
   "rows": {
     "plain": "pass",
     "html-token": "pass",
@@ -16,7 +16,7 @@
     "json-lines": "pass",
     "session-cookie": "pass",
     "frame": "pass",
-    "worker": "fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing",
+    "worker": "pass",
     "person-check": "pass"
   }
 }

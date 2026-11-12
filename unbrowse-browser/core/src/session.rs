@@ -1373,7 +1373,19 @@ async fn walk_tab(
         c.stop_pumping();
     }
 
-    let mut awaiting_body: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+    let mut awaiting_body: std::collections::HashMap<String, (serde_json::Value, String)> = std::collections::HashMap::new();
+    // A page's workers, and the frames Chrome runs apart from it, make calls of their own on sessions of their own.
+    // The walk attaches to each as it starts, held until its network is being read, so a call one of them makes is
+    // part of the walk like any other (`learn.record`). It reads them; it adds nothing to them.
+    let _ = client
+        .send_command(
+            "Target.setAutoAttach",
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
+            Some(&session_id),
+        )
+        .await;
+    // Each such session, and what Chrome says it is (`worker`, `iframe`, `service_worker`).
+    let mut contexts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
     // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
     // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
@@ -1434,6 +1446,18 @@ async fn walk_tab(
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
+                // A worker or a frame of the page started: its network is read from here on, and then it is let run.
+                // It was held so nothing it asks for is missed; it is always let go, whatever it is.
+                if msg.text.contains("\"Target.attachedToTarget\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
+                        if let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()) {
+                            let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
+                            let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                            let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
+                            contexts.insert(child.to_string(), kind);
+                        }
+                    }
+                }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1477,14 +1501,17 @@ async fn walk_tab(
                             .and_then(|r| r.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        // The session the event came on: the page's, or a worker's or frame's of its own. A body is
+                        // asked of the session that made the request.
+                        let from = v.get("sessionId").and_then(|s| s.as_str()).unwrap_or(session_id.as_str()).to_string();
                         if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
-                            awaiting_body.insert(request_id.clone(), resp);
+                            awaiting_body.insert(request_id.clone(), (resp, from.clone()));
                         }
                         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
-                            if let Some(resp) = awaiting_body.remove(&request_id) {
+                            if let Some((resp, asked_on)) = awaiting_body.remove(&request_id) {
                                 let body = if method == "Network.loadingFinished" {
-                                    response_body(&client, &session_id, &request_id).await
+                                    response_body(&client, &asked_on, &request_id).await
                                 } else {
                                     String::new()
                                 };
@@ -1515,6 +1542,9 @@ async fn walk_tab(
                                 // guessed from the answer's type. The walk's first document is the main frame.
                                 "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
                                 "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
+                                // What made the request when it wasn't the page itself: a worker, or a frame Chrome
+                                // runs apart from the page.
+                                "context": contexts.get(&from).cloned(),
                             }));
                         }
                     }
@@ -1537,8 +1567,8 @@ async fn walk_tab(
 
     // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
     if let Some(log) = log.as_mut() {
-        for (request_id, resp) in awaiting_body.drain() {
-            let body = response_body(&client, &session_id, &request_id).await;
+        for (request_id, (resp, asked_on)) in awaiting_body.drain() {
+            let body = response_body(&client, &asked_on, &request_id).await;
             log.write(response_line(&request_id, &resp, &body));
         }
     }
