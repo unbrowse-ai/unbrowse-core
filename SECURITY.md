@@ -295,8 +295,12 @@ owner's own account.
   a JSON number isn't masked at all: only text is read. The one reader of a value however it is written (`trace::written_forms`, `carries_written`) knows it as itself, as an address, a form, JSON and markup escape it, and as base64 whole or inside a longer encoding, and those applied to each other three layers deep (`trace::WRITTEN_DEPTH`: base64 of base64, the escape of base64, base64 of a JSON string, at most 2,048 forms a value); a transform it doesn't know (a reversal, a cipher, a split) or nesting deeper than three isn't seen, by the masks, an agent's call guard or the sharing boundary.
 - **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
   as passed; a wrong but well-formed answer is the caller's to catch. Nothing is bonded and nothing is forfeited: a route that
-  fails its payers loses rank, since a stake counts only while its wallet's own latest paid call passed, and a failed
-  line past the free-failure cap is paid for ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
+  fails its payers loses rank once the failure is shown on chain, since a stake counts only while its wallet's own
+  latest paid call passed. The node shows no failure by itself today: it claims no failed line and sends no
+  `CoinStakes.reportFailed`, so a staker's stake behind a route that broke keeps counting until its holder reports the
+  failure or sells (a known gap, [docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
+  that marks good answers failed keeps them unpaid, and nothing on chain stops it
+  ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
 - **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go
   straight to the site and need no chain.
 - **Domains.** The contract's admin binds a domain to the owner its escrow pays, by hand, until DNSSEC proofs replace

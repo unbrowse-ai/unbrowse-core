@@ -435,7 +435,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - **A payer's standing** `w(j)` (R5.2) comes from its independent lines before that epoch, on entries of contributors
   it isn't linked to:
   - it is zero for a payer with no record: fewer than 20 such paid lines over the 30 epochs before the use
-    (`refund.min_lines`, `refund.window`; the old site and age counts are retired);
+    (`RECORD_LINES`, `RECORD_WINDOW`; the old site and age counts are retired);
   - otherwise it is the geometric mean of `x / (x + h)` over three things: the payer's age in epochs (h 7), its spend in
     USDC (h 0.5) and its spread, the distinct routes and sites it paid for (h 5). This shape is the client's default
     while `rating.payer_weight` is open.
@@ -468,7 +468,7 @@ node holds. An entry it holds none of stands alone (`route_of_entry`) until it r
 - 5% of picks for a goal that only reads try an unverified entry first (R3.4). The entry is chosen in proportion to its
   contributor's travelling pass rate (R5.5): its uses on domains whose escrow another wallet claimed, plus, for an
   entry on its own claimed domain, its uses there; uses on an unclaimed domain count for nobody. A domain's escrow
-  claimant is the wallet its latest DNSSEC proof names (`Domains`). The reply says `explored: true`. A failed line pays nothing here (R4.22 differs),
+  claimant is the wallet its latest DNSSEC proof names (`Domains`). The reply says `explored: true`. A failed line pays nothing,
   so an exploration pick costs a payer nothing but the try. A goal that writes never explores.
 - An entry demoted here goes last.
 - An entry the chain doesn't show yet is unverified, with no evidence.

@@ -128,49 +128,6 @@
       ]
     },
     {
-      "key": "refund.min_lines",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_MIN_LINES = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/rank/reputation.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_LINES: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "'a payer with a record'; its comment cites refund.min_lines"
-        }
-      ]
-    },
-    {
-      "key": "refund.max_fail_rate",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_RATE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "bps"
-        }
-      ]
-    },
-    {
-      "key": "refund.window",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint(?:64|256) (?:public|private|internal) constant FAIL_WINDOW = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        },
-        {
-          "file": "unbrowse-node/app/src/rank/reputation.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const RECORD_WINDOW: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1,
-          "note": "epochs a payer's record counts lines over ('a payer with a record', §5 terms)"
-        }
-      ]
-    },
-    {
       "key": "rating.complaints_per_day",
       "sites": [
         {
@@ -680,17 +637,6 @@
       ]
     },
     {
-      "key": "refund.fail_value",
-      "sites": [
-        {
-          "file": "unbrowse-settlement/src/lean/FailureCap.sol",
-          "pattern": "uint256 public constant FAIL_VALUE_BPS = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 10000,
-          "note": "basis points"
-        }
-      ]
-    },
-    {
       "key": "rank.price_window",
       "sites": [
         {
@@ -824,7 +770,11 @@
     "vesting.lock_short": "launch lock: not in core code",
     "listing.credit_final": "OPEN in the papers (spec §84 item E, candidate 14 = claims.vest); the contract fixes 7",
     "route_coin.curve_share": "the whole supply is on the curve: RouteCoins holds nothing back, so no constant states a share",
-    "rank.identity_window": "the client's rank has no identity weight (decide.users-stake-no-weight): not in core code"
+    "rank.identity_window": "the client's rank has no identity weight (decide.users-stake-no-weight): not in core code",
+    "refund.min_lines": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.max_fail_rate": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.window": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)",
+    "refund.fail_value": "removed by decide.failed-fetch-always-free (Lewis, 12 Nov 2026): a failed line is never charged and no failure is counted, so core states no value (FailureCap.sol is deleted; papers PR 111 retires the parameter)"
   },
   "stale_in_code": []
 }

@@ -9,7 +9,7 @@ proven by DNSSEC alone: a site without it keeps its share in escrow until it sig
 route coin is a fixed-supply ERC-20 on a bonding curve against UNB that holds its whole supply and never sells out,
 staked by its holders, bought for payers by their own claimed lines, and offered as bounties.
 
-No contract of the set (Settlement with its `Listings` and `FailureCap`, `Domains` with its DNSSEC verifier, the pool
+No contract of the set (Settlement with its `Listings`, `Domains` with its DNSSEC verifier, the pool
 adapters and the coin contracts) has an owner, an admin, a pause or an upgrade path. Every address and number is fixed
 at construction (R10.3, R1.10), and the wiring is checked there too: each contract deployed after another checks that
 it is named back. Changing any of it is a new deployment that peers move to by choice. The only owners in this package
@@ -32,7 +32,7 @@ Where the money goes from a node's side is in [docs/MONEY.md](../docs/MONEY.md);
 - [2. LeanSettlement](#2-leansettlement)
 - [3. The claim, step by step](#3-the-claim-step-by-step)
 - [4. Listings and ListingTerms](#4-listings-and-listingterms)
-- [5. FailureCap](#5-failurecap)
+- [5. Failed lines](#5-failed-lines)
 - [6. Domains and FixedDNSSEC](#6-domains-and-fixeddnssec)
 - [7. The UNB/USDC pool: IUnbPool, UnbPool, V4UnbPool, Twap](#7-the-unbusdc-pool-iunbpool-unbpool-v4unbpool-twap)
 - [8. UNB and USDC](#8-unb-and-usdc)
@@ -52,7 +52,6 @@ Where the money goes from a node's side is in [docs/MONEY.md](../docs/MONEY.md);
 |---|---|---|---|
 | `LeanSettlement` | [`src/lean/LeanSettlement.sol`](src/lean/LeanSettlement.sol) | deposits, agent keys and vouchers, claims and the 65 / 30 / 5 split, entries and listing roots, each domain's escrow, the burn buffer and its batch, route shares held after a failed coin call | the deployer, last of the set (nonce n+5) |
 | `Listings` | [`src/lean/Listings.sol`](src/lean/Listings.sol), with the library [`src/lean/ListingTerms.sol`](src/lean/ListingTerms.sol) | signed listings shown at first claim: checks each against its contributor's identity and its place in a posted root, and credits its content to the earliest shown ([docs/LISTINGS.md](../docs/LISTINGS.md)); the only way an entry is listed | `LeanSettlement`'s constructor |
-| `FailureCap` | [`src/lean/FailureCap.sol`](src/lean/FailureCap.sol) | the free-failure cap (R4.20 to R4.25) | `LeanSettlement`'s constructor |
 | `Domains` | [`src/lean/Domains.sol`](src/lean/Domains.sol) | DNSSEC proofs (R4.14), the escrow's one release, site policy (R4.17) | the deployer, first of the set (nonce n), naming Settlement |
 | `FixedDNSSEC` | [`src/lean/dnssec/FixedDNSSEC.sol`](src/lean/dnssec/FixedDNSSEC.sol) | ENS's DNSSEC oracle with its algorithms fixed and no owner; reads the wallet a proven record names | `Domains`' constructor; its own constructor makes ENS's two algorithm contracts and its digest contract |
 | `IUnbPool` | [`src/lean/IUnbPool.sol`](src/lean/IUnbPool.sol) | the eight calls made of a UNB/USDC pool | an interface |
@@ -79,7 +78,6 @@ flowchart LR
     node["Any submitter"] -->|"claimBatch, burnBatch, sendHeld"| S
     node -->|"showAndClaim, show, correctCredit"| L["Listings<br/>(made by Settlement)"]
     L -->|"creditEntry, claimBatch"| S
-    S -->|"count"| F["FailureCap<br/>(made by Settlement)"]
     S -->|"payee (view)"| D["Domains"]
     D -->|"payEscrow"| S
     D -->|"walletOf"| X["FixedDNSSEC<br/>(made by Domains)"]
@@ -122,7 +120,6 @@ deposit (pending withdrawals included), each domain's escrow, the burn buffer, a
 | `coinStakes` | `coinStakes` | its `SETTLEMENT` is this contract, its `FETCH` this fetch, its `BOUNTIES` these bounties; its `COINS` (the `RouteCoins`) names this contract and this UNB (`NotWired`) |
 | `coinBounties` | `coinBounties` | its `SETTLEMENT` is this contract and its `POOL` this pool (`NotWired`) |
 | (made here) | `listings` | `new Listings(this, identity)` |
-| (made here) | `failures` | `new FailureCap(this)` |
 | (derived) | the route leg's gas (private) | `fetch.FETCH_GAS() + FETCH_GAS / 16 + ROUTE_OVERHEAD`: 2,093,750 at the deployed `FETCH_GAS` of 1,500,000 |
 | (derived) | the gas unit (private) | `10^(18 − usdc.decimals())`: what turns gas counted in 18 decimals into USDC's own units |
 
@@ -281,7 +278,7 @@ with a limit of at least `BATCH_GAS`.
 | `EntryDelisted(entryId, contributor, releaseAt)` | `delistEntry`; `releaseAt` is always zero |
 | `EntryRelisted(entryId, contributor)` | `relistEntry` |
 | `RootPosted(root, poster, blockNumber)` | a root's first post |
-| `Claimed(payer, agent, entryId, amount, index, passed)` | each line that pays; `passed` is false for a failed line charged past its payer's free-failure cap. A free failed line emits none |
+| `Claimed(payer, agent, entryId, amount, index, passed)` | each passed line claimed, so `passed` is always true. A failed line emits none |
 | `BurnBuffered(usdc, buffer)` | a claim call added its burn shares to the buffer (once per call) |
 | `BurnBatched(epoch, caller, usdcIn, unbBurned, reimbursed, left)` | `burnBatch` |
 | `LegFailed(leg, entryId, payer, usdc)` | a coin call failed inside a claim and the claim stood: `leg` 0 the bounties' count, 1 the route share (`usdc` of it now in `routeHeld`), 2 the stakes' note |
@@ -314,13 +311,12 @@ stream (`LineSpent`), and its entry must be credited (`UnknownEntry`). The line 
 when it passed, paid more than nothing, paid at least its contributor's fee as read now, and was paid by a payer not of
 its contributor's party (`controllerOf(payer) != controllerOf(contributor)`). A line the contributor's own party paid
 moves money between one party's pockets (R6.38): it is paid and split like any line, but counts for nothing. It checks
-nobody, leaves every latest-passed flag as it was, adds no bounty use and nothing towards the credit window, and is
-none of its payer's paid lines for the free-failure cap (`SelfPaidUse.t.sol`).
+nobody, leaves every latest-passed flag as it was, adds no bounty use and nothing towards the credit window (`SelfPaidUse.t.sol`).
 
-**3. The free-failure cap** (`FailureCap.count`, R4.20 to R4.22). A passed line is always paid. A failed line within its
-payer's cap is recorded and pays nobody: nothing leaves the deposit or the key's cap, no site, burn or route share is
-owed, and no `Claimed` is emitted; it is still noted in step 6, which clears the payer's latest-passed flag. A failed
-line past the cap is paid like a passed one, but counts for nothing.
+**3. A failed line** (`decide.failed-fetch-always-free`, section 5). A passed line is always paid. A failed line is
+spent and pays nobody, whatever share of its payer's lines fail: nothing leaves the deposit or the key's cap, no site,
+burn or route share is owed, and no `Claimed` is emitted. It is still noted in step 6, which clears the payer's
+latest-passed flag.
 
 **4. The payment.** The stream's total must stay within `voucher.cumulative` (`OverCumulative`) and the key's cap for
 that epoch (`OverCap`). The whole deposit backs signed vouchers, pending withdrawals included (`InsufficientDeposit`);
@@ -350,7 +346,7 @@ escrowed, burn buffered) does Settlement call the coin contracts, in this order:
    checked stake its part of the fixed supply in USDC (`coin.fetch-pays`), then swaps the rest to UNB and buys the
    entry's coin for the payer, staked for it (`coin.fetch-buys`, `coin.fetch-stakes`); with no coin yet, or a part too
    small to buy anything, the share is owed to the credited contributor (`coin.split`).
-3. For every line, free failures included: `CoinStakes.noteLine(entryId, payer, server, epoch, passed, counting)` with
+3. For every line, failed ones included: `CoinStakes.noteLine(entryId, payer, server, epoch, passed, counting)` with
    `NOTE_GAS`, where `server` is the line's first holder, or the payer when it names none (`coin.check`,
    `rank.counted-stake`).
 
@@ -364,7 +360,7 @@ always leaves room for. So nobody can send a claim that starves a call to change
 finds the least gas that succeeds, always covers every call in full. Whatever the call does with its gas (succeeds,
 reverts, burns all of it, returns a large payload), the claim stands: the failure is caught and reported (`LegFailed`).
 A route share whose call failed waits in Settlement (`routeHeld`, `heldRoute`) for anyone to send on with `sendHeld`.
-With the deployed `FETCH_GAS` the floors are 309,375 (count), 2,159,179 (route) and 515,625 (note). Inside the route
+With the deployed `FETCH_GAS` the floors are 309,375 (count), 2,159,179 (route) and 1,443,750 (note). Inside the route
 leg, `CoinFetch` starts its swap and buy only with `FETCH_GAS + FETCH_GAS/32 + PARK_GAS` (1,576,875) left, or reverts
 `LowGas` and the share waits in `routeHeld`; the leg's 2,093,750 leaves the rest for the transfer, the payout to earlier
 stake and the call's own work (`invariant_no_leg_of_the_real_set_fails`).
@@ -389,12 +385,12 @@ the payer earn from the next epoch (`coin.stake`), so a payer is never paid by i
 
 | What | Gas |
 |---|---:|
-| the call | 275,670 |
-| each line | 63,249 |
-| each entry and payer it pays | 264,601 |
-| least gas limit, one line | 2,385,869 |
-| least gas limit, two lines on two entries | 2,706,725 |
-| least gas limit, one line, against `HostileCoins` with every leg well behaved | 2,523,316 |
+| the call | 227,359 |
+| each line | 55,160 |
+| each entry and payer it pays | 264,695 |
+| least gas limit, one line | 2,329,070 |
+| least gas limit, two lines on two entries | 2,642,675 |
+| least gas limit, one line, against `HostileCoins` with every leg well behaved | 2,467,124 |
 
 The least limit is far above what a claim uses, because each coin call's floor must be available when it is reached,
 the route leg's 2,159,179 above all. The node sends a claim at its estimate plus a margin.
@@ -462,45 +458,16 @@ the node signs: digits only, no leading zero, at most 38 of them.
 
 ---
 
-## 5. FailureCap
+## 5. Failed lines
 
-The free-failure cap claims are judged by (R4.20 to R4.25, `refund.*`). A failed line pays nobody and costs its payer
-nothing while the payer's failed lines over the window stay within `ρ·max(n, N)`; past that it pays as a passed line.
-Settlement makes it in its constructor, naming itself, and is the only caller of `count`.
+A failed line costs its payer nothing, whatever share of its lines fail (`decide.failed-fetch-always-free`, the owner's
+decision of 12 Nov 2026). Settlement charges no failed line and keeps no count of failures: it marks the line spent,
+pays nobody, and notes it (section 3). A voucher's `lines` and `passedLines` are the payer's own signed counts; the
+contract reads neither, and a server may judge the payer by them against the lines it holds.
 
-**What it holds.** Per (payer, agent, voucher epoch) stream, the most failed lines any claimed voucher signed and the
-failed lines claimed (`signed`, `shown`). Per payer and epoch, a tally: counted paid lines and their value, failed
-lines, charged failed lines, and the free ones and their value. No tokens.
-
-| Constant | Value | Meaning |
-|---|---|---|
-| `FAIL_RATE_BPS` | 2,500 (25%) | ρ, `refund.max_fail_rate` |
-| `FAIL_MIN_LINES` | 20 | N, `refund.min_lines`: a fresh payer fails free at most ρ·N = 5 times |
-| `FAIL_WINDOW` | 30 epochs | `refund.window`, the voucher's own included |
-| `FAIL_OPEN` | 2 | the window's last epochs whose paid lines aren't counted in `n` (the voucher's own and the one before, `CLAIM_WINDOW` + 1), so a failed line costs the same whenever in its window it is claimed |
-| `FAIL_VALUE_BPS` | 500 (5%) | past the ρ·N floor, a failure is free only while the window's free failures, by value, stay within this share of the counted paid lines' value (`decide.fail-value-five`) |
-
-`n` counts a passed line only when Settlement counts it (section 3: at least its contributor's fee, paid by a payer not
-of the contributor's party) and its contributor is neither the payer, nor the voucher's key, nor of the payer's
-controller (`controllerOf`), so a voucher's signed `lines` buys nothing and nor do lines a payer pays itself. `f` is, stream by stream, the higher of the failed lines its vouchers signed and the
-failed lines claimed under it, so a failure the counts left out counts once a server claims it (R4.21). Counts saturate
-rather than revert, so no count a payer signs makes a passed line unclaimable.
-
-**Why 5%.** The value cap must not exceed what a self-dealing payer can never get back. A payer that pays its own route
-through wallets the chain can't link, on a site it owns, gets back the route's 65% and the site's 30% and loses only the
-burn's 5%. At 10% it would buy 10 of free failed fetches for every 5 it burned; at 5% the allowance costs what it is
-worth. It is the same rule as the bounties' 5% use cap (`route_coin.bounty_use_cap`). It was 1,000 (10%), set when the
-platform's 5% was a loss too.
-
-| Function | Who may call | What it does |
-|---|---|---|
-| `count(payer, agent, epoch, lines, passedLines, passed, paid, contributor, amount)` | Settlement only (`NotSettlement`) | counts a claimed line and says whether it pays |
-| `failFree(payer, epoch)` | view | whether one more failure would be free by the counts claimed so far: what a server reads before releasing a body (R4.21) |
-| `chargeableFailures(payer, agent, epoch, lines, passedLines)` | view | how many failed lines a claim under those counts may charge now: what the node reads before it sends one |
-| `countsOf(payer, epoch)` | view | paid lines, failed lines and charged failed lines over the window ending at `epoch` |
-
-The views read the count rule alone; the value rule only ever charges more. `constructor(settlement)`; immutable
-`settlement`. No events.
+**The cost, accepted.** The payer signs pass or fail itself. A payer that signs "failed" for every fetch keeps every
+body unpaid, and nothing on chain bounds it (`attack.fail-keep-body`). A server is paid nothing for a failed fetch, and
+may stop serving a payer from what it saw itself. That is each server's own choice, with no record on chain to read.
 
 ---
 
@@ -788,9 +755,8 @@ useCapBps)`: addresses not zero; the pool's UNB is `RouteCoins`' and the pool an
 500 (`route_coin.bounty_use_cap`). Immutables `COINS`, `STAKES`, `SETTLEMENT`, `POOL`, `UNB`, `LISTER_SHARE_BPS`,
 `USE_CAP_BPS`.
 
-**The two 5% caps.** A bounty's release by use is at most `USE_CAP_BPS`, 500 (5%), of the USDC its site's counting lines
-paid: the burn's part of each line, the one part of a line a self-dealing payer can't get back. `FailureCap`'s
-`FAIL_VALUE_BPS` is 500 for the same reason (section 5, `decide.fail-value-five`).
+**The 5% use cap.** A bounty's release by use is at most `USE_CAP_BPS`, 500 (5%), of the USDC its site's counting lines
+paid: the burn's part of each line, the one part of a line a self-dealing payer can't get back.
 
 ### Every share is paid at its claim
 
@@ -815,7 +781,7 @@ between moves every later address and fails the next check.
 | n+2 | `CoinStakes` | `CoinFetch` (n+3), Settlement; reads its bounties and supply from `RouteCoins` | `RouteCoins` names its Settlement; its fetch is neither `RouteCoins` nor the bounties; USDC has code; the default delay in bounds |
 | n+3 | `CoinFetch` | Settlement, `RouteCoins`, `CoinStakes`, the UNB pool, USDC | `CoinStakes` names it as its fetch; `CoinStakes` and `RouteCoins` read the same Settlement and USDC; the pool trades this USDC against this UNB |
 | n+4 | `CoinBounties` | `RouteCoins`, `CoinStakes`, Settlement, the UNB pool | `RouteCoins` and `CoinStakes` name it as their bounties; `CoinStakes` reads this `RouteCoins`; `RouteCoins` names this Settlement |
-| n+5 | `LeanSettlement` | `Domains`, `CoinFetch`, `CoinStakes`, `CoinBounties`, the pool; makes `Listings` and `FailureCap` | `Domains` names it with its epoch length; the fetch, stakes, bounties and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB |
+| n+5 | `LeanSettlement` | `Domains`, `CoinFetch`, `CoinStakes`, `CoinBounties`, the pool; makes `Listings` | `Domains` names it with its epoch length; the fetch, stakes, bounties and `RouteCoins` name it; the fetch names these stakes, this USDC and this pool; the stakes name this fetch and these bounties; the bounties name this pool; the coins' UNB is its UNB |
 
 **`script/DeployLean.s.sol`** is the one deployment script, for a local devnet. It inherits `DeployCoins.s.sol`, an
 abstract module with the coin set's numbers and its `validate`, `planFrom`, `deployCoins`, `check`, `noAdmin`, `print`
@@ -869,7 +835,7 @@ a deposit. No coin is launched, so every route share is owed to its contributor 
 | `invariant_settlementLeavesThePoolNoAllowance` | neither Settlement nor the fetch leaves the pool an allowance, nor the fetch the stakes one |
 | `invariant_theRouteShareIsWithdrawnExactly` | a contributor's withdrawal from the fetch pays exactly what it was owed |
 | `invariant_theBurnBatchesOnceAnEpochWithinItsCap` | a batch swaps at most 0.5% of the pool's USDC, never twice in an epoch, and one that can't swap moves nothing |
-| `invariant_freeFailuresAreNeverCharged` | a failed line is charged only past ρ·max(n, N) over the window |
+| `invariant_aFailedLineIsNeverCharged` | no failed line, however many its payer has, draws on the deposit or the key's cap |
 | `invariant_everyLineSplits65To30AndTheRest` | each contributor's route share is the sum of `⌊0.65·p⌋` over its charged lines, each site's escrow the sum of `⌊0.30·p⌋`, and the burn the rest |
 | `invariant_theFetchHoldsExactlyWhatItOwes` | the fetch's USDC is exactly what it owes; the stakes hold none |
 | `invariant_theDeploymentHoldsEveryUsdc` | every USDC unit of the run is with Settlement, a coin contract, Domains, the pool or a wallet of the run |
@@ -958,11 +924,11 @@ The adapter's own checks (`V4UnbPoolTest`, `V4QuoteGasTest`) run against stand-i
 
 | Suite | Covers |
 |---|---|
-| `test/lean/Settlement.t.sol` (`LeanSettlementTest`, `LeanSettlementSixDecimalTest`) | every Settlement function, the split and its rounding, the free-failure cap, the burn batch and the pool's failure modes (`BrokenPool`), escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, site policy (`test_domains_*`, `test_policy_*`), and `Domains`' own terms |
+| `test/lean/Settlement.t.sol` (`LeanSettlementTest`, `LeanSettlementSixDecimalTest`) | every Settlement function, the split and its rounding, failed lines free whatever their share, the burn batch and the pool's failure modes (`BrokenPool`), escrow and DNSSEC proofs against a signed test zone and ENS's real 2019 chain, site policy (`test_domains_*`, `test_policy_*`), and `Domains`' own terms |
 | `test/lean/Claims.t.sol` | claims through the real coin set: the split buying the coin, the `coin.split` fallback, calls summed per entry and payer, checks, failed lines, the gas, and the model's `pays_report` through Settlement (`ClaimsModelTest`, on `coins_current`: coins1 129,498, coins2 83,549, listerPaid 58 and 58, firstPayerPaidBySecond 83, paid1 68, paid2 152) |
 | `test/lean/ClaimLegs.t.sol`, `ClaimsInvariants.t.sol` | the coin calls against a hostile set, and the claim's invariants on the real set |
 | `test/lean/SelfPaidUse.t.sol` | a line the contributor's own party pays is paid but counts for nothing; another identity's line counts |
-| `test/lean/Controllers.t.sol` | `controllerOf`: reciprocal and chained agent keys have one controller, and FailureCap counts parties by it |
+| `test/lean/Controllers.t.sol` | `controllerOf`: reciprocal and chained agent keys have one controller |
 | `test/lean/Listings.t.sol`, `ListingsInvariants.t.sol`, `Granted.t.sol` | crediting, correction windows and the paid use that opens them, identities, pins, the price parser against the old court's (`OldCourtPrice`), the node's listing vectors (`ListingVectorsTest`), and keys a wallet granted |
 | `test/lean/DomainsInvariants.t.sol` | escrow and its release with DNSSEC proofs in play, and a domain without DNSSEC that only accrues |
 | `test/lean/EntryLiveness.t.sol`, `SettlementAttacks.t.sol`, `DepositWithAuthorization.t.sol`, `test/regression/*` | relisting events, a line for nothing checking nobody, EIP-3009 deposits, and a blacklisted fetch never stopping a claim |
@@ -1033,30 +999,29 @@ the Internet in March 2019 from the root's KSK-2017 to `_ens.ethlab.xyz`.
 
 | Contract | Runtime | Initcode | Runtime margin |
 |---|---:|---:|---:|
-| `LeanSettlement` | 16,835 | 34,467 | 7,741 |
+| `LeanSettlement` | 16,508 | 30,815 | 8,068 |
 | `Listings` | 10,634 | 10,855 | 13,942 |
-| `FailureCap` | 3,111 | 3,252 | 21,465 |
-| `Domains` | 4,817 | 18,646 | 19,759 |
+| `Domains` | 4,817 | 18,661 | 19,759 |
 | `FixedDNSSEC` | 8,786 | 13,257 | 15,790 |
 | `RouteCoins` | 8,664 | 12,403 | 15,912 |
 | `RouteCoin` | 1,981 | 2,747 | 22,595 |
 | `CoinStakes` | 9,611 | 10,748 | 14,965 |
-| `CoinFetch` | 8,457 | 10,983 | 16,119 |
-| `CoinBounties` | 11,616 | 13,637 | 12,960 |
+| `CoinFetch` | 8,567 | 11,100 | 16,009 |
+| `CoinBounties` | 12,289 | 14,324 | 12,287 |
 | `UnbPool` | 6,467 | 7,563 | 18,109 |
 | `V4UnbPool` | 11,410 | 13,899 | 13,166 |
 | `UNB` | 2,311 | 3,203 | 22,265 |
 | `USDC` | 4,133 | 5,492 | 20,443 |
 
 `LeanSettlement` was 24,367 bytes, 209 under EIP-170, before stage B removed the bond, the withholding, the wait on
-earnings and the old shares. `Listings` and `FailureCap` are inside its initcode, and `FixedDNSSEC` inside `Domains`'.
+earnings and the old shares. `Listings` is inside its initcode, and `FixedDNSSEC` inside `Domains`'.
 
 **Gas.** The claim's figures and `BATCH_GAS` are in sections 3 and 2. Two scripts in [`script/gas/`](script/gas) start
 their own Anvil and print every receipt's `gasUsed`; run them from the repository root.
 
 | Script | Chain | What it measures |
 |---|---|---|
-| `bash unbrowse-settlement/script/gas/settlement-gas.sh` | local Anvil on port 8599 (`PORT` overrides), base fee 20 gwei | builds, deploys the set with `DeployLean` and prints each creation's gas, then each write in the shape the node sends it: fees and roots; a deposit and an agent key; `showAndClaim` and claims with no coin (owed to the lister); a launch, a stake, claims that buy the coin, check the lister and pay earlier stake; a failed line past the cap; delist and relist; `CoinStakes.claim`, `CoinFetch.withdraw`, unstaking and withdrawals; `burnBatch`; and liquidity in and out of the pool |
+| `bash unbrowse-settlement/script/gas/settlement-gas.sh` | local Anvil on port 8599 (`PORT` overrides), base fee 20 gwei | builds, deploys the set with `DeployLean` and prints each creation's gas, then each write in the shape the node sends it: fees and roots; a deposit and an agent key; `showAndClaim` and claims with no coin (owed to the lister); a launch, a stake, claims that buy the coin, check the lister and pay earlier stake; a failed line, which pays nobody; delist and relist; `CoinStakes.claim`, `CoinFetch.withdraw`, unstaking and withdrawals; `burnBatch`; and liquidity in and out of the pool |
 | `bash unbrowse-settlement/script/gas/identity-gas.sh` | local Anvil forking Arc testnet, port 8598 | the ERC-8004 identity writes, against the real registry's code |
 
 The fork only reads code and state from Arc testnet's public RPC; every transaction goes to the local fork.
@@ -1071,7 +1036,7 @@ The node doesn't compile Solidity. It embeds the forge artifacts of the contract
 bindings with alloy's `sol!`.
 
 `app/contracts/runtime.json` records, for each contract a deployment is made of (the ten above less the test
-tokens, plus `Listings`, `FailureCap`, `FixedDNSSEC` and `RouteCoin`), its code's size, what to blank (its immutables
+tokens, plus `Listings`, `FixedDNSSEC` and `RouteCoin`), its code's size, what to blank (its immutables
 and the compiler's metadata) and the SHA-256 of the rest. From the Settlement a network file names, the node walks every
 contract of the deployment as the chain names them, and refuses one whose code isn't this build's or whose links and
 fixed numbers aren't what this build deploys (`chain/conform.rs`). So changing a contract's code means a new deployment;
@@ -1117,8 +1082,6 @@ Nothing in the set draws at random any more, so Arc's `prevrandao` (zero) is rea
 - Proof of personhood (R1.33), which the spec uses only for shared reputation.
 - What happens to escrow never claimed (R4.16, `escrow.unclaimed`, open). A site that never signs its zone with DNSSEC
   never claims its escrow, so its shares wait there for good.
-- Showing a failure whose line its server never got (R4.21): a failed line counts toward its payer's cap once claimed,
-  whatever the counts say, but a server can claim only the lines its payer sends it.
 - Execute prices: there are none (`execute.none`), but `Domains.setSitePolicy` still stores an `executePrice`, which
   nothing pays.
 - A line signed before its contributor raised its fee is judged by the fee at the claim, so it may not count

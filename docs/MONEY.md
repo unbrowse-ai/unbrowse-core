@@ -319,9 +319,9 @@ next epoch close, and only while its wallet has checked the entry; it counts in 
 the wallet's own latest paid call on the entry passed. Asking coins back stops both at once, and they return after
 that lot's own delay. Nothing is slashed, and nobody can take a stake but its wallet.
 
-**What a failed call costs.** A failed line pays nobody while its payer is within the free-failure cap: a quarter of
-its counted paid lines over the last 30 epochs (never fewer than 5 free), and free in value only within 5% of what
-those lines paid (`FailureCap`, R4.20). Past the cap a failed line is paid like a passed one, so failing costs.
+**What a failed call costs.** Nothing, whatever share of a payer's calls fail. A failed line pays nobody and takes
+nothing from the deposit or the agent key's cap (`decide.failed-fetch-always-free`). The payer signs pass or fail
+itself, so a payer that marks every call failed gets every answer unpaid, and nothing on chain stops it.
 
 **What the node pays by itself, and what the owner sets.**
 
@@ -496,7 +496,7 @@ Arc's gas. Nobody is sent USDC to spend.
     in one call (the second RPC's own, or the node's RPC's with none named) and refuses a voucher whose window has
     closed at it (`network::still_open_now`): a reply held back across an epoch boundary can't have the release's
     earlier snapshot serve a voucher the chain stopped paying (R11-CHAIN-1). That check is the last thing a release
-    awaits: every other read it makes (the payer's free-failure count included) comes before it, and from it to the
+    awaits: every other read it makes comes before it, and from it to the
     bytes going out only local work runs, the reservation and the activity line, so no reply held back can carry a
     release past the voucher's closing epoch once it was judged open (R12-CHAIN-1). The other places a voucher or line
     is taken against its window serve nothing after it: a line sent back for a body already served (`accept_receipt`)
@@ -697,22 +697,17 @@ Found while measuring.
   writes storage fresh, which the claim model doesn't count; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **The free-failure cap counts what the chain saw, so a payer's signed counts buy nothing** (issue #180,
-  `FailureCap`). `n` is the payer's paid lines: passed lines claimed that paid at least their contributor's fee. A
-  voucher of nothing saying a billion lines adds no paid line. `f` is, stream by stream, the higher of the failed
-  lines the vouchers signed and the failed lines claimed, and a free failed line is recorded, paying nobody, rather
-  than refused. So a voucher with `passedLines` equal to `lines` hides no failure from a server that claims the line.
-  - *When failed lines may be claimed:* whenever their window is open, as any line. `n` counts only the window's
-    epochs whose claims have closed, all but the voucher's own epoch and the one before, so a failed line costs the
-    same whenever it is claimed, before or after the passed lines beside it. The cost: an honest payer's free failures
-    lag its paid lines by two epochs, and a fresh payer has only the floor's 5 until then. A failed line is free
-    in value too only within 5% of what the payer's counted lines paid (`FAIL_VALUE_BPS`).
-  - *What showing costs a server:* a free failed line claimed pays nobody and costs its gas, less than a passed
-    line's, since it sends no route share and buys no coin. A server
-    sends one only when the voucher's counts are below the failed lines it holds of the stream (`network::shows`), so
-    a payer whose counts are honest costs it nothing more. A server also keeps a line whose voucher's counts
-    contradict it (`network::accept_receipt`), and stops serving that payer.
-  - *Left open:* a failure whose line the payer never sends its server can't be claimed, so it can't be shown.
+- **A failed call shows nothing on chain.** The node claims no failed line and sends no `CoinStakes.reportFailed`,
+  so nothing clears a payer's latest-passed flag when its call fails. Stake behind a route that broke keeps counting
+  toward its rank until its holder reports the failure or sells, and the chain carries no record of a route's
+  failures; each node still demotes a route that failed it in its own picks. Closing it means the payer's node
+  reporting its own failed use, at about 86,000 gas a line: the owner's decision (12 Nov 2026 review, L3).
+- **A payer that marks good calls failed pays for nothing** (`decide.failed-fetch-always-free`, accepted by the owner
+  on 12 Nov 2026). The contract charges no failed line and keeps no count of failures, so a payer can sign "failed",
+  keep the body and pay nobody, as often as it likes. Nothing on chain bounds it. A voucher still carries the payer's
+  own `lines` and `passedLines`, which the contract doesn't read. A server keeps every line it serves, failed ones
+  included, never claims a failed one, and stops serving a payer whose counts contradict the lines it holds
+  (`network::accept_receipt`). That refusal is each server's own choice, read from what it saw, with no record on chain.
 - **A deposit pays the first claims made on it.** Lines are paid in the order they are claimed, so a payer holding a
   server's unclaimed line can sign lines to an entry of its own and claim those first, leaving nothing in the deposit
   or under the key's cap for the server's line. The route share of those lines, 65%, buys the entry's coin for the

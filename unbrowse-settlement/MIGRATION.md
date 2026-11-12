@@ -4,6 +4,7 @@ Stage B moved Settlement from the bond economy (an entry bond, route stakes and 
 withholding and vesting) to the route-coin design of 10 November 2026: each line splits 65 / 30 / 5 and the route's
 share flows into the entry's coin (`protocol/spec/04-fees.md`, `06-route-coins.md`). On 11 November 2026 the owner also
 dropped graduation from the coin set and the HTTP witnesses from `Domains`, which now binds a domain by DNSSEC alone.
+On 12 November 2026 the owner made every failed fetch free, and `FailureCap` went.
 This file records what was removed and why, what changed shape, what happened to the tests, and what a node or client
 must change. What the contracts do now is in [README.md](README.md).
 
@@ -32,6 +33,7 @@ must change. What the contracts do now is in [README.md](README.md).
 | `script/drive/LeakLine.s.sol` | drove a leak proof's line on a devnet | `fraud.none` |
 | `CoinGraduation`, `CoinInitGuardHook`, `lib/v4-core`, `lib/solmate`, Clank's migration maths, the `[profile.v4]` build | graduation of a sold-out curve into a locked Uniswap v4 pool, its init guard, and what only they needed | the owner's decision of 11 November 2026, below |
 | `Domains`' HTTP witnesses | binding a domain without DNSSEC by drawn, staked witnesses | the owner's decision of 11 November 2026, below |
+| `FailureCap` | the free-failure cap (R4.20 to R4.25): a failed line free while its payer's failures stayed within 25% of max(n, 20) over 30 epochs and 5% of counted value, charged as a passed line past it; `failures()`, `failFree`, `chargeableFailures`, `countsOf` | `decide.failed-fetch-always-free`, below |
 
 **Graduation was dropped** (owner, 11 November 2026). A coin's curve no longer sells out into a Uniswap v4 pool: the
 whole supply sits on the curve, nothing is held back, and the curve is the coin's market for good. Graduation was
@@ -40,6 +42,15 @@ refunded (`coin.no-expiry`). The model holds without it: every invariant and sce
 overtakes at its sixth fetch. Dropping it removed the largest contract of the coin set, its hook and its only Uniswap v4
 dependency, and with them the package's second build profile; `route_coin.curve_share` is no longer read. The coin
 set's audit findings that lived in graduation went with it ([`src/coins/README.md`](src/coins/README.md), audit round 2).
+
+**Failed fetches are always free** (owner, 12 November 2026, `decide.failed-fetch-always-free`). A failed line costs its
+payer nothing, whatever share of its lines fail. Settlement charges no failed line and keeps no count of failures:
+`FailureCap` is deleted, Settlement's constructor makes only `Listings`, and `failures()` is gone. A failed line is spent, pays
+nobody, emits no `Claimed`, and is still noted. The cost is accepted with no on-chain bound: a payer that signs
+"failed" for every fetch keeps every body unpaid (`attack.fail-keep-body`). The cap's tests, which ran in several
+inherited suites, were replaced by tests that a failed line is free in every case and by
+`invariant_aFailedLineIsNeverCharged` (the old `invariant_freeFailuresAreNeverCharged`); the contract suite went from
+836 passed to 783 passed, 0 failed, 2 skipped.
 
 ## In Settlement
 
@@ -63,8 +74,7 @@ set's audit findings that lived in graduation went with it ([`src/coins/README.m
   nothing for it to protect.
 - **The same-party rule** (from the security branch, `5c4471c58`, R6.38). A line counts only when its payer is not of
   its contributor's party (`controllerOf`). A line the contributor's own party paid is still paid and split, but counts
-  for nothing: no check, no latest-passed flag, no bounty use, no credit window, none of its payer's paid lines for
-  `FailureCap`. The security branch applied the rule to `RouteStakes`' paid use, which is gone; here it is one condition
+  for nothing: no check, no latest-passed flag, no bounty use, no credit window. The security branch applied the rule to `RouteStakes`' paid use, which is gone; here it is one condition
   on Settlement's counting flag, which every coin call and `Listings.creditPaid` read.
 - **The credit window's sum** (from the security branch, `cbe730413`, Argus M21). `Listings.creditPaid(entryId,
   amount)` replaces `creditPaid(entryId)`: Settlement passes each counting line's price, and the entry's `used` flag is
@@ -194,7 +204,7 @@ only on a fork now, since its local suite went with graduation.
 | `Settlement.t.sol` | 156 | 118 | the witness removal: 42 removed (the HTTP witnesses, spec §87's minority loss, `test_openValuesAreNamedAtDeployment`, and the 2026-11-02 audit's `test_aDnssecProofSignedBeforeTheBindingIsStale` and `test_enlistCyclingReusesTheTickets`); 3 renamed as the security branch names them (`test_http_aDnssecOwnerSetsAnExecutePriceAndHostsAtOnce` to `test_domains_aDnssecOwnerSetsAnExecutePriceAndHostsAtOnce`, `test_http_aPolicyListsOnlyExactLowercaseHosts` to `test_domains_aPolicyListsOnlyExactLowercaseHosts`, `test_http_onlyDomainsPaysEscrow` to `test_domains_onlyDomainsPaysEscrow`); 4 added (the security branch's `test_escrow_aDomainWithoutDnssecCannotBeProvenAndItsShareWaits`, and `test_policy_onlyTheProvenWalletSetsIt`, `test_policy_aProofNamingAnotherWalletClearsThePolicy`, `test_domains_needASettlementAndAClock`) |
 | `DomainWitnesses.t.sol`, `DomainPledge.t.sol` | 17, 18 | 0 | deleted with the witnesses |
 | `DomainsInvariants.t.sol` | 7 | 4 | rewritten for DNSSEC only, with the security branch's invariant names: `invariant_settlementUsdcEqualsItsLiabilities` and `invariant_escrowIsWhatAccruedLessWhatWasReleased` kept, `invariant_aReleasePaysAllAndDomainsHoldsNothing` (theirs, here also checking a release never comes early) and `invariant_aDomainWithoutDnssecOnlyAccrues` added, the five witness invariants removed. Their file builds on `RouteStakes` and their Settlement's constructor, so ours keeps their handler on the coin stack |
-| `Controllers.t.sol` (new) | 0 | 2 | the security branch's `controllerOf` tests (`d2ce77f54`), moved from the old bounties harness to the claim harness: reciprocal and chained keys have one controller, and FailureCap counts parties by it |
+| `Controllers.t.sol` (new) | 0 | 2 | the security branch's `controllerOf` tests (`d2ce77f54`), moved from the old bounties harness to the claim harness: reciprocal and chained keys have one controller, and FailureCap counted parties by it (that test went with `FailureCap`, 12 November 2026) |
 | `DeployLean.t.sol` | 17 | 17 | the coin merge added `test_inputs_that_cannot_carry_the_set_are_refused` (a pool without its mean); the witness removal took `test_the_open_values_have_no_default` with the values |
 | `Listings.t.sol` | 51 | 52 | `test_aCopiersOwnFeeFloorNeverStartsItsCreditClock`, from the security branch (`cbe730413`) |
 | `SelfPaidUse.t.sol` (new) | 0 | 3 | the same-party rule on the real claim path: a line the contributor's own party pays is paid but counts for nothing; another identity's line counts |
@@ -208,8 +218,7 @@ them deleted; the same-party rule they carried is tested by the new `SelfPaidUse
 - **The artifacts.** The node embeds `LeanSettlement`, `Domains`, `RouteCoins`, `CoinStakes`, `CoinFetch`,
   `CoinBounties`, `UNB`, `USDC`, `UnbPool` and `V4UnbPool`; `RouteStakes`, `Bounties`, the leak verifiers and the
   graduation contracts (`CoinGraduation`, `CoinInitGuardHook`) are gone, so their artifacts are deleted.
-  `app/contracts/runtime.json` covers those less the test tokens, plus `Listings`, `FailureCap`, `FixedDNSSEC` and
-  `RouteCoin`.
+  `app/contracts/runtime.json` covers those less the test tokens, plus `Listings`, `FixedDNSSEC` and `RouteCoin`.
 - **The ABIs.** Settlement's constructor and claim path (above); earnings are pulled from `CoinFetch.withdraw` and
   `CoinStakes.claim`; a held route share is sent on with `sendHeld`. `Listings.creditEntry`, `creditPaid(entryId,
   amount)`, `paidUse` and the moved court functions. `Domains` keeps only the DNSSEC proof, the escrow's release, the

@@ -1,6 +1,6 @@
 # Spec status, part 2
 
-This is a rule-by-rule status of [the protocol specification](../../papers/protocol.md) against this repository's code, chapters 6 to 11 and the parameters of Annex A. It was checked on 11 November 2026 against the working tree on top of commit `fdded0f2b`, which does not yet include uncommitted changes to the coin and settlement contracts (`CoinBounties.releaseByUse` buying only at `CoinFetch.steadyPrice` and keeping the unfilled share in `shareLeftOf`, and `LeanSettlement.NOTE_GAS = 1_400_000`).
+This is a rule-by-rule status of [the protocol specification](../../papers/protocol.md) against this repository's code, chapters 6 to 11 and the parameters of Annex A. It was checked on 11 November 2026 against the working tree on top of commit `fdded0f2b`, and updated on 12 November 2026 for `decide.failed-fetch-always-free`, which does not yet include uncommitted changes to the coin and settlement contracts (`CoinBounties.releaseByUse` buying only at `CoinFetch.steadyPrice` and keeping the unfilled share in `shareLeftOf`, and `LeanSettlement.NOTE_GAS = 1_400_000`).
 
 ## 6. Route coins, curves and pay-then-buy settlement
 
@@ -39,7 +39,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R7.18 | Seeders publish signed provider records, 1 hour TTL, 20 minute refresh, max 20. | differs | `crates/net/src/node.rs` TTL 60 min, refresh 20 min, `MAX_BODY_PROVIDERS = 20`, admission drops unregistered. Records are plain Kademlia records, not signed (contentId, agentId, sig). Seeding fetched bodies is opt-in (`serve_kept`) |
 | R7.22 | One identity may run up to 16 nodes, each its own peer ID. | built | `crates/net/src/admission.rs` `admit`, `Rules { nodes_per_identity: 16 }` in `node.rs` defaults, `erc8004.rs` peer ID arrays |
 | R7.34 | Full nodes serve kept listings and advertise providers by default. | differs | `store.rs` `serve_kept` is off by default. Kept routes are announced only when the owner turns it on (`peers.rs` `announces_kept`) |
-| R7.5 | Serve bytes only against a valid voucher, funded deposit, live key, failure headroom. | partly | `network.rs` `verify_body_voucher` checks voucher, key, cap, deposit less withdrawal, overdue backstop. No free-failure headroom check before release |
+| R7.5 | Serve bytes only against a valid voucher, funded deposit, live key, failure headroom. | partly | `network.rs` `verify_body_voucher` checks voucher, key, cap, deposit less withdrawal, overdue backstop. No failure headroom exists to check: a failed line is free (`decide.failed-fetch-always-free`) |
 | R7.19 | Hash every received body against the signed content id, mismatch unpaid. | built | `share.rs` `fetch` via `recipe::admit` (`Refusal::NotListed`), provider marked failed, nothing paid |
 | R7.20 | Demote failing providers on doubling backoff to 32 epochs, scan bodies for credentials. | built | `crates/net/src/providers.rs` `exclusion`, `MAX_EXCLUSION = 32`. `share.rs` `fetch` refuses on `Refusal::Leaks` |
 | R7.4 | Direct fetches reveal the content id, relay fetches are open. | n/a | Open question (`privacy.relay`) |
@@ -98,11 +98,11 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R10.1 | The client must not migrate to a deployment breaking the invariants. | built | `chain/conform.rs` refuses a deployment whose code, links or route-coin numbers differ from this build |
 | R10.2 | Zero UNB minted after genesis. | built | No contract in src/lean or src/coins can mint UNB. `RouteCoin.initialize` mints route coins only, once, from the factory |
 | R10.3 | No owner, admin, pause or upgrade hooks on protocol contracts. | built | Grep of src/lean and src/coins finds Ownable only on devnet `UNB.sol` and `USDC.sol`. `FixedDNSSEC` zeroes its owner in the constructor. Coins are immutable `Clones`. Every wiring is a constructor immutable |
-| R10.4 | Failures within the free cap charge nothing and pay nobody. | built | `LeanSettlement._claim` returns early when `FailureCap.count` says the failure is free |
+| R10.4 | Failures within the free cap charge nothing and pay nobody. | built | `LeanSettlement._claim` returns early for every failed line: no failure costs or pays anything (`decide.failed-fetch-always-free`) |
 | R10.5 | Every passed fee reserves 30% for the domain owner's escrow. | built | `LeanSettlement._claim` `SITE_PCT = 30` to `escrow` or to the proven wallet from `Domains.payee` |
 | R10.7 | Team and treasury unlock by time cliffs only. | unknown | No lock contract in this repository. Same search as R9.12 |
 | R10.9 | Rewards reserve never matches earnings and pays no bounties. | not built | No reserve contract exists to hold this. Nothing in code pays from a reserve |
-| R10.11 | Fee shares, delays, escrow wait, failure cap and margin are immutable. | built | `LeanSettlement` constants `ROUTE_PCT`, `SITE_PCT`, `WITHDRAW_DELAY`, `BATCH_MARGIN_BPS`, `FailureCap` constants, `Domains.escrowWait` constructor immutable |
+| R10.11 | Fee shares, delays, escrow wait, failure cap and margin are immutable. | built | `LeanSettlement` constants `ROUTE_PCT`, `SITE_PCT`, `WITHDRAW_DELAY`, `BATCH_MARGIN_BPS`, `Domains.escrowWait` constructor immutable |
 | R10.12 | Launch and proposed parameters may be tuned in the pilot. | n/a | Governance |
 | R10.13 | Prices and exit delays are chosen freely by participants. | built | `LeanSettlement.setFee` and `CoinStakes.setFetchDelay` take any value. The fee is one per contributor, not per entry |
 | R10.14 | Rules change only by new deployments, no council, no voting. | n/a | Governance. No voting code exists |
@@ -127,6 +127,9 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R11.7 | Handover happens without contract changes or a central judge. | n/a | Launch |
 
 ## Annex A. Protocol parameters
+
+The spec text in `papers/` still lists the four `refund.*` cap keys: their removal is unbrowse-papers PR 111, not synced yet.
+
 | Parameter | Spec value | Constant in code | Status |
 |---|---|---|---|
 | `time.epoch` | 24 hours | `chain.rs` `EPOCH = 86_400` seconds, `DeployLean.s.sol` `EPOCH_BLOCKS = 86400`. Each network file sets `epoch_blocks` | matches |
@@ -153,10 +156,10 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | `fees.suggested_detail` | not set (open) | `main.rs` `STARTING_FEE = 0.01` | differs |
 | `fees.website` | 30% | `LeanSettlement.sol` `SITE_PCT = 30`, `chain/wallet.rs` `SPLIT` site 30 | matches |
 | `refund.false_fail_gate` | 10% | nothing in code | nothing in code |
-| `refund.fail_value` | 5% | `FailureCap.sol` `FAIL_VALUE_BPS = 500` | matches |
-| `refund.max_fail_rate` | 25% | `FailureCap.sol` `FAIL_RATE_BPS = 2500` | matches |
-| `refund.min_lines` | 20 | `FailureCap.sol` `FAIL_MIN_LINES = 20`, `rank/reputation.rs` `RECORD_LINES = 20` | matches |
-| `refund.window` | 30 epochs | `FailureCap.sol` `FAIL_WINDOW = 30`, `rank/reputation.rs` `RECORD_WINDOW = 30` | matches |
+| `refund.fail_value` | 5% | removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted | removed |
+| `refund.max_fail_rate` | 25% | removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted | removed |
+| `refund.min_lines` | 20 | removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted. The node's payer record keeps its own `rank/reputation.rs` `RECORD_LINES = 20` | removed |
+| `refund.window` | 30 epochs | removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted. The node's payer record keeps its own `rank/reputation.rs` `RECORD_WINDOW = 30` | removed |
 | `escrow.unclaimed` | not set | nothing in code | nothing in code |
 | `escrow.wait` | 14 epochs | `Domains.escrowWait` constructor immutable, from `DeployLean.s.sol` `ESCROW_WAIT = 14` and `chain.rs` `ESCROW_WAIT = 14` | matches |
 | `route_coin.bounty_lister_share` | 50% | `DeployCoins.s.sol` `ROUTE_COIN_BOUNTY_LISTER_SHARE_BPS = 5000`, a constructor immutable | matches |
@@ -233,20 +236,20 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 
 ## Counts
 
-| Chapter | built | partly | differs | not built | n/a | unknown | Rules |
-|---|---|---|---|---|---|---|---|
-| 0. Conventions | 1 | 0 | 1 | 0 | 5 | 0 | 7 |
-| 1. Accounts, wallets and identity | 21 | 7 | 6 | 2 | 2 | 1 | 39 |
-| 2. Routes, credentials and listings | 20 | 8 | 2 | 2 | 0 | 0 | 32 |
-| 3. Discovery, calling and settlement claims | 16 | 5 | 6 | 3 | 1 | 0 | 31 |
-| 4. Fee splits, website escrow and free-failure bounds | 21 | 1 | 2 | 3 | 2 | 0 | 29 |
-| 5. Ranking, selection and diagnostic reports | 12 | 4 | 0 | 5 | 0 | 0 | 21 |
-| 6. Route coins, curves and pay-then-buy settlement | 17 | 0 | 5 | 0 | 0 | 0 | 22 |
-| 7. Peer-to-peer serving, liveness and the hash table | 18 | 4 | 4 | 1 | 2 | 0 | 29 |
-| 8. Bounties as judge-free limit orders | 0 | 1 | 4 | 0 | 1 | 0 | 6 |
-| 9. Token supply, genesis allocation and burns | 4 | 0 | 0 | 2 | 6 | 2 | 14 |
-| 10. Constitutional commitments and voluntary upgrades | 7 | 1 | 0 | 1 | 3 | 1 | 13 |
-| 11. Staged launch, safety gates and handover | 0 | 0 | 0 | 0 | 13 | 0 | 13 |
-| Total | 137 | 31 | 30 | 19 | 35 | 4 | 256 |
+| Chapter | built | partly | differs | not built | n/a | unknown | removed | Rules |
+|---|---|---|---|---|---|---|---|---|
+| 0. Conventions | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 7 |
+| 1. Accounts, wallets and identity | 21 | 7 | 6 | 2 | 2 | 1 | 0 | 39 |
+| 2. Routes, credentials and listings | 20 | 8 | 2 | 2 | 0 | 0 | 0 | 32 |
+| 3. Discovery, calling and settlement claims | 16 | 5 | 6 | 3 | 1 | 0 | 0 | 31 |
+| 4. Fee splits, website escrow and free-failure bounds | 16 | 0 | 2 | 3 | 2 | 0 | 6 | 29 |
+| 5. Ranking, selection and diagnostic reports | 12 | 4 | 0 | 5 | 0 | 0 | 0 | 21 |
+| 6. Route coins, curves and pay-then-buy settlement | 17 | 0 | 5 | 0 | 0 | 0 | 0 | 22 |
+| 7. Peer-to-peer serving, liveness and the hash table | 18 | 4 | 4 | 1 | 2 | 0 | 0 | 29 |
+| 8. Bounties as judge-free limit orders | 0 | 1 | 4 | 0 | 1 | 0 | 0 | 6 |
+| 9. Token supply, genesis allocation and burns | 4 | 0 | 0 | 2 | 6 | 2 | 0 | 14 |
+| 10. Constitutional commitments and voluntary upgrades | 7 | 1 | 0 | 1 | 3 | 1 | 0 | 13 |
+| 11. Staged launch, safety gates and handover | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 13 |
+| Total | 132 | 30 | 30 | 19 | 35 | 4 | 6 | 256 |
 
-Annex A has 101 parameters: 60 match a constant in code, 6 differ, and 35 have nothing in code.
+Annex A has 101 parameters: 56 match a constant in code, 6 differ, 35 have nothing in code, and 4 were removed by `decide.failed-fetch-always-free`.

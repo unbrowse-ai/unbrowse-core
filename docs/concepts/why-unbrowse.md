@@ -50,8 +50,8 @@ lister is paid the route's share. Listing is free and needs no bond.
 contract on a public chain. The software is free, open and forkable. Where the code still has a company or an admin in
 the loop, the concept pages say so.
 
-**You want it to keep working.** The caller checks each answer, a use that fails the check is free within the payer's
-free-failure cap, a copy that serves nothing drops off the ranking, and when no route serves, the node falls back to
+**You want it to keep working.** The caller checks each answer, a use that fails the check costs you
+nothing, a copy that serves nothing drops off the ranking, and when no route serves, the node falls back to
 the browser and learns the route again. The network degrades to slow, never to broken.
 
 ## What it is not

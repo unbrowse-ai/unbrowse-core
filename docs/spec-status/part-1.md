@@ -1,6 +1,6 @@
 # Spec status, part 1
 
-This is a rule-by-rule status of [the protocol specification](../../papers/protocol.md) against this repository's code, chapters 0 to 5. It was checked on 11 November 2026 against the working tree on top of commit `fdded0f2b`, which does not yet include uncommitted changes to the coin and settlement contracts (`CoinBounties.releaseByUse` buying only at `CoinFetch.steadyPrice` and keeping the unfilled share in `shareLeftOf`, and `LeanSettlement.NOTE_GAS = 1_400_000`).
+This is a rule-by-rule status of [the protocol specification](../../papers/protocol.md) against this repository's code, chapters 0 to 5. It was checked on 11 November 2026 against the working tree on top of commit `fdded0f2b`, and updated on 12 November 2026 for `decide.failed-fetch-always-free`, which does not yet include uncommitted changes to the coin and settlement contracts (`CoinBounties.releaseByUse` buying only at `CoinFetch.steadyPrice` and keeping the unfilled share in `shareLeftOf`, and `LeanSettlement.NOTE_GAS = 1_400_000`).
 
 ## 0. Conventions
 
@@ -102,14 +102,14 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R3.1 | Resolve cache, then peer listings, then browser walk | built | `api/goal.rs` `do_goal`: own routes (`routes_for`), then `network_goal`, then the browser |
 | R3.2 | Four stages: scope, hybrid recall, rank.score, LLM tie-break | differs | `api/goal.rs` `network_goal` takes only listings whose words equal the goal's, others go to the agent. BM25 only in `rank.rs`, no embeddings, no fusion, no LLM tie-break |
 | R3.3 | Filter listings above task budget or per-fetch cap | partly | `api/goal.rs` `over_max` skips entries over the owner's per-fetch maximum. No per-task budget found |
-| R3.4 | 5% exploration picks for unverified entries, read-only, within free failures | partly | `api/goal.rs` `explores` (reads only, `fail_free`), `rank/coin.rs` `order`. Coin path draws an unranked entry uniformly, not by contributor reputation. No signed-in exclusion found |
+| R3.4 | 5% exploration picks for unverified entries, read-only, within free failures | partly | `api/goal.rs` `explores` (reads only; a failed line is always free), `rank/coin.rs` `order`. Coin path draws an unranked entry uniformly, not by contributor reputation. No signed-in exclusion found |
 | R3.6 | Skip entries of wallets past daily fee capacity | not built | no capacity or K_a code in app/src or contracts |
 | R3.7 | Index and DHT providers untrusted, candidates carry signature and root proof | built | `listing.rs` `judge` and `checked_found` verify signer and root, standings computed locally (`api/search.rs` `standings`) |
 | R3.36 | Show all live entries, unverified tag, dark unavailable, delisted excluded | built | `api/search.rs` `entries` and `reputation_json`, `rank/reputation.rs` `UNVERIFIED_USES = 30`, `sitepolicy::delisted` |
 | R3.37 | Agent may request a specific unverified entry by ID | built | `api/call.rs` `call_entry` takes an entry id, runs under `run_route` egress rules |
 | R3.9 | Content hash from signed listing, verify bytes before paying | built | `share.rs` `fetch` takes `content_id` from the signed listing, `recipe::admit` drops a mismatch and sets the provider aside |
 | R3.10 | Pay a voucher to fetch a body, browser fallback if all fail | built | `share.rs` `fetch` signs `network::sign_body_voucher` per ask, `api/goal.rs` falls back to the browser |
-| R3.11 | Server checks voucher, deposit, key and failure count before release | partly | `network.rs` `verify_body_voucher` checks key, cap, deposit less withdrawal, window. `share.rs` `release_within` reads `fail_free` but serves either way, no counter cross-check |
+| R3.11 | Server checks voucher, deposit, key and failure count before release | partly | `network.rs` `verify_body_voucher` checks key, cap, deposit less withdrawal, window. There is no failure count to read: a failed line is free (`decide.failed-fetch-always-free`). `accept_receipt` refuses a payer whose signed counts contradict the lines the server holds |
 | R3.12 | Cache a working body and reuse it with no further fees | built | `share.rs` `keep`, `api/call.rs` `run_route` (a cached fetched route pays nothing) |
 | R3.13 | EIP-712 voucher with cumulative, lines, passedLines, receiptRoot | built | `LeanSettlement.Voucher`, `VOUCHER_TYPEHASH`, `_verify` |
 | R3.14 | Leaf Line fields with kind detail and one line per fetch | differs | `LeanSettlement.Line` is index, entryId, amount, passed, holders, bounty. No kind, author, domainHash or unanswered field. `bounty` is read by nothing |
@@ -122,7 +122,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R3.22 | claim and claimBatch with proofs, payer backstop at half window | built | `LeanSettlement.claimBatch` (no single `claim`), `Listings.showAndClaim`, `chain/served.rs` `backstop_due`, `network.rs` refuses overdue payers |
 | R3.23 | Each line settles once, payouts never exceed obligations or deposit | built | `LeanSettlement._claim`: `spentLine`, `OverCumulative`, `OverCap`, `InsufficientDeposit` |
 | R3.24 | Settled claims are final | built | `LeanSettlement`: no function reverses a claim |
-| R3.25 | Claims bump payer and entry counters on chain | partly | `FailureCap.count` keeps per payer paid and failed lines per epoch. No distinct domains, first active epoch, or entry served and unanswered tallies |
+| R3.25 | Claims bump payer and entry counters on chain | partly | `CoinStakes.noteLine` notes every line per entry and payer, `Listings.creditPaid` sums paid use. No per-payer line counters (`FailureCap` is deleted), distinct domains, first active epoch, or entry served and unanswered tallies |
 | R3.28 | Payees claim within 2 epochs of signing | differs | `LeanSettlement.CLAIM_WINDOW = 1`: the contract refuses a voucher after epoch e+1 |
 | R3.29 | Prices and claims in USDC with no oracle | built | `LeanSettlement._claim` debits USDC, `poolBuy` guards by quotes not a feed |
 | R3.30 | Contributor sets its entry's price freely, floor one unit | differs | `LeanSettlement.setFee` sets one fee for all of a contributor's entries. `listing.rs` `price` uses the higher of that fee and the listed price |
@@ -133,11 +133,13 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 
 ## 4. Fee splits, website escrow and free-failure bounds
 
+The spec text in `papers/` still describes the free-failure cap here: its change is unbrowse-papers PR 111, not synced yet.
+
 | Rule | What it asks (under 15 words) | Status | Where |
 |---|---|---|---|
 | R4.1 | Passed line splits 65 route, 30 site, 0 server, 0 platform, 5 burn | built | `LeanSettlement._claim`, `ROUTE_PCT = 65`, `SITE_PCT = 30`, burn takes the rest |
 | R4.2 | Integer shares sum to p, burn takes remainder, at least one unit | built | `LeanSettlement._claim`: `o.burn += amount - site - route` |
-| R4.3 | Within-cap failed lines pay nobody | built | `LeanSettlement._claim` returns when `FailureCap.count` says free |
+| R4.3 | Within-cap failed lines pay nobody | built | `LeanSettlement._claim` returns for every failed line, whatever share of its payer's lines fail (`decide.failed-fetch-always-free`) |
 | R4.4 | Fee shares are immutable contract constants | built | `LeanSettlement` private constants, no setter |
 | execute.none | No execute toll and no execute line kind | differs | no execute line exists, but `Domains.setSitePolicy` still takes and stores an `executePrice` nothing reads |
 | skills.none | Every listing names a domain, no site-free split | built | `Listings._offer` reverts `NoSite` |
@@ -154,15 +156,15 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R4.18 | Website operators may list routes for their own domains | built | `Listings._offer` puts no limit on who lists a site |
 | R4.19 | Cross-site reputation counts only independently claimed domains | built | `rank/reputation.rs` `contributor_rate`, `escrow_claimed` |
 | R4.32 | robots.txt Unbrowse disallow opts out, rechecked every epoch | not built | `crates/learn/src/robots.rs` `allowed` exists but nothing outside its tests calls it |
-| R4.20 | Free failures while f within 25% of max(n, 20) over 30 epochs | built | `FailureCap.count`, `_over` (`FAIL_RATE_BPS = 2500`, `FAIL_MIN_LINES = 20`, `FAIL_WINDOW = 30`) |
-| decide.fail-value-five | Past the floor, free failed value within 5% of counted paid value | built | `FailureCap.count`, `FAIL_VALUE_BPS = 500`, `_apart` |
-| R4.21 | n from closed epochs, f as max of declared and settled | partly | `FailureCap` (`FAIL_OPEN = 2`, `Stream` max of signed and shown, `failFree`). Server refusal on counters that contradict local receipts not found |
-| R4.22 | Over-cap failed lines settle at full price | built | `FailureCap.count` returns true, `LeanSettlement._claim` pays the full split |
-| R4.24 | Exceeding the cap never bans a caller | built | `FailureCap.count` has no ban, `share.rs` `release_within` serves either way |
-| R4.25 | Paying more never lowers allowance, avoided fees bounded | built | `FailureCap._over` grows with paid lines and value |
+| R4.20 | Free failures while f within 25% of max(n, 20) over 30 epochs | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
+| decide.fail-value-five | Past the floor, free failed value within 5% of counted paid value | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
+| R4.21 | n from closed epochs, f as max of declared and settled | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
+| R4.22 | Over-cap failed lines settle at full price | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
+| R4.24 | Exceeding the cap never bans a caller | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
+| R4.25 | Paying more never lowers allowance, avoided fees bounded | removed | Removed by `decide.failed-fetch-always-free` (12 Nov 2026): every failed line is free and `FailureCap.sol` is deleted |
 | R4.26 | Estimate false-failure rate by Dawid-Skene EM | not built | no Dawid-Skene or false-fail estimate found (grep) |
 | R4.27 | Servers may decline payers above 10% false-failure rate | not built | no false-failure gate in `network.rs` `verify_body_voucher` |
-| R4.29 | On chain only the deterministic rho cap applies | built | `FailureCap` is the only failure rule on chain |
+| R4.29 | On chain only the deterministic rho cap applies | built | No failure rule on chain at all: the ρ cap went with `decide.failed-fetch-always-free` |
 | R4.33 | A passed line counts only if it paid at least the listed price | differs | `LeanSettlement._claim` compares with the contributor's on-chain fee at claim time, not the listing's price, and also refuses lines paid by the contributor's own party (`controllerOf`) |
 
 ## 5. Ranking, selection and diagnostic reports

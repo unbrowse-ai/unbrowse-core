@@ -556,21 +556,80 @@ contract LeanSettlementTest is LeanStack {
         assertEq(_paidOut(), usd(2 ether), "two passed lines paid; the two failed ones free");
     }
 
-    /// A failed line is never a check (`coin.check`) and emits no `Claimed`: it is noted as failed, so neither its
-    /// payer nor the server it names is checked on the entry, and a passed line's check is cleared by a later failure.
+    /// A failed line is never a check (`coin.check`) and emits no `Claimed`: it checks neither its payer nor the
+    /// server it names. It is noted as failed, so after a passed line it clears the payer's latest-passed flag; the
+    /// check the passed line made stands.
     function test_failedLine_isNotedAndChecksNothing() public {
         Signed memory x = _stream(agentPk, e0, 6, 1);
-        _claim(x, 0);
-        assertTrue(coinStakes.checked(ENTRY_A, payer), "the passed line checks its payer");
         vm.recordLogs();
         _claim(x, 5);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         for (uint256 i; i < logs.length; ++i) {
             assertTrue(logs[i].topics[0] != LeanSettlement.Claimed.selector, "a failed line emits no Claimed");
         }
+        assertFalse(coinStakes.checked(ENTRY_A, payer), "a failed line checks nobody");
+        assertFalse(coinStakes.checked(ENTRY_A, holder1), "nor the server it names");
+        _claim(x, 0);
+        assertTrue(coinStakes.checked(ENTRY_A, payer), "the passed line checks its payer");
         (bool passed,) = coinStakes.latestPassed(ENTRY_A, payer);
+        assertTrue(passed);
+        _claim(x, 4);
+        (passed,) = coinStakes.latestPassed(ENTRY_A, payer);
         assertFalse(passed, "the payer's latest paid call on the entry no longer passed");
+        assertTrue(coinStakes.checked(ENTRY_A, payer), "the check stands");
         assertEq(earned(contributor), usd(6.5 ether), "only the passed line paid the route");
+    }
+
+    /// A failed line far above the voucher's total, the key's cap and the deposit is claimed free: no money check
+    /// applies to it, and the passed line of the same voucher still pays afterwards.
+    function test_failedLine_isFreeWhateverItsAmount() public {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](2);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(1_000_000 ether), false, _holders(holder1, holder2), 0);
+        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(1 ether), true, _holders(holder1, holder2), 0);
+        bytes32[] memory leaves = _tree(ls);
+        // The total covers only the passed line.
+        LeanSettlement.Voucher memory v = _counted(e0, usd(1 ether), 2, 1, Merkle.root(leaves));
+        bytes memory sig = _sign(agentPk, v);
+        _claimLine(v, sig, ls[0], Merkle.proof(leaves, 0));
+        assertEq(s.claimedOf(payer, agent, e0), 0);
+        _claimLine(v, sig, ls[1], Merkle.proof(leaves, 1));
+        assertEq(s.claimedOf(payer, agent, e0), usd(1 ether));
+        (uint256 bal,,) = s.account(payer);
+        assertEq(bal, usd(999 ether));
+    }
+
+    /// One batch that mixes failed and passed lines, a failed one first on each entry: only the passed ones pay, and
+    /// each passed line is noted as its own, so both entries' flags and checks are set.
+    function test_failedLine_besidePassedLinesInOneBatch() public {
+        LeanSettlement.Line[] memory ls = new LeanSettlement.Line[](4);
+        ls[0] = LeanSettlement.Line(0, ENTRY_A, usd(10 ether), false, _holders(holder1, holder2), 0);
+        ls[1] = LeanSettlement.Line(1, ENTRY_A, usd(10 ether), true, _holders(holder1, holder2), 0);
+        ls[2] = LeanSettlement.Line(2, ENTRY_B, usd(10 ether), false, _holders(holder1, holder2), 0);
+        ls[3] = LeanSettlement.Line(3, ENTRY_B, usd(10 ether), true, _holders(holder1, holder2), 0);
+        bytes32[] memory leaves = _tree(ls);
+        LeanSettlement.Voucher memory v = _counted(e0, usd(20 ether), 4, 2, Merkle.root(leaves));
+        bytes memory sig = _sign(agentPk, v);
+        LeanSettlement.Voucher[] memory vs = new LeanSettlement.Voucher[](4);
+        bytes[] memory sigs = new bytes[](4);
+        bytes32[][] memory ps = new bytes32[][](4);
+        for (uint256 i; i < 4; ++i) {
+            (vs[i], sigs[i], ps[i]) = (v, sig, Merkle.proof(leaves, i));
+        }
+        vm.prank(submitter);
+        s.claimBatch(vs, sigs, ls, ps);
+        assertEq(s.claimedOf(payer, agent, e0), usd(20 ether), "the two passed lines");
+        (bool a,) = coinStakes.latestPassed(ENTRY_A, payer);
+        (bool b,) = coinStakes.latestPassed(ENTRY_B, payer);
+        assertTrue(a && b, "a passed line after a failed one in the batch sets the flag");
+        assertTrue(coinStakes.checked(ENTRY_A, payer) && coinStakes.checked(ENTRY_B, payer));
+    }
+
+    /// A claim of failed lines only still shows the key acting for its payer: the two join one controller.
+    function test_failedLine_aloneLinksTheKeyToItsPayer() public {
+        assertEq(s.controllerOf(agent), agent);
+        Signed memory x = _stream(agentPk, e0, 1, 0);
+        _claim(x, 0);
+        assertEq(s.controllerOf(agent), s.controllerOf(payer), "the key and its payer are one party");
     }
 
     /// A listing names the site its route calls: one naming no site is refused (`skills.none`), so no entry is ever

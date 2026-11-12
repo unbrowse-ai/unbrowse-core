@@ -167,7 +167,7 @@ other. Lewis accepted F18 as competition on 10 November (graph `decide.capital-c
 | The lister's first buy is on by default | "why is first buy off by default it sohuld be on." | `decide.dev-buy-default-on`: the node lists with a first buy of 1% of the wallet's UNB. It is a client default the lister can turn off. `coins_dev_buy` (`DEV_BUY_DEFAULT`) models it; `coins_current` is a listing with it turned off. Both run `all_invariants` and the 21 `n_` scenarios |
 | The old testnet is dropped | "old testnet drop yes." | nothing in the model: a deployment choice |
 | Nothing vests | "1 no." | `decide.no-claims-vest`: claims are paid whole, as the model already pays them |
-| The free-failure value cap is 5% | "2. decide" | `decide.fail-value-five`: a note, not code. The model has no per-payer failure count ([Gaps](#gaps)) |
+| The free-failure value cap is 5% | "2. decide" | `decide.fail-value-five`, replaced on 12 November by `decide.failed-fetch-always-free`: a failed fetch is free whatever the payer's failure rate. The model already treats every failed line as free |
 | Graduation is removed | "okay drop it then if comparison holds" | `GRADUATION` is off in every module but `coins_graduation` ([below](#graduation-removed-11-november)) |
 
 ## Graduation removed (11 November)
@@ -197,7 +197,7 @@ number below comes from a `*_report` val, on this model, with the command next t
 can prove is a lister's equivocation, and it already pays nothing. Every way of slashing for what users actually suffer
 (a broken route, a lister leaving first) either can't touch the act or lets a rival slash an honest route for free. The
 model does find two griefing holes in A: a lock on another wallet's exit and an unbounded false failure. A targeted rule
-closes each, not a bond.
+closes the first; the owner accepted the second on 12 November (`decide.failed-fetch-always-free`). A bond closes neither.
 
 ### What the chain can prove
 
@@ -210,7 +210,7 @@ From the papers' protocol spec (`rewrite-from-graph-2026-11-10/protocol/spec/`) 
 | A route returns wrong data, or the site changed | **no**: pass or fail is the payer client's own check, signed into the line as `passed` | R3.17, R3.14 |
 | A signed-in route is wrong | **no**: only a structural hash of the response, and nobody else can re-run it | R3.17, `open.signed-in-route` |
 | A node goes dark | **no**: "Silence cannot be proved, so going dark forfeits nothing" | R7.13 |
-| A payer marks a good fetch failed and keeps the body | **no**: only bounded, by the free-failure cap `f_j ≤ ρ·max(n_j, N)` | R4.20, R4.21, R4.25, `open.fail-keep-body` |
+| A payer marks a good fetch failed and keeps the body | **no**, and nothing bounds it: a failed fetch is free whatever share fail. The owner accepted this on 12 November | `decide.failed-fetch-always-free`, `attack.fail-keep-body` |
 | Who listed a body first | yes, by posted roots (`correctCredit`): a credit question, not a fault | R2.17, R2.18 |
 
 So a bond or a stake slash can be triggered either by a proof of equivocation, which is narrow and checkable, or by
@@ -254,7 +254,7 @@ attacker's net is in USDC units.
 | Wash calls | no rank beyond the coins bought; bounty steering capped at 5% (F16) | same | same | `n_a_wash_gets_back_only_its_part_of_the_supply` |
 
 A bond can't reach what it would have to stop. An equivocator earns nothing from the calls after it equivocates (R7.19
-and R4.20 make them free), so the bond takes money from an act that doesn't pay. The act that does hurt users, selling
+and `decide.failed-fetch-always-free` make them free), so the bond takes money from an act that doesn't pay. The act that does hurt users, selling
 ahead of a break (F8), isn't provable: the lister needs no equivocation, just to leave. A stake slash makes F8 worse.
 The lister leaves first and loses nothing, the users who stay lose half their coins, and a lister that proves its own
 fault through a second wallet is paid for it.
@@ -318,7 +318,7 @@ left out; `--out-itf=<file>` writes a full trace):
 | Griefing | Cost | Damage | Closed by |
 |---|---|---|---|
 | **A grant lengthens another wallet's exit** (`no_exit_is_lengthened_by_anothers_act` fails on A; `lock_report`, `g_a_dust_bounty_lengthens_a_listers_exit`). L stakes with an hour's exit. A1 posts a bounty of 2 UNB units for r1, pays one line on b1 and confirms it. Half the bounty's 265 coins are staked for L with a day's delay, and an unstake waits for the longest delay in the position | 2 UNB units and one line of 100 USDC units, which buys A1 coins worth 62 back | L's whole stake waits a day instead of an hour (24×), repeatable with each grant. An honest bounty does the same by accident | **contract**: each lot unlocks after its own delay, and coins staked for a wallet by anyone else (a bounty) go into their own lot that never lengthens the holder's existing exit |
-| **Free failure, body kept** (`falseFail`) | 0 per line inside the cap | the route's 65% and the site's 30% of each line it didn't pay. Nobody's holdings fall | **contract**: the free-failure cap R4.20 (`failFree`; its value cap is 5%, `decide.fail-value-five`) must be built. The model doesn't count it, so the bound is the spec's, not a model result |
+| **Free failure, body kept** (`falseFail`) | 0 per line, however many | the route's 65% and the site's 30% of each line it didn't pay. Nobody's holdings fall | **accepted** (`decide.failed-fetch-always-free`, 12 November): nothing on chain bounds it. A server isn't paid for a failed fetch and may stop serving that payer by its own choice. The model and the contract agree |
 | **A pump that blocks a release by use** (`settle_pump_report`, `g_a_pump_that_blocks_a_release_costs_more_than_it_denies`). A1 buys 8,000 of b1 just before the bounty settles, so the limit order doesn't fill, then sells | 161 UNB units in fees and price impact | L's grant of 5 UNB units is delayed, not lost: the bounty keeps the 14 UNB share for b1, the poster gets 2,986 back, and a later settle fills the share once A1 has sold (`kept_share_report`, `k_a_kept_share_is_filled_once_the_price_is_back`) | nothing needed: the cost is about 32 times the grant it delays |
 | A server serving wrong bytes, if the client counted it as the route failing | 0 | the user's stake would stop counting, lowering the rank | **client**: a body that fails the hash check is a failed try of that provider (R7.19), never a failed call of the route; it must not touch `latestPassed`. Not a separate move in the model |
 | Junk crowding the exploration share | a listing is free | a fix's share of the 5% exploration share falls as junk entries are added; nobody pays for junk | **client**: explore uniformly at random among unranked entries (the model takes the first in set order) |
@@ -340,7 +340,8 @@ this model is pending.
 5. **Each stake lot unlocks after its own exit delay.** Coins staked for a wallet by another (a bounty's grant) go into
    their own lot and never lengthen the delay of what the holder already staked. Merge lots with the same delay and
    earning epoch.
-6. **Build the free-failure cap** (R4.20, `failFree`, with a value cap of 5%): it is the only bound on fail-and-keep-the-body.
+6. **Charge no failed line and keep no count of failures** (`decide.failed-fetch-always-free`). Fail-and-keep-the-body
+   is then unbounded on chain, a cost the owner accepted.
 7. **If `open.coin-fraud` keeps a proof of equivocation**, its only effect may be ending the listing (rank 0), checked
    as two signatures by the lister's key on the same route and version, with no payout and no slash. In the model it
    takes rank to 0 at once instead of as users' calls fail, and it changes no other result. It is optional.
@@ -350,7 +351,6 @@ this model is pending.
 - **Simulation, not proof.** Bounded random runs and fixed scenarios: a "holds" is "no sampled run broke it".
 - **Coarse integers.** A bond of 100 is a third of a small lister's UNB, and one fetch is about a fifth of a launch. The
   directions stand; the sizes are the model's.
-- **The free-failure cap isn't counted**, so `falseFail` is unbounded in the model and bounded in the spec.
 - **No dispute window, no bond withdrawal, no delisting.** B′ slashes at once. Locking a rival's bond by dispute and an
   insider withdrawing its bond ahead of a break are argued, not run.
 - **Servers aren't told apart by bytes.** A seeder serving wrong bytes isn't a move. It rests on R7.19 and the client
@@ -378,8 +378,9 @@ The model follows, in order:
    `fraud.none`, `route.replace`, `assume.pay-once`, the `attack.coin-*` nodes and the `open.*` questions. From the
    second round it cites `decide.one-part-to-stake` (the 65/30/5 split) and graph PR 6's `rank.score` (the market cap
    on the fixed supply, as papers' `pump.qnt` has it). From 11 November it cites `decide.dev-buy-default-on`. This
-   README also cites `decide.no-claims-vest` and `decide.fail-value-five`, which are notes, not code.
-2. **Lewis's decisions** of 9, 10 and 11 November 2026, where the graph has no node for them yet.
+   README also cites `decide.no-claims-vest` and `decide.fail-value-five`, which are notes, not code, and
+   `decide.failed-fetch-always-free` (12 November), which replaced the second.
+2. **Lewis's decisions** of 9, 10, 11 and 12 November 2026, where the graph has no node for them yet.
 3. **The fork**, `unbrowse-route-coins` at `81447c3` (branch `docs/route-coins-design-2026-11-05`):
    `protocol/spec/06-route-coins.md` (R6.1 to R6.11), `08-ranking.md` (R8.1 to R8.4), the `[route_coin]` and `[rank]`
    sections of `protocol/params.toml`, and §101 and §103 of `notes/unb-spec.md`. §102 item 1 (no graduation) is now
@@ -479,8 +480,8 @@ failed; launching ahead of a bounty; and seeding without holding.
 **Abstracted away:**
 
 - Merkle roots, vouchers and signatures are taken as valid. A paid call is one claimed batch with no deposit or claim
-  window. Every failed line is free: there is no per-payer failure count, so the free-failure cap and its 5% value cap
-  (`decide.fail-value-five`) aren't modelled.
+  window. Every failed line is free, as in the design (`decide.failed-fetch-always-free`): there is no per-payer
+  failure count.
 - The time-weighted price comes from a snapshot after every trade.
 - One site is one route, so a bounty for a site matches the entries of one route.
 - The rest of the network is `NET` background wallets with a paid record of 100 each, which only the modules with
@@ -916,8 +917,6 @@ The model is replayed against the rebuilt contracts, step by step, in Foundry.
 - **Exit delays** are one of three; the stake age and the fixed unstake delay are only in `coins_before`.
 - **Reputation** is a sum of writer-weighted scores with no ERC-8004 tags, revocation or responses, and only the
   weighted modules read it.
-- **The free-failure cap is decided (a value cap of 5%, `decide.fail-value-five`) but not modelled.** The model has no
-  per-payer failure count, so every failed line is free in it.
 - **The lister's first buy is on by default in the node** (`decide.dev-buy-default-on`). It is a client default, so
   the model keeps it as a module (`coins_dev_buy`) rather than in `coins_current`.
 - **Left out:** deposits, vouchers, claim windows and Merkle proofs; bounty matching beyond one site per route; who

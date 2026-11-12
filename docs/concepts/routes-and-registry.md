@@ -50,8 +50,8 @@ not store routes.
 3. It runs the route under your own session, straight to the site. Nothing passes through the node that served the
    body.
 4. If the use passes, it pays the route's fee, keeps the body and reuses it with no new payment while that version
-   works (R3.12). The fee also buys the route's coin for you, staked. A failed use is free within the free-failure cap
-   (R4.20).
+   works (R3.12). The fee also buys the route's coin for you, staked. A failed use costs you
+   nothing.
 
 If no node can serve a route, the agent falls back to the browser and learns it again: the network degrades to slow,
 never to broken.
