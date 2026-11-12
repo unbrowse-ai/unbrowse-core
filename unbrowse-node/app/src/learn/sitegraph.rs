@@ -174,12 +174,47 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
     })
 }
 
+/// What the walk did to the page and what the page then sent, and who in the page's code sent each call: the two
+/// layers a trace does not hold, read from the walk's own log. An action is a nudge (a scroll, a press of a control
+/// that asks for more) with the calls first sent within two seconds of it; a sender is the innermost frame of the
+/// stack the browser reported with the request. A log from before either was recorded yields nothing.
+pub(super) fn actions_and_senders(log: &str) -> (Vec<Value>, std::collections::BTreeMap<String, String>) {
+    let lines: Vec<Value> = log.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let at = |v: &Value| v.get("t").and_then(|t| t.as_f64()).unwrap_or_default();
+    let is = |v: &Value, kind: &str| v.get("type").and_then(|t| t.as_str()) == Some(kind);
+    let place = |v: &Value| -> Option<String> {
+        let u = url::Url::parse(v.get("url")?.as_str()?).ok()?;
+        Some(format!("{} {}{}", v.get("method").and_then(|m| m.as_str()).unwrap_or("GET"), u.host_str()?, u.path()))
+    };
+    let calls: Vec<&Value> = lines.iter().filter(|v| is(v, "request") && matches!(v.get("resourceType").and_then(|t| t.as_str()), Some("XHR" | "Fetch"))).collect();
+    let mut seen_before: std::collections::BTreeSet<String> = Default::default();
+    let mut actions = Vec::new();
+    let nudges: Vec<&Value> = lines.iter().filter(|v| is(v, "nudge")).collect();
+    for (n, nudge) in nudges.iter().enumerate() {
+        let (from, to) = (at(nudge), nudges.get(n + 1).map(|next| at(next)).unwrap_or(f64::MAX).min(at(nudge) + 2.0));
+        seen_before.extend(calls.iter().filter(|c| at(c) < from).filter_map(|c| place(c)));
+        let mut then: Vec<String> = calls.iter().filter(|c| at(c) >= from && at(c) < to).filter_map(|c| place(c)).filter(|p| !seen_before.contains(p)).collect();
+        then.sort();
+        then.dedup();
+        actions.push(json!({ "did": nudge.get("did").and_then(|d| d.as_str()).unwrap_or_default(), "calls_first_sent_after": then }));
+    }
+    let mut senders = std::collections::BTreeMap::new();
+    for call in &calls {
+        let Some(frame) = call.get("sentBy").and_then(|s| s.as_array()).and_then(|s| s.first()) else { continue };
+        let script = frame.get("url").and_then(|u| u.as_str()).unwrap_or_default().rsplit('/').next().unwrap_or_default().to_string();
+        if let Some(place) = place(call) {
+            senders.entry(place).or_insert(format!("{} in {script}", frame.get("function").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).unwrap_or("(anonymous)")));
+        }
+    }
+    (actions, senders)
+}
+
 /// Writes each site's graph beside its walks: `UNBROWSE_CORPUS=<folder> UNBROWSE_GRAPH_SITES=a.com,b.com`.
 #[test]
 fn the_graph_of_a_site_walked_twice() {
     let (Some(corpus), Ok(sites)) = (std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from), std::env::var("UNBROWSE_GRAPH_SITES")) else { return };
     store::scratch_home("sitegraph");
-    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace, String)>> = Default::default();
     let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
     dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
     for dir in dirs {
@@ -190,11 +225,21 @@ fn the_graph_of_a_site_walked_twice() {
         }
         let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
         let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
-        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace, std::fs::read_to_string(&capture).unwrap_or_default()));
     }
     for (site, walks) in &by_site {
-        let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
-        let graph = of_two_walks(goal, (url, first), (other_url, second));
+        let [(url, goal, first, log), (other_url, _, second, other_log)] = &walks[..] else { continue };
+        let mut graph = of_two_walks(goal, (url, first), (other_url, second));
+        // The layers a trace does not hold, laid on each walk: what the walk did, and who sent each call.
+        for (n, log) in [log, other_log].into_iter().enumerate() {
+            let (actions, senders) = actions_and_senders(log);
+            graph["walks"][n]["the_walk_did"] = json!(actions);
+            for call in graph["walks"][n]["calls"].as_array_mut().into_iter().flatten() {
+                if let Some(sender) = call["call"].as_str().and_then(|place| senders.get(place)) {
+                    call["sent_by"] = json!(sender);
+                }
+            }
+        }
         let out = corpus.join(format!("{site}.graph.json"));
         std::fs::write(&out, serde_json::to_string_pretty(&graph).expect("a graph is JSON")).expect("the corpus takes its graphs");
         println!("{site}: {} bytes, {} differing parts, {} with a source on both walks", std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0), graph["differs_between_the_walks_in_the_drafted_call"].as_array().map_or(0, Vec::len), graph["differs_between_the_walks_in_the_drafted_call"].as_array().map_or(0, |a| a.iter().filter(|p| !p["comes_from"].is_null()).count()));
@@ -204,6 +249,25 @@ fn the_graph_of_a_site_walked_twice() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call first sent after the walk pressed a control is laid beside that press, with who in the page's code
+    /// sent it; a call the page had already made is not, and a scroll that brought nothing says so.
+    #[test]
+    fn what_the_walk_did_is_laid_beside_what_the_page_then_sent() {
+        let log = [
+            r#"{"type":"request","t":1.0,"method":"GET","url":"https://shop.example/api/first?q=lamp","resourceType":"Fetch","sentBy":[{"url":"https://cdn.example/js/app.js","function":"load"}]}"#,
+            r#"{"type":"nudge","t":2.0,"did":"pressed: Show more results"}"#,
+            r#"{"type":"request","t":2.4,"method":"POST","url":"https://shop.example/api/search","resourceType":"Fetch","sentBy":[{"url":"https://cdn.example/js/list.js","function":"more"}]}"#,
+            r#"{"type":"request","t":2.5,"method":"GET","url":"https://shop.example/api/first?q=lamp","resourceType":"Fetch"}"#,
+            r#"{"type":"nudge","t":5.0,"did":"scrolled"}"#,
+        ]
+        .join("\n");
+        let (actions, senders) = actions_and_senders(&log);
+        assert_eq!(actions[0]["did"], "pressed: Show more results");
+        assert_eq!(actions[0]["calls_first_sent_after"], json!(["POST shop.example/api/search"]));
+        assert_eq!(actions[1]["calls_first_sent_after"], json!([]));
+        assert_eq!(senders.get("POST shop.example/api/search").map(String::as_str), Some("more in list.js"));
+    }
 
     /// A number is the same value at another precision; a word is itself.
     #[test]
