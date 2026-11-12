@@ -740,8 +740,17 @@ fn realize(
     // answer may say it already.
     for h in &step.held {
         let Some(now) = inputs.get(&h.input).map(|v| h.written.write(v)) else { continue };
-        if let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc).filter(|(_, v)| !v.contains(&now)) {
-            *v = crate::graph::swapped(v, &h.sits, &now);
+        let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc) else { continue };
+        match h.inside {
+            // The value is a text encoded again: the caller's word goes into the text, and the text is encoded back the
+            // same way (`learn.derivation`).
+            Some(wrap) => {
+                if let Some(text) = wrap.open(v).filter(|text| !text.contains(&now)) {
+                    *v = wrap.close(&crate::graph::swapped(&text, &h.sits, &now));
+                }
+            }
+            None if !v.contains(&now) => *v = crate::graph::swapped(v, &h.sits, &now),
+            None => {}
         }
     }
     Ok(out)
@@ -1506,7 +1515,7 @@ mod rekey_tests {
     #[test]
     fn a_callers_value_replaces_the_walks_inside_a_longer_value() {
         use crate::graph::{Held, Written};
-        let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written };
+        let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written, inside: None };
         let constant = |loc: Loc, value: &str| crate::graph::Field { loc, class: Class::Constant { value: value.into(), origin: None } };
         let step = Step {
             exchange: 0,
@@ -1566,5 +1575,61 @@ mod rekey_tests {
         let e = ReplayError::Failed { step: 1, url: "https://shop.example/x".into(), status: 404, body: "<!doctype html><html><head><title>Gone</title><script>var a=1</script></head><body><h1>Nothing here</h1></body></html>".into() };
         let said = e.to_string();
         assert!(said.contains("Gone") && said.contains("Nothing here") && !said.contains('<'), "{said}");
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    use base64::Engine;
+    use std::cell::RefCell;
+
+    struct Seen(RefCell<Vec<Request>>);
+
+    impl Fetch for Seen {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.0.borrow_mut().push(req.clone());
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some(r#"{"results":[]}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    /// A page packed its search into JSON and sent that encoded. A call packs its own word the same way: into the
+    /// text the value decodes to, encoded back as the page encoded it, with everything else in it as it was
+    /// (`learn.derivation`).
+    #[test]
+    fn a_call_packs_its_word_the_way_the_page_packed_the_walks() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let walked = b64.encode(r#"{"query":"kettle","first":3}"#);
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+                "url": "https://shop.example/api/search?v={v}",
+                "fields": [{ "loc": { "in": "query", "key": "v" }, "class": "constant", "value": walked }],
+                "held": [{ "loc": { "in": "query", "key": "v" }, "input": "q", "sits": "kettle", "written": "json", "inside": "base64" }]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut seen = Seen(RefCell::new(vec![]));
+        replay(&graph, &HashMap::from([("q".to_string(), "tea \"pot\"".to_string())]), &mut seen).unwrap();
+        let sent = seen.0.borrow()[0].url.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).expect("the packed value");
+        let text = String::from_utf8(b64.decode(&sent).expect("it is encoded as the page encoded it")).unwrap();
+        let packed: Value = serde_json::from_str(&text).expect("what it holds is still JSON");
+        assert_eq!(packed, serde_json::json!({ "query": "tea \"pot\"", "first": 3 }), "the caller's word, written as JSON writes it, and the rest as it was");
+        // With no word given, the walk's own value goes as it was.
+        let mut again = Seen(RefCell::new(vec![]));
+        replay(&graph, &HashMap::new(), &mut again).unwrap();
+        assert!(again.0.borrow()[0].url.as_str().contains(&walked.replace('=', "%3D")) || again.0.borrow()[0].url.query_pairs().any(|(_, v)| v == walked));
     }
 }

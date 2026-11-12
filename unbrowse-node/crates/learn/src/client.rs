@@ -1228,7 +1228,7 @@ mod tests {
         // A search posted before a read that names nothing of it: alone, the read answers the session's last search.
         let city = serde_json::json!([{ "loc": { "in": "json", "key": "/to" }, "class": "constant", "value": "KUL" }]);
         let mut search = write_chain("POST", "POST", false, city);
-        search.steps[0].held.push(crate::graph::Held { loc: Loc::Json("/to".into()), input: "acity".into(), sits: "KUL".into(), written: crate::graph::Written::Upper });
+        search.steps[0].held.push(crate::graph::Held { loc: Loc::Json("/to".into()), input: "acity".into(), sits: "KUL".into(), written: crate::graph::Written::Upper, inside: None });
         assert!(!target_may_run_alone(&search, false), "a search the session keeps is sent, not stood in for");
     }
 
