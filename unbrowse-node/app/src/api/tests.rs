@@ -1224,7 +1224,7 @@ fn an_agents_learn_never_retires_a_listed_or_the_owners_own_route() {
 }
 
 /// A learn lands on the record already under its call, so the route its second look would drop for another call may
-/// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::give_way`)
+/// be one listed on the chain, the owner's own, or one an agent judged: the learner's drop (`store::drop_learned`)
 /// leaves each of those where it is, and takes only a route nothing stands on.
 #[test]
 fn a_learners_second_look_never_drops_a_route_that_stands() {
@@ -1241,12 +1241,12 @@ fn a_learners_second_look_never_drops_a_route_that_stands() {
         store::save_route(r).unwrap();
     }
     for id in ["listed-way", "mine-way", "judged-way"] {
-        assert_eq!(store::give_way(id), Ok(false), "{id} stands");
+        assert_eq!(store::drop_learned(id), Ok(false), "{id} stands");
         assert!(store::load_route(id).is_some(), "{id} is still kept");
     }
-    assert_eq!(store::give_way("plain-way"), Ok(true));
+    assert_eq!(store::drop_learned("plain-way"), Ok(true));
     assert!(store::load_route("plain-way").is_none());
-    assert_eq!(store::give_way("never-kept"), Ok(false));
+    assert_eq!(store::drop_learned("never-kept"), Ok(false));
     let _ = std::fs::remove_dir_all(&home);
 }
 
