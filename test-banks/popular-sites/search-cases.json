@@ -718,7 +718,7 @@
   {
    "site": "google.com",
    "goal": "search Google Maps places",
-   "url": "https://www.google.com/search?tbm=map&q={q}",
+   "url": "https://www.google.com/maps/search/{q}",
    "values": [
     "ramen tokyo",
     "bookstore taipei",
