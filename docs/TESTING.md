@@ -152,8 +152,8 @@ Two of them print what they measure:
 
 - `claim_gas_is_a_call_plus_its_lines` claims 1 to 40 lines on one entry with a coin, then 10 lines on ten entries,
   and prints each receipt's gas beside the claim model (`chain::CLAIM_GAS`). It fails if a claim takes more than the
-  model, or the model drifts far above it. On 11 November 2026, on the route-coin contracts, each claim buying the
-  coin for its payer: 491,587 gas for one line (model 500,000), 3,213,837 for 40 (model 3,230,000), and 3,583,964 for
+  model, or the model drifts far above it. On 12 November 2026, on the route-coin contracts, each claim buying the
+  coin for its payer: 474,056 gas for one line (model 500,000), 2,889,087 for 40 (model 3,230,000), and 3,505,067 for
   10 lines on ten entries (model 3,605,000). It prints every shape before judging any.
 - `signing_in_takes_a_local_node_onto_the_network` runs a node that is local (it joins nothing and grants nothing on
   the chain), signs its owner in with a wallet of the test's own, and checks it may then join and that its first agent

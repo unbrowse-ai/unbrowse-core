@@ -111,11 +111,11 @@ Holding another node's route (`hold_routes`) writes nothing to the chain.
 | Send USDC on | `USDC.transfer` from the node's address to one the owner names (`chain::send_usdc`) | not yet measured | | what was paid to the node with no linked wallet, or any of its USDC | Owner (`wallet_send`), on the owner's yes |
 | Authorise an agent key | `authorizeAgent(key, cap, expiry)` | 70,072 new; up to 125,891 re-authorising | 0.0018 | | Node, by itself, from when it goes on the network: every live key, and its own first key renewed before it runs out (`agents::keep_granted`); a key made by hand after sign-in at once (`agent_create`) |
 | Revoke an agent key | `revokeAgent` | 31,466 | 0.0008 | | Owner (`agent_revoke`) |
-| Claim one line | `claimBatch` of one | 491,587 used; sent with a limit of at least 2,384,661 | 0.012 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
-| Claim 10 lines on one entry | `claimBatch` | 1,105,522 (110,552 a line) | 0.028 (0.0028 a line) | the fees | the same |
-| Claim 20 lines on one entry | `claimBatch` | 1,810,428 (90,521 a line) | 0.045 (0.0023 a line) | the fees | the same |
-| Claim 40 lines on one entry | `claimBatch` | 3,213,837 (80,346 a line) | 0.080 (0.0020 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) |
-| Claim 10 lines on 10 entries | `claimBatch` | 3,583,964 | 0.090 | the fees | the same |
+| Claim one line | `claimBatch` of one | 474,056 used; sent with a limit of at least 2,329,070 | 0.012 | the fee, from the deposit | Node, when the claim is due (below); the owner's "Claim now" (`claim_now`) at once |
+| Claim 10 lines on one entry | `claimBatch` | 1,012,185 (101,219 a line) | 0.025 (0.0025 a line) | the fees | the same |
+| Claim 20 lines on one entry | `claimBatch` | 1,631,909 (81,595 a line) | 0.041 (0.0020 a line) | the fees | the same |
+| Claim 40 lines on one entry | `claimBatch` | 2,889,087 (72,227 a line) | 0.072 (0.0018 a line) | the fees | the same; at most 40 a batch (`CLAIM_BATCH`) |
+| Claim 10 lines on 10 entries | `claimBatch` | 3,505,067 | 0.088 | the fees | the same |
 | Claim lines this node served | `claimBatch` | as above | | | Node, once the line's window is half over and its payer hasn't claimed it (`chain::claim_owed`) |
 | Claim lines a payer handed this node as its watchtower | `claimBatch` | as above | | | Node, in the last quarter of the line's window, if it is still unclaimed and the lines pay at least the gas (`watchtower::claim_watched`) |
 | Run the burn batch | `burnBatch` | 327,547 (forge, through the stand-in pool; not yet measured on Arc) | 0.0082 | repaid from the burn buffer: 450,000 gas at the base fee, plus 10% | Anyone, once an epoch; the node, from its claim loop (`chain::burn_batch`) |
@@ -128,7 +128,7 @@ for each entry and payer among its lines it pays the coin's earlier stakers in U
 pool, buys the entry's coin on its curve and stakes the coins for the payer (§3). That is done once for an entry and
 payer however many of their lines the claim carries, so a line in a batch on one entry costs a fifth of a claim of one.
 Settlement gives each of those calls all of its gas or reverts the claim, so a claim is sent with a gas limit well
-above what it uses (2,384,661 at least for one line that used 491,587); gas a claim doesn't use isn't paid for, but
+above what it uses (2,329,070 at least for one line that used 474,056); gas a claim doesn't use isn't paid for, but
 the wallet has to cover the limit. **Whoever sends a claim pays its gas**: a line's payee first, the payer for what the
 payee left (below).
 
@@ -392,8 +392,8 @@ wallet that never does prices by its listings.
 
 | | Claims | Gas | ≈ USDC | Share of what they pay |
 |---|---|---:|---:|---:|
-| Each line claimed by itself | 20 claims of one line | 9,831,740 | 0.246 | 123% |
-| One claim after the day ends, the lines on one entry | 1 claim of 20 lines | 1,810,428 | 0.045 | 23% |
+| Each line claimed by itself | 20 claims of one line | 9,481,120 | 0.237 | 119% |
+| One claim after the day ends, the lines on one entry | 1 claim of 20 lines | 1,631,909 | 0.041 | 20% |
 | One claim, the lines on 20 different entries | 1 claim of 20 lines | about 7,055,000 | 0.176 | 88% |
 
 The first two rows are measured; the third is the claim model's. A claim's cost is mostly its coin buys, one for each
@@ -765,8 +765,8 @@ Found while measuring.
   --ignored --nocapture` in `unbrowse-node`. It starts a devnet of its own and has the node claim 1, 2, 5, 10, 20 and
   40 lines on one entry with a coin, each claim buying the coin for the payer, then 10 lines on ten entries, and
   prints each receipt's `gasUsed` beside the claim model (`chain::CLAIM_GAS`). It fails if any claim takes more than
-  the model or the model drifts far above it. Run on 11 November 2026 on the route-coin contracts: 491,587, 557,953,
-  769,072, 1,105,522, 1,810,428, 3,213,837 and 3,583,964 gas. The devnet swaps through the stand-in pool; through the
+  the model or the model drifts far above it. Run on 12 November 2026 on the route-coin contracts: 474,056, 528,093,
+  715,471, 1,012,185, 1,631,909, 2,889,087 and 3,505,067 gas. The devnet swaps through the stand-in pool; through the
   adapter over UNB's own pool a swap takes about 74,000 gas more.
 - **Route-coin calls:** `forge test --match-path 'test/coins/*' --gas-report` in `unbrowse-settlement`. The launch and
   the curve buy in §2 are its medians. No other coin call has been measured, on a chain or off.
