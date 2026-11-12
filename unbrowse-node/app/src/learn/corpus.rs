@@ -165,6 +165,92 @@ fn what_a_second_walk_says_of_each_sites_calls() {
     }
 }
 
+/// What a call must change to ask for another value, measured: the parts of the picked request that differ between a
+/// site's two walks, beside what the learner made of each from the first walk alone. Prints; it judges nothing.
+#[test]
+fn what_the_picked_call_changes_between_two_values() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-params");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+    }
+    // A request's parts, each with where it sits: query, path piece, body leaf.
+    let parts = |e: &Exchange| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = e.url.query_pairs().map(|(k, v)| (format!("query {k}"), v.into_owned())).collect();
+        out.extend(e.url.path_segments().into_iter().flatten().enumerate().map(|(n, p)| (format!("path {n}"), percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned())));
+        if let Some(body) = e.request_body.as_deref() {
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(v) => out.extend(unbrowse_learn::slots::json_leaves(&v).into_iter().map(|(k, v)| (format!("body {k}"), v))),
+                Err(_) => out.extend(url::form_urlencoded::parse(body.as_bytes()).map(|(k, v)| (format!("form {k}"), v.into_owned()))),
+            }
+        }
+        out
+    };
+    let fold = |v: &str| v.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    for (site, walks) in &by_site {
+        let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
+        let (a, b) = experiment::asked_apart(url, other_url);
+        // No record of where either kept walk's browser was is handed on: the routes read here are guarded, and only
+        // compared.
+        let (one, two) = (read(url, goal, first.clone(), &[], None), read(other_url, goal, second.clone(), &[], None));
+        if one.none.is_some() || two.none.is_some() {
+            println!("{site}: NOPICK");
+            continue;
+        }
+        let strike = |call: &str, asked: &[String]| asked.iter().fold(percent_encoding::percent_decode_str(call).decode_utf8_lossy().to_lowercase(), |c, v| c.replace(&v.to_lowercase(), "\u{a7}"));
+        if strike(&one.call, &a) != strike(&two.call, &b) {
+            println!("{site}: OTHERCALL {} || {}", one.call, two.call);
+            continue;
+        }
+        let find = |t: &Trace, l: &Learned| t.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == l.call);
+        let (Some(i), Some(j)) = (find(first, &one), find(second, &two)) else { continue };
+        let mut trace = first.clone();
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[], None) else { continue };
+        let fields: Vec<serde_json::Value> = route.graph.steps.last().and_then(|s| serde_json::to_value(s).ok()).and_then(|s| s.get("fields").and_then(|f| f.as_array()).cloned()).unwrap_or_default();
+        let (pa, pb) = (parts(&first.exchanges[i]), parts(&second.exchanges[j]));
+        let mut lines = Vec::new();
+        for (k, va) in &pa {
+            let Some((_, vb)) = pb.iter().find(|(key, _)| key == k) else { continue };
+            if va == vb || va.is_empty() {
+                continue;
+            }
+            // How the part relates to what the page was asked: the value itself, the value written another way, the
+            // value inside something longer, or nothing of it.
+            let relation = if a.iter().any(|v| v == va) {
+                "the value"
+            } else if a.iter().any(|v| fold(v) == fold(va)) {
+                "the value, written otherwise"
+            } else if a.iter().any(|v| fold(v).len() >= 2 && fold(va).contains(&fold(v))) {
+                "holds the value"
+            } else {
+                "unrelated"
+            };
+            // What the learner made of it: the class of each field of the kept step that carries the walked value.
+            let escaped = serde_json::to_string(va).unwrap_or_default();
+            let needle = escaped.trim_matches('"');
+            let mut classes: Vec<String> = fields.iter().filter(|f| f.to_string().contains(needle)).map(|f| f.get("class").and_then(|c| c.as_str()).unwrap_or("?").to_string()).collect();
+            // The caller's word written again inside a longer value (`Step::held`) varies too, whatever the field's class.
+            if route.graph.steps.last().is_some_and(|st| st.held.iter().any(|h| va.contains(&h.sits) && format!("{}", h.loc).split(' ').next_back().is_some_and(|key| k.ends_with(key)))) {
+                classes.push("held".into());
+            }
+            classes.sort();
+            classes.dedup();
+            lines.push(format!("    {} | {relation} | {} | {:.40} -> {:.40}", k, if classes.is_empty() { "no field".to_string() } else { classes.join("+") }, va, vb));
+        }
+        println!("{site}: SAME {} asked {a:?}->{b:?} inputs {:?} differing {}", one.call, route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), lines.len());
+        lines.iter().take(14).for_each(|l| println!("{l}"));
+    }
+}
+
 /// The reader itself, on a walk small enough to read by eye: the site's search call is kept over the page that
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]
