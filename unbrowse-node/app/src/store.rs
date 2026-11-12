@@ -436,6 +436,10 @@ pub struct Heard {
     /// ask for another value is never answered by it (`goal::unreached`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deaf: Vec<String>,
+    /// Another word the route was called with, taken from the page it was learned on, whose answer said that word
+    /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_back: Option<String>,
 }
 
 impl Heard {
@@ -709,6 +713,11 @@ impl Route {
     /// address and the page keep nothing. The route's own path is its last step's, so shown.
     pub fn shown_to_an_agent(&self) -> Route {
         let mut r = self.usable_by_an_agent();
+        // The second word a route answered came from the page as the owner's session saw it (a link, a suggestion):
+        // an agent is told that there was one, never which.
+        if r.heard.said_back.is_some() {
+            r.heard.said_back = Some("{word}".into());
+        }
         if !r.session_gave {
             return r;
         }
