@@ -2206,6 +2206,11 @@ async fn walk_tab(
         out
     };
     let (local_storage, session_storage) = (pairs("local"), pairs("session"));
+    // What the page kept in the browser's storage by the end of the walk: a value a call sends may have been read
+    // from here, and the walk's log is where a reader of the walk looks for where a value came from.
+    if let Some(log) = log.as_mut() {
+        log.write(serde_json::json!({ "type": "storage", "t": now_secs(), "local": local_storage, "session": session_storage }));
+    }
     // What the page's own code saw when it fingerprinted the browser, for a signing bridge to put back in front of
     // it. A page that never looked leaves none.
     let fingerprint = client
