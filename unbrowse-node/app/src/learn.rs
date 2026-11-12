@@ -739,6 +739,18 @@ pub(crate) fn note_address(url: &str, words: &[String]) {
     ADDRESS_WORDS.locked().entry(site).or_default().extend(words.iter().map(|w| w.to_lowercase()));
 }
 
+/// Whether a value a call sends is `piece`, or is JSON holding `piece` as one of its own values (a query's
+/// `variables={"query":"climate","start":1}`): a field written inside a field is still a field, and a word that is
+/// the whole of one was put there, not found there by chance.
+fn holds_as_a_value(sent: &str, piece: &str) -> bool {
+    if sent.eq_ignore_ascii_case(piece) {
+        return true;
+    }
+    let within = sent.trim_start();
+    (within.starts_with('{') || within.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(sent).is_ok_and(|json| unbrowse_learn::slots::json_leaves(&json).iter().any(|(_, v)| v.eq_ignore_ascii_case(piece)))
+}
+
 fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let mut segs: Vec<String> = u
@@ -790,7 +802,7 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
         answering.iter().any(|e| {
             unbrowse_learn::slots::slots(e)
                 .iter()
-                .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && s.value.eq_ignore_ascii_case(piece))
+                .any(|s| !matches!(s.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Header(_)) && holds_as_a_value(&s.value, piece))
         })
     };
     let setting = address_setting;
@@ -1093,6 +1105,17 @@ fn mint_trial(mut route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrow
         return route;
     }
     let Some(headers) = produced.iter().map(|(n, loc, value)| value.clone().map(|v| (*n, loc.clone(), v))).collect::<Option<Vec<_>>>() else { return route };
+    // A value the walk shows a call handed the page during this very visit (a challenge's answer, in the response
+    // that issued it) was made for the visit: it still works a moment later, which is all a trial now could show,
+    // and a later call needs its own. It stays the page's to make, never the session's to keep.
+    let issued_this_visit = |value: &str| value.chars().count() >= 16 && walked.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)));
+    if headers.iter().any(|(_, _, value)| issued_this_visit(value)) {
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [route] keeps {} page-made value(s): a call issued one during the visit, so it is made anew each time", produced.len());
+        }
+        route.plain_trial = Some(false);
+        return route;
+    }
     let mut minted = route.graph.clone();
     for (n, loc, value) in &headers {
         let step = &mut minted.steps[*n];
@@ -1330,6 +1353,11 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
         graph.steps[..before].iter_mut().filter(|s| (200..300).contains(&s.status)).for_each(|s| s.on_load = true);
     }
     let write = graph.steps.last().is_some_and(unbrowse_learn::ledger::writes);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        for f in graph.steps.last().into_iter().flat_map(|s| &s.fields).filter(|f| matches!(f.loc, unbrowse_learn::Loc::Header(_)) && !matches!(f.class, unbrowse_learn::Class::Constant { .. })) {
+            eprintln!("   [route] as built, {:?} is {}", f.loc, serde_json::to_string(&f.class).unwrap_or_default().chars().take(90).collect::<String>());
+        }
+    }
     if let Some(why) = unbrowse_learn::answer::not_an_answer(&target, write) {
         return Err(format!("that call is no answer, so no route was kept: {why}"));
     }
@@ -1590,6 +1618,25 @@ fn same_operation(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange, as
     }
 }
 
+/// Whether two calls to one address answered with the same kind of thing: where both answered with a JSON object, the
+/// same keys at its top and under each. A repeat of a call (its next page, a filter set) does; two operations sharing
+/// an address (a news ticker and a search, both named in one query key) do not, however alike their requests read.
+/// An answer that is no object says nothing either way.
+fn answers_alike(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange) -> bool {
+    let keys = |e: &unbrowse_learn::Exchange| {
+        let top = e.own_json()?;
+        let top = top.as_object()?;
+        Some(top.iter().flat_map(|(k, v)| match v.as_object() {
+            Some(under) if !under.is_empty() => under.keys().map(|u| format!("{k}/{u}")).collect::<Vec<_>>(),
+            _ => vec![k.clone()],
+        }).collect::<std::collections::BTreeSet<_>>())
+    };
+    match (keys(a), keys(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
 /// When the reader asked for more, or set a filter, the walk holds the same call several times. The route is the
 /// first of them that sends what the caller asked for (the same call made before it, as the page opened with nothing
 /// typed yet, asked for something else), and whatever changed between it and the ones after it while the caller's
@@ -1613,6 +1660,7 @@ fn first_of_repeats(trace: &unbrowse_learn::Trace, picked: &unbrowse_learn::Exch
         .iter()
         .filter(|e| e.method == picked.method && e.url.host_str() == picked.url.host_str() && e.url.path() == picked.url.path())
         .filter(|e| same_operation(e, picked, &asked))
+        .filter(|e| answers_alike(e, picked))
         .filter(|e| !any_answered || answered(e))
         .collect();
     // The first that sends the most of what was asked: a page that asks as it opens, before anything is typed, already
@@ -1637,7 +1685,7 @@ fn repeat_of(trace: &unbrowse_learn::Trace, target: &unbrowse_learn::Exchange) -
         .exchanges
         .iter()
         .filter(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path())
-        .filter(|e| same_operation(e, target, &asked))
+        .filter(|e| same_operation(e, target, &asked) && answers_alike(e, target))
         .filter(|e| e.url != target.url || e.request_body != target.request_body)
         .find(|e| e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()))
         .cloned()
@@ -4552,6 +4600,39 @@ mod tests {
         assert!(!out.graph.steps[0].is_page_signed() && out.graph.scripts.is_empty());
     }
 
+    /// The walk that exposed it: a news search that sends a challenge's token in a header. Tried a moment after the
+    /// walk with the walk's own token, the site still answered, so the token was filed as the session's and every
+    /// later call was refused. A value a call issued during the visit is made anew each time: it stays the page's.
+    /// The same header with no call in the walk that issued it (a key the page kept) is still the session's.
+    #[test]
+    fn a_value_a_call_issued_during_the_visit_is_never_kept_as_the_sessions() {
+        let token = "03AFcWeA7mG2kq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eK";
+        let route = || {
+            let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "page": "https://news.example/search/{search}",
+                "steps": [{
+                    "exchange": 1, "method": "GET", "status": 200,
+                    "url": "https://news.example/graphql?q={search}", "needs_browser": true, "page_signed": true,
+                    "page_producers": [{ "loc": { "in": "header", "key": "challenge-token" }, "producer": { "script": "https://news.example/app.js", "at": 1 } }],
+                    "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "search", "secret": false, "default": "climate" }]
+                }]
+            }))
+            .unwrap();
+            Route::from_graph("r".into(), "search the news".into(), "https://news.example/search/climate".into(), graph).unwrap()
+        };
+        let mut search = walked("GET", "https://news.example/graphql?q=climate", r#"{"data":{"posts":[{"title":"a"}]}}"#, false);
+        search.request_headers = vec![("challenge-token".into(), token.into())];
+        let reload = walked("POST", "https://challenge.example/reload", &format!(r#"["rresp","{token}",null,120]"#), false);
+        // The site answers only when the header is sent: the walk's token still works a moment later.
+        let mut answers = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps[0].fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Header("challenge-token".into()));
+        let issued = mint_trial(route(), &Trace { exchanges: vec![reload, search.clone()], inputs: vec![] }, &mut answers);
+        assert!(issued.graph.steps[0].is_page_signed(), "made anew by the page each time");
+        store::scratch_home("issued-this-visit");
+        let kept = mint_trial(route(), &Trace { exchanges: vec![search], inputs: vec![] }, &mut answers);
+        assert!(!kept.graph.steps[0].is_page_signed(), "no call issued it: the session's, as before");
+    }
+
     /// The call whose answer lists the records wins: a search of itineraries beside a call answering a few policies.
     #[test]
     fn the_longest_list_is_how_many_records_an_answer_carried() {
@@ -5571,6 +5652,37 @@ mod tests {
             let (first, _) = first_of_repeats(&trace, picked);
             assert_eq!(first.status, 200, "whichever copy was picked");
         }
+    }
+
+    /// The walk that exposed it: a news site whose page asks one address for its breaking-news ticker and then for
+    /// the search, each naming itself in the same query key. They are two calls, told apart by what they answer
+    /// with; the search's own next page is still a repeat of it.
+    #[test]
+    fn two_operations_at_one_address_are_told_apart_by_what_they_answer() {
+        let at = |op: &str, vars: &str| format!("https://www.news.example/graphql?operationName={op}&variables={}", urlencoding(vars));
+        let ticker = walked("GET", &at("TickerQuery", "{}"), r#"{"data":{"breakingNews":{"post":null}}}"#, false);
+        let search = walked("GET", &at("SearchQuery", r#"{"query":"climate","start":1}"#), r#"{"data":{"searchPosts":{"items":[{"title":"Climate talks open"}]}}}"#, false);
+        let more = walked("GET", &at("SearchQuery", r#"{"query":"climate","start":11}"#), r#"{"data":{"searchPosts":{"items":[{"title":"Climate talks close"}]}}}"#, false);
+        let trace = Trace { exchanges: vec![ticker, search.clone(), more], inputs: Vec::new() };
+        let (first, _) = first_of_repeats(&trace, &search);
+        assert_eq!(first.url, search.url);
+    }
+
+    fn urlencoding(v: &str) -> String {
+        url::form_urlencoded::byte_serialize(v.as_bytes()).collect()
+    }
+
+    /// The walk that exposed it: a news search at `/search/<word>` whose call sends the word inside a JSON value of
+    /// its query. The address handed the word to the call, so it is the caller's; a word that is only part of some
+    /// longer text there was not handed on.
+    #[test]
+    fn a_word_of_the_address_sent_inside_a_json_value_is_the_callers() {
+        let url = "https://www.news.example/search/climate";
+        let page = walked("GET", url, "<html><body>Search</body></html>", true);
+        let call = |vars: &str| walked("GET", &format!("https://www.news.example/graphql?operationName=SearchQuery&variables={}", urlencoding(vars)), r#"{"data":{"searchPosts":{"items":[{"title":"Talks open in Bonn"},{"title":"Floods in the delta"}]}}}"#, false);
+        let read = |vars: &str| path_inputs_read(url, "search the news", &Trace { exchanges: vec![page.clone(), call(vars)], inputs: Vec::new() }).0;
+        assert_eq!(read(r#"{"query":"climate","start":1}"#), [("search".to_string(), "climate".to_string())]);
+        assert!(read(r#"{"query":"the climate desk","start":1}"#).is_empty(), "part of a longer text");
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
