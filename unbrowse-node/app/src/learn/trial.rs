@@ -201,6 +201,34 @@ pub(super) fn agreed(walks: &Walks, first: &WalkView, url: &str, goal: &str, sec
     experiment::answer_of_two(a, &candidates, &asked, b, &other)
 }
 
+/// What a proposer is asked for the answer.
+const ANSWER: &str = "This is one page of a website walked twice in a browser, for two values (walks a and b), for the goal given. Each call lists what it sent, what it answered, how many lines of its answer say the asked value, and what the other walk says of it (hears: its answer changed with the value; deaf: it did not; unseen: the other walk has no such call). Name the one call of walk a that a person asking for the goal came for: the list of results itself, not suggestions, a completion, tracking, configuration, a side panel, or the details of one result. The page itself is a valid answer when it holds the results and no call does. Answer with JSON only: {\"answer\": \"<the id of the call in walk a, such as a:123>\", \"why\": \"<one sentence>\"}.";
+
+/// The call a proposer names as the answer, as a candidate of the first walk, when a proposer is configured: it is
+/// shown both walks of the page as one graph (`sitegraph`), with nothing the session holds. None when there is no
+/// proposer, it names no call of the first walk's, or what it names is no candidate.
+pub(super) fn proposed_answer(walks: &Walks, first: &WalkView, url: &str, goal: &str, second: &Second) -> Option<usize> {
+    let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
+    let graph = {
+        let guard = walks.0.locked();
+        let (a, b) = (&guard.get(&first.walk)?.trace, &guard.get(&second.view.walk)?.trace);
+        sitegraph::for_a_proposer(sitegraph::of_two_walks(goal, (url, a), (&second.url, b), None))
+    };
+    let ask = serde_json::json!({ "ask": "answer", "instruction": ANSWER, "graph": graph });
+    let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
+    let index = answer_in(&said)?;
+    let known = first.candidates.iter().any(|c| c.index == index);
+    eprintln!("   [trial] the proposer names call {index} as the answer{}", if known { "" } else { ": no candidate of this walk" });
+    known.then_some(index)
+}
+
+/// The call in a proposer's answer: `{"answer": "a:123"}`, wherever it sits in what it wrote. Only a call of the
+/// first walk is one the learn can keep.
+fn answer_in(said: &str) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_str(said.get(said.find('{')?..=said.rfind('}')?)?).ok()?;
+    v.get("answer")?.as_str()?.trim().strip_prefix("a:")?.parse().ok()
+}
+
 /// `route`, just learned from a walk of `url`, held to the second walk's word. Answering it, the route is marked as
 /// having said it back. Not answering it, the call the page made for that word is kept in `route`'s place when the
 /// site answers that call for this page's word too. Says, beside the route, whether the site answered a second
@@ -406,6 +434,16 @@ mod tests {
         assert!(before.iter().any(|(_, v)| v == "search"), "one walk takes the address word for a value: {before:?}");
         note_address(url, &["search".to_string()]);
         assert_eq!(path_inputs(url, "search the market", &trace).0, vec![("search".to_string(), "desk lamp".to_string())]);
+    }
+
+    /// A proposer's answer names a call of the first walk by its id; anything else names nothing.
+    #[test]
+    fn a_proposers_answer_names_a_call_of_the_first_walk() {
+        assert_eq!(answer_in(r#"{"answer": "a:123", "why": "the list"}"#), Some(123));
+        assert_eq!(answer_in("```json\n{\"answer\":\"a:7\"}\n```"), Some(7));
+        assert_eq!(answer_in(r#"{"answer": "b:9"}"#), None, "a call of the second walk is not one the learn can keep");
+        assert_eq!(answer_in(r#"{"answer": "GET shop.example/api"}"#), None);
+        assert_eq!(answer_in("the search call"), None);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
