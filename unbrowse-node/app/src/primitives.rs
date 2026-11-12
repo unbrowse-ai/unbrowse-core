@@ -288,8 +288,8 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     }
 }
 
-/// What a row asks for before its search: a token, a pass, a session, a suggestion; and the one search that is posted.
-async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>, body: String) -> Response {
+/// What a row asks for before its search: a token, a pass, a session, a suggestion.
+async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>) -> Response {
     match (id.as_str(), what.as_str()) {
         ("storage-token", "issue") => {
             let token = new_id(&db, "t_");
@@ -312,11 +312,16 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
             db.lock().expect("the site's state").places.insert(id.clone(), name.clone());
             Json(json!({ "places": [{ "id": id, "name": name }] })).into_response()
         }
-        ("post-json", "search") => match serde_json::from_str::<Value>(&body) {
-            Ok(v) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
-            _ => refuse("the body is not the JSON the page sends"),
-        },
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The one search that is posted: its value is in a JSON body.
+async fn posted_search(Path(id): Path<String>, body: String) -> Response {
+    match (id.as_str(), serde_json::from_str::<Value>(&body)) {
+        ("post-json", Ok(v)) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
+        ("post-json", _) => refuse("the body is not the JSON the page sends"),
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
 }
 
@@ -333,7 +338,7 @@ pub fn site() -> String {
                 .route("/about", get(|| async { Html("<!doctype html><html><head><title>About this shop</title></head><body><h1>About this shop</h1><p>It sells nothing: it is a fixture.</p><a href=\"/\">Home</a></body></html>") }))
                 .route("/p/{id}", get(a_page))
                 .route("/s/{name}", get(a_script))
-                .route("/api/{id}/search", get(search))
+                .route("/api/{id}/search", get(search).post(posted_search))
                 .route("/api/{id}/{what}", post(asks).get(asks))
                 .with_state(Db::default());
             axum::serve(listener, app).await.expect("the fixture site serves");
@@ -385,7 +390,13 @@ pub fn learn_then_call(base: &str, row: &Row, first: &str, second: &str) -> Resu
     store::save_settings(&settings)?;
     let walks = learn::Walks::default();
     let url = format!("{base}{}?q={}", row.page, first.replace(' ', "+"));
-    let (route, _) = learn::learn_goal(&walks, &url, "search items").map_err(|e| format!("not learned: {e}"))?;
+    // With MATRIX_SEE set, what the learner saw of the walk is printed: each call, its score, the pick.
+    let see = |e: learn::Eye| {
+        if std::env::var_os("MATRIX_SEE").is_some() && !matches!(e, learn::Eye::Frame(_)) {
+            eprintln!("   [walk] {}", serde_json::to_string(&e).unwrap_or_default());
+        }
+    };
+    let (route, _) = learn::learn_goal_as(&walks, &url, "search items", "You", &see, None).map_err(|e| format!("not learned: {e}"))?;
     let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(first)).map(|i| i.name.clone());
     let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
     let before = run::made_log_in(&home).len();
@@ -458,6 +469,9 @@ mod tests {
             let bare = http.get(format!("{base}/api/{id}/search?q=kettle&place=nowhere&v=x&variables=x")).send().unwrap();
             assert_eq!(bare.status(), 403, "row {id} answered a search that sent nothing it checks");
         }
+        let posted = http.post(format!("{base}/api/post-json/search")).header("content-type", "application/json").body(r#"{"query":"kettle"}"#).send().unwrap();
+        assert_eq!(posted.status(), 200, "the posted search answers");
+        assert!(posted.text().unwrap().contains("kettle one"));
         // And answers one that got it right: the standard signature, made here as the page makes it.
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
         let sig = hex::encode(Sha256::digest(format!("{ts}:kettle:fixture-key").as_bytes()));

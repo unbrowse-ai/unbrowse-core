@@ -899,9 +899,15 @@ pub fn scope_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
     dir.join(format!("{jar_name}.json.scope"))
 }
 
-/// The name a route's session jar is kept under: its target's host (and port, when it names one).
+/// The name a route's session jar is kept under: its target's host, and never its port. A cookie knows no port (a
+/// browser sends a host's cookies to every port of it), and a walk keeps the session it earned under the host it
+/// walked: a route on a named port reads that same jar, or its calls would never find what its own walk was given.
 pub fn jar_name(graph: &Graph) -> Option<String> {
-    graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string())
+    graph.steps.last().map(|s| {
+        let authority = s.url.split('/').nth(2).unwrap_or("site");
+        let scheme = s.url.split(':').next().unwrap_or("https");
+        url::Url::parse(&format!("{scheme}://{authority}/")).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| authority.to_string())
+    })
 }
 
 /// The origin (scheme, host and port) of a URL or a step's URL template, as text.
@@ -2041,6 +2047,23 @@ mod tests {
         let trace = Trace { exchanges: vec![ex("https://a.example/p/x/"), ex("https://metrics.example/p/collect")], inputs: vec![] };
         let g = build(&[trace], |e| heals_onto(e, "GET", "p", &origin)).unwrap();
         assert_eq!(jar_name(&g).as_deref(), Some("a.example"));
+    }
+
+    /// A route on a named port keeps its session where its walk kept it: under the host. A cookie knows no port, and
+    /// a jar named for one would never hold what the walk of that same site earned.
+    #[test]
+    fn a_route_on_a_named_port_reads_the_jar_its_walk_filled() {
+        let on = |url: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }],
+                "provisional": false
+            }))
+            .unwrap()
+        };
+        assert_eq!(jar_name(&on("http://shop.example:8080/api/{path[1]}/search?q={q}")).as_deref(), Some("shop.example"));
+        assert_eq!(jar_name(&on("https://shop.example/api/search")).as_deref(), Some("shop.example"));
+        assert_eq!(jar_name(&on("http://127.0.0.1:36855/api/search")).as_deref(), Some("127.0.0.1"));
+        assert_eq!(jar_name(&on("http://[::1]:9000/api/search")).as_deref(), Some("[::1]"));
     }
 
     /// Every client walks under its own capture: two heals running at once never share a log.
