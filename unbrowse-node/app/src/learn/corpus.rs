@@ -242,6 +242,46 @@ fn what_the_picked_call_changes_between_two_values() {
     }
 }
 
+/// The answer two walks agree on (`experiment::answer_of_two`), read from each walk in turn beside what one walk
+/// alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
+#[test]
+fn what_two_walks_agree_the_answer_is() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-agree");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+    }
+    let strike = |call: &str, asked: &[String]| asked.iter().fold(percent_encoding::percent_decode_str(call).decode_utf8_lossy().to_lowercase(), |c, v| c.replace(&v.to_lowercase(), "\u{a7}"));
+    for (site, walks) in &by_site {
+        let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
+        let (a, b) = experiment::asked_apart(url, other_url);
+        let agreed = |url: &str, t: &Trace, asked: &[String], other: &Trace, other_asked: &[String]| -> Option<String> {
+            let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+            let view = view_of("agree", url, &walked_site(&t.exchanges, &host), t, 0);
+            let shown = page_shown(&t.exchanges, url, &[]);
+            let candidates: Vec<(usize, bool)> = view.candidates.iter().filter(|c| may_answer(t, c.index, goal, url, asked, &shown, &view.site)).map(|c| (c.index, c.page)).collect();
+            experiment::answer_of_two(t, &candidates, asked, other, other_asked).map(|i| format!("{} {}{}", t.exchanges[i].method, t.exchanges[i].url.host_str().unwrap_or_default(), t.exchanges[i].url.path()))
+        };
+        let (from_a, from_b) = (agreed(url, first, &a, second, &b), agreed(other_url, second, &b, first, &a));
+        let (one_a, one_b) = (read(url, goal, first.clone(), &[]).call, read(other_url, goal, second.clone(), &[]).call);
+        let same = |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if strike(x, &a) == strike(y, &b));
+        let verdict = match (&from_a, &from_b) {
+            (None, None) => "NOTHING",
+            _ if same(&from_a, &from_b) => "AGREE",
+            _ => "DIFFER",
+        };
+        let one = if strike(&one_a, &a) == strike(&one_b, &b) && !one_a.is_empty() { "one-walk picks agree" } else { "one-walk picks differ" };
+        println!("{site}: {verdict} | two walks: {} || {} | {one}: {} || {}", from_a.as_deref().unwrap_or("-"), from_b.as_deref().unwrap_or("-"), if one_a.is_empty() { "-" } else { &one_a }, if one_b.is_empty() { "-" } else { &one_b });
+    }
+}
+
 /// The reader itself, on a walk small enough to read by eye: the site's search call is kept over the page that
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]
