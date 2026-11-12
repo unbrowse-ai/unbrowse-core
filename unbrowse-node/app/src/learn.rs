@@ -751,6 +751,15 @@ fn holds_as_a_value(sent: &str, piece: &str) -> bool {
         && serde_json::from_str::<serde_json::Value>(sent).is_ok_and(|json| unbrowse_learn::slots::json_leaves(&json).iter().any(|(_, v)| v.eq_ignore_ascii_case(piece)))
 }
 
+/// What a page's document names itself: the text of its `<title>`.
+fn title_of(html: &str) -> Option<String> {
+    let low = html.to_ascii_lowercase();
+    let open = low.find("<title")?;
+    let from = open + low[open..].find('>')? + 1;
+    let to = from + low[from..].find("</title")?;
+    Some(html[from..to].trim().to_string()).filter(|t| !t.is_empty())
+}
+
 fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let Ok(u) = url::Url::parse(url) else { return (Vec::new(), "the rule") };
     let mut segs: Vec<String> = u
@@ -777,8 +786,27 @@ fn path_inputs_read(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, Strin
             *s = spaced;
         }
     }
+    // A piece the site wraps in marks of its own (`/search/chicken-`) holds the word that was asked where the page
+    // it answered with names itself by that word: the page's title says the piece without its marks. The value is
+    // the word; the marks stay the address's.
+    let titled: Vec<String> = trace
+        .exchanges
+        .iter()
+        .filter(|e| e.is_main_document() && e.url.path() == u.path() && e.url.host_str() == u.host_str() && (200..300).contains(&e.status))
+        .filter_map(|e| title_of(e.response_body.as_deref().unwrap_or_default()))
+        .map(|t| t.to_lowercase())
+        .collect();
+    let mut worded = std::collections::BTreeSet::new();
+    for (i, s) in segs.iter_mut().enumerate() {
+        let core = s.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+        if core.chars().count() >= 2 && core != *s && !wants_one(goal) && titled.iter().any(|t| unbrowse_learn::trace::carries_whole(t, &core)) {
+            *s = core;
+            worded.insert(i);
+        }
+    }
     let pieces: Vec<(usize, &String)> = segs.iter().enumerate().filter(|(_, s)| s.len() >= 2).collect();
-    let said = said_back(&segs, &answering);
+    let mut said = said_back(&segs, &answering);
+    said.extend(worded);
     let named = |at: &std::collections::BTreeSet<usize>| -> Vec<(String, String)> {
         at.iter()
             .map(|&i| {
@@ -5683,6 +5711,20 @@ mod tests {
         let read = |vars: &str| path_inputs_read(url, "search the news", &Trace { exchanges: vec![page.clone(), call(vars)], inputs: Vec::new() }).0;
         assert_eq!(read(r#"{"query":"climate","start":1}"#), [("search".to_string(), "climate".to_string())]);
         assert!(read(r#"{"query":"the climate desk","start":1}"#).is_empty(), "part of a longer text");
+    }
+
+    /// The walk that exposed it: a recipe search at `/search/chicken-`, a page the server renders, with the site's
+    /// own dash after the word. The page names itself by the word, so the word is what was asked and the dash is the
+    /// address's. A piece the title never says, or a goal for one thing, reads as before.
+    #[test]
+    fn a_word_the_address_wraps_in_its_own_marks_is_read_where_the_page_names_itself_by_it() {
+        let url = "https://www.recipes.example/search/chicken-";
+        let read = |title: &str, goal: &str| {
+            let page = walked("GET", url, &format!("<html><head><title>{title}</title></head><body><a href=\"/r/1\">Roast</a></body></html>"), true);
+            path_inputs_read(url, goal, &Trace { exchanges: vec![page], inputs: Vec::new() }).0
+        };
+        assert_eq!(read("chicken | Recipes", "search recipes"), [("search".to_string(), "chicken".to_string())]);
+        assert!(read("Search | Recipes", "search recipes").is_empty(), "the page never names itself by it");
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
