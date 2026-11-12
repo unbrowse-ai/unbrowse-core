@@ -122,6 +122,19 @@
   // anywhere in the text: an address is written into many places that are not only an address (a refresh's content,
   // an SVG animation's list of values).
   const scriptAddress = (value) => activation.holdsScriptAddress(value, act);
+  // Where an activation goes, beyond its addresses: which form a control belongs to (`form`), which control a label
+  // forwards to (`for`), which map an image's areas come from (`usemap`), and whether a button or an input submits
+  // (`type`). The agent's script may not change any of them: a change between the guard's read and the click could send
+  // the activation somewhere the guard never read.
+  const forwardingName = (name, el) => {
+    const n = lower(name);
+    const local = apply(indexOf, n, [':']) >= 0 ? apply(slice, n, [apply(indexOf, n, [':']) + 1]) : n;
+    if (local === 'form' || local === 'for' || local === 'usemap') return true;
+    if (local !== 'type' || el === null || el === undefined) return false;
+    let ln = '';
+    try { ln = apply(act.localName, el, []); } catch (_) { ln = ''; }
+    return ln === 'button' || ln === 'input';
+  };
   const runsCode = (name, value) => {
     const n = lower(name);
     const local = apply(indexOf, n, [':']) >= 0 ? apply(slice, n, [apply(indexOf, n, [':']) + 1]) : n;
@@ -134,18 +147,36 @@
     // reads gets no second read.
     method(E, 'setAttribute', function setAttribute(name, value) {
       const n = '' + name, v = '' + value;
+      if (apply(act.localName, this, []) === 'script') refuse('changing a script');
       if (runsCode(n, v)) refuse('an attribute that runs code');
+      if (forwardingName(n, this)) refuse('changing where an activation goes');
       return apply(realSet, this, [n, v]);
     });
     method(E, 'setAttributeNS', function setAttributeNS(ns, name, value) {
       const n = '' + name, v = '' + value;
+      if (apply(act.localName, this, []) === 'script') refuse('changing a script');
       if (runsCode(n, v)) refuse('an attribute that runs code');
+      if (forwardingName(n, this)) refuse('changing where an activation goes');
       return apply(realSetNS, this, [ns, n, v]);
     });
     method(E, 'toggleAttribute', function toggleAttribute(name, force) {
-      if (runsCode(name, '')) refuse('an attribute that runs code');
-      return apply(realToggle, this, force === undefined ? [name] : [name, force]);
+      const n = '' + name;
+      if (runsCode(n, '')) refuse('an attribute that runs code');
+      if (forwardingName(n, this)) refuse('changing where an activation goes');
+      return apply(realToggle, this, force === undefined ? [n] : [n, force]);
     });
+    const realRemove = E.removeAttribute, realRemoveNS = E.removeAttributeNS;
+    method(E, 'removeAttribute', function removeAttribute(name) {
+      const n = '' + name;
+      if (forwardingName(n, this)) refuse('changing where an activation goes');
+      return apply(realRemove, this, [n]);
+    });
+    method(E, 'removeAttributeNS', function removeAttributeNS(ns, name) {
+      const n = '' + name;
+      if (forwardingName(n, this)) refuse('changing where an activation goes');
+      return apply(realRemoveNS, this, [ns, n]);
+    });
+    method(E, 'removeAttributeNode', function removeAttributeNode() { refuse('removing an attribute node'); });
     method(E, 'setAttributeNode', function setAttributeNode() { refuse('setting an attribute node'); });
     method(E, 'setAttributeNodeNS', function setAttributeNodeNS() { refuse('setting an attribute node'); });
     method(E, 'insertAdjacentHTML', function insertAdjacentHTML() { refuse('HTML from a string'); });
@@ -166,7 +197,8 @@
     const realName = desc(A, 'name').get;
     for (const name of ['value']) {
       const was = desc(A, name);
-      if (was) lock(A, name, { get: was.get, set: function (v) { if (runsCode(apply(realName, this, []), v)) refuse('an attribute that runs code'); apply(was.set, this, [v]); }, enumerable: was.enumerable });
+      const owner = desc(A, 'ownerElement').get;
+      if (was) lock(A, name, { get: was.get, set: function (v) { const n = apply(realName, this, []); if (runsCode(n, v)) refuse('an attribute that runs code'); if (forwardingName(n, apply(owner, this, []))) refuse('changing where an activation goes'); apply(was.set, this, [v]); }, enumerable: was.enumerable });
     }
   }
   const Nd = g.Node && g.Node.prototype;
@@ -174,12 +206,76 @@
     const realName = desc(A, 'name').get, realType = desc(Nd, 'nodeType').get;
     for (const name of ['nodeValue', 'textContent']) {
       const was = desc(Nd, name);
-      if (was) lock(Nd, name, { get: was.get, set: function (v) { if (apply(realType, this, []) === 2 && runsCode(apply(realName, this, []), v)) refuse('an attribute that runs code'); apply(was.set, this, [v]); }, enumerable: was.enumerable });
+      const owner = desc(A, 'ownerElement').get;
+      if (was) lock(Nd, name, { get: was.get, set: function (v) { if (isScriptNode(this)) refuse('changing a script'); if (apply(realType, this, []) === 2) { const n = apply(realName, this, []); if (runsCode(n, v)) refuse('an attribute that runs code'); if (forwardingName(n, apply(owner, this, []))) refuse('changing where an activation goes'); } apply(was.set, this, [v]); }, enumerable: was.enumerable });
     }
   }
   const NNM = g.NamedNodeMap && g.NamedNodeMap.prototype;
   method(NNM, 'setNamedItem', function setNamedItem() { refuse('setting an attribute node'); });
   method(NNM, 'setNamedItemNS', function setNamedItemNS() { refuse('setting an attribute node'); });
+  method(NNM, 'removeNamedItem', function removeNamedItem() { refuse('removing an attribute node'); });
+  method(NNM, 'removeNamedItemNS', function removeNamedItemNS() { refuse('removing an attribute node'); });
+  // A script element is code the page's world runs: the agent's script may not change one (its type, text, source or
+  // address, or the text inside it) nor put one anywhere (insert it, move it, clone it, import or adopt it, or a node
+  // holding one). A page's inert or empty script, or one in its template, given new code and put back, would run that
+  // code in the page's own world.
+  const docQuery = g.Document && g.Document.prototype.querySelector, elQuery = E && E.querySelector;
+  const fragQuery = g.DocumentFragment && g.DocumentFragment.prototype.querySelector;
+  const parentOf = Nd && desc(Nd, 'parentNode').get;
+  const isScriptNode = (n) => {
+    let t;
+    try { t = apply(act.nodeType, n, []); } catch (_) { return false; }
+    if (t === 1) { try { return apply(act.localName, n, []) === 'script'; } catch (_) { return false; } }
+    if (t === 3 || t === 4) { const up = apply(parentOf, n, []); return !!up && isScriptNode(up); }
+    return false;
+  };
+  const holdsScript = (n) => {
+    if (n === null || n === undefined || typeof n !== 'object') return false;
+    let t;
+    try { t = apply(act.nodeType, n, []); } catch (_) { return false; }
+    if (isScriptNode(n)) return true;
+    try {
+      if (t === 1) return apply(elQuery, n, ['script']) !== null;
+      if (t === 11) return apply(fragQuery, n, ['script']) !== null;
+      if (t === 9) return apply(docQuery, n, ['script']) !== null;
+    } catch (_) { return true; }
+    return false;
+  };
+  const noScripts = (self, args) => {
+    if (isScriptNode(self)) refuse('changing a script');
+    for (let i = 0; i < args.length; i++) if (holdsScript(args[i])) refuse('putting a script anywhere');
+  };
+  const guardNodes = (P, names) => {
+    if (!P) return;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const was = desc(P, name);
+      if (!was || typeof was.value !== 'function' || !was.configurable) continue;
+      const real = was.value;
+      lock(P, name, { value: function (...args) { noScripts(this, args); return apply(real, this, args); }, writable: false, enumerable: false });
+    }
+  };
+  guardNodes(Nd, ['appendChild', 'insertBefore', 'replaceChild', 'cloneNode']);
+  guardNodes(E, ['append', 'prepend', 'replaceChildren', 'before', 'after', 'replaceWith', 'insertAdjacentElement', 'insertAdjacentText']);
+  guardNodes(g.DocumentFragment && g.DocumentFragment.prototype, ['append', 'prepend', 'replaceChildren']);
+  guardNodes(g.Document && g.Document.prototype, ['append', 'prepend', 'replaceChildren', 'importNode', 'adoptNode']);
+  guardNodes(g.CharacterData && g.CharacterData.prototype, ['appendData', 'insertData', 'replaceData', 'deleteData', 'before', 'after', 'replaceWith']);
+  guardNodes(g.Text && g.Text.prototype, ['splitText']);
+  guardNodes(g.Range && g.Range.prototype, ['insertNode', 'surroundContents']);
+  // `document.open` with three arguments opens a window at an address it doesn't check; with fewer it clears the page
+  // for a `write` that is refused anyway.
+  method(g.Document && g.Document.prototype, 'open', function open() { refuse('document.open'); });
+  // A worklet runs code of its own: none from the agent's script.
+  method(g.Worklet && g.Worklet.prototype, 'addModule', function addModule() { refuse('a worklet'); });
+  // An event the agent's script stops never reaches the guard's own check at the moment of activation (`agent_world.rs`):
+  // the script may cancel an event's default, never hide the event.
+  const EV = g.Event && g.Event.prototype;
+  method(EV, 'stopPropagation', function stopPropagation() { refuse('stopping an event'); });
+  method(EV, 'stopImmediatePropagation', function stopImmediatePropagation() { refuse('stopping an event'); });
+  if (EV && desc(EV, 'cancelBubble')) {
+    const was = desc(EV, 'cancelBubble');
+    lock(EV, 'cancelBubble', { get: was.get, set: function () { refuse('stopping an event'); }, enumerable: was.enumerable });
+  }
   const realCreate = Doc.createElement, realCreateNS = Doc.createElementNS;
   const isScript = (name) => { const n = lower(name); const at = apply(indexOf, n, [':']); return (at >= 0 ? apply(slice, n, [at + 1]) : n) === 'script'; };
   method(Doc, 'createElement', function createElement(name, options) {
@@ -218,10 +314,17 @@
       const name = props[j];
       const was = desc(p, name);
       if (!was || !was.set || !was.configurable) continue;
+      // The properties that say where an activation goes (`htmlFor`, `useMap`, a button's or an input's `type`).
+      const forwards = name === 'htmlFor' || name === 'useMap' || (name === 'type' && (p === (g.HTMLButtonElement && g.HTMLButtonElement.prototype) || p === (g.HTMLInputElement && g.HTMLInputElement.prototype)));
+      // Markup a frame parses into a document of the page's own origin.
+      const markup = name === 'srcdoc';
       try {
         lock(p, name, {
           get: was.get,
           set: function (v) {
+            if (forwards) refuse('changing where an activation goes');
+            if (markup) refuse('markup for a frame');
+            if (isScriptNode(this)) refuse('changing a script');
             let pass = v;
             if (typeof v === 'string') {
               if (scriptAddress(v)) refuse('a script address');

@@ -244,7 +244,7 @@ owner's own account.
   writes through any property of any interface it has (an HTML or SVG link, an animated string's `baseVal`, a form's
   `action`, a refresh's content, an animation's values) or through `setAttribute`, and a value is made text once, so the
   text checked is the text written; it refuses a `script` element, an `on…` attribute, attribute nodes, HTML parsed
-  from a string, `srcdoc`, a `blob:` address of its own making, XSLT and `execCommand`. And neither the agent's script
+  from a string (`innerHTML`, `outerHTML`, a shadow root's or a template's, `insertAdjacentHTML`, `setHTMLUnsafe`, `parseHTMLUnsafe`, `document.write`, `createContextualFragment`, `DOMParser`), markup for a frame (`srcdoc`, attribute or property), `document.open`, a worklet's module, a `blob:` address of its own making, XSLT and `execCommand`; and it may not change a script element (its type, text, source or address, or the text in it) nor insert, move, clone, import or adopt one or anything holding one, so a page's own inert, empty or template script can't be given the agent's code. Allowed, each for a reason measured in this browser (`e2e_no_markup_or_code_sink_reaches_the_pages_world`): the sanitizing `setHTML` and `Document.parseHTML` (they drop code); a `data:` document in a frame, an object or an embed (an origin of its own: it reads neither the page nor its cookie); an `about:srcdoc` frame (empty); and a blank frame's `eval`, an imported `data:` module, a timer's string and `Function` (they run in the agent's own world, where the cookie reads `{session}`). And neither the agent's script
   (an element's `click()`, an event it dispatches, a form it submits) nor any command the browser takes (`click`,
   `dblclick`, `check`, `uncheck`, `press` on the focused element, a newline `type`d into a field) activates an element
   when anything that activation could reach is a script address the page holds, unless that address is a literal
@@ -262,6 +262,25 @@ owner's own account.
   reads the focused element (through shadow roots, closed ones included, and frames, another process's through its own
   session) and, for a chord holding Alt or Control, which some platform reads as an access key, every element of the
   page with an `accesskey`: if any of them reaches a script address, the chord isn't pressed.
+
+  The read before a command and the command's dispatch are separate steps, so the guard also checks at the moment of
+  activation: while one of the browser's commands dispatches (`click`, `dblclick`, `check`, `uncheck`, `press`, a
+  newline `type`d, and `find` when it clicks or checks), a capturing listener armed in the guard's own world of every
+  frame reads the real target of each `click`, `auxclick`, `dblclick`, `submit` (with its submitter) and Enter, Space
+  or Alt/Control `keydown`, and cancels the event if anything it reaches is a script address or the read fails; the read
+  and the cancel run in the event's own task, so no timer gets between them. The agent's script may not change where an
+  activation goes (a control's `form`, a label's `for`, an image's `usemap`, a button's or an input's `type`, as
+  attributes or properties) nor stop an event's propagation. Measured in this browser
+  (`e2e_the_race_between_the_guard_and_the_click`): the agent's own timer moving a button between a no-op form and a
+  script-action one, and a script-`formaction` submit into and out of a label, while the browser clicked 80 times,
+  never ran a script address (most clicks refused before dispatch, some cancelled at the moment of activation, the
+  rest went where they were safe); the agent's own listener moving the clicked button into the script-action form
+  during the click's dispatch was cancelled at the submit; and moving the clicked element into a page's script link
+  during the dispatch ran nothing, since the browser fixes the activation target when the dispatch starts. Not tried
+  because not reachable from the agent's world: a move by a listener the page registered before the guard's on the
+  same window, which is the page's own code. What still runs: a page whose own click handler rewrites its link to a
+  `javascript:` address during the click runs that address (measured: the page became the address's result); that is
+  the page's own code, as below.
 
   This guard is about script addresses an agent supplies or activates. A page that serves its own script addresses and
   its own code is "the page's own code" above: that code already runs in the page's world with whatever the page's
