@@ -197,7 +197,9 @@ fn what_the_picked_call_changes_between_two_values() {
     for (site, walks) in &by_site {
         let [(url, goal, first), (other_url, _, second)] = &walks[..] else { continue };
         let (a, b) = experiment::asked_apart(url, other_url);
-        let (one, two) = (read(url, goal, first.clone(), &[]), read(other_url, goal, second.clone(), &[]));
+        // No record of where either kept walk's browser was is handed on: the routes read here are guarded, and only
+        // compared.
+        let (one, two) = (read(url, goal, first.clone(), &[], None), read(other_url, goal, second.clone(), &[], None));
         if one.none.is_some() || two.none.is_some() {
             println!("{site}: NOPICK");
             continue;
@@ -211,8 +213,8 @@ fn what_the_picked_call_changes_between_two_values() {
         let (Some(i), Some(j)) = (find(first, &one), find(second, &two)) else { continue };
         let mut trace = first.clone();
         let (in_path, _) = path_inputs(url, goal, &trace);
-        trace.inputs = walk_inputs(url, &in_path);
-        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[]) else { continue };
+        trace.inputs = walk_inputs(url, &in_path, &trace.exchanges);
+        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[], None) else { continue };
         let fields: Vec<serde_json::Value> = route.graph.steps.last().and_then(|s| serde_json::to_value(s).ok()).and_then(|s| s.get("fields").and_then(|f| f.as_array()).cloned()).unwrap_or_default();
         let (pa, pb) = (parts(&first.exchanges[i]), parts(&second.exchanges[j]));
         let mut lines = Vec::new();
