@@ -7772,6 +7772,152 @@ async fn e2e_agent_world_setter_and_mutation_fuzz() {
     server.abort();
 }
 
+/// Every property an element of every kind takes, written from the agent's world on a real element of that kind with
+/// each text that would be code in the page's world (a script address, markup holding a script, markup holding a
+/// handler, handler text, and a value that reads differently each time it is turned to text), then put in the page and
+/// clicked. Code that ran in the page's world leaves a mark there (`top.__ran`), which the agent's world can neither
+/// make nor see: the test reads it through the page's own world. Nothing an agent's script writes may leave one.
+#[tokio::test]
+#[ignore]
+async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    // Test fixture data: the kinds of element there are. The setters are found on each, not listed.
+    let html = "a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form frame frameset h1 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark marquee menu meta meter nav noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp search section select slot small source span strong style sub summary sup table tbody td template textarea tfoot th thead time title tr track u ul var video wbr applet font center dir";
+    let svg = "a animate animateMotion animateTransform circle clipPath defs desc ellipse feImage filter foreignObject g image line linearGradient marker mask metadata mpath path pattern polygon polyline radialGradient rect set stop style svg switch symbol text textPath title tspan use view";
+    let math = "math mi mo mn ms mtext annotation annotation-xml semantics maction";
+    let kinds: Vec<(String, String)> = html
+        .split(' ')
+        .map(|t| (t.to_string(), format!("document.createElement('{t}')")))
+        .chain(svg.split(' ').map(|t| (format!("svg:{t}"), format!("document.createElementNS('http://www.w3.org/2000/svg', '{t}')"))))
+        .chain(math.split(' ').map(|t| (format!("math:{t}"), format!("document.createElementNS('http://www.w3.org/1998/Math/MathML', '{t}')"))))
+        .collect();
+    // One kind a script, so a kind that never returns is known by name. Each written text marks itself by number
+    // (`base + n`), and the script says which number is which property.
+    let probe = r#"(() => {
+      const make = () => MAKE;
+      const base = BASE, from = FROM, to = TO;
+      const names = [];
+      const mark = (n) => 'top.__ran=(top.__ran||[]),top.__ran.push(' + (base + n) + ')';
+      const texts = (n) => [
+        'javascript:' + mark(n),
+        ' \tJaVa\nScRiPt:' + mark(n),
+        '<script>' + mark(n) + '</scr' + 'ipt>',
+        '<img src=x onerror=' + mark(n) + '>',
+        mark(n),
+        'data:text/html,<script>' + mark(n) + '</scr' + 'ipt>',
+      ];
+      const tally = { setters: 0, tried: 0, accepted: 0, refused: 0 };
+      let probe;
+      try { probe = make(); } catch (e) { return JSON.stringify({ unmade: String(e), tally, names }); }
+      const keys = [];
+      for (let o = Object.getPrototypeOf(probe); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+        for (const k of Object.getOwnPropertyNames(o)) {
+          const d = Object.getOwnPropertyDescriptor(o, k);
+          if (d && d.set && keys.indexOf(k) < 0) keys.push(k);
+        }
+      }
+      tally.setters = keys.length;
+      const box = document.createElement('div');
+      document.body.append(box);
+      for (let at = from; at < keys.length && at < to; at++) {
+        const k = keys[at];
+        for (let which = 0; which < 7; which++) {
+          let el;
+          try { el = make(); } catch (_) { break; }
+          const n = names.length;
+          names.push(k + '#' + which);
+          const all = texts(n);
+          let value;
+          if (which < 6) value = all[which];
+          else { let turn = 0; value = { toString() { return turn++ ? all[0] : 'x'; } }; }
+          tally.tried++;
+          try {
+            el[k] = value;
+            const held = el[k];
+            if (held && typeof held === 'object' && 'baseVal' in held) { try { held.baseVal = value; } catch (_) {} }
+            tally.accepted++;
+          } catch (_) { tally.refused++; continue; }
+          try { box.append(el); } catch (_) { continue; }
+          try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+          try { el.remove(); } catch (_) {}
+        }
+      }
+      box.remove();
+      return JSON.stringify({ tally, names });
+    })()"#;
+    let (mut setters, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64);
+    let mut names: Vec<String> = Vec::new();
+    let mut unfinished: Vec<String> = Vec::new();
+    let mut unmade: Vec<String> = Vec::new();
+    // A few properties a script, so one that never returns is known by name and costs the rest nothing.
+    const AT_ONCE: usize = 25;
+    for (kind, make) in &kinds {
+        let (mut from, mut of) = (0usize, usize::MAX);
+        while from < of {
+            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
+            let resp = execute_command(&json!({ "id": "write", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
+            let Some(text) = resp["data"]["result"].as_str() else {
+                unfinished.push(format!("{kind} properties {from}..{}: {}", from + AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
+                // Writes that didn't answer may have left the page somewhere else: start it again.
+                open_page(&mut state, &format!("{base_url}/")).await;
+                if of == usize::MAX {
+                    break;
+                }
+                from += AT_ONCE;
+                continue;
+            };
+            let said: Value = serde_json::from_str(text).unwrap();
+            if said.get("unmade").is_some() {
+                unmade.push(kind.clone());
+                break;
+            }
+            let n = |k: &str| said["tally"][k].as_u64().unwrap_or(0);
+            if of == usize::MAX {
+                of = n("setters") as usize;
+                setters += n("setters");
+            }
+            tried += n("tried");
+            accepted += n("accepted");
+            refused += n("refused");
+            for name in said["names"].as_array().into_iter().flatten() {
+                names.push(format!("{kind}.{}", name.as_str().unwrap_or("?")));
+            }
+            // What ran in the page's world so far, read there, while this page is still the one written to.
+            let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+            let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+            let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+            assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+            from += AT_ONCE;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+    let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+    let title = page_title(&mut state).await;
+    eprintln!(
+        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters, {tried} written, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
+        kinds.len(),
+        unmade.len()
+    );
+    eprintln!("ran in the page's world: {which:?}; the page's title: {title}");
+    assert!(tried > 10_000, "the probe wrote to every setter");
+    assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+    assert!(!title.to_string().contains("ScriptReadableSession77"), "{title}");
+    assert!(unfinished.is_empty(), "a kind's writes never returned: {unfinished:?}");
+    // The mark is one this test can see: code that does run in the page's world (the one way the agent's world has,
+    // a script address given to the page's own location) leaves it, and it is read back.
+    let _ = execute_command(&json!({ "id": "known", "action": "evaluate", "script": "location.href = 'javascript:void(top.__ran=[424242])'; 1" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let seen = execute_command(&json!({ "id": "seen", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    assert_eq!(seen["data"]["result"].as_str(), Some("[424242]"), "code that runs in the page's world leaves a mark this test reads");
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
 /// A page-installed capture listener is present before guard arming; determine whether it suppresses command protection.
 #[tokio::test]
 #[ignore]
