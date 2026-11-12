@@ -2813,7 +2813,9 @@ mod tests {
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
             chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
             // Learned after its owner signed in, and the owner shown what it shares.
-            crate::testchain::sign_in(&n);
+            // The owner's wallet is the node's own key here, so the node lists and is paid under its own identity and
+            // signs its listing itself (a wallet apart from the node signs each listing: `owner_nodes` tests that).
+            crate::testchain::sign_in_as(&n, &chain::owner_signer(keys).unwrap());
             crate::autolist::previewed();
             store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
             assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
