@@ -37,8 +37,16 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
     if let Some((word, _)) = linked.iter().max_by_key(|(_, n)| *n) {
         return Some(word.clone());
     }
-    // A longer wording an answer offers: `iphone 15 pro` beside `iphone 15`.
-    let longer = |leaf: &str| asked.iter().any(|a| a.chars().count() >= 2 && leaf.to_lowercase().starts_with(&format!("{} ", a.to_lowercase())));
+    // A wording an answer offers beside the asked one: a longer one (`lamp shade` beside `lamp`), or one that opens
+    // with the same word and goes on otherwise (`iphone 16` beside `iphone 15`). What a site offers beside a search
+    // is a search it answers.
+    let longer = |leaf: &str| {
+        let leaf = leaf.to_lowercase();
+        asked.iter().map(|a| a.to_lowercase()).any(|a| {
+            let opens = a.split_whitespace().next().filter(|w| w.chars().count() >= 3 && a.contains(' '));
+            a.chars().count() >= 2 && (leaf.starts_with(&format!("{a} ")) || opens.is_some_and(|w| leaf.starts_with(&format!("{w} "))))
+        })
+    };
     trace
         .exchanges
         .iter()
@@ -46,6 +54,61 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
         .filter_map(|e| e.own_json())
         .flat_map(|v| unbrowse_learn::slots::json_leaves(&v).into_iter().map(|(_, leaf)| leaf).collect::<Vec<_>>())
         .find(|leaf| a_word(leaf) && longer(leaf))
+}
+
+/// Of the pieces of a page's path taken for the caller's values (`in_path`: name and value), those the site says are
+/// its address. One walk cannot tell `/search/lamps/` from `/lamps/search/`: a page hands both words on to its calls.
+/// The site can: the page is asked for with one piece at a time replaced by a word nobody searches for, and a piece
+/// whose replacement is no page at all (404, 410) while another's still is one is part of the address, not a value.
+/// With one piece, or when every replacement is gone or none is, nothing is concluded. `status_of` is the site's
+/// status for an address, None when it did not answer.
+pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], status_of: &mut impl FnMut(&str) -> Option<u16>) -> Vec<String> {
+    if in_path.len() < 2 {
+        return Vec::new();
+    }
+    let gone: Vec<(String, Option<bool>)> = in_path
+        .iter()
+        .map(|(_, value)| {
+            let there = experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other));
+            (value.clone(), there.map(|status| matches!(status, 404 | 410)))
+        })
+        .collect();
+    let (is_gone, stays) = (gone.iter().any(|(_, g)| *g == Some(true)), gone.iter().any(|(_, g)| *g == Some(false)));
+    if !(is_gone && stays) {
+        return Vec::new();
+    }
+    gone.into_iter().filter(|(_, g)| *g == Some(true)).map(|(value, _)| value).collect()
+}
+
+/// `in_path` without the pieces the site says are its address (`of_the_address`), asked over plain HTTP. A value that
+/// was named for its place (`part1`) because the word before it was taken for a value too is named for that word.
+pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut status_of = |address: &str| -> Option<u16> {
+        let mut transport = unbrowse_learn::http::ChromeFetch::new().ok()?;
+        let req = unbrowse_learn::replay::Request { method: "GET".into(), url: address.parse().ok()?, exchange: 0, headers: Vec::new(), body: None };
+        unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok().map(|got| got.status)
+    };
+    let address = of_the_address(url, &in_path, &mut status_of);
+    if address.is_empty() {
+        return in_path;
+    }
+    eprintln!("   [trial] {} of the path {} the page's address, not the caller's: the site has no page without {}", address.join(", "), if address.len() == 1 { "is" } else { "are" }, if address.len() == 1 { "it" } else { "them" });
+    renamed(url, in_path, &address)
+}
+
+fn renamed(url: &str, in_path: Vec<(String, String)>, address: &[String]) -> Vec<(String, String)> {
+    let segments: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect())).unwrap_or_default();
+    in_path
+        .into_iter()
+        .filter(|(_, value)| !address.contains(value))
+        .map(|(name, value)| {
+            let before = segments.iter().position(|p| *p == value).and_then(|at| at.checked_sub(1)).map(|at| &segments[at]);
+            match before {
+                Some(word) if address.contains(word) && name.starts_with("part") => (word.clone(), value),
+                _ => (name, value),
+            }
+        })
+        .collect()
 }
 
 /// Whether `route`, called with `word` in place of each word the page was asked, answers it: the answer says the
@@ -78,13 +141,14 @@ fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>
 /// having said it back. Not answering it, the page is walked for that word; the call that walk picks is kept in
 /// `route`'s place when the site answers it for this page's word too, and dropped when it does not. With no other
 /// word on the page, or a route that cannot be asked, `route` stands as it was.
-pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url: &str, goal: &str, id: &str, who: &str) -> Route {
-    let (word, asked) = {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Route {
+    let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
+    let word = {
         let guard = walks.0.locked();
         let Some(w) = guard.get(walk) else { return route };
-        let asked: Vec<String> = walk_inputs(url, &path_inputs(url, goal, &w.trace).0).into_iter().map(|i| i.value).collect();
         match another_word(&w.trace, url, &asked) {
-            Some(word) => (word, asked),
+            Some(word) => word,
             None => return route,
         }
     };
@@ -179,8 +243,32 @@ mod tests {
         let offers = seen("GET", "https://shop.example/api/complete?q=lamp", r#"{"suggestions":["lamp","lamp shade","lamp oil"]}"#, false);
         let trace = Trace { exchanges: vec![seen("GET", url, "<html></html>", true), offers], inputs: Vec::new() };
         assert_eq!(another_word(&trace, url, &["lamp".to_string()]).as_deref(), Some("lamp shade"));
+        let siblings = seen("GET", "https://shop.example/api/expand?q=iphone+15", r#"{"query":[{"queryTerm":"iphone"},{"queryTerm":"iphone15"},{"queryTerm":"iphone 16"}]}"#, false);
+        let page = "https://shop.example/s?q=iphone+15";
+        let trace = Trace { exchanges: vec![seen("GET", page, "<html></html>", true), siblings], inputs: Vec::new() };
+        assert_eq!(another_word(&trace, page, &["iphone 15".to_string()]).as_deref(), Some("iphone 16"), "a wording that opens the same and goes on otherwise");
         let bare = Trace { exchanges: vec![seen("GET", url, "<html></html>", true)], inputs: Vec::new() };
         assert_eq!(another_word(&bare, url, &["lamp".to_string()]), None);
+    }
+
+    /// The site says which pieces of a path are its address: asked for with one piece replaced, the page is gone
+    /// for the route word and still a page for the value. The value is then named for the word before it. A site
+    /// that answers the same for both, or does not answer, says nothing.
+    #[test]
+    fn a_piece_whose_replacement_is_no_page_is_the_address() {
+        let url = "https://shop.example/search/iphone%2015/";
+        let in_path = vec![("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())];
+        let mut site = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
+        let address = of_the_address(url, &in_path, &mut site);
+        assert_eq!(address, vec!["search".to_string()]);
+        assert_eq!(renamed(url, in_path.clone(), &address), vec![("search".to_string(), "iphone 15".to_string())]);
+        let mut all_gone = |_: &str| Some(404);
+        assert!(of_the_address(url, &in_path, &mut all_gone).is_empty(), "every replacement gone says nothing");
+        let mut refused = |_: &str| Some(403);
+        assert!(of_the_address(url, &in_path, &mut refused).is_empty(), "a door says nothing");
+        let mut silent = |_: &str| None;
+        assert!(of_the_address(url, &in_path, &mut silent).is_empty());
+        assert!(of_the_address(url, &in_path[1..], &mut site).is_empty(), "one piece has nothing to be told from");
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
