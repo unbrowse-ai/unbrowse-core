@@ -282,6 +282,42 @@ fn what_two_walks_agree_the_answer_is() {
     }
 }
 
+/// The recipes a second walk lets the learner fit: for each site walked twice, the picked call's route built with the
+/// other walk as an earlier sighting, and each field it made a recipe. Prints; it judges nothing.
+#[test]
+fn the_recipes_a_second_walk_fits() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    let only = std::env::var("UNBROWSE_GRAPH_SITES").unwrap_or_default();
+    store::scratch_home("corpus-recipes");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if !only.is_empty() && !only.split(',').any(|s| s.trim() == said("site")) {
+            continue;
+        }
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+    }
+    for (site, walks) in &by_site {
+        let [(url, goal, first), (_, _, second)] = &walks[..] else { continue };
+        let one = read(url, goal, first.clone(), &[]);
+        let Some(i) = first.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == one.call) else { continue };
+        let mut trace = first.clone();
+        trace.inputs = walk_inputs(url, &path_inputs(url, goal, &trace).0);
+        let Ok(route) = route_of(&trace, i, goal, url, true, &[], &[(second.clone(), Vec::new())]) else { continue };
+        let recipes: Vec<String> = route.graph.steps.iter().flat_map(|s| s.fields.iter().map(move |f| (s, f))).filter_map(|(s, f)| match &f.class {
+            unbrowse_learn::Class::Recipe { recipe } => Some(format!("{} at {} of {}: {:?} joined by {:?} over {:?}", if f.loc.to_string().starts_with("query") { "QUERY" } else { "header" }, f.loc, s.url.split('?').next().unwrap_or_default(), recipe.algo, recipe.separator, recipe.parts)),
+            _ => None,
+        }).collect();
+        println!("{site}: {} | browser {} | {} recipe(s)", one.call, route.browser_assisted, recipes.len());
+        recipes.iter().for_each(|r| println!("    {r}"));
+    }
+}
+
 /// The reader itself, on a walk small enough to read by eye: the site's search call is kept over the page that
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]

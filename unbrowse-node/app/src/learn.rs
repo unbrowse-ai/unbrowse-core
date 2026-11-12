@@ -945,7 +945,11 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
         .map(|(_, w)| w)
         .filter(|w| {
             let Ok(u) = url::Url::parse(&w.url) else { return false };
-            u.host_str().map(site_of).as_deref() == Some(site.as_str()) && u.path() == path
+            // The same page: its address, or the same address asked for another value in its path (as many pieces,
+            // most of them the same). A walk of the page for a second word is a second sighting of its calls.
+            let (here, there): (Vec<&str>, Vec<&str>) = (path.split('/').collect(), u.path().split('/').collect());
+            let alike = here.len() == there.len() && here.iter().zip(&there).filter(|(a, b)| a == b).count() * 2 >= here.len();
+            u.host_str().map(site_of).as_deref() == Some(site.as_str()) && (u.path() == path || alike)
         })
         .collect();
     found.sort_by_key(|w| std::cmp::Reverse(w.at));
