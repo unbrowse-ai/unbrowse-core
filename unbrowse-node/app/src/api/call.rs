@@ -82,11 +82,22 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
+    do_call_as_seen(node, a, id, inputs, fields, None).await
+}
+
+/// The same, for a caller that chose the route by what it was when it looked (`seen_write`: whether it changed the
+/// site then). A route is kept under its call's name, and a learn behind an answer may write another body under that
+/// name (`learn::verify_learned`): a route seen as a read that changes the site by the time it is loaded to run is
+/// not the route that was chosen, and is not sent. The check is made on the very record the call runs.
+pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>, seen_write: Option<bool>) -> Result<Value, Fail> {
     if store::load_settings().paused {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
+    if seen_write == Some(false) && route.as_ref().is_some_and(|r| r.write) {
+        return Err((StatusCode::CONFLICT, "the route changed since it was chosen: it read then, and now it changes the site. Nothing was sent; ask again".into()));
+    }
     if route.is_none() && !is_network_entry(&id) {
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
