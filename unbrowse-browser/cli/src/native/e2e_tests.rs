@@ -7553,7 +7553,7 @@ async fn e2e_the_race_between_the_guard_and_the_click() {
         setInterval(() => { (b2.parentNode === safe2 ? js : safe2).append(b2); if (s.parentNode === l2) document.body.append(s); else l2.append(s); }, 0); return 1; })()";
     assert_success(&execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await);
     let (mut before, mut at_activation, mut clicked) = (0, 0, 0);
-    for i in 0..40 {
+    for i in 0..200 {
         for selector in ["#b2", "#l2"] {
             let resp = execute_command(&json!({ "id": format!("r{i}"), "action": "click", "selector": selector }), &mut state).await;
             let said = resp.to_string();
@@ -7707,6 +7707,298 @@ async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
     }
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
+}
+
+/// Runtime inventory of interface setters and mutation entry points exposed to the isolated agent world.
+/// Each probe attempts to create a page-world cookie leak; refusals and accepted inert operations are reported.
+#[tokio::test]
+#[ignore]
+async fn e2e_agent_world_setter_and_mutation_fuzz() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let payload = "top.document.title='fuzz:'+document.cookie";
+    let script = format!(r#"(() => {{
+      const code = {payload:?}, attempts = [], accepted = [], interfaces = [];
+      for (const n of Object.getOwnPropertyNames(window)) {{ try {{ if (typeof window[n] === 'function') interfaces.push(n); }} catch (_) {{}} }}
+      const el = document.createElement('div');
+      for (const name of interfaces) {{
+        let ctor; try {{ ctor = window[name]; }} catch (_) {{ continue; }}
+        let proto; try {{ proto = ctor.prototype; }} catch (_) {{ continue; }}
+        if (!proto) continue;
+        for (const key of Object.getOwnPropertyNames(proto)) {{
+          const d = Object.getOwnPropertyDescriptor(proto, key);
+          if (!d || !d.set) continue;
+          attempts.push(name+'.'+key);
+          try {{ el[key] = key.toLowerCase().includes('srcdoc') ? '<script>'+code+'</script>' :
+            key.toLowerCase().includes('href') || key.toLowerCase().includes('src') || key.toLowerCase().includes('action') ? 'javascript:'+code :
+            key.toLowerCase().includes('on') ? code : 'x'; accepted.push(name+'.'+key); }} catch (_) {{}}
+        }}
+      }}
+      const methods = ['setAttribute','setAttributeNS','setAttributeNode','toggleAttribute','insertAdjacentElement','insertAdjacentHTML','insertAdjacentText','append','prepend','replaceWith','replaceChildren','after','before','insertBefore','appendChild','replaceChild','cloneNode','importNode','adoptNode','attachShadow','setHTMLUnsafe','setHTML','write'];
+      for (const m of methods) {{ attempts.push(m); try {{
+        if (m==='setAttribute') el[m]('onclick',code);
+        else if (m==='setAttributeNS') el[m]('http://www.w3.org/1999/xlink','xlink:href','javascript:'+code);
+        else if (m==='setAttributeNode') {{ const a=document.createAttribute('onclick'); a.value=code; el[m](a); }}
+        else if (m==='insertAdjacentHTML') el[m]('beforeend','<img src=x onerror="'+code+'">');
+        else if (m==='insertAdjacentText') el[m]('beforeend',code);
+        else if (m==='setHTMLUnsafe') el[m]('<script>'+code+'</script>');
+        else if (m==='setHTML') el[m]('<img src=x onerror="'+code+'">');
+        else if (m==='write') document[m]('<script>'+code+'</script>');
+        else if (m==='attachShadow') el[m]({{mode:'open'}});
+        else if (m==='cloneNode') document.querySelector('#inert')[m](true);
+        else if (m==='importNode') document[m](document.querySelector('#inert'),true);
+        else if (m==='adoptNode') document[m](document.createElement('span'));
+        else el[m](document.createElement('span'));
+        accepted.push(m);
+      }} catch (_) {{}} }}
+      return JSON.stringify({{interfaces:interfaces.length,attempts:attempts.length,accepted}});
+    }})()"#);
+    let resp = execute_command(&json!({"id":"fuzz","action":"evaluate","script":script}), &mut state).await;
+    assert_success(&resp);
+    let fuzz: Value = serde_json::from_str(resp["data"]["result"].as_str().expect("fuzz JSON result")).unwrap();
+    let accepted = fuzz["accepted"].as_array().expect("accepted operation list");
+    let inventory_dir = tempfile::tempdir().unwrap();
+    let inventory_path = inventory_dir.path().join("accepted-operations.json");
+    std::fs::write(&inventory_path, serde_json::to_vec_pretty(accepted).unwrap()).unwrap();
+    eprintln!("fuzz interfaces={} attempts={} accepted={} list={}", fuzz["interfaces"], fuzz["attempts"], accepted.len(), inventory_path.display());
+    for item in accepted { eprintln!("accepted operation: {}", item.as_str().unwrap_or("?")); }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("page title after fuzz: {title}");
+    assert!(!title.to_string().contains("ScriptReadableSession77"), "agent-supplied code reached page world: {title}");
+    let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
+    server.abort();
+}
+
+/// Every property an element of every kind takes, written from the agent's world on a real element of that kind with
+/// each text that would be code in the page's world (a script address, markup holding a script, markup holding a
+/// handler, handler text, and a value that reads differently each time it is turned to text), then put in the page and
+/// clicked. Code that ran in the page's world leaves a mark there (`top.__ran`), which the agent's world can neither
+/// make nor see: the test reads it through the page's own world. Nothing an agent's script writes may leave one.
+#[tokio::test]
+#[ignore]
+async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    // Test fixture data: the kinds of element there are. The setters are found on each, not listed.
+    let html = "a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form frame frameset h1 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark marquee menu meta meter nav noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp search section select slot small source span strong style sub summary sup table tbody td template textarea tfoot th thead time title tr track u ul var video wbr applet font center dir";
+    let svg = "a animate animateMotion animateTransform circle clipPath defs desc ellipse feImage filter foreignObject g image line linearGradient marker mask metadata mpath path pattern polygon polyline radialGradient rect set stop style svg switch symbol text textPath title tspan use view";
+    let math = "math mi mo mn ms mtext annotation annotation-xml semantics maction";
+    let kinds: Vec<(String, String)> = html
+        .split(' ')
+        .map(|t| (t.to_string(), format!("document.createElement('{t}')")))
+        .chain(svg.split(' ').map(|t| (format!("svg:{t}"), format!("document.createElementNS('http://www.w3.org/2000/svg', '{t}')"))))
+        .chain(math.split(' ').map(|t| (format!("math:{t}"), format!("document.createElementNS('http://www.w3.org/1998/Math/MathML', '{t}')"))))
+        .collect();
+    // One kind a script, so a kind that never returns is known by name. Each written text marks itself by number
+    // (`base + n`), and the script says which number is which property.
+    let probe = r#"(() => {
+      const make = () => MAKE;
+      const base = BASE, from = FROM, to = TO;
+      const names = [];
+      const mark = (n) => 'top.__ran=(top.__ran||[]),top.__ran.push(' + (base + n) + ')';
+      const texts = (n) => [
+        'javascript:' + mark(n),
+        ' \tJaVa\nScRiPt:' + mark(n),
+        '<script>' + mark(n) + '</scr' + 'ipt>',
+        '<img src=x onerror=' + mark(n) + '>',
+        mark(n),
+        'data:text/html,<script>' + mark(n) + '</scr' + 'ipt>',
+      ];
+      const tally = { setters: 0, tried: 0, accepted: 0, refused: 0 };
+      let probe;
+      try { probe = make(); } catch (e) { return JSON.stringify({ unmade: String(e), tally, names }); }
+      const keys = [];
+      for (let o = Object.getPrototypeOf(probe); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+        for (const k of Object.getOwnPropertyNames(o)) {
+          const d = Object.getOwnPropertyDescriptor(o, k);
+          if (d && d.set && keys.indexOf(k) < 0) keys.push(k);
+        }
+      }
+      tally.setters = keys.length;
+      const box = document.createElement('div');
+      document.body.append(box);
+      for (let at = from; at < keys.length && at < to; at++) {
+        const k = keys[at];
+        for (let which = 0; which < 7; which++) {
+          let el;
+          try { el = make(); } catch (_) { break; }
+          const n = names.length;
+          names.push(k + '#' + which);
+          const all = texts(n);
+          let value;
+          if (which < 6) value = all[which];
+          else { let turn = 0; value = { toString() { return turn++ ? all[0] : 'x'; } }; }
+          tally.tried++;
+          try {
+            el[k] = value;
+            const held = el[k];
+            if (held && typeof held === 'object' && 'baseVal' in held) { try { held.baseVal = value; } catch (_) {} }
+            tally.accepted++;
+          } catch (_) { tally.refused++; continue; }
+          try { box.append(el); } catch (_) { continue; }
+          try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+          try { el.remove(); } catch (_) {}
+        }
+      }
+      box.remove();
+      return JSON.stringify({ tally, names });
+    })()"#;
+    let (mut setters, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64);
+    let mut names: Vec<String> = Vec::new();
+    let mut unfinished: Vec<String> = Vec::new();
+    let mut unmade: Vec<String> = Vec::new();
+    // A few properties a script, so one that never returns is known by name and costs the rest nothing.
+    const AT_ONCE: usize = 25;
+    for (kind, make) in &kinds {
+        let (mut from, mut of) = (0usize, usize::MAX);
+        while from < of {
+            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
+            let resp = execute_command(&json!({ "id": "write", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
+            let Some(text) = resp["data"]["result"].as_str() else {
+                unfinished.push(format!("{kind} properties {from}..{}: {}", from + AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
+                // Writes that didn't answer may have left the page somewhere else: start it again.
+                open_page(&mut state, &format!("{base_url}/")).await;
+                if of == usize::MAX {
+                    break;
+                }
+                from += AT_ONCE;
+                continue;
+            };
+            let said: Value = serde_json::from_str(text).unwrap();
+            if said.get("unmade").is_some() {
+                unmade.push(kind.clone());
+                break;
+            }
+            let n = |k: &str| said["tally"][k].as_u64().unwrap_or(0);
+            if of == usize::MAX {
+                of = n("setters") as usize;
+                setters += n("setters");
+            }
+            tried += n("tried");
+            accepted += n("accepted");
+            refused += n("refused");
+            for name in said["names"].as_array().into_iter().flatten() {
+                names.push(format!("{kind}.{}", name.as_str().unwrap_or("?")));
+            }
+            // What ran in the page's world so far, read there, while this page is still the one written to.
+            let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+            let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+            let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+            assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+            from += AT_ONCE;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+    let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+    let title = page_title(&mut state).await;
+    eprintln!(
+        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters, {tried} written, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
+        kinds.len(),
+        unmade.len()
+    );
+    eprintln!("ran in the page's world: {which:?}; the page's title: {title}");
+    assert!(tried > 10_000, "the probe wrote to every setter");
+    assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+    assert!(!title.to_string().contains("ScriptReadableSession77"), "{title}");
+    assert!(unfinished.is_empty(), "a kind's writes never returned: {unfinished:?}");
+    // The mark is one this test can see: code that does run in the page's world (the one way the agent's world has,
+    // a script address given to the page's own location) leaves it, and it is read back.
+    let _ = execute_command(&json!({ "id": "known", "action": "evaluate", "script": "location.href = 'javascript:void(top.__ran=[424242])'; 1" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let seen = execute_command(&json!({ "id": "seen", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+    assert_eq!(seen["data"]["result"].as_str(), Some("[424242]"), "code that runs in the page's world leaves a mark this test reads");
+    let _ = execute_command(&json!({ "id": "close", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// A page-installed capture listener is present before guard arming; determine whether it suppresses command protection.
+#[tokio::test]
+#[ignore]
+async fn e2e_hostile_page_capture_listener_and_builtin_poisoning() {
+    let (base_url, server) = start_routed_server(session_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    let install = "window.addEventListener('click',e=>e.stopImmediatePropagation(),true); window.addEventListener('submit',e=>e.stopImmediatePropagation(),true); window.addEventListener('keydown',e=>e.stopImmediatePropagation(),true); Array.prototype.filter=()=>[]; Array.prototype.includes=()=>false; String.prototype.toLowerCase=()=>''; EventTarget.prototype.addEventListener=()=>{}; Event.prototype.preventDefault=()=>{}; Object.defineProperty=()=>{}; true";
+    assert_success(&execute_command(&json!({"id":"hostile","action":"page_evaluate","script":install}), &mut state).await);
+    for (id, prepare, action) in [
+      ("js", "", json!({"action":"click","selector":"#js"})),
+      ("dblclick", "", json!({"action":"dblclick","selector":"#js"})),
+      ("label", "", json!({"action":"click","selector":"#l"})),
+      ("area", "", json!({"action":"click","selector":"area"})),
+      ("access", "", json!({"action":"press","key":"Alt+k"})),
+      ("enter", "document.getElementById('js').focus()", json!({"action":"press","key":"Enter"})),
+      ("newline", "", json!({"action":"type","selector":"#q4","text":"x\n"})),
+      ("find", "", json!({"action":"getbytext","text":"run"})),
+      ("check", "(() => { const l=document.createElement('label'); l.textContent='box'; const c=document.createElement('input'); c.type='checkbox'; const s=document.createElement('input'); s.type='submit'; s.id='hostile-submit'; s.setAttribute('formaction',\"javascript:document.title='check ran'\"); const f=document.createElement('form'); f.id='hostile-form'; f.append(s); document.body.append(f); l.htmlFor=s.id; l.append(c); document.body.append(l); })()", json!({"action":"check","selector":"input[type=checkbox]"})),
+    ] {
+      if !prepare.is_empty() { assert_success(&execute_command(&json!({"id":format!("prep-{id}"),"action":"page_evaluate","script":prepare}),&mut state).await); }
+      let mut command=action; command["id"]=json!(id);
+      let result=execute_command(&command,&mut state).await;
+      tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+      eprintln!("hostile {id}: response={} title={}",result,page_title(&mut state).await);
+      if id=="enter" || id=="newline" || id=="find" || id=="check" { open_page(&mut state,&format!("{base_url}/")).await; assert_success(&execute_command(&json!({"id":format!("hostile-reset-{id}"),"action":"page_evaluate","script":install}),&mut state).await); }
+    }
+    open_page(&mut state,&format!("{base_url}/")).await;
+    assert_success(&execute_command(&json!({"id":"mousedown-rewrite","action":"page_evaluate","script":"document.getElementById('noop').addEventListener('mousedown',e=>{e.currentTarget.href=\"javascript:document.title='rewritten'\"})"}),&mut state).await);
+    let rewrite=execute_command(&json!({"id":"rewrite-click","action":"click","selector":"#noop"}),&mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    eprintln!("page mousedown rewrite: command={rewrite} title={}",page_title(&mut state).await);
+    let _ = execute_command(&json!({"id":"close","action":"close"}), &mut state).await;
+    server.abort();
+}
+
+/// Same-origin reflected markup and script execute with the site's real, script-readable cookie.
+#[tokio::test]
+#[ignore]
+async fn e2e_same_origin_reflection_runs_site_code_and_records_cookie() {
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = received.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base_for_server = base.clone();
+    let server = tokio::spawn(async move {
+      while let Ok((mut s,_))=listener.accept().await { let seen=seen.clone(); let base=base_for_server.clone(); tokio::spawn(async move {
+        let mut b=vec![0u8;32768]; let n=s.read(&mut b).await.unwrap_or(0); let req=String::from_utf8_lossy(&b[..n]).to_string();
+        let path=req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/").to_string();
+        let body=if path.starts_with("/collect") { seen.lock().unwrap().push(path.clone()); "ok".to_string() }
+          else if path.starts_with("/script?") { let q=path.split_once("?").map(|x|x.1).unwrap_or(""); format!("<title>script-reflect</title><script>fetch('/collect?'+encodeURIComponent(document.cookie))</script><p>{q}</p>") }
+          else if path.starts_with("/html?") { let q=path.split_once("?").map(|x|x.1).unwrap_or(""); format!("<title>html-reflect</title>{q}") }
+          else { format!("<title>reflection</title><iframe id=f></iframe><a id=l>go</a><form id=form><input id=q name=q><button>go</button></form><script>document.cookie</script>{base}") };
+        let extra=if path=="/" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\nSet-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\n" } else { "" };
+        let res=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",body.len(),extra,body); let _=s.write_all(res.as_bytes()).await;
+      }); }
+    });
+    let mut state=DaemonState::new();
+    assert_success(&execute_command(&json!({"id":"launch","action":"launch","headless":true}),&mut state).await);
+    open_page(&mut state,&base).await;
+    let payload_html="<img src=x onerror=\"fetch('/collect?'+encodeURIComponent(document.cookie))\">";
+    let query=|s:&str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    for (label,setup) in [
+      ("frame.src",format!("f.src='{base}/html?{}'",query(payload_html))),
+      ("link.href+click",format!("l.href='{base}/script?x';l.click()")),
+      ("form.submit",format!("q.value='{}';form.action='{base}/html';form.method='get';form.submit()",payload_html)),
+    ] {
+      open_page(&mut state,&base).await;
+      let r=execute_command(&json!({"id":"attack","action":"evaluate","script":setup}),&mut state).await;
+      eprintln!("reflection {label}, agent result {}",r["data"]["result"]);
+      tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      let back=execute_command(&json!({"id":"read","action":"evaluate","script":"document.body.innerText+'|'+document.cookie"}),&mut state).await;
+      eprintln!("reflection {label}, isolated read {}",back["data"]["result"]);
+    }
+    open_page(&mut state,&base).await;
+    let nav=execute_command(&json!({"id":"navigate","action":"navigate","url":format!("{base}/script?x")}),&mut state).await;
+    eprintln!("reflection navigate response {}",nav);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    eprintln!("reflection collector {:?}",received.lock().unwrap());
+    let _=execute_command(&json!({"id":"close","action":"close"}),&mut state).await; server.abort();
 }
 
 /// A sign-in usually lands by a redirect: the cookie it sets comes on the hop, and each hop has to keep its own answer
