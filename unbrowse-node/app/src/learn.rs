@@ -407,6 +407,12 @@ const RESTING_SITES_MOST: usize = 4096;
 /// When each site's door last refused a walk of this node's, while it runs.
 static REFUSED: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
 
+/// The site's door was met: its page, seen in the node's browser, no longer asks for anyone. The rest a refusal
+/// began ends with it, since the next walk opens in a browser the site has let through.
+pub(crate) fn the_door_was_met(site: &str) {
+    REFUSED.locked().remove(&site_of(site));
+}
+
 /// How much of a site's rest is left, `since` its door refused a walk: None once it has rested.
 fn rest_left(since: Duration) -> Option<Duration> {
     REST_AFTER_REFUSAL.checked_sub(since).filter(|left| !left.is_zero())
@@ -1617,9 +1623,38 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
 /// recorded them; None when it couldn't say, which is read as a walk that may have been at an address with a fragment.
 #[allow(clippy::too_many_arguments)]
 fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)], visited: Option<&[String]>) -> Result<Route, String> {
-    let picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
+    let mut picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
     let walked = trace;
+    // A page the door let the browser through to by its own form: the door stood at the page's address, posted its
+    // answer back there, and the site served the page. The post is the door's last step, its fields the door's
+    // tokens, dead once used. The page a person asked for is that address fetched as any page is.
+    let through_a_door = |e: &Exchange| {
+        e.is_main_document()
+            && e.method.eq_ignore_ascii_case("POST")
+            && trace.exchanges.iter().take_while(|d| !std::ptr::eq(*d, e)).any(|d| {
+                d.is_main_document() && d.method.eq_ignore_ascii_case("GET") && d.url == e.url && unbrowse_learn::page::a_door(d.status, d.response_body.as_deref().unwrap_or_default(), &d.url)
+            })
+    };
+    let as_asked = |e: &Exchange| {
+        let mut page = e.clone();
+        page.method = "GET".into();
+        page.request_body = None;
+        page.request_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("origin"));
+        page
+    };
+    let passed: Vec<usize> = (0..trace.exchanges.len()).filter(|&i| through_a_door(&trace.exchanges[i])).collect();
+    let reread: Trace;
+    let trace = match passed.is_empty() {
+        true => trace,
+        false => {
+            reread = Trace { exchanges: trace.exchanges.iter().enumerate().map(|(i, e)| if passed.contains(&i) { as_asked(e) } else { e.clone() }).collect(), inputs: trace.inputs.clone() };
+            if passed.contains(&index) {
+                picked = reread.exchanges[index].clone();
+            }
+            &reread
+        }
+    };
     // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
     // without them.
     let mut lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
@@ -3471,6 +3506,17 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     let _over = Over(url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)));
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
     match verdict {
+        // A route that answers over plain calls, and that the site shows hears its caller, is not given up for one
+        // only the page can make: whoever named the other (a proposer reads two walks, never the cost of a call), the
+        // first already does the goal, faster, for every value.
+        Ok((route, by)) if route.id != first.id && needs_the_page(&route) && !needs_the_page(first) && {
+            let asked: Vec<String> = first.inputs.iter().filter_map(|i| i.default.clone()).collect();
+            hears(first, &asked) == Hears::Yes
+        } => {
+            let _ = store::drop_learned(&route.id);
+            let _ = store::save_route(first);
+            eprintln!("   [verify] {} {}{} stands: it answers plain and hears its caller, and the call {by} named needs the page", first.method, first.site, first.path.chars().take(40).collect::<String>());
+        }
         Ok((route, by)) if route.id != first.id => {
             let _ = store::retire_route(&first.id);
             eprintln!("   [verify] {} {}{} takes the place of {} {}{}, by {by}", route.method, route.site, route.path.chars().take(40).collect::<String>(), first.method, first.site, first.path.chars().take(40).collect::<String>());
@@ -3478,6 +3524,11 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
     }
+}
+
+/// Whether a route runs only with the page: a step of it is the page's own to make.
+fn needs_the_page(route: &Route) -> bool {
+    route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed())
 }
 
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {
@@ -6791,6 +6842,25 @@ mod tests {
         let trace = Trace { exchanges: vec![page, check], inputs: walk_inputs(url, &[], &[]) };
         let why = fails_goal(&trace.exchanges[1], "search the shop", url, &["umbrella".to_string()], url, &trace);
         assert!(why.is_some_and(|w| w.contains("a check")));
+    }
+
+    /// The walk that exposed it: an encyclopedia's search behind a door that stands at the page's own address, posts
+    /// its answer back there and is then served the page. The route was that post, with the door's tokens as its
+    /// body: replayed, the site answered a menu. The page is the address fetched as a page.
+    #[test]
+    fn a_page_reached_through_a_doors_own_form_is_asked_for_as_a_page() {
+        let url = "https://www.books.example/search?query=volcano";
+        let mut door = walked("GET", url, "<html><head><script>check()</script></head><body></body></html>", true);
+        door.status = 403;
+        let rows: String = (0..8).map(|n| format!("<li><a href=\"/topic/volcano-{n}\">Volcano article {n}</a></li>")).collect();
+        let mut through = walked("POST", url, &format!("<html><body><h1>Results</h1><ul>{rows}</ul></body></html>"), true);
+        through.request_body = Some("33e8e1ac=a1b2c3&f58a3b1b=d4e5f6".into());
+        through.request_headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        let trace = Trace { exchanges: vec![door, through], inputs: walk_inputs(url, &[], &[]) };
+        let route = route_of(&trace, 1, "search the encyclopedia", url, true, &[], &[], None).unwrap();
+        assert_eq!(route.method, "GET");
+        assert!(route.graph.steps.last().unwrap().body.is_none() && !route.write);
+        assert!(route.inputs.iter().any(|i| i.name == "query"));
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
