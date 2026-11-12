@@ -514,20 +514,24 @@ pub fn replay_ledgered(
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
         // A signature whose recipe the walk proved is computed here, from the request as it stands and the session it
-        // carries: no page, no scripts, no bridge. Only a header is carried — a recipe over a body or a query value
-        // would change what the request sends, and stays the page's for now.
+        // carries: no page, no scripts, no bridge. A header is set on the request; a value in the address is written
+        // into it, last, from the address's other values as they are sent. One in a body stays the page's for now.
         for f in &step.fields {
             if let Class::Recipe { recipe } = &f.class {
-                let Loc::Header(name) = &f.loc else {
-                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
-                };
                 let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
                 let cookies = sent_cookies(&req);
-                let Some(value) = crate::signing::compute(recipe, &req, text.as_deref(), &cookies) else {
-                    return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() });
-                };
-                req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-                req.headers.push((name.clone(), value));
+                let made = crate::signing::compute(recipe, &req, text.as_deref(), &cookies);
+                match (&f.loc, made) {
+                    (Loc::Header(name), Some(value)) => {
+                        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                        req.headers.push((name.clone(), value));
+                    }
+                    (Loc::Query(key), Some(value)) => {
+                        let others: Vec<(String, String)> = req.url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                        req.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
+                    }
+                    _ => return Err(ReplayError::NeedsBrowser { step: n, url: req.url.to_string(), loc: f.loc.clone() }),
+                }
             }
         }
         // A producer carried as a program is run here too, from the request as it stands: the verifier proved it on the
