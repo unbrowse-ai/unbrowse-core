@@ -890,6 +890,11 @@ fn realize(
                         // list is shorter (a search that found twelve where the walk's found eighteen), and the
                         // list sent is as long as the list read. Its end is cut where the body is written.
                         _ if follows_a_list(step, &f.loc, origin.exchange) && responses.contains_key(&origin.exchange) => continue,
+                        // A header an earlier answer's own header filled (a request id a server stamps on its
+                        // answers) is not there when that step was answered another way: by the browser going to
+                        // the page, which hands over the page and not its headers. The header goes unsent, and the
+                        // site says whether it needed it; a call refused for it fails as any refused call does.
+                        Loc::Header(_) if matches!(origin.at, crate::provenance::At::Header { .. }) && responses.contains_key(&origin.exchange) => continue,
                         _ => {
                             // Name what a page that answered didn't hold: a page whose state moved is diagnosed from
                             // the pointer, not from the step it landed in. (A step with no answer yet is the fast
