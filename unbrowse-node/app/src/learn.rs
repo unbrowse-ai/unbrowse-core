@@ -3050,7 +3050,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
         Ok(route) => match hears(&route, &asked_values(url, &in_path)) {
             Hears::Deaf(names) => {
                 eprintln!("   [hears] a plain request for {} answers the same whatever {} says: the page is walked", route.path.chars().take(60).collect::<String>(), names.join(", "));
-                let _ = store::give_way(&route.id);
+                let _ = store::drop_learned(&route.id);
                 Plain::Page(None)
             }
             Hears::Yes => {
@@ -3512,7 +3512,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             None if unheard.len() < 2 && words_asked(&route, &query_values).is_empty() && !words_of(&query_values).is_empty() && !route.write && route.socket.is_none() => {
                 let words = words_of(&query_values);
                 eprintln!("   [hears] {} {}{}: no input of it takes {}, so it can be asked no other", route.method, route.site, route.path.chars().take(60).collect::<String>(), words.join(", "));
-                let _ = store::give_way(&route.id);
+                let _ = store::drop_learned(&route.id);
                 unheard.push((index, words));
                 continue;
             }
@@ -3527,7 +3527,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 Hears::Deaf(names) => {
                     eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
                     if unheard.len() < 2 {
-                        let _ = store::give_way(&route.id);
+                        let _ = store::drop_learned(&route.id);
                         unheard.push((index, names));
                         continue;
                     }
