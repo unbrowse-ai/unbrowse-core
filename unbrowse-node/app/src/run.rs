@@ -793,12 +793,17 @@ impl Scrub<'_> {
     }
 }
 
-/// A path fragment distinctive enough to find the target again in a fresh walk: the longest constant segment.
+/// A path fragment distinctive enough to find the target again in a fresh walk: the longest constant segment of the
+/// path. Never of the query: a repair looks for the fragment in a call's path, and a query longer than every segment
+/// (a GraphQL call's `operationName=…&variables=…`) was a fragment no call's path could hold.
 fn fragment(url: &str) -> String {
     url.splitn(4, '/')
         .nth(3)
         .unwrap_or_default()
-        .split(['/', '?'])
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
         .filter(|s| !s.contains('{') && !s.is_empty())
         .max_by_key(|s| s.len())
         .unwrap_or_default()
@@ -942,6 +947,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// The walk that exposed it: a GraphQL search at `/graphql?operationName=…&variables=…`. Its query is longer than
+    /// its one path segment, was taken as the fragment, and the repair never found the call in the page it walked.
+    #[test]
+    fn the_fragment_a_repair_looks_for_is_of_the_path() {
+        assert_eq!(fragment("https://news.example/graphql?wp-site=aje&operationName=SearchQuery&variables=%7B%22query%22%3A%22climate%22%7D"), "graphql");
+        assert_eq!(fragment("https://shop.example/api/v2/{path[2]}/search-results?q={q}"), "search-results");
+    }
 
     fn route() -> store::Route {
         serde_json::from_value(serde_json::json!({

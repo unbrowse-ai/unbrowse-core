@@ -975,6 +975,10 @@ impl RouteClient {
         // never moves the route, and its session, onto another host the root page also called.
         let origin = self.graph.steps.last().map(|s| origin_of(&s.url));
         let fresh_trace = sighting.trace.clone();
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let on_path: Vec<String> = fresh_trace.exchanges.iter().filter(|e| e.url.path().contains(frag.as_str())).map(|e| format!("{} {} {}", e.method, e.status, e.url.as_str().chars().take(110).collect::<String>())).collect();
+            eprintln!("   [heal] the walk of {root} saw {} calls, {} at {frag}: {:?}", fresh_trace.exchanges.len(), on_path.len(), on_path.iter().take(4).collect::<Vec<_>>());
+        }
         let mut g = match rebuilt(&self.graph, sighting.trace, &method, &frag, origin.as_deref(), &self.excluded) {
             Ok(g) => g,
             Err(why) => {
@@ -1807,8 +1811,8 @@ impl Fetch for Runner {
         // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
         // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
         let for_another_value = page != walked_page;
-        let key = format!("{} {}", req.method.to_uppercase(), req.url.path());
-        if let Some(found) = self.signed.borrow().get(&key) {
+        let key = page_call_key(&req.method, req.url.as_str());
+        if let Some(found) = the_pages_call(&self.signed.borrow(), &key) {
             return Some(found.clone());
         }
         // A page already booted at this address has already made the calls this run read: take this step's from that
@@ -1888,10 +1892,9 @@ impl Fetch for Runner {
                         // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
                         let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();
                         for c in calls {
-                            let path = url::Url::parse(&c.url).map(|u| u.path().to_string()).unwrap_or_default();
-                            made.insert(format!("{} {}", c.method.to_uppercase(), path), c);
+                            made.insert(page_call_key(&c.method, &c.url), c);
                         }
-                        let found = made.get(&key).cloned();
+                        let found = the_pages_call(&made, &key).cloned();
                         made_last = Some(made);
                         if let Some(f) = found.as_ref() {
                             if attempt > 0 && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -1943,9 +1946,11 @@ impl Fetch for Runner {
         if made.is_empty() {
             return None;
         }
-        eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if made.iter().any(|(k, _)| *k == key) { "including" } else { "none" }, key);
-        *self.signed.borrow_mut() = made.into_iter().collect();
-        self.signed.borrow().get(&key).cloned()
+        // The browser keys a call by its method and path alone; here each is keyed as a step is, by its operation too.
+        let made: HashMap<String, crate::sandbox::Signed> = made.into_iter().map(|(_, c)| (page_call_key(&c.method, &c.url), c)).collect();
+        eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if the_pages_call(&made, &key).is_some() { "including" } else { "none" }, key);
+        *self.signed.borrow_mut() = made;
+        the_pages_call(&self.signed.borrow(), &key).cloned()
     }
 
     /// What the store holds of a session step's cookies, when it holds them all. A jar short of any leaves the step to
@@ -2432,6 +2437,33 @@ fn target_may_run_alone(graph: &Graph, judged: bool) -> bool {
     !before.is_empty() && !tied && !changes_the_site && !writes_on_a_writes_cookie && !asks_before
 }
 
+/// How one of the page's own calls is named, to find the call a step stands for among them: its method, its path,
+/// and the values its query fixes that read as names (letters only: `operationName=SearchQuery`). A page that asks
+/// one address for two operations makes two calls, and by method and path alone the step took whichever came last.
+fn page_call_key(method: &str, address: &str) -> String {
+    let Ok(u) = url::Url::parse(address) else { return format!("{} {address}", method.to_uppercase()) };
+    let mut names: Vec<String> = u.query_pairs().filter(|(_, v)| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.')).map(|(k, v)| format!("{k}={v}")).collect();
+    names.sort();
+    match names.is_empty() {
+        true => format!("{} {}", method.to_uppercase(), u.path()),
+        false => format!("{} {} [{}]", method.to_uppercase(), u.path(), names.join(",")),
+    }
+}
+
+/// The page's call that `key` names: the one keyed the same, or, where the names differ (a setting the page chose
+/// another value for), the only call the page made with that method at that path. Two or more leave nothing to
+/// choose by, and none is taken.
+fn the_pages_call<'m>(made: &'m HashMap<String, crate::sandbox::Signed>, key: &str) -> Option<&'m crate::sandbox::Signed> {
+    let bare = |k: &str| k.split(" [").next().unwrap_or_default().to_string();
+    made.get(key).or_else(|| {
+        let mut at_its_path = made.iter().filter(|(k, _)| bare(k) == bare(key));
+        match (at_its_path.next(), at_its_path.next()) {
+            (Some((_, only)), None) => Some(only),
+            _ => None,
+        }
+    })
+}
+
 fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
     ex.method == method && origin_of(ex.url.as_str()) == origin && ex.url.path().contains(frag)
 }
@@ -2439,7 +2471,22 @@ fn heals_onto(ex: &Exchange, method: &str, frag: &str, origin: &str) -> bool {
 /// The chain a heal's fresh walk gives the route, or why it can't have one: the walk shows no target on the route's
 /// `origin`, it has no place for the route's inputs, or it reaches a host the owner excluded.
 fn rebuilt(old: &Graph, trace: crate::trace::Trace, method: &str, frag: &str, origin: Option<&str>, excluded: &[String]) -> Result<Graph, String> {
-    let mut g = crate::graph::build(std::slice::from_ref(&trace), |ex| origin.is_some_and(|o| heals_onto(ex, method, frag, o))).map_err(|e| format!("rebuild failed: {e}"))?;
+    // The same operation, where the route's call names one: a value its query fixes that reads as a name (letters, no
+    // digits: `operationName=SearchQuery`) is the same in the call the repair takes. Another operation at the address
+    // (a ticker beside the search) is not the route's call, and a chain rebuilt on it answers something else.
+    let names: Vec<(String, String)> = old
+        .steps
+        .last()
+        .into_iter()
+        .flat_map(|s| &s.fields)
+        .filter_map(|f| match (&f.loc, &f.class) {
+            (Loc::Query(k), crate::graph::Class::Constant { value, .. } | crate::graph::Class::Unconfirmed { value }) => Some((k.clone(), value.clone())),
+            _ => None,
+        })
+        .filter(|(_, v)| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.'))
+        .collect();
+    let same_operation = |ex: &Exchange| names.iter().all(|(k, v)| ex.url.query_pairs().find(|(q, _)| q == k).is_none_or(|(_, sent)| sent == v.as_str()));
+    let mut g = crate::graph::build(std::slice::from_ref(&trace), |ex| origin.is_some_and(|o| heals_onto(ex, method, frag, o)) && same_operation(ex)).map_err(|e| format!("rebuild failed: {e}"))?;
     if !carry_inputs(old, &mut g) {
         return Err("the fresh sighting has no place for the route's inputs; keeping the old chain".into());
     }
@@ -2573,6 +2620,51 @@ mod tests {
         // A route saved before the page field existed still gets the page the sighting walked.
         let g = rebuilt(&old(None), trace(), "POST", "/api/search", Some("https://shop.example"), &[]).expect("a rebuilt chain");
         assert_eq!(g.page.as_deref(), Some("https://shop.example/search"));
+    }
+
+    /// A step is found among the page's own calls by its operation, not only its address; a call whose names differ
+    /// is still taken where it is the only one the page made there.
+    #[test]
+    fn a_step_takes_the_pages_call_of_its_own_operation() {
+        let signed = |url: &str| crate::sandbox::Signed { method: "GET".into(), url: url.into(), headers: Vec::new(), body: None, modules: Vec::new(), values: Vec::new() };
+        let made = |urls: &[&str]| urls.iter().map(|u| (page_call_key("GET", u), signed(u))).collect::<HashMap<_, _>>();
+        let (search, ticker) = ("https://news.example/graphql?operationName=SearchQuery&variables=%7B%7D", "https://news.example/graphql?operationName=TickerQuery&variables=%7B%7D");
+        let key = page_call_key("GET", search);
+        assert_eq!(the_pages_call(&made(&[ticker, search]), &key).map(|c| c.url.as_str()), Some(search));
+        assert!(the_pages_call(&made(&[ticker, "https://news.example/graphql?operationName=OtherQuery"]), &key).is_none(), "two others: nothing to choose by");
+        assert_eq!(the_pages_call(&made(&["https://shop.example/api/list?sort=newest"]), &page_call_key("GET", "https://shop.example/api/list?sort=price")).map(|c| c.url.as_str()), Some("https://shop.example/api/list?sort=newest"));
+    }
+
+    /// The walk that exposed it: a news search at an address its page also asks for a ticker, each named in one query
+    /// key. A repair that took whichever call it met last at that address rebuilt the route on the ticker, and the
+    /// search answered the ticker. The repair takes the call of the operation the route names.
+    #[test]
+    fn a_repair_takes_the_call_of_the_operation_the_route_names() {
+        let ex = |op: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: format!("https://news.example/graphql?operationName={op}&q=climate").parse().unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let old: Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page_origin": "https://news.example",
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://news.example/graphql?operationName=SearchQuery&q={q}", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "query", "key": "operationName" }, "class": "unconfirmed", "value": "SearchQuery" },
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "climate" }
+                ] }]
+        }))
+        .unwrap();
+        let walk = Trace { exchanges: vec![ex("SearchQuery", r#"{"data":{"posts":[{"title":"a"}]}}"#), ex("TickerQuery", r#"{"data":{"breaking":null}}"#)], inputs: vec![crate::trace::Input::new("q", "climate")] };
+        let g = rebuilt(&old, walk, "GET", "graphql", Some("https://news.example"), &[]).expect("a rebuilt chain");
+        assert!(g.steps.last().unwrap().url.contains("operationName=SearchQuery"), "{}", g.steps.last().unwrap().url);
     }
 
     /// The flags a graph carries say what its fields are: a place the caller fills is no longer one the page computes
