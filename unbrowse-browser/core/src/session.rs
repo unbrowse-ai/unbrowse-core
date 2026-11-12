@@ -419,6 +419,21 @@ mod tests {
         assert!(remembered.exists(), "a window in the remembered profile leaves it where it is");
     }
 
+    /// A body Chrome hands over encoded is text when its bytes are: an answer of one record a line comes that way,
+    /// because Chrome reads its type as no text. Bytes that are no text stay out.
+    #[test]
+    fn a_body_handed_over_encoded_is_text_when_its_bytes_are() {
+        use base64::Engine;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let lines = "{\"title\":\"kettle one\"}\n{\"title\":\"kettle two\"}\n";
+        assert_eq!(body_text(lines, false).as_deref(), Some(lines), "text handed over as text is itself");
+        assert_eq!(body_text(&b64(lines.as_bytes()), true).as_deref(), Some(lines), "text handed over encoded is decoded");
+        assert_eq!(body_text(&b64("caf\u{e9} \u{6c34}".as_bytes()), true).as_deref(), Some("caf\u{e9} \u{6c34}"));
+        assert_eq!(body_text(&b64(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), true), None, "a compiled module is no text");
+        assert_eq!(body_text(&b64(&[0xff, 0xd8, 0xff, 0xe0]), true), None, "nor is an image");
+        assert_eq!(body_text("not base64 at all!", true), None);
+    }
+
     #[test]
     fn capture_lines_parse_and_bad_lines_skip() {
         let dir = std::env::temp_dir().join(format!("core-session-test-{}", std::process::id()));
@@ -1787,16 +1802,29 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
     None
 }
 
-/// The response's body while Chrome still holds it. Binary bodies come back base64-encoded; they are never a
-/// route's answer, so they are left out rather than decoded.
+/// The response's body while Chrome still holds it, as text. Chrome hands a body over encoded when the type the
+/// site gave it is not one Chrome reads as text, and that says nothing of the bytes: an answer of one record a line,
+/// or data under a type of the site's own, is text all the same. So what a body is is read from its bytes
+/// ([`body_text`]), and only one that isn't text is left out.
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
     client
         .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
         .await
         .ok()
-        .filter(|b| !b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false))
-        .and_then(|b| b.get("body").and_then(|x| x.as_str()).map(|s| s.to_string()))
+        .and_then(|b| body_text(b.get("body").and_then(|x| x.as_str())?, b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false)))
         .unwrap_or_default()
+}
+
+/// A body as text: as it is when Chrome handed it over as text, and decoded when Chrome encoded it and its bytes are
+/// text (UTF-8, with nothing a text never holds: no NUL). Bytes that aren't text (an image, a compiled module) are no
+/// text, whatever their type says.
+fn body_text(body: &str, encoded: bool) -> Option<String> {
+    if !encoded {
+        return Some(body.to_string());
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
+    String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
 }
 
 /// How much of a body the walk keeps. A server-rendered page carries the state its scripts are handed (and the
