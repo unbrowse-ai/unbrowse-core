@@ -15,6 +15,7 @@ It runs against a scratch node only: it refuses the owner's port, and any addres
     python3 run_bank.py run --cases search-cases.json --sites etsy.com --out run.json --samples /private/dir --after-judge
     python3 run_bank.py report --out run.json --reads reads.json --result mcp-runs/<date>.json
     python3 run_bank.py compare --out run.json
+    python3 run_bank.py census --node-home <scratch>/home/node --out run.json --census census/baseline.json
 """
 import argparse
 import hashlib
@@ -1119,6 +1120,72 @@ def command_compare(args):
     return 1 if result["regressed"] else 0
 
 
+# What binds a call to the browser, read from what the run saw of its site: a challenge or a denial is a door, a login
+# wall wants a person. Anything else that still needed a browser is not yet placed. A line that says so itself wins.
+BOUND_BY = ("person", "entropy", "door", "unplaced")
+NOT_AN_ANSWER = ("ok_but_wrong", "blocked", "requires_account")
+
+
+def bound_by(line, outcome):
+    said = line.get("bound_by")
+    if said in BOUND_BY:
+        return said
+    return {"blocked": "door", "requires_account": "person"}.get(outcome, "unplaced")
+
+
+def census(lines, outcomes=None):
+    """Counts a run's calls by the highest rung each reached (made.jsonl: one line per call, `learn.rung`), and how
+    many answered with no browser process: coverage without a browser is browserless_answered / calls. `outcomes`
+    maps a site to what the run decided of it; a call of a site whose answers were wrong, blocked or behind a login
+    answered nothing, whatever it said of itself."""
+    outcomes = outcomes or {}
+    by_rung = {str(r): 0 for r in range(6)}
+    answered = browserless_answered = model_calls = 0
+    browser_calls = []
+    for line in lines:
+        rung = line["rung"]
+        if not isinstance(rung, int) or not 0 <= rung <= 5:
+            raise ValueError(f"a call's rung is 0 to 5, not {rung!r}")
+        outcome = outcomes.get(line.get("site"))
+        ok = bool(line.get("ok")) and outcome not in NOT_AN_ANSWER
+        by_rung[str(rung)] += 1
+        answered += ok
+        model_calls += int(line.get("model_requests", 0))
+        if rung <= 3:
+            browserless_answered += ok
+        else:
+            browser_calls.append({"case": line.get("site"), "route": line.get("route"), "rung": rung, "ok": ok, "bound_by": bound_by(line, outcome)})
+    return {
+        "calls": len(lines),
+        "answered": answered,
+        "browserless_answered": browserless_answered,
+        "by_rung": by_rung,
+        "browser_calls": browser_calls,
+        "model_calls": model_calls,
+    }
+
+
+def made_lines(home):
+    path = Path(home) / "made.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def command_census(args):
+    lines = made_lines(args.node_home)
+    if not lines:
+        print(f"no calls in {Path(args.node_home) / 'made.jsonl'}", file=sys.stderr)
+        return 1
+    outcomes = {s["site"]: s.get("outcome") for s in load(args.out, {"sites": []})["sites"]} if args.out else {}
+    result = census(lines, outcomes)
+    result["from"] = {"node_home": str(args.node_home), "run": args.out, "commit": args.commit}
+    Path(args.census).write_text(json.dumps(result, indent=1) + "\n")
+    share = result["browserless_answered"] / result["calls"]
+    print(f"{result['calls']} calls, {result['browserless_answered']} answered with no browser ({share:.1%}); by rung {result['by_rung']}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1172,6 +1239,13 @@ def main(argv=None):
     compared.add_argument("--out", required=True)
     compared.add_argument("--summary")
     compared.set_defaults(func=command_compare)
+
+    counted = commands.add_parser("census")
+    counted.add_argument("--node-home", required=True, help="the scratch node's home: its made.jsonl is what is counted")
+    counted.add_argument("--out", help="the run's results, so a site's wrong or blocked answers don't count as answered")
+    counted.add_argument("--commit", help="the commit the node was built from")
+    counted.add_argument("--census", required=True, help="where the counts are written")
+    counted.set_defaults(func=command_census)
 
     args = parser.parse_args(argv)
     return args.func(args)
