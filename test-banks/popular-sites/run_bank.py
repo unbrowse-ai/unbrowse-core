@@ -1123,7 +1123,17 @@ def command_compare(args):
 # What binds a call to the browser, read from what the run saw of its site: a challenge or a denial is a door, a login
 # wall wants a person. Anything else that still needed a browser is not yet placed. A line that says so itself wins.
 BOUND_BY = ("person", "entropy", "door", "unplaced")
-NOT_AN_ANSWER = ("ok_but_wrong", "blocked", "requires_account")
+# The outcomes of a site whose answers were right: only its calls count as answered. A no-results answer the node
+# counted as an error is still a right answer.
+RIGHT = ("pass", "pass_after_retry", "pass_after_judge", "pass_after_hands", "false_failure")
+
+
+def outcome_of(site, outcomes):
+    """What the run decided of the site a call went to. A route's site is a host of the site the run names
+    (`www.shop.example`, `api.shop.example` for `shop.example`), so the longest name it sits at or under decides."""
+    site = (site or "").lower()
+    under = [name for name in outcomes if site == name or site.endswith("." + name)]
+    return outcomes[max(under, key=len)] if under else None
 
 
 def bound_by(line, outcome):
@@ -1136,8 +1146,8 @@ def bound_by(line, outcome):
 def census(lines, outcomes=None):
     """Counts a run's calls by the highest rung each reached (made.jsonl: one line per call, `learn.rung`), and how
     many answered with no browser process: coverage without a browser is browserless_answered / calls. `outcomes`
-    maps a site to what the run decided of it; a call of a site whose answers were wrong, blocked or behind a login
-    answered nothing, whatever it said of itself."""
+    maps a site to what the run decided of it; only a call of a site whose answers the run found right answered,
+    whatever the call said of itself. A call of a site the run says nothing of is taken at its word."""
     outcomes = outcomes or {}
     by_rung = {str(r): 0 for r in range(6)}
     answered = browserless_answered = model_calls = 0
@@ -1146,8 +1156,8 @@ def census(lines, outcomes=None):
         rung = line["rung"]
         if not isinstance(rung, int) or not 0 <= rung <= 5:
             raise ValueError(f"a call's rung is 0 to 5, not {rung!r}")
-        outcome = outcomes.get(line.get("site"))
-        ok = bool(line.get("ok")) and outcome not in NOT_AN_ANSWER
+        outcome = outcome_of(line.get("site"), outcomes)
+        ok = bool(line.get("ok")) and (outcome is None or outcome in RIGHT)
         by_rung[str(rung)] += 1
         answered += ok
         model_calls += int(line.get("model_requests", 0))
@@ -1173,13 +1183,18 @@ def made_lines(home):
 
 
 def command_census(args):
-    lines = made_lines(args.node_home)
+    """One census over one run or several: each scratch node's calls, and what each run decided of its sites."""
+    lines = [line for home in args.node_home for line in made_lines(home)]
     if not lines:
-        print(f"no calls in {Path(args.node_home) / 'made.jsonl'}", file=sys.stderr)
+        print(f"no calls in {', '.join(str(Path(h) / 'made.jsonl') for h in args.node_home)}", file=sys.stderr)
         return 1
-    outcomes = {s["site"]: s.get("outcome") for s in load(args.out, {"sites": []})["sites"]} if args.out else {}
+    outcomes = {}
+    for out in args.out or []:
+        for s in load(out, {"sites": []})["sites"]:
+            outcomes[s["site"]] = judge_site(s.get("checks", []), retried=bool(s.get("retried_timeout")))
     result = census(lines, outcomes)
-    result["from"] = {"node_home": str(args.node_home), "run": args.out, "commit": args.commit}
+    result["from"] = {"node_home": [str(h) for h in args.node_home], "run": args.out, "commit": args.commit}
+    result["sites"] = outcomes
     Path(args.census).write_text(json.dumps(result, indent=1) + "\n")
     share = result["browserless_answered"] / result["calls"]
     print(f"{result['calls']} calls, {result['browserless_answered']} answered with no browser ({share:.1%}); by rung {result['by_rung']}")
@@ -1241,8 +1256,8 @@ def main(argv=None):
     compared.set_defaults(func=command_compare)
 
     counted = commands.add_parser("census")
-    counted.add_argument("--node-home", required=True, help="the scratch node's home: its made.jsonl is what is counted")
-    counted.add_argument("--out", help="the run's results, so a site's wrong or blocked answers don't count as answered")
+    counted.add_argument("--node-home", required=True, action="append", help="a scratch node's home: its made.jsonl is what is counted (repeat for several runs)")
+    counted.add_argument("--out", action="append", help="a run's results, so only the calls of sites it found right count as answered (repeat for several runs)")
     counted.add_argument("--commit", help="the commit the node was built from")
     counted.add_argument("--census", required=True, help="where the counts are written")
     counted.set_defaults(func=command_census)

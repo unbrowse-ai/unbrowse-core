@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from run_bank import census, made_lines
+from run_bank import census, judge_site, made_lines
 
 
 def line(site, rung, ok=True, **more):
@@ -30,11 +30,25 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["browserless_answered"], 1)
         self.assertEqual(result["calls"], 3)
 
+    def test_a_route_on_a_host_of_the_site_takes_the_sites_outcome(self):
+        lines = [line("www.shop.example", 0), line("api.shop.example", 0), line("shop.example", 0), line("notshop.example", 0), line("other.example", 0)]
+        result = census(lines, {"shop.example": "blocked", "example": "pass"})
+        self.assertEqual(result["answered"], 2, "the three hosts of the blocked site answered nothing; the longest name decides")
+
+    def test_a_site_the_node_could_not_do_answered_nothing_though_its_calls_said_ok(self):
+        result = census([line("a.example", 0), line("b.example", 0), line("c.example", 0)], {"a.example": "fail", "b.example": "false_failure", "c.example": "pass_after_retry"})
+        self.assertEqual((result["answered"], result["browserless_answered"]), (2, 2))
+
     def test_every_call_that_needed_a_browser_says_what_binds_it(self):
         lines = [line("door.example", 5, ok=False), line("login.example", 4), line("other.example", 5), line("said.example", 4, bound_by="entropy")]
         result = census(lines, {"door.example": "blocked", "login.example": "requires_account", "other.example": "pass"})
         self.assertEqual([c["bound_by"] for c in result["browser_calls"]], ["door", "person", "unplaced", "entropy"])
         self.assertEqual([c["case"] for c in result["browser_calls"]], ["door.example", "login.example", "other.example", "said.example"])
+
+    def test_a_sites_outcome_is_read_from_its_checks(self):
+        passed = [{"step": s, "outcome": "pass"} for s in ("first", "replay", "call_unrelated", "no_results", "recheck")]
+        self.assertEqual(judge_site(passed), "pass")
+        self.assertEqual(judge_site(passed[:-1] + [{"step": "recheck", "outcome": "blocked"}]), "blocked")
 
     def test_model_requests_are_added_up(self):
         self.assertEqual(census([line("a.example", 0, model_requests=2), line("a.example", 0)])["model_calls"], 2)

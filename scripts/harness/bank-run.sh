@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs the regression bank on a scratch node built from the current checkout, then counts its calls by rung.
+#   sh scripts/harness/bank-run.sh <scratch folder> <census file> [sites csv]
+#
+# Keep <scratch folder> short (the browser's socket path holds it). CHROME names the browser when none is on the path.
+# It goes to live sites, read only, at the bank's own pace: run it alone, and not while anything else is building.
+set -eu
+dir=${1:?scratch folder}
+census=${2:?census file}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+bank=$root/test-banks/popular-sites
+sites=${3:-$(python3 -I -c "import json;print(','.join(json.load(open('$bank/regression.json'))['sites']))")}
+
+cd "$root"
+cargo build --locked --manifest-path unbrowse-node/Cargo.toml --bin unbrowse-node 2>&1 | tail -1
+[ -x unbrowse-browser/cli/target/debug/agent-browser ] || cargo build --locked --manifest-path unbrowse-browser/cli/Cargo.toml 2>&1 | tail -1
+
+rm -rf "$dir"
+sh "$bank/scratch-node.sh" "$dir"
+trap 'kill "$(cat "$dir/node.pid")" 2>/dev/null || true' EXIT
+
+cd "$bank"
+echo "$sites" | tr ',' '\n' | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
+  echo "== batch $batch"
+  python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$dir/token" --cases search-cases.json \
+    --sites "$batch" --seed "$(date -u +%F)" --out "$dir/reads.json" --node-home "$dir/home/node" \
+    --node-log "$dir/node.log" --guard-log "$dir/guard.log" 2>&1 | tail -4 || echo "batch failed: $batch"
+done
+python3 run_bank.py compare --out "$dir/reads.json" --summary "$dir/reads.md" || true
+python3 run_bank.py census --node-home "$dir/home/node" --out "$dir/reads.json" --commit "$(git -C "$root" rev-parse --short HEAD)" --census "$census"
+echo BANK_RUN_DONE
