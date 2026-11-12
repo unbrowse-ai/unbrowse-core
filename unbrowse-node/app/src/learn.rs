@@ -1338,23 +1338,46 @@ pub(crate) fn spaced_as_the_site_writes(route: Route) -> Route {
 }
 
 fn spaced_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
-    use unbrowse_learn::graph::Written;
+    use unbrowse_learn::graph::{Class, Held, Written};
+    use unbrowse_learn::Loc;
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return route;
     }
     let Some(step) = route.graph.steps.len().checked_sub(1) else { return route };
-    let Some(at) = route.graph.steps[step].held.iter().position(|h| matches!(h.loc, unbrowse_learn::Loc::Path(_))) else { return route };
+    // The route as it was learned: what comes back unless the site answers another writing.
+    let learned = route.clone();
+    // The word held in a piece of the address, or a piece that is the word itself: the same question either way, and
+    // the second is asked as the first, the piece kept as walked with the word held in it.
+    let at = match route.graph.steps[step].held.iter().position(|h| matches!(h.loc, Loc::Path(_))) {
+        Some(at) => at,
+        None => {
+            let target = &mut route.graph.steps[step];
+            let Some((n, name, word)) = target.fields.iter().find_map(|f| match (&f.loc, &f.class) {
+                (Loc::Path(n), Class::Input { name, secret: false, default: Some(word), .. }) => Some((*n, name.clone(), word.clone())),
+                _ => None,
+            }) else {
+                return route;
+            };
+            let Some(f) = target.fields.iter_mut().find(|f| f.loc == Loc::Path(n)) else { return route };
+            f.class = Class::Constant { value: word.clone(), origin: None };
+            target.held.push(Held { loc: Loc::Path(n), input: name, sits: word, written: Written::Plain });
+            target.held.len() - 1
+        }
+    };
     let name = route.graph.steps[step].held[at].input.clone();
     let Some(word) = route.inputs.iter().find(|i| i.name == name).and_then(|i| i.default.clone()).filter(|d| !d.contains(char::is_whitespace) && d.chars().count() >= 2) else { return route };
     let mut inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     inputs.insert(name.clone(), NOBODYS_WORD.to_string());
-    let Some(nothing) = answers(&route.graph, &inputs).map(|v| said_lines(&v, &[NOBODYS_WORD])) else { return route };
+    // A site with no page for a word nobody searches for says nothing: every line of a writing's answer is its own.
+    let nothing = answers(&route.graph, &inputs).map(|v| said_lines(&v, &[NOBODYS_WORD])).unwrap_or_default();
     inputs.insert(name, format!("{word} {word}"));
     // Each writing is asked, and the one whose answer says the most of its own is the site's: a page that found
     // nothing still says the ask back in a line or two, so the first to differ at all is not it.
     let was = route.graph.steps[step].held[at].written;
     let mut best: Option<(usize, Written)> = None;
-    for written in [was, Written::Percent, Written::Dashed, Written::Plus] {
+    // A piece of an address is escaped when the address is written, so the ways to write two words in one are as
+    // they are (the space escaped there) and joined by dashes.
+    for written in [was, Written::Plain, Written::Dashed] {
         if best.is_some() && written == was {
             continue;
         }
@@ -1369,11 +1392,14 @@ fn spaced_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph
             best = Some((own, written));
         }
     }
-    if let Some((_, written)) = best.filter(|(_, w)| *w != was) {
-        eprintln!("   [route] two words go into the address as {written:?}: the site answered them so");
-        route.graph.steps[step].held[at].written = written;
+    match best.filter(|(_, w)| *w != was) {
+        Some((_, written)) => {
+            eprintln!("   [route] two words go into the address as {written:?}: the site answered them so");
+            route.graph.steps[step].held[at].written = written;
+            route
+        }
+        None => learned,
     }
-    route
 }
 
 /// The caller's word where the call carries it a second time inside a longer value, not as a word of its own (after
@@ -1432,12 +1458,10 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
     let Some(without) = answers(&route.graph, &moved).map(|v| said_lines(&v, &[NOBODYS_WORD])) else { return route };
     let mut with = route.graph.clone();
     with.steps[step].held.extend(proposed.iter().cloned());
-    // A call that fails with the word moved there too heard it; one that answers must share less with the walk.
+    // It must answer, and share less with the walk than it did without: a call that fails with the word moved there
+    // has shown nothing (a value a check reads breaks when any of it is changed).
     let shares = |now: &std::collections::BTreeSet<String>| was.intersection(now).count();
-    let hears_more = match answers(&with, &moved).map(|v| said_lines(&v, &[NOBODYS_WORD])) {
-        Some(now) => shares(&now) < shares(&without),
-        None => shares(&without) * 2 > was.len(),
-    };
+    let hears_more = answers(&with, &moved).map(|v| said_lines(&v, &[NOBODYS_WORD])).is_some_and(|now| shares(&now) < shares(&without));
     if hears_more {
         eprintln!("   [route] the word also rides inside {}: with it swapped there the site answers less of the walk", proposed.iter().map(|h| format!("{:?}", h.loc)).collect::<Vec<_>>().join(", "));
         route.graph = with;
@@ -2263,7 +2287,11 @@ fn subject_words(goal: &str) -> Vec<String> {
 /// call answers the goal when its answer names nothing (`data.availability[].restaurantId`) — the site answered by its
 /// own ids, not by repeating the words it was asked.
 fn names_the_goal(e: &Exchange, goal: &str) -> bool {
-    let subject = subject_words(goal);
+    // The site's own name is in every goal on the site and in many of its addresses (`…lazadarecommend.recommend`): a
+    // call that says it names the site, not what the goal asks of it.
+    let site = site_of(e.url.host_str().unwrap_or_default());
+    let own = site.split('.').next().unwrap_or_default().to_lowercase();
+    let subject: Vec<String> = subject_words(goal).into_iter().filter(|w| own.is_empty() || *w != own).collect();
     if subject.is_empty() {
         return false;
     }
@@ -2720,6 +2748,11 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
     // it anywhere, for all it links to, is a shell whose script draws the answer: it answers every value the same.
+    // A call answered with a door's page (a check a site puts in a call's way after the page loaded: it runs code,
+    // asks nothing and links nowhere) is the door, however much of the ask its own address carries along.
+    if !e.is_main_document() && unbrowse_learn::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url) {
+        return Some("its answer is a page that only waits on its own code: a check in the call's way, not the call's answer".into());
+    }
     if e.is_main_document() {
         let body = e.response_body.as_deref().unwrap_or_default();
         let values: Vec<&str> = asked.iter().map(String::as_str).collect();
@@ -5345,7 +5378,7 @@ mod tests {
             "provisional": false,
             "steps": [{
                 "exchange": 0, "method": "GET", "status": 200, "url": "https://www.recipes.example/search/{path[1]}", "needs_browser": false,
-                "held": [{ "loc": { "in": "path", "key": 1 }, "input": "search", "sits": "chicken", "written": "percent" }],
+                "held": [{ "loc": { "in": "path", "key": 1 }, "input": "search", "sits": "chicken", "written": "plain" }],
                 "fields": [{ "loc": { "in": "path", "key": 1 }, "class": "constant", "value": "chicken-", "origin": null }]
             }]
         }))
@@ -5360,9 +5393,20 @@ mod tests {
         assert_eq!(spaced_with(route.clone(), &mut dashes).graph.steps[0].held[0].written, Written::Dashed);
         // A site that answers the escaped space keeps it, and one that answers no writing is left as learned.
         let mut escaped = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| if i["search"] == "chicken chicken" { page("roast chicken recipe") } else { page("nothing matched, try these") };
-        assert_eq!(spaced_with(route.clone(), &mut escaped).graph.steps[0].held[0].written, Written::Percent);
+        assert_eq!(spaced_with(route.clone(), &mut escaped).graph.steps[0].held[0].written, Written::Plain);
         let mut none = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| page("nothing matched, try these");
-        assert_eq!(spaced_with(route, &mut none).graph.steps[0].held[0].written, Written::Percent);
+        assert_eq!(spaced_with(route.clone(), &mut none).graph.steps[0].held[0].written, Written::Plain);
+        // A piece that is the word itself (`/tag/<word>/`), on a site with no page at all for a word it does not
+        // know: asked the same way, and the piece becomes the walked word with the caller's held in it.
+        let mut whole = route;
+        whole.graph.steps[0].held.clear();
+        whole.graph.steps[0].fields = vec![unbrowse_learn::Field { loc: unbrowse_learn::Loc::Path(1), class: unbrowse_learn::Class::Input { name: "search".into(), secret: false, default: Some("chicken".into()), optional: false } }];
+        let mut tags = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| match (g.steps[0].held.first().map(|h| h.written), i["search"].as_str()) {
+            (Some(Written::Dashed), "chicken chicken") => page("roast chicken recipe"),
+            _ => None,
+        };
+        let out = spaced_with(whole, &mut tags);
+        assert_eq!(out.graph.steps[0].held.iter().map(|h| h.written).collect::<Vec<_>>(), [Written::Dashed]);
     }
 
     /// The walk that exposed it: a places search whose call sends the word as `q` and again inside a packed value,
@@ -6717,6 +6761,31 @@ mod tests {
         };
         assert_eq!(read("chicken | Recipes", "search recipes"), [("search".to_string(), "chicken".to_string())]);
         assert!(read("Search | Recipes", "search recipes").is_empty(), "the page never names itself by it");
+    }
+
+    /// The walk that exposed it: a shop's search, beside a recommendations call whose address holds the shop's own
+    /// name. The goal names the shop too, so that call "named the goal" and was kept over the search. A call that
+    /// says the site's name names the site.
+    #[test]
+    fn a_call_that_says_the_sites_own_name_does_not_name_the_goal() {
+        let recommend = walked("GET", "https://api.bigshop.example/h5/mtop.bigshoprecommend.recommend/1.0/", "{}", false);
+        assert!(!names_the_goal(&recommend, "search Bigshop products"));
+        let availability = walked("GET", "https://api.bigshop.example/gql?opname=ProductsAvailability", "{}", false);
+        assert!(names_the_goal(&availability, "search Bigshop products"));
+    }
+
+    /// The walk that exposed it: a shop whose search call was sent to a check, at an address that carries the page's
+    /// own and the searched word with it. Two walks agreed on that call and it was kept as the route. A call
+    /// answered with a door's page is the door.
+    #[test]
+    fn a_call_answered_with_a_checks_page_is_never_the_answer() {
+        let url = "https://www.shop.example/tag/umbrella/?q=umbrella";
+        let page = walked("GET", url, "<html><body><a href=\"/tag/umbrella/\">Umbrellas</a><p>40 items</p></body></html>", true);
+        let mut check = walked("GET", "https://www.shop.example/tag/umbrella/_check_/wait?data=umbrella", "<html><head><script>solve()</script></head><body><div id=\"box\"></div></body></html>", false);
+        check.response_mime = "text/html".into();
+        let trace = Trace { exchanges: vec![page, check], inputs: walk_inputs(url, &[], &[]) };
+        let why = fails_goal(&trace.exchanges[1], "search the shop", url, &["umbrella".to_string()], url, &trace);
+        assert!(why.is_some_and(|w| w.contains("a check")));
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
