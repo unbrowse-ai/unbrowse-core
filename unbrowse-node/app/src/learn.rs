@@ -3339,6 +3339,13 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 route.heard = store::Heard { probed: true, deaf: deaf_names.clone(), ..Default::default() };
                 let _ = store::save_route(&route);
             }
+            // A route that answers a real second word hears its caller: the site is not asked again with a word
+            // nobody searches for. Every plain call at learn time is one more ask of a site that counts them.
+            None if {
+                let (tried, answered) = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page);
+                route = tried;
+                answered
+            } => {}
             None => match hears(&route, &query_values) {
                 Hears::Deaf(names) => {
                     eprintln!("   [hears] {} {}{}: the same answer for a word nobody searches for, so it does not hear {}", route.method, route.site, route.path.chars().take(60).collect::<String>(), names.join(", "));
@@ -3353,10 +3360,6 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 Hears::Yes => {
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
-                    // It hears a word nobody searches for. Whether it answers another word someone does is asked of
-                    // the site too, with a word the page itself offers; a route that does not gives way to the call
-                    // the page makes for that word, when that one answers this page's word as well.
-                    route = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page);
                 }
                 Hears::Unasked(why) => eprintln!("   [hears] not asked: {why}"),
             },
