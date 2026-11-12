@@ -1331,15 +1331,15 @@ fn no_passed_line_past_the_cap() {
     drop(last);
 }
 
-/// A voucher counts every line and the passed ones (R3.13), and its total covers every line, failed ones too. The
-/// contract charges only the passed ones against it.
+/// A voucher counts every line and the passed ones (R3.13), and its total is the passed lines' amounts: the contract
+/// charges only passed lines against it, and a failed line draws nothing.
 #[test]
-fn a_voucher_counts_its_lines_and_covers_its_failures() {
+fn a_voucher_counts_its_lines_and_totals_its_passed_ones() {
     let l = |index: u64, amount: u64, passed: bool| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: U256::from(amount), passed, holders: vec![], bounty: U256::ZERO };
     let lines = [l(0, 10, true), l(1, 5, false), l(2, 7, true), l(3, 3, false)];
     let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::repeat_byte(3));
     assert_eq!((v.lines, v.passedLines), (4, 2));
-    assert_eq!(v.cumulative, U256::from(25u64), "the total is every line's, failed ones included");
+    assert_eq!(v.cumulative, U256::from(17u64), "the total is the passed lines', 10 and 7");
     let none = voucher_over(Address::ZERO, Address::ZERO, 9, &[], FixedBytes::ZERO);
     assert_eq!((none.lines, none.passedLines, none.cumulative), (0, 0, U256::ZERO));
 }
@@ -1972,7 +1972,8 @@ async fn a_server_of(chain: &Chain, route: &str) -> (unbrowse_core::MemoryStore,
 }
 
 /// A server never claims a failed line it holds (`decide.failed-fetch-always-free`): it keeps it only for the counts
-/// its stream signs, and sends only the passed ones. `cargo test -p unbrowse-node-app a_server_never_claims_a_failed_line -- --ignored`
+/// its stream signs while the stream's window is open, sends only the passed ones, and lets the failed one go once the
+/// window closes. `cargo test -p unbrowse-node-app a_server_never_claims_a_failed_line -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn a_server_never_claims_a_failed_line() {
@@ -1995,6 +1996,13 @@ async fn a_server_never_claims_a_failed_line() {
     let (a0, a1) = (agent_signer(&keys, 0).unwrap().address(), agent_signer(&keys, 1).unwrap().address());
     assert!(s.claimedOf(me, a0, epoch).call().await.unwrap().is_zero(), "the failed line was never charged");
     assert!((d.usdc_f(s.claimedOf(me, a1, epoch).call().await.unwrap()) - 0.25).abs() < 1e-9, "the passed line was paid");
+    assert_eq!(owed_of(me).len(), 1, "the failed line is kept while its window is open");
+    // Once its window closes it is let go, with nothing claimed, though no passed line is left to claim.
+    let length = d.blocks_per_epoch();
+    let head = p.get_block_number().await.unwrap();
+    let _: serde_json::Value = p.raw_request("anvil_mine".into(), (U256::from((epoch + 2) * length + 1 - head.min((epoch + 2) * length)),)).await.unwrap();
+    assert!(claim_owed(&chain, &server, ClaimWhen::Worth(CLAIM_GAS_SHARE)).await.unwrap().is_none(), "nothing sent");
+    assert!(owed_of(me).is_empty(), "the stale failed line is let go");
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -3230,6 +3238,47 @@ fn a_body_is_refused_when_the_deposit_cannot_cover_its_stream_and_what_is_owed()
     assert!(covers(u(13), u(100), &streams, fresh, u(6)).is_ok(), "6 + 3 + 4");
     assert!(covers(u(12), u(100), &streams, fresh, u(6)).is_err());
     assert!(covers(u(5), u(5), &[], fresh, u(5)).is_ok(), "nothing owed: the fee alone");
+}
+
+/// A key with a cap of 1.00 makes four fetches of 0.25 from one server, and all four fail: the chain charged nothing,
+/// and the voucher's total leaves the failures out (`voucher_over`), so the server holding those lines still releases
+/// the fifth body under the cap and the deposit.
+#[test]
+fn four_failures_worth_the_cap_leave_the_fifth_body_served() {
+    let u = U256::from;
+    let l = |index: u64| LeanSettlement::Line { index: U256::from(index), entryId: test_entry("route-a"), amount: u(25), passed: false, holders: vec![], bounty: U256::ZERO };
+    let lines: Vec<_> = (0..4).map(l).collect();
+    let v = voucher_over(Address::repeat_byte(1), Address::repeat_byte(2), 9, &lines, FixedBytes::ZERO);
+    assert!(v.cumulative.is_zero());
+    let held: Vec<PaidLine> = (0..4).map(|i| held_line(1, 2, i, v.cumulative.to(), 25, false)).collect();
+    let streams = streams_of(Address::repeat_byte(1), &held, Some((Address::repeat_byte(2), 9)), 9);
+    let stream = (Address::repeat_byte(2), 9);
+    assert_eq!(covers(u(100), u(100), &streams, stream, u(25)), Ok(()), "the fifth, under a cap of 100 cents with nothing charged");
+    assert_eq!(covers(u(25), u(100), &streams, stream, u(25)), Ok(()), "and a deposit of just its fee");
+    assert!(covers(u(100), u(20), &streams, stream, u(25)).unwrap_err().contains("cap"), "a cap the fee itself passes still refuses");
+}
+
+/// A server keeps a failed line only while its stream's window is open: once it closes the line is let go, with no
+/// claim and whatever the passed lines beside it do. A stale failed line doesn't hurry a claim of a passed one, and a
+/// server holding only failed lines has nothing worth a claim.
+#[test]
+fn a_servers_failed_lines_go_when_their_window_closes_and_hurry_no_claim() {
+    let at = |epoch: u64, index: u64, passed: bool| PaidLine { epoch, ..held_line(1, 2, index, 0, 1_000_000_000_000_000, passed) };
+    let held = vec![at(9, 0, false), at(10, 1, false), at(11, 2, false), at(9, 3, true)];
+    let key = |o: &PaidLine| owed_key(o);
+    assert!(stale_failures(&held, 10).is_empty(), "epoch 9 can still be claimed in 10");
+    assert_eq!(stale_failures(&held, 11), vec![key(&held[0])], "the failed line of 9 goes in 11; the passed one is the claim's");
+    assert_eq!(stale_failures(&held, 12), vec![key(&held[0]), key(&held[1])]);
+    assert!(stale_failures(&[at(12, 0, false)], 11).is_empty(), "an epoch ahead of the chain's isn't closed");
+    let usdc = |a: U256| a.to::<u128>() as f64 / 1e18;
+    let price = 1_000_000_000_000u128;
+    // One passed line of 0.001 in the current epoch isn't worth its gas at this price; a failed line of an older epoch
+    // beside it changes nothing.
+    let passed = at(11, 4, true);
+    assert!(!owed_due(std::slice::from_ref(&passed), 11, price, 0.10, usdc));
+    assert!(!owed_due(&[held[0].clone(), held[1].clone(), passed.clone()], 11, price, 0.10, usdc), "an old failure hurries nothing");
+    assert!(owed_due(&[at(10, 5, true), passed], 11, price, 0.10, usdc), "an old passed line does");
+    assert!(!owed_due(&held[..3], 12, price, 0.10, usdc), "failed lines alone are never worth a claim");
 }
 
 /// A server claims a payer's lines early once the deposit's headroom past every stream it holds falls below what the

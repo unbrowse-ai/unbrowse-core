@@ -811,12 +811,13 @@ pub struct Running {
     pub proofs: Vec<Vec<FixedBytes<32>>>,
 }
 
-/// The running voucher over `lines`, unsigned. Its total is every line's own units, failed lines included, so it
-/// covers each line it signs; the contract charges only passed lines against it, and never a failed one
-/// (`decide.failed-fetch-always-free`). It counts every line and the passed ones (R3.13): the payer's own word, which
-/// the contract doesn't read and a server holding the lines may check (`network::contradicts`).
+/// The running voucher over `lines`, unsigned. Its total is the passed lines' own units: the contract charges only
+/// passed lines, each against the total, and never a failed one (`decide.failed-fetch-always-free`), so the total covers
+/// every line a claim can pay and is what a server judges the payer's deposit and cap by (`covers`). It counts every
+/// line and the passed ones (R3.13): the payer's own word, which the contract doesn't read and a server holding the
+/// lines may check (`network::contradicts`).
 pub fn voucher_over(payer: Address, agent: Address, epoch: u64, lines: &[LeanSettlement::Line], root: FixedBytes<32>) -> LeanSettlement::Voucher {
-    let cumulative = lines.iter().fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
+    let cumulative = lines.iter().filter(|l| l.passed).fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
     let passed = lines.iter().filter(|l| l.passed).count();
     LeanSettlement::Voucher { payer, agent, epoch, cumulative, lines: lines.len() as u64, passedLines: passed as u64, receiptsRoot: root }
 }
@@ -880,15 +881,15 @@ impl ClaimGas {
 
 /// What a claim's gas limit must hold beyond what the claim uses: Settlement gives each coin leg all of its gas or
 /// reverts the claim with `LowGas`, so the least limit that goes through is far above the gas used. Measured on the
-/// final contracts (11 November 2026): one line used 491,587 gas and needed a limit of at least 2,384,661.
+/// final contracts (12 November 2026): one line used 474,056 gas and needed a limit of at least 2,329,070.
 pub const LEG_RESERVE: u64 = 1_900_000;
 
 /// The node's claim gas model: the receipts' `gasUsed` of claims the node itself sent on local Anvil
 /// (`claim_gas_is_a_call_plus_its_lines`, which fails if a claim takes more than this or the model drifts far above it).
-/// Measured 11 November 2026 on the final contracts (no graduation, the audit fixes in), each leg buying against the
-/// fetch's price anchors: 1, 2, 5, 10, 20 and 40 lines on one entry took 491,587, 557,953, 769,072, 1,105,522,
-/// 1,810,428 and 3,213,837 gas, and 10 lines on ten entries 3,583,964; the model is 1.00 to 1.02 times each, `call`
-/// rounded up past the 5,500 gas one line's claim varied by between runs. The devnet swaps through the stand-in pool:
+/// Measured 12 November 2026 on the final contracts (no graduation, the audit fixes in, no failure count), each leg
+/// buying against the fetch's price anchors: 1, 2, 5, 10, 20 and 40 lines on one entry took 474,056, 528,093, 715,471,
+/// 1,012,185, 1,631,909 and 2,889,087 gas, and 10 lines on ten entries 3,505,067; the model is 1.03 to 1.12 times
+/// each, above every case, and a claim of a few lines varied by about 6,500 gas between runs. The devnet swaps through the stand-in pool:
 /// on a network whose Settlement swaps through the v4 adapter a leg takes more (Settlement's own burn batch, 74,000
 /// more), which the claim's sending limit covers (`gas::swap_limit`) and this model doesn't.
 pub const CLAIM_GAS: ClaimGas = ClaimGas { call: 155_000, line: 70_000, earner: 275_000 };

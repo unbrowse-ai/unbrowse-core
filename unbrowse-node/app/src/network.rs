@@ -543,10 +543,11 @@ fn take_served(server: Address, payer: Address, agent: Address, entry: FixedByte
 
 // ---- receipts for served calls ----
 
-/// Checks a line a payer's agent sent for a call this node served, and keeps it to claim: the running voucher's
-/// signature under Settlement's domain, that its epoch can still be claimed, the agent's authorization, the line's
-/// proof, that it passed, that the voucher's total covers it, that it pays one of this node's live entries and at
-/// least that entry's fee, and that it pays for a body this node served and has no line for yet.
+/// Checks a line a payer's agent sent for a call this node served, and keeps it: the running voucher's signature under
+/// Settlement's domain, that its epoch can still be claimed, the agent's authorization, the line's proof, that the
+/// voucher's total covers it when it passed, that it pays one of this node's live entries and at least that entry's
+/// fee, and that it pays for a body this node served and has no line for yet. A passed line is kept to claim; a failed
+/// one only to check the stream's signed counts against (`contradicts`) and its total (`chain::streams_of`).
 pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), paid: &chain::PaidLine) -> Result<(), String> {
     let d = chain.deployed()?;
     let (v, l) = (paid.voucher(), paid.line());
@@ -558,13 +559,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
     if !claimable(v.epoch, epoch) {
         return Err("the voucher's epoch can't be claimed now".into());
     }
-    if l.amount > v.cumulative {
-        return Err("the line pays more than its voucher's total".into());
-    }
-    // A line no claim can pay is no payment: one naming more servers than a claim pays, or one the voucher's total
-    // can't cover beside the lines of the same stream this node keeps already.
-    let kept = chain::owed_of(v.payer).iter().filter(|o| o.agent == v.agent && o.epoch == v.epoch).fold(U256::ZERO, |sum, o| sum.saturating_add(o.amount));
-    claimable_line(l.holders.len(), l.amount, v.cumulative, kept)?;
+    within_voucher(paid, &chain::owed_of(v.payer))?;
     chain::check_voucher_key(chain, v.payer, v.agent, v.epoch).await?;
     if !chain::proves(v.receiptsRoot, chain::line_leaf(&l), &paid.proof) {
         return Err("the line isn't in the voucher".into());
@@ -596,6 +591,18 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
         Some(why) => Err(format!("this server doesn't serve {:#x} any more: {why}", v.payer)),
         None => kept,
     }
+}
+
+/// Whether a claim could pay `paid` beside the lines of its stream in `held`. The voucher's total is its passed lines'
+/// (`chain::voucher_over`) and a failed line is never claimed, so only a passed line is held to the total, beside the
+/// passed lines of the stream this node keeps already. Every line is held to the bound on servers.
+pub(crate) fn within_voucher(paid: &chain::PaidLine, held: &[chain::PaidLine]) -> Result<(), String> {
+    if paid.passed && paid.amount > paid.cumulative {
+        return Err("the line pays more than its voucher's total".into());
+    }
+    let same = |o: &&chain::PaidLine| (o.payer, o.agent, o.epoch) == (paid.payer, paid.agent, paid.epoch) && o.passed;
+    let kept = held.iter().filter(same).fold(U256::ZERO, |sum, o| sum.saturating_add(o.amount));
+    claimable_line(paid.holders.len(), if paid.passed { paid.amount } else { U256::ZERO }, paid.cumulative, kept)
 }
 
 /// The most servers a line this node takes may name. Settlement reads only the first (the line's server, whose identity
@@ -820,6 +827,40 @@ mod tests {
         assert!(claimable_line(4_000, one, ten, U256::ZERO).is_err(), "a list no block could carry");
         assert!(claimable_line(1, one, ten, U256::from(9u64)).is_ok(), "exactly the total");
         assert!(claimable_line(1, one, ten, ten).unwrap_err().contains("voucher's total"));
+    }
+
+    /// A voucher's total is its passed lines' (`chain::voucher_over`), so a passed line that comes after failed ones is
+    /// taken: the failed lines held count nothing against the total. A failed line is taken under a total that leaves
+    /// it out, and a passed line past the total is still refused.
+    #[test]
+    fn a_passed_line_after_failed_ones_is_taken() {
+        let quarter = U256::from(25u64);
+        let line = |index: u64, passed: bool, cumulative: u64| chain::PaidLine {
+            payer: Address::repeat_byte(1),
+            agent: Address::repeat_byte(2),
+            epoch: 9,
+            cumulative: U256::from(cumulative),
+            lines: index + 1,
+            passed_lines: u64::from(passed),
+            receipts_root: FixedBytes::ZERO,
+            signature: Default::default(),
+            index: U256::from(index),
+            entry_id: FixedBytes::ZERO,
+            amount: quarter,
+            passed,
+            holders: vec![],
+            bounty: U256::ZERO,
+            proof: vec![],
+        };
+        let failed: Vec<_> = (0..4).map(|i| line(i, false, 0)).collect();
+        for (i, f) in failed.iter().enumerate() {
+            assert_eq!(within_voucher(f, &failed[..i]), Ok(()), "a failed line under a total of nothing");
+        }
+        assert_eq!(within_voucher(&line(4, true, 25), &failed), Ok(()), "the fifth, passed, after four failed");
+        assert!(within_voucher(&line(4, true, 20), &failed).unwrap_err().contains("voucher's total"));
+        let mut held = failed.clone();
+        held.push(line(4, true, 25));
+        assert!(within_voucher(&line(5, true, 25), &held).unwrap_err().contains("voucher's total"), "two passed lines under a total of one");
     }
 
     /// A deployment on `chain_id` at `settlement`, its USDC of 18 decimals.

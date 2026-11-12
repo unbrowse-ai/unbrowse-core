@@ -173,8 +173,9 @@ pub async fn line_spent_witnessed(chain: &Chain, key: FixedBytes<32>, head: &cra
 }
 
 /// One stream of a payer's (its agent and voucher epoch) that this server holds lines of, as far as the payer's
-/// deposit must cover it: the highest total any voucher of it this server holds signed, what the chain has paid of the
-/// stream, and what this server is owed in it.
+/// deposit must cover it: the highest total any voucher of it this server holds signed (its passed lines', as
+/// `voucher_over` makes it: a failed line draws nothing), what the chain has paid of the stream, and what this server
+/// is owed in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Exposure {
     pub cumulative: U256,
@@ -218,7 +219,7 @@ pub fn claim_early(spendable: U256, streams: &[Exposure]) -> bool {
 
 /// `payer`'s streams still claimable in epoch `now` among the lines this server holds (`held`), and `also` though it
 /// holds none of it: the highest total each one's vouchers signed, and what it is owed in each. A failed line isn't
-/// counted as owed: it pays nobody.
+/// counted as owed: it pays nobody. Its voucher's total still counts, as the passed lines signed before it.
 pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, now: u64) -> Vec<((Address, u64), Exposure)> {
     let mut by: std::collections::BTreeMap<(Address, u64), Exposure> = std::collections::BTreeMap::new();
     if let Some(k) = also {
@@ -403,6 +404,24 @@ pub(crate) fn window_of(epoch: u64, now: u64, seen: Option<u64>, witnessed: bool
     }
 }
 
+/// The failed lines among `all` whose claim window has closed by epoch `now`, by their keys (`owed_key`). A server keeps a
+/// failed line only while its stream can still be claimed: for the counts a later voucher of the stream signs
+/// (`network::contradicts`) and the total its own voucher signed (`streams_of`). No claim sends it, so once its window
+/// closes it holds nothing for anyone.
+pub(crate) fn stale_failures(all: &[PaidLine], now: u64) -> Vec<(Address, Address, u64, U256)> {
+    all.iter().filter(|o| !o.passed && !claimable(o.epoch, now) && o.epoch < now).map(owed_key).collect()
+}
+
+/// Whether the passed lines among `all` are worth a claim now, at a gas price of `price` and a gas share of `share`
+/// (`claim_due`): `usdc` turns a line's units into USDC. A stream is over once its epoch is, judged by its passed lines
+/// only: a failed line is never sent, so an old one doesn't hurry a claim.
+pub(crate) fn owed_due(all: &[PaidLine], now: u64, price: u128, share: f64, usdc: impl Fn(U256) -> f64) -> bool {
+    let passed: Vec<&PaidLine> = all.iter().filter(|o| o.passed).collect();
+    let lines: Vec<_> = passed.iter().map(|o| o.line()).collect();
+    let pays: f64 = passed.iter().map(|o| usdc(o.amount)).sum();
+    claim_due(passed.len(), earners(&lines), pays, price, share, passed.iter().any(|o| o.epoch < now))
+}
+
 /// Lets go of owed lines that were claimed or can't be any more, leaving every other line, kept since or not.
 pub(super) fn forget_owed(gone: &[(Address, Address, u64, U256)]) -> Result<(), String> {
     let _one = ledger()?;
@@ -438,17 +457,23 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         return Ok(None);
     }
     let d = chain.deployed()?;
+    let read = ProviderBuilder::new().connect_http(url());
+    let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
+    // Failed lines whose window has closed go first, whatever is claimed: no claim ever sends one, so nothing has to be
+    // read spent before it goes.
+    let stale = stale_failures(&all, now);
+    if !stale.is_empty() {
+        forget_owed(&stale)?;
+        all.retain(|o| !stale.contains(&owed_key(o)));
+    }
+    if !all.iter().any(|o| o.passed) {
+        return Ok(None);
+    }
     if let ClaimWhen::Worth(share) = when {
         // The lines this node served are its own to claim (R3.22), as soon as they are worth their gas, or whatever they
         // pay once their window is closing.
-        let read = ProviderBuilder::new().connect_http(url());
-        let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
         let price = crate::chain::gas_price(&read).await?;
-        // Only passed lines are sent: a failed one held for its stream's counts pays nobody (`claim_paid`).
-        let passed: Vec<&PaidLine> = all.iter().filter(|o| o.passed).collect();
-        let lines: Vec<_> = passed.iter().map(|o| o.line()).collect();
-        let pays: f64 = passed.iter().map(|o| d.usdc_f(o.amount)).sum();
-        if !claim_due(passed.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
+        if !owed_due(&all, now, price, share, |a| d.usdc_f(a)) {
             // Not worth its gas yet, except the lines of a payer whose deposit has little to spare past what it owes
             // this server: those go now, before lines of its own can be claimed first (issue #181).
             let payers: std::collections::BTreeSet<Address> = all.iter().map(|o| o.payer).collect();
@@ -466,6 +491,8 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
             }
         }
     }
+    // Only passed lines are sent: a failed one in its window is kept for its stream's counts and pays nobody.
+    all.retain(|o| o.passed);
     let paid = claim_paid(chain, keys, all, "claiming served calls", true).await?;
     forget_owed(&paid.gone.iter().chain(&paid.settled).copied().collect::<Vec<_>>())?;
     if !paid.set_aside.is_empty() {
