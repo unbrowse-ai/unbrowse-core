@@ -353,7 +353,8 @@ pub fn who(command: &str) -> String {
 
 /// Runs the agent command with `input` on stdin and answers its stdout. Bounded: an agent that hangs is killed, and
 /// the route keeps the page's own code.
-fn run_agent(command: &str, input: &str) -> Option<String> {
+/// Runs a proposer's command with `input` on its stdin and hands back what it wrote, within the agent's budget.
+pub fn run_agent(command: &str, input: &str) -> Option<String> {
     let budget = std::env::var("UNBROWSE_GENERATE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180_000u64);
     let mut child = Command::new("sh").arg("-c").arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdin = child.stdin.take()?;

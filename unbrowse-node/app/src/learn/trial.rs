@@ -56,6 +56,36 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
         .find(|leaf| a_word(leaf) && longer(leaf))
 }
 
+/// What a proposer is asked for a second word: a search a person would plainly make on this site that has nothing to
+/// do with the first, so the page it leads to is the site's ordinary one and not a view made for the first word.
+const SECOND_WORD: &str = "A website was asked for one thing. Propose one other thing a person would plainly ask this same page for, from a different category altogether (not the same kind of product, place or topic), so the site's ordinary answer is seen and not a view special to the first word; the call the page answered the first word with is named, and its name may say what was special. Answer with JSON only: {\"second_word\": \"...\"}. One to three plain words, in the language of the first.";
+
+/// A second word from the proposer the owner configured (`UNBROWSE_PROPOSE_PROGRAM`: a command that reads the ask as
+/// JSON on stdin and answers JSON), when there is one. It is told the goal, the page, what the page was asked and
+/// the words the site itself offers; it is told nothing the session holds. Generation proposes: the word is only
+/// ever used to ask the site, and what the site answers decides.
+fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String], kept: &Route) -> Option<String> {
+    let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
+    let page = url::Url::parse(url).ok().map(|u| format!("{}{}", u.host_str().unwrap_or_default(), u.path()))?;
+    // What the page answered the first word with, by its call's own name: a proposer that sees a view special to
+    // the first word (`certified-search`, `flights`) can name a word that leaves it.
+    let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered,
+        "the_page_answered_with": { "call": format!("{} {}", kept.method, kept.path.split('?').next().unwrap_or_default()), "said": kept.fields.iter().take(8).collect::<Vec<_>>() } });
+    let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
+    let word = word_in(&said)?;
+    let fits = (2..=40).contains(&word.chars().count()) && word.chars().any(char::is_alphabetic) && !asked.iter().any(|a| a.eq_ignore_ascii_case(&word));
+    eprintln!("   [trial] the proposer offers \"{word}\"{}", if fits { "" } else { ": not a word to ask" });
+    fits.then_some(word)
+}
+
+/// The word in a proposer's answer: `{"second_word": "..."}`, wherever it sits in what it wrote.
+fn word_in(said: &str) -> Option<String> {
+    let from = said.find('{')?;
+    let to = said.rfind('}')?;
+    let v: serde_json::Value = serde_json::from_str(said.get(from..=to)?).ok()?;
+    v.get("second_word").and_then(|w| w.as_str()).map(|w| w.trim().to_string()).filter(|w| !w.is_empty())
+}
+
 /// Of the pieces of a page's path taken for the caller's values (`in_path`: name and value), those the site says are
 /// its address. One walk cannot tell `/search/lamps/` from `/lamps/search/`: a page hands both words on to its calls.
 /// The site can: the page is asked for with one piece at a time replaced by a word nobody searches for, and a piece
@@ -147,7 +177,10 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url
     let word = {
         let guard = walks.0.locked();
         let Some(w) = guard.get(walk) else { return route };
-        match another_word(&w.trace, url, &asked) {
+        // A proposer's word first, when one is configured: it can name a search of another kind, where the page's
+        // own offers stay close to what it was asked. Else a word the page offers.
+        let offered: Vec<String> = another_word(&w.trace, url, &asked).into_iter().collect();
+        match proposed_word(url, goal, &asked, &offered, &route).or_else(|| offered.first().cloned()) {
             Some(word) => word,
             None => return route,
         }
@@ -164,7 +197,9 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, walk: &str, url
             eprintln!("   [trial] {} {} does not answer \"{word}\": walking the page for it", route.method, route.site);
             match from_the_page_for(walks, &route, url, goal, id, who, &asked, &word) {
                 Some(other) => {
-                    let _ = store::delete_route(&route.id);
+                    if other.id != route.id {
+                        let _ = store::delete_route(&route.id);
+                    }
                     other
                 }
                 None => route,
@@ -182,7 +217,10 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, id: &s
     let (index, in_path) = {
         let guard = walks.0.locked();
         let trace = &guard.get(&view.walk)?.trace;
-        let (in_path, _) = path_inputs(&other_url, goal, trace);
+        // What the caller's is, between two addresses of one page, is what they differ by: a word of the address is
+        // in both.
+        let (_, differs) = experiment::asked_apart(url, &other_url);
+        let in_path: Vec<(String, String)> = path_inputs(&other_url, goal, trace).0.into_iter().filter(|(_, value)| differs.contains(value)).collect();
         let query_values = asked_values(&other_url, &in_path);
         let scores = rule_scores(trace, &view, goal, &query_values, &[]);
         let shown = page_shown(&trace.exchanges, &other_url, &[]);
@@ -195,7 +233,9 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, id: &s
     let (was, now) = experiment::asked_apart(url, &other_url);
     let verified = !same && was.first().is_some_and(|first_word| says_back(&other, &now, first_word, &mut asks_the_site) == Some(true));
     if !verified {
-        let _ = store::delete_route(&other.id);
+        // A route is named for its call: the same call learned again took the first route's place in the store, so
+        // the first is put back as it was; another call is dropped.
+        let _ = if other.id == first.id { store::save_route(first).map(|_| ()) } else { store::delete_route(&other.id).map(|_| ()) };
         return None;
     }
     eprintln!("   [trial] {} {}{} answers both \"{word}\" and this page's word: kept in its place", other.method, other.site, other.path.chars().take(50).collect::<String>());
@@ -269,6 +309,15 @@ mod tests {
         let mut silent = |_: &str| None;
         assert!(of_the_address(url, &in_path, &mut silent).is_empty());
         assert!(of_the_address(url, &in_path[1..], &mut site).is_empty(), "one piece has nothing to be told from");
+    }
+
+    /// A proposer's answer is read for its word wherever it sits in what it wrote, and nothing else of it is used.
+    #[test]
+    fn a_proposers_word_is_read_from_its_answer() {
+        assert_eq!(word_in(r#"{"second_word": "macbook air"}"#).as_deref(), Some("macbook air"));
+        assert_eq!(word_in("Here you go:\n```json\n{\"second_word\": \" sofa \"}\n```").as_deref(), Some("sofa"));
+        assert_eq!(word_in("I would search for a sofa"), None);
+        assert_eq!(word_in(r#"{"second_word": ""}"#), None);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
