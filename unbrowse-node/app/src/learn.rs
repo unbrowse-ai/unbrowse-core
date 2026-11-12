@@ -3056,7 +3056,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             // A route that answers a real second word hears its caller: the site is not asked again with a word
             // nobody searches for. Every plain call at learn time is one more ask of a site that counts them.
             None if {
-                let (tried, answered) = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page);
+                let (tried, answered) = trial::with_another_word(walks, route, url, goal, who, &in_path, second.as_ref(), picked_the_page, by == "two walks of the page");
                 route = tried;
                 answered
             } => {}
