@@ -235,6 +235,38 @@ pub(super) fn actions_and_senders(log: &str) -> (Vec<Value>, std::collections::B
     (actions, senders)
 }
 
+/// What the page kept in the browser's storage, by name, and the calls that sent each value on: a value a call
+/// sends that sits in storage was read from there by the page's code. Only a value long enough to be told from
+/// chance is traced, and only its name is said.
+#[cfg(test)]
+pub(super) fn storage_and_readers(log: &str) -> Vec<Value> {
+    let lines: Vec<Value> = log.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let is = |v: &Value, kind: &str| v.get("type").and_then(|t| t.as_str()) == Some(kind);
+    let Some(kept) = lines.iter().rev().find(|v| is(v, "storage")) else { return Vec::new() };
+    let calls: Vec<(String, String)> = lines
+        .iter()
+        .filter(|v| is(v, "request") && matches!(v.get("resourceType").and_then(|t| t.as_str()), Some("XHR" | "Fetch")))
+        .filter_map(|v| {
+            let u = url::Url::parse(v.get("url")?.as_str()?).ok()?;
+            let place = format!("{} {}{}", v.get("method").and_then(|m| m.as_str()).unwrap_or("GET"), u.host_str()?, u.path());
+            Some((place, format!("{} {} {}", u, v.get("postData").and_then(|p| p.as_str()).unwrap_or_default(), v.get("headers").map(|h| h.to_string()).unwrap_or_default())))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for kind in ["local", "session"] {
+        for (name, value) in kept.get(kind).and_then(|m| m.as_object()).into_iter().flatten() {
+            let Some(value) = value.as_str().filter(|v| v.chars().count() >= 8) else { continue };
+            let mut sent_to: Vec<&str> = calls.iter().filter(|(_, sent)| sent.contains(value)).map(|(place, _)| place.as_str()).collect();
+            sent_to.sort();
+            sent_to.dedup();
+            if !sent_to.is_empty() {
+                out.push(json!({ "storage": name, "kind": kind, "sent_by_calls": sent_to.into_iter().take(5).collect::<Vec<_>>() }));
+            }
+        }
+    }
+    out
+}
+
 /// Writes each site's graph beside its walks: `UNBROWSE_CORPUS=<folder> UNBROWSE_GRAPH_SITES=a.com,b.com`.
 #[test]
 fn the_graph_of_a_site_walked_twice() {
@@ -261,6 +293,7 @@ fn the_graph_of_a_site_walked_twice() {
         for (n, log) in [log, other_log].into_iter().enumerate() {
             let (actions, senders) = actions_and_senders(log);
             graph["walks"][n]["the_walk_did"] = json!(actions);
+            graph["walks"][n]["storage_the_calls_read"] = json!(storage_and_readers(log));
             for call in graph["walks"][n]["calls"].as_array_mut().into_iter().flatten() {
                 if let Some(sender) = call["call"].as_str().and_then(|place| senders.get(place)) {
                     call["sent_by"] = json!(sender);
@@ -294,6 +327,20 @@ mod tests {
         assert_eq!(actions[0]["calls_first_sent_after"], json!(["POST shop.example/api/search"]));
         assert_eq!(actions[1]["calls_first_sent_after"], json!([]));
         assert_eq!(senders.get("POST shop.example/api/search").map(String::as_str), Some("more in list.js"));
+    }
+
+    /// A value the page kept in storage and a call then sent is laid on the graph by its name, with the calls that
+    /// sent it; a value no call sent, and one too short to tell from chance, are not.
+    #[test]
+    fn a_stored_value_a_call_sends_names_where_the_call_read_it() {
+        let log = [
+            r#"{"type":"request","t":1.0,"method":"POST","url":"https://shop.example/api/search","postData":"{\"device\":\"d-7f3a9c21e4\"}","resourceType":"Fetch","headers":{"x-visit":"v-55aa66bb77"}}"#,
+            r#"{"type":"request","t":1.2,"method":"GET","url":"https://shop.example/api/menu","resourceType":"Fetch","headers":{}}"#,
+            r#"{"type":"storage","t":9.0,"local":{"deviceId":"d-7f3a9c21e4","theme":"dark","unused":"zzzzzzzzzzzz"},"session":{"visit":"v-55aa66bb77"}}"#,
+        ]
+        .join("\n");
+        let read = storage_and_readers(&log);
+        assert_eq!(read, vec![json!({"storage": "deviceId", "kind": "local", "sent_by_calls": ["POST shop.example/api/search"]}), json!({"storage": "visit", "kind": "session", "sent_by_calls": ["POST shop.example/api/search"]})]);
     }
 
     /// A number is the same value at another precision; a word is itself.
