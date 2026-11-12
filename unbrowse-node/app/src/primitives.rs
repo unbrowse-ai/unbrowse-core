@@ -573,3 +573,19 @@ mod tests {
         none_fail(Some("person"));
     }
 }
+
+#[cfg(test)]
+mod one_row {
+    use super::*;
+
+    /// Runs the row named by `MATRIX_ROW`, saying what the node logged: for working on one row at a time.
+    #[test]
+    #[ignore = "walks a page in a real browser; names its row in MATRIX_ROW"]
+    fn the_named_row() {
+        let Ok(id) = std::env::var("MATRIX_ROW") else { return };
+        let base = site();
+        let verdict = run_row(&base, &row(&id));
+        eprintln!("row {id}: {verdict:?}");
+        verdict.unwrap_or_else(|e| panic!("{e}"));
+    }
+}
