@@ -3013,10 +3013,23 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         let model = model_pick(trace, &view, goal, &query_values).filter(|&i| passes(i));
         let (index, by, reasons) = if let Some((i, _)) = &settled {
             (*i, "the rule", vec!["no other call on the page hears the caller either, so the first pick stands for this page alone".to_string()])
-        } else if let Some(i) = agreed.take().filter(|&i| passes(i)) {
-            (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()])
         } else {
-            match walk_pick(trace, &view, goal, &query_values, scores, &passes, model) {
+            // Two walks overrule one walk's pick only where they speak against it. The rule and the model read what a
+            // call is for, which lines that say a word back cannot (a search's suggestions say it back on every
+            // line), so their pick stands unless the second walk made the same call and it answered the same, or
+            // answered with nothing of its own word. Then the call the two walks agree on takes its place.
+            let one_walk = walk_pick(trace, &view, goal, &query_values, scores, &passes, model);
+            let spoken_against = match (&one_walk, &second) {
+                (Some((i, _, _)), Some(second)) => guard.get(&second.view.walk).is_some_and(|other| {
+                    let (asked, others) = experiment::asked_apart(url, &second.url);
+                    experiment::speaks_against(trace, *i, &asked, &other.trace, &others)
+                }),
+                // No pick from one walk: what two agree on is all there is.
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let overruled = if spoken_against { agreed.take().filter(|&i| passes(i)) } else { None };
+            match overruled.map(|i| (i, "two walks of the page", vec!["the page made this call for both words, its answer changed with the word, and it says each word back on the most lines".to_string()])).or(one_walk) {
                 Some(pick) => pick,
                 // Every call that answered was shown deaf: the first of them still answers this page.
                 None => match unheard.first().cloned() {
