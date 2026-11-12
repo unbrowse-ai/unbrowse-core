@@ -476,6 +476,18 @@ mod tests {
         assert_eq!(says_back(&route, &["other".to_string()], "kettle", &mut hears), None, "no input holds a word the page was asked");
     }
 
+    /// What is kept of a site's address words is bounded: a site that answers so as to name a great many, or a
+    /// caller that names them, grows nothing past the bound.
+    #[test]
+    fn a_sites_address_words_are_kept_within_a_bound() {
+        let url = "https://bounded-words.example/a/b/";
+        let many: Vec<String> = (0..500).map(|n| format!("word{n}")).collect();
+        note_address(url, &many);
+        note_address(url, &many);
+        let kept = ADDRESS_WORDS.locked().get("bounded-words.example").map(|w| w.len()).unwrap_or(0);
+        assert!(kept > 0 && kept <= ADDRESS_WORDS_A_SITE_MOST, "{kept}");
+    }
+
     /// The second word came from the page as the owner's session saw it: an agent shown the route learns that there
     /// was one, not which, whether or not the route carries anything else of the session's.
     #[test]
