@@ -229,6 +229,10 @@ fn what_the_picked_call_changes_between_two_values() {
             let escaped = serde_json::to_string(va).unwrap_or_default();
             let needle = escaped.trim_matches('"');
             let mut classes: Vec<String> = fields.iter().filter(|f| f.to_string().contains(needle)).map(|f| f.get("class").and_then(|c| c.as_str()).unwrap_or("?").to_string()).collect();
+            // The caller's word written again inside a longer value (`Step::held`) varies too, whatever the field's class.
+            if route.graph.steps.last().is_some_and(|st| st.held.iter().any(|h| va.contains(&h.sits) && format!("{}", h.loc).split(' ').next_back().is_some_and(|key| k.ends_with(key)))) {
+                classes.push("held".into());
+            }
             classes.sort();
             classes.dedup();
             lines.push(format!("    {} | {relation} | {} | {:.40} -> {:.40}", k, if classes.is_empty() { "no field".to_string() } else { classes.join("+") }, va, vb));
