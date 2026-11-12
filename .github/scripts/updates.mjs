@@ -39,6 +39,8 @@
 //   node updates.mjs root-rotate <file> --root <hex,…:n> --targets <hex,…:n> --timestamp <hex,…:n> [--days 365]
 //                                                           the next root, unsigned (offline, the owner)
 //   node updates.mjs root-sign <file> <key.pem>             adds one key's signature to it (offline, each key holder)
+//   node updates.mjs root-sign <file> --key-env <NAME>      the same, the key read from the environment: only for root 1's
+//                                                           own key, which exists nowhere but the release environment
 //   node updates.mjs root-check                             fails once the trusted root is within ROOT_WARN of expiring
 //
 // Options: --from <dir> reads the metadata now from a folder instead of npm (UNBROWSE_REGISTRY, else npmjs.org);
@@ -538,10 +540,19 @@ export async function main(argv) {
     return;
   }
   if (command === "root-sign") {
+    // The key comes from a file its holder keeps offline, or, for the one key nobody holds as a file (root 1's, which
+    // only the release environment has), from the environment variable `--key-env` names.
+    const keyEnv = option(rest, "--key-env");
     const [file, pem] = rest;
-    const k = privateKey(readFileSync(pem, "utf8"));
+    if (keyEnv !== undefined && !process.env[keyEnv]) throw new Error(`${keyEnv} isn't set`);
+    const k = privateKey(keyEnv !== undefined ? process.env[keyEnv] : readFileSync(pem, "utf8"));
     const f = JSON.parse(readFileSync(file, "utf8"));
     if (f.signed?._type !== "root") throw new Error(`${file} isn't a root`);
+    // A key from the environment signs only a root its own new keys have signed already: the offline holders go
+    // first, so the release environment can't be the one that decides which root there is.
+    if (keyEnv !== undefined && !signedBy(f, f.signed.roles?.root ?? { keys: [], threshold: 0 })) {
+      throw new Error(`${file} isn't signed by enough of its own root keys yet: the offline key holders sign first`);
+    }
     const mine = signWith(f.signed, [k]).signatures[0];
     f.signatures = [...f.signatures.filter((s) => s.keyid !== k.id), mine];
     writeFileSync(file, text(f));

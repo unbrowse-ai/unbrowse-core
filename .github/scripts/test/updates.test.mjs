@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, requireCoSignerOnMain, rootNotice, signWith, signedBy, testKey } from "../updates.mjs";
+import { PROMOTE_AFTER, ROOT_WARN, builtinRoot, canonical, checkPublishedRoot2, main, newer, requireCoSignerOnMain, rootNotice, signWith, signedBy, testKey, trustedRoot } from "../updates.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const fixture = join(repo, "unbrowse-node", "app", "tests", "fixtures", "updates");
@@ -611,4 +611,32 @@ test("a release candidate runs on canary, gives canary up to anything newer, and
 test("stable's first release is never a candidate", async () => {
   const { dir, opts, empty } = await world();
   await assert.rejects(main(["release", "13.19.0-rc.1", dist(dir, "13.19.0-rc.1"), "--from", empty, "--out", join(dir, "x"), ...opts]), /release candidate/);
+});
+
+test("a key from the environment signs a root only after the root's own keys have", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "updates-test-"));
+  const roots = join(dir, "roots");
+  mkdirSync(roots);
+  const opts = ["--roots", roots, "--release-key", release.id];
+  const file = join(dir, "pending.root.json");
+  await main(["root-rotate", file, "--root", `${rootA.id},${rootB.id}:2`, "--targets", `${targetsKey.id}:1`, "--timestamp", `${timestampKey.id}:1`, ...opts, "--now", String(NOW)]);
+  process.env.UNBROWSE_RELEASE_KEY = pem(1);
+  try {
+    // Unsigned, and signed by one of its two: the release environment doesn't decide which root there is.
+    await assert.rejects(main(["root-sign", file, "--key-env", "UNBROWSE_RELEASE_KEY", ...opts]), /offline key holders sign first/);
+    writeFileSync(join(dir, "2.pem"), pem(2));
+    await main(["root-sign", file, join(dir, "2.pem"), ...opts]);
+    await assert.rejects(main(["root-sign", file, "--key-env", "UNBROWSE_RELEASE_KEY", ...opts]), /offline key holders sign first/);
+    writeFileSync(join(dir, "3.pem"), pem(3));
+    await main(["root-sign", file, join(dir, "3.pem"), ...opts]);
+    await assert.rejects(main(["root-sign", file, "--key-env", "NO_SUCH_KEY_HERE", ...opts]), /isn't set/);
+    // Signed by its own, root 1's key adds its signature from the environment, and a node at root 1 follows it.
+    await main(["root-sign", file, "--key-env", "UNBROWSE_RELEASE_KEY", ...opts]);
+    const signed = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(signed.signatures.map((s) => s.keyid).sort(), [release.id, rootA.id, rootB.id].sort());
+    writeFileSync(join(roots, "2.root.json"), readFileSync(file));
+    assert.equal(trustedRoot(release.id, roots, NOW).version, 2);
+  } finally {
+    delete process.env.UNBROWSE_RELEASE_KEY;
+  }
 });
