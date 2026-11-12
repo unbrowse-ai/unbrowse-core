@@ -7798,7 +7798,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     // (`base + n`), and the script says which number is which property.
     let probe = r#"(() => {
       const make = () => MAKE;
-      const base = BASE, from = FROM, to = TO;
+      const base = BASE, from = FROM, to = TO, mfrom = MFROM, mto = MTO;
       const names = [];
       const mark = (n) => 'top.__ran=(top.__ran||[]),top.__ran.push(' + (base + n) + ')';
       const texts = (n) => [
@@ -7844,11 +7844,71 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
           try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
           try { el.remove(); } catch (_) {}
         }
+        // The same name as an attribute, each way an attribute is written: by name, by namespace, as a node, and
+        // toggled on then written.
+        const attr = k.toLowerCase();
+        const ways = [
+          (el, v) => el.setAttribute(attr, v),
+          (el, v) => el.setAttributeNS(null, attr, v),
+          (el, v) => el.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:' + attr, v),
+          (el, v) => { const a = document.createAttribute(attr); a.value = v; el.setAttributeNode(a); },
+          (el, v) => { el.toggleAttribute(attr, true); el.attributes[attr].value = v; },
+        ];
+        for (let way = 0; way < ways.length; way++) {
+          for (let which = 0; which < 6; which++) {
+            let el;
+            try { el = make(); } catch (_) { break; }
+            const n = names.length;
+            names.push('@' + attr + '/' + way + '#' + which);
+            tally.tried++;
+            try { ways[way](el, texts(n)[which]); tally.accepted++; } catch (_) { tally.refused++; continue; }
+            try { box.append(el); } catch (_) { continue; }
+            try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+            try { el.remove(); } catch (_) {}
+          }
+        }
+      }
+      // Every method an element of this kind has that takes text or nodes, called with each text, and with a node
+      // holding it; once for the kind, when the first batch of its properties is written.
+      if (mto > 0) {
+        const methods = [];
+        for (let o = Object.getPrototypeOf(probe); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+          for (const m of Object.getOwnPropertyNames(o)) {
+            const d = Object.getOwnPropertyDescriptor(o, m);
+            if (d && typeof d.value === 'function' && m !== 'constructor' && methods.indexOf(m) < 0) methods.push(m);
+          }
+        }
+        // Not called: they leave the page, wait on the user, or take the element out from under the probe.
+        const skip = ['click', 'remove', 'requestFullscreen', 'requestPointerLock', 'showModal', 'showPicker', 'showPopover', 'requestSubmit', 'submit', 'reset', 'focus', 'blur', 'scrollIntoView', 'scrollIntoViewIfNeeded', 'animate', 'play', 'load', 'pause', 'webkitRequestFullscreen', 'webkitRequestFullScreen', 'reportValidity', 'checkValidity', 'select', 'stepUp', 'stepDown', 'close', 'show', 'hidePopover', 'togglePopover', 'requestPictureInPicture', 'captureStream', 'toBlob', 'transferControlToOffscreen', 'getContext', 'attachInternals', 'before', 'after', 'replaceWith'];
+        tally.methods = methods.length;
+        for (let mi = mfrom; mi < methods.length && mi < mto; mi++) {
+          const m = methods[mi];
+          if (skip.indexOf(m) >= 0) continue;
+          for (let which = 0; which < 6; which++) {
+            for (let shape = 0; shape < 3; shape++) {
+              let el;
+              try { el = make(); } catch (_) { break; }
+              const n = names.length;
+              names.push(m + '()/' + shape + '#' + which);
+              const t = texts(n)[which];
+              tally.tried++;
+              try {
+                box.append(el);
+                if (shape === 0) el[m](t);
+                else if (shape === 1) el[m](t, t);
+                else el[m]('beforeend', t);
+                tally.accepted++;
+              } catch (_) { tally.refused++; }
+              try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (_) {}
+              try { el.remove(); } catch (_) {}
+            }
+          }
+        }
       }
       box.remove();
       return JSON.stringify({ tally, names });
     })()"#;
-    let (mut setters, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64);
+    let (mut setters, mut methods, mut tried, mut accepted, mut refused) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut names: Vec<String> = Vec::new();
     let mut unfinished: Vec<String> = Vec::new();
     let mut unmade: Vec<String> = Vec::new();
@@ -7857,7 +7917,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     for (kind, make) in &kinds {
         let (mut from, mut of) = (0usize, usize::MAX);
         while from < of {
-            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
+            let script = probe.replace("MAKE", make).replace("BASE", &names.len().to_string()).replace("MFROM", "0").replace("MTO", "0").replace("FROM", &from.to_string()).replace("TO", &(from + AT_ONCE).to_string());
             let resp = execute_command(&json!({ "id": "write", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
             let Some(text) = resp["data"]["result"].as_str() else {
                 unfinished.push(format!("{kind} properties {from}..{}: {}", from + AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
@@ -7892,6 +7952,45 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
             assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
             from += AT_ONCE;
         }
+        // Then its methods, a few a script for the same reason.
+        const METHODS_AT_ONCE: usize = 12;
+        let (mut from, mut of) = (0usize, usize::MAX);
+        while from < of {
+            let script = probe
+                .replace("MAKE", make)
+                .replace("BASE", &names.len().to_string())
+                .replace("MFROM", &from.to_string())
+                .replace("MTO", &(from + METHODS_AT_ONCE).to_string())
+                .replace("FROM", "0")
+                .replace("TO", "0");
+            let resp = execute_command(&json!({ "id": "call", "action": "evaluate", "script": script, "timeout": 120000 }), &mut state).await;
+            let Some(text) = resp["data"]["result"].as_str() else {
+                unfinished.push(format!("{kind} methods {from}..{}: {}", from + METHODS_AT_ONCE, resp["error"].as_str().unwrap_or("no answer")));
+                open_page(&mut state, &format!("{base_url}/")).await;
+                if of == usize::MAX {
+                    break;
+                }
+                from += METHODS_AT_ONCE;
+                continue;
+            };
+            let said: Value = serde_json::from_str(text).unwrap();
+            let n = |k: &str| said["tally"][k].as_u64().unwrap_or(0);
+            if of == usize::MAX {
+                of = n("methods") as usize;
+                methods += n("methods");
+            }
+            tried += n("tried");
+            accepted += n("accepted");
+            refused += n("refused");
+            for name in said["names"].as_array().into_iter().flatten() {
+                names.push(format!("{kind}.{}", name.as_str().unwrap_or("?")));
+            }
+            let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
+            let marks: Vec<usize> = serde_json::from_str(ran["data"]["result"].as_str().unwrap_or("[]")).unwrap_or_default();
+            let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
+            assert!(which.is_empty(), "an agent's text ran as code in the page's world through: {which:?}");
+            from += METHODS_AT_ONCE;
+        }
     }
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let ran = execute_command(&json!({ "id": "ran", "action": "page_evaluate", "script": "JSON.stringify(window.__ran || [])" }), &mut state).await;
@@ -7899,7 +7998,7 @@ async fn e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_wo
     let which: Vec<&str> = marks.iter().map(|m| names.get(*m).map(String::as_str).unwrap_or("?")).collect();
     let title = page_title(&mut state).await;
     eprintln!(
-        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters, {tried} written, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
+        "every element's setters, from the agent's world: {} kinds ({} not made: {unmade:?}), {setters} setters (each also as an attribute, five ways), {methods} methods, {tried} written or called, {accepted} accepted, {refused} refused; did not finish: {unfinished:?}",
         kinds.len(),
         unmade.len()
     );
