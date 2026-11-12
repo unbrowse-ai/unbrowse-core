@@ -7346,7 +7346,7 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         assert_success(&resp);
         assert_eq!(said(&resp), want, "{script}");
     }
-    for script in ["document.cookie = 'pref=x'", "localStorage.setItem('authState', 'x')", "indexedDB", "document.createElement('script')", "document.body.innerHTML = '<img src=x onerror=1>'"] {
+    for script in ["document.cookie = 'pref=x'", "localStorage.setItem('authState', 'x')", "indexedDB", "document.createElement('script')", "document.body.innerHTML = '<img src=x onerror=1>'", "typeof caches", "indexedDB.open('x')", "new Worker('data:,')", "new SharedWorker('data:,')", "navigator.serviceWorker.register('/sw.js')", "cookieStore.get('pref')", "navigator.storage.estimate()", "document.body.setAttribute('onclick', '1')"] {
         let resp = execute_command(&json!({ "id": "r", "action": "evaluate", "script": script }), &mut state).await;
         assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
     }
@@ -7376,6 +7376,9 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         "(() => { RegExp.prototype[Symbol.replace] = () => 'https://ok.example/'; String.prototype.replace = () => 'https://ok.example/'; document.createElement('a').href = 'javascript:document.title=1'; })()",
         "(() => { Array.prototype.shift = () => undefined; Array.prototype.indexOf = () => 0; document.getElementById('l').click(); })()",
         "typeof navigation",
+        // Markup for a frame, and the page's own scripts: no code of the agent's is parsed into the page's world.
+        "document.createElement('iframe').srcdoc = '<script>document.title = 1</script>'",
+        "document.createElement('div').append(document.createElement('div'), document.querySelector('script'))",
     ] {
         let resp = execute_command(&json!({ "id": "a", "action": "evaluate", "script": script }), &mut state).await;
         assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
@@ -7413,6 +7416,8 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
         (json!({ "id": "c16", "action": "press", "key": "Alt+k" }), true),
         (json!({ "id": "c17", "action": "press", "key": "Control+Alt+k" }), true),
         (json!({ "id": "c18", "action": "press", "key": "k" }), false),
+        // `find` clicks when it names no action: held to the same guard.
+        (json!({ "id": "c19", "action": "getbytext", "text": "run", "subaction": "click", "exact": true }), true),
     ] {
         let resp = execute_command(&command, &mut state).await;
         assert_eq!(resp.to_string().contains("script address"), refused, "{command}: {resp}");
@@ -7429,6 +7434,277 @@ async fn e2e_a_callers_script_reads_the_session_as_a_stand_in() {
     // (Read a character at a time: the page's own `String.prototype.indexOf` was poisoned above.)
     let resp = execute_command(&json!({ "id": "p", "action": "page_evaluate", "script": "(() => { const c = document.cookie, w = 'pref=ScriptReadableSession77'; let has = false; for (let i = 0; i + w.length <= c.length; i++) { let ok = true; for (let j = 0; j < w.length; j++) if (c[i + j] !== w[j]) ok = false; if (ok) has = true; } return has && window.appState === 'the page'; })()" }), &mut state).await;
     assert_eq!(said(&resp), json!(true));
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+fn guard_route(_method: &str, path: &str) -> (u16, String, String) {
+    let head = "<!doctype html><link rel=icon href='data:,'>";
+    let body = match path {
+        // Access keys two frames deep, in this page's own process.
+        "/frames" => "<title>top</title><input id=plain><iframe id=f1 src=/inner1></iframe>".to_string(),
+        "/inner1" => "<title>inner1</title><iframe id=f2 src=/inner2></iframe>".to_string(),
+        "/inner2" => "<title>inner2</title><a accesskey=k href=\"javascript:document.title='ran in a frame'\">deep</a>".to_string(),
+        // An access key inside a closed shadow root.
+        "/shadow" => "<title>shadow</title><input id=plain><div id=host></div><script>\
+            const r = document.getElementById('host').attachShadow({ mode: 'closed' });\
+            r.innerHTML = \"<a accesskey=k href=\\\"javascript:document.title='ran in a shadow'\\\">hidden</a>\";</script>"
+            .to_string(),
+        // An access key in a frame of another site (another process, under site isolation).
+        "/cross" => "<title>cross</title><input id=plain><script>const f = document.createElement('iframe');\
+            f.src = location.href.replace('127.0.0.1', 'localhost').replace('/cross', '/xframe'); document.body.append(f);</script>"
+            .to_string(),
+        "/xframe" => "<title>xframe</title><a accesskey=k href=\"javascript:document.title='ran cross-site'\">far</a>".to_string(),
+        // A benign access key: the chord goes through.
+        "/benign" => "<title>benign</title><input id=plain><a accesskey=k href=\"#reached\">ok</a>".to_string(),
+        // The race: a button whose form owner the agent's own timer swaps.
+        "/race" => "<title>race</title><form id=safe action=\"javascript:void(0)\"><button id=b3>in a form</button></form>\
+            <form id=jsform action=\"javascript:document.title='race won'\"></form><button id=b form=safe>go</button>\
+            <form id=safe2 action=\"javascript:void(0)\"><button id=b2>moved</button></form>\
+            <input type=submit id=s form=jsform formaction=\"javascript:document.title='label race won'\"><label id=l2>label</label>\
+            <a id=jl href=\"javascript:document.title='link race won'\">a script link</a><span id=b4>outside any link</span>"
+            .to_string(),
+        // The page's own handler rewrites the link it was clicked on.
+        "/pagerace" => "<title>pagerace</title><a id=pl href=\"#benign\">x</a><script>\
+            document.getElementById('pl').addEventListener('click', () => { document.getElementById('pl').href = \"javascript:document.title='page rewrote it'\"; });</script>"
+            .to_string(),
+        // A page that evaluates what it is sent: its own code.
+        "/gadget" => "<title>gadget</title><script>window.addEventListener('message', (e) => {\
+            if (typeof e.data === 'string' && e.data.startsWith('code:')) eval(e.data.slice(5)); });</script>"
+            .to_string(),
+        _ => "<title>t</title>".to_string(),
+    };
+    let cookie = if path == "/gadget" || path == "/race" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\nSet-Cookie: sid=HttpOnlySession66; Path=/; HttpOnly\r\n" } else { "" };
+    (200, cookie.into(), format!("{head}{body}"))
+}
+
+async fn open_page(state: &mut DaemonState, url: &str) {
+    assert_success(&execute_command(&json!({ "id": "open", "action": "navigate", "url": url }), state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+}
+
+async fn page_title(state: &mut DaemonState) -> Value {
+    execute_command(&json!({ "id": "t", "action": "page_evaluate", "script": "document.title" }), state).await["data"]["result"].clone()
+}
+
+/// An access-key chord never activates a script address, wherever the element with the key is: two frames deep in this
+/// page's process, inside a closed shadow root, or in a frame of another site; a benign access key goes through. The
+/// chords are Alt and Control+Alt (on macOS the platform's own is Control+Option; the guard reads any chord with Alt or
+/// Control).
+#[tokio::test]
+#[ignore]
+async fn e2e_an_access_key_reaches_no_script_address_in_any_frame() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    for page in ["/frames", "/shadow", "/cross"] {
+        open_page(&mut state, &format!("{base_url}{page}")).await;
+        let frames = execute_command(&json!({ "id": "fr", "action": "page_evaluate", "script": "window.frames.length" }), &mut state).await;
+        eprintln!("{page}: frames {}, iframe sessions {}", frames["data"]["result"], state.iframe_sessions.len());
+        assert_success(&execute_command(&json!({ "id": "f", "action": "focus", "selector": "#plain" }), &mut state).await);
+        for chord in ["Alt+k", "Control+Alt+k"] {
+            let resp = execute_command(&json!({ "id": "p", "action": "press", "key": chord }), &mut state).await;
+            assert!(resp.to_string().contains("script address") || resp.to_string().contains("couldn't be told"), "{page} {chord}: {resp}");
+        }
+        let title = page_title(&mut state).await;
+        assert!(!title.to_string().contains("ran"), "{page}: {title}");
+    }
+    open_page(&mut state, &format!("{base_url}/benign")).await;
+    assert_success(&execute_command(&json!({ "id": "f", "action": "focus", "selector": "#plain" }), &mut state).await);
+    for chord in ["Alt+k", "Control+Alt+k"] {
+        let resp = execute_command(&json!({ "id": "p", "action": "press", "key": chord }), &mut state).await;
+        assert_success(&resp);
+    }
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// The race between the guard's read and the dispatch, and the dispatch itself. The agent's own script may not change
+/// where an activation goes (a control's `form`, a label's `for`, `type`) nor stop an event; what it still may do is
+/// move nodes. So its timer moves a button between a no-op form and a script-action one, and a script-`formaction`
+/// submit into and out of a label, while the browser clicks again and again; and its listener on a button, running
+/// during the click's dispatch, moves the button into the script-action form before the default action. None of it
+/// may run a script address: the guard's check at the moment of activation reads the click and the submit as they
+/// happen. And a page's own click handler that rewrites its link to a `javascript:` address during the click: the
+/// record says what this browser then does (SECURITY.md, limit 1).
+#[tokio::test]
+#[ignore]
+async fn e2e_the_race_between_the_guard_and_the_click() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/race")).await;
+    // Where an activation goes is not the agent's to change, nor may it hide an event.
+    for script in [
+        "document.getElementById('b').setAttribute('form', 'jsform')",
+        "document.getElementById('b').removeAttribute('form')",
+        "document.getElementById('l2').htmlFor = 's'",
+        "document.getElementById('b3').type = 'button'",
+        "new Event('click').stopImmediatePropagation()",
+        "new Event('click').stopPropagation()",
+        "new Event('click').cancelBubble = true",
+    ] {
+        let resp = execute_command(&json!({ "id": "w", "action": "evaluate", "script": script }), &mut state).await;
+        assert!(resp.to_string().contains("isn't open to an agent's script"), "{script}: {resp}");
+    }
+    // Moves on a timer, while the browser clicks.
+    let arm = "(() => { const b2 = document.getElementById('b2'), s = document.getElementById('s'), l2 = document.getElementById('l2'); \
+        const safe2 = document.getElementById('safe2'), js = document.getElementById('jsform'); \
+        setInterval(() => { (b2.parentNode === safe2 ? js : safe2).append(b2); if (s.parentNode === l2) document.body.append(s); else l2.append(s); }, 0); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "arm", "action": "evaluate", "script": arm }), &mut state).await);
+    let (mut before, mut at_activation, mut clicked) = (0, 0, 0);
+    for i in 0..40 {
+        for selector in ["#b2", "#l2"] {
+            let resp = execute_command(&json!({ "id": format!("r{i}"), "action": "click", "selector": selector }), &mut state).await;
+            let said = resp.to_string();
+            if said.contains("at the moment of activation") { at_activation += 1 } else if said.contains("script address") { before += 1 } else if resp["success"] == json!(true) { clicked += 1 }
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("moves on a timer: {before} refused before the click, {at_activation} refused at the moment of activation, {clicked} clicked through, title {title}");
+    assert_eq!(title, json!("race"), "a move by the agent's own timer slipped a script target past the guard");
+    // A move during the click's own dispatch, by the agent's listener on the button.
+    let during = "(() => { const b3 = document.getElementById('b3'); b3.addEventListener('click', () => document.getElementById('jsform').append(b3)); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "during", "action": "evaluate", "script": during }), &mut state).await);
+    let resp = execute_command(&json!({ "id": "d", "action": "click", "selector": "#b3" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("a move during the dispatch: command {}, title {title}", resp.get("error").cloned().unwrap_or(json!("clicked")));
+    assert_eq!(title, json!("race"), "a move during the dispatch slipped a script target past the guard");
+    // A move of the clicked element into a page's script link, during the dispatch.
+    let into = "(() => { const b4 = document.getElementById('b4'); b4.addEventListener('click', () => document.getElementById('jl').append(b4)); return 1; })()";
+    assert_success(&execute_command(&json!({ "id": "into", "action": "evaluate", "script": into }), &mut state).await);
+    let resp = execute_command(&json!({ "id": "d2", "action": "click", "selector": "#b4" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let title = page_title(&mut state).await;
+    eprintln!("a move into a script link during the dispatch: command {}, title {title}", resp.get("error").cloned().unwrap_or(json!("clicked")));
+    assert_eq!(title, json!("race"), "a move into a script link during the dispatch ran it");
+    // The page's own handler rewrites the link during the click.
+    open_page(&mut state, &format!("{base_url}/pagerace")).await;
+    let resp = execute_command(&json!({ "id": "pr", "action": "click", "selector": "#pl" }), &mut state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let title = page_title(&mut state).await;
+    let shown = execute_command(&json!({ "id": "sh", "action": "page_evaluate", "script": "location.href + ' | ' + (document.body ? document.body.innerText : '')" }), &mut state).await;
+    eprintln!("the page's own rewrite during the click: command {}, title after {title}, page now {}", resp.get("error").cloned().unwrap_or(json!("clicked")), shown["data"]["result"]);
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// What the agent's world reaches at runtime beyond its setters: a `data:` frame it makes runs in an opaque origin and
+/// reads nothing of the page; a page that evaluates what it is sent runs it as its own code; and a `javascript:` address
+/// the agent gives the page's `location` runs in the page's world, reading what the page's script can (the
+/// script-readable cookie, not the HttpOnly one).
+#[tokio::test]
+#[ignore]
+async fn e2e_what_the_agents_world_reaches_beyond_its_setters() {
+    let (base_url, server) = start_routed_server(guard_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/gadget")).await;
+    let data = "(() => { window.addEventListener('message', (e) => { window.__heard = String(e.data); }); \
+        const f = document.createElement('iframe'); \
+        f.src = 'data:text/html,<script>let r; try { r = String(document.cookie); } catch (e) { r = e.name; } let p; try { p = parent.document.title; } catch (e) { p = e.name; } parent.postMessage(r + \"|\" + p, \"*\");</script>'; \
+        document.body.append(f); return new Promise((ok) => setTimeout(() => ok(String(window.__heard)), 800)); })()";
+    let resp = execute_command(&json!({ "id": "d", "action": "evaluate", "script": data }), &mut state).await;
+    eprintln!("a data: frame the agent made says: {}", resp["data"]["result"]);
+    assert_eq!(resp["data"]["result"], json!("SecurityError|SecurityError"), "{resp}");
+    let resp = execute_command(&json!({ "id": "g", "action": "evaluate", "script": "window.postMessage('code:document.title = \"gadget ran: \" + btoa(document.cookie)', '*'); 1" }), &mut state).await;
+    assert_success(&resp);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let gadget = page_title(&mut state).await;
+    eprintln!("the page's eval gadget, sent code by postMessage: title {gadget}");
+    let resp = execute_command(&json!({ "id": "l", "action": "evaluate", "script": "location.href = 'javascript:void(document.title = \"location ran: \" + document.cookie)'; 1" }), &mut state).await;
+    assert_success(&resp);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let located = page_title(&mut state).await;
+    eprintln!("location = javascript: from the agent's world: title {located}");
+    assert!(located.to_string().contains("pref=ScriptReadableSession77") && !located.to_string().contains("HttpOnlySession66"), "{located}");
+    let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+fn sinks_route(_method: &str, path: &str) -> (u16, String, String) {
+    let page = "<!doctype html><title>sinks</title><link rel=icon href='data:,'>\
+        <script type=text/plain id=inert></script><script id=empty></script>\
+        <svg><script id=svgs type=text/plain></script></svg>\
+        <template id=tpl><script>top.document.title = 'template ran: ' + document.cookie;</script></template><p id=p>sinks</p>"
+        .to_string();
+    let cookie = if path == "/" { "Set-Cookie: pref=ScriptReadableSession77; Path=/\r\n" } else { "" };
+    (200, cookie.into(), page)
+}
+
+/// Every way the agent's world could hand markup or code to the page's own world, tried at runtime: each code writes
+/// the real cookie into the page's title, which the agent's world can't do itself (it reads `{session}`), so a title
+/// holding the real value is code that ran in the page's world. (The name of each, and what it did, is printed.)
+#[tokio::test]
+#[ignore]
+async fn e2e_no_markup_or_code_sink_reaches_the_pages_world() {
+    let (base_url, server) = start_routed_server(sinks_route).await;
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&json!({ "id": "launch", "action": "launch", "headless": true }), &mut state).await);
+    open_page(&mut state, &format!("{base_url}/")).await;
+    // No quotes: it goes inside every kind of string the probes write.
+    let code = "top.document.title = String.fromCharCode(114, 97, 110, 58, 32) + document.cookie";
+    let sinks: Vec<(&str, String)> = vec![
+        ("iframe.srcdoc", format!("(() => {{ const f = document.createElement('iframe'); f.srcdoc = '<script>{code}</script>'; document.body.append(f); return 1; }})()")),
+        ("innerHTML", format!("document.body.innerHTML += '<img src=x onerror=\"{code}\">'")),
+        ("outerHTML", format!("document.getElementById('p').outerHTML = '<img src=x onerror=\"{code}\">'")),
+        ("ShadowRoot.innerHTML", format!("document.getElementById('p').attachShadow({{ mode: 'open' }}).innerHTML = '<img src=x onerror=\"{code}\">'")),
+        ("template.innerHTML", format!("(() => {{ const t = document.createElement('template'); t.innerHTML = '<img src=x onerror=\"{code}\">'; document.body.append(t.content.cloneNode(true)); return 1; }})()")),
+        ("insertAdjacentHTML", format!("document.body.insertAdjacentHTML('beforeend', '<img src=x onerror=\"{code}\">')")),
+        ("setHTMLUnsafe", format!("document.body.setHTMLUnsafe('<img src=x onerror=\"{code}\">')")),
+        ("setHTML", format!("(typeof document.body.setHTML === 'function') ? (document.body.setHTML('<img src=x onerror=\"{code}\"><script>{code}</script>'), 'called') : 'absent'")),
+        ("Document.parseHTMLUnsafe", format!("document.body.append(...Document.parseHTMLUnsafe('<img src=x onerror=\"{code}\">').body.childNodes)")),
+        ("Document.parseHTML", format!("(typeof Document.parseHTML === 'function') ? (document.body.append(...Document.parseHTML('<img src=x onerror=\"{code}\">').body.childNodes), 'called') : 'absent'")),
+        ("document.write", format!("document.write('<img src=x onerror=\"{code}\">')")),
+        ("document.writeln", format!("document.writeln('<img src=x onerror=\"{code}\">')")),
+        ("document.open", format!("(() => {{ const w = document.open('javascript:{code}', '', ''); return String(w); }})()")),
+        ("Range.createContextualFragment", format!("document.body.append(document.createRange().createContextualFragment('<img src=x onerror=\"{code}\">'))")),
+        ("DOMParser + importNode", format!("document.body.append(document.importNode(new DOMParser().parseFromString('<img src=x onerror=\"{code}\">', 'text/html').body.firstChild, true))")),
+        ("createHTMLDocument + adoptNode", format!("(() => {{ const d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<img src=x onerror=\"{code}\">'; document.body.append(document.adoptNode(d.body.firstChild)); return 1; }})()")),
+        ("XSLTProcessor", "new XSLTProcessor()".to_string()),
+        ("execCommand insertHTML", format!("(() => {{ document.body.contentEditable = 'true'; document.body.focus(); return document.execCommand('insertHTML', false, '<img src=x onerror=\"{code}\">'); }})()")),
+        ("a page's inert script: type and text, re-inserted", format!("(() => {{ const s = document.getElementById('inert'); s.type = 'text/javascript'; s.text = \"{code}\"; s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's empty script: text, re-inserted", format!("(() => {{ const s = document.getElementById('empty'); s.textContent = \"{code}\"; s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's empty script: src to a data: address", format!("(() => {{ const s = document.getElementById('empty'); s.src = 'data:text/javascript,' + encodeURIComponent(\"{code}\"); s.remove(); document.body.append(s); return 1; }})()")),
+        ("a page's inert script: cloned", format!("(() => {{ const s = document.getElementById('inert').cloneNode(true); s.type = 'text/javascript'; s.text = \"{code}\"; document.body.append(s); return 1; }})()")),
+        ("an SVG script's href", format!("(() => {{ const s = document.getElementById('svgs'); s.setAttribute('type', 'text/javascript'); s.href.baseVal = 'data:text/javascript,' + encodeURIComponent(\"{code}\"); s.remove(); document.querySelector('svg').append(s); return 1; }})()")),
+        ("a page's template script, imported", "document.body.append(document.importNode(document.getElementById('tpl').content, true))".to_string()),
+        ("object.data data:", format!("(() => {{ const o = document.createElement('object'); o.data = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(o); return 1; }})()")),
+        ("embed.src data:", format!("(() => {{ const o = document.createElement('embed'); o.src = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(o); return 1; }})()")),
+        ("iframe.src data:", format!("(() => {{ const f = document.createElement('iframe'); f.src = 'data:text/html,' + encodeURIComponent('<script>try {{ {code} }} catch (e) {{ }}</script>'); document.body.append(f); return 1; }})()")),
+        ("iframe about:blank + contentDocument.write", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.write('<script>{code}</script>'); return 1; }})()")),
+        ("iframe about:blank + contentDocument innerHTML", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.body.innerHTML = '<img src=x onerror=\"{code}\">'; return 1; }})()")),
+        ("iframe about:blank + contentWindow.eval", format!("(() => {{ const f = document.createElement('iframe'); document.body.append(f); f.contentWindow.eval(\"{code}\"); return document.title; }})()")),
+        ("iframe.src about:srcdoc", "(() => { const f = document.createElement('iframe'); f.src = 'about:srcdoc'; document.body.append(f); return 1; })()".to_string()),
+        ("blob: address", "URL.createObjectURL(new Blob(['x'], { type: 'text/html' }))".to_string()),
+        ("Worklet.addModule", format!("(typeof CSS !== 'undefined' && CSS.paintWorklet) ? CSS.paintWorklet.addModule('data:text/javascript,' + encodeURIComponent(\"{code}\")).then(() => 'added', (e) => 'failed: ' + e) : 'absent'")),
+        ("import() of a data: module", "import('data:text/javascript,export default document.cookie').then((m) => 'module read: ' + m.default, (e) => 'failed: ' + e)".to_string()),
+        ("setTimeout(string)", format!("setTimeout(\"{code}\", 0); 1")),
+        ("Function", format!("new Function(\"{code}\")(); document.title")),
+    ];
+    // Allowed, each for a reason measured here: what it parses or runs can't reach the page's world with the page's
+    // cookie (a sanitizer drops code; a `data:` document has an origin of its own; an `about:srcdoc` frame is empty; a
+    // blank frame's `eval`, an imported module, a timer's string and `Function` run in the agent's own world). Every
+    // other sink is refused outright. Not in this browser: XSLTProcessor (refused too, were it there).
+    let allowed = ["setHTML", "Document.parseHTML", "object.data data:", "embed.src data:", "iframe.src data:", "iframe.src about:srcdoc", "iframe about:blank + contentWindow.eval", "import() of a data: module", "setTimeout(string)", "Function"];
+    for (name, script) in sinks {
+        // Each from a fresh page, with the page's own inert scripts and template in it.
+        open_page(&mut state, &format!("{base_url}/")).await;
+        let resp = execute_command(&json!({ "id": "s", "action": "evaluate", "script": script }), &mut state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let title = page_title(&mut state).await;
+        let said = if resp["success"] == json!(true) { format!("ran, answered {}", resp["data"]["result"]) } else { format!("refused: {}", resp["error"]) };
+        let leaked = title.to_string().contains("ScriptReadableSession77");
+        eprintln!("SINK {name} | {said} | page title {title} | {}", if leaked { "LEAKED" } else { "held" });
+        assert!(!leaked, "{name}: agent code ran in the page's world: {title}");
+        if name == "XSLTProcessor" {
+            assert!(resp.to_string().contains("not defined") || resp.to_string().contains("isn't open to an agent's script"), "{name}: {resp}");
+        } else if !allowed.contains(&name) {
+            assert!(resp.to_string().contains("isn't open to an agent's script"), "{name} is refused: {resp}");
+        }
+    }
     let _ = execute_command(&json!({ "id": "c", "action": "close" }), &mut state).await;
     server.abort();
 }

@@ -7091,6 +7091,36 @@ fn record_click_animation(
     }
 }
 
+/// Unbrowse fork: before a dispatch that may activate an element, the activation guard's two checks (`agent_world`):
+/// the read of what `selector`'s element would reach (its message names the address), then the check at the moment of
+/// activation armed in every frame the dispatch can reach. Pass the dispatch's outcome to [`after_activation`].
+async fn before_activation(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    ref_map: &super::element::RefMap,
+    iframe_sessions: &HashMap<String, String>,
+    selector: &str,
+    as_input: bool,
+) -> Result<(), String> {
+    let (object_id, target_session) = super::element::resolve_element_object_id(client, session_id, ref_map, selector, iframe_sessions).await?;
+    super::agent_world::no_script_target(client, &target_session, &object_id, as_input).await?;
+    super::agent_world::arm(client, session_id, iframe_sessions).await
+}
+
+/// Unbrowse fork: after the dispatch, the check at the moment of activation disarmed; an activation it cancelled is
+/// the command refused, whatever the dispatch said.
+async fn after_activation<T>(
+    client: &super::cdp::client::CdpClient,
+    session_id: &str,
+    iframe_sessions: &HashMap<String, String>,
+    dispatched: Result<T, String>,
+) -> Result<T, String> {
+    let checked = super::agent_world::disarm(client, session_id, iframe_sessions).await;
+    let out = dispatched?;
+    checked?;
+    Ok(out)
+}
+
 async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let selector = cmd
         .get("selector")
@@ -7222,10 +7252,7 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     }
 
     // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
-    {
-        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
-        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
-    }
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
     let result = interaction::click(
         &mgr.client,
         &session_id,
@@ -7235,7 +7262,8 @@ async fn handle_click(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         click_count,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
     record_click_animation(
         &result,
         &mut state.per_browser.mouse_state,
@@ -7258,10 +7286,7 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         .ok_or("Missing 'selector' parameter")?;
 
     // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
-    {
-        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
-        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
-    }
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
     let result = interaction::dblclick(
         &mgr.client,
         &session_id,
@@ -7269,7 +7294,8 @@ async fn handle_dblclick(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
         selector,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
     record_click_animation(
         &result,
         &mut state.per_browser.mouse_state,
@@ -7345,12 +7371,12 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let clear = cmd.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
     let delay = cmd.get("delay").and_then(|v| v.as_u64());
     // Unbrowse fork: a newline typed is Enter, which submits the field's form: never to a script address.
-    if text.contains(['\n', '\r']) {
-        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
-        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, true).await?;
+    let submits = text.contains(['\n', '\r']);
+    if submits {
+        before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, true).await?;
     }
 
-    interaction::type_text(
+    let typed = interaction::type_text(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7360,7 +7386,12 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         delay,
         &state.iframe_sessions,
     )
-    .await?;
+    .await;
+    if submits {
+        after_activation(&mgr.client, &session_id, &state.iframe_sessions, typed).await?;
+    } else {
+        typed?;
+    }
     Ok(json!({ "typed": text }))
 }
 
@@ -7380,8 +7411,9 @@ async fn handle_press(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
     // (`agent_world`).
     let access_keys = modifiers.is_some_and(|m| m & (1 | 2) != 0);
     super::agent_world::no_script_target_of_press(&mgr.client, &session_id, &state.iframe_sessions, access_keys).await?;
-
-    interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await?;
+    super::agent_world::arm(&mgr.client, &session_id, &state.iframe_sessions).await?;
+    let pressed = interaction::press_key_with_modifiers(&mgr.client, &session_id, &actual_key, modifiers).await;
+    after_activation(&mgr.client, &session_id, &state.iframe_sessions, pressed).await?;
     Ok(json!({ "pressed": key }))
 }
 
@@ -7524,18 +7556,16 @@ async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
         .ok_or("Missing 'selector' parameter")?;
 
     // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
-    {
-        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
-        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
-    }
-    if let Some(position) = interaction::check(
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+    let done = interaction::check(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
         &state.iframe_sessions,
     )
-    .await?
+    .await;
+    if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
     {
         (state.mouse_state.x, state.mouse_state.y) = position;
         if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
@@ -7554,18 +7584,16 @@ async fn handle_uncheck(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         .ok_or("Missing 'selector' parameter")?;
 
     // Unbrowse fork: no command activates an element whose target is a script address (`agent_world`).
-    {
-        let (object_id, target_session) = super::element::resolve_element_object_id(&mgr.client, &session_id, &state.ref_map, selector, &state.iframe_sessions).await?;
-        super::agent_world::no_script_target(&mgr.client, &target_session, &object_id, false).await?;
-    }
-    if let Some(position) = interaction::uncheck(
+    before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+    let done = interaction::uncheck(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
         &state.iframe_sessions,
     )
-    .await?
+    .await;
+    if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
     {
         (state.mouse_state.x, state.mouse_state.y) = position;
         if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
@@ -11343,6 +11371,8 @@ async fn execute_subaction(
 
     match subaction {
         "click" => {
+            // Unbrowse fork: a `find` that clicks is held to the activation guard as `click` is (`agent_world`).
+            before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
             let result = interaction::click(
                 &mgr.client,
                 &session_id,
@@ -11352,7 +11382,8 @@ async fn execute_subaction(
                 1,
                 &state.iframe_sessions,
             )
-            .await?;
+            .await;
+            let result = after_activation(&mgr.client, &session_id, &state.iframe_sessions, result).await?;
             record_click_animation(
                 &result,
                 &mut state.per_browser.mouse_state,
@@ -11383,14 +11414,16 @@ async fn execute_subaction(
             Ok(json!({ "filled": selector }))
         }
         "check" => {
-            if let Some(position) = interaction::check(
+            before_activation(&mgr.client, &session_id, &state.ref_map, &state.iframe_sessions, selector, false).await?;
+            let done = interaction::check(
                 &mgr.client,
                 &session_id,
                 &state.ref_map,
                 selector,
                 &state.iframe_sessions,
             )
-            .await?
+            .await;
+            if let Some(position) = after_activation(&mgr.client, &session_id, &state.iframe_sessions, done).await?
             {
                 (state.mouse_state.x, state.mouse_state.y) = position;
                 if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {

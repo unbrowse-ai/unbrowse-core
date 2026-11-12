@@ -455,6 +455,108 @@ fn a_session_the_node_cannot_read_refuses_the_answer() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A browser behind a door in `home`'s browser folder, its DevTools answering `Storage.getCookies` with `reply` (and
+/// any other command with an empty result), as the node's own browsers answer. The door goes when its file is removed.
+#[cfg(unix)]
+fn fake_browser(home: &std::path::Path, name: &str, reply: Value) -> std::path::PathBuf {
+    use std::io::{BufRead, Write};
+    let ws = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = ws.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in ws.incoming().flatten() {
+            let reply = reply.clone();
+            std::thread::spawn(move || {
+                let Ok(mut socket) = tokio_tungstenite::tungstenite::accept(stream) else { return };
+                while let Ok(msg) = socket.read() {
+                    let Ok(text) = msg.to_text() else { continue };
+                    let Ok(cmd) = serde_json::from_str::<Value>(text) else { continue };
+                    let result = if cmd["method"] == "Storage.getCookies" { reply.clone() } else { json!({}) };
+                    let _ = socket.send(tokio_tungstenite::tungstenite::Message::text(json!({ "id": cmd["id"], "result": result }).to_string()));
+                }
+            });
+        }
+    });
+    let dir = home.join("browser");
+    std::fs::create_dir_all(&dir).unwrap();
+    let door = dir.join(format!("{name}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(&door).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let mut out = stream;
+            let _ = writeln!(out, "{}", json!({ "success": true, "data": { "cdpUrl": format!("ws://127.0.0.1:{port}/devtools/browser/fake") } }));
+        }
+    });
+    door
+}
+
+/// Only a session read whole lets an agent's answer out. A browser's reply to which cookies it holds lets it out when
+/// it is a list of cookies (an empty one included), and its values are masked; a reply of another shape (no list, a
+/// cookie with no value) refuses the answer. A jar written as this build writes one lets it out, masked, and so does a
+/// stale file of another shape; a jar that can't be read, is cut off mid-write or was written by a newer build refuses
+/// it. All in a scratch home, checked to be the scratch one.
+#[cfg(unix)]
+#[test]
+fn only_a_session_read_whole_lets_an_answer_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = store::scratch_home("inventory");
+    // A short home: a browser door's path has a length limit the temp folder's own path would pass.
+    let home = std::path::PathBuf::from(format!("/tmp/ubinv{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::use_home(&home);
+    let owners = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".unbrowse");
+    assert!(store::home() == home && !store::home().starts_with(&owners), "the home in use is the scratch one: {}", store::home().display());
+    let (rt, node, agent) = agent_node(&home);
+    let answer = |said: &str| rt.block_on(run_primitive(saying_primitive(), &node, &agent, json!({ "answer": said }), "unbrowse_test_says"));
+    let refused = |r: Result<Value, Fail>, what: &str| match r {
+        Err((code, why)) => assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{what}: {why}"),
+        Ok(v) => panic!("{what}: the answer went out: {v}"),
+    };
+    let held = "FakeBrowserSession42x";
+    // The browser's replies.
+    for (what, reply, lets_out) in [
+        ("a list of cookies", json!({ "cookies": [{ "name": "sid", "value": held, "domain": "shop.example" }] }), true),
+        ("an empty list", json!({ "cookies": [] }), true),
+        ("no list", json!({}), false),
+        ("a list of another shape", json!({ "cookies": "none" }), false),
+        ("a cookie with no value", json!({ "cookies": [{ "name": "sid", "domain": "shop.example" }] }), false),
+        ("a cookie whose value isn't text", json!({ "cookies": [{ "name": "sid", "value": 42, "domain": "shop.example" }] }), false),
+    ] {
+        let door = fake_browser(&home, "fake", reply);
+        let r = answer(&format!("the page says {held}"));
+        let _ = std::fs::remove_file(&door);
+        if lets_out {
+            let v = r.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            // What the browser holds is masked; an empty list holds nothing to mask.
+            assert_eq!(v.to_string().contains(held), what == "an empty list", "{what}: {v}");
+        } else {
+            refused(r, what);
+        }
+    }
+    // The jars.
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let jar = store::jar_path("shop.example");
+    let token = "JarSessionToken77x";
+    store::write_json(&jar, &unbrowse_files::JAR, &std::collections::BTreeMap::from([("sid".to_string(), token.to_string())])).unwrap();
+    let v = answer(&format!("the page says {token}")).expect("a jar written as this build writes one");
+    assert!(!v.to_string().contains(token), "masked: {v}");
+    std::fs::write(store::jar_path("shop.example.graph"), br#"{"steps":[{"url":"https://shop.example/"}]}"#).unwrap();
+    answer("plain words").expect("a stale file of another shape is no jar");
+    std::fs::remove_file(store::jar_path("shop.example.graph")).unwrap();
+    std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = answer("plain words");
+    std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600)).unwrap();
+    refused(r, "a jar that can't be read");
+    std::fs::write(&jar, br#"{"v":1,"items":{"sid":"JarSess"#).unwrap();
+    refused(answer("plain words"), "a jar cut off mid-write");
+    std::fs::write(&jar, br#"{"v":999,"items":{"sid":"JarSessionToken77x"}}"#).unwrap();
+    refused(answer("plain words"), "a jar a newer build wrote");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A walk's capture holds the cookies the walk's browser sent: a page that reflects one into the address of a call it
 /// makes puts it in the list of calls the walk answers with (`unbrowse_walk`'s candidates), and that list says
 /// `{session}` there, even after the walk's browser has gone and its jar holds nothing.
@@ -578,6 +680,16 @@ fn a_signed_in_page_never_hands_its_cookies_to_an_agent_through_the_browser() {
     let _ = say(&["eval", "location.href = 'javascript:void(document.title = btoa(document.cookie))'"]);
     let after = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
     assert!(!secret(&after) && !after.contains(&b64(&format!("pref={pref}"))), "after a javascript: address: {after}");
+    // Written as itself, it reads back masked; written in a form the mask doesn't know (reversed), it reads back as the
+    // page's code wrote it: the documented limit of a mask, on the documented path into the page's world.
+    let _ = say(&["eval", "location.href = 'javascript:void(document.title = document.cookie)'"]);
+    let raw = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    eprintln!("location = javascript:, the cookie written as itself, read back through the node: {raw}");
+    assert!(!secret(&raw) && raw.contains("{session}"), "the raw cookie: {raw}");
+    let _ = say(&["eval", "location.href = \"javascript:void(document.title = document.cookie.split('').reverse().join(''))\""]);
+    let reversed = say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 500))"]);
+    eprintln!("location = javascript:, the cookie written reversed, read back through the node: {reversed}");
+    assert!(reversed.contains(&pref.chars().rev().collect::<String>()), "recorded: a reversed cookie is a transform the mask doesn't know: {reversed}");
     let _ = say(&["eval", "(() => { const m = document.createElement('meta'); m.setAttribute('http-equiv', 'refresh'); m.setAttribute('content', '0;url=javascript:document.title=1'); document.head.appendChild(m); return 1; })()"]);
     eprintln!("after a refresh to a javascript: address: {}", say(&["eval", "new Promise(r => setTimeout(() => r(document.title), 800))"]));
     // Every answer is masked on its way out too: a page that says back the cookies it was sent, HttpOnly included.

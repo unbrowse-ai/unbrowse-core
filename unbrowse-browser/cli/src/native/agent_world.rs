@@ -328,6 +328,85 @@ fn focus_in<'a>(client: &'a CdpClient, session: &'a str, iframe_sessions: &'a st
     })
 }
 
+/// The check at the moment of activation, installed once in each frame's [`GUARD_WORLD`] and armed only while one of the
+/// browser's commands dispatches: a capturing listener on the frame's window for the events that come before an
+/// activation (`click`, `auxclick`, `dblclick`, `submit` with its submitter, and a `keydown` of Enter, Space or a chord
+/// with Alt or Control). It reads the event's real target with `activation.js`, as the read before the command does,
+/// and cancels the event (its default and its propagation) when anything that target reaches is a script address or
+/// the read fails. The read and the cancel run in the same task as the event, so nothing scheduled (a timer, the
+/// agent's or the page's) runs between them. `ARMED` is replaced by `true` or `false`; the answer is the address that
+/// was refused while armed, or empty.
+const ARM: &str = concat!(
+    "(() => { const g = globalThis; if (!g.__unbrowseGuard) { const a = (",
+    include_str!("activation.js"),
+    "); const o = a.natives(g); const st = { armed: false, refused: '' }; \
+     const prevent = g.Event.prototype.preventDefault, stop = g.Event.prototype.stopImmediatePropagation, apply = Reflect.apply; \
+     const check = (el, asInput) => { try { const t = a.addresses(el, asInput, o); for (let i = 0; i < t.length; i++) if (a.runsScript(t[i], o)) return '' + t[i]; return ''; } catch (_) { return 'its target could not be read'; } }; \
+     const on = (e) => { if (!st.armed) return; let hit = ''; \
+       if (e.type === 'submit') { hit = check(e.target, false); if (!hit && e.submitter) hit = check(e.submitter, false); } \
+       else if (e.type === 'keydown') { if (e.key === 'Enter' || e.key === ' ' || e.altKey || e.ctrlKey) { const p = e.composedPath(); hit = check(p.length ? p[0] : e.target, true); } } \
+       else { const p = e.composedPath(); hit = check(p.length ? p[0] : e.target, false); } \
+       if (hit) { apply(prevent, e, []); apply(stop, e, []); if (!st.refused) st.refused = hit; } }; \
+     for (const t of ['click', 'auxclick', 'dblclick', 'submit', 'keydown']) g.addEventListener(t, on, true); \
+     g.__unbrowseGuard = st; } \
+     const st = g.__unbrowseGuard; const said = st.refused; st.armed = ARMED; st.refused = ''; return said; })()"
+);
+
+/// Every session a dispatch in `session`'s page can reach: the page's own and each frame of another process.
+fn reachable_sessions(session: &str, iframe_sessions: &std::collections::HashMap<String, String>) -> Vec<String> {
+    let mut all = vec![session.to_string()];
+    all.extend(iframe_sessions.values().cloned());
+    all
+}
+
+/// Arms the check at the moment of activation ([`ARM`]) in every frame a dispatch in `session`'s page can reach. A
+/// frame that can't be armed refuses the command: nothing is dispatched past a check that isn't there.
+pub async fn arm(client: &CdpClient, session: &str, iframe_sessions: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    let script = ARM.replace("ARMED", "true");
+    for s in reachable_sessions(session, iframe_sessions) {
+        for frame in frames_of(client, &s).await? {
+            let context = guard_context(client, &s, &frame).await?;
+            let said = client
+                .send_command("Runtime.evaluate", Some(json!({ "expression": script, "contextId": context, "returnByValue": true })), Some(&s))
+                .await
+                .map_err(|e| cannot_tell(&format!("arming the check: {e}")))?;
+            if said.get("exceptionDetails").is_some() || !said["result"]["value"].is_string() {
+                return Err(cannot_tell("arming the check"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How long disarming waits on one frame. A page a dialog holds (a `confirm` the click opened) runs no script until the
+/// dialog is answered; its check is left armed, which only checks more: the click's default action, which runs after the
+/// dialog, is still read at its moment.
+const DISARM_WAIT: Duration = Duration::from_millis(1500);
+
+/// Disarms the check in every frame it was armed in, and says what it refused while armed: an error naming the address
+/// when it cancelled an activation. A frame gone since (the page navigated) took its check with it; a frame a dialog
+/// holds keeps it armed ([`DISARM_WAIT`]).
+pub async fn disarm(client: &CdpClient, session: &str, iframe_sessions: &std::collections::HashMap<String, String>) -> Result<(), String> {
+    let script = ARM.replace("ARMED", "false");
+    let mut refused = String::new();
+    for s in reachable_sessions(session, iframe_sessions) {
+        let Ok(Ok(frames)) = tokio::time::timeout(DISARM_WAIT, frames_of(client, &s)).await else { continue };
+        for frame in frames {
+            let Ok(Ok(context)) = tokio::time::timeout(DISARM_WAIT, guard_context(client, &s, &frame)).await else { continue };
+            if let Ok(said) = client.send_command_within("Runtime.evaluate", Some(json!({ "expression": script, "contextId": context, "returnByValue": true })), Some(&s), DISARM_WAIT).await {
+                if let Some(hit) = said["result"]["value"].as_str().filter(|h| !h.is_empty()) {
+                    refused = hit.to_string();
+                }
+            }
+        }
+    }
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("at the moment of activation, {}", refused_target(&refused)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::script_targets_of;
