@@ -204,6 +204,9 @@ jobs:
           e2e_the_race_between_the_guard_and_the_click
           e2e_what_the_agents_world_reaches_beyond_its_setters
           e2e_no_markup_or_code_sink_reaches_the_pages_world
+          e2e_no_property_of_any_element_carries_an_agents_code_into_the_pages_world
+          e2e_hostile_page_capture_listener_and_builtin_poisoning
+          e2e_same_origin_reflection_runs_site_code_and_records_cookie
 
   node:
     permissions:
