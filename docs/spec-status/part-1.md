@@ -133,7 +133,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 
 ## 4. Fee splits, website escrow and free-failure bounds
 
-The spec text in `papers/` still describes the free-failure cap here: its change is unbrowse-papers PR 111, not synced yet.
+The spec text in `papers/` carries the same change (unbrowse-papers PR 111): §4.4, "Failed fetches are free".
 
 | Rule | What it asks (under 15 words) | Status | Where |
 |---|---|---|---|

@@ -300,9 +300,10 @@ owner's own account.
 - **Answers.** No one re-runs a call to check what a route answered. The contract pays a line the payer's agent signed
   as passed; a wrong but well-formed answer is the caller's to catch. Nothing is bonded and nothing is forfeited: a route that
   fails its payers loses rank once the failure is shown on chain, since a stake counts only while its wallet's own
-  latest paid call passed. The node shows no failure by itself today: it claims no failed line and sends no
-  `CoinStakes.reportFailed`, so a staker's stake behind a route that broke keeps counting until its holder reports the
-  failure or sells (a known gap, [docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
+  latest paid call passed. The node shows no failure on chain: it claims no failed line and sends no
+  `CoinStakes.reportFailed`. It reports a failed fetch to the telemetry worker and, when the owner has reports on, as
+  a public issue (`decide.failures-reported-off-chain`). So stake behind a route that broke keeps counting until its
+  holder sells or reports the failure itself ([docs/MONEY.md](docs/MONEY.md) §7). A failed line costs its payer nothing, so a payer
   that marks good answers failed keeps them unpaid, and nothing on chain stops it
   ([unbrowse-settlement/README.md](unbrowse-settlement/README.md)).
 - **The chain.** Settlement is only as sound as the chain it runs on. Calls to routes a node already holds go

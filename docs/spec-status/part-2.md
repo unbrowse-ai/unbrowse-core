@@ -128,7 +128,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 
 ## Annex A. Protocol parameters
 
-The spec text in `papers/` still lists the four `refund.*` cap keys: their removal is unbrowse-papers PR 111, not synced yet.
+`papers/params.toml` marks the four `refund.*` cap keys removed (unbrowse-papers PR 111).
 
 | Parameter | Spec value | Constant in code | Status |
 |---|---|---|---|

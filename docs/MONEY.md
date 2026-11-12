@@ -697,11 +697,11 @@ Found while measuring.
   writes storage fresh, which the claim model doesn't count; the write's own estimate still guards the gas (§2).
 - **A claim's batch is one agent's lines for one epoch.** Lines of several agents, or of two epochs, are claimed in
   separate transactions, each paying the call's part. `claimBatch` takes different vouchers, so they could share one.
-- **A failed call shows nothing on chain.** The node claims no failed line and sends no `CoinStakes.reportFailed`,
-  so nothing clears a payer's latest-passed flag when its call fails. Stake behind a route that broke keeps counting
-  toward its rank until its holder reports the failure or sells, and the chain carries no record of a route's
-  failures; each node still demotes a route that failed it in its own picks. Closing it means the payer's node
-  reporting its own failed use, at about 86,000 gas a line: the owner's decision (12 Nov 2026 review, L3).
+- **A failed call shows nothing on chain** (`decide.failures-reported-off-chain`, the owner's decision of 12 Nov
+  2026). The node claims no failed line and sends no `CoinStakes.reportFailed`. It reports a failed fetch to the
+  telemetry worker and, when the owner has reports on, as a public issue through the report relay. So stake behind a
+  route that broke keeps counting toward its rank until its holder sells or reports the failure itself, and the chain
+  carries no record of a route's failures; each node still demotes a route that failed it in its own picks.
 - **A payer that marks good calls failed pays for nothing** (`decide.failed-fetch-always-free`, accepted by the owner
   on 12 Nov 2026). The contract charges no failed line and keeps no count of failures, so a payer can sign "failed",
   keep the body and pay nobody, as often as it likes. Nothing on chain bounds it. A voucher still carries the payer's

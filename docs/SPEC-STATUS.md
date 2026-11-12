@@ -18,7 +18,7 @@ Of the 256 rules, 132 are built, 30 partly, 30 differ, 19 are not built, 35 are 
 (launch, governance, definitions), 4 could not be settled from the code and 6 were removed by the owner's decision that
 a failed fetch is always free (`decide.failed-fetch-always-free`, 12 November 2026). Of Annex A's 101 parameters, 56
 match a constant in the code, 6 differ, 35 have nothing in the code yet and 4 were removed by that decision. The spec
-text in `papers/` still describes the free-failure cap until unbrowse-papers PR 111 is synced. The gaps that matter most:
+text in `papers/` carries that decision (§4.4). The gaps that matter most:
 
 - **No daily fee cap for a wallet** (R6.12, R3.6): the spec's limit on what a new wallet earns in a day is not built.
 - **The claim window is one epoch, a hard cutoff** (R3.28, `CLAIM_WINDOW`), where the spec says a voucher should be
@@ -50,7 +50,7 @@ text in `papers/` still describes the free-failure cap until unbrowse-papers PR 
 | 9. Token supply, genesis allocation and burns | Built: buy-and-burn from the burn buffer once an epoch, the snipe tax burned. Outside this repository: the supply and allocation of mainnet's UNB, which the contracts take as an existing token | `LeanSettlement.burnBatch`, `RouteCoins.sol` |
 | 10. Constitutional commitments and voluntary upgrades | Built: every contract immutable, no owner, no pauser, no upgrade path; a node holds a deployment to this build's code and the protocol's numbers before it uses it | `chain/conform.rs`; [contracts reference](../unbrowse-settlement/README.md) |
 | 11. Staged launch, safety gates and handover | Not started: no network has the route-coin contracts deployed. The deployment of the contracts before route coins on Arc testnet is no longer read | [OPERATIONS.md](OPERATIONS.md) |
-| Annex A. Parameters | 58 keys are mapped to a constant in the code and checked on every pull request (four of them, the `refund.*` keys, still name the deleted `FailureCap.sol` until unbrowse-papers PR 111 is synced); the keys with nothing in the code yet are listed as unmapped in `papers/params-map.json` | `papers/params_check.py` |
+| Annex A. Parameters | 54 keys are mapped to a constant in the code and checked on every pull request (the four `refund.*` cap keys are removed, and listed as unmapped); the keys with nothing in the code yet are listed as unmapped in `papers/params-map.json` | `papers/params_check.py` |
 
 ## How this is checked
 
