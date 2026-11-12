@@ -251,7 +251,7 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
             match is_the_page.then(|| from_the_page_for(walks, &route, url, goal, who, second, true)).flatten() {
                 Some(call) => {
                     if call.id != route.id {
-                        let _ = store::delete_route(&route.id);
+                        let _ = store::give_way(&route.id);
                     }
                     (call, true)
                 }
@@ -269,7 +269,7 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
             match from_the_page_for(walks, &route, url, goal, who, second, false) {
                 Some(other) => {
                     if other.id != route.id {
-                        let _ = store::delete_route(&route.id);
+                        let _ = store::give_way(&route.id);
                     }
                     (other, true)
                 }
@@ -324,7 +324,7 @@ fn from_the_page_for(walks: &Walks, first: &Route, url: &str, goal: &str, who: &
     if !verified {
         // A route is named for its call: the same call learned again took the first route's place in the store, so
         // the first is put back as it was; another call is dropped.
-        let _ = if other.id == first.id { store::save_route(first).map(|_| ()) } else { store::delete_route(&other.id).map(|_| ()) };
+        let _ = if other.id == first.id { store::save_route(first).map(|_| ()) } else { store::give_way(&other.id).map(|_| ()) };
         return None;
     }
     eprintln!("   [trial] {} {}{} answers both \"{word}\" and this page's word: kept in its place", other.method, other.site, other.path.chars().take(50).collect::<String>());

@@ -417,6 +417,26 @@ fn code_of(said: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A program's reads of the world are said back with its answer: the clock, randomness, storage, the browser,
+    /// the document. A read nothing answered is named, and a program that then fails says so in its error.
+    #[test]
+    fn a_program_says_what_it_read_and_what_nothing_answered() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let storage: crate::sandbox::Storage = serde_json::from_value(serde_json::json!({ "local": { "deviceId": "d-7f3a" } })).unwrap_or_default();
+        let program = "function sign(ctx) { var t = Date.now(); var r = Math.random(); return [localStorage.getItem('deviceId'), localStorage.getItem('visit'), navigator.userAgent, document.cookie, String(t > 0 && r < 1)].join('|'); }";
+        let (answer, read) = crate::sandbox::run_program_read(program, &serde_json::json!({}), &serde_json::Value::Null, &storage);
+        assert!(answer.as_deref().is_ok_and(|v| v.starts_with("d-7f3a||")), "{answer:?}");
+        for what in ["the clock", "randomness", "localStorage deviceId", "localStorage visit", "navigator.userAgent", "document.cookie"] {
+            assert!(read.read.iter().any(|r| r == what), "{what} in {:?}", read.read);
+        }
+        assert_eq!(read.unanswered, vec!["localStorage visit".to_string(), "document.cookie".to_string()]);
+        let failing = "function sign(ctx) { return sessionStorage.getItem('token').slice(0, 4); }";
+        let error = crate::sandbox::run_program(failing, &serde_json::json!({}), &serde_json::Value::Null, &Default::default()).unwrap_err();
+        assert!(error.contains("sessionStorage token"), "the missing read is named: {error}");
+    }
+
     fn sample(url: &str, body: Option<&str>, expected: &str) -> Sample {
         Sample {
             method: "POST".into(),
