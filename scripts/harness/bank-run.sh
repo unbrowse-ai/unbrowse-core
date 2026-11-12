@@ -22,7 +22,14 @@ if curl -s -o /dev/null -m 3 "http://127.0.0.1:${PORT:-17810}/v1/health"; then
 fi
 rm -rf "$dir"
 sh "$bank/scratch-node.sh" "$dir"
-trap 'kill "$(cat "$dir/node.pid")" 2>/dev/null || true' EXIT
+# node.pid names the shell that started the node, so the node is its child: both are stopped, or the node stays on
+# the port and answers the next run's calls.
+stop_node() {
+  pid=$(cat "$dir/node.pid" 2>/dev/null) || return 0
+  pkill -P "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null || true
+}
+trap stop_node EXIT
 
 cd "$bank"
 echo "$sites" | tr ',' '\n' | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
