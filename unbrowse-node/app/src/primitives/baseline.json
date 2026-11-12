@@ -1,6 +1,6 @@
 {
   "about": "Which rows of the matrix passed when the_matrix_baseline_is_written last ran.",
-  "passed": 8,
+  "passed": 12,
   "rows": {
     "plain": "pass",
     "html-token": "pass",
@@ -10,11 +10,11 @@
     "lookup": "pass",
     "signed-standard": "fail: the call failed: a request did not complete",
     "signed-own": "fail: the call failed: a request did not complete",
-    "post-json": "fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing",
+    "post-json": "pass",
     "events": "pass",
-    "base64-answer": "fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing",
-    "json-lines": "fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing",
-    "session-cookie": "fail: a browser ran for the call",
+    "base64-answer": "pass",
+    "json-lines": "pass",
+    "session-cookie": "pass",
     "frame": "pass",
     "worker": "fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing",
     "person-check": "pass"
