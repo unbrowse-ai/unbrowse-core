@@ -154,7 +154,7 @@ pub async fn backstop_overdue(chain: &Chain, payer: Address) -> Result<Option<(S
     let (at, length) = (chain_block(chain).await?, d.blocks_per_epoch());
     let p = ProviderBuilder::new().connect_http(url());
     let s = LeanSettlement::new(d.settlement, &p);
-    // Passed lines only: a failed one within the cap is never claimable, and one past it is the payee's to charge.
+    // Passed lines only: a failed one is never charged, so no backstop owes it.
     for o in owed.iter().filter(|o| o.passed && backstop_due(o.epoch, at.saturating_sub(backstop_grace(length)), length)) {
         let key = spent_key(&o.voucher(), line_leaf(&o.line()));
         if !s.spentLine(key).call().await.map_err(|e| e.to_string())? {
@@ -218,7 +218,7 @@ pub fn claim_early(spendable: U256, streams: &[Exposure]) -> bool {
 
 /// `payer`'s streams still claimable in epoch `now` among the lines this server holds (`held`), and `also` though it
 /// holds none of it: the highest total each one's vouchers signed, and what it is owed in each. A failed line isn't
-/// counted as owed: within its payer's free-failure cap it pays nobody.
+/// counted as owed: it pays nobody.
 pub fn streams_of(payer: Address, held: &[PaidLine], also: Option<(Address, u64)>, now: u64) -> Vec<((Address, u64), Exposure)> {
     let mut by: std::collections::BTreeMap<(Address, u64), Exposure> = std::collections::BTreeMap::new();
     if let Some(k) = also {
@@ -444,9 +444,11 @@ pub async fn claim_owed(chain: &Chain, keys: &(dyn KeyStore + Sync), when: Claim
         let read = ProviderBuilder::new().connect_http(url());
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
         let price = crate::chain::gas_price(&read).await?;
-        let lines: Vec<_> = all.iter().map(PaidLine::line).collect();
-        let pays: f64 = all.iter().map(|o| d.usdc_f(o.amount)).sum();
-        if !claim_due(all.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
+        // Only passed lines are sent: a failed one held for its stream's counts pays nobody (`claim_paid`).
+        let passed: Vec<&PaidLine> = all.iter().filter(|o| o.passed).collect();
+        let lines: Vec<_> = passed.iter().map(|o| o.line()).collect();
+        let pays: f64 = passed.iter().map(|o| d.usdc_f(o.amount)).sum();
+        if !claim_due(passed.len(), earners(&lines), pays, price, share, all.iter().any(|o| o.epoch < now)) {
             // Not worth its gas yet, except the lines of a payer whose deposit has little to spare past what it owes
             // this server: those go now, before lines of its own can be claimed first (issue #181).
             let payers: std::collections::BTreeSet<Address> = all.iter().map(|o| o.payer).collect();
@@ -545,14 +547,6 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
     let seen_now = epoch_at(&head, &p, &d).await?;
     let witnessed = seen_now.is_some();
     let (mut todo, mut gone, mut set_aside) = (Vec::new(), Vec::new(), Vec::new());
-    // Failed lines each voucher may still charge, read the first time one of its failed lines comes up: a failed line
-    // within the payer's free-failure cap pays nobody (R4.20), so it is sent only to show a failure the payer's counts
-    // left out (`network::shows`). The chain answers for a voucher's own stream and counts
-    // (`chargeableFailures`), so the answer is kept by those, not by payer: another key's stream, or a later voucher of
-    // this one, can owe a charge where the first read owed none. Vouchers that between them read more than the payer's
-    // cap leaves are sorted out by the claim, which is tried before it is sent.
-    let mut charge: std::collections::BTreeMap<(Address, Address, u64, u64, u64), U256> = std::collections::BTreeMap::new();
-    let held = all.clone();
     for o in all {
         // A long pass follows a new head once this one is past its life (`rpc::HEAD_LIFE`).
         head.renew(&p).await?;
@@ -576,20 +570,9 @@ pub(super) async fn claim_paid(chain: &Chain, keys: &(dyn KeyStore + Sync), all:
             Window::Wait => continue,
         }
         if !l.passed {
-            let stream = (o.payer, o.agent, o.epoch, o.lines, o.passed_lines);
-            let left = match charge.get(&stream) {
-                Some(n) => *n,
-                None => chargeable_failures(&p, d.settlement, &v).await?,
-            };
-            if left.is_zero() {
-                charge.insert(stream, left);
-                // Within the cap it pays nobody; it goes only to show a failure the payer's counts left out.
-                if !crate::network::shows(&o, &held) {
-                    continue;
-                }
-            } else {
-                charge.insert(stream, left - U256::from(1u64));
-            }
+            // A failed line pays nobody and is never charged (`decide.failed-fetch-always-free`): it is held only for
+            // the counts its stream signs (`network::contradicts`), never sent, and let go once its window closes.
+            continue;
         }
         if s.spentLine(key).call().await.map_err(|e| e.to_string())? {
             // Let go of once the claim that spent it is final, by more than one RPC's word; until then it is kept, and

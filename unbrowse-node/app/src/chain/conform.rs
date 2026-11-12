@@ -144,10 +144,6 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     names(net, "The listings' registry", read!(net, "the listings' registry", ListingsLinks::new(at, p).identity()), net.identity)?;
     let listings = at;
 
-    let at = read!(net, "Settlement's failure cap", s.failures());
-    same_code(p, net, "Settlement's failure cap", "FailureCap", at).await?;
-    names(net, "The failure cap's Settlement", read!(net, "the failure cap's Settlement", NamesSettlement::new(at, p).settlement()), me)?;
-
     let domains = read!(net, "Settlement's domain proofs", s.domains());
     same_code(p, net, "Settlement's domain proofs", "Domains", domains).await?;
     let proofs = Domains::new(domains, p);
@@ -260,7 +256,7 @@ mod tests {
             assert!(built_from(name, code), "{name}: run unbrowse-settlement/script/runtime-manifest.py");
         }
         // Every contract the walk reads must have a record, the one a constructor makes (RouteCoin) included.
-        for name in ["Listings", "FailureCap", "FixedDNSSEC", "RouteCoin"] {
+        for name in ["Listings", "FixedDNSSEC", "RouteCoin"] {
             let _ = expected(name);
         }
         // A coin's own code, a 77-byte clone, is none of these: it is checked as a clone (`coins::verify_coin`).

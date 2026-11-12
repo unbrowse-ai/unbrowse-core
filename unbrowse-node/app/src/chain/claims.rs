@@ -226,10 +226,9 @@ pub fn reserve(agent: u32, epoch: u64, amount: f64, spent: f64, cap: f64, deposi
 
 impl Reserved {
     /// Writes the line of a use of another contributor's `entry`, naming the node that served its body (or none), in
-    /// the place the call took, at the amount reserved, passed or failed: a failed line is free while its payer is
-    /// within the free-failure cap and charged in full past it (R4.20, R4.22), so it keeps the room the call took. The
-    /// place is given back either way. It is the only line a node writes: a route it learned itself is free to its own
-    /// agents.
+    /// the place the call took, at the amount reserved, passed or failed. A failed line is never charged
+    /// (`decide.failed-fetch-always-free`): it holds no room under the cap or the deposit once written. The place is
+    /// given back either way. It is the only line a node writes: a route it learned itself is free to its own agents.
     pub fn network_line(mut self, entry: FixedBytes<32>, server: Option<Address>, passed: bool) -> Result<Receipt, String> {
         self.open = false;
         let _one = ledger()?;
@@ -310,9 +309,8 @@ fn same_payer(agent: u32, epoch: u64) -> impl Fn(u32, u64) -> bool {
 
 /// What this node's agents have signed for and not yet seen claimed, in every voucher epoch still claimable at
 /// `epoch`, from the receipts kept in `folder`, of the streams `counts` names: all of it can still be drawn from their
-/// payer's deposit. A failed line counts too: past the free-failure cap it is charged as a passed one (R4.22), and which
-/// failures are free is only settled when they are claimed. A file that doesn't read is an error: what it holds may be
-/// drawn too, whoever's it is.
+/// payer's deposit. Passed lines only: a failed line is never charged, so it draws nothing. A file that doesn't read is
+/// an error: what it holds may be drawn too, whoever's it is.
 pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u32, u64) -> bool) -> Result<f64, String> {
     let files = match std::fs::read_dir(folder) {
         Ok(f) => f,
@@ -329,7 +327,7 @@ pub(super) fn unclaimed(folder: &std::path::Path, epoch: u64, counts: impl Fn(u3
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
-        owed += lines.iter().filter(|r| !r.claimed).map(|r| r.amount).sum::<f64>();
+        owed += lines.iter().filter(|r| r.passed && !r.claimed).map(|r| r.amount).sum::<f64>();
     }
     Ok(owed)
 }
@@ -346,8 +344,8 @@ fn line_decimals() -> u8 {
     LINE_DECIMALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What the lines of every stream still claimable at `epoch` that `counts` (in `folder`) leave unclaimed, in units of a
-/// USDC of `decimals`, each line rounded as its voucher carries it (`usdc_fee_units`).
+/// What the passed lines of every stream still claimable at `epoch` that `counts` (in `folder`) leave unclaimed, in
+/// units of a USDC of `decimals`, each line rounded as its voucher carries it (`usdc_fee_units`).
 fn unclaimed_units(folder: &std::path::Path, epoch: u64, decimals: u8, counts: impl Fn(u32, u64) -> bool) -> Result<U256, String> {
     let files = match std::fs::read_dir(folder) {
         Ok(f) => f,
@@ -361,7 +359,7 @@ fn unclaimed_units(folder: &std::path::Path, epoch: u64, decimals: u8, counts: i
             continue;
         }
         let lines: Vec<Receipt> = store::read_json_strict(&f.path(), &unbrowse_files::RECEIPTS)?;
-        owed = lines.iter().filter(|r| !r.claimed).fold(owed, |t, r| t.saturating_add(usdc_fee_units(r.amount, decimals)));
+        owed = lines.iter().filter(|r| r.passed && !r.claimed).fold(owed, |t, r| t.saturating_add(usdc_fee_units(r.amount, decimals)));
     }
     Ok(owed)
 }
@@ -388,10 +386,10 @@ pub(super) fn covered_by_in(decimals: u8, folder: &std::path::Path, epoch: u64, 
     Ok(())
 }
 
-/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every line signed for it
-/// counts, passed or failed, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines
-/// paid that this file doesn't hold). A failed line counts because past the free-failure cap it is charged like a
-/// passed one; a free one only holds room it never spends. A line past the cap is one the contract will never pay.
+/// Whether `extra` more fits under the key's cap for the epoch `all` holds the lines of: every passed line signed for it
+/// counts, claimed or not, or the contract's `spent` plus the unclaimed ones if that is more (lines paid that this file
+/// doesn't hold). A failed line takes nothing from the cap, so it counts for nothing. A line past the cap is one the
+/// contract will never pay.
 /// Judged in the token's units as the contract judges it: each line as its voucher carries it, the cap rounded down.
 pub(super) fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
     within_cap_in(line_decimals(), all, spent, cap, extra)
@@ -399,8 +397,8 @@ pub(super) fn within_cap(all: &[Receipt], spent: f64, cap: f64, extra: f64) -> R
 
 pub(super) fn within_cap_in(decimals: u8, all: &[Receipt], spent: f64, cap: f64, extra: f64) -> Result<(), String> {
     let up = |x: f64| usdc_fee_units(x, decimals);
-    let signed = all.iter().fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
-    let pending = all.iter().filter(|r| !r.claimed).fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    let signed = all.iter().filter(|r| r.passed).fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
+    let pending = all.iter().filter(|r| r.passed && !r.claimed).fold(U256::ZERO, |t, r| t.saturating_add(up(r.amount)));
     if signed.max(up(spent).saturating_add(pending)).saturating_add(up(extra)) > usdc_units(cap, decimals) {
         return Err(format!("this would pass this agent's daily limit of ${}: the owner can raise it in the Unbrowse app, under Money", crate::money::usdc(cap)));
     }
@@ -408,7 +406,8 @@ pub(super) fn within_cap_in(decimals: u8, all: &[Receipt], spent: f64, cap: f64,
 }
 
 /// Writes one line, with `LEDGER` held, at its real amount whether it passed or failed, and only within the cap and
-/// the deposit, counting every other call's place: a failed line past the free-failure cap is charged in full.
+/// the deposit, counting every other call's place. The call's place is judged before it is known to pass, so a failed
+/// line is held to them too, though it is never charged.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_line(
     agent: u32,
@@ -813,9 +812,9 @@ pub struct Running {
 }
 
 /// The running voucher over `lines`, unsigned. Its total is every line's own units, failed lines included, so it
-/// covers each line it signs, and a failed line past the free-failure cap can be charged (R4.22); a free failure is
-/// never charged, because the contract takes a failed line only past the cap. It counts every line and the passed
-/// ones (R3.13), the counts the contract judges the cap by (R4.21).
+/// covers each line it signs; the contract charges only passed lines against it, and never a failed one
+/// (`decide.failed-fetch-always-free`). It counts every line and the passed ones (R3.13): the payer's own word, which
+/// the contract doesn't read and a server holding the lines may check (`network::contradicts`).
 pub fn voucher_over(payer: Address, agent: Address, epoch: u64, lines: &[LeanSettlement::Line], root: FixedBytes<32>) -> LeanSettlement::Voucher {
     let cumulative = lines.iter().fold(U256::ZERO, |t, l| t.saturating_add(l.amount));
     let passed = lines.iter().filter(|l| l.passed).count();
@@ -954,44 +953,6 @@ pub(super) async fn claim_size(p: &impl Provider, me: Address, _d: &Deployment, 
     }
 }
 
-/// The unsettled lines a claim sends: every passed one, and the first `charge` failed ones, the failures past the
-/// payer's free-failure cap. Which failures are charged is the payer's to pick: the contract charges only how many are
-/// past the cap, whichever they are, so the oldest go.
-pub(super) fn chargeable(unsettled: &[Receipt], charge: usize) -> Vec<Receipt> {
-    let mut failed = 0;
-    unsettled
-        .iter()
-        .filter(|r| {
-            r.passed || {
-                failed += 1;
-                failed <= charge
-            }
-        })
-        .cloned()
-        .collect()
-}
-
-/// The free-failure cap's address (`LeanSettlement.failures`).
-pub(super) async fn failure_cap(p: &impl Provider, settlement: Address) -> Result<Address, String> {
-    LeanSettlement::new(settlement, p).failures().call().await.map_err(|e| e.to_string())
-}
-
-/// How many of `v`'s payer's failed lines a claim under `v` may charge now (`FailureCap.chargeableFailures`, at
-/// Settlement's `failures()`), counting `v`'s own counts as the claim would.
-pub(super) async fn chargeable_failures(p: &impl Provider, settlement: Address, v: &LeanSettlement::Voucher) -> Result<U256, String> {
-    let cap = failure_cap(p, settlement).await?;
-    FailureCap::new(cap, p).chargeableFailures(v.payer, v.agent, v.epoch, v.lines, v.passedLines).call().await.map_err(|e| e.to_string())
-}
-
-/// Whether one more failed line of `payer` in a voucher for `epoch` would be free by the counts claimed so far
-/// (`FailureCap.failFree`, R4.21): what a server reads before it releases a body (R7.5).
-pub async fn fail_free(chain: &Chain, payer: Address, epoch: u64) -> Result<bool, String> {
-    let d = chain.deployed()?;
-    let p = ProviderBuilder::new().connect_http(url());
-    let cap = failure_cap(&p, d.settlement).await?;
-    FailureCap::new(cap, &p).failFree(payer, epoch).call().await.map_err(|e| e.to_string())
-}
-
 /// The lines this node already said the chain won't pay, so each is told once (`claim`).
 pub(super) static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> = Mutex::new(std::collections::BTreeSet::new());
 
@@ -1009,24 +970,14 @@ pub(super) static UNPAYABLE: Mutex<std::collections::BTreeSet<(u32, u64, u64)>> 
 pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoch: u64, when: ClaimWhen) -> Result<Option<String>, String> {
     let _claiming = CLAIMING.lock().await;
     let d = chain.deployed()?;
-    let unsettled: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| !r.claimed).collect();
-    if unsettled.is_empty() {
+    // Passed lines only: a failed line pays nobody and is never charged (`decide.failed-fetch-always-free`), so a
+    // stream of failures sends nothing.
+    let open: Vec<Receipt> = receipts(agent, epoch)?.into_iter().filter(|r| r.passed && !r.claimed).collect();
+    if open.is_empty() {
         return Ok(None);
     }
     let Some(run) = running_voucher(chain, keys, agent, epoch).await? else { return Ok(None) };
     let v = &run.voucher;
-    // How many failed lines the chain would charge now, counting this voucher's counts: none while the payer is within
-    // its cap, so a stream of free failures sends nothing.
-    let charge = if unsettled.iter().any(|r| !r.passed) {
-        let read = ProviderBuilder::new().connect_http(url());
-        usize::try_from(chargeable_failures(&read, d.settlement, v).await?).unwrap_or(usize::MAX)
-    } else {
-        0
-    };
-    let open: Vec<Receipt> = chargeable(&unsettled, charge);
-    if open.is_empty() {
-        return Ok(None);
-    }
     if let ClaimWhen::Worth(share) = when {
         let read = ProviderBuilder::new().connect_http(url());
         let now: u64 = LeanSettlement::new(d.settlement, &read).epoch().call().await.map_err(|e| e.to_string())?;
@@ -1053,9 +1004,7 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
     let s = LeanSettlement::new(d.settlement, &p);
     let (mut todo, mut spent, mut refused, mut unlisted, mut one_rpc) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let picked: std::collections::BTreeSet<u64> = open.iter().map(|r| r.index).collect();
-    // Passed lines first, then the failed ones past the cap: a batch takes the voucher's counts on its first line.
-    let mut open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
-    open.sort_by_key(|&i| !lines[i].passed);
+    let open: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].claimed && picked.contains(&lines[i].index)).collect();
     let paid = s.claimedOf(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?;
     let cap = s.termsFor(v.payer, v.agent, v.epoch).call().await.map_err(|e| e.to_string())?.capPerEpoch;
     // A line draws on the payer's whole deposit.
@@ -1090,12 +1039,11 @@ pub async fn claim(chain: &Chain, keys: &(dyn KeyStore + Sync), agent: u32, epoc
             under_cap -= l.amount;
             under_voucher -= l.amount;
             todo.push(i);
-        } else if l.passed && unshown(chain, &s, &run.lines[i]).await? {
+        } else if unshown(chain, &s, &run.lines[i]).await? {
             unlisted.push(i);
-        } else if l.passed {
+        } else {
             refused.push(i);
         }
-        // A failed line the chain no longer charges (another claim took the payer's excess first) is free: left alone.
     }
     // Only the lines this pass settled change, in the file as it stands now: claimed where more than one RPC's word
     // reads them spent, unwitnessed (and still owed) where only the one RPC does.

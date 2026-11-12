@@ -2165,13 +2165,12 @@ fn a_listers_words_reach_an_agent_with_nothing_hidden_or_reordered() {
     assert!(said.contains("größe") && said.starts_with("Price of an item"), "{said:?}");
 }
 
-/// A pick explores an unverified entry only for a goal that reads and a payer whose next failed line is free (R3.4):
-/// a payer past its free-failure cap would pay for an exploration that failed, and a write is never explored.
+/// A pick explores an unverified entry only for a goal that reads (R3.4): a failed exploration costs the payer nothing,
+/// and a write is never explored, since it may have landed.
 #[test]
-fn only_a_payer_within_its_free_failures_explores() {
-    assert!(goal::explores(false, true), "a read, within the cap");
-    assert!(!goal::explores(false, false), "a read past the cap, or the chain unread");
-    assert!(!goal::explores(true, true), "a write");
+fn only_a_read_explores() {
+    assert!(goal::explores(false), "a read");
+    assert!(!goal::explores(true), "a write");
 }
 
 /// An agent's call of a route that pays with a card from the vault always waits for the owner because the route graph

@@ -164,8 +164,8 @@ pub(super) struct Use {
 }
 
 /// Writes the line of a use that was served, passed or failed, and sends it to the contributor's node to keep and
-/// claim: a failed line pays past the payer's free-failure cap (R4.22). A receipt that doesn't arrive is said in the
-/// note: this node's own claim pays it.
+/// claim: a failed line pays nobody and costs the payer nothing, and goes so the server holds the stream's lines whole
+/// (`network::contradicts`). A receipt that doesn't arrive is said in the note: this node's own claim pays it.
 pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool) -> Result<(chain::Receipt, Option<String>), Fail> {
     let held = u.held.take().ok_or((StatusCode::INTERNAL_SERVER_ERROR, "the use's line was written already".into()))?;
     let line = held.network_line(u.entry, u.server, passed).map_err(|m| (StatusCode::PAYMENT_REQUIRED, m))?;
@@ -461,8 +461,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
         // written bills nothing, keeps nothing, and is said.
         match bill(node, a, u, r.ok).await {
             Ok((line, said)) => {
-                // A failed line carries its fee but is free while the payer is within its free-failure cap, which only
-                // the claim settles (R4.20): the call says it paid nothing.
+                // A failed line carries its fee in the voucher but is never charged: the call says it paid nothing.
                 paid = Some(if line.passed { line.amount } else { 0.0 });
                 note = said;
                 if r.ok {
