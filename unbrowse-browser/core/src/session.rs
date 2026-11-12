@@ -849,16 +849,25 @@ const PAGE_STATE: &str = r#"(() => {
 })()"#;
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
-    client
-        .send_command(
-            "Runtime.evaluate",
-            Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
-            Some(session),
-        )
-        .await
-        .ok()
-        .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from))
-        .unwrap_or_else(|| "loading".to_string())
+    // A page that did not say is asked again, a few times: one that has just been let through a door reloads, and
+    // one busy with its own scripts answers late. Either read as `loading`, and a page that had loaded and answered
+    // was given up as one that never did. Only a page that says it is loading, or never says, is.
+    for again in 0..4 {
+        let said = client
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
+                Some(session),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from));
+        match said {
+            Some(state) if state != "loading" || again == 3 => return state,
+            _ => tokio::time::sleep(std::time::Duration::from_millis(if cfg!(test) { 10 } else { 1500 })).await,
+        }
+    }
+    "loading".to_string()
 }
 
 /// Whether the page gave the site's answer against this browser. `loading` is every way of not getting one: a page
