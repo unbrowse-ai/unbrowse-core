@@ -173,6 +173,10 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
         return Err(format!("{host} is excluded in Settings: the node doesn't call it or walk it"));
     }
+    // A site that opted out for Unbrowse in its robots rules isn't called (R4.32), whoever made the route.
+    if let Some(why) = crate::optout::refuses(&route) {
+        return Err(why);
+    }
     // Whose rule every request of the call is held to: a route made from another contributor's body is someone else's.
     let egress = crate::share::egress(&route);
     if route.socket.is_some() && egress != unbrowse_learn::egress::Egress::Own {

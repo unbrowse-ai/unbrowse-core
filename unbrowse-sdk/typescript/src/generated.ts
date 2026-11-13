@@ -1573,7 +1573,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"browsers">>("browsers");
   }
 
-  /** Runs a kept route as the owner, with no fee. */
+  /** Runs a kept route as the owner, with no fee. A route whose site opted out of Unbrowse in its robots rules isn't called. */
   callRoute(id: string, inputs?: Record<string, string> | null): Promise<OwnerCallResult> {
     return this.command<OwnerResult<"call_route">>("call_route", { id, inputs });
   }
@@ -1815,7 +1815,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"link_wallet">>("link_wallet", { owner, nonce, signature });
   }
 
-  /** Lists a route on the network at the node's fee, so other nodes' agents can fetch it. */
+  /** Lists a route on the network at the node's fee, so other nodes' agents can fetch it. A route whose site opted out of Unbrowse in its robots rules (a User-agent: Unbrowse group disallowing its path) isn't listed. */
   listRoute(id: string): Promise<KeptRoute> {
     return this.command<OwnerResult<"list_route">>("list_route", { id });
   }

@@ -478,7 +478,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "call_route",
-        description: "Runs a kept route as the owner, with no fee.",
+        description: "Runs a kept route as the owner, with no fee. A route whose site opted out of Unbrowse in its robots rules isn't called.",
         input: || args(json!({ "id": s(), "inputs": { "type": ["object", "null"], "additionalProperties": s() } }), &["id"]),
         returns: || r("OwnerCallResult"),
         sdk_ts: "callRoute",
@@ -1068,7 +1068,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "list_route",
-        description: "Lists a route on the network at the node's fee, so other nodes' agents can fetch it.",
+        description: "Lists a route on the network at the node's fee, so other nodes' agents can fetch it. A route whose site opted out of Unbrowse in its robots rules (a User-agent: Unbrowse group disallowing its path) isn't listed.",
         input: route_id,
         returns: || r("KeptRoute"),
         sdk_ts: "listRoute",

@@ -36,6 +36,7 @@ mod network;
 mod owner_dialog;
 mod tty;
 mod owner_nodes;
+mod optout;
 mod earnings;
 mod passkey;
 mod peers;
@@ -1234,6 +1235,10 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
+    }
+    // A site that opted out for Unbrowse in its robots rules (R4.32) has none of its routes listed.
+    if let Some(why) = optout::refuses_async(&route).await {
+        return Err(why);
     }
     // The body others will fetch, with nothing of the owner's in it; a route that can't be shared is refused here,
     // before anything is written to the chain.
