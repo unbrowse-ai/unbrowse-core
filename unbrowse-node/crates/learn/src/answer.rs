@@ -135,7 +135,18 @@ pub fn said_failure(body: &Value) -> Option<String> {
     let graphql = o.keys().all(|k| matches!(k.as_str(), "errors" | "data" | "extensions"));
     // Data whose every field came back null is no data either: each field the request asked for failed, and the
     // answer names them only to say so (`{"searchPosts": null}` beside "Access denied").
-    let no_data = |d: &Value| d.is_null() || d.as_object().is_some_and(|m| m.values().all(Value::is_null));
+    // Nor is data that holds only the objects the failed fields hang from: each named by its id and its type, the
+    // field asked for null beneath it (`{"search": {"id": "…", "videos": null, "__typename": "Search"}}` beside
+    // "Maximum attempts reached"). A list with anything in it, or any other value, is something answered.
+    fn bare(d: &Value) -> bool {
+        match d {
+            Value::Null => true,
+            Value::Object(m) => m.iter().all(|(k, v)| bare(v) || (matches!(k.as_str(), "id" | "__typename") && !v.is_object() && !v.is_array())),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        }
+    }
+    let no_data = |d: &Value| d.is_null() || d.as_object().is_some_and(|m| m.values().all(bare));
     if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(no_data) {
         return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)));
     }
@@ -368,6 +379,11 @@ mod tests {
         // Every field asked for came back null: refused, however the answer names them.
         let refused = json!({ "errors": [{ "message": "Access denied", "extensions": {} }], "data": { "searchPosts": null } });
         assert_eq!(said_failure(&refused).as_deref(), Some("Access denied"));
+        // The field asked for is null under the object it hangs from, which names only itself: nothing was answered.
+        let limited = json!({ "data": { "search": { "id": "U2VhcmNo", "videos": null, "__typename": "Search" } }, "errors": [{ "message": "Maximum attempts reached. Please try again later.", "path": ["search", "videos"], "type": "too_many_requests" }] });
+        assert!(said_failure(&limited).is_some_and(|m| m.contains("Maximum attempts")));
+        let named = json!({ "data": { "search": { "id": "U2VhcmNo", "total": 3, "videos": null } }, "errors": [{ "message": "videos timed out" }] });
+        assert!(said_failure(&named).is_none(), "a count beside the failed field is an answer");
         // One field failed beside one that answered: a partial result is still an answer.
         let partial = json!({ "errors": [{ "message": "Timeout" }], "data": { "ads": null, "posts": [{ "title": "a" }] } });
         assert_eq!(said_failure(&partial), None);

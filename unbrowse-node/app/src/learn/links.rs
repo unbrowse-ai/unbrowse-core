@@ -31,7 +31,7 @@ fn place(loc: &Loc) -> String {
 /// The walk's own sighting of the call `step` stands for. Several calls may share its address (the operations of
 /// one GraphQL endpoint): the sighting is the one that sends the most of what the step fixes, a query's text or an
 /// operation's name among them.
-fn sighting<'t>(walked: &'t Trace, step: &Step) -> Option<&'t Exchange> {
+pub(super) fn sighting<'t>(walked: &'t Trace, step: &Step) -> Option<&'t Exchange> {
     let fixed: Vec<(&Loc, &String)> = step
         .fields
         .iter()
