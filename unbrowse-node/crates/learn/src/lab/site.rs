@@ -5,14 +5,17 @@
 //! is, and a request the walk never made is named as unheard, never guessed at. So a body can be run end to end
 //! with no site asked, and what a learner would have had to ask is known.
 //!
-//! Only the recording is built. The live site, with the budget of asks it is held to and its refusal of any step
-//! that may write, is phase 4 of `docs/REBUILD.md`.
+//! The live site ([`Live`]) is held to two rules of its own. A step that may change what the site holds is never
+//! sent: a write is learned from the walk it was made in, and never tried. And a learn asks a site no more than it
+//! was given asks for. What a site itself says of how many asks it has left (`budget.rs`) and a door's rest are
+//! not read here yet.
 
 use unbrowse_route as route;
 use unbrowse_route::Place;
 
 use crate::body::place_of;
 use crate::lab::sighting::{same_operation, Walk};
+use crate::replay::{Fetch, Request};
 use crate::slots::{is_browser_header, slots};
 use crate::trace::Exchange;
 
@@ -23,6 +26,8 @@ pub enum Said {
     Reply { at: Option<usize>, reply: Exchange },
     /// The recording holds no such ask: the walked call nearest it, and the places where the ask differs.
     Unheard { nearest: Option<usize>, differs: Vec<String> },
+    /// The ask was not made, or the site could not be reached: why.
+    Refused(String),
 }
 
 /// A site that can be asked.
@@ -104,5 +109,88 @@ impl Site for Recorded<'_> {
             Some((i, differs)) => Said::Unheard { nearest: Some(i), differs },
             None => Said::Unheard { nearest: None, differs: Vec::new() },
         }
+    }
+}
+
+/// The site itself, asked over a transport the caller built (the route's own, with the walk's browser sample).
+pub struct Live<'f, F: Fetch> {
+    pub fetch: &'f mut F,
+    /// How many asks this learn may still make of the site.
+    pub left: usize,
+}
+
+impl<F: Fetch> Site for Live<'_, F> {
+    fn ask(&mut self, step: &route::Step, built: &route::Built) -> Said {
+        if step.writes {
+            return Said::Refused("the step may change what the site holds, and a learn sends no such step".into());
+        }
+        if self.left == 0 {
+            return Said::Refused("the learn has no asks of this site left".into());
+        }
+        let request = Request { method: built.method.clone(), url: built.url.clone(), exchange: 0, headers: built.headers.clone(), body: built.body.clone().map(String::into_bytes) };
+        if let Err(refusal) = self.fetch.allows(&request) {
+            return Said::Refused(refusal.to_string());
+        }
+        // From here the ask may reach the site, whatever comes back.
+        self.left -= 1;
+        match self.fetch.fetch(&request) {
+            Ok(reply) => Said::Reply { at: None, reply },
+            Err(failure) => Said::Refused(failure.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay::ReplayError;
+
+    /// A transport that counts what it is asked.
+    #[derive(Default)]
+    struct Counting {
+        asked: Vec<String>,
+    }
+    impl Fetch for Counting {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.asked.push(format!("{} {}", req.method, req.url));
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: req.headers.clone(),
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some("{}".into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    fn step(method: &str, writes: bool) -> (route::Step, route::Built) {
+        let step = route::Step { id: "s".into(), method: method.into(), url: "https://shop.example/api/x".into(), holes: vec![], body: None, expect: 200, script: None, page: false, writes, lifetime: None };
+        let built = route::Built { method: method.into(), url: "https://shop.example/api/x".parse().unwrap(), headers: vec![], body: None, made: vec![] };
+        (step, built)
+    }
+
+    /// A write is learned from the walk it was made in. It is never sent to see what happens.
+    #[test]
+    fn a_step_that_may_write_is_never_sent_to_a_site() {
+        let mut transport = Counting::default();
+        let (order, built) = step("POST", true);
+        assert!(matches!(Live { fetch: &mut transport, left: 5 }.ask(&order, &built), Said::Refused(why) if why.contains("change what the site holds")));
+        assert!(transport.asked.is_empty(), "nothing reached the site");
+    }
+
+    #[test]
+    fn a_learn_asks_a_site_no_more_than_it_was_given() {
+        let mut transport = Counting::default();
+        let (read, built) = step("GET", false);
+        let mut site = Live { fetch: &mut transport, left: 2 };
+        assert!(matches!(site.ask(&read, &built), Said::Reply { at: None, .. }));
+        assert!(matches!(site.ask(&read, &built), Said::Reply { .. }));
+        assert!(matches!(site.ask(&read, &built), Said::Refused(why) if why.contains("no asks")));
+        assert_eq!(transport.asked.len(), 2);
     }
 }

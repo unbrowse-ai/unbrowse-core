@@ -1,73 +1,29 @@
 //! The learner by example, read over kept walks. No site is asked.
 //!
-//! A corpus is a folder of cases outside the repository (a capture holds the session that walked), laid out as the
-//! node's own corpus reader lays it out: `<corpus>/<case>/case.json` with the page and what it was asked,
-//! `learn_<walk>.jsonl` with the walk's capture, and `learned.json` naming the call the learner kept. Two cases of
-//! one site are two walks of one page for two values.
+//! The corpus is read as `lab::kept` reads it.
 //!
 //! `UNBROWSE_CORPUS=<folder> cargo test -p unbrowse-learn what_two_walks_say -- --nocapture` prints, for each site,
 //! what the two walks say of every place of the kept call. It judges nothing. With no corpus named there is nothing
 //! to read.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use crate::lab::kept::{asked, by_site, kept_call};
 use crate::lab::sighting::Walk;
 use crate::lab::synth::{Kind, Lab};
-use crate::trace::Trace;
-
-struct Case {
-    site: String,
-    url: String,
-    value: String,
-    /// The call the learner kept from this walk: its method, host and path.
-    call: Option<String>,
-    trace: Trace,
-}
-
-fn case(dir: &Path) -> Option<Case> {
-    let json = |name: &str| std::fs::read_to_string(dir.join(name)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let case = json("case.json")?;
-    let said = |key: &str| case.get(key).and_then(|v| v.as_str()).map(String::from);
-    let capture = std::fs::read_dir(dir).ok()?.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))?;
-    let trace = crate::walk::trace_from_walk(dir, capture.file_stem()?.to_str()?)?;
-    let call = json("learned.json").and_then(|l| l.get("call").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(String::from));
-    Some(Case { site: said("site")?, url: said("url")?, value: said("value").unwrap_or_default(), call, trace })
-}
-
-/// What a case's page was asked: its address's own pairs, and the case's value under a name of its own where the
-/// address holds it somewhere else (in its path).
-fn asked(case: &Case) -> Vec<(String, String)> {
-    let mut out = url::Url::parse(&case.url).map(|u| crate::trace::asked_pairs(&u)).unwrap_or_default();
-    if !case.value.is_empty() && !out.iter().any(|(_, v)| v.eq_ignore_ascii_case(&case.value)) {
-        out.push(("word".into(), case.value.clone()));
-    }
-    out
-}
 
 #[test]
 fn what_two_walks_say_of_each_place_of_each_kept_call() {
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
-    dirs.sort();
-    let mut sites: BTreeMap<String, Vec<Case>> = BTreeMap::new();
-    for dir in &dirs {
-        if let Some(case) = case(dir) {
-            sites.entry(case.site.clone()).or_default().push(case);
-        }
-    }
+    let sites = by_site(&corpus);
     let mut totals: BTreeMap<Kind, usize> = BTreeMap::new();
     let (mut read, mut unseen, mut unkept, mut tied) = (0usize, 0usize, 0usize, 0usize);
     for (site, cases) in &sites {
         let [first, second, ..] = cases.as_slice() else { continue };
-        let Some(call) = &first.call else {
+        let (Some(call), Some(at)) = (&first.call, kept_call(first)) else {
             unkept += 1;
-            println!("{site}: the first walk kept no call");
-            continue;
-        };
-        let Some(at) = first.trace.exchanges.iter().position(|e| (200..300).contains(&e.status) && format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == *call) else {
-            unkept += 1;
-            println!("{site}: {call} is not in the first walk");
+            println!("{site}: the first walk kept no call that is in it");
             continue;
         };
         let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
@@ -119,20 +75,12 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
     use crate::lab::compile;
     use crate::lab::site::Recorded;
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
-    dirs.sort();
-    let mut sites: BTreeMap<String, Vec<Case>> = BTreeMap::new();
-    for dir in &dirs {
-        if let Some(case) = case(dir) {
-            sites.entry(case.site.clone()).or_default().push(case);
-        }
-    }
+    let sites = by_site(&corpus);
     let (mut both, mut only, mut part, mut neither, mut unread) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut steps_total = 0usize;
     for (site, cases) in &sites {
         let [first, second, ..] = cases.as_slice() else { continue };
-        let at = first.call.as_ref().and_then(|call| first.trace.exchanges.iter().position(|e| (200..300).contains(&e.status) && format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == *call));
-        let Some(at) = at else {
+        let Some(at) = kept_call(first) else {
             unread += 1;
             continue;
         };
