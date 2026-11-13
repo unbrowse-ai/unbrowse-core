@@ -239,4 +239,14 @@ Not blocking; the work goes on with the default named.
 
 | Date | Phase | State |
 |---|---|---|
-| 13 November | 0 | Branch cut from `c89ba7cd`; PR 550's branch merged (`954b7c14`); base tests queued |
+| 13 November | 0 | Done. Branch cut from `c89ba7cd`; PR 550's branch merged (`954b7c14`). The learn crate's tests pass on the merged base: 513, with 6 ignored. One test of the base fails and is left as found: `one_reader`'s `a_chrome_shaped_transport_is_built_in_known_places` (`app/src/learn/trial.rs:112`) |
+| 13 November | 1 | Done (`02e79979`, `34b929df`). `unbrowse-route` holds the body, the expressions and the filler: 19 tests, and it builds and tests by itself in under ten seconds. `crates/learn/src/body.rs` says a graph as a body, and every replay in the learn crate's tests fills that body beside itself and must build the same request. Over the 275 routes this machine's node holds (`UNBROWSE_ROUTES`), 1,162 requests and 202 refusals were compared and none differ. Those routes were replayed against a transport that answers nothing, so a read of a reply is held by the crate's own nine fixtures only, and no multipart body was compared at all |
+| 13 November | 2, 3 | First part done (`e2bea678`): `lab/sighting.rs` and `lab/synth.rs`, 15 tests. Over the corpus of 11 November, 45 sites' kept calls were read (5 from one walk: the second never made the call). Of 1,598 places: 924 fixed, 501 the session's, 68 the caller's, 58 a header the browser wrote, 22 read from a reply on both walks, 2 the clock, 23 open. 25 fixed places are ones a single walk ties to a reply. Of the note's four hand-tested calls, the hotel search, the picture search and the signed call read as the note found them (three, one and one open: tracing headers, and `sign`); the list call was not the one kept in this corpus. Not built yet: the search for a digest's parts, which call is the answer, the reply's fields |
+
+**Found on the way, and not yet acted on.**
+
+- The capture does not say who wrote a header. Five of the 23 open places are network hints a browser writes by
+  itself under names that do not start `sec-`; the walk's two logs of a request (what the page asked for, and what
+  went on the wire) would say so, and `Exchange` keeps only their union.
+- 15 of the corpus's 61 sites kept no call to read (doors, pages that are the answer, cases that cannot work).
+  Phase 3's answer step has to read those itself; it cannot lean on `learned.json`.
