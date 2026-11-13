@@ -15,7 +15,7 @@ use super::*;
 use unbrowse_learn::{Class, Field, Graph, Loc, Step};
 
 /// What a proposer is asked of a chain.
-const LINKS: &str = "This is a chain of HTTP calls a website's page made, ending in the call that answers the goal (the last step). Each step lists the values it sends that are not plainly fixed: where the value sits (at), what the engine took it for (now: `from_step` it is read from an earlier step's answer, `page` only the page's own code can make it, `walked` it was seen once with no source, `session` the browser's session holds it), the value the walk sent, and for `from_step` the step it is read from. Many ties are chance: an unrelated service answered with the same number, a tracing or telemetry header, a request id. Say for each value what a plain replay should do: `keep` (the tie is real: the value changes from call to call and the later call needs the fresh one, such as an operation's signature, a token or an id read from the site's own page), `fixed` (send the walked value as it was: a setting, a version, a number of no consequence), or `drop` (a header the site does not need: tracing, telemetry, request ids; headers only). A value that is a plain name or word (an operation's name, an app's name, a language, a version) is `fixed` even where an earlier answer happens to contain the same word: that tie is chance. Prefer the fewest steps: a step on another site, or a report or sensor post, is almost never needed for the answer. Reply with JSON only: {\"fields\":[{\"step\":<step>,\"at\":\"<at>\",\"is\":\"keep|fixed|drop\"}]}, listing only the values you would change from what they are now.";
+const LINKS: &str = "This is a chain of HTTP calls a website's page made, ending in the call that answers the goal (the last step). Each step lists the values it sends that are not plainly fixed: where the value sits (at), what the engine took it for (now: `from_step` it is read from an earlier step's answer, `page` only the page's own code can make it, `walked` it was seen once with no source, `session` the browser's session holds it), the value the walk sent, and for `from_step` the step it is read from. Many ties are chance: an unrelated service answered with the same number, a tracing or telemetry header, a request id. Say for each value what a plain replay should do: `keep` (the tie is real: the value changes from call to call and the later call needs the fresh one, such as an operation's signature, a token or an id read from the site's own page), `fixed` (send the walked value as it was: a setting, a version, a number of no consequence), or `drop` (a header the site does not need: tracing, telemetry, request ids; headers only), or `input:<name>` (the value is what the caller asked for, under the name of an input the route already takes, where the walked value is exactly that input's). A value that is a plain name or word (an operation's name, an app's name, a language, a version) is `fixed` even where an earlier answer happens to contain the same word: that tie is chance. Prefer the fewest steps: a step on another site, or a report or sensor post, is almost never needed for the answer. Reply with JSON only: {\"fields\":[{\"step\":<step>,\"at\":\"<at>\",\"is\":\"keep|fixed|drop|input:<name>\"}]}, listing only the values you would change from what they are now.";
 
 /// How a place in a request is named to a proposer: `header:x-request-id`, `json:/variables/id`.
 fn place(loc: &Loc) -> String {
@@ -112,7 +112,7 @@ pub(super) fn said_in(text: &str) -> Vec<Said> {
         .into_iter()
         .flatten()
         .filter_map(|f| Some(Said { step: f["step"].as_u64()? as usize, at: f["at"].as_str()?.to_string(), is: f["is"].as_str()?.to_string() }))
-        .filter(|s| matches!(s.is.as_str(), "keep" | "fixed" | "drop"))
+        .filter(|s| matches!(s.is.as_str(), "keep" | "fixed" | "drop") || s.is.starts_with("input:"))
         .collect()
 }
 
@@ -121,6 +121,17 @@ pub(super) fn said_in(text: &str) -> Vec<Said> {
 /// other than the last, is left out (a cookie it set is the session's).
 pub(super) fn applied(graph: &Graph, walked: &Trace, said: &[Said]) -> Graph {
     let mut g = graph.clone();
+    // The caller's values as the route already takes them, by name: a value may be named an input only where the
+    // walk sent exactly what one of them was. Nothing new is the caller's on a proposer's word alone.
+    let inputs: Vec<(String, String)> = graph
+        .steps
+        .iter()
+        .flat_map(|s| &s.fields)
+        .filter_map(|f| match &f.class {
+            Class::Input { name, default: Some(value), secret: false, .. } => Some((name.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
     for s in said {
         let Some(step) = g.steps.get_mut(s.step) else { continue };
         let Some(loc) = step.fields.iter().map(|f| f.loc.clone()).chain(step.page_producers.iter().map(|p| p.loc.clone())).find(|l| place(l) == s.at) else { continue };
@@ -136,6 +147,17 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, said: &[Said]) -> Graph {
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = Class::Unconfirmed { value },
                     None => step.fields.push(Field { loc, class: Class::Unconfirmed { value } }),
+                }
+            }
+            named if named.starts_with("input:") => {
+                let name = &named["input:".len()..];
+                let sent = step.fields.iter().find(|f| f.loc == loc).and_then(|f| if let Class::Unconfirmed { value } | Class::Constant { value, .. } = &f.class { Some(value.clone()) } else { None }).or_else(|| walked_at(walked, step, &loc));
+                let Some((_, value)) = inputs.iter().find(|(n, v)| n == name && sent.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(v))) else { continue };
+                let class = Class::Input { name: name.to_string(), secret: false, default: Some(value.clone()), optional: false };
+                step.page_producers.retain(|p| p.loc != loc);
+                match step.fields.iter_mut().find(|f| f.loc == loc) {
+                    Some(f) => f.class = class,
+                    None => step.fields.push(Field { loc, class }),
                 }
             }
             _ => {}
@@ -411,6 +433,16 @@ mod tests {
         assert!(!target.is_page_signed() && g.scripts.is_empty());
         assert!(target.fields.iter().any(|f| f.loc == Loc::Json("/distance".into()) && f.class == Class::Unconfirmed { value: "50".into() }));
         assert!(target.fields.iter().any(|f| f.loc == Loc::Path(1) && matches!(f.class, Class::Derived { .. })));
+
+        // A value the walk sent that is exactly the caller's is named an input; one that is not stays as it was.
+        let named = applied(&chain(), &walk(), &said_in(r#"{"fields":[{"step":2,"at":"json:/distance","is":"input:dest"},{"step":2,"at":"header:traceparent","is":"input:dest"}]}"#));
+        assert!(named.steps.last().unwrap().fields.iter().any(|f| f.loc == Loc::Json("/distance".into()) && !matches!(f.class, Class::Input { .. })), "50 is not paris");
+        let mut same = walk();
+        same.exchanges[0].request_headers = vec![("x-city".into(), "Paris".into())];
+        let mut with_header = chain();
+        with_header.steps[2].fields.push(Field { loc: Loc::Header("x-city".into()), class: Class::Unconfirmed { value: "Paris".into() } });
+        let named = applied(&with_header, &same, &said_in(r#"{"fields":[{"step":2,"at":"header:x-city","is":"input:dest"}]}"#));
+        assert!(named.steps.last().unwrap().fields.iter().any(|f| f.loc == Loc::Header("x-city".into()) && matches!(&f.class, Class::Input { name, .. } if name == "dest")));
 
         let hotels = |city: &str| Some(serde_json::json!({ "hotels": (0..12).map(|n| format!("{city} house number {n}")).collect::<Vec<_>>() }));
         let asked = vec!["paris".to_string()];
