@@ -158,6 +158,46 @@ fn what_a_second_walk_says_of_each_sites_calls() {
     }
 }
 
+/// How long the routes of the kept walks are, and how many the least chain would shorten (`the_least_chain`): the
+/// target and the reads on its own site that fill its address and body, nothing else. Offline: no site is asked, so
+/// this counts what would be tried shorter, not what a site then bears out. Prints; it judges nothing.
+#[test]
+fn how_many_kept_routes_the_least_chain_would_shorten() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-chains");
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort();
+    let (mut routes, mut long, mut shorter, mut steps_before, mut steps_after, mut signed) = (0, 0, 0, 0, 0, 0);
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let (url, goal) = (said("url"), said("goal"));
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        let learned = read(&url, &goal, trace.clone(), &[]);
+        let Some(index) = trace.exchanges.iter().rposition(|e| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path()) == learned.call) else { continue };
+        let mut walked = trace.clone();
+        let (in_path, _) = path_inputs(&url, &goal, &walked);
+        walked.inputs = walk_inputs(&url, &in_path);
+        let Ok(route) = route_of(&walked, index, &goal, &url, true, &[], &[]) else { continue };
+        routes += 1;
+        let n = route.graph.steps.len();
+        signed += usize::from(route.graph.steps.iter().any(|s| s.is_page_signed()));
+        if n < 2 {
+            continue;
+        }
+        long += 1;
+        steps_before += n;
+        let least = the_least_chain(&route.graph, &walked).map_or(n, |g| g.steps.len());
+        steps_after += least;
+        if least < n {
+            shorter += 1;
+            println!("{}: {n} steps -> {least}", dir.file_name().and_then(|f| f.to_str()).unwrap_or_default());
+        }
+    }
+    println!("routes built {routes}; with a step the page makes {signed}; of more than one step {long}; the least chain is shorter for {shorter}; their steps {steps_before} -> {steps_after}");
+}
+
 /// What a call must change to ask for another value, measured: the parts of the picked request that differ between a
 /// site's two walks, beside what the learner made of each from the first walk alone. Prints; it judges nothing.
 #[test]
