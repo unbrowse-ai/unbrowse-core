@@ -211,7 +211,8 @@ abstract contract QuintCoinsReplay is Test {
                 virtualUnb: M_VIRTUAL_UNB,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
-                snipeWindow: 5 * MINUTE
+                snipeWindow: 5 * MINUTE,
+                permit2: address(0)
             })
         );
         stakes = new CoinStakes(rc, IERC20(address(usdc)), settlement, fetchAt, 1440 * uint64(MINUTE));

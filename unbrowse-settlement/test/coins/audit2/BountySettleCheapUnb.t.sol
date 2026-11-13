@@ -101,7 +101,8 @@ contract BountySettleCheapUnbTest is Test {
                 virtualUnb: 30_000_000 ether,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
-                snipeWindow: 5 minutes
+                snipeWindow: 5 minutes,
+                permit2: address(0)
             })
         );
         stakes = new CoinStakes(rc, IERC20(address(usdc)), settlement, fetchAt, 1 days);

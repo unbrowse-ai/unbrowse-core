@@ -7,6 +7,7 @@ import {RouteCoins} from "../../src/coins/RouteCoins.sol";
 import {RouteCoin} from "../../src/coins/RouteCoin.sol";
 import {CoinState, ICoinSettlement, IRouteCoins} from "../../src/coins/ICoins.sol";
 import {CoinsBase} from "./utils/CoinsBase.sol";
+import {Permit2Pull} from "../../src/lean/Permit2Pull.sol";
 
 /// @notice Every function of `RouteCoins` and `RouteCoin`, and every revert.
 contract RouteCoinsTest is CoinsBase {
@@ -290,6 +291,17 @@ contract RouteCoinsTest is CoinsBase {
         vm.expectRevert(abi.encodeWithSelector(RouteCoins.WrongState.selector, CoinState.None));
         rc.buy(address(unb), 1000 ether, 0, _now(), alice); // not a coin
         vm.stopPrank();
+    }
+
+    /// A deployment that names no Permit2 (a chain with none) takes payments only by allowance: a payment by signature
+    /// is refused, whatever it carries, and the plain entry points work as before.
+    function test_with_no_permit2_a_payment_by_signature_is_refused() public {
+        assertEq(rc.PERMIT2(), address(0));
+        (address coin,) = _launch(lister, ENTRY, 1000 ether);
+        vm.expectRevert(Permit2Pull.NoPermit2.selector);
+        rc.buyWithPermit(alice, coin, 1000 ether, 0, _now(), 0, hex"01");
+        vm.expectRevert(Permit2Pull.NoPermit2.selector);
+        rc.launchWithPermit(lister2, ENTRY2, 1000 ether, 0, _now(), 0, hex"01");
     }
 
     function test_a_buy_takes_only_what_the_buyer_approved_and_holds() public {

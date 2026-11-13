@@ -9,6 +9,7 @@ import {CoinMarks} from "./CoinMarks.sol";
 import {CoinMath} from "./CoinMath.sol";
 import {RouteCoin} from "./RouteCoin.sol";
 import {CoinState, ICoinSettlement, IRouteCoins} from "./ICoins.sol";
+import {Permit2Pull} from "../lean/Permit2Pull.sol";
 
 /// @dev UNB as an ERC-20 its holder can burn (`UNB.sol`'s `ERC20Burnable`).
 interface IUnbBurn {
@@ -42,6 +43,17 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         uint256 tradeFeeBps;
         uint256 snipeStartBps;
         uint256 snipeWindow;
+        address permit2;
+    }
+
+    /// @dev Who pays for a buy and how: `sig` empty is the caller, by its allowance; else `buyer`, under its Permit2
+    ///      signature over `nonce`, `deadline` and `witness` (`Permit2Pull`).
+    struct Payer {
+        address buyer;
+        uint256 nonce;
+        uint256 deadline;
+        bytes32 witness;
+        string witnessType;
     }
 
     /// @dev A coin's curve. `unb` and `coins` are real reserves: `unb` is every buy's net less every sale's gross, the
@@ -66,6 +78,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     uint256 public constant MAX_SNIPE_START_BPS = 9000;
     uint256 public constant MAX_SNIPE_WINDOW = 1 days;
     address public immutable UNB;
+    /// @inheritdoc IRouteCoins
+    address public immutable PERMIT2;
     ICoinSettlement public immutable SETTLEMENT;
     address public immutable BOUNTIES;
     address public immutable FEE_RECIPIENT;
@@ -75,6 +89,17 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     uint256 public immutable TRADE_FEE_BPS;
     uint256 public immutable SNIPE_START_BPS;
     uint256 public immutable SNIPE_WINDOW;
+
+    /// @notice What a buy by signature pays for (Permit2's witness): the coin, the UNB in and the fewest coins out.
+    ///         The coins go to the signer.
+    bytes32 public constant BUY_TYPEHASH = keccak256("CoinBuy(address coin,uint256 unbIn,uint256 minCoins)");
+    string private constant BUY_WITNESS = "CoinBuy witness)CoinBuy(address coin,uint256 unbIn,uint256 minCoins)"
+        "TokenPermissions(address token,uint256 amount)";
+    /// @notice What a launch by signature pays for: the entry, the UNB in and the fewest coins out. The coins go to the
+    ///         signer, who must be the entry's contributor.
+    bytes32 public constant LAUNCH_TYPEHASH = keccak256("CoinLaunch(bytes32 entryId,uint256 unbIn,uint256 minCoins)");
+    string private constant LAUNCH_WITNESS = "CoinLaunch witness)CoinLaunch(bytes32 entryId,uint256 unbIn,uint256 minCoins)"
+        "TokenPermissions(address token,uint256 amount)";
 
     mapping(address coin => Curve) private _curves;
     mapping(bytes32 entryId => address coin) public coinOf;
@@ -111,6 +136,7 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         }
 
         UNB = address(cfg.unb);
+        PERMIT2 = cfg.permit2;
         SETTLEMENT = cfg.settlement;
         BOUNTIES = cfg.bounties;
         FEE_RECIPIENT = cfg.feeRecipient;
@@ -131,7 +157,33 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         returns (address coin, uint256 coinsOut)
     {
         _checkDeadline(deadline);
-        _checkLauncher(entryId);
+        _checkLauncher(entryId, msg.sender);
+        return _launch(entryId, unbIn, minCoins, to, _caller(), msg.data[:0]);
+    }
+
+    /// @notice `launch` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner`, the
+    ///         entry's contributor, signs `unbIn` UNB to this contract under `nonce` and `deadline`, bound to the entry,
+    ///         `unbIn` and `minCoins` (`LAUNCH_TYPEHASH`). Anyone may submit it; the coins go to `owner`.
+    function launchWithPermit(
+        address owner,
+        bytes32 entryId,
+        uint256 unbIn,
+        uint256 minCoins,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata sig
+    ) external nonReentrant returns (address coin, uint256 coinsOut) {
+        if (sig.length == 0) revert Permit2Pull.NoSignature();
+        _checkDeadline(deadline);
+        _checkLauncher(entryId, owner);
+        bytes32 witness = keccak256(abi.encode(LAUNCH_TYPEHASH, entryId, unbIn, minCoins));
+        return _launch(entryId, unbIn, minCoins, owner, Payer(owner, nonce, deadline, witness, LAUNCH_WITNESS), sig);
+    }
+
+    function _launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, address to, Payer memory payer, bytes calldata sig)
+        private
+        returns (address coin, uint256 coinsOut)
+    {
         if (coinOf[entryId] != address(0)) revert AlreadyLaunched();
         coin = Clones.cloneDeterministicWithImmutableArgs(IMPLEMENTATION, abi.encode(entryId), entryId);
         coinOf[entryId] = coin;
@@ -141,8 +193,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         c.observedAt = uint64(block.timestamp);
         c.state = CoinState.Trading;
         RouteCoin(coin).initialize(SUPPLY);
-        emit Launched(entryId, coin, msg.sender);
-        coinsOut = _buy(coin, c, unbIn, minCoins, to, 0);
+        emit Launched(entryId, coin, payer.buyer);
+        coinsOut = _buy(coin, c, unbIn, minCoins, to, 0, payer, sig);
     }
 
     /// @inheritdoc IRouteCoins
@@ -154,7 +206,28 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         _checkDeadline(deadline);
         Curve storage c = _curves[coin];
         if (c.state != CoinState.Trading) revert WrongState(c.state);
-        coinsOut = _buy(coin, c, unbIn, minCoins, to, snipeTaxBps(coin));
+        coinsOut = _buy(coin, c, unbIn, minCoins, to, snipeTaxBps(coin), _caller(), msg.data[:0]);
+    }
+
+    /// @notice `buy` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs `unbIn`
+    ///         UNB to this contract under `nonce` and `deadline`, bound to the coin, `unbIn` and `minCoins`
+    ///         (`BUY_TYPEHASH`). Anyone may submit it; the coins go to `owner`, at no fewer than `minCoins`.
+    function buyWithPermit(
+        address owner,
+        address coin,
+        uint256 unbIn,
+        uint256 minCoins,
+        uint256 deadline,
+        uint256 nonce,
+        bytes calldata sig
+    ) external nonReentrant returns (uint256 coinsOut) {
+        if (sig.length == 0) revert Permit2Pull.NoSignature();
+        _checkDeadline(deadline);
+        Curve storage c = _curves[coin];
+        if (c.state != CoinState.Trading) revert WrongState(c.state);
+        bytes32 witness = keccak256(abi.encode(BUY_TYPEHASH, coin, unbIn, minCoins));
+        Payer memory payer = Payer(owner, nonce, deadline, witness, BUY_WITNESS);
+        coinsOut = _buy(coin, c, unbIn, minCoins, owner, snipeTaxBps(coin), payer, sig);
     }
 
     /// @inheritdoc IRouteCoins
@@ -281,10 +354,16 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     // ─────────────────────────────────────────────────────────────── internals: the curve
 
-    function _buy(address coin, Curve storage c, uint256 unbIn, uint256 minCoins, address to, uint256 taxBps)
-        private
-        returns (uint256)
-    {
+    function _buy(
+        address coin,
+        Curve storage c,
+        uint256 unbIn,
+        uint256 minCoins,
+        address to,
+        uint256 taxBps,
+        Payer memory payer,
+        bytes calldata sig
+    ) private returns (uint256) {
         if (to == address(0)) revert ZeroAddress();
         if (unbIn == 0) revert ZeroAmount();
         if (unbIn > MAX_AMOUNT) revert AmountTooLarge(unbIn);
@@ -297,10 +376,10 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         c.coins -= q.coinsOut;
         _accrueFee(q.fee);
 
-        _pullUnb(unbIn);
+        _pullUnb(unbIn, payer, sig);
         if (q.tax != 0) _burnUnb(q.tax);
         IERC20(coin).safeTransfer(to, q.coinsOut);
-        emit Bought(coin, msg.sender, to, unbIn, q.coinsOut, q.fee, q.tax, c.unb, c.coins);
+        emit Bought(coin, payer.buyer, to, unbIn, q.coinsOut, q.fee, q.tax, c.unb, c.coins);
         return q.coinsOut;
     }
 
@@ -337,11 +416,23 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         if (fee != 0) feesOf[FEE_RECIPIENT] += fee;
     }
 
-    /// @dev Takes exactly `amount` UNB from the caller; a token that delivers any other amount is refused.
-    function _pullUnb(uint256 amount) private {
+    /// @dev The caller pays, by its allowance.
+    function _caller() private view returns (Payer memory p) {
+        p.buyer = msg.sender;
+    }
+
+    /// @dev Takes exactly `amount` UNB from the payer: the caller by its allowance, or a signer through Permit2. A token
+    ///      that delivers any other amount is refused.
+    function _pullUnb(uint256 amount, Payer memory payer, bytes calldata sig) private {
         IERC20 unb = IERC20(UNB);
         uint256 before = unb.balanceOf(address(this));
-        unb.safeTransferFrom(msg.sender, address(this), amount);
+        if (sig.length == 0) {
+            unb.safeTransferFrom(msg.sender, address(this), amount);
+        } else {
+            Permit2Pull.pull(
+                PERMIT2, UNB, amount, payer.buyer, payer.nonce, payer.deadline, payer.witness, payer.witnessType, sig
+            );
+        }
         uint256 received = unb.balanceOf(address(this)) - before;
         if (received != amount) revert UnbNotReceived(amount, received);
     }
@@ -355,10 +446,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
         }
     }
 
-    function _checkLauncher(bytes32 entryId) private view {
+    /// @dev `who` may launch `entryId`'s coin: its credited contributor, or the bounty contract, while it is live.
+    function _checkLauncher(bytes32 entryId, address who) private view {
         (address contributor,,, bool live) = SETTLEMENT.entry(entryId);
         if (contributor == address(0) || !live) revert NotLive(entryId);
-        if (msg.sender != contributor && msg.sender != BOUNTIES) revert NotLauncher();
+        if (who != contributor && who != BOUNTIES) revert NotLauncher();
     }
 
     function _checkDeadline(uint256 deadline) private view {

@@ -194,7 +194,7 @@ mod tests {
             let dm = dm.clone();
             let d = d.clone();
             async move {
-                let r = crate::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), U256::ZERO, delisted, hosts), "setting the site policy");
+                let r = crate::rpc::mined!(dm.setSitePolicy(site_name.into(), d.usdc_units(floor), delisted, hosts), "setting the site policy");
                 Ok::<bool, String>(r.status())
             }
         };

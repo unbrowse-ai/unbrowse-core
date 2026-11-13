@@ -70,6 +70,9 @@ abstract contract DeployCoins is Script {
         address settlement;
         address unbPool;
         address feeRecipient;
+        /// @dev The chain's Permit2 (`arc.permit2`), zero on a chain with none: the coin contracts' and Settlement's
+        ///      payments by signature go through it.
+        address permit2;
     }
 
     /// @notice Where each contract went.
@@ -97,6 +100,7 @@ abstract contract DeployCoins is Script {
         _hasCode(inputs.unb, "COINS_UNB");
         _hasCode(inputs.usdc, "COINS_USDC");
         _hasCode(inputs.unbPool, "COINS_UNB_POOL");
+        if (inputs.permit2 != address(0)) _hasCode(inputs.permit2, "PERMIT2");
         require(
             IERC20Metadata(inputs.unb).decimals() == 18,
             "DeployCoins: COINS_UNB must count in 18 decimals (route_coin numbers are in 18-decimal units)"
@@ -149,7 +153,8 @@ abstract contract DeployCoins is Script {
                 virtualUnb: ROUTE_COIN_VIRTUAL_UNB,
                 tradeFeeBps: ROUTE_COIN_TRADE_FEE_BPS,
                 snipeStartBps: ROUTE_COIN_SNIPE_START_BPS,
-                snipeWindow: ROUTE_COIN_SNIPE_WINDOW
+                snipeWindow: ROUTE_COIN_SNIPE_WINDOW,
+                permit2: inputs.permit2
             })
         );
         _between(1);
@@ -198,6 +203,7 @@ abstract contract DeployCoins is Script {
         _same(address(rc.SETTLEMENT()), inputs.settlement, "RouteCoins.SETTLEMENT");
         _same(rc.BOUNTIES(), address(bo), "RouteCoins.BOUNTIES");
         _same(rc.FEE_RECIPIENT(), inputs.feeRecipient, "RouteCoins.FEE_RECIPIENT");
+        _same(rc.PERMIT2(), inputs.permit2, "RouteCoins.PERMIT2");
         _equal(rc.SUPPLY(), ROUTE_COIN_SUPPLY, "RouteCoins.SUPPLY (route_coin.supply)");
         _equal(rc.VIRTUAL_UNB(), ROUTE_COIN_VIRTUAL_UNB, "RouteCoins.VIRTUAL_UNB (route_coin.virtual_unb)");
         _equal(rc.TRADE_FEE_BPS(), ROUTE_COIN_TRADE_FEE_BPS, "RouteCoins.TRADE_FEE_BPS (route_coin.trade_fee)");
@@ -211,6 +217,7 @@ abstract contract DeployCoins is Script {
         _same(address(st.SETTLEMENT()), inputs.settlement, "CoinStakes.SETTLEMENT");
         _same(st.FETCH(), address(fe), "CoinStakes.FETCH");
         _same(st.BOUNTIES(), address(bo), "CoinStakes.BOUNTIES");
+        _same(st.PERMIT2(), inputs.permit2, "CoinStakes.PERMIT2");
         _equal(st.SUPPLY(), ROUTE_COIN_SUPPLY, "CoinStakes.SUPPLY");
         _equal(st.DEFAULT_DELAY(), ROUTE_COIN_UNSTAKE_DELAY, "CoinStakes.DEFAULT_DELAY (route_coin.unstake_delay)");
 
@@ -228,6 +235,7 @@ abstract contract DeployCoins is Script {
         // CoinBounties.
         _same(address(bo.COINS()), address(rc), "CoinBounties.COINS");
         _same(address(bo.STAKES()), address(st), "CoinBounties.STAKES");
+        _same(bo.PERMIT2(), inputs.permit2, "CoinBounties.PERMIT2");
         _same(address(bo.SETTLEMENT()), inputs.settlement, "CoinBounties.SETTLEMENT");
         _same(address(bo.POOL()), inputs.unbPool, "CoinBounties.POOL");
         _same(address(bo.UNB()), inputs.unb, "CoinBounties.UNB");

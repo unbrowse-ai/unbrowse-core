@@ -275,6 +275,9 @@ pub(super) async fn deploy_as(
     // none known (a plain devnet) gives none, and an identity then speaks for itself.
     let chain_id = p.get_chain_id().await.map_err(|e| e.to_string())?;
     let identity = arc::by_chain_id(chain_id).map(|n| n.identity).unwrap_or(Address::ZERO);
+    // Permit2 on an Arc network (`arc.permit2`); a plain devnet has none, and the contracts' entry points by signature
+    // then refuse, leaving the plain ones. RouteCoins takes it; the stakes, the bounties and Settlement read it there.
+    let permit2 = arc::by_chain_id(chain_id).map(|n| n.permit2).unwrap_or(Address::ZERO);
     // The set, each naming the others by the addresses the key's nonces give from `base`.
     let nonce = p.get_transaction_count(me).pending().await.map_err(|e| e.to_string())?;
     let mut kept_now = Vec::new();
@@ -309,6 +312,7 @@ pub(super) async fn deploy_as(
                         tradeFeeBps: U256::from(ROUTE_COIN.trade_fee_bps),
                         snipeStartBps: U256::from(ROUTE_COIN.snipe_start_bps),
                         snipeWindow: U256::from(ROUTE_COIN.snipe_window),
+                        permit2,
                     }
                 ),
                 "deploy RouteCoins"

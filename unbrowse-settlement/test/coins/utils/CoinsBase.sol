@@ -51,7 +51,8 @@ abstract contract CoinsBase is Test {
             virtualUnb: virtualUnb,
             tradeFeeBps: TRADE_FEE_BPS,
             snipeStartBps: SNIPE_START_BPS,
-            snipeWindow: SNIPE_WINDOW
+            snipeWindow: SNIPE_WINDOW,
+            permit2: address(0)
         });
     }
 

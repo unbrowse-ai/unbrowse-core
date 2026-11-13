@@ -12,11 +12,12 @@ import {CoinStakes} from "../../src/coins/CoinStakes.sol";
 import {CoinFetch} from "../../src/coins/CoinFetch.sol";
 import {CoinBounties} from "../../src/coins/CoinBounties.sol";
 import {ICoinFetch, ICoinStakes, ICoinBounties, ICoinSettlement} from "../../src/coins/ICoins.sol";
+import {Permit2Code} from "./Permit2Code.sol";
 
 /// @notice The whole set as `script/DeployLean.s.sol` deploys it, for tests: from this contract, in order, Domains,
 ///         RouteCoins, CoinStakes, CoinFetch, CoinBounties and LeanSettlement, each naming the ones after it by predicted
 ///         address. The route-coin numbers are the spec's (`params.toml [route_coin]`) and the deploy script's; the whole
-///         supply is on the curve.
+///         supply is on the curve. Arc's Permit2 runs at its canonical address (`Permit2Code`), as on Arc.
 abstract contract LeanStack is Test {
     uint256 internal constant COIN_SUPPLY = 1_000_000_000 ether;
     uint256 internal constant COIN_VIRTUAL_UNB = 30_000_000 ether;
@@ -80,6 +81,7 @@ abstract contract LeanStack is Test {
         address settlementAt = vm.computeCreateAddress(address(this), n + 5);
         address fetchAt = vm.computeCreateAddress(address(this), n + 3);
         address bountiesAt = vm.computeCreateAddress(address(this), n + 4);
+        address permit2 = Permit2Code.etch(vm);
         d = new Domains(LeanSettlement(settlementAt), anchors, escrowWait, epochBlocks);
         coins = new RouteCoins(
             RouteCoins.Config({
@@ -91,7 +93,8 @@ abstract contract LeanStack is Test {
                 virtualUnb: t.virtualUnb,
                 tradeFeeBps: COIN_TRADE_FEE_BPS,
                 snipeStartBps: COIN_SNIPE_START_BPS,
-                snipeWindow: COIN_SNIPE_WINDOW
+                snipeWindow: COIN_SNIPE_WINDOW,
+                permit2: permit2
             })
         );
         coinStakes = new CoinStakes(coins, usdc, ICoinSettlement(settlementAt), fetchAt, t.defaultDelay);

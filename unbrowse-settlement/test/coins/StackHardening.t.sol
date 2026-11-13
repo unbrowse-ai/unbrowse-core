@@ -262,7 +262,8 @@ contract StackHardeningTest is StackBase {
                 virtualUnb: scale.virtualUnb,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
-                snipeWindow: 5 minutes
+                snipeWindow: 5 minutes,
+                permit2: address(0)
             })
         );
         CoinStakes s = new CoinStakes(r, IERC20(address(usdc)), settlement, fetchAt, 1 days);

@@ -11,6 +11,7 @@ import {IUnbPool} from "../lean/IUnbPool.sol";
 import {CoinMath} from "./CoinMath.sol";
 import {ICoinBounties, ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
 import {IUnbPoolMean} from "./IUnbPoolMean.sol";
+import {Permit2Pull} from "../lean/Permit2Pull.sol";
 
 /// @title Bounties as limit orders (`coin.bounty-launch`, `coin.bounty-confirm`, `coin.bounty-by-use`,
 ///        `coin.bounty-limit`, `coin.bounty-no-slicing`, `decide.bounty-cap-five`)
@@ -43,6 +44,14 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     ICoinSettlement public immutable SETTLEMENT;
     IUnbPool public immutable POOL;
     IERC20 public immutable UNB;
+    /// @notice The chain's Permit2, as `COINS` names it (`postWithPermit`).
+    address public immutable PERMIT2;
+    /// @notice What a bounty posted by signature pays for (Permit2's witness): its site, amount, limit price and deadline.
+    ///         The bounty is the signer's.
+    bytes32 public constant POST_TYPEHASH =
+        keccak256("BountyPost(bytes32 site,uint256 amount,uint256 limitPrice,uint64 deadline)");
+    string private constant POST_WITNESS = "BountyPost witness)BountyPost(bytes32 site,uint256 amount,uint256 limitPrice,"
+        "uint64 deadline)TokenPermissions(address token,uint256 amount)";
     /// @notice `route_coin.bounty_lister_share`, bps of the coins a release buys that go to the credited contributor.
     uint256 public immutable LISTER_SHARE_BPS;
     /// @notice `route_coin.bounty_use_cap`, bps of a counting line's USDC it may release (`decide.bounty-cap-five`).
@@ -122,6 +131,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (address(coins.SETTLEMENT()) != address(settlement)) revert NotWired(address(coins.SETTLEMENT()));
         if (listerShareBps > BPS || useCapBps == 0 || useCapBps > BPS) revert BadConfig();
         COINS = coins;
+        PERMIT2 = coins.PERMIT2();
         STAKES = stakes;
         SETTLEMENT = settlement;
         POOL = pool;
@@ -141,22 +151,57 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         nonReentrant
         returns (uint256 id)
     {
+        return _post(msg.sender, site, amount, limitPrice, deadline, msg.data[:0], 0, 0);
+    }
+
+    /// @notice `post` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs `amount`
+    ///         UNB to this contract under `nonce` and `permitDeadline`, bound to the bounty's site, amount, limit price
+    ///         and deadline (`POST_TYPEHASH`). Anyone may submit it; the bounty is `owner`'s.
+    function postWithPermit(
+        address owner,
+        bytes32 site,
+        uint256 amount,
+        uint256 limitPrice,
+        uint64 deadline,
+        uint256 nonce,
+        uint256 permitDeadline,
+        bytes calldata sig
+    ) external nonReentrant returns (uint256 id) {
+        if (sig.length == 0) revert Permit2Pull.NoSignature();
+        return _post(owner, site, amount, limitPrice, deadline, sig, nonce, permitDeadline);
+    }
+
+    /// @dev Posts `poster`'s bounty, its UNB taken by the caller's allowance when `sig` is empty, else through Permit2
+    ///      under `poster`'s signature.
+    function _post(
+        address poster,
+        bytes32 site,
+        uint256 amount,
+        uint256 limitPrice,
+        uint64 deadline,
+        bytes calldata sig,
+        uint256 nonce,
+        uint256 permitDeadline
+    ) private returns (uint256 id) {
         if (site == bytes32(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (deadline <= block.timestamp) revert BadDeadline();
         uint256 before = UNB.balanceOf(address(this));
-        UNB.safeTransferFrom(msg.sender, address(this), amount);
+        if (sig.length == 0) {
+            UNB.safeTransferFrom(poster, address(this), amount);
+        } else {
+            bytes32 witness = keccak256(abi.encode(POST_TYPEHASH, site, amount, limitPrice, deadline));
+            Permit2Pull.pull(PERMIT2, address(UNB), amount, poster, nonce, permitDeadline, witness, POST_WITNESS, sig);
+        }
         uint256 received = UNB.balanceOf(address(this)) - before;
         if (received != amount) revert UnbNotReceived(amount, received);
         id = _bounties.length;
         uint32 index = _postSecond == block.timestamp ? _postsInSecond : 0;
         (_postSecond, _postsInSecond) = (uint64(block.timestamp), index + 1);
         if (index != 0) _postIndex[id] = index;
-        _bounties.push(
-            Bounty(msg.sender, site, amount, limitPrice, uint64(block.timestamp), deadline, false, false, 0, 0)
-        );
+        _bounties.push(Bounty(poster, site, amount, limitPrice, uint64(block.timestamp), deadline, false, false, 0, 0));
         if (deadline > openUntil[site]) openUntil[site] = deadline;
-        emit Posted(id, msg.sender, site, amount, limitPrice, deadline);
+        emit Posted(id, poster, site, amount, limitPrice, deadline);
     }
 
     /// @inheritdoc ICoinBounties

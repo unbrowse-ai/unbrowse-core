@@ -12,6 +12,7 @@ import {IUnbPool} from "./IUnbPool.sol";
 import {Domains} from "./Domains.sol";
 import {Listings, IIdentityRegistry} from "./Listings.sol";
 import {ICoinFetch, ICoinStakes, ICoinBounties} from "../coins/ICoins.sol";
+import {Permit2Pull} from "./Permit2Pull.sol";
 
 /// @dev The EIP-3009 pull USDC has on Arc (FiatTokenV2_2), in its `bytes` form: an account with code (a smart
 ///      wallet) answers by ERC-1271, any other by ECDSA.
@@ -161,6 +162,12 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
 
     // ─────────────────────────────────────────────────────────────── constants
 
+    /// @notice What a deposit by signature pays for (Permit2's witness): the account credited, the signer's own, and
+    ///         the amount.
+    bytes32 public constant DEPOSIT_TYPEHASH = keccak256("Deposit(address account,uint256 amount)");
+    string private constant DEPOSIT_WITNESS =
+        "Deposit witness)Deposit(address account,uint256 amount)TokenPermissions(address token,uint256 amount)";
+
     bytes32 public constant VOUCHER_TYPEHASH = keccak256(
         "Voucher(address payer,address agent,uint64 epoch,uint256 cumulative,uint64 lines,uint64 passedLines,bytes32 receiptsRoot)"
     );
@@ -240,6 +247,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ICoinStakes public immutable coinStakes;
     /// @notice Where each counting line's price is counted for bounties released by use (`coin.bounty-by-use`).
     ICoinBounties public immutable coinBounties;
+    /// @notice The chain's Permit2 (`arc.permit2`), as the route-coin contracts name it: what `depositWithPermit` pulls
+    ///         through. Zero on a chain with none, where only the plain deposits take USDC.
+    address public immutable PERMIT2;
     /// @notice Burn shares in USDC waiting to be swapped for UNB and burned (R4.6): each claim adds its share, and
     ///         `burnBatch` spends it, once an epoch. It is part of the USDC this contract owes.
     uint256 public burnBuffer;
@@ -399,6 +409,7 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         fetch = fetch_;
         coinStakes = coinStakes_;
         coinBounties = coinBounties_;
+        PERMIT2 = coinStakes_.COINS().PERMIT2();
         uint256 fg = fetch_.FETCH_GAS();
         _routeGas = fg + fg / 16 + ROUTE_OVERHEAD;
         listings = new Listings(this, identity_);
@@ -454,6 +465,20 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         _accounts[msg.sender].balance += amount;
         usdc.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
+    }
+
+    /// @notice Deposits `amount` for `owner`, pulled through Permit2 (`arc.permit2`) under `owner`'s signature instead of
+    ///         an allowance: `owner` signs `amount` USDC to this contract under `nonce` and `deadline`, bound to its own
+    ///         account and the amount (`DEPOSIT_TYPEHASH`). Anyone may submit it; the deposit is `owner`'s.
+    function depositWithPermit(address owner, uint256 amount, uint256 nonce, uint256 deadline, bytes calldata sig)
+        external
+        nonReentrant
+    {
+        if (amount == 0) revert ZeroAmount();
+        _accounts[owner].balance += amount;
+        bytes32 witness = keccak256(abi.encode(DEPOSIT_TYPEHASH, owner, amount));
+        Permit2Pull.pull(PERMIT2, address(usdc), amount, owner, nonce, deadline, witness, DEPOSIT_WITNESS, sig);
+        emit Deposited(owner, amount);
     }
 
     /// @notice Deposits `amount` for `to`, drawn from `from` under an EIP-3009 authorisation `from` signed with this

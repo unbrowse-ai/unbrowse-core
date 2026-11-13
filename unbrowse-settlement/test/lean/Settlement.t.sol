@@ -2316,14 +2316,23 @@ contract LeanSettlementTest is LeanStack {
 
     // ─────────────────────────────────────────── domain policy and escrow (R4.14, R4.17)
 
-    function test_domains_aDnssecOwnerSetsAnExecutePriceAndHostsAtOnce() public {
-        string[] memory hosts = new string[](1);
+    /// A site's policy round trip (R4.17): its floor, its delisting and its hosts, set at once by its proven wallet and
+    /// read back. There is no execute price: no line executes anything (`execute.none`).
+    function test_domains_aDnssecOwnerSetsItsPolicyAndHostsAtOnce() public {
+        string[] memory hosts = new string[](2);
         hosts[0] = "api.shop.example";
+        hosts[1] = "shop.example/search";
         dm.claimEscrow(DOMAIN, TestZone.shop());
+        vm.expectEmit(true, false, false, true, address(dm));
+        emit Domains.SitePolicySet(keccak256(bytes(DOMAIN)), usd(0.02 ether), true, hosts);
         vm.prank(TestZone.SITE);
-        dm.setSitePolicy(DOMAIN, 0, usd(0.01 ether), false, hosts);
-        (, uint256 price,,) = dm.policyOf(DOMAIN);
-        assertEq(price, usd(0.01 ether));
+        dm.setSitePolicy(DOMAIN, usd(0.02 ether), true, hosts);
+        (uint256 floor, bool delisted, string[] memory got) = dm.policyOf(DOMAIN);
+        assertEq(floor, usd(0.02 ether));
+        assertTrue(delisted);
+        assertEq(got.length, 2);
+        assertEq(got[0], hosts[0]);
+        assertEq(got[1], hosts[1]);
     }
 
     function test_domains_aPolicyListsOnlyExactLowercaseHosts() public {
@@ -2335,7 +2344,7 @@ contract LeanSettlementTest is LeanStack {
             hosts[0] = bad[i];
             vm.prank(TestZone.SITE);
             vm.expectRevert(Domains.BadHost.selector);
-            dm.setSitePolicy(DOMAIN, 0, 0, false, hosts);
+            dm.setSitePolicy(DOMAIN, 0, false, hosts);
         }
         string[] memory many = new string[](65);
         for (uint256 i; i < 65; ++i) {
@@ -2343,7 +2352,7 @@ contract LeanSettlementTest is LeanStack {
         }
         vm.prank(TestZone.SITE);
         vm.expectRevert(Domains.BadHost.selector);
-        dm.setSitePolicy(DOMAIN, 0, 0, false, many);
+        dm.setSitePolicy(DOMAIN, 0, false, many);
     }
 
     /// Only the proven wallet sets a domain's policy; a domain nobody proved has no owner to set it.
@@ -2351,14 +2360,14 @@ contract LeanSettlementTest is LeanStack {
         string[] memory none = new string[](0);
         vm.prank(TestZone.SITE);
         vm.expectRevert(Domains.NotTheOwner.selector);
-        dm.setSitePolicy(DOMAIN, 1, 0, false, none);
+        dm.setSitePolicy(DOMAIN, 1, false, none);
         dm.claimEscrow(DOMAIN, TestZone.shop());
         vm.prank(makeAddr("stranger"));
         vm.expectRevert(Domains.NotTheOwner.selector);
-        dm.setSitePolicy(DOMAIN, 1, 0, false, none);
+        dm.setSitePolicy(DOMAIN, 1, false, none);
         vm.prank(TestZone.SITE);
-        dm.setSitePolicy(DOMAIN, 1, 0, true, none);
-        (uint256 floor,, bool delisted,) = dm.policyOf(DOMAIN);
+        dm.setSitePolicy(DOMAIN, 1, true, none);
+        (uint256 floor, bool delisted,) = dm.policyOf(DOMAIN);
         assertEq(floor, 1);
         assertTrue(delisted);
     }
@@ -2370,20 +2379,19 @@ contract LeanSettlementTest is LeanStack {
         hosts[0] = "api.shop.example";
         dm.claimEscrow(DOMAIN, TestZone.shop());
         vm.prank(TestZone.SITE);
-        dm.setSitePolicy(DOMAIN, 7, usd(0.01 ether), true, hosts);
+        dm.setSitePolicy(DOMAIN, 7, true, hosts);
         dm.claimEscrow(DOMAIN, TestZone.shop());
-        (uint256 floor,,,) = dm.policyOf(DOMAIN);
+        (uint256 floor,,) = dm.policyOf(DOMAIN);
         assertEq(floor, 7, "the same wallet proven again keeps its policy");
 
         dm.claimEscrow(DOMAIN, TestZone.shopLater());
-        (uint256 floor2, uint256 price, bool delisted, string[] memory got) = dm.policyOf(DOMAIN);
+        (uint256 floor2, bool delisted, string[] memory got) = dm.policyOf(DOMAIN);
         assertEq(floor2, 0);
-        assertEq(price, 0);
         assertFalse(delisted);
         assertEq(got.length, 0, "the new wallet starts from no policy");
         vm.prank(TestZone.SITE);
         vm.expectRevert(Domains.NotTheOwner.selector);
-        dm.setSitePolicy(DOMAIN, 7, 0, false, new string[](0));
+        dm.setSitePolicy(DOMAIN, 7, false, new string[](0));
     }
 
     // ─────────────────────────────────────────── Domains' own terms

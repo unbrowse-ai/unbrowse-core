@@ -153,6 +153,9 @@ interface IRouteCoins {
 
     // Deployment immutables (brief Q10: every `route_coin.*` number is fixed per deployment).
     function UNB() external view returns (address);
+    /// @notice The chain's Permit2 (`arc.permit2`), named at deployment, which the `...WithPermit` entry points of the
+    ///         coin contracts and Settlement pull signed payments through; zero on a chain with none.
+    function PERMIT2() external view returns (address);
     function SETTLEMENT() external view returns (ICoinSettlement);
     function BOUNTIES() external view returns (address);
     function FEE_RECIPIENT() external view returns (address);

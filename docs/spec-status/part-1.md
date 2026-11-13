@@ -48,7 +48,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R1.2 | Callers pay from Settlement deposits by voucher, no bond | built | `LeanSettlement.deposit` and `claimBatch` |
 | R1.26 | Deposits only in native USDC, native value refused | built | `LeanSettlement` has no `receive`, `fallback` or payable function, deposits move `usdc` only |
 | arc.usdc | Native USDC with ERC-3009 single-step deposits | built | `LeanSettlement.depositWithAuthorization` |
-| arc.permit2 | Approvals go through Arc's Permit2 | not built | No Permit2 reference in contracts or node. `deposit` uses a plain `transferFrom` allowance |
+| arc.permit2 | Approvals go through Arc's Permit2 | built (contracts) | `LeanSettlement.depositWithPermit`, `RouteCoins.buyWithPermit`/`launchWithPermit`, `CoinStakes.stakeWithPermit`, `CoinBounties.postWithPermit` pull through Arc's canonical Permit2 (`permitWitnessTransferFrom`, a witness naming what is paid for, the signer's own account, `Permit2Pull`); RouteCoins takes its address at deployment (`arc.rs` `permit2`, `PERMIT2` for the forge script) and the others read it there. The node itself still pays by plain allowance and EIP-3009 |
 | arc.multicall3from | Multi-step actions batch through Multicall3From | built | `rpc.rs` `batch` sends through `Multicall3From.aggregate3`, used by `erc8004.rs` `publish` and `chain/served.rs` |
 | R1.27 | Withdrawals unlock 2 epochs after request | built | `LeanSettlement.requestWithdraw` and `withdraw`, `WITHDRAW_DELAY = 2` |
 | R1.28 | Epoch is 24 hours of blocks and times the delays | built | `LeanSettlement.epoch`, `epochBlocks` set at deploy, `arc.rs` measures a day of blocks |
@@ -141,7 +141,7 @@ The spec text in `papers/` carries the same change (unbrowse-papers PR 111): §4
 | R4.2 | Integer shares sum to p, burn takes remainder, at least one unit | built | `LeanSettlement._claim`: `o.burn += amount - site - route` |
 | R4.3 | Within-cap failed lines pay nobody | built | `LeanSettlement._claim` returns for every failed line, whatever share of its payer's lines fail (`decide.failed-fetch-always-free`) |
 | R4.4 | Fee shares are immutable contract constants | built | `LeanSettlement` private constants, no setter |
-| execute.none | No execute toll and no execute line kind | differs | no execute line exists, but `Domains.setSitePolicy` still takes and stores an `executePrice` nothing reads |
+| execute.none | No execute toll and no execute line kind | built | no execute line exists, and `Domains.setSitePolicy` takes no execute price |
 | skills.none | Every listing names a domain, no site-free split | built | `Listings._offer` reverts `NoSite` |
 | R4.31 | No x402 handshake on calls to websites | built | no x402 or 402 handling in `run.rs` or `api/` (grep) |
 | R4.6 | Burn buffer, burnBatch once per epoch, capped swap, caller margin | built | `LeanSettlement.burnBatch`, `poolBuy` (`BURN_BATCH_BPS = 50`, `BATCH_MARGIN_BPS = 1000`, fixed `BATCH_GAS`) |

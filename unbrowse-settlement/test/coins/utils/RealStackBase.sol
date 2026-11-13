@@ -51,7 +51,8 @@ abstract contract RealStackBase is Test {
                 virtualUnb: VIRTUAL_UNB,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
-                snipeWindow: 5 minutes
+                snipeWindow: 5 minutes,
+                permit2: address(0)
             })
         );
         stakes = new CoinStakes(rc, IERC20(address(usdc)), settlement, fetchAt, 1 days);

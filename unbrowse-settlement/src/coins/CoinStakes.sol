@@ -6,6 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {ICoinSettlement, ICoinStakes, IRouteCoins} from "./ICoins.sol";
+import {Permit2Pull} from "../lean/Permit2Pull.sol";
 
 /// @title Staked route coins, checks, and what stake earns (`coin.stake`, `coin.check`, `coin.holders-share`,
 ///        `coin.claims`, `rank.exit-delay`, `rank.counted-stake`)
@@ -67,6 +68,13 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     uint64 public constant MAX_DELAY = type(uint32).max;
 
     IRouteCoins public immutable COINS;
+    /// @notice The chain's Permit2, as `COINS` names it (`stakeWithPermit`).
+    address public immutable PERMIT2;
+    /// @notice What a stake by signature pays for (Permit2's witness): the coin, the amount and the exit delay. The stake
+    ///         is the signer's.
+    bytes32 public constant STAKE_TYPEHASH = keccak256("CoinStake(address coin,uint256 amount,uint64 delay)");
+    string private constant STAKE_WITNESS =
+        "CoinStake witness)CoinStake(address coin,uint256 amount,uint64 delay)TokenPermissions(address token,uint256 amount)";
     IERC20 public immutable USDC;
     ICoinSettlement public immutable SETTLEMENT;
     address public immutable FETCH;
@@ -110,6 +118,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (address(coins.SETTLEMENT()) != address(settlement)) revert NotWired(address(coins.SETTLEMENT()));
         if (fetch == address(coins) || fetch == coins.BOUNTIES()) revert NotWired(fetch);
         COINS = coins;
+        PERMIT2 = coins.PERMIT2();
         USDC = usdc;
         SETTLEMENT = settlement;
         FETCH = fetch;
@@ -124,7 +133,25 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
     function stake(address coin, uint256 amount, uint64 delay) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         if (delay > MAX_DELAY) revert BadDelay();
-        _stake(coin, msg.sender, msg.sender, amount, delay);
+        _stake(coin, msg.sender, msg.sender, amount, delay, msg.data[:0], 0, 0);
+    }
+
+    /// @notice `stake` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs
+    ///         `amount` of `coin` to this contract under `nonce` and `deadline`, bound to the coin, the amount and the
+    ///         exit `delay` (`STAKE_TYPEHASH`). Anyone may submit it; the stake is `owner`'s, in its lot of that delay.
+    function stakeWithPermit(
+        address owner,
+        address coin,
+        uint256 amount,
+        uint64 delay,
+        uint256 nonce,
+        uint256 deadline,
+        bytes calldata sig
+    ) external nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        if (delay > MAX_DELAY) revert BadDelay();
+        if (sig.length == 0) revert Permit2Pull.NoSignature();
+        _stake(coin, owner, owner, amount, delay, sig, nonce, deadline);
     }
 
     /// @inheritdoc ICoinStakes
@@ -138,7 +165,7 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
             IERC20(coin).safeTransferFrom(msg.sender, wallet, amount);
             return false;
         }
-        _stake(coin, wallet, msg.sender, amount, delay);
+        _stake(coin, wallet, msg.sender, amount, delay, msg.data[:0], 0, 0);
         return true;
     }
 
@@ -303,7 +330,18 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
 
     // ─────────────────────────────────────────────────────────────── internals
 
-    function _stake(address coin, address wallet, address from, uint256 amount, uint64 delay) private {
+    /// @dev Stakes `amount` of `coin` for `wallet` in its lot of `delay`, taken from `from`: by its allowance when `sig`
+    ///      is empty, else through Permit2 under `from`'s signature `sig` over `nonce` and `deadline`.
+    function _stake(
+        address coin,
+        address wallet,
+        address from,
+        uint256 amount,
+        uint64 delay,
+        bytes calldata sig,
+        uint256 nonce,
+        uint256 deadline
+    ) private {
         if (amount > SUPPLY) revert MoreThanSupply(amount);
         uint64 ep = _epoch();
         Book storage b = _book(coin, ep);
@@ -325,7 +363,12 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (isChecked) b.pending += amount;
         b.staked += amount;
         // `_book` proved `coin` is a route coin: a plain ERC-20 that moves exactly what it is asked to.
-        IERC20(coin).safeTransferFrom(from, address(this), amount);
+        if (sig.length == 0) {
+            IERC20(coin).safeTransferFrom(from, address(this), amount);
+        } else {
+            bytes32 witness = keccak256(abi.encode(STAKE_TYPEHASH, coin, amount, delay));
+            Permit2Pull.pull(PERMIT2, coin, amount, from, nonce, deadline, witness, STAKE_WITNESS, sig);
+        }
         emit Staked(coin, wallet, from, delay, amount);
     }
 

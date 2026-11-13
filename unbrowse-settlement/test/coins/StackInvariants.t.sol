@@ -39,6 +39,10 @@ contract StackHandler is Test {
     uint256 public payouts; // payouts that paid stake
     bool public holdingFell;
     bool public exitLengthened;
+    /// A stake made for a wallet (`stakeFor`) moved some wallet's ready time, the wallet's own included.
+    bool public stakeForMovedReadyAt;
+    /// Stakes made for a wallet while some wallet had coins asked back: the path the ready-time rule guards.
+    uint256 public stakeForsWhileUnstaking;
     string public what;
 
     struct Snapshot {
@@ -121,6 +125,45 @@ contract StackHandler is Test {
         vm.prank(who);
         try stakes.stake(coin, bound(share, 1, held), _delays[d % 3]) {} catch {}
         _check(s, who, "stake");
+    }
+
+    /// The fetch or the bounties stake coins for a wallet (`stakeFor`), as a paid line's buy or a bounty's grant does,
+    /// with coins an actor hands them. The stake lands in the wallet's lot of its own fetch delay; no wallet's ready time
+    /// moves, the wallet's own included (`decide.no-bond-no-slash-11nov`).
+    function stakeFor(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) external {
+        address giver = _actor(src);
+        address who = _actor(a);
+        address coin = _coin(c);
+        uint256 held = IERC20(coin).balanceOf(giver);
+        if (held == 0) return;
+        uint256 amount = bound(share, 1, held);
+        address staker = via % 2 == 0 ? address(fetch) : address(bounties);
+        Snapshot memory s = _snap();
+        vm.prank(giver);
+        IERC20(coin).transfer(staker, amount);
+        vm.startPrank(staker);
+        IERC20(coin).approve(address(stakes), amount);
+        try stakes.stakeFor(coin, who, amount) {}
+        catch {
+            IERC20(coin).transfer(giver, amount);
+        }
+        IERC20(coin).approve(address(stakes), 0);
+        vm.stopPrank();
+        bool unstaking;
+        for (uint256 i; i < actors.length; ++i) {
+            for (uint256 j; j < s.coins.length; ++j) {
+                ICoinStakes.Lot[] memory before = s.lots[i * s.coins.length + j];
+                for (uint256 l; l < before.length; ++l) {
+                    if (before[l].unstaking != 0) unstaking = true;
+                    if (_lotOf(s.coins[j], actors[i], before[l].delay).readyAt != before[l].readyAt) {
+                        stakeForMovedReadyAt = true;
+                        what = "stakeFor";
+                    }
+                }
+            }
+        }
+        if (unstaking) ++stakeForsWhileUnstaking;
+        _check(s, giver, "stakeFor");
     }
 
     function unstake(uint256 a, uint256 c, uint256 d, uint256 amount) external {
@@ -472,5 +515,47 @@ contract StackInvariantsTest is StackBase {
     /// no action by one wallet moves another's lot's clock or takes back what it asked back.
     function invariant_no_exit_is_lengthened_by_anothers_act() public view {
         assertFalse(h.exitLengthened(), h.what());
+    }
+
+    /// A stake for a wallet (`stakeFor`, by a paid line's buy or a bounty's grant) lands in the wallet's lot of its own
+    /// fetch delay and never moves the ready time of coins already asked back, the wallet's own or any other's
+    /// (`decide.no-bond-no-slash-11nov`, MATCH-PLAN row): nobody lengthens another's exit by staking for it.
+    function invariant_a_stake_for_never_moves_another_wallets_ready_at() public view {
+        assertFalse(h.stakeForMovedReadyAt(), h.what());
+    }
+
+    /// The path the invariant guards, once by hand: a wallet asks back coins of its lot at its fetch delay, then the
+    /// fetch and the bounties each stake more for it into that very lot. The coins asked back keep their ready time.
+    function test_a_stake_for_into_an_unstaking_lot_keeps_its_ready_at() public {
+        address who = _actors[2];
+        address coin = rc.coinOf(_entries[0]);
+        uint64 delay = stakes.fetchDelayOf(who);
+        uint256 held = IERC20(coin).balanceOf(who);
+        vm.startPrank(who);
+        IERC20(coin).approve(address(stakes), held);
+        stakes.stake(coin, held / 2, delay);
+        stakes.requestUnstake(coin, delay, held / 4);
+        vm.stopPrank();
+        uint64 ready = _readyAt(coin, who, delay);
+        assertGt(ready, 0, "coins asked back");
+        address[2] memory stakers = [address(fetch), address(bounties)];
+        for (uint256 i; i < 2; ++i) {
+            vm.warp(block.timestamp + 1 hours);
+            vm.prank(who);
+            IERC20(coin).transfer(stakers[i], 10);
+            vm.startPrank(stakers[i]);
+            IERC20(coin).approve(address(stakes), 10);
+            assertTrue(stakes.stakeFor(coin, who, 10), "staked into the wallet's lot");
+            vm.stopPrank();
+            assertEq(_readyAt(coin, who, delay), ready, "the ready time stands");
+        }
+    }
+
+    function _readyAt(address coin, address who, uint64 delay) private view returns (uint64) {
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, who);
+        for (uint256 i; i < lots.length; ++i) {
+            if (lots[i].delay == delay) return lots[i].readyAt;
+        }
+        return 0;
     }
 }

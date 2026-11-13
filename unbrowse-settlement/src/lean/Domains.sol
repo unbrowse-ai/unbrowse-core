@@ -31,11 +31,11 @@ contract Domains is ReentrancyGuard {
         uint32 inception;
     }
 
-    /// @notice R4.17's site policy: a floor on the detail fee for the domain's routes, an execute price, a delisting,
-    ///         and the hosts its routes call. Stored for clients, which honour it.
+    /// @notice R4.17's site policy: a floor on the detail fee for the domain's routes, a delisting, and the hosts its
+    ///         routes call. Stored for clients, which honour it. There is no execute price: no line executes anything
+    ///         (`execute.none`).
     struct Policy {
         uint256 floor;
-        uint256 executePrice;
         bool delisted;
         string[] hosts;
     }
@@ -56,7 +56,7 @@ contract Domains is ReentrancyGuard {
 
     event DomainProven(bytes32 indexed domainHash, string domain, address indexed wallet, uint64 releaseAt);
     event EscrowClaimed(bytes32 indexed domainHash, address indexed owner, uint256 amount);
-    event SitePolicySet(bytes32 indexed domainHash, uint256 floor, uint256 executePrice, bool delisted, string[] hosts);
+    event SitePolicySet(bytes32 indexed domainHash, uint256 floor, bool delisted, string[] hosts);
 
     // ─────────────────────────────────────────────────────────────── errors
 
@@ -154,30 +154,23 @@ contract Domains is ReentrancyGuard {
 
     // ─────────────────────────────────────────────────────────────── site policy (R4.17)
 
-    /// @notice Sets the domain's site policy, by its proven wallet (R4.17): a floor on the detail fee for its routes, an
-    ///         execute price, a delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)), each an exact host
-    ///         in lowercase ASCII, optionally with a path prefix that starts with `/`, with no wildcard.
-    function setSitePolicy(
-        string calldata domain,
-        uint256 floor,
-        uint256 executePrice,
-        bool delisted,
-        string[] calldata hosts
-    ) external {
+    /// @notice Sets the domain's site policy, by its proven wallet (R4.17): a floor on the detail fee for its routes, a
+    ///         delisting, and up to `HOSTS_MAX` hosts its routes call (R2.27 (b)), each an exact host in lowercase ASCII,
+    ///         optionally with a path prefix that starts with `/`, with no wildcard.
+    function setSitePolicy(string calldata domain, uint256 floor, bool delisted, string[] calldata hosts) external {
         bytes32 h = keccak256(_canon(domain));
         Site storage st = _sites[h];
         if (st.wallet == address(0) || msg.sender != st.wallet) revert NotTheOwner();
         if (hosts.length > HOSTS_MAX) revert BadHost();
         Policy storage p = _policies[h];
         p.floor = floor;
-        p.executePrice = executePrice;
         p.delisted = delisted;
         delete p.hosts;
         for (uint256 i; i < hosts.length; ++i) {
             _checkHost(hosts[i]);
             p.hosts.push(hosts[i]);
         }
-        emit SitePolicySet(h, floor, executePrice, delisted, hosts);
+        emit SitePolicySet(h, floor, delisted, hosts);
     }
 
     /// @dev An exact host in lowercase ASCII, labels of letters, digits and '-' between dots, then optionally a path
@@ -209,9 +202,9 @@ contract Domains is ReentrancyGuard {
     function policyOf(string calldata domain)
         external
         view
-        returns (uint256 floor, uint256 executePrice, bool delisted, string[] memory hosts)
+        returns (uint256 floor, bool delisted, string[] memory hosts)
     {
         Policy storage p = _policies[keccak256(_canon(domain))];
-        return (p.floor, p.executePrice, p.delisted, p.hosts);
+        return (p.floor, p.delisted, p.hosts);
     }
 }

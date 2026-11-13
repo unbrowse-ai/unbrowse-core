@@ -386,7 +386,8 @@ contract DeployLeanTest is LeanClaims {
             usdc: address(l.usdc),
             settlement: address(l.settlement),
             unbPool: address(l.pool),
-            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", who)
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", who),
+            permit2: vm.envOr("PERMIT2", address(0))
         });
     }
 

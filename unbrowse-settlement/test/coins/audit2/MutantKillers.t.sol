@@ -43,7 +43,8 @@ contract MutantKillersTest is StackBase {
             virtualUnb: 30_000_000 ether,
             tradeFeeBps: 100,
             snipeStartBps: 9001,
-            snipeWindow: 5 minutes
+            snipeWindow: 5 minutes,
+            permit2: address(0)
         });
         vm.expectRevert(RouteCoins.BadConfig.selector);
         new RouteCoins(cfg);
@@ -70,7 +71,8 @@ contract MutantKillersTest is StackBase {
                 virtualUnb: 30_000_000 ether,
                 tradeFeeBps: 100,
                 snipeStartBps: 5000,
-                snipeWindow: 5 minutes
+                snipeWindow: 5 minutes,
+                permit2: address(0)
             })
         );
         CoinStakes s = new CoinStakes(r, IERC20(address(u)), settlement, fetchAt, 1 days);

@@ -107,6 +107,11 @@ contract HostileCoins {
         return address(this);
     }
 
+    /// @dev A chain with no Permit2: Settlement reads it from the coins at construction.
+    function PERMIT2() external pure returns (address) {
+        return address(0);
+    }
+
     function FETCH_GAS() external view returns (uint256) {
         return fetchGas;
     }

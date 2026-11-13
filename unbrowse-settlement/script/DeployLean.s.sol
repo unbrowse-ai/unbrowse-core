@@ -30,7 +30,8 @@ import {DeployCoins} from "./DeployCoins.s.sol";
 ///
 ///   IDENTITY_REGISTRY names the chain's ERC-8004 IdentityRegistry, whose owners sign listings (R2.15); unset, a listing
 ///   names its contributor by wallet. COINS_FEE_RECIPIENT names who the curves' 1% trade fee accrues to (brief Q3,
-///   open); unset, the deployer.
+///   open); unset, the deployer. PERMIT2 names the chain's Permit2 (`arc.permit2`; on Arc, as the node's `arc.rs` table
+///   has it), which payments by signature go through; unset, there is none and only the plain entry points take them.
 ///
 ///   forge script script/DeployLean.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --private-key <anvil key>
 contract DeployLean is DeployCoins {
@@ -81,7 +82,8 @@ contract DeployLean is DeployCoins {
             usdc: address(l.usdc),
             settlement: settlementAt,
             unbPool: address(l.pool),
-            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer)
+            feeRecipient: vm.envOr("COINS_FEE_RECIPIENT", deployer),
+            permit2: vm.envOr("PERMIT2", address(0))
         });
         validate(inputs); // the pool trades this USDC for this UNB and answers its mean (audit round 2 M-1)
         Plan memory p = planFrom(deployer, n + 1);
@@ -120,6 +122,7 @@ contract DeployLean is DeployCoins {
         _same(address(s.fetch()), address(l.coins.fetch), "LeanSettlement.fetch");
         _same(address(s.coinStakes()), address(l.coins.stakes), "LeanSettlement.coinStakes");
         _same(address(s.coinBounties()), address(l.coins.bounties), "LeanSettlement.coinBounties");
+        _same(s.PERMIT2(), l.coins.routeCoins.PERMIT2(), "LeanSettlement.PERMIT2");
         _same(address(l.domains.settlement()), address(s), "Domains.settlement");
         _same(address(s.listings().settlement()), address(s), "Listings.settlement");
         _same(s.dnssec(), l.domains.dnssec(), "LeanSettlement.dnssec");
