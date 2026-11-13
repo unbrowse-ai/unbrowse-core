@@ -1982,10 +1982,11 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [hears] {}: {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", i.name, was.intersection(&now).count(), was.len(), now.len());
         }
-        match nothing_of_its_own(&was, &now) {
-            true => deaf.push(i.name.clone()),
-            // One word changes the answer: the route hears its caller.
-            false => return Hears::Yes,
+        // Every word is asked, whatever the one before it showed: a route that hears one of its inputs (a piece of the
+        // page's address) and not another (the word the page was asked) answers every caller of that word alike, and
+        // is deaf to it. Stopping at the first word that changed the answer forgot the ones that did not.
+        if nothing_of_its_own(&was, &now) {
+            deaf.push(i.name.clone());
         }
     }
     // Deaf only where a word that was answered left the answer as it was; where none answered, the site heard.
@@ -6018,6 +6019,12 @@ mod tests {
         let both = vec!["flask".to_string(), "shop".to_string()];
         let mut setting = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| (i["kind"] == "shop").then(|| list("popular lamp"));
         assert_eq!(hears_with(&two, &both, &mut setting), Hears::Deaf(vec!["q".to_string()]));
+        // The walk that exposed it: a stays search whose call takes the city and a piece of the page's address. Moving
+        // the piece changed the answer, so the route was said to hear, and the city, which changed nothing, was
+        // forgotten: three cities were then answered with the same page of settings. Each input is asked, and the
+        // ones the site showed deaf are kept, whatever another one showed.
+        let mut one_hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| Some(if i["kind"] == "shop" { list("popular lamp") } else { list("another thing") });
+        assert_eq!(hears_with(&two, &both, &mut one_hears), Hears::Deaf(vec!["q".to_string()]), "deaf to the word, though it hears the other input");
         // Not asked: the page makes the call, or the page was asked nothing the route takes.
         let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("a route that is not asked sends nothing") };
         assert!(matches!(hears_with(&route(true), &asked, &mut never), Hears::Unasked(_)));
