@@ -495,10 +495,31 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
             }
         }
     }
+    let saw_sender = sender.is_some();
     let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
+    // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
+    // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.
+    // Say it once, naming the places, when a sender was in hand and a runtime would have been the only thing to try.
+    if saw_sender && !crate::sandbox::available() {
+        let open: Vec<route::Place> = lab.holes(at).into_iter().filter(|h| h.kind == Kind::Open && matches!(h.at, Loc::Header(_))).map(|h| place_of(&h.at)).collect();
+        if let Some(line) = no_runtime_note(&open) {
+            eprintln!("   [route] {line}");
+        }
+    }
     let graph = crate::body::to_graph(&body);
     Ok(ByExample { body, graph })
+}
+
+/// The line a learn says when it has no JavaScript runtime and so searched the sending script neither for the
+/// constants a digest is made over ([`crate::slice::literals`]) nor for a function to cut and run
+/// ([`crate::lab::synth::Lab::program`]): a header the script makes stays open, and the line names which. None when
+/// nothing was left open, so a machine with a runtime, or one with no such header, says nothing.
+pub fn no_runtime_note(open: &[route::Place]) -> Option<String> {
+    (!open.is_empty()).then(|| {
+        let places = open.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        format!("the search ran without the sending script's constants or functions: no JavaScript runtime on this machine; left open: {places}")
+    })
 }
 
 /// A body's size, as [`counted`] says a graph's: its steps, and the slots it asks a caller for.
@@ -536,6 +557,18 @@ mod tests {
 
     fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
         of.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Without a JavaScript runtime the sending script's constants and functions are not searched, so a header the
+    /// script makes stays open: a learn says one line that names which, and says why. A machine with a runtime, or a
+    /// call that left no such header open, says nothing.
+    #[test]
+    fn without_a_runtime_the_search_says_so_and_names_what_it_left_open() {
+        assert_eq!(no_runtime_note(&[]), None, "nothing open: nothing said");
+        let line = no_runtime_note(&[route::Place::Header("x-sig".into())]).expect("a header left open says so");
+        assert!(line.contains("no JavaScript runtime"), "it says why: {line}");
+        assert!(line.contains("constants or functions"), "it says what was not searched: {line}");
+        assert!(line.contains("x-sig"), "it names the place left open: {line}");
     }
 
     /// The plan's page holds each word it was asked as that slot's `{name}`, in the query, the path and the fragment;
