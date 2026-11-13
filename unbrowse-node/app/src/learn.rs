@@ -1651,10 +1651,10 @@ const PAGING_ASKS: u64 = 2;
 const SECOND_LOOK_ASKS: u64 = 8;
 const CALLERS_SHARE: u64 = 8;
 
-/// Whether the host a route's call goes to can spare `asks` more for a question the route can do without
-/// (`budget::spares`): one that has said nothing of its count can.
+/// Whether a route's call can spare `asks` more for a question the route can do without (`budget::spares`): one whose
+/// answers have said nothing of a count can. The count is the call's own, by its address.
 fn spares(route: &Route, asks: u64) -> bool {
-    route.graph.steps.last().and_then(|s| unbrowse_learn::replay::step_host(&s.url)).is_none_or(|host| unbrowse_learn::budget::spares(&host, asks, CALLERS_SHARE))
+    route.graph.steps.last().and_then(|s| unbrowse_learn::budget::place_of(&s.url)).is_none_or(|place| unbrowse_learn::budget::spares(&place, asks, CALLERS_SHARE))
 }
 
 /// How a route is read on, where its walk never turned the page: the call sends a small counting value as it stands
@@ -1665,9 +1665,12 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// say which is the count. Learn time only.
 /// With a second word the page was walked for, where there is one: where the walk's own word lists too little to
 /// have a next page, the question is asked with that one (`asked_where_it_lists`).
-pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>) -> Route {
-    // Whether it reads on is a question the route can do without, on a site that has said it has few asks left.
-    if !spares(&route, PAGING_ASKS) {
+pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>, second_look_to_come: bool) -> Route {
+    // Whether it reads on is a question the route can do without, on a site that has said it has few asks left. And
+    // it gives way to the second look where that is still to come: two walks settle what the route's values are,
+    // which every call depends on, and the second look asks about paging again once it has.
+    let needed = PAGING_ASKS + if second_look_to_come { SECOND_LOOK_ASKS } else { 0 };
+    if !spares(&route, needed) {
         eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
         return route;
     }
@@ -4523,7 +4526,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     let _ = store::save_route(&route);
                 }
                 let had = (route.paging.clone(), route.inputs.len());
-                route = read_on_by_trial_for(the_calls_address(route), second.as_ref().map(|s| s.word.as_str()));
+                route = read_on_by_trial_for(the_calls_address(route), second.as_ref().map(|s| s.word.as_str()), !experiment);
                 if (route.paging.clone(), route.inputs.len()) != had {
                     let _ = store::save_route(&route);
                 }
@@ -4541,7 +4544,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 }
                 Hears::Yes => {
                     let walked = walked_text(walks, &view.walk, &view.site);
-                    route = read_on_by_trial_for(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked), second.as_ref().map(|s| s.word.as_str()));
+                    route = read_on_by_trial_for(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked), second.as_ref().map(|s| s.word.as_str()), !experiment);
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
