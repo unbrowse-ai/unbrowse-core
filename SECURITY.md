@@ -86,6 +86,20 @@ withdrawal to a linked wallet the node didn't seal (below), and, from a shell wi
 `unbrowse-node wallet export`, `wallet restore`, `wallet import` and `agent new`. Setting the first owner passphrase
 takes the owner's yes too (below).
 
+- **Card payments answered away from the machine (opt-in, UNB-117).** A card payment an agent waits on is approved
+  in this same dialog by default. The owner may let the owner SDK approve it instead: `unbrowse-node vault card
+  approver sdk`, or the owner command `payment_approver` with `sdk`, which waits on the owner's yes in the dialog
+  every time (from a shell too, even with the key in a file). The choice is kept in `~/.unbrowse/owner.payment-approver`,
+  mode 0600, sealed with HMAC-SHA256 under a key derived from the root key (`owner_pass::seal_text`), not in
+  `settings.json`: a record the node's key didn't seal reads as the dialog. With it on, `hands_give_back` with done
+  and the payment's own ask id approves that one payment with no dialog; an id that no longer waits is refused, so a
+  late answer never approves a payment that came after it. Each approval is logged in the owner's activity with where
+  it came from (`via`). The daemon hub's Telegram bot uses it: it shows the owner the card, site and agent, and only
+  the owner's tap on its own button sends the call. **Limit:** with it on, any program running as the owner's OS user
+  that reads `owner.token` can approve a payment an agent waits on (one at a time, each logged), as it could already
+  read a file-kept root key. Nothing else moves off the dialog: the recovery phrase, vault passwords, spending caps and
+  wallets still wait on it. `vault card approver dialog` turns it off with no question.
+
 - **With a screen**, the node opens a native dialog itself (osascript on macOS, zenity or kdialog on Linux, a
   MessageBox on Windows). The web window's bridge sends these commands on and asks nothing itself (`window/src/door.zig`).
   - Whether there is a screen is read from the node's own session before anything starts: on macOS whether the

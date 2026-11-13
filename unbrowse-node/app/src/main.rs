@@ -2829,6 +2829,7 @@ fn vault_cli(args: &[String]) -> i32 {
             Ok(())
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
+        ("card", 2 | 3) if a(1) == "approver" => card_approver_cli(args.get(2).map(String::as_str)),
         ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
             for l in vault::card_limits(&k) {
                 println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
@@ -2857,7 +2858,7 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -2905,6 +2906,28 @@ fn card_add_cli(label: &str) -> Result<(), String> {
     let keep = cli_vault_keep()?;
     let c = vault::add_card(&keep, label, &card, "You")?;
     println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :cvv and :name, and each checkout asks you first", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    Ok(())
+}
+
+/// `vault card approver [sdk | dialog]`: who approves a card payment an agent waits on (`owner_dialog::PaymentApprover`).
+/// `sdk` is asked about in the node's dialog (or by passphrase) every time, even with the key in a file, where the
+/// shell's other owner steps ask nothing: it is a standing yes for payments to come, and the owner's own presence is
+/// what turns it on, not a token or a shell an agent can reach. `dialog` asks nothing.
+fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
+    let keys = root_store()?;
+    if let Some(to) = to {
+        if !matches!(to, "sdk" | "dialog") {
+            return Err(format!("{to}: say sdk or dialog"));
+        }
+        if let Some(question) = commands::asks_the_owner("payment_approver", &serde_json::json!({ "approver": to })) {
+            owner_dialog::ask_blocking(keys.as_ref(), &question)?;
+        }
+        owner_dialog::set_payment_approver(keys.as_ref(), to, "You")?;
+    }
+    match owner_dialog::payment_approver(Some(keys.as_ref())).approver {
+        "sdk" => println!("Card payments an agent waits on can be approved through the owner SDK without the dialog (the daemon hub's Telegram bot asks you on your phone). Every other owner question still opens the dialog. `vault card approver dialog` turns it off."),
+        _ => println!("Card payments an agent waits on are approved in the node's dialog on this screen, or by passphrase. `vault card approver sdk` lets the owner SDK approve them too (the daemon hub's Telegram bot), after your yes in the dialog."),
+    }
     Ok(())
 }
 

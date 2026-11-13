@@ -453,6 +453,6 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
         .filter_map(|i| inputs.get(&i.name).or(i.default.as_ref()).map(|v| format!("{}: {}", i.name, listed_text(v, 80))))
         .collect();
     sent.sort();
-    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over };
+    let pay = crate::hands::Pay { card: shown.join(", "), merchant: route.site.clone(), route: Some(listed_text(&route.what, 160)), inputs: sent, over, amount };
     super::browse::ask_to_pay(node, a, &route.site, None, pay).await
 }

@@ -616,6 +616,8 @@ class _HandsAskPayRequired(TypedDict):
 class HandsAskPay(_HandsAskPayRequired, total=False):
     route: str
     inputs: List[str]
+    amount: float
+    over: str
 
 
 class HandsBrowser(TypedDict):
@@ -981,6 +983,14 @@ class Passkeys(TypedDict):
     on: bool
     never: List[str]
     passkeys: List[Passkey]
+
+
+class _PaymentApproverRequired(TypedDict):
+    approver: Literal["dialog", "sdk"]
+
+
+class PaymentApprover(_PaymentApproverRequired, total=False):
+    since: int
 
 
 class PaymentRefused(TypedDict):
@@ -1928,9 +1938,9 @@ class OwnerCommands:
         """The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched."""
         return self.command("hands")
 
-    def hands_give_back(self, site: str, done: Optional[bool] = None) -> HandsGiveBackResult:
-        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed."""
-        return self.command("hands_give_back", _args({"site": site}, done=done))
+    def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
+        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read."""
+        return self.command("hands_give_back", _args({"site": site}, done=done, ask=ask, via=via))
 
     def hands_input(self, site: str, input: HandsInput) -> HandsPage:
         """A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back."""
@@ -2019,6 +2029,10 @@ class OwnerCommands:
     def passkeys(self) -> Passkeys:
         """The passkeys the node keeps, whether it makes them, and the sites it never does."""
         return self.command("passkeys")
+
+    def payment_approver(self, approver: Optional[Literal["dialog", "sdk"]] = None) -> PaymentApprover:
+        """Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it."""
+        return self.command("payment_approver", _args({}, approver=approver))
 
     def register_backers(self, id: str) -> int:
         """Freezes every backer of a route that an open fraud proof reaches, answering how many it judged."""

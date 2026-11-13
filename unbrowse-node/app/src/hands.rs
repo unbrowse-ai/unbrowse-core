@@ -82,6 +82,10 @@ pub struct Pay {
     /// Why this one asks though the owner set a limit on this card and site: it is more than expected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
+    /// What the agent says it costs, when it says: its word, not the site's. The page, or the values sent, are the
+    /// truth the owner checks it against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
 }
 
 /// How an ask ended.
@@ -116,6 +120,12 @@ pub fn asks() -> Vec<Ask> {
 /// The payment waiting on the owner's approval for `site`, if one is: a give-back that says done approves it.
 pub fn payment_waiting(site: &str) -> Option<Pay> {
     ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site))
+}
+
+/// The payment the ask `id` waits on at `site`, if that ask still waits and is one: what an approval from outside the
+/// node's dialog names, so a tap on one question never approves another that came after it on the same site.
+pub fn payment_asked(site: &str, id: &str) -> Option<Pay> {
+    ASKS.locked().iter().find_map(|(a, _)| a.pay.clone().filter(|_| a.site == site && a.id == id))
 }
 
 /// `["ask_owner", what…, "--timeout", seconds]`: what the agent needs and how long it waits.
@@ -770,8 +780,9 @@ fn forget_failed(site: &str, why: &str) {
 pub fn payment_question(pay: &Pay) -> String {
     let what = pay.route.as_ref().map(|r| format!(" for \"{r}\"")).unwrap_or_default();
     let sent = if pay.inputs.is_empty() { String::new() } else { format!(" The call sends: {}.", pay.inputs.join(", ").chars().take(300).collect::<String>()) };
+    let amount = pay.amount.map(|x| format!(" The agent says it costs {x}: check that on the page.")).unwrap_or_default();
     let over = pay.over.as_ref().map(|o| format!(" It's over what you set: {}.", o.chars().take(160).collect::<String>())).unwrap_or_default();
-    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
+    format!("Something on this computer is asking Unbrowse to pay {} with {}{what}.{amount}{sent}{over} Allow it only if you asked for this yourself just now.", pay.merchant, pay.card)
 }
 
 /// Gives `site`'s page back. A give-back that says done approves a payment waiting there only when it is `approved`,
@@ -1001,7 +1012,7 @@ mod tests {
     /// and an ordinary ask carries none of it.
     #[tokio::test]
     async fn a_payment_ask_shows_the_owner_what_they_approve() {
-        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()] };
+        let pay = Pay { over: None, card: "visa (card ending 4242)".into(), merchant: "pay.example".into(), route: Some("buy tickets".into()), inputs: vec!["qty: 2".into()], amount: None };
         let waiting = tokio::spawn(ask("pay.example", None, "approve paying", "agent", Duration::from_secs(30), Some(pay.clone()), |_| {}));
         while !asks().iter().any(|a| a.site == "pay.example") {
             tokio::time::sleep(Duration::from_millis(5)).await;

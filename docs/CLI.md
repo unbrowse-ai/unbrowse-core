@@ -249,6 +249,7 @@ password is the window's alone.
 | `vault code <site> <account>` | The one-time code key from stdin (`otpauth://` or the secret) |
 | `vault import <export \| ->` | A browser's or password manager's export: passwords from a CSV or JSON, passkeys from a JSON that holds them. A login saved in an Android app comes in under the website whose `assetlinks.json` names the app, once the owner allows the app-to-site list the node shows (a site claims an app on its own). Prints counts and what it left out; says to delete the export |
 | `vault card add <label>` | A card from stdin, one line each: number, expiry (MM/YY), security code, name. Never from the command line |
+| `vault card approver [sdk \| dialog]` | Who approves a card payment an agent waits on. `dialog`, the default: the node's dialog on this screen, or the owner passphrase. `sdk` (asks you first, in the dialog, every time): a program holding the owner token approves one named payment with no dialog, for answering on another device such as the daemon hub's Telegram bot. Card payments only; every other owner question still opens the dialog. Any program running as you could then approve a waiting payment, so turn it on only on a machine where you trust what runs as you |
 | `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site without asking; asks you first. A `<per payment>` of 0 takes the limit away |
 | `vault card limits` | Each limit, and what went out today |
 | `vault card remove <label>` | Removes the card |

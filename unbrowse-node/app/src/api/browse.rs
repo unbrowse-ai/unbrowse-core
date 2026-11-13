@@ -321,7 +321,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         }
         Err(why) => why,
     };
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over, amount }).await?;
     // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
     // asks again.
     crate::browse::grant_card(&on, &card.label, session);

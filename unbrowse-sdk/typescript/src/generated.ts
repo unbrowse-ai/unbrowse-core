@@ -376,7 +376,14 @@ export type HandsAsk = {
   agent: string;
   asked_at: number;
   expires_at: number;
-  pay?: { card: string; merchant: string; route?: string; inputs?: string[] };
+  pay?: {
+    card: string;
+    merchant: string;
+    route?: string;
+    inputs?: string[];
+    amount?: number;
+    over?: string;
+  };
 };
 export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
 export type HandsInput =
@@ -517,6 +524,7 @@ export type Passkey = {
 };
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
+export type PaymentApprover = { approver: "dialog" | "sdk"; since?: number };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type ProofListing = {
@@ -1142,7 +1150,7 @@ export interface OwnerCommandTypes {
     result: Hands;
   };
   hands_give_back: {
-    args: { site: string; done?: boolean | null };
+    args: { site: string; done?: boolean | null; ask?: string | null; via?: string | null };
     result: { site: string; answered: number };
   };
   hands_input: {
@@ -1232,6 +1240,10 @@ export interface OwnerCommandTypes {
   passkeys: {
     args: Record<string, never>;
     result: Passkeys;
+  };
+  payment_approver: {
+    args: { approver?: "dialog" | "sdk" | null };
+    result: PaymentApprover;
   };
   register_backers: {
     args: { id: string };
@@ -1675,9 +1687,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"hands">>("hands");
   }
 
-  /** Gives a page back to the agents, telling the one that asked whether the owner did what it needed. */
-  handsGiveBack(site: string, done?: boolean | null): Promise<{ site: string; answered: number }> {
-    return this.command<OwnerResult<"hands_give_back">>("hands_give_back", { site, done });
+  /** Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read. */
+  handsGiveBack(site: string, done?: boolean | null, ask?: string | null, via?: string | null): Promise<{ site: string; answered: number }> {
+    return this.command<OwnerResult<"hands_give_back">>("hands_give_back", { site, done, ask, via });
   }
 
   /** A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back. */
@@ -1788,6 +1800,11 @@ export abstract class OwnerCommands {
   /** The passkeys the node keeps, whether it makes them, and the sites it never does. */
   passkeys(): Promise<Passkeys> {
     return this.command<OwnerResult<"passkeys">>("passkeys");
+  }
+
+  /** Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it. */
+  paymentApprover(approver?: "dialog" | "sdk" | null): Promise<PaymentApprover> {
+    return this.command<OwnerResult<"payment_approver">>("payment_approver", { approver });
   }
 
   /** Freezes every backer of a route that an open fraud proof reaches, answering how many it judged. */

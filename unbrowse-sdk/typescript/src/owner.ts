@@ -283,8 +283,12 @@ export class UnbrowseOwner extends OwnerCommands {
     return super.bountyPost(intent, amount);
   }
 
-  /** Give the page back: `done` says the owner did what an agent asked, which hears it. */
-  handsGiveBack(site: string, done: boolean | null = true): Promise<{ site: string; answered: number }> {
-    return super.handsGiveBack(site, done);
+  /**
+   * Give the page back: `done` says the owner did what an agent asked, which hears it. `ask` names the ask answered
+   * (`hands().asks`), refused once it no longer waits; with `paymentApprover("sdk")` on, done naming a card payment's
+   * ask approves that payment without the node's dialog. `via` says where the owner answered, for their activity.
+   */
+  handsGiveBack(site: string, done: boolean | null = true, ask?: string | null, via?: string | null): Promise<{ site: string; answered: number }> {
+    return super.handsGiveBack(site, done, ask, via);
   }
 }
