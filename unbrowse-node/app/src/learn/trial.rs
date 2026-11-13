@@ -132,17 +132,12 @@ pub(super) fn asked_the_same_page(first: &Trace, second: &Trace, moved: &[String
             && (pieces(e).iter().any(|p| is(p, value))
                 || unbrowse_learn::slots::slots(e).iter().any(|s| !matches!(s.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_) | unbrowse_learn::Loc::Path(_)) && holds_as_a_value(&s.value, value)))
     };
-    // Two calls at one address: the same method, host and path, a piece of the first that is a moved value (as it
-    // is, or inside the site's own marks) answered by the word in the same place of the second.
-    let same_address = |a: &Exchange, b: &Exchange| {
-        let (pa, pb) = (pieces(a), pieces(b));
-        a.method.eq_ignore_ascii_case(&b.method) && a.url.host_str() == b.url.host_str() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(x, y)| x == y || (moved.iter().any(|m| is(x, m)) && is(y, word)))
-    };
-    let a_call = |e: &&Exchange| !e.is_main_document() && (200..300).contains(&e.status);
+    let a_call = |e: &Exchange| !e.is_main_document() && (200..300).contains(&e.status);
     // Of the first's calls that sent a moved value, the one that answered with the most: a box that completes what
     // is typed asks for the word on any page that shows it, and the page's answer is the heavier call.
-    let Some(heaviest) = first.exchanges.iter().filter(a_call).filter(|e| moved.iter().any(|m| sends(e, m))).max_by_key(|e| e.response_body.as_deref().map_or(0, str::len)) else { return true };
-    second.exchanges.iter().filter(a_call).any(|e| same_address(heaviest, e) && sends(e, word))
+    let Some(heaviest) = (0..first.exchanges.len()).filter(|&i| a_call(&first.exchanges[i]) && moved.iter().any(|m| sends(&first.exchanges[i], m))).max_by_key(|&i| first.exchanges[i].response_body.as_deref().map_or(0, str::len)) else { return true };
+    // The same call on the second walk, by the one reader for that (`graph::the_same_call_there`), sending the word.
+    unbrowse_learn::graph::the_same_call_there(first, heaviest, second, moved, Some(word)).is_some_and(|j| a_call(&second.exchanges[j]) && sends(&second.exchanges[j], word))
 }
 
 /// The word in a proposer's answer: `{"second_word": "..."}`, wherever it sits in what it wrote.

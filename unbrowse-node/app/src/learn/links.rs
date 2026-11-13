@@ -59,28 +59,33 @@ pub(super) fn sighting<'t>(walked: &'t Trace, step: &Step) -> Option<&'t Exchang
         .map(|(_, e)| e)
 }
 
-/// The call `step` stands for, as a walk of the same page for another word made it: at the step's address and of
-/// its operation, and of those the one sending the most of what the step fixes. That walk's request differs from
-/// the step wherever the word sits, so it is not held to the step's query.
-fn sighting_again<'t>(again: &'t Trace, step: &Step) -> Option<&'t Exchange> {
-    let fixed: Vec<(&Loc, &String)> = step
-        .fields
-        .iter()
-        .filter_map(|f| match &f.class {
-            Class::Constant { value, .. } | Class::Unconfirmed { value } => Some((&f.loc, value)),
+/// The call `step` stands for, as a walk of the same page for another word made it: the request of `again` that is
+/// the same call as the first walk's sighting of the step, by the one reader for that
+/// (`graph::the_same_call_there`). `asked` is what the first walk's page was asked: where a piece of the call's own
+/// path is one of those, the other walk's differs there and is the same call still.
+fn sighting_again<'t>(walked: &Trace, again: &'t Trace, step: &Step, asked: &[String]) -> Option<&'t Exchange> {
+    let first = sighting(walked, step)?;
+    let at = walked.exchanges.iter().position(|e| std::ptr::eq(e, first))?;
+    let there = unbrowse_learn::graph::the_same_call_there(walked, at, again, asked, None)?;
+    again.exchanges.get(there).filter(|e| (200..300).contains(&e.status))
+}
+
+/// What a route's page was asked, as its graph holds it: each input's walked value, and each caller's value the
+/// graph writes inside a longer one.
+fn asked_of(graph: &Graph) -> Vec<String> {
+    let mut asked: Vec<String> = Vec::new();
+    for step in &graph.steps {
+        let inputs = step.fields.iter().filter_map(|f| match &f.class {
+            Class::Input { default: Some(value), secret: false, .. } => Some(value.clone()),
             _ => None,
-        })
-        .collect();
-    again
-        .exchanges
-        .iter()
-        .filter(|e| (200..300).contains(&e.status) && same_address(step, &e.method, &e.url, e.request_body.as_deref()))
-        .map(|e| {
-            let sent = unbrowse_learn::slots::slots(e);
-            (fixed.iter().filter(|(loc, value)| sent.iter().any(|s| s.loc == **loc && s.value == **value)).count(), e)
-        })
-        .fold(None, |best: Option<(usize, &Exchange)>, (n, e)| if best.is_none_or(|(most, _)| n > most) { Some((n, e)) } else { best })
-        .map(|(_, e)| e)
+        });
+        for value in inputs.chain(step.held.iter().map(|h| h.sits.clone())) {
+            if !asked.contains(&value) {
+                asked.push(value);
+            }
+        }
+    }
+    asked
 }
 
 /// What the walk sent at `loc` on the call `step` stands for.
@@ -101,6 +106,7 @@ fn stored_as(stored: &unbrowse_learn::sandbox::Storage, value: &str) -> Option<S
 pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, stored: &unbrowse_learn::sandbox::Storage, goal: &str) -> serde_json::Value {
     let home = graph.steps.last().and_then(|s| unbrowse_learn::replay::step_host(&s.url)).unwrap_or_default();
     let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange);
+    let asked = asked_of(graph);
     let cut = |v: String| if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v };
     let steps: Vec<serde_json::Value> = graph
         .steps
@@ -108,6 +114,7 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, sto
         .enumerate()
         .map(|(n, step)| {
             let own = unbrowse_learn::replay::step_host(&step.url).is_some_and(|h| unbrowse_learn::identity::same_site(&h, &home));
+            let resent_all: Option<Vec<unbrowse_learn::slots::Slot>> = again.and_then(|t| sighting_again(walked, t, step, &asked)).map(unbrowse_learn::slots::slots);
             let mut rows: Vec<serde_json::Value> = Vec::new();
             for f in step.fields.iter().filter(|f| !matches!(f.loc, Loc::Cookie(_))) {
                 let (now, from) = match &f.class {
@@ -122,13 +129,13 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, sto
                     _ => walked_at(walked, step, &f.loc),
                 };
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
-                let resent = again.and_then(|t| unbrowse_learn::slots::slots(sighting_again(t, step)?).into_iter().find(|s| s.loc == f.loc).map(|s| s.value));
+                let resent = resent_all.as_ref().and_then(|all| all.iter().find(|s| s.loc == f.loc).map(|s| s.value.clone()));
                 rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value.map(cut), "again": resent.map(cut), "from_step": from, "page_keeps_it_as": kept }));
             }
             for p in step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)) {
                 let value = walked_at(walked, step, &p.loc);
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
-                let resent = again.and_then(|t| unbrowse_learn::slots::slots(sighting_again(t, step)?).into_iter().find(|s| s.loc == p.loc).map(|s| s.value));
+                let resent = resent_all.as_ref().and_then(|all| all.iter().find(|s| s.loc == p.loc).map(|s| s.value.clone()));
                 rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "again": resent.map(cut), "from_step": null, "page_keeps_it_as": kept }));
             }
             rows.truncate(80);
@@ -346,7 +353,7 @@ pub(super) fn measured(graph: &Graph, walked: &Trace, again: &Trace, stored: &un
     };
     let mut said = Vec::new();
     for (n, step) in graph.steps.iter().enumerate() {
-        let (Some(first), Some(second)) = (sighting(walked, step), sighting_again(again, step)) else { continue };
+        let (Some(first), Some(second)) = (sighting(walked, step), sighting_again(walked, again, step, asked)) else { continue };
         let (sent, resent) = (unbrowse_learn::slots::slots(first), unbrowse_learn::slots::slots(second));
         let at = |all: &[unbrowse_learn::slots::Slot], loc: &Loc| all.iter().find(|s| s.loc == *loc).map(|s| s.value.clone());
         let fields = step.fields.iter().filter(|f| !matches!(f.loc, Loc::Cookie(_))).map(|f| (&f.loc, Some(&f.class)));
@@ -396,7 +403,7 @@ pub(super) fn by_two_walks(
     }
     let all = measured(&route.graph, walked, again, stored, asked, word);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        let made = route.graph.steps.iter().filter(|s| sighting_again(again, s).is_some()).count();
+        let made = route.graph.steps.iter().filter(|s| sighting_again(walked, again, s, asked).is_some()).count();
         eprintln!("   [links] two walks: the second made {made} of the chain's {} step(s); measured {}", route.graph.steps.len(), all.iter().map(|s| format!("{} {} {}", s.step, s.at, s.is)).collect::<Vec<_>>().join(", "));
     }
     put_to_the_site(route, walked, stored, all, "two walks", asked, word, answers)
@@ -557,7 +564,8 @@ pub(super) fn walks_of(walks: &Walks, route: &Route) -> Option<(Trace, Option<Tr
     newest.sort_by_key(|w| std::cmp::Reverse(w.at));
     let first = newest.iter().find(|w| route.graph.steps.iter().all(|s| sighting(&w.trace, s).is_some()))?;
     let last = route.graph.steps.last()?;
-    let again = newest.iter().find(|w| !std::ptr::eq(**w, *first) && w.url != first.url && sighting_again(&w.trace, last).is_some());
+    let asked = asked_of(&route.graph);
+    let again = newest.iter().find(|w| !std::ptr::eq(**w, *first) && w.url != first.url && sighting_again(&first.trace, &w.trace, last, &asked).is_some());
     Some((first.trace.clone(), again.map(|w| w.trace.clone())))
 }
 
@@ -705,9 +713,9 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty());
     // A second walk that never reached the page's calls measures nothing.
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        eprintln!("   [links] a second walk {}", match again { None => "was not kept".to_string(), Some(t) => format!("of {} exchange(s), the route's call {}", t.exchanges.len(), if route.graph.steps.last().is_some_and(|s| sighting_again(t, s).is_some()) { "among them" } else { "not among them" }) });
+        eprintln!("   [links] a second walk {}", match again { None => "was not kept".to_string(), Some(t) => format!("of {} exchange(s), the route's call {}", t.exchanges.len(), if route.graph.steps.last().is_some_and(|s| sighting_again(walked, t, s, &asked_of(&route.graph)).is_some()) { "among them" } else { "not among them" }) });
     }
-    let again = again.filter(|t| route.graph.steps.last().is_some_and(|s| sighting_again(t, s).is_some()));
+    let again = again.filter(|t| route.graph.steps.last().is_some_and(|s| sighting_again(walked, t, s, &asked_of(&route.graph)).is_some()));
     let asked = asked_values(url, &path_inputs(url, goal, walked).0);
     // The word the second walk asked, read from its page's address beside the first's.
     let resaid = again.and_then(|t| t.exchanges.iter().find(|e| e.is_main_document())).and_then(|page| experiment::asked_apart(url, page.url.as_str()).1.into_iter().next());
@@ -806,7 +814,7 @@ pub(super) fn with_proposed_fields(mut route: Route, walked: &Trace, again: Opti
     let answer_of = |e: &Exchange| e.own_json().or_else(|| e.response_body.as_deref().filter(|_| e.is_main_document()).map(|body| unbrowse_learn::page::answer(body, &e.url).0).filter(|v| !v.is_null()));
     let Some(first) = sighting(walked, last).and_then(answer_of) else { return route };
     // One answer cannot bear a naming out: without the second word's answer nothing is asked and the rule's stay.
-    let Some(second) = again.and_then(|t| sighting_again(t, last)).and_then(answer_of) else { return route };
+    let Some(second) = again.and_then(|t| sighting_again(walked, t, last, &asked_of(&route.graph))).and_then(answer_of) else { return route };
     let mut propose = |ask: &serde_json::Value| unbrowse_learn::generated::run_agent(&command, &ask.to_string());
     let named = fields_named(&first, Some(&second), goal, &mut propose);
     if named.is_empty() {
@@ -990,8 +998,8 @@ mod tests {
         echoed.steps[2].fields.push(Field { loc: Loc::Header("x-from".into()), class: serde_json::from_value(serde_json::json!({ "class": "derived", "origin": { "exchange": 0, "url": "https://www.stay.example/search", "at": { "from": "json", "pointer": "/from" } } })).unwrap() });
         echoed.steps[2].held = serde_json::from_value(serde_json::json!([{ "loc": { "in": "header", "key": "x-from" }, "input": "dest", "sits": "paris", "written": "plain" }])).unwrap();
         let (mut from_a, mut from_b) = (read_a.clone(), read_b.clone());
-        from_a.exchanges[0].response_body = Some(r#"{"from":"/search?dest=paris"}"#.into());
-        from_b.exchanges[0].response_body = Some(r#"{"from":"/search?dest=tokyo"}"#.into());
+        from_a.exchanges[0].response_body = Some(r#"{"props":{"signature":"abc12345"},"from":"/search?dest=paris"}"#.into());
+        from_b.exchanges[0].response_body = Some(r#"{"props":{"signature":"def67890"},"from":"/search?dest=tokyo"}"#.into());
         from_a.exchanges[1].request_headers.push(("x-from".into(), "/search?dest=paris".into()));
         from_b.exchanges[1].request_headers.push(("x-from".into(), "/search?dest=tokyo".into()));
         assert!(measured(&echoed, &from_a, &from_b, &Default::default(), &asked, "tokyo").iter().any(|s| s.at == "header:x-from" && s.is == "fixed"));
