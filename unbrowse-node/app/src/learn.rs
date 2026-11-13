@@ -1249,13 +1249,34 @@ fn mint_trial_as_walked(
     }
     // An optional input the walk never set (a filter, the next page) is simply not sent: only a value the caller
     // must give, and the walk has none of, leaves no call to try.
-    if !signed || route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
+    if route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
     let mut inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     if let Some((name, moved)) = moved_input(&route, &inputs) {
         inputs.insert(name, moved);
+    }
+    if !signed {
+        // Nothing of the page's rides on it, and a chain may still not run: an earlier step tied to the call by a
+        // header its answer filled on the walk, and fills no longer (an id a site hands a browser once). A read of
+        // several steps that does not answer as it stands is tried as its call alone, then as its least chain, as a
+        // page-signed one is. One that answers stands as built.
+        if route.write || route.graph.steps.len() < 2 || answers(&route.graph, &inputs) {
+            return route;
+        }
+        for (shorter, how) in [(the_call_alone(&route.graph), "alone"), (the_least_chain(&route.graph, walked), "with fewer steps")] {
+            let Some(shorter) = shorter else { continue };
+            if answers(&shorter, &inputs) && as_walked(&shorter) {
+                eprintln!("   [route] the chain did not answer as built; the call answers {how}: {} of its {} steps are kept", shorter.steps.len(), route.graph.steps.len());
+                route.steps = shorter.steps.len();
+                route.graph = shorter;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
+        return route;
     }
     // The trial is the call, not a page: no scripts, no answers, no markup, and no page-signed step.
     let strip = |g: &mut unbrowse_learn::Graph| {
@@ -6011,6 +6032,42 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
+    /// Two walks showed the page's own headers were the session's, so nothing of the page rode on the route and the
+    /// trial that tries a call alone was never run: the route kept the earlier call, whose answer hands the id over
+    /// once and not again, and every call failed. A chain that does not answer as built is tried shorter, whether or
+    /// not the page signs it.
+    #[test]
+    fn a_chain_that_does_not_answer_is_tried_shorter_though_no_page_signs_it() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://chat.example/api/experiments", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://chat.example/api/servers/search?query={query}", "needs_browser": false,
+                  "fields": [
+                    { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "query", "secret": false, "default": "gaming" },
+                    { "loc": { "in": "header", "key": "x-installation-id" }, "class": "derived", "origin": { "exchange": 0, "url": "https://chat.example/api/experiments", "at": { "from": "json", "pointer": "/installation" } } }
+                  ] }
+            ]
+        }))
+        .unwrap();
+        let route = || Route::from_graph("r".into(), "search servers".into(), "https://chat.example/servers?query=gaming".into(), graph.clone()).unwrap();
+        let none = Trace { exchanges: vec![], inputs: vec![] };
+        // The site answers the call by itself and no longer hands the id over: the chain fails, the call alone answers.
+        let mut site = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.len() == 1;
+        let out = mint_trial(route(), &none, &mut site);
+        assert_eq!(out.graph.steps.len(), 1);
+        assert!(out.graph.steps[0].fields.iter().all(|f| f.loc != unbrowse_learn::Loc::Header("x-installation-id".into())));
+        // A chain that answers as built is left as built, and asked once.
+        let mut asks = 0;
+        let mut answers_whole = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            asks += 1;
+            true
+        };
+        assert_eq!(mint_trial(route(), &none, &mut answers_whole).graph.steps.len(), 2);
+        assert_eq!(asks, 1);
     }
 
     /// A call whose authorization an earlier step earned is not tried without that step: the site can only refuse
