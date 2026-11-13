@@ -798,7 +798,7 @@ mod tests {
         let (status, why) = rt.block_on(run_route(&node, &agent, route, HashMap::new(), None, Vec::new())).expect_err("excluded");
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(why.contains("excluded in Settings"), "{why}");
-        assert!(!crate::optout::ASKED.locked().iter().any(|o| o.contains("excluded-call")), "no robots.txt read");
+        assert!(!crate::optout::ASKED.locked().iter().any(|(o, _)| o.contains("excluded-call")), "no robots.txt read");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -794,7 +794,7 @@ impl RouteClient {
     /// The proxy resolves each name under the node's own rule. A route that came from another node is held to more (a
     /// public address, whatever Settings say), so when the owner's setting lets a public name resolve inside the network
     /// it never goes through the proxy: it resolves under its own rule, on the address it connects to.
-    fn local_proxy(&self) -> Option<String> {
+    pub fn local_proxy(&self) -> Option<String> {
         let pinned = self.home().and_then(|(_, host)| crate::proxy::pinned(&host));
         pinned.filter(|_| resolves_under_its_own_rule(self.egress, crate::egress::private_allowed())).and(crate::proxy::local_url())
     }

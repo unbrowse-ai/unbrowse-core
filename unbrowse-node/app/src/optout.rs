@@ -28,9 +28,13 @@
 //! announced again after a restart. A peer that asks for this node's listings in the seconds between joining the
 //! network and the end of that read is answered as if nothing had been read yet.
 //!
-//! The read leaves the machine directly, never through a proxy from the environment, as the route's call does; but a
-//! call to a pinned site goes through the node's own local proxy (`unbrowse_learn::proxy`), and the robots read never
-//! does, so for such a site it may leave from another public address than the call.
+//! The read leaves the machine the way the route's call does ([`way`]). A call to a pinned site goes through the node's
+//! own local proxy (`unbrowse_learn::proxy`), as the call's own client decides (`RouteClient::local_proxy`), and every
+//! robots read for that route goes through the same proxy, so the site sees the pinned upstream's address and never
+//! this machine's. A pinned host is never read from this machine's own address: when the call doesn't go through the
+//! proxy (it isn't up, or the call's rule keeps that route off it), the read isn't made, and that is a failed read like
+//! any other (the call goes ahead, and the host is read again after [`FAILED_RETRY`]). Any other host is read directly,
+//! never through a proxy from the environment.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,6 +63,45 @@ pub const JUDGE_DEADLINE: Duration = Duration::from_secs(6);
 /// How long a read that failed (no answer, a timeout, a 5xx, a body past the limit) is kept before the host is read
 /// again: it allows meanwhile, and a dead host isn't read on every call, nor kept a whole epoch unread.
 pub const FAILED_RETRY: u64 = 3_600;
+
+/// Which way one robots read leaves the machine ([`way`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Way {
+    /// Straight from this machine's own address, as the route's call goes.
+    Direct,
+    /// Through the node's local proxy at this address, as the route's call goes.
+    Proxy(String),
+    /// Not at all: the host is pinned and the call doesn't go through the proxy, so the only way left is this machine's
+    /// own address, which a pinned host is never read from. A failed read.
+    NotRead,
+}
+
+/// Which way the read of `origin`'s robots rules goes, for a route whose call leaves through the node's local proxy at
+/// `call` (`RouteClient::local_proxy`: the client's own test of whether the call goes through it), or not (`None`).
+/// Through that proxy when the call does. Otherwise directly, unless `origin`'s host is pinned (`pinned`): then not at
+/// all, never directly and never through the proxy around the call's own rule.
+pub fn way(call: Option<&str>, origin: &str, pinned: impl Fn(&str) -> bool) -> Way {
+    if let Some(p) = call {
+        return Way::Proxy(p.to_string());
+    }
+    match Url::parse(origin).ok().as_ref().and_then(Url::host_str) {
+        Some(host) if !pinned(&host.to_ascii_lowercase()) => Way::Direct,
+        _ => Way::NotRead,
+    }
+}
+
+/// The robots reads for `route`, each made the way [`way`] says, under the route's `egress`. Whether the call goes through
+/// the node's local proxy is asked of the call's own client only when a host the route calls is pinned: otherwise it
+/// can't, and the proxy isn't started for it.
+fn reads_for(route: &store::Route, egress: unbrowse_learn::egress::Egress) -> Fetch {
+    let pinned = |host: &str| unbrowse_learn::proxy::pinned(host).is_some();
+    let call = if targets(route).iter().any(|u| u.host_str().is_some_and(pinned)) {
+        unbrowse_learn::RouteClient::new(route.graph.clone()).with_egress(egress).local_proxy()
+    } else {
+        None
+    };
+    Arc::new(move |o: &str| fetch(o, egress, &way(call.as_deref(), o, pinned)))
+}
 
 /// What one read of a host's robots.txt came to.
 #[derive(Clone, Debug, PartialEq)]
@@ -243,7 +286,7 @@ static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Cache::defau
 pub fn refuses(route: &store::Route) -> Option<String> {
     let egress = crate::share::egress(route);
     let foreign = egress != unbrowse_learn::egress::Egress::Own;
-    refuses_with(&CACHE, route, foreign, store::now(), JUDGE_DEADLINE, Arc::new(move |o| fetch(o, egress)))
+    refuses_with(&CACHE, route, foreign, store::now(), JUDGE_DEADLINE, reads_for(route, egress))
 }
 
 /// The same, from what the node already read: never a read, so it may be asked anywhere. A host not read yet says
@@ -263,9 +306,10 @@ pub async fn refuses_async(route: &store::Route) -> Option<String> {
 /// its requests hears none.
 #[cfg(test)]
 pub static ANSWERS: std::sync::LazyLock<Mutex<HashMap<String, Option<String>>>> = std::sync::LazyLock::new(Default::default);
-/// Every origin the node read (or would have read) robots rules of, in a test.
+/// Every origin the node read (or would have read) robots rules of, in a test, with the way the read went (or would
+/// have gone): a read that isn't made ([`Way::NotRead`]) is recorded too.
 #[cfg(test)]
-pub static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub static ASKED: Mutex<Vec<(String, Way)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub static READ_IN_TESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -285,14 +329,24 @@ fn same_origin(egress: unbrowse_learn::egress::Egress) -> reqwest::redirect::Pol
     })
 }
 
-/// Reads `origin`'s robots.txt (module doc): the node's ordinary client under the route's egress rule (its resolver
-/// checks every connection's addresses, every hop's too), redirects within the origin only (`same_origin`), no cookie
-/// store and no header but its user agent (nothing of the owner's: no session, jar or vault value), never the browser.
-/// At most `MAX_ROBOTS_BYTES`, refused as it is read, and `FETCH_TIMEOUT` for the whole read.
-fn fetch(origin: &str, egress: unbrowse_learn::egress::Egress) -> Read {
+/// Reads `origin`'s robots.txt (module doc) the way `way` says: the node's ordinary client under the route's egress rule
+/// (its resolver checks every connection's addresses, every hop's too), through the node's local proxy when the call
+/// goes through it, redirects within the origin only (`same_origin`), no cookie store and no header but its user agent
+/// (nothing of the owner's: no session, jar or vault value), never the browser. At most `MAX_ROBOTS_BYTES`, refused as
+/// it is read, and `FETCH_TIMEOUT` for the whole read. A read that isn't made, and one the proxy doesn't carry, fail.
+fn fetch(origin: &str, egress: unbrowse_learn::egress::Egress, way: &Way) -> Read {
     #[cfg(test)]
     {
-        ASKED.locked().push(origin.to_string());
+        ASKED.locked().push((origin.to_string(), way.clone()));
+    }
+    // A pinned host the call reaches without the proxy is never read from this machine's own address.
+    let proxy = match way {
+        Way::NotRead => return Read::Failed,
+        Way::Proxy(p) => Some(p.as_str()),
+        Way::Direct => None,
+    };
+    #[cfg(test)]
+    {
         if let Some(a) = ANSWERS.locked().get(origin) {
             return Read::Answered(a.clone());
         }
@@ -304,8 +358,14 @@ fn fetch(origin: &str, egress: unbrowse_learn::egress::Egress) -> Read {
     if egress.request(&url).is_err() {
         return Read::Answered(None);
     }
-    let client = unbrowse_learn::tls::blocking_for(egress).redirect(same_origin(egress)).timeout(FETCH_TIMEOUT).connect_timeout(FETCH_TIMEOUT).user_agent(TOKEN).build();
-    let Ok(client) = client else { return Read::Failed };
+    let mut client = unbrowse_learn::tls::blocking_for(egress).redirect(same_origin(egress)).timeout(FETCH_TIMEOUT).connect_timeout(FETCH_TIMEOUT).user_agent(TOKEN);
+    if let Some(p) = proxy {
+        // The node's own proxy, as the call goes: it resolves and checks the name, and carries a pinned site through its
+        // upstream. A proxy that doesn't answer fails the read; it never falls back to this machine's address.
+        let Ok(p) = reqwest::Proxy::all(p) else { return Read::Failed };
+        client = client.proxy(p);
+    }
+    let Ok(client) = client.build() else { return Read::Failed };
     let resp = match client.get(url).send() {
         Ok(r) => r,
         Err(_) => return Read::Failed,
@@ -475,10 +535,74 @@ mod tests {
         assert_eq!(fetch_for_real(&format!("http://127.0.0.1:{same}")), Read::Answered(Some(deny.into())));
     }
 
-    /// `fetch`, past the test answers: the network read itself.
+    /// `fetch`, past the test answers: the network read itself, made directly.
     fn fetch_for_real(origin: &str) -> Read {
+        fetch_for_real_by(origin, &Way::Direct)
+    }
+
+    /// The same, made the way `way` says.
+    fn fetch_for_real_by(origin: &str, way: &Way) -> Read {
         READ_IN_TESTS.locked().push(origin.to_string());
-        fetch(origin, unbrowse_learn::egress::Egress::Own)
+        fetch(origin, unbrowse_learn::egress::Egress::Own, way)
+    }
+
+    /// A listener on loopback that records each connection it takes and answers `reply` to it: its port and the record.
+    fn listen(reply: &'static [u8]) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read as _, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = hits.clone();
+        std::thread::spawn(move || {
+            for mut stream in l.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut first = [0u8; 4096];
+                let n = stream.read(&mut first).unwrap_or(0);
+                seen.locked().push(String::from_utf8_lossy(&first[..n]).into_owned());
+                let _ = stream.write_all(reply);
+            }
+        });
+        (port, hits)
+    }
+
+    /// A pinned host's robots rules are never read from this machine's own address. The way follows the route's call:
+    /// through the node's local proxy when the client sends the call through it, every host of the route; when it
+    /// doesn't, a pinned host isn't read at all (a failed read: the call goes ahead, and the host is read again after
+    /// `FAILED_RETRY`), and an unpinned one directly. Judged through `refuses_with` and the read itself: the seam records
+    /// which way each read went, the site's own server hears nothing for a read through the proxy or not made, and a read
+    /// through the proxy reaches the proxy.
+    #[test]
+    fn a_pinned_hosts_rules_are_never_read_from_this_machines_own_address() {
+        let pinned = |h: &str| h.ends_with("pinned.optout-way.example");
+        let (shop, api) = ("https://shop.pinned.optout-way.example:443", "https://api.elsewhere.optout-way.example:443");
+        assert_eq!(way(Some("socks5h://127.0.0.1:9"), shop, pinned), Way::Proxy("socks5h://127.0.0.1:9".into()), "the call goes through the proxy");
+        assert_eq!(way(Some("socks5h://127.0.0.1:9"), api, pinned), Way::Proxy("socks5h://127.0.0.1:9".into()), "every host of that route with it");
+        assert_eq!(way(None, shop, pinned), Way::NotRead, "pinned, and the call isn't through the proxy: not read");
+        assert_eq!(way(None, "https://SHOP.pinned.optout-way.example:443", pinned), Way::NotRead, "whatever its case");
+        assert_eq!(way(None, api, pinned), Way::Direct, "an unpinned host, read as its call goes");
+        assert_eq!(way(None, "not an origin", pinned), Way::NotRead, "nothing to read directly");
+
+        // Through a route's judgement: the pinned host opts out, but isn't read, so the call isn't refused for it.
+        ANSWERS.locked().insert(shop.into(), Some("User-agent: Unbrowse\nDisallow: /".into()));
+        ANSWERS.locked().insert(api.into(), None);
+        let route = route_to(&["shop.pinned.optout-way.example", "api.elsewhere.optout-way.example"]);
+        let ways: Fetch = Arc::new(move |o: &str| fetch(o, unbrowse_learn::egress::Egress::Own, &way(None, o, pinned)));
+        assert_eq!(refuses_with(leaked(), &route, false, 1, JUDGE_DEADLINE, ways), None, "a read not made says nothing");
+        let asked: Vec<(String, Way)> = ASKED.locked().iter().filter(|(o, _)| o.contains("optout-way")).cloned().collect();
+        assert!(asked.contains(&(shop.into(), Way::NotRead)), "{asked:?}");
+        assert!(asked.contains(&(api.into(), Way::Direct)), "{asked:?}");
+        assert!(!asked.iter().any(|(o, w)| o == shop && *w == Way::Direct), "never directly: {asked:?}");
+
+        // The read itself: one not made reaches no one and fails; one through the proxy reaches the proxy, never the
+        // site's own address, and a proxy that doesn't carry it fails it there.
+        let (site, site_hits) = listen(b"HTTP/1.1 200 OK\r\ncontent-length: 32\r\nconnection: close\r\n\r\nUser-agent: Unbrowse\nDisallow: /");
+        let origin = format!("http://127.0.0.1:{site}");
+        assert_eq!(fetch_for_real_by(&origin, &Way::NotRead), Read::Failed);
+        let (proxy, proxy_hits) = listen(b"");
+        assert_eq!(fetch_for_real_by(&origin, &Way::Proxy(format!("socks5h://127.0.0.1:{proxy}"))), Read::Failed, "the proxy didn't carry it");
+        assert!(!proxy_hits.locked().is_empty(), "the read went to the proxy");
+        assert!(site_hits.locked().is_empty(), "the site's own address heard nothing: {:?}", site_hits.locked());
+        assert_eq!(fetch_for_real(&origin), Read::Answered(Some("User-agent: Unbrowse\nDisallow: /".into())), "and directly, an unpinned host's is read");
     }
 
     /// A stranger's route makes the node read robots rules only of the hosts its requests go to: never one named in
@@ -496,7 +620,7 @@ mod tests {
         let hosts: Vec<String> = targets(&route).iter().filter_map(|u| u.host_str().map(String::from)).collect();
         assert_eq!(hosts, ["api.sends-to.example"]);
         let _ = refuses(&route);
-        let asked = ASKED.locked().clone();
+        let asked: Vec<String> = ASKED.locked().iter().map(|(o, _)| o.clone()).collect();
         assert!(asked.iter().any(|o| o == "https://api.sends-to.example:443"));
         assert!(!asked.iter().any(|o| o.contains("root-only") || o.contains("site-only") || o.contains("path-only") || o.contains("built-later")), "{asked:?}");
     }
