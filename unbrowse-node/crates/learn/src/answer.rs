@@ -255,7 +255,28 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
 /// says "No results for …" or "… - nothing found". That is the answer to the search, not a broken route; a 404 that
 /// says none of what was asked (a page that moved, an id that's gone) still fails.
 pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, String>, got: &Exchange) -> bool {
-    if got.status != 404 || step.status == 404 || crate::ledger::writes(step) {
+    found_nothing_for(Judged::of(step), inputs, got)
+}
+
+/// A step as the judges of an answer read it: the status the walk saw, whether it may change what the site holds
+/// (`ledger::writes`), and whether it sends a secret. A graph's step gives one ([`Judged::of`]), and so does a step
+/// learned by example, so the learner's caller and the node's ask the same judges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub status: u16,
+    pub writes: bool,
+    pub sends_a_secret: bool,
+}
+
+impl Judged {
+    pub fn of(step: &Step) -> Judged {
+        Judged { status: step.status, writes: crate::ledger::writes(step), sends_a_secret: step.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Input { secret: true, .. })) }
+    }
+}
+
+/// [`found_nothing`], for a step as the judges read it.
+pub fn found_nothing_for(step: Judged, inputs: &std::collections::HashMap<String, String>, got: &Exchange) -> bool {
+    if got.status != 404 || step.status == 404 || step.writes {
         return false;
     }
     let body = got.response_body.as_deref().unwrap_or_default();
@@ -269,11 +290,15 @@ pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, Str
 }
 
 pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> Option<String> {
-    if crate::ledger::writes(step) {
+    not_an_answer_for(Judged::of(step), asked, got)
+}
+
+/// [`replayed_not_an_answer`], for a step as the judges read it.
+pub fn not_an_answer_for(step: Judged, asked: &url::Url, got: &Exchange) -> Option<String> {
+    if step.writes {
         // A step that sends a secret and is answered with a page that asks for one again was refused: a site that
         // turns a wrong password away serves its sign-in form once more, and says 200 doing it.
-        let sends_a_secret = step.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Input { secret: true, .. }));
-        if sends_a_secret && asks_for_a_password(got) {
+        if step.sends_a_secret && asks_for_a_password(got) {
             return Some("the site answered with a page that asks for the password again: it did not sign in".into());
         }
         return None;

@@ -143,6 +143,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
                 Err(Stopped::Unheard { step, differs, .. }) => said.push(format!("walk {}: {step} unheard, differing at {differs:?}", k + 1)),
                 Err(Stopped::Stuck { step, why }) => said.push(format!("walk {}: {step} could not be built: {why}", k + 1)),
                 Err(Stopped::Refused(why)) => said.push(format!("walk {}: {why}", k + 1)),
+                Err(Stopped::NotAnAnswer(why)) => said.push(format!("walk {}: answered, and not with an answer: {why}", k + 1)),
             }
         }
         let made = found.iter().filter(|f| f.is_some()).count();

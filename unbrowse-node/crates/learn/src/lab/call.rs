@@ -21,6 +21,8 @@ pub enum Stopped {
     Unheard { step: String, nearest: Option<usize>, differs: Vec<String> },
     /// The body cannot be run as it stands, or a step was not sent or not answered: why.
     Refused(String),
+    /// The answer's step was answered, and the reply is no answer, as the node's caller judges one: why.
+    NotAnAnswer(String),
 }
 
 /// What one call of a body is filled from.
@@ -88,8 +90,13 @@ pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<
     }
     let mut world = Calling { slots, jar, replies: HashMap::new(), fresh: HashMap::new(), now };
     let mut heard = Vec::new();
+    // The address the answer's step was asked at, as the judges of an answer read it.
+    let mut asked: Option<url::Url> = None;
     for step in &body.steps {
         let built = route::request(step, &mut world).map_err(|stuck| Stopped::Stuck { step: step.id.clone(), why: stuck.to_string() })?;
+        if step.id == body.answer.step {
+            asked = Some(built.url.clone());
+        }
         match site.ask(step, &built) {
             Said::Reply { at, reply } => {
                 heard.push((step.id.clone(), at));
@@ -100,7 +107,33 @@ pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<
         }
     }
     let answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
+    let step = body.step(&body.answer.step).expect("a body that is not refused has its answer's step");
+    let asked = asked.ok_or_else(|| Stopped::Refused("the answer's step was never built".into()))?;
+    if let Some(why) = not_the_answer(body, step, slots, &asked, &answer) {
+        return Err(Stopped::NotAnAnswer(why));
+    }
     Ok(Called { answer, heard })
+}
+
+/// Why the reply to the answer's step is no answer, asked of the judges the node's caller asks of a route's target
+/// (`replay`), in its order: a status the walk did not see, unless the site said it found nothing; then the reply
+/// that is no answer (`answer::not_an_answer_for`); then a reply not in the shape the step's was when it was learned.
+fn not_the_answer(body: &route::Route, step: &route::Step, slots: &HashMap<String, String>, asked: &url::Url, got: &Exchange) -> Option<String> {
+    let secret = |name: &str| body.slots.iter().any(|s| s.name == name && s.secret);
+    let judged = crate::answer::Judged { status: step.expect, writes: step.writes, sends_a_secret: step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.slots()).any(secret) };
+    let found_nothing = crate::answer::found_nothing_for(judged, slots, got);
+    if !((200..400).contains(&got.status) || got.status == step.expect || found_nothing) {
+        return Some(format!("the site answered {}", got.status));
+    }
+    if found_nothing {
+        return None;
+    }
+    if let Some(why) = crate::answer::not_an_answer_for(judged, asked, got) {
+        return Some(why);
+    }
+    let expected = step.shape.as_ref()?;
+    let shape = got.json_body_like(Some(expected)).map(|v| crate::graph::shape(&v));
+    (!shape.as_ref().is_some_and(|got| crate::replay::answers_like(expected, got))).then(|| "the target answered, but not in the recorded shape".to_string())
 }
 
 #[cfg(test)]
@@ -189,6 +222,44 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The learner's caller holds the reply to its answer's step to the judges the node's caller asks of a target: a
+    /// recording that answers the very ask with nothing, with a status the walk did not see, or with a reply of
+    /// another shape than the step's was, has not answered it, though it answered. A step that may write is judged by
+    /// its ledger, as the node's caller judges one, and only its shape is held here.
+    #[test]
+    fn the_learners_caller_holds_a_reply_to_the_judges_the_nodes_caller_asks() {
+        let records = |word: &str| format!(r#"{{"items":[{}]}}"#, (0..6).map(|n| format!(r#"{{"name":"{word} number {n}"}}"#)).collect::<Vec<_>>().join(","));
+        let search = |word: &str| trace(vec![seen("GET", &format!("https://shop.example/api/search?q={word}"), &[], None, &records(word))]);
+        let (first, second) = (search("lamp"), search("sofa"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 0, "shop.example").unwrap();
+        assert!(!body.steps[0].writes);
+        let answered = |status: u16, reply: &str| {
+            let mut t = first.clone();
+            t.exchanges[0].status = status;
+            t.exchanges[0].response_body = Some(reply.into());
+            t
+        };
+        for (status, reply, said) in [(200, "", "with nothing"), (500, "{}", "500"), (200, r#"{"suggest":["lamp shade","lamp post"],"total":2}"#, "shape")] {
+            let t = answered(status, reply);
+            let w = walk(&t, &[("q", "lamp")]);
+            match call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &w }) {
+                Err(Stopped::NotAnAnswer(why)) => assert!(why.contains(said), "{status} {reply}: {why}"),
+                other => panic!("{status} {reply}: {other:?}"),
+            }
+        }
+        // The walk's own reply is its answer.
+        assert!(call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &walks[0] }).is_ok());
+        // A step that may write is held to its shape alone.
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").unwrap();
+        let mut t = first.clone();
+        t.exchanges[2].response_body = Some(r#"{"error":{"code":500}}"#.into());
+        let w = walk(&t, &[("q", "lamp")]);
+        assert!(matches!(call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &w }), Err(Stopped::NotAnAnswer(why)) if why.contains("shape")));
     }
 
     /// A site that answers every ask with an empty list, and keeps what it was asked.
