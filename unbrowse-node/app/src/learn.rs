@@ -4240,8 +4240,14 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     // the change, and only what the site said is added.
     if learns_by_example() {
         if let Some(route) = store::load_route(&standing) {
-            let agent = walks.0.locked().get(id).and_then(|w| w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)));
-            let checking = checked::checked_by_the_site(&route, agent.as_deref());
+            let (agent, offered) = match walks.0.locked().get(id) {
+                Some(w) => {
+                    let asked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).collect();
+                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), trial::offered_words(&w.trace, url, &asked))
+                }
+                None => (None, Vec::new()),
+            };
+            let checking = checked::checked_by_the_site(&route, agent.as_deref(), &offered);
             eprintln!("   {}", checking.said);
             let graph_before = serde_json::to_value(&route.graph).ok();
             let _ = store::update_route(&route.id, |now| {
