@@ -1646,10 +1646,28 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// records of its own. Only where the call sends exactly one such value: beside a second, the site's answer cannot
 /// say which is the count. Learn time only.
 pub(crate) fn read_on_by_trial(route: Route) -> Route {
+    read_on_by_trial_for(route, None)
+}
+
+/// `read_on_by_trial`, with a second word the page was walked for: where the walk's own word lists too little to
+/// have a next page, the question is asked with that one (`asked_where_it_lists`).
+pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>) -> Route {
     // Whether it reads on is a question the route can do without, on a site that has said it has few asks left.
     if !spares(&route, PAGING_ASKS) {
         eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
         return route;
+    }
+    // The word is lent to the question only: what the site was heard to say back stays as it was found.
+    let heard = route.heard.said_back.clone();
+    if heard.is_none() {
+        route.heard.said_back = other_word.map(String::from);
+        let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+            client.call_with_ledger(i).0.ok()
+        };
+        let mut read = read_on_with(route, &mut answers);
+        read.heard.said_back = heard;
+        return read;
     }
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
         let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
@@ -1746,18 +1764,15 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
         .collect();
     // No such value sent: the answer may still say where it is (`"page": 1` beside its records, for a call that sent
     // no page at all). That name is put to the site as the call's own.
-    // Exactly one such value sent is tried as the count: beside another (a tab, a flag written as a number) the
-    // site's answer cannot say which is the count, since both list other records, and a wrong way on is worse than
-    // none. With none or several, and where the one tried turns out to be a setting, what the answer says is asked.
-    if counted.len() != 1 {
+    // Each such value is tried as the count, by itself, and the site says which is: a call may send two (a counter
+    // an older page read beside the one it reads now) and answer to one. Only where exactly one reads on: beside a
+    // tab, both list other records, the answer cannot say which is the count, and a wrong way on is worse than none.
+    // With none, with more than a few, or where none tried reads on, what the answer says is asked instead.
+    if counted.is_empty() || counted.len() > 3 {
         return read_on_as_the_answer_counts(route, step, answers);
     }
-    let inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
-    let Some(first) = answers(&route.graph, &inputs) else { return route };
+    let Some((inputs, first)) = asked_where_it_lists(&route, answers) else { return route };
     let listed = longest_list(&first);
-    if listed < 3 {
-        return route;
-    }
     let (kind, was) = (keys_of_an_answer(&first), said_lines(&first, &[]));
     let mut found: Vec<(Loc, String, u64)> = Vec::new();
     for (loc, value) in &counted {
@@ -1808,6 +1823,23 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
     route
 }
 
+/// The route asked for something it lists enough of to read on from: as its walk asked it, or, where the walk's own
+/// word finds too little to have a next page (one product), for the second word the site was shown to answer
+/// (`heard.said_back`). The inputs asked with and the answer; None when neither lists three things.
+fn asked_where_it_lists(route: &Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Option<(HashMap<String, String>, serde_json::Value)> {
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let first = answers(&route.graph, &walked)?;
+    if longest_list(&first) >= 3 {
+        return Some((walked, first));
+    }
+    let word = route.heard.said_back.clone()?;
+    let input = route.inputs.iter().find(|i| !i.optional && !i.secret && i.default.as_deref().is_some_and(a_word))?;
+    let mut other = walked;
+    other.insert(input.name.clone(), word);
+    let again = answers(&route.graph, &other)?;
+    (longest_list(&again) >= 3).then_some((other, again))
+}
+
 /// How a route reads on where its call sends no counting value at all: its answer names one. An answer that says
 /// `"page": 1` beside a list of records is counting pages, and a call that never sent `page` got the first. The call
 /// is asked with that name set to 2 in its address, and the site decides: the same kind of list, records of its own,
@@ -1819,11 +1851,7 @@ fn read_on_as_the_answer_counts(mut route: Route, step: usize, answers: &mut imp
     if !route.graph.steps[step].method.eq_ignore_ascii_case("GET") || route.graph.steps[step].body.is_some() {
         return route;
     }
-    let inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
-    let Some(first) = answers(&route.graph, &inputs) else { return route };
-    if longest_list(&first) < 3 {
-        return route;
-    }
+    let Some((inputs, first)) = asked_where_it_lists(&route, answers) else { return route };
     // A number 1 the answer says of itself, at its top or one member down, never inside a record.
     fn ones(v: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>, at: String) {
         let Some(o) = v.as_object() else { return };
@@ -4452,7 +4480,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     let _ = store::save_route(&route);
                 }
                 let had = (route.paging.clone(), route.inputs.len());
-                route = read_on_by_trial(the_calls_address(route));
+                route = read_on_by_trial_for(the_calls_address(route), second.as_ref().map(|s| s.word.as_str()));
                 if (route.paging.clone(), route.inputs.len()) != had {
                     let _ = store::save_route(&route);
                 }
@@ -4470,7 +4498,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 }
                 Hears::Yes => {
                     let walked = walked_text(walks, &view.walk, &view.site);
-                    route = read_on_by_trial(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked));
+                    route = read_on_by_trial_for(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked), second.as_ref().map(|s| s.word.as_str()));
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
@@ -6330,6 +6358,22 @@ mod tests {
         };
         let by_token = read_on_with(route("size=10"), &mut hands_over);
         assert_eq!(by_token.paging, Some(unbrowse_learn::paging::Paging::Token { input: "page_handle".into(), from: "/page_handle".into() }));
+        // The walk that exposed it: a shop whose search sends two counters, one its older page read and one it reads
+        // now. Asked with each moved by itself, the site answers to one: that one is how it reads on.
+        let mut one_of_two = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| items(sent(g, "v2_index"));
+        assert_eq!(read_on_with(route("index=0&v2_index=0"), &mut one_of_two).paging, Some(unbrowse_learn::paging::Paging::Count { input: "v2_index".into(), step: 10 }));
+        // The walk that exposed it: a phone maker's shop walked for a word that finds one product. Nothing reads on
+        // from one, so the question was never put. The second word the site answered finds forty, and is asked with.
+        let mut few_for_the_walked = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            if i.get("q").map(String::as_str) == Some("lamp") {
+                return Some(serde_json::json!({ "items": ["the only brass lamp there is"] }));
+            }
+            items(sent(g, "offset"))
+        };
+        let mut heard_another = route("offset=0");
+        heard_another.heard.said_back = Some("chandelier".into());
+        assert_eq!(read_on_with(heard_another, &mut few_for_the_walked).paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+        assert_eq!(read_on_with(route("offset=0"), &mut few_for_the_walked).paging, None, "with no second word, one record reads on nowhere");
         // The walk that exposed it: a fund search whose answer lists ten results beside eleven filters. The longest
         // list is the filters, and an offset moved by eleven skips a result on every page. The call says it asked
         // for ten, and the list of ten is the page.
