@@ -3379,8 +3379,8 @@ mod tests {
         }
     }
 
-    /// UNB-119. A script an agent runs while a frame is selected runs inside that frame, and marks the whole tab: no
-    /// card goes into any field of it afterwards, in a frame or not.
+    /// UNB-119. A script an agent runs while a frame is selected (it still runs in the top page) marks the whole tab:
+    /// no card goes into any field of it afterwards, in a frame or not.
     #[test]
     fn a_script_run_in_a_frame_marks_the_whole_tab() {
         let keys = unbrowse_core::MemoryStore::default();
