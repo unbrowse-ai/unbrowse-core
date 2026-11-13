@@ -1691,34 +1691,37 @@ fn list_lengths(answer: &serde_json::Value) -> Vec<u64> {
     out
 }
 
-/// Where an answer's longest list sits, and the keys its records carry (the first few say it).
-fn the_list_of(answer: &serde_json::Value) -> Option<(String, std::collections::BTreeSet<String>)> {
-    fn find(v: &serde_json::Value, at: String, best: &mut Option<(usize, String, std::collections::BTreeSet<String>)>) {
+/// Every list of three or more in an answer, by where it sits: the keys its records carry (the first few say it)
+/// and the records themselves, written out, to tell one page of them from the next.
+fn the_lists_of(answer: &serde_json::Value) -> std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, String)> {
+    fn find(v: &serde_json::Value, at: String, out: &mut std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, String)>) {
         match v {
             serde_json::Value::Array(items) => {
-                if best.as_ref().is_none_or(|(n, _, _)| items.len() > *n) {
+                if items.len() >= 3 && !out.contains_key(&at) {
                     let keys = items.iter().take(5).filter_map(|i| i.as_object()).flat_map(|o| o.keys().cloned()).collect();
-                    *best = Some((items.len(), at.clone(), keys));
+                    out.insert(at.clone(), (keys, serde_json::Value::Array(items.clone()).to_string()));
                 }
-                items.iter().take(5).for_each(|i| find(i, format!("{at}/*"), best));
+                items.iter().take(5).for_each(|i| find(i, format!("{at}/*"), out));
             }
-            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| find(x, format!("{at}/{k}"), best)),
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| find(x, format!("{at}/{k}"), out)),
             _ => {}
         }
     }
-    let mut best = None;
-    find(answer, String::new(), &mut best);
-    best.map(|(_, at, keys)| (at, keys))
+    let mut out = Default::default();
+    find(answer, String::new(), &mut out);
+    out
 }
 
-/// Whether two answers list the same kind of thing in the same place: what a next page is. The rest of an answer
-/// may differ from page to page (a box of suggestions the first page fills and a later one leaves out), and says
-/// nothing of whether the list read on. Records of one kind share most of their keys.
+/// Whether two answers list the same kind of thing in the same place, with other records in it: what a next page is.
+/// Some list of the first sits where one of the second does, their records share most of their keys, and the
+/// records are not the same ones. The rest of an answer may differ from page to page (a box of suggestions the
+/// first page fills and a later one leaves out) or stay put (its filters, a longer list than its records), and
+/// says nothing of whether the list read on.
 fn lists_the_same_kind(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    match (the_list_of(a), the_list_of(b)) {
-        (Some((at_a, keys_a)), Some((at_b, keys_b))) => at_a == at_b && keys_a.intersection(&keys_b).count() * 2 >= keys_a.len().max(keys_b.len()),
-        _ => false,
-    }
+    let (a, b) = (the_lists_of(a), the_lists_of(b));
+    a.iter().any(|(at, (keys_a, records_a))| {
+        b.get(at).is_some_and(|(keys_b, records_b)| records_a != records_b && keys_a.intersection(keys_b).count() * 2 >= keys_a.len().max(keys_b.len()))
+    })
 }
 
 fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
@@ -6034,6 +6037,11 @@ mod tests {
             v
         };
         assert!(lists_the_same_kind(&page(0, true), &page(10, false)));
+        // The walk that exposed it: a marketplace whose answer lists 65 filters beside 40 products. The filters are
+        // the longest list and never change; the products sit in their own place and are other records on page two.
+        let market = |from: usize| serde_json::json!({ "mods": { "filter": (0..65).map(|i| serde_json::json!({ "title": format!("brand {i}") })).collect::<Vec<_>>(), "listItems": (from..from + 40).map(|i| serde_json::json!({ "name": format!("item {i}"), "priceShow": "$1" })).collect::<Vec<_>>() } });
+        assert!(lists_the_same_kind(&market(0), &market(40)));
+        assert!(!lists_the_same_kind(&market(0), &market(0)), "the same records are no next page");
         assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "suggestions": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })));
         assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "results": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })), "another kind of record in the same place");
         let refilled = serde_json::json!({ "results": [3, 4], "questionAnswer": { "error": "x" }, "totalCount": 9 });
