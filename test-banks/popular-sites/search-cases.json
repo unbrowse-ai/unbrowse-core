@@ -97,7 +97,7 @@
   {
    "site": "mysql.com",
    "goal": "search MySQL site",
-   "url": "https://www.mysql.com/search/?q={q}",
+   "url": "https://search.oracle.com/mysql?app=mysql&q={q}",
    "values": [
     "innodb",
     "replication",
@@ -175,7 +175,7 @@
   {
    "site": "chase.com",
    "goal": "search Chase site",
-   "url": "https://www.chase.com/digital/resources/search?q={q}",
+   "url": "https://www.chase.com/digital/resources/search-results.html?q={q}",
    "values": [
     "mortgage",
     "savings",
