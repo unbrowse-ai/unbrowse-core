@@ -1899,9 +1899,16 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
             &reread
         }
     };
-    // An asset is never where a value comes from, and a page's scripts can run to megabytes: the graph is built
-    // without them.
-    let mut lean = Trace { exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url)).cloned().collect(), inputs: trace.inputs.clone() };
+    // A page's scripts can run to megabytes, and nearly all of them say nothing of the call: the graph is built
+    // without them. One that spells out a value the call sends stays, since that may be where the value comes from
+    // (a widget's loader, written for the visit with the token its calls send). Whether it is, a second sighting
+    // says: one walk reads such a value as the site's constant.
+    let sent: Vec<String> = unbrowse_learn::slots::slots(&picked).into_iter().map(|s| s.value).filter(|v| v.len() >= 12).collect();
+    let spells_a_value = |e: &Exchange| e.is_static_code() && e.response_body.as_deref().is_some_and(|b| sent.iter().any(|v| b.contains(v.as_str())));
+    let mut lean = Trace {
+        exchanges: trace.exchanges.iter().filter(|e| !e.is_asset() || (e.method == picked.method && e.url == picked.url) || spells_a_value(e)).cloned().collect(),
+        inputs: trace.inputs.clone(),
+    };
     // The values the page's address carries into its own calls (`/search/climate` -> `?query=climate`) are the
     // caller's: the walk reached the page by the address, not by typing, and the same rule that names a path piece
     // for the decision names it for the route. A typed value already in the walk is left as it is.
@@ -1913,7 +1920,17 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     }
     let trace = &lean;
     let (target, readings) = first_of_repeats(trace, &picked);
-    let mut graph = unbrowse_learn::build(std::slice::from_ref(trace), |e| {
+    // Another walk of the page already in memory that made this call too is a second sighting of it (the walk for a
+    // second word, made behind every learn): the builder settles from the two what one walk leaves unexplained. A
+    // value the same on both is the site's constant; one that moved is traced to whatever handed it over each time.
+    let again = history.iter().map(|(t, _)| t).find(|t| {
+        t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status))
+    });
+    let sightings: Vec<Trace> = std::iter::once(trace.clone()).chain(again.cloned()).collect();
+    if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
+    }
+    let mut graph = unbrowse_learn::build(&sightings, |e| {
         e.method == target.method && e.url == target.url && e.request_body == target.request_body
     })
     .map_err(|e| format!("couldn't build the route: {e}"))?;
@@ -1944,7 +1961,7 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     }
     let write = graph.steps.last().is_some_and(unbrowse_learn::ledger::writes);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-        for f in graph.steps.last().into_iter().flat_map(|s| &s.fields).filter(|f| matches!(f.loc, unbrowse_learn::Loc::Header(_)) && !matches!(f.class, unbrowse_learn::Class::Constant { .. })) {
+        for f in graph.steps.last().into_iter().flat_map(|s| &s.fields).filter(|f| !matches!(f.loc, unbrowse_learn::Loc::Path(_) | unbrowse_learn::Loc::Cookie(_)) && !matches!(f.class, unbrowse_learn::Class::Constant { .. } | unbrowse_learn::Class::Input { .. })) {
             eprintln!("   [route] as built, {:?} is {}", f.loc, serde_json::to_string(&f.class).unwrap_or_default().chars().take(90).collect::<String>());
         }
     }
@@ -3315,7 +3332,8 @@ fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<Str
         if e.status == 429 {
             return Some("it was asked too often (429)".into());
         }
-        e.json_body().as_ref().and_then(unbrowse_learn::answer::said_failure)
+        // The answer's JSON in whatever the site wrapped it in: a widget's call is answered inside a callback.
+        e.own_json().as_ref().and_then(unbrowse_learn::answer::said_failure)
     };
     for word in &words {
         let asked: Vec<&Exchange> = trace.exchanges.iter().filter(|e| ours(e) && sends_as_its_own(e, word)).collect();

@@ -623,7 +623,9 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
         inputs: t.inputs.clone(),
     };
-    let cleaned: Vec<Trace> = cleaned.iter().map(reduce).collect();
+    // The first walk is cut to the calls a route may hold. A second walk is another visit, its calls in their own
+    // order and number: it is read as it stands, and each call of the first finds its own there (`align`).
+    let cleaned: Vec<Trace> = cleaned.iter().enumerate().map(|(n, t)| if n == 0 { reduce(t) } else { t.clone() }).collect();
     let traces = cleaned.as_slice();
     // From here the traces are fixed until the graph is built: each response's values are read once.
     let _memo = crate::provenance::Memo::start();
@@ -1056,7 +1058,9 @@ fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
-    let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
+    // A call the second walk never made is seen once: nothing there says its values moved, and reading every one of
+    // them as missing would call each a thing the page computes.
+    let b_slots: Option<Vec<Slot>> = b.and_then(|b| j.map(|j| slots(&b.exchanges[j])));
     let all = slots(&a.exchanges[i]);
     let mut fields: Vec<Field> = all
         .iter()
@@ -1213,6 +1217,15 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() && value.len() >= 20 {
+        eprintln!("   [class] {} | there {:?} | origin {:?} | static {:?}", value.chars().take(40).collect::<String>(), in_b.map(|v| v.chars().take(40).collect::<String>()), find_origin_on(a, i, value, host).map(|o| o.url), find_in_static(a, i, value).map(|o| o.url));
+    }
+    // A second walk for another word moves every value that holds the word (a referer, the page's own address sent
+    // along): that is the caller's value moving, not the page computing. Such a value is read as one sighting reads
+    // it, and the word inside it is written where it sits.
+    if !same && holds_an_input(a, value) {
+        return classify_single(a, i, value, host);
+    }
     match find_origin_on(a, i, value, host) {
         Some(origin) if same && one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         // A value from an API response is re-fetched at call time even if it didn't change.
@@ -1230,11 +1243,26 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
             }
             if same || value.len() < MIN_TRACEABLE {
                 Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+            } else if let Some(origin) = find_in_static(a, i, value) {
+                // It moved between the two visits, and a script the page loaded spells it out: that script was
+                // written for the visit, and is asked again for each call. One sighting cannot tell it from a
+                // bundle's own text, which is why one sighting never reads a value from a script.
+                Class::Derived { origin }
             } else {
                 minted_or_computed(a, i, value)
             }
         }
     }
+}
+
+/// Whether `value` holds one of the caller's values inside it, as sent or as an address writes it.
+fn holds_an_input(a: &Trace, value: &str) -> bool {
+    let low = value.to_lowercase();
+    a.inputs.iter().filter(|inp| inp.value.chars().count() >= 3).any(|inp| {
+        let word = inp.value.to_lowercase();
+        let percent = percent_encoding::utf8_percent_encode(&word, percent_encoding::NON_ALPHANUMERIC).to_string().to_lowercase();
+        low != word && (low.contains(&word) || low.contains(&percent) || low.contains(&word.replace(' ', "+")) || low.contains(&word.replace(' ', "%20")) || low.contains(&word.replace(' ', "-")))
+    })
 }
 
 /// A value with no source that differs between sightings: either the page's code made it
@@ -1636,7 +1664,14 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
                 && ea.url.host() == eb.url.host()
                 && sa.len() == sb.len();
             let score = sa.iter().zip(&sb).filter(|(x, y)| x == y).count();
-            (comparable && score >= 1).then_some((score, j))
+            if !(comparable && score >= 1) {
+                return None;
+            }
+            // Several calls may share an address (the operations of one endpoint): the same call is the one that
+            // sends most of the same values in the same places, an operation's name or a query's text among them.
+            let (va, vb) = (slots(ea), slots(eb));
+            let sent_alike = va.iter().filter(|x| !matches!(x.loc, Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_))).filter(|x| vb.iter().any(|y| y.loc == x.loc && y.value == x.value)).count();
+            Some((score * 10_000 + sent_alike.min(9_999), j))
         });
         // Highest score, and the earliest unused among equals.
         if let Some((_, j)) = best.fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
@@ -2450,6 +2485,44 @@ mod header_minted_tests {
 #[cfg(test)]
 mod page_read_tests {
     use super::*;
+
+    /// The walk that exposed it: a site whose search is an embedded widget. The widget's loader script carries the
+    /// token every search call must send, a new one on each visit. One walk left the token as the walk sent it, and
+    /// the route would stop when it aged out. The second walk of the page, for another word, is a second sighting:
+    /// the token moved between the two, a script the page loaded spells it out on each, so the route asks that
+    /// script again for every call. A value the same on both visits is the site's constant, a value holding the
+    /// caller's word is written from what they send, and a second walk whose calls come in another order and number
+    /// still pairs each call with its own.
+    #[test]
+    fn two_walks_of_a_page_settle_what_one_left_unexplained() {
+        let visit = |word: &str, token: &str, extra: bool| {
+            let mut loader = ex("GET", "https://widget.example/loader.js?cx=0132", "text/javascript", &format!(r#"(function(){{var o={{"cx":"0132","token": "{token}","lib":"dc6f600a0d4404e5"}};}})();"#), None);
+            loader.resource_type = Some("Script".into());
+            let other = ex("GET", &format!("https://widget.example/element/v1?kind=promos&from=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3D{word}"), "application/json", r#"{"promos":[]}"#, None);
+            let call = ex("GET", &format!("https://widget.example/element/v1?kind=search&lib=dc6f600a0d4404e5&q={word}&tok={token}&from=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3D{word}"), "application/json", &format!(r#"{{"results":[{{"title":"{word} one"}},{{"title":"{word} two"}}]}}"#), None);
+            let page = ex("GET", &format!("https://docs.example/search/?q={word}"), "text/html", "<html><body><div id=results></div></body></html>", None);
+            // The second visit makes its calls in another order, with one more among them.
+            let exchanges = if extra { vec![page, other, loader, call] } else { vec![page, loader, call, other] };
+            Trace { exchanges, inputs: vec![crate::trace::Input::new("q", word)] }
+        };
+        let first = visit("ingress", "AHbIdTiMTvxowd-mjvSAMgVkzSHk:1794561167236", false);
+        let second = visit("volumes", "AHbIdTgQ9pLr3xYt7mNw2KcVbZsE:1794561199871", true);
+        let is_target = |e: &Exchange| e.url.query_pairs().any(|(k, v)| k == "kind" && v == "search");
+        let class_of = |g: &Graph, key: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query(key.into())).map(|f| f.class.clone()).unwrap();
+
+        let one = build(std::slice::from_ref(&first), is_target).unwrap();
+        assert!(!matches!(class_of(&one, "tok"), Class::Derived { .. }), "one sighting cannot tell it from a bundle's own text: {:?}", class_of(&one, "tok"));
+        assert_eq!(one.steps.len(), 1);
+
+        let two = build(&[first.clone(), second], is_target).unwrap();
+        let Class::Derived { origin } = class_of(&two, "tok") else { panic!("the token is read from its source: {:?}", class_of(&two, "tok")) };
+        assert!(origin.url.contains("loader.js"), "{origin:?}");
+        assert_eq!(two.steps.len(), 2, "the loader, then the call");
+        assert!(two.steps[0].url.contains("loader.js"));
+        assert!(matches!(class_of(&two, "lib"), Class::Constant { .. }), "the same on both visits: {:?}", class_of(&two, "lib"));
+        assert!(matches!(class_of(&two, "q"), Class::Input { .. }));
+        assert!(!matches!(class_of(&two, "from"), Class::Computed | Class::Script { .. }), "a value holding the caller's word is not the page computing: {:?}", class_of(&two, "from"));
+    }
 
     fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {
         Exchange {
