@@ -186,9 +186,10 @@ async fn handshake(client: &mut TcpStream) -> Option<(String, u16)> {
 }
 
 
-/// An upstream as the node's log names it.
+/// An upstream as the node's log names it: by its host. Its URL carries the exit's user and password, which a log
+/// never does, and one that isn't a URL is not repeated at all.
 fn named(upstream: &str) -> String {
-    upstream.to_string()
+    url::Url::parse(upstream).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "(not a URL)".to_string())
 }
 
 /// Opens a tunnel to one of `addrs` through `upstream`, a SOCKS5 proxy: the CONNECT names the address this proxy

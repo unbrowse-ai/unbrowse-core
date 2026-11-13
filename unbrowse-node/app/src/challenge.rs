@@ -131,10 +131,20 @@ fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// How long a picture of a page is kept.
+/// How long a picture of a page is kept: long enough for the agent that asked for it to read it.
 const SHOT_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn forget_old_shots(_dir: &std::path::Path, _now: SystemTime) {}
+/// Clears the pictures in `dir` older than `SHOT_KEPT`: each shows a signed-in page, and none has a use after the
+/// agent has looked. MCP removes its own as it hands it over (`api::mcp`); this is for one read by its path.
+// shortcut: runs when the next picture is taken, so the last ones stay until then; clear on a timer if that matters.
+fn forget_old_shots(dir: &std::path::Path, now: SystemTime) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age > SHOT_KEPT);
+        if old && entry.file_name().to_string_lossy().starts_with("challenge-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// What the page is before the first step: the tab's line, its size, and where it is.
 struct Opened {

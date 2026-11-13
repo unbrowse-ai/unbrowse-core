@@ -197,27 +197,29 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
 }
 
 /// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
-/// its own (a scratch `UNBROWSE_HOME`, a test's), or a Linux machine with no Secret Service to keep it (and, once that
-/// file exists, always there).
+/// its own (a scratch `UNBROWSE_HOME`) whose owner asked for one (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with
+/// no Secret Service to keep it (and, once that file exists, always there).
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IN_FILE.get_or_init(|| {
-        // A folder that isn't the owner's own (`~/.unbrowse`) keeps its key in itself: the system's keystore item is one
-        // per user, not per folder, so a node under another folder that read it would be the owner's node under a second
-        // name (`takes_keychain_key`), and a machine with no default keychain in that folder refuses it outright — a
-        // scratch node that never needed the keystore would not start.
+        // A folder that isn't the owner's own (`~/.unbrowse`) may keep its key in itself: the system's keystore item is
+        // one per user, not per folder, so a node under another folder that read it would be the owner's node under a
+        // second name (`takes_keychain_key`), and a machine with no default keychain in that folder refuses it
+        // outright. A plain file is a weaker place for a real key, so a release build does that only when asked.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
         root_goes_in_a_file(DEV, the_owners, asked, || cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE)))
     })
 }
 
-/// The rule `root_in_file` decides by.
-fn root_goes_in_a_file(dev: bool, the_owners: bool, _asked: bool, no_keystore: impl FnOnce() -> bool) -> bool {
-    dev || !the_owners || no_keystore()
+/// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
+/// keystore, where another process of this user can't simply read it, except on a machine with no keystore to keep it
+/// (`no_keystore`) and in a folder of the node's own whose owner asked for a file (`asked`).
+fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+    dev || (!the_owners && asked) || no_keystore()
 }
 
 /// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the

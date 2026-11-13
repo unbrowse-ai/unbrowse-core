@@ -47,6 +47,61 @@ fn script_ms() -> u64 {
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
+/// What a script may have of the runtime's bytes and hashes, made inside the context it runs in: the `Buffer`, `crypto`
+/// and `require` it returns are that context's own objects, and only strings cross to the runtime's. A runtime object
+/// handed in whole is a way out of the context: its constructor's constructor is the runtime's own `Function`. Both
+/// harnesses start with this.
+const SHIMS: &str = r#"
+const installShims = (context) => {
+  const nodeCrypto = require('crypto');
+  const quietly = (f) => (...a) => { try { return f(...a); } catch (e) { return null; } };
+  // shortcut: this Buffer is from/alloc/concat/isBuffer/byteLength/toString/equals over a Uint8Array; a program that
+  // calls more of Node's (readUInt32BE, write) fails and its call falls back to the browser, add the method then.
+  return require('vm').runInContext(`(function (enc, dec, hash, hmac) {
+    'use strict';
+    const toHex = (b) => { let s = ''; for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16); return s; };
+    const known = (v, what) => { if (v === null) throw new TypeError(what); return v; };
+    class Buffer extends Uint8Array {
+      static from(v, e) {
+        if (typeof v !== 'string') return new Buffer(v);
+        const hex = known(enc(v, String(e || 'utf8')), 'Unknown encoding: ' + e);
+        const b = new Buffer(hex.length / 2);
+        for (let i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+        return b;
+      }
+      static alloc(n) { return new Buffer(n >>> 0); }
+      static isBuffer(v) { return v instanceof Buffer; }
+      static byteLength(v, e) { return Buffer.from(v, e).length; }
+      static concat(list) { let n = 0; for (const b of list) n += b.length; const all = new Buffer(n); let at = 0; for (const b of list) { all.set(b, at); at += b.length; } return all; }
+      toString(e) { return known(dec(toHex(this), String(e || 'utf8')), 'Unknown encoding: ' + e); }
+      equals(other) { return toHex(this) === toHex(other); }
+    }
+    const hexOf = (v, e) => (typeof v === 'string' ? known(enc(v, String(e || 'utf8')), 'Unknown encoding: ' + e) : toHex(Buffer.from(v)));
+    const digester = (run) => {
+      known(run(''), 'Digest method not supported');
+      let hex = '';
+      const h = { update(v, e) { hex += hexOf(v, e); return h; }, digest(e) { const d = Buffer.from(run(hex), 'hex'); return e ? d.toString(e) : d; } };
+      return h;
+    };
+    const crypto = {
+      createHash: (alg) => digester((hex) => hash(String(alg), hex)),
+      createHmac: (alg, key) => { const k = hexOf(key); return digester((hex) => hmac(String(alg), k, hex)); },
+    };
+    const require = (name) => {
+      if (name === 'crypto') return crypto;
+      if (name === 'buffer') return { Buffer };
+      throw new Error('the program may not require ' + name);
+    };
+    return { Buffer, crypto, require };
+  })`, context)(
+    quietly((s, e) => Buffer.from(s, e).toString('hex')),
+    quietly((hex, e) => Buffer.from(hex, 'hex').toString(e)),
+    quietly((alg, hex) => nodeCrypto.createHash(alg).update(Buffer.from(hex, 'hex')).digest('hex')),
+    quietly((alg, key, hex) => nodeCrypto.createHmac(alg, Buffer.from(key, 'hex')).update(Buffer.from(hex, 'hex')).digest('hex')),
+  );
+};
+"#;
+
 /// The JavaScript that boots a bundle and reports the request the page's code makes. It is the sandbox: the page sees
 /// a window, a location, storage, timers, a fetch that records instead of sending, and an XHR that does the same.
 const HARNESS: &str = r#"
@@ -74,8 +129,9 @@ for (const path of domPaths) {
   }
 }
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
-// it starts the clock, so a slow start is not read as a page that said nothing.
-try { fs.writeFileSync('ready', '1'); } catch (e) {}
+// it starts the clock, so a slow start is not read as a page that said nothing. The mark is an empty first line of the
+// answer itself: the child is given no file it may write.
+try { process.stdout.write('\n'); } catch (e) {}
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 // The page's own code, as the route carries it, by absolute address: a chunk the page loads again that is already
 // here runs from the route instead of being fetched again. A browser reads its cache between calls; so does a call.
@@ -378,7 +434,7 @@ class UbWorker {
     const ctx = Object.create(null);
     Object.assign(ctx, {
       self: null, console: g.console, setTimeout, clearTimeout, setInterval: g.setInterval, clearInterval,
-      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, crypto: g.crypto,
+      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto: g.crypto,
       performance: g.performance, navigator: g.navigator, location: g.location, fetch: doFetch,
       XMLHttpRequest: g.XMLHttpRequest, WebAssembly, OffscreenCanvas: g.OffscreenCanvas, Intl,
       postMessage: (m) => this._toMain(m), onmessage: null,
@@ -658,16 +714,16 @@ let g = {
     const say = (tag) => (m) => { try { if (process.env.UNBROWSE_SIGN_DEBUG) process.stderr.write('[page ' + tag + '] ' + String(m) + '\n'); } catch (e) {} };
     return { log: noop, info: noop, debug: noop, warn: say('warn'), error: say('error') };
   })(),
-  require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
-  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
+  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
   // The platform a bundle may reach for: a wasm module it compiles, an offscreen canvas it draws. Both are the real
   // runtime's (the engine's), not a stub: a producer that lives in wasm runs.
   WebAssembly,
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
-  // The browser's WebCrypto, plus the runtime's hashes: a program written for the standalone sandbox may call
-  // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
-  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle, createHash: require('crypto').createHash, createHmac: require('crypto').createHmac },
+  // The browser's WebCrypto. The runtime's hashes (createHash/createHmac) and its Buffer, which a program written for
+  // the standalone sandbox may call and the page's own code never does, join it once the context is made, as that
+  // context's own (`installShims`).
+  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
     // The implementation a page's code asks the document for (`new DOMImplementation().createHTMLDocument`): a
@@ -782,7 +838,7 @@ if (HD) {
     for (const k of ['IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'PerformanceObserver']) {
       if (g[k]) { try { w[k] = g[k]; } catch (e) {} }
     }
-    w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
+    w.crypto = g.crypto; w.console = g.console;
     // happy-dom is the DOM here, never a second loader. Its own script loader starts a fetch for every script the
     // page's code inserts and fires `error` on it, which a webpack chunk reads as a failed load before this harness's
     // own load can land ("Loading chunk failed"). So a script the page's code creates is a harness node: the page sets
@@ -1119,6 +1175,7 @@ const bootOrder = () => {
   return list;
 };
 vm.createContext(g);
+try { const own = installShims(g); g.Buffer = own.Buffer; g.crypto.createHash = own.crypto.createHash; g.crypto.createHmac = own.crypto.createHmac; } catch (e) { errors += 1; if (errs.length < 8) errs.push('shims: ' + String((e && e.message) || e)); }
 // What a page's script asks of a prototype it cannot see the property on: `Object.getOwnPropertyDescriptor(Proto, 'x')`
 // answering undefined. A DOM library may hold the accessor one prototype up (happy-dom keeps `currentScript` on
 // `Document.prototype` while the document's own prototype is `HTMLDocument.prototype`), and a vendor that wraps a
@@ -1349,7 +1406,6 @@ fn is_node(program: &str) -> bool {
 /// process or worker but what a flag grants), and whether that model also closes the network until `--allow-net`
 /// opens it. Asked of the runtime itself, once: which release has which flag is its business, and a runtime that takes
 /// the flag and doesn't enforce it is not one that has it.
-#[cfg_attr(not(test), allow(dead_code))]
 fn permits(runtime: &str) -> (bool, bool) {
     static ASKED: std::sync::Mutex<Vec<(String, (bool, bool))>> = std::sync::Mutex::new(Vec::new());
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1358,7 +1414,7 @@ fn permits(runtime: &str) -> (bool, bool) {
     }
     let denies = |flags: &[&str]| {
         is_node(runtime)
-            && Command::new(runtime)
+            && bare(runtime)
                 .args(flags)
                 .args(["-e", "process.exit(process.permission && !process.permission.has('child') ? 0 : 1)"])
                 .stdin(Stdio::null())
@@ -1368,25 +1424,80 @@ fn permits(runtime: &str) -> (bool, bool) {
                 .is_ok_and(|s| s.success())
     };
     let known = if denies(&["--permission", "--allow-net"]) { (true, true) } else { (denies(&["--permission"]), false) };
+    if !known.0 {
+        eprintln!("   [sign] {runtime} has no permission model (Node 22.13 and later do): a script that leaves its context is not held by one");
+    }
     asked.push((runtime.to_string(), known));
     known
 }
 
-/// A sandbox child's command.
-fn contained(runtime: &str, _dir: &std::path::Path, _net: bool) -> Command {
-    Command::new(runtime)
+/// The runtime with none of the node's environment (its keys and tokens, the owner's home, the runtime's own options):
+/// only where programs are found, and what the harness itself reads.
+fn bare(runtime: &str) -> Command {
+    let mut cmd = Command::new(runtime);
+    cmd.env_clear();
+    for kept in ["PATH", "SystemRoot", "UNBROWSE_DOM_MODULE", "UNBROWSE_SIGN_DEBUG"] {
+        if let Some(v) = std::env::var_os(kept) {
+            cmd.env(kept, v);
+        }
+    }
+    cmd
 }
 
-/// A folder for one run's files.
+/// A sandbox child's command: the runtime, started with nothing of the node's (`bare`) and, where it can be denied
+/// (`permits`), able to read `reads` and nothing else, to write nothing, to start no process or worker, and to open
+/// the network only when the page has a line to the node (`net`). Neither the context a script runs in nor these
+/// flags is an isolate, by the runtime's own account of both: they are what stands behind a script that got out, and
+/// why the node runs no site's page on its own (`door_pass_enabled`).
+fn contained(runtime: &str, reads: &[std::path::PathBuf], net: bool) -> Command {
+    let mut cmd = bare(runtime);
+    let (denies, closes_net) = permits(runtime);
+    if denies {
+        cmd.arg("--permission");
+        for dir in reads {
+            cmd.arg(format!("--allow-fs-read={}", dir.display()));
+        }
+        if net && closes_net {
+            cmd.arg("--allow-net");
+        }
+    }
+    cmd
+}
+
+/// What a child that loads the DOM module at `dom` must be able to read: the `node_modules` it sits in, where its own
+/// dependencies are (or the module alone, when it sits in none), by the path given and by the one it resolves to.
+fn dom_reads(dom: &str) -> Vec<std::path::PathBuf> {
+    let given = std::path::PathBuf::from(dom);
+    let mut reads: Vec<std::path::PathBuf> = Vec::new();
+    for at in [given.canonicalize().ok(), Some(given)].into_iter().flatten() {
+        let root = at.parent().filter(|p| p.file_name().is_some_and(|n| n == "node_modules")).map(|p| p.to_path_buf()).unwrap_or(at);
+        if !reads.contains(&root) {
+            reads.push(root);
+        }
+    }
+    reads
+}
+
+/// A name nobody can guess: 128 bits of the system's randomness.
+fn random_name() -> std::io::Result<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A folder for one run's files, which hold the session's cookies and the token of its line to the node: the owner's
+/// alone (0700), under a name nobody can guess, so no one else on the machine can read it or be there first. By the
+/// path the system resolves it to, which is how the runtime's permission flags name a folder.
 fn scratch_dir(kind: &str) -> std::io::Result<std::path::PathBuf> {
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-{kind}-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    let dir = std::env::temp_dir().join(format!("unbrowse-{kind}-{}", random_name()?));
+    unbrowse_files::private::dir_at(&dir)?;
+    // Windows resolves to a `\\?\` path, which its runtimes don't all take as a script's; its temporary folder is no link.
+    if cfg!(windows) { Ok(dir) } else { dir.canonicalize() }
 }
 
-/// Whether a door's own page may be run by the node on its own.
+/// Whether a door's own page may be run by the node on its own: a site's code, run on this machine with nobody
+/// asking. Off unless the owner turns it on (`UNBROWSE_DOOR_PASS=1`), until that code runs in an isolate: what it runs
+/// in today is a `vm` context under the runtime's permission flags (`contained`), and neither is one.
 pub(crate) fn door_pass_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = DOOR_PASS_IN_TEST.with(|t| t.get()) {
@@ -1395,8 +1506,9 @@ pub(crate) fn door_pass_enabled() -> bool {
     door_pass_on(std::env::var("UNBROWSE_DOOR_PASS").ok().as_deref())
 }
 
-pub(crate) fn door_pass_on(_flag: Option<&str>) -> bool {
-    true
+/// The setting's rule: on at `1`, off at anything else and when unset.
+pub(crate) fn door_pass_on(flag: Option<&str>) -> bool {
+    flag.map(str::trim) == Some("1")
 }
 
 #[cfg(test)]
@@ -1466,7 +1578,6 @@ const ctx = spec.ctx || {};
 const F = spec.fingerprint || {};
 const storage = spec.storage || {};
 const crypto = require('crypto');
-const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
 // The primitives a page's own module calls (`n.md5(x)`, `base64(x)`): a program can name them directly, with no
 // bundler and no module graph. They are the runtime's, not a site's.
 const md5 = (v) => crypto.createHash('md5').update(String(v)).digest('hex');
@@ -1504,13 +1615,7 @@ const storeOf = (seed, kind) => ({ getItem: (k) => { read(kind + ' ' + String(k)
 const out = { ok: false, value: null, error: '', reads, unanswered };
 let g = {
   ctx,
-  crypto: safeCrypto,
-  require: (name) => {
-    if (name === 'crypto') return safeCrypto;
-    if (name === 'buffer') return { Buffer };
-    throw new Error('the program may not require ' + name);
-  },
-  Buffer, TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
+  TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
   md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex,
   console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
   module: { exports: {} },
@@ -1562,6 +1667,8 @@ g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'st
 g.window = g;
 try {
   vm.createContext(g);
+  // The program's Buffer, crypto and require: its own context's (`installShims`), never the runtime's objects.
+  Object.assign(g, installShims(g));
   vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
   const expr = "(typeof sign === 'function') ? sign(ctx) : (module.exports && typeof module.exports === 'function' ? module.exports(ctx) : undefined)";
   const v = vm.runInContext(expr, g, { timeout: 2000 });
@@ -1615,10 +1722,11 @@ fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_js
         std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
         let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage });
         std::fs::write(dir.join("spec.json"), spec.to_string()).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("harness.js"), [SHIMS, PROGRAM_HARNESS].concat()).map_err(|e| e.to_string())?;
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-        let mut cmd = contained(&runtime, &dir, false);
+        // No page and no line to the node: the program's child reads its own folder and nothing else.
+        let mut cmd = contained(&runtime, std::slice::from_ref(&dir), false);
         if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
@@ -1742,7 +1850,10 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         // The line the page's own fetches come back through: loopback only, one run, one token.
         let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
         let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let token = port.map(|_| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let token = match port {
+            Some(_) => Some(random_name().ok()?),
+            None => None,
+        };
         let spec = serde_json::json!({
             "pageUrl": page_url,
             "cookies": cookies,
@@ -1760,17 +1871,21 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             "scriptMs": script_ms().min(settle_ms),
         });
         let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
-        std::fs::write(dir.join("harness.js"), HARNESS).ok()?;
+        std::fs::write(dir.join("harness.js"), [SHIMS, HARNESS].concat()).ok()?;
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
         std::fs::write(dir.join("scripts.json"), serde_json::Value::Array(scripts).to_string()).ok()?;
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).ok()?;
-        let mut cmd = contained(program, &dir, port.is_some());
+        // The DOM module the child loads, if any: the one resolved here, else the one the environment names.
+        let dom = dom_module().or_else(|| std::env::var("UNBROWSE_DOM_MODULE").ok()).filter(|d| d != "shim");
+        let mut reads = vec![dir.clone()];
+        reads.extend(dom.as_deref().map(dom_reads).unwrap_or_default());
+        let mut cmd = contained(program, &reads, port.is_some());
         // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
         if is_node(program) {
             cmd.arg("--experimental-vm-modules");
         }
-        if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
+        if let Some(dom) = &dom { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
@@ -1786,7 +1901,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         let boot_started = std::time::Instant::now();
         // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
         let spawned = std::time::Instant::now();
-        while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
+        while std::fs::metadata(&out_path).map_or(true, |m| m.len() == 0) && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let ready_ms = spawned.elapsed().as_millis();
@@ -2941,6 +3056,14 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A DOM module's own dependencies sit beside it: the child that loads it may read the `node_modules` it is in, or
+    /// the module alone when it is in none.
+    #[test]
+    fn a_dom_modules_folder_is_what_its_child_may_read() {
+        assert_eq!(dom_reads("/nowhere/dom/node_modules/a-dom"), vec![std::path::PathBuf::from("/nowhere/dom/node_modules")]);
+        assert_eq!(dom_reads("/nowhere/a-dom.js"), vec![std::path::PathBuf::from("/nowhere/a-dom.js")]);
     }
 
     /// A node runs no door's page on its own until its owner says so, with `UNBROWSE_DOOR_PASS=1` and nothing else.

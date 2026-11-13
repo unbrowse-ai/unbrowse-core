@@ -22,6 +22,8 @@ unbrowse-files = { path = "../files" }
 # The route body the rebuild learns to and calls from, and its filler (docs/REBUILD.md).
 unbrowse-route = { path = "../route" }
 sha2 = "0.10"
+# The name of a sandbox run's folder and the token of its line to the node (sandbox.rs).
+getrandom = "0.3"
 # The hashes a producer's recipe may name: a signature is one of them over a joined tuple.
 md-5 = "0.10"
 sha1 = "0.10"

@@ -49,9 +49,21 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     answer.into_response()
 }
 
-/// The picture a reply names.
-fn shot_bytes(_tool: &str, v: &Value, _home: &std::path::Path) -> Option<Vec<u8>> {
-    v.get("image").and_then(|i| i.as_str()).and_then(|p| std::fs::read(p).ok())
+/// The picture a challenge's reply names (`image`), read and then removed: it shows a signed-in page and has no use
+/// after this. Only `unbrowse_challenge` writes one, under the node's own `shots`; any other reply is what a site
+/// said, and an `image` in it naming a file of the owner's would otherwise be read and handed to the agent.
+fn shot_bytes(tool: &str, v: &Value, home: &std::path::Path) -> Option<Vec<u8>> {
+    if tool != "unbrowse_challenge" {
+        return None;
+    }
+    // Both as the system resolves them: a `..` or a link out of the folder is not under it.
+    let path = std::fs::canonicalize(v.get("image")?.as_str()?).ok()?;
+    if !path.starts_with(std::fs::canonicalize(home.join("shots")).ok()?) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(bytes)
 }
 
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
@@ -63,7 +75,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
     let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
-    // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
+    // wrote: `shot_bytes`): the agent's own model sees the page as a picture, beside the JSON that names it.
     let shot = |tool: &str, v: Value| {
         let Some(bytes) = shot_bytes(tool, &v, &crate::store::home()) else { return text(v, false) };
         let mime = v.get("mime").and_then(|m| m.as_str()).unwrap_or("image/png").to_string();
