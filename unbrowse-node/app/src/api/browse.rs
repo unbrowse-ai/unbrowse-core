@@ -226,6 +226,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 for host in hosts {
                     learn::refresh_jar(&host, &on);
                 }
+                // And what the node itself said of the site's routes before the step is said of a site that has
+                // since been acted on: those routes get another try (`store::forget_node_verdicts`).
+                store::forget_node_verdicts(&site);
             }
             n.events.emit("activity", ());
         });

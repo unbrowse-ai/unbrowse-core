@@ -326,6 +326,16 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The fields a call of this route hands back by default, chosen once, from the first answer big enough to trim.
     let mut learned_fields = None;
     let mut more = None;
+    // The frame of an answer with none of the records this route returns is not the answer: a page served without
+    // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
+    // its list, empty, and passes (`fields::frame_without_records`).
+    let answer = match answer {
+        Ok(v) if !route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&v, &route.fields) => {
+            let told = "the site answered with the frame of its answer and none of the records this route returns: its list is not there at all".to_string();
+            Err((told.clone(), told))
+        }
+        other => other,
+    };
     let (ok, data, error, whole) = match answer {
         Ok(v) => {
             let v = scrub.json(v);
@@ -647,8 +657,11 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
                     out.push(item);
                     continue;
                 }
-                // The first item alone is over: it is cut down to fit, so the list still shows one.
-                if out.is_empty() {
+                // The first item alone is over: it is cut down to fit, so the list still shows one. So is a later
+                // one where most of the budget is still unspent: the items before it were small and it is the
+                // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
+                // none of the answer. A list of like records has spent its share by the time one does not fit.
+                if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
                     out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), cuts));
                 }
                 break;
@@ -1028,6 +1041,14 @@ mod tests {
         let whole: serde_json::Value = serde_json::from_slice(&std::fs::read(t.whole.as_ref().expect("the whole answer is kept")).unwrap()).unwrap();
         assert_eq!(whole["items"].as_array().unwrap().len(), 3000);
         assert!(t.note.contains("3000") || t.note.contains("KB"), "{}", t.note);
+        // The walk that exposed it: a stays search whose page files its data under the request's key, a pair: the
+        // key, then 340 KB of results. The key fit and the data did not, so the list ended at the key and the reply
+        // was 2 KB of a 64 KB budget with none of the answer in it. The bulk is cut down to what is left instead.
+        let filed = serde_json::json!({ "client": [["StaysSearch:key", { "data": { "results": (0..3000).map(|i| serde_json::json!({ "title": format!("Home number {i}"), "note": "x".repeat(100) })).collect::<Vec<_>>() } }]] });
+        let (kept, cut) = fit_reply(filed, REPLY_BUDGET);
+        assert!(cut.is_some());
+        let results = kept["client"][0][1]["data"]["results"].as_array().expect("the data is still there, cut");
+        assert!(results.len() > 100 && results.len() < 3000, "{}", results.len());
         // A long text is cut to its start, and said.
         let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
         let (_, _, cuts, _) = cut.expect("cut");

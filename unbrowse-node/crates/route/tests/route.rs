@@ -251,6 +251,19 @@ fn an_optional_slot_left_unset_takes_its_key_with_it() {
     assert_eq!(built(&form, &mut Hand::default().slot("q", "desk lamp")).body.as_deref(), Some("q=desk+lamp&lang=en"));
 }
 
+/// A form's field sends what its hole gives. The form's own text is what the walk sent, and stands only where the
+/// hole gives nothing: left to stand over the hole, it would send the walk's value to every caller.
+#[test]
+fn a_forms_field_sends_what_its_hole_gives_and_the_walks_text_only_where_it_gives_nothing() {
+    let optional = |name: &str| Expr::Slot { name: name.into(), or: None, optional: true };
+    let form = Step {
+        body: Some(Form::Fields { fields: vec![("q".into(), None), ("count".into(), Some("10".into())), ("first".into(), Some("0".into()))] }),
+        ..step("POST", "https://funds.example/rest/search", vec![hole(Place::Form("q".into()), slot("q")), hole(Place::Form("count".into()), optional("count"))])
+    };
+    assert_eq!(built(&form, &mut Hand::default().slot("q", "index funds").slot("count", "25")).body.as_deref(), Some("q=index+funds&count=25&first=0"));
+    assert_eq!(built(&form, &mut Hand::default().slot("q", "index funds")).body.as_deref(), Some("q=index+funds&count=10&first=0"), "left unset, the walk's value");
+}
+
 /// A slot the caller left empty sends what the walk sent there, so a call with nothing written is the walk's call.
 #[test]
 fn a_slot_left_empty_sends_what_the_walk_sent() {

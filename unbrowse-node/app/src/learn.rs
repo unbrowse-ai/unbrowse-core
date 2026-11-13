@@ -728,6 +728,24 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
                 eprintln!("   [path] {} of the path the page's own form submits to: its address, not the caller's", written.join(", "));
                 note_address(url, &written);
             }
+            // And a piece most of the page's own links carry in the same place is where the site lives
+            // (`controls::link_address_pieces`): a language, a region, a section.
+            let lives: Vec<String> = trace
+                .exchanges
+                .iter()
+                .filter(|e| e.is_main_document() && (200..300).contains(&e.status) && e.url.path() == page.path())
+                .filter_map(|e| e.response_body.as_deref())
+                .flat_map(|html| unbrowse_learn::controls::link_address_pieces(html, &page))
+                .map(|(_, piece)| piece)
+                .collect();
+            // Never the only thing the page was asked: a profile's own name leads most of its links too
+            // (`/someone/` and `/someone/projects`), and there the name is what the caller came for. Something else
+            // asked, in the path or the query, has to remain.
+            let asked_besides = found.iter().any(|(_, value)| !lives.contains(&value.to_lowercase())) || page.query_pairs().any(|(_, v)| a_word(&v));
+            if asked_besides && found.iter().any(|(_, value)| lives.contains(&value.to_lowercase())) {
+                eprintln!("   [path] {} of the path the page's own links all carry: where the site lives, not the caller's", lives.join(", "));
+                note_address(url, &lives);
+            }
         }
     }
     // A piece the site itself has said is its address (`note_address`) is no value, whatever one walk suggests.
@@ -1250,13 +1268,34 @@ fn mint_trial_as_walked(
     }
     // An optional input the walk never set (a filter, the next page) is simply not sent: only a value the caller
     // must give, and the walk has none of, leaves no call to try.
-    if !signed || route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
+    if route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
         return route;
     }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
     let mut inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     if let Some((name, moved)) = moved_input(&route, &inputs) {
         inputs.insert(name, moved);
+    }
+    if !signed {
+        // Nothing of the page's rides on it, and a chain may still not run: an earlier step tied to the call by a
+        // header its answer filled on the walk, and fills no longer (an id a site hands a browser once). A read of
+        // several steps that does not answer as it stands is tried as its call alone, then as its least chain, as a
+        // page-signed one is. One that answers stands as built.
+        if route.write || route.graph.steps.len() < 2 || answers(&route.graph, &inputs) {
+            return route;
+        }
+        for (shorter, how) in [(the_call_alone(&route.graph), "alone"), (the_least_chain(&route.graph, walked), "with fewer steps")] {
+            let Some(shorter) = shorter else { continue };
+            if answers(&shorter, &inputs) && as_walked(&shorter) {
+                eprintln!("   [route] the chain did not answer as built; the call answers {how}: {} of its {} steps are kept", shorter.steps.len(), route.graph.steps.len());
+                route.steps = shorter.steps.len();
+                route.graph = shorter;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
+        return route;
     }
     // The trial is the call, not a page: no scripts, no answers, no markup, and no page-signed step.
     let strip = |g: &mut unbrowse_learn::Graph| {
@@ -1624,17 +1663,83 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// number of records the first answer listed, as an offset moves), it must answer with the same kind of list and
 /// records of its own. Only where the call sends exactly one such value: beside a second, the site's answer cannot
 /// say which is the count. Learn time only.
-pub(crate) fn read_on_by_trial(route: Route) -> Route {
+/// With a second word the page was walked for, where there is one: where the walk's own word lists too little to
+/// have a next page, the question is asked with that one (`asked_where_it_lists`).
+pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>) -> Route {
     // Whether it reads on is a question the route can do without, on a site that has said it has few asks left.
     if !spares(&route, PAGING_ASKS) {
         eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
         return route;
+    }
+    // The word is lent to the question only: what the site was heard to say back stays as it was found.
+    let heard = route.heard.said_back.clone();
+    if heard.is_none() {
+        route.heard.said_back = other_word.map(String::from);
+        let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+            client.call_with_ledger(i).0.ok()
+        };
+        let mut read = read_on_with(route, &mut answers);
+        read.heard.said_back = heard;
+        return read;
     }
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
         let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
         client.call_with_ledger(i).0.ok()
     };
     read_on_with(route, &mut answers)
+}
+
+/// The lengths of the lists an answer holds, longest first.
+fn list_lengths(answer: &serde_json::Value) -> Vec<u64> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<u64>) {
+        match v {
+            serde_json::Value::Array(items) => {
+                out.push(items.len() as u64);
+                items.iter().take(5).for_each(|i| walk(i, out));
+            }
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(answer, &mut out);
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.dedup();
+    out
+}
+
+/// Every list of three or more in an answer, by where it sits: the keys its records carry (the first few say it)
+/// and the records themselves, written out, to tell one page of them from the next.
+fn the_lists_of(answer: &serde_json::Value) -> std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, String)> {
+    fn find(v: &serde_json::Value, at: String, out: &mut std::collections::BTreeMap<String, (std::collections::BTreeSet<String>, String)>) {
+        match v {
+            serde_json::Value::Array(items) => {
+                if items.len() >= 3 && !out.contains_key(&at) {
+                    let keys = items.iter().take(5).filter_map(|i| i.as_object()).flat_map(|o| o.keys().cloned()).collect();
+                    out.insert(at.clone(), (keys, serde_json::Value::Array(items.clone()).to_string()));
+                }
+                items.iter().take(5).for_each(|i| find(i, format!("{at}/*"), out));
+            }
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| find(x, format!("{at}/{k}"), out)),
+            _ => {}
+        }
+    }
+    let mut out = Default::default();
+    find(answer, String::new(), &mut out);
+    out
+}
+
+/// Whether two answers list the same kind of thing in the same place, with other records in it: what a next page is.
+/// Some list of the first sits where one of the second does, their records share most of their keys, and the
+/// records are not the same ones. The rest of an answer may differ from page to page (a box of suggestions the
+/// first page fills and a later one leaves out) or stay put (its filters, a longer list than its records), and
+/// says nothing of whether the list read on.
+fn lists_the_same_kind(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let (a, b) = (the_lists_of(a), the_lists_of(b));
+    a.iter().any(|(at, (keys_a, records_a))| {
+        b.get(at).is_some_and(|(keys_b, records_b)| records_a != records_b && keys_a.intersection(keys_b).count() * 2 >= keys_a.len().max(keys_b.len()))
+    })
 }
 
 fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
@@ -1674,39 +1779,51 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
             _ => None,
         })
         .collect();
-    // Exactly one such value: beside another (a tab, a flag written as a number) the site's answer cannot say which
-    // is the count, since both list other records, and a wrong way on is worse than none.
-    if counted.len() != 1 {
-        return route;
+    // No such value sent: the answer may still say where it is (`"page": 1` beside its records, for a call that sent
+    // no page at all). That name is put to the site as the call's own.
+    // Each such value is tried as the count, by itself, and the site says which is: a call may send two (a counter
+    // an older page read beside the one it reads now) and answer to one. Only where exactly one reads on: beside a
+    // tab, both list other records, the answer cannot say which is the count, and a wrong way on is worse than none.
+    // With none, with more than a few, or where none tried reads on, what the answer says is asked instead.
+    if counted.is_empty() || counted.len() > 3 {
+        return read_on_as_the_answer_counts(route, step, answers);
     }
-    let inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
-    let Some(first) = answers(&route.graph, &inputs) else { return route };
+    let Some((inputs, first)) = asked_where_it_lists(&route, answers) else { return route };
     let listed = longest_list(&first);
-    if listed < 3 {
-        return route;
-    }
     let (kind, was) = (keys_of_an_answer(&first), said_lines(&first, &[]));
     let mut found: Vec<(Loc, String, u64)> = Vec::new();
     for (loc, value) in &counted {
-        let steps: Vec<u64> = if value == "1" { vec![1] } else { vec![1, listed as u64] };
+        // An offset moves by a page of records. The call often says how many it asked for (`numberOfResults=10`), and
+        // a list of that length in its answer is the page: that size is tried before the answer's longest list,
+        // which may be its filters.
+        let asked_for: Vec<u64> = route.graph.steps[step].fields.iter().filter_map(|f| match &f.class {
+            Class::Constant { value, .. } | Class::Unconfirmed { value } | Class::Input { default: Some(value), .. } => value.parse::<u64>().ok(),
+            _ => None,
+        }).collect();
+        let mut sizes: Vec<u64> = list_lengths(&first).into_iter().filter(|n| *n >= 3 && asked_for.contains(n)).collect();
+        sizes.push(listed as u64);
+        sizes.dedup();
+        let steps: Vec<u64> = if value == "1" { vec![1] } else { std::iter::once(1).chain(sizes).collect() };
         for by in steps {
             let mut tried = route.graph.clone();
             let next = (value.parse::<u64>().unwrap_or(0) + by).to_string();
             if let Some(f) = tried.steps[step].fields.iter_mut().find(|f| f.loc == *loc) {
                 f.class = Class::Unconfirmed { value: next };
             }
+            unbrowse_learn::paging::open_slot(&mut tried.steps[step], loc);
             let Some(second) = answers(&tried, &inputs) else { continue };
             let now = said_lines(&second, &[]);
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [route] read on by {loc:?} +{by}: {} of {} lines are new", now.difference(&was).count(), now.len());
+                let (a, b) = (keys_of_an_answer(&second).unwrap_or_default(), kind.clone().unwrap_or_default());
+                eprintln!("   [route] read on by {loc:?} +{by}: {} of {} lines are new; it lists {}; keys only in one answer: {:?}", now.difference(&was).count(), now.len(), longest_list(&second), a.symmetric_difference(&b).take(6).collect::<Vec<_>>());
             }
-            if longest_list(&second) >= 3 && keys_of_an_answer(&second) == kind && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len() {
+            if longest_list(&second) >= 3 && lists_the_same_kind(&first, &second) && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len() {
                 found.push((loc.clone(), value.clone(), by));
                 break;
             }
         }
     }
-    let [(loc, value, by)] = &found[..] else { return route };
+    let [(loc, value, by)] = &found[..] else { return read_on_as_the_answer_counts(route, step, answers) };
     let name = match loc {
         Loc::Query(k) | Loc::Form(k) => k.clone(),
         Loc::Json(pointer) => pointer.rsplit('/').next().unwrap_or("page").to_string(),
@@ -1718,9 +1835,119 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
     if let Some(f) = route.graph.steps[step].fields.iter_mut().find(|f| f.loc == *loc) {
         f.class = Class::Input { name: name.clone(), secret: false, default: Some(value.clone()), optional: true };
     }
+    unbrowse_learn::paging::open_slot(&mut route.graph.steps[step], loc);
     eprintln!("   [route] it reads on by {name}, {by} at a time: the site answered the next with records of its own");
     route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: Some(value.clone()), file: false, optional: true, options: Vec::new() });
     route.paging = Some(unbrowse_learn::paging::Paging::Count { input: name, step: *by });
+    route
+}
+
+/// The route asked for something it lists enough of to read on from: as its walk asked it, or, where the walk's own
+/// word finds too little to have a next page (one product), for the second word the site was shown to answer
+/// (`heard.said_back`). The inputs asked with and the answer; None when neither lists three things.
+fn asked_where_it_lists(route: &Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Option<(HashMap<String, String>, serde_json::Value)> {
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let first = answers(&route.graph, &walked)?;
+    if longest_list(&first) >= 3 {
+        return Some((walked, first));
+    }
+    let word = route.heard.said_back.clone()?;
+    let input = route.inputs.iter().find(|i| !i.optional && !i.secret && i.default.as_deref().is_some_and(a_word))?;
+    let mut other = walked;
+    other.insert(input.name.clone(), word);
+    let again = answers(&route.graph, &other)?;
+    (longest_list(&again) >= 3).then_some((other, again))
+}
+
+/// How a route reads on where its call sends no counting value at all: its answer names one. An answer that says
+/// `"page": 1` beside a list of records is counting pages, and a call that never sent `page` got the first. The call
+/// is asked with that name set to 2 in its address, and the site decides: the same kind of list, records of its own,
+/// and the answer saying 2 where it said 1. Only a read sent by GET, and only where the answer names exactly one
+/// such value. Learn time only.
+fn read_on_as_the_answer_counts(mut route: Route, step: usize, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
+    use unbrowse_learn::graph::{Class, Field};
+    use unbrowse_learn::Loc;
+    if !route.graph.steps[step].method.eq_ignore_ascii_case("GET") || route.graph.steps[step].body.is_some() {
+        return route;
+    }
+    let Some((inputs, first)) = asked_where_it_lists(&route, answers) else { return route };
+    // A number 1 the answer says of itself, at its top or one member down, never inside a record.
+    fn ones(v: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>, at: String) {
+        let Some(o) = v.as_object() else { return };
+        for (k, x) in o {
+            let here = format!("{at}/{k}");
+            match x {
+                serde_json::Value::Number(n) if n.as_u64() == Some(1) => out.push((k.clone(), here)),
+                serde_json::Value::Object(_) if depth < 1 => ones(x, depth + 1, out, here),
+                _ => {}
+            }
+        }
+    }
+    let mut named = Vec::new();
+    ones(&first, 0, &mut named, String::new());
+    if named.is_empty() {
+        return read_on_by_what_the_answer_hands_over(route, step, &first, &inputs, answers);
+    }
+    let [(name, pointer)] = &named[..] else { return route };
+    let sends = |loc: &Loc| route.graph.steps[step].fields.iter().any(|f| f.loc == *loc);
+    if route.inputs.iter().any(|i| &i.name == name) || sends(&Loc::Query(name.clone())) {
+        return route;
+    }
+    let mut tried = route.graph.clone();
+    tried.steps[step].fields.push(Field { loc: Loc::Query(name.clone()), class: Class::Unconfirmed { value: "2".into() } });
+    let Some(second) = answers(&tried, &inputs) else { return route };
+    let (was, now) = (said_lines(&first, &[]), said_lines(&second, &[]));
+    let says_two = second.pointer(pointer).and_then(|v| v.as_u64()) == Some(2);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [route] the answer counts by {name}: asked for 2, {} of {} lines are new, and it says {:?}", now.difference(&was).count(), now.len(), second.pointer(pointer));
+    }
+    if !(says_two && longest_list(&second) >= 3 && lists_the_same_kind(&first, &second) && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len()) {
+        return route;
+    }
+    unbrowse_learn::paging::place_optional(&mut route.graph.steps[step], &Loc::Query(name.clone()), name, Some("2"));
+    eprintln!("   [route] it reads on by {name}, which its answer counts and its call never sent: the site answered 2 with records of its own");
+    route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: None, file: false, optional: true, options: Vec::new() });
+    route.paging = Some(unbrowse_learn::paging::Paging::Count { input: name.clone(), step: 1 });
+    route
+}
+
+/// How a route reads on where its answer counts nothing and hands something over instead: one opaque value at its
+/// top (`"page_handle": "ZnJvbT0xMC…"`), under a name the call never sent. The call is asked with that name set to
+/// that value, and the site decides: the same kind of list, records of its own, and another value handed over or
+/// none. Only where the answer holds exactly one such value. Learn time only.
+fn read_on_by_what_the_answer_hands_over(
+    mut route: Route,
+    step: usize,
+    first: &serde_json::Value,
+    inputs: &HashMap<String, String>,
+    answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>,
+) -> Route {
+    use unbrowse_learn::graph::{Class, Field};
+    use unbrowse_learn::Loc;
+    // Opaque: long, one run with no space in it, and no address or sentence.
+    let opaque = |v: &str| v.chars().count() >= 16 && !v.contains(char::is_whitespace) && !v.contains("://") && !v.starts_with('/');
+    let Some(top) = first.as_object() else { return route };
+    let handed: Vec<(&String, &str)> = top.iter().filter_map(|(k, v)| v.as_str().filter(|v| opaque(v)).map(|v| (k, v))).collect();
+    let [(name, value)] = &handed[..] else { return route };
+    let (name, value) = ((*name).clone(), value.to_string());
+    if route.inputs.iter().any(|i| i.name == name) || route.graph.steps[step].fields.iter().any(|f| f.loc == Loc::Query(name.clone())) {
+        return route;
+    }
+    let mut tried = route.graph.clone();
+    tried.steps[step].fields.push(Field { loc: Loc::Query(name.clone()), class: Class::Unconfirmed { value: value.clone() } });
+    let Some(second) = answers(&tried, inputs) else { return route };
+    let (was, now) = (said_lines(first, &[]), said_lines(&second, &[]));
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [route] the answer hands over {name}: sent back, {} of {} lines are new", now.difference(&was).count(), now.len());
+    }
+    let moved_on = second.get(&name).and_then(|v| v.as_str()) != Some(value.as_str());
+    if !(moved_on && longest_list(&second) >= 3 && lists_the_same_kind(first, &second) && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len()) {
+        return route;
+    }
+    unbrowse_learn::paging::place_optional(&mut route.graph.steps[step], &Loc::Query(name.clone()), &name, Some(&value));
+    eprintln!("   [route] it reads on by {name}, which each answer hands over: sent back, the site answered with records of its own");
+    route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: None, file: false, optional: true, options: Vec::new() });
+    route.paging = Some(unbrowse_learn::paging::Paging::Token { input: name.clone(), from: format!("/{name}") });
     route
 }
 
@@ -2367,6 +2594,25 @@ fn keys_of_an_answer(top: &serde_json::Value) -> Option<std::collections::BTreeS
     }).collect())
 }
 
+/// Whether two answers' keys (`keys_of_an_answer`) are one kind of answer: the same members at the top, and under each
+/// the same keys, where both have any. A member one answer leaves empty (a box that had nothing to show on a later
+/// page) says nothing of the kind: only what both fill is held against the other.
+fn of_one_kind(a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>) -> bool {
+    let grouped = |keys: &std::collections::BTreeSet<String>| -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+        for key in keys {
+            match key.split_once('/') {
+                Some((top, under)) => out.entry(top.to_string()).or_default().insert(under.to_string()),
+                None => out.entry(key.clone()).or_default().insert(String::new()),
+            };
+        }
+        out
+    };
+    let (a, b) = (grouped(a), grouped(b));
+    let bare = |under: &std::collections::BTreeSet<String>| under.len() == 1 && under.contains("");
+    a.len() == b.len() && a.iter().all(|(top, under)| b.get(top).is_some_and(|other| bare(under) || bare(other) || under == other))
+}
+
 /// A key as the kind of thing it names: a made-up id inside it (a run of twelve or more letters and digits holding
 /// both, or of eight or more digits) is this answer's own, so `fetch__14a01385f61fa2315d41bfa117db11a8` and the
 /// next page's `fetch__38276b755a394d6a3747294ddf878ae8` are one key. A word, however long, has no digit in it.
@@ -2398,7 +2644,7 @@ fn kind_of_key(key: &str) -> String {
 fn answers_alike(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange) -> bool {
     let keys = |e: &unbrowse_learn::Exchange| e.own_json().as_ref().and_then(keys_of_an_answer);
     match (keys(a), keys(b)) {
-        (Some(x), Some(y)) => x == y,
+        (Some(x), Some(y)) => of_one_kind(&x, &y),
         _ => true,
     }
 }
@@ -2971,6 +3217,18 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
+    // A page that says it wants a person is the site's check, wherever the walk's browser was sent to meet it: never
+    // the page that was asked for, and never a route. Only a short page: a long one that mentions the word among its
+    // results is a page about it. The same reading a call's answer is held to (`challenge::wants_a_person`).
+    if e.is_main_document() {
+        let asks = e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b)).is_some_and(|b| {
+            let read = unbrowse_learn::page::read(b, &e.url);
+            read["text"].as_str().is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t))
+        });
+        if asks {
+            return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
+        }
+    }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
     // it anywhere, for all it links to, is a shell whose script draws the answer: it answers every value the same.
@@ -3844,7 +4102,7 @@ fn next_page_linked(page: &Exchange) -> Option<String> {
         // The same page: its path, or its path under a prefix the site puts before it (a language: `/-/en/s` for `/s`).
         // Or another address of the site's that carries everything this page was asked: a site may answer a search
         // at its front page and read on from its search page. Whether the value reads on at this page's own
-        // address is the site's to say, when the route is asked for its next page (`read_on_by_trial`).
+        // address is the site's to say, when the route is asked for its next page (`read_on_by_trial_for`).
         let same_page = link.path() == page.url.path() || (page.url.path().len() > 1 && link.path().ends_with(page.url.path()));
         let sent: Vec<(String, String)> = link.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         let carries_the_ask = !asked.is_empty() && asked.iter().all(|pair| sent.contains(pair));
@@ -4125,6 +4383,18 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     if let Some(w) = walks.0.locked().get(&view.walk) {
         w.trace.exchanges.iter().for_each(unbrowse_learn::budget::note);
     }
+    // The walk's browser ended on a page that asks for a person: that is what stood between the walk and an answer,
+    // and the caller is told so, not that the page needs typing.
+    let checked = walks.0.locked().get(&view.walk).is_some_and(|w| {
+        w.trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.main_frame != Some(false) && e.response_body.is_some()).is_some_and(|e| {
+            fails_goal(e, goal, url, &[], "", &w.trace).is_some_and(|why| why.starts_with("the page asks for a person"))
+        })
+    });
+    if checked {
+        let why = "the site sent the page to its check for a person, so the walk read no answer: someone on the page may pass it".to_string();
+        eprintln!("   [learn] {why}");
+        return Err(Unlearned::Hands(why));
+    }
     // The site refused the page's own ask on this walk: nothing else the page fetched is that answer.
     let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site));
     if let Some(why) = refused {
@@ -4280,7 +4550,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     let _ = store::save_route(&route);
                 }
                 let had = (route.paging.clone(), route.inputs.len());
-                route = read_on_by_trial(the_calls_address(route));
+                route = read_on_by_trial_for(the_calls_address(route), second.as_ref().map(|s| s.word.as_str()));
                 if (route.paging.clone(), route.inputs.len()) != had {
                     let _ = store::save_route(&route);
                 }
@@ -4298,7 +4568,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 }
                 Hears::Yes => {
                     let walked = walked_text(walks, &view.walk, &view.site);
-                    route = read_on_by_trial(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked));
+                    route = read_on_by_trial_for(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked), second.as_ref().map(|s| s.word.as_str()));
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
@@ -5797,6 +6067,30 @@ mod tests {
         assert_eq!(keys_of_an_answer(&first), keys_of_an_answer(&next));
         let other = serde_json::json!({ "caching": { "title_fetch__38276b755a394d6a3747294ddf878ae8": { "ttl": 1 } }, "ticker": { "items": [] } });
         assert_ne!(keys_of_an_answer(&first), keys_of_an_answer(&other), "another operation is still another kind");
+        // The walk that exposed it: a fund search whose first page fills a question-and-answer box and whose next
+        // page leaves it empty. The box left empty says nothing: the two are one kind, and the search reads on.
+        let boxed = serde_json::json!({ "results": [1, 2], "questionAnswer": { "answerFound": true, "question": "q" }, "totalCount": 9 });
+        let unboxed = serde_json::json!({ "results": [3, 4], "questionAnswer": {}, "totalCount": 9 });
+        assert!(of_one_kind(&keys_of_an_answer(&boxed).unwrap(), &keys_of_an_answer(&unboxed).unwrap()));
+        assert!(!of_one_kind(&keys_of_an_answer(&first).unwrap(), &keys_of_an_answer(&other).unwrap()));
+        // A next page is told by its list: the same kind of record in the same place, whatever else the answer holds.
+        let page = |from: usize, extra: bool| {
+            let mut v = serde_json::json!({ "results": (from..from + 10).map(|i| serde_json::json!({ "title": format!("t{i}"), "uri": "u", "raw": {} })).collect::<Vec<_>>(), "totalCount": 90 });
+            if extra {
+                v["questionAnswer"] = serde_json::json!({ "answerFound": true });
+            }
+            v
+        };
+        assert!(lists_the_same_kind(&page(0, true), &page(10, false)));
+        // The walk that exposed it: a marketplace whose answer lists 65 filters beside 40 products. The filters are
+        // the longest list and never change; the products sit in their own place and are other records on page two.
+        let market = |from: usize| serde_json::json!({ "mods": { "filter": (0..65).map(|i| serde_json::json!({ "title": format!("brand {i}") })).collect::<Vec<_>>(), "listItems": (from..from + 40).map(|i| serde_json::json!({ "name": format!("item {i}"), "priceShow": "$1" })).collect::<Vec<_>>() } });
+        assert!(lists_the_same_kind(&market(0), &market(40)));
+        assert!(!lists_the_same_kind(&market(0), &market(0)), "the same records are no next page");
+        assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "suggestions": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })));
+        assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "results": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })), "another kind of record in the same place");
+        let refilled = serde_json::json!({ "results": [3, 4], "questionAnswer": { "error": "x" }, "totalCount": 9 });
+        assert!(!of_one_kind(&keys_of_an_answer(&boxed).unwrap(), &keys_of_an_answer(&refilled).unwrap()), "filled otherwise is another kind");
         assert_eq!(kind_of_key("hits_per_page"), "hits_per_page");
         assert_eq!(kind_of_key("internationalization"), "internationalization", "a long word is a word");
         assert_eq!(kind_of_key("item_1321463987"), "item_*");
@@ -5842,6 +6136,57 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
+    /// Two walks showed the page's own headers were the session's, so nothing of the page rode on the route and the
+    /// trial that tries a call alone was never run: the route kept the earlier call, whose answer hands the id over
+    /// once and not again, and every call failed. A chain that does not answer as built is tried shorter, whether or
+    /// not the page signs it.
+    #[test]
+    fn a_chain_that_does_not_answer_is_tried_shorter_though_no_page_signs_it() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://chat.example/api/experiments", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://chat.example/api/servers/search?query={query}", "needs_browser": false,
+                  "fields": [
+                    { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "query", "secret": false, "default": "gaming" },
+                    { "loc": { "in": "header", "key": "x-installation-id" }, "class": "derived", "origin": { "exchange": 0, "url": "https://chat.example/api/experiments", "at": { "from": "json", "pointer": "/installation" } } }
+                  ] }
+            ]
+        }))
+        .unwrap();
+        let route = || Route::from_graph("r".into(), "search servers".into(), "https://chat.example/servers?query=gaming".into(), graph.clone()).unwrap();
+        let none = Trace { exchanges: vec![], inputs: vec![] };
+        // The site answers the call by itself and no longer hands the id over: the chain fails, the call alone answers.
+        let mut site = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.len() == 1;
+        let out = mint_trial(route(), &none, &mut site);
+        assert_eq!(out.graph.steps.len(), 1);
+        assert!(out.graph.steps[0].fields.iter().all(|f| f.loc != unbrowse_learn::Loc::Header("x-installation-id".into())));
+        // A chain that answers as built is left as built, and asked once.
+        let mut asks = 0;
+        let mut answers_whole = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            asks += 1;
+            true
+        };
+        assert_eq!(mint_trial(route(), &none, &mut answers_whole).graph.steps.len(), 2);
+        assert_eq!(asks, 1);
+    }
+
+    /// The walk that exposed it: a search engine sent the walk's browser to its captcha page, nothing on that page
+    /// took the search word, and the page itself was kept as the route for the search. A page that asks for a person
+    /// is the site's check and is never picked; a results page that happens to say the word is not one.
+    #[test]
+    fn a_page_that_asks_for_a_person_is_never_the_answer() {
+        let asked = vec!["weather".to_string()];
+        let check = walked("GET", "https://www.find.example/captcha/?from=%2Fweb%3Fquery%3Dweather", "<html><head><title>Verify</title></head><body><p>Please enter the captcha to continue.</p><form><input name=code><a href='/help'>Help with this check</a></form></body></html>", true);
+        let trace = Trace { exchanges: vec![check.clone()], inputs: vec![] };
+        assert!(fails_goal(&check, "search the web", "https://www.find.example/web?query=weather", &asked, "", &trace).is_some_and(|why| why.contains("asks for a person")));
+        let results: String = (0..40).map(|i| format!("<li><a href='/r/{i}'>Weather report number {i} for the week ahead in the city</a></li>")).collect();
+        let page = walked("GET", "https://www.find.example/web?query=weather", &format!("<html><head><title>weather - Find</title></head><body><ul>{results}</ul></body></html>"), true);
+        let trace = Trace { exchanges: vec![page.clone()], inputs: vec![] };
+        assert!(!fails_goal(&page, "search the web", "https://www.find.example/web?query=weather", &asked, "", &trace).is_some_and(|why| why.contains("asks for a person")));
     }
 
     /// A call whose authorization an earlier step earned is not tried without that step: the site can only refuse
@@ -6078,6 +6423,55 @@ mod tests {
         assert!(paged.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.as_deref() == Some("1")));
         let mut offsets = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| items(sent(g, "offset"));
         assert_eq!(read_on_with(route("offset=0"), &mut offsets).paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+        // The walk that exposed it: a game site's search, 917 results, 24 to a page, its call sending no page at all
+        // and its answer saying `"page": 1`. The answer's own name for the count is put to the site as the call's.
+        let counted_in_the_answer = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            let page = sent(g, "page").max(1);
+            Some(serde_json::json!({ "result": { "page": page, "numFound": 917, "results": ((page - 1) * 10..page * 10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>() } }))
+        };
+        let mut site = counted_in_the_answer;
+        let by_answer = read_on_with(route("pageSize=24"), &mut site);
+        assert_eq!(by_answer.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
+        assert!(by_answer.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.is_none()));
+        // A site that ignores the name answers 1 again: nothing is offered.
+        let mut ignores = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(serde_json::json!({ "result": { "page": 1, "results": (0..10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>() } }));
+        assert_eq!(read_on_with(route("pageSize=24"), &mut ignores).paging, None);
+        // The walk that exposed it: a help site's search, 79 results, ten to an answer, each answer handing over a
+        // `page_handle` its call never sent. Sent back under its own name, it is how the list reads on.
+        let mut hands_over = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            let at = g.steps[0].fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("page_handle".into())).and_then(|f| match &f.class {
+                unbrowse_learn::Class::Unconfirmed { value } => Some(value.clone()),
+                _ => None,
+            });
+            let from: u64 = if at.is_some() { 10 } else { 0 };
+            Some(serde_json::json!({ "total": 79, "page_handle": format!("ZnJvbT0xMCZhbGc9amV0cGFjay{from}"), "results": (from..from + 10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>() }))
+        };
+        let by_token = read_on_with(route("size=10"), &mut hands_over);
+        assert_eq!(by_token.paging, Some(unbrowse_learn::paging::Paging::Token { input: "page_handle".into(), from: "/page_handle".into() }));
+        // The walk that exposed it: a shop whose search sends two counters, one its older page read and one it reads
+        // now. Asked with each moved by itself, the site answers to one: that one is how it reads on.
+        let mut one_of_two = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| items(sent(g, "v2_index"));
+        assert_eq!(read_on_with(route("index=0&v2_index=0"), &mut one_of_two).paging, Some(unbrowse_learn::paging::Paging::Count { input: "v2_index".into(), step: 10 }));
+        // The walk that exposed it: a phone maker's shop walked for a word that finds one product. Nothing reads on
+        // from one, so the question was never put. The second word the site answered finds forty, and is asked with.
+        let mut few_for_the_walked = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            if i.get("q").map(String::as_str) == Some("lamp") {
+                return Some(serde_json::json!({ "items": ["the only brass lamp there is"] }));
+            }
+            items(sent(g, "offset"))
+        };
+        let mut heard_another = route("offset=0");
+        heard_another.heard.said_back = Some("chandelier".into());
+        assert_eq!(read_on_with(heard_another, &mut few_for_the_walked).paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+        assert_eq!(read_on_with(route("offset=0"), &mut few_for_the_walked).paging, None, "with no second word, one record reads on nowhere");
+        // The walk that exposed it: a fund search whose answer lists ten results beside eleven filters. The longest
+        // list is the filters, and an offset moved by eleven skips a result on every page. The call says it asked
+        // for ten, and the list of ten is the page.
+        let mut with_filters = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            let from = sent(g, "first");
+            Some(serde_json::json!({ "results": (from..from + 10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>(), "filters": (0..11).map(|n| format!("filter number {n} of the shop")).collect::<Vec<_>>() }))
+        };
+        assert_eq!(read_on_with(route("count=10&first=0"), &mut with_filters).paging, Some(unbrowse_learn::paging::Paging::Count { input: "first".into(), step: 10 }));
         // A tab beside the page: both list other records when moved, so neither is taken.
         let mut tabs = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
             let (tab, page) = (sent(g, "tab"), sent(g, "page"));

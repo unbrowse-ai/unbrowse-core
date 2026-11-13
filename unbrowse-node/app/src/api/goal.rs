@@ -76,11 +76,17 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // could save a redirect destination as a fixed path in this situation.
     // Each route that may answer, in turn: a read whose route failed tries the goal's next route for the page before
     // the page is walked again (two routes learned on two pages of a site can each answer the other's pages, or not).
-    let tries: Vec<store::Route> = found
+    let mut tries: Vec<store::Route> = found
         .iter()
         .filter(|r| route_can_reuse_for_url(r, &url) && !(unbrowse_learn::goal::opens_with_a_read(&goal) && r.write) && r.wrong_for(&url).is_none())
         .map(|r| (*r).clone())
         .collect();
+    // Of several routes that read the same thing, the one that asks least of the site goes first (`asks_least`): a
+    // suggestions call learned while someone clicked about the page is newer than the results page's own route, and
+    // being newer is no reason to be tried before it. The order found stands among equals.
+    if unbrowse_learn::goal::only_reads(&goal) {
+        tries.sort_by_key(asks_least);
+    }
     for (n, route) in tries.into_iter().enumerate() {
         if n > 0 && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
             break;
@@ -584,6 +590,14 @@ pub(super) fn route_origin_site(route: &store::Route) -> String {
 
 pub(super) fn route_matches_site(route: &store::Route, site: &str) -> bool {
     route_origin_site(route) == site || unbrowse_learn::identity::site_of(&route.site) == site
+}
+
+/// How much a read's route asks of the site, least first: whether it needs the page's own browser, whether the walk
+/// left values of it unsettled, and how many steps it takes. A plain, settled, one-step route is tried before any
+/// other that reads the same thing.
+pub(super) fn asks_least(r: &store::Route) -> (bool, bool, usize) {
+    let needs_the_page = r.browser_assisted || r.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser);
+    (needs_the_page, r.graph.provisional, r.graph.steps.len())
 }
 
 /// The routes a route just learned for `goal` takes the place of: older ones that do the goal for pages it does too.

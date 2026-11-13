@@ -285,8 +285,10 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
             for (name, fixed) in fields {
                 let place = Place::Form(name.clone());
                 let value = || values.iter().find(|(p, _)| *p == place).map(|(_, v)| v.clone());
-                // A fixed field is sent as it stood, unless a value is written over it.
-                let given = if over(&place) { value() } else { fixed.clone().or_else(value) };
+                // What the field's hole gives is what is sent: a caller's value, a value an earlier reply gave. The
+                // form's own text is what the walk sent, and stands only where the hole gives nothing (an optional
+                // slot left unset sends the walk's value).
+                let given = value().or_else(|| fixed.clone());
                 if given.is_none() && unset.contains(&&place) {
                     continue;
                 }
