@@ -3694,6 +3694,27 @@ pub fn verifying(url: &str) -> bool {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).is_some_and(|site| VERIFYING.locked().contains(&site))
 }
 
+/// How many things an answer lists: a page's links where the answer is a page read, else its longest list.
+fn things_in(answer: &serde_json::Value) -> usize {
+    match (answer.get("links").and_then(|l| l.as_array()), answer.get("text")) {
+        (Some(links), Some(_)) => links.len(),
+        _ => longest_list(answer),
+    }
+}
+
+/// How many things a route's answer lists, asked as its walk asked it. None when it does not answer.
+fn things_listed(route: &Route) -> Option<usize> {
+    let values: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let called = crate::run::call_watched(route.clone(), &crate::vault::Filled { values, secrets: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+    called.data.filter(|_| called.ok).as_ref().map(things_in)
+}
+
+/// Whether an answer listing `new` things lists far less than one listing `was`: under half, of a list worth the
+/// name. An answer that could not be had says nothing.
+fn lists_far_less(new: Option<usize>, was: Option<usize>) -> bool {
+    matches!((new, was), (Some(new), Some(was)) if was >= 6 && new * 2 < was)
+}
+
 /// Marks `url`'s site as being verified; `verify_learned` clears it.
 pub fn verification_begins(url: &str) {
     if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
@@ -3715,6 +3736,18 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         return;
     }
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
+    // Another call named in the first's place is held against it by what each lists. The first already answers,
+    // plain, and whoever named the other read two walks and not how much each answer holds: a suggestions call
+    // answers both words too, with five of the thousand things the results page lists.
+    let verdict = match verdict {
+        Ok((route, by)) if route.id != first.id && !needs_the_page(first) && lists_far_less(things_listed(&route), things_listed(first)) => {
+            eprintln!("   [verify] {} {}{} stands: the call {by} named lists far less than it does", first.method, first.site, first.path.chars().take(40).collect::<String>());
+            let _ = store::delete_route(&route.id);
+            let _ = store::save_route(first);
+            Ok((first.clone(), by))
+        }
+        other => other,
+    };
     let standing: String = match &verdict {
         Ok((route, _)) if route.id != first.id && !(needs_the_page(route) && !needs_the_page(first)) => route.id.clone(),
         _ => first.id.clone(),
@@ -5833,6 +5866,20 @@ mod tests {
         assert_eq!(the_calls_address_with(route(), &mut takes_both).inputs.len(), 2);
         let mut fails_all = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| !i.values().any(|v| v == NOBODYS_WORD);
         assert_eq!(the_calls_address_with(route(), &mut fails_all).inputs.len(), 2);
+    }
+
+    /// The walk that exposed it: a games site whose search page lists a hundred and fifty links for a word, and whose
+    /// suggestions call answers the same word with five games. Both answer a second word, the suggestions call was
+    /// named the answer, and it took the page's place. What each lists is held against the other first.
+    #[test]
+    fn a_call_that_lists_far_less_does_not_take_the_place_of_one_that_answers() {
+        let page = serde_json::json!({ "title": "Search", "text": "…", "links": (0..150).map(|i| serde_json::json!({ "text": format!("game {i}"), "url": format!("/g/{i}") })).collect::<Vec<_>>() });
+        let suggestions = serde_json::json!({ "games": (0..5).map(|i| serde_json::json!({ "name": format!("game {i}") })).collect::<Vec<_>>(), "jams": [], "tags": ["a", "b"] });
+        assert_eq!((things_in(&page), things_in(&suggestions)), (150, 5));
+        assert!(lists_far_less(Some(5), Some(150)));
+        assert!(!lists_far_less(Some(24), Some(1)), "a config beside the products is the one replaced");
+        assert!(!lists_far_less(Some(20), Some(24)) && !lists_far_less(Some(2), Some(4)));
+        assert!(!lists_far_less(None, Some(150)) && !lists_far_less(Some(5), None));
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer
