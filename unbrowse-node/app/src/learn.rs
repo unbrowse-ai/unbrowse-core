@@ -3645,7 +3645,8 @@ fn asks_for_itself(e: &Exchange, values: &[String]) -> Option<bool> {
     found
 }
 
-/// What a call's answer was, where it is no answer but the way to the site's check: its JSON holds the address of a
+/// What a call's answer was, where it is no answer but the way to the site's check: its JSON says a failure code,
+/// holds no record, and holds the address of another page of the site; or its JSON holds the address of a
 /// page of the site, the walk then went to that address, and what it met there is the check (a page that only waits
 /// on its own code, or one that asks for a person: `fails_goal` reads both). The site answered the call by sending
 /// it to be checked, in whatever words and under whatever key it names the address. None for any other answer.
@@ -3659,7 +3660,15 @@ fn sent_to_a_check(e: &Exchange, trace: &Trace, page: &str, site: &str) -> Optio
         }
     }
     let mut handed = Vec::new();
-    addresses(&e.own_json()?, &mut handed);
+    let answer = e.own_json()?;
+    addresses(&answer, &mut handed);
+    // A failure code, no record, and the address of another page of the site: the site said the call failed and where
+    // to go instead, whether or not the walk then went there.
+    if let Some(code) = unbrowse_learn::answer::failed_by_code(&answer) {
+        if handed.iter().any(|to| to.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))) {
+            return Some(format!("it answered {code} and the address of another page of the site, not what was asked for"));
+        }
+    }
     let at = trace.exchanges.iter().position(|x| std::ptr::eq(x, e))?;
     let a_check = |d: &Exchange| fails_goal(d, "", page, &[], "", trace).is_some_and(|why| why.starts_with("the page asks for a person") || why.contains("a check in the call's way"));
     handed
@@ -6230,6 +6239,10 @@ mod tests {
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone()], inputs: vec![] }, page, "shop.example"), None);
         let plain = walked("GET", "https://www.shop.example/find/lamps/hold/on?t=abc", r#"<html><body><a href="/find/lamps/">Lamps</a><p>Forty lamps, sorted by price.</p></body></html>"#, false);
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone(), plain], inputs: vec![] }, page, "shop.example"), None);
+        // The site said a failure code beside the address: refused, whether or not the walk went there.
+        let coded = ask(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example:443/find/lamps/hold/on?t=abc","size":{"w":"420"}},"size":{"w":"420"}}"#);
+        let refused = the_pages_ask_was_refused(&Trace { exchanges: vec![coded.clone()], inputs: vec![] }, page, "shop.example");
+        assert!(refused.is_some_and(|w| w.contains("lamps") && w.contains("FAIL_SYS_USER_VALIDATE")));
         // Asked again and answered with results, the page was answered.
         let answered = ask(r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#);
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent, check, answered], inputs: vec![] }, page, "shop.example"), None);

@@ -95,6 +95,37 @@ fn failure_code(s: &str) -> bool {
         && ["FAIL", "ERR"].iter().any(|w| code.starts_with(w))
 }
 
+/// Whether a list is nothing but failure codes: every entry a constant in capitals that opens with the word or closes
+/// with it (`GATE7_ERROR::busy` beside `FAIL_SYS_USER_VALIDATE`), and at least one that opens with it. A code that
+/// only closes with the word is read as one in such company alone: by itself `NO_ERROR` says the opposite.
+fn failure_codes(list: &[Value]) -> bool {
+    let code = |s: &str| s.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or_default().to_string();
+    let constant = |c: &str| c.len() >= 6 && c.contains('_') && c.chars().all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_');
+    let closes = |c: &str| ["_ERROR", "_ERR", "_FAIL", "_FAILED", "_FAILURE"].iter().any(|w| c.ends_with(w));
+    !list.is_empty()
+        && list.iter().all(|x| x.as_str().is_some_and(|s| failure_code(s) || (constant(&code(s)) && closes(&code(s)))))
+        && list.iter().any(|x| x.as_str().is_some_and(failure_code))
+}
+
+/// The failure code an answer says at its top, where it holds no record: a member that is a failure code, or a list of
+/// nothing but them (`failure_code`), and no list of things anywhere in it. Small objects beside the code (how big a
+/// dialog to show, where to go instead) are not what was asked for. None for an answer with no code, or with records.
+pub fn failed_by_code(body: &Value) -> Option<String> {
+    fn lists_things(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(|x| x.is_object()) || (depth < 4 && a.iter().any(|x| lists_things(x, depth + 1))),
+            Value::Object(o) => depth < 4 && o.values().any(|x| lists_things(x, depth + 1)),
+            _ => false,
+        }
+    }
+    let code = body.as_object()?.values().find_map(|v| match v {
+        Value::String(s) if failure_code(s) => Some(s.clone()),
+        Value::Array(a) if failure_codes(a) => a.iter().filter_map(Value::as_str).find(|s| failure_code(s)).map(String::from),
+        _ => None,
+    })?;
+    (!lists_things(body, 0)).then(|| cut(&code, 80))
+}
+
 /// Whether a member says the request failed: an error member that holds something, an outcome member of the
 /// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, `success`/`ok` set
 /// false, or, under any name, a failure code or a list of nothing but them (`failure_code`). A record's own
@@ -103,7 +134,7 @@ fn says_failed(k: &str, v: &Value) -> bool {
     if error_key(k) {
         return holds(v);
     }
-    if v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(failure_code))) {
+    if v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| failure_codes(a)) {
         return true;
     }
     let k = k.to_ascii_lowercase();
@@ -150,12 +181,20 @@ pub fn said_failure(body: &Value) -> Option<String> {
     if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(no_data) {
         return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)));
     }
+    // A failure code at the top and no list of things anywhere: the request failed, whatever small objects ride along
+    // (how big a dialog to show, where to go instead). The code is the site's own explicit word.
+    if let Some(code) = failed_by_code(body) {
+        return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or(code));
+    }
     let failed: Vec<(&String, &Value)> = o.iter().filter(|(k, v)| says_failed(k, v)).collect();
     if failed.is_empty() {
         return None;
     }
     let others = || o.iter().filter(|(k, _)| !failed.iter().any(|(f, _)| f == k));
-    let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty()));
+    // An object that holds nothing but how the request went (a message, a code, the address the site sends the caller
+    // to instead) is no data: `{"url": "…/hold"}` beside a failure code is where the site sent the call, not an answer.
+    let only_about_the_request = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| !v.is_object() && !v.is_array() && about_the_request(k, v));
+    let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty() && !only_about_the_request(m)));
     let said_besides = others().filter(|(k, v)| !about_the_request(k, v)).count();
     // A failure code is the site's own explicit word: beside it, with no data, the plain values that ride along (the
     // API's name, its version, a trace id) are the envelope every answer of that gateway wears, however many there are.
@@ -320,6 +359,36 @@ fn asks_for_a_password(got: &Exchange) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The walk that exposed it: a shop's page asks its own address for the results, and on a walled run the site
+    /// answered that call with two codes and the address of its check. One code closes with the word where the
+    /// reader wanted it to open with it, and the address sat in an object the reader took for data, so the answer
+    /// was not read as a failure, the page's shell was kept as the search, and words were answered `ok` with a
+    /// title, a header and a footer. Codes that say it failed, and nothing beside them but where to go, is a failure.
+    #[test]
+    fn codes_that_say_it_failed_beside_only_an_address_are_a_failure_not_an_answer() {
+        let walled: Value = serde_json::from_str(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy, try later"],"data":{"url":"https://www.shop.example/find/lamps/hold?t=abc"}}"#).unwrap();
+        assert!(said_failure(&walled).is_some());
+        assert!(failure_code("FAIL_SYS_USER_VALIDATE") && !failure_code("GATE7_ERROR::SM::busy"), "a code that only closes with the word is one in a list beside one that opens with it");
+        assert!(failure_codes(&[Value::from("FAIL_SYS_USER_VALIDATE"), Value::from("GATE7_ERROR::SM::busy")]));
+        assert!(!failure_codes(&[Value::from("NO_ERROR")]) && !failure_codes(&[Value::from("GATE7_ERROR")]) && !failure_codes(&[]));
+        assert!(said_failure(&serde_json::json!({"status": "NO_ERROR", "name": "Lamp", "price": "12.00"})).is_none(), "a healthy answer that names no error is an answer");
+        assert!(!failure_code("ERROR") && !failure_code("Terror_Error") && !failure_code("the request failed"));
+        // Data beside the codes is still an answer: a partial result, or a record that carries a code of its own.
+        let partial: Value = serde_json::from_str(r#"{"ret":["GATE7_ERROR::slow"],"data":{"items":[{"name":"Lamp"}]}}"#).unwrap();
+        assert!(said_failure(&partial).is_none());
+        let named: Value = serde_json::from_str(r#"{"ret":["GATE7_ERROR::slow"],"data":{"name":"Lamp","price":"12.00"}}"#).unwrap();
+        assert!(said_failure(&named).is_none(), "an object that holds more than how the request went is data");
+        // The site's own shape carried more beside the address (how big a dialog to show), which is still no record.
+        let dialog: Value = serde_json::from_str(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example/hold","size":{"w":"420","h":"320"}},"size":{"w":"420","h":"320"}}"#).unwrap();
+        assert_eq!(failed_by_code(&dialog).as_deref(), Some("FAIL_SYS_USER_VALIDATE"));
+        assert!(said_failure(&dialog).is_some(), "the one reader of an answer that failed says so for it everywhere");
+        assert!(failed_by_code(&partial).is_none(), "a list of things is an answer, whatever code rides with it");
+        assert!(failed_by_code(&serde_json::json!({"data": {"url": "https://www.shop.example/x"}})).is_none());
+        // An answer with no code at all and only an address is not read as a failure here.
+        let moved: Value = serde_json::from_str(r#"{"data":{"url":"https://www.shop.example/find/lamps"}}"#).unwrap();
+        assert!(said_failure(&moved).is_none());
+    }
     use super::*;
     use serde_json::json;
 
