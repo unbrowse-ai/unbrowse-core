@@ -63,6 +63,9 @@ pub struct RouteClient {
     /// A browser was opened for this call: a heal, a walled step or a signing page. The caller logs it when the route
     /// was someone else's.
     used_browser: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the calls made on this client cost (`learn.rung`): the rung of each step of the run that answered, and the
+    /// highest rung anything done for them reached.
+    made: crate::rung::Made,
     /// What the call fell back on, and why, in the order it happened: the sandbox skipped, a step the browser ran, the
     /// page walked again. A fallback that still answers is otherwise silent, and a route that only ever answers through
     /// one looks healthy. The caller hands these back with the answer.
@@ -101,7 +104,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -197,6 +200,13 @@ impl RouteClient {
 
     pub fn used_browser(&self) -> bool {
         self.used_browser.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What the call cost: the rung that made each step of the run that answered, and the highest rung anything done
+    /// for the call reached (`learn.rung`). A walk to mend the route is the browser's work, though the steps that
+    /// then answered were plain.
+    pub fn made(&self) -> &crate::rung::Made {
+        &self.made
     }
 
     /// Whether `url` is on the route's own site, for a route this node didn't learn: the only place its browser may
@@ -707,6 +717,7 @@ impl RouteClient {
         }
         let Some(mint) = self.browser.as_mut() else { return (first, first_ledger) };
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.made.reach(crate::rung::Rung::Browser);
         let why = first.as_ref().err().map(|e| e.to_string().chars().take(160).collect::<String>()).unwrap_or_default();
         said(&self.fell_back, format!("the call failed ({why}), so the node's browser walked the page again"));
         let sighting = mint.sight(&root);
@@ -821,6 +832,7 @@ impl RouteClient {
             page_html: graph.page_html.clone(),
             egress: self.egress,
             used_browser: self.used_browser.clone(),
+            reached: Default::default(),
             fell_back: self.fell_back.clone(),
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
@@ -858,10 +870,14 @@ impl RouteClient {
         self.fingerprint = runner.fingerprint;
         self.browser = runner.browser;
         self.save_jar();
+        // What the run reached counts whether or not it answered: a page opened to sign a call that then failed was
+        // still opened.
+        self.made.reach(runner.reached.get());
         let run = match run {
             Ok(r) => r,
             Err(e) => return (Err(e), ledger),
         };
+        self.made.answered(run.rungs.clone());
         let body = run.target.response_body.as_deref().unwrap_or_default();
         let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
         // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer
@@ -971,6 +987,8 @@ struct Runner {
     egress: crate::egress::Egress,
     /// Shared with the client: a browser was opened for this call.
     used_browser: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The highest rung anything this run did reached (`learn.rung`), answered or not.
+    reached: std::cell::Cell<crate::rung::Rung>,
     /// Shared with the client: what the call fell back on, and why.
     fell_back: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The requests the page's own code made, by `METHOD path`: read once per run, from the page opened with the
@@ -991,6 +1009,11 @@ struct Runner {
 }
 
 impl Runner {
+    /// Counts something this run did at `rung`, answered or not (`learn.rung`).
+    fn reach(&self, rung: crate::rung::Rung) {
+        self.reached.set(self.reached.get().max(rung));
+    }
+
     /// Whether `url` is on the route's own site, for a route this node didn't learn: the only place its browser may
     /// go.
     fn on_the_routes_site(&self, url: &str) -> bool {
@@ -1142,6 +1165,10 @@ impl Fetch for Runner {
         self.transport.allows(req)
     }
 
+    fn browser_made(&self, exchange: usize) -> bool {
+        self.walled.contains(&exchange)
+    }
+
     /// The page's own scripts, run again: booted at the route's page with the caller's values in its address, the
     /// page's code builds and signs the call, and the headers it sets are the answer. A route with no scripts (or a
     /// machine with no signing runtime) says so, and the step goes to the browser.
@@ -1255,6 +1282,7 @@ impl Fetch for Runner {
                         let found = the_pages_call(&made, &key).cloned();
                         made_last = Some(made);
                         if let Some(f) = found.as_ref() {
+                            self.reach(f.by);
                             if attempt > 0 && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                                 eprintln!("   [sign] the page needed fresh storage: signed on the retry");
                             }
@@ -1296,6 +1324,7 @@ impl Fetch for Runner {
         }
         let Some(browser) = self.browser.as_ref() else { eprintln!("   [sign] no browser for the page bridge"); return None };
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.reach(crate::rung::Rung::Page);
         said(&self.fell_back, format!("the sandbox did not make the page's own call ({key}), so the node's browser opened the page to make it"));
         let made = browser.signed_page(&page);
         // The page has been read for this run whether or not it made the call asked about: asking it again would
@@ -1359,12 +1388,14 @@ impl Fetch for Runner {
         if the_pages_own {
             if let Some(answered) = mint.answered_on_page(&|method, url| page_call_key(method, url) == key) {
                 self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.reached.set(crate::rung::Rung::Browser);
                 said(&self.fell_back, format!("{} refused a copy of the page's own request, so the answer the page got in the node's browser is the call's", req.url.path()));
                 self.walled.insert(req.exchange);
                 return Ok(answered);
             }
         }
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.reached.set(crate::rung::Rung::Browser);
         said(&self.fell_back, format!("{} answered 403 to a plain request, so the node's browser made that step", req.url.path()));
         let ex = mint.execute(req).map_err(|e| ReplayError::Transport(format!("browser step: {e}")))?;
         self.walled.insert(req.exchange);
@@ -1560,9 +1591,15 @@ pub fn meta_path(dir: &std::path::Path, jar_name: &str) -> PathBuf {
     dir.join(format!("{jar_name}.json.meta"))
 }
 
-/// The name a route's session jar is kept under: its target's host (and port, when it names one).
+/// The name a route's session jar is kept under: its target's host, and never its port. A cookie knows no port (a
+/// browser sends a host's cookies to every port of it), and a walk keeps the session it earned under the host it
+/// walked: a route on a named port reads that same jar, or its calls would never find what its own walk was given.
 pub fn jar_name(graph: &Graph) -> Option<String> {
-    graph.steps.last().map(|s| s.url.split('/').nth(2).unwrap_or("site").to_string())
+    graph.steps.last().map(|s| {
+        let authority = s.url.split('/').nth(2).unwrap_or("site");
+        let scheme = s.url.split(':').next().unwrap_or("https");
+        url::Url::parse(&format!("{scheme}://{authority}/")).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| authority.to_string())
+    })
 }
 
 /// The origin (scheme, host and port) of a URL or a step's URL template, as text.
@@ -1974,7 +2011,7 @@ mod tests {
     /// is still taken where it is the only one the page made there.
     #[test]
     fn a_step_takes_the_pages_call_of_its_own_operation() {
-        let signed = |url: &str| crate::sandbox::Signed { method: "GET".into(), url: url.into(), headers: Vec::new(), body: None, modules: Vec::new(), values: Vec::new() };
+        let signed = |url: &str| crate::sandbox::Signed { method: "GET".into(), url: url.into(), headers: Vec::new(), body: None, modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Bundle };
         let made = |urls: &[&str]| urls.iter().map(|u| (page_call_key("GET", u), signed(u))).collect::<HashMap<_, _>>();
         let (search, ticker) = ("https://news.example/graphql?operationName=SearchQuery&variables=%7B%7D", "https://news.example/graphql?operationName=TickerQuery&variables=%7B%7D");
         let key = page_call_key("GET", search);
@@ -2462,6 +2499,7 @@ mod tests {
             page_html: None,
             egress: crate::egress::Egress::Own,
             used_browser: Default::default(),
+            reached: Default::default(),
             fell_back: Default::default(),
             fingerprint: serde_json::Value::Null,
             signed: std::cell::RefCell::new(HashMap::new()),
@@ -3295,6 +3333,23 @@ mod tests {
         let trace = Trace { exchanges: vec![ex("https://a.example/p/x/"), ex("https://metrics.example/p/collect")], inputs: vec![] };
         let g = build(&[trace], |e| heals_onto(e, "GET", "p", &origin)).unwrap();
         assert_eq!(jar_name(&g).as_deref(), Some("a.example"));
+    }
+
+    /// A route on a named port keeps its session where its walk kept it: under the host. A cookie knows no port, and
+    /// a jar named for one would never hold what the walk of that same site earned.
+    #[test]
+    fn a_route_on_a_named_port_reads_the_jar_its_walk_filled() {
+        let on = |url: &str| -> Graph {
+            serde_json::from_value(serde_json::json!({
+                "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }],
+                "provisional": false
+            }))
+            .unwrap()
+        };
+        assert_eq!(jar_name(&on("http://shop.example:8080/api/{path[1]}/search?q={q}")).as_deref(), Some("shop.example"));
+        assert_eq!(jar_name(&on("https://shop.example/api/search")).as_deref(), Some("shop.example"));
+        assert_eq!(jar_name(&on("http://127.0.0.1:36855/api/search")).as_deref(), Some("127.0.0.1"));
+        assert_eq!(jar_name(&on("http://[::1]:9000/api/search")).as_deref(), Some("[::1]"));
     }
 
     /// Every client walks under its own capture: two heals running at once never share a log.
