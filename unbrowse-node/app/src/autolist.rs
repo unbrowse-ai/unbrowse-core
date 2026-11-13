@@ -571,6 +571,9 @@ pub fn not_opted_out(ready: Vec<String>, routes: &[Route], refuses: impl Fn(&Rou
     out
 }
 
+/// How many routes `opted_out` judges at once.
+const OPTED_OUT_AT_ONCE: usize = 8;
+
 /// The routes the owner was told this run were skipped or stopped for their site's opt-out: told once each.
 static OPTED_OUT_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static STOPPED_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -588,12 +591,28 @@ fn tell_once(told: &std::sync::Mutex<Vec<String>>, route_id: &str) -> bool {
 /// an epoch a host, `optout::OPTOUT_RECHECK`). A route whose site has since opted out for Unbrowse (R4.32) is served,
 /// spread and announced no more from this node (`share::listed_today` reads what was read here): no withdrawal, no
 /// delist, nothing sent to the chain, which a site's opt-out needs none of. Its listing still stands where the chain
-/// and other nodes keep it, for the owner to delist if they choose. The owner is told once, by route.
-pub async fn opted_out(node: &std::sync::Arc<Node>) -> Vec<String> {
+/// and other nodes keep it, for the owner to delist if they choose. The owner is told once, by route. Also what the
+/// node does at start, before it announces anything (`share::provide_all`): the reads are memory only. Routes are
+/// judged [`OPTED_OUT_AT_ONCE`] at a time, each within `optout::JUDGE_DEADLINE`.
+pub async fn opted_out(node: &Node) -> Vec<String> {
     let routes: Vec<Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || r.fetched.is_some()).collect();
+    let mut judged = Vec::new();
+    for group in routes.chunks(OPTED_OUT_AT_ONCE) {
+        let mut set = tokio::task::JoinSet::new();
+        for r in group.iter().cloned() {
+            set.spawn(async move {
+                let why = crate::optout::refuses_async(&r).await;
+                (r, why)
+            });
+        }
+        while let Some(done) = set.join_next().await {
+            if let Ok((r, Some(why))) = done {
+                judged.push((r, why));
+            }
+        }
+    }
     let mut stopped = Vec::new();
-    for r in routes {
-        let Some(why) = crate::optout::refuses_async(&r).await else { continue };
+    for (r, why) in judged {
         match &r.fetched {
             None => crate::share::stop_serving_own(node, &r.id).await,
             Some(f) => {

@@ -464,28 +464,6 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
-    // A route whose site opted out for Unbrowse (R4.32) is out of this node's live set: it isn't called, and it didn't
-    // fail. Nothing is paid and no line written (the place a fetch took is given back as `paying` goes), nothing is
-    // demoted, counted or reported. A body fetched for this call rests, so a goal doesn't fetch it again at once.
-    if let Some(why) = crate::optout::refuses_async(&route).await {
-        if let (Some(_), Some(f)) = (&paying, &route.fetched) {
-            node.share.rest(&f.content_id, &why);
-        }
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: a.name.clone(),
-            site: route.site.clone(),
-            what: format!("Didn't call {}: the site opted out of Unbrowse", route.what),
-            kind: "call".into(),
-            result: "refused".into(),
-            ms: None,
-            unb: None,
-            tx: None,
-            note: Some(why.clone()),
-        });
-        node.events.emit("activity", ());
-        return Err((StatusCode::FORBIDDEN, why));
-    }
     let (inputs, mut ignored) = bind_inputs(&route, inputs);
     // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
     ignored.extend(unreached(&route, &inputs));
@@ -514,6 +492,34 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let mut paying = paying;
     // A host the check refuses is never sent anything, so the try makes no line (R2.28).
     share::bound(&route).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+    // A host the owner excluded is never sent anything, its robots.txt included: refused here as the call itself
+    // refuses it (`run::call_with`), before the site's rules below are read.
+    if let Some(host) = store::excluded_host(&route, &store::load_settings().excluded) {
+        return Err((StatusCode::FORBIDDEN, format!("{host} is excluded in Settings: the node doesn't call it or walk it")));
+    }
+    // Read only once every check above passed, so a route nothing has judged yet sends nothing anywhere. A route whose
+    // site opted out for Unbrowse (R4.32) is out of this node's live set: it isn't called, and it didn't fail. Nothing
+    // is paid and no line written (the place a fetch took is given back as `paying` goes), nothing is demoted, counted
+    // or reported. A body fetched for this call rests, so a goal doesn't fetch it again at once.
+    if let Some(why) = crate::optout::refuses_async(&route).await {
+        if let (Some(_), Some(f)) = (&paying, &route.fetched) {
+            node.share.rest(&f.content_id, &why);
+        }
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: a.name.clone(),
+            site: route.site.clone(),
+            what: format!("Didn't call {}: the site opted out of Unbrowse", route.what),
+            kind: "call".into(),
+            result: "refused".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(why.clone()),
+        });
+        node.events.emit("activity", ());
+        return Err((StatusCode::FORBIDDEN, why));
+    }
     let keys = node.key().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let keep = crate::vault_keep(Ok(keys as &dyn unbrowse_core::KeyStore)).map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
     let cards = vault::cards_in(&route, &inputs);
@@ -769,6 +775,30 @@ mod tests {
             assert_eq!(r["ok"], true, "{id}: {r}");
         }
         assert_eq!(seen.locked().iter().filter(|l| l.contains("robots")).count(), 1, "the file was read once");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A route that names a host the owner excluded is refused before any robots.txt is read, someone else's included:
+    /// nothing at all goes to the excluded host, nor to the route's other hosts.
+    #[test]
+    fn a_route_naming_an_excluded_host_reads_no_robots_file() {
+        let home = store::scratch_home("opted-out-excluded");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        store::save_settings(&store::Settings { excluded: vec!["shut.excluded-call.example".into()], ..store::load_settings() }).unwrap();
+        let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://open.excluded-call.example/page", "needs_browser": false, "fields": [] },
+            { "exchange": 1, "method": "GET", "status": 200, "url": "https://shut.excluded-call.example/api", "needs_browser": false, "fields": [] }
+        ] }))
+        .unwrap();
+        let route = store::Route::from_graph("excluded-call".into(), "list".into(), "https://open.excluded-call.example/page".into(), graph).unwrap();
+        let node = crate::testchain::node("excluded-call");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        let (status, why) = rt.block_on(run_route(&node, &agent, route, HashMap::new(), None, Vec::new())).expect_err("excluded");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(why.contains("excluded in Settings"), "{why}");
+        assert!(!crate::optout::ASKED.locked().iter().any(|o| o.contains("excluded-call")), "no robots.txt read");
         let _ = std::fs::remove_dir_all(&home);
     }
 

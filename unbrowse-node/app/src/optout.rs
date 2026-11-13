@@ -9,11 +9,28 @@
 //! all read as "nothing said", and the route is called. (RFC 9309 asks a crawler to treat a 5xx or an unreachable file
 //! as a complete disallow; this is no crawler, and a site that can't serve its file has said nothing to Unbrowse.)
 //!
-//! The file is fetched from the route's own scheme, host and port, with the node's ordinary client held to the route's
-//! egress rule (`share::egress`: someone else's route reaches public HTTPS addresses only), with no cookie, session or
-//! header of the owner's, within [`FETCH_TIMEOUT`]. What a host said is kept in memory per scheme, host and port and
-//! read again at most [`OPTOUT_RECHECK`] apart, for at most [`MAX_HOSTS`] hosts (the oldest read dropped first). One
-//! read per host runs at a time: a call that arrives during it waits for it, at most the fetch's timeout.
+//! The file is fetched from the scheme, host and port each of the route's requests goes to (its steps' and its
+//! socket's, never another host it names), with the node's ordinary client held to the route's egress rule
+//! (`share::egress`: someone else's route reaches public HTTPS addresses only), with no cookie, session or header of the
+//! owner's, within [`FETCH_TIMEOUT`]. A host the owner excluded in Settings is never read. A route is judged once,
+//! before its first request: every step's path against its host's rules. The node doesn't judge each request as it
+//! goes out, nor steps a heal makes during the call, nor the pages a walk or the browser opens.
+//!
+//! One route reads at most [`MAX_ORIGINS_PER_ROUTE`] hosts, all at once, under one deadline for the whole judgement
+//! ([`JUDGE_DEADLINE`]): a read not done by then says nothing, and finishes into the cache for the next call. Someone
+//! else's route that sends to more hosts than that isn't called; the node's own route judges the hosts past the bound
+//! from what it already read. So one call adds at most `MAX_ORIGINS_PER_ROUTE` hosts to the cache.
+//!
+//! What a host said is kept in memory per scheme, host and port: an answer for [`OPTOUT_RECHECK`], a failed read for
+//! [`FAILED_RETRY`], for at most [`MAX_HOSTS`] hosts (the oldest dropped first). One read per host runs at a time. The
+//! cache doesn't outlive the node: at start, before the node announces the bodies it serves (`share::provide_all`), it
+//! reads its live listings' and kept bodies' hosts once (`autolist::opted_out`), so a body whose site opted out isn't
+//! announced again after a restart. A peer that asks for this node's listings in the seconds between joining the
+//! network and the end of that read is answered as if nothing had been read yet.
+//!
+//! The read leaves the machine directly, never through a proxy from the environment, as the route's call does; but a
+//! call to a pinned site goes through the node's own local proxy (`unbrowse_learn::proxy`), and the robots read never
+//! does, so for such a site it may leave from another public address than the call.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,6 +50,12 @@ pub const OPTOUT_RECHECK: u64 = crate::chain::EPOCH;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most hosts whose rules are kept at once.
 pub const MAX_HOSTS: usize = 4_096;
+/// The most distinct hosts (scheme, host and port) one route's robots rules are read from. A route calls its site's
+/// page or API, often an API host beside it, now and then an auth or asset host: four covers them, and stops a
+/// stranger's body from sending the node to knock on a crowd of hosts or from emptying the cache.
+pub const MAX_ORIGINS_PER_ROUTE: usize = 4;
+/// The most one route's judgement waits for its reads, all of them together: one read's timeout and a little.
+pub const JUDGE_DEADLINE: Duration = Duration::from_secs(6);
 /// How long a read that failed (no answer, a timeout, a 5xx, a body past the limit) is kept before the host is read
 /// again: it allows meanwhile, and a dead host isn't read on every call, nor kept a whole epoch unread.
 pub const FAILED_RETRY: u64 = 3_600;
@@ -80,6 +103,11 @@ impl Cache {
         slot
     }
 
+    /// Whether `origin`'s last word still stands at `now`, read without waiting for a read in flight.
+    fn fresh(&self, origin: &str, now: u64) -> bool {
+        self.known(origin).is_some_and(|s| now < s.at.saturating_add(s.for_secs))
+    }
+
     fn known(&self, origin: &str) -> Option<Said> {
         let slot = self.hosts.locked().get(origin).map(|(s, _)| s.clone())?;
         let said = slot.try_lock().ok()?.clone();
@@ -116,25 +144,74 @@ fn refusal(url: &Url) -> String {
 /// Why `url` may not be called, by the rules `cache` holds for its host, read with `fetch` when none are held or they
 /// are [`OPTOUT_RECHECK`] old at `now` ([`FAILED_RETRY`] for a read that failed). `fetch` gets the host's origin
 /// (scheme, host and port: the key, so a route's paths and queries never add one) and reads its robots.txt.
+#[cfg(test)]
 pub fn judge_with(cache: &Cache, url: &Url, now: u64, fetch: impl FnOnce(&str) -> Read) -> Option<String> {
-    let origin = origin(url)?;
-    let slot = cache.slot(&origin, now);
-    let said = {
-        // Held while the file is read: one read per host, and a call that comes meanwhile waits for its answer, which
-        // the fetch's own timeout bounds.
-        let mut held = slot.locked();
-        if held.as_ref().is_none_or(|s| now >= s.at.saturating_add(s.for_secs)) {
-            let (rules, for_secs) = match fetch(&origin) {
-                Read::Answered(t) => (t, OPTOUT_RECHECK),
-                Read::Failed => (None, FAILED_RETRY),
-            };
-            // Only rules that name the token at all are kept: the rest say nothing to Unbrowse.
-            let rules = rules.filter(|t| t.to_ascii_lowercase().contains(&TOKEN.to_ascii_lowercase()));
-            *held = Some(Said { at: now, for_secs, rules: rules.map(Arc::from) });
-        }
-        held.clone()
-    };
+    let said = read_into(cache, &origin(url)?, now, fetch);
     said.and_then(|s| s.rules).filter(|r| unbrowse_learn::robots::disallowed_by_name(r, TOKEN, url)).map(|_| refusal(url))
+}
+
+/// Reads `origin`'s rules into `cache` with `fetch` unless what it holds still stands at `now`, and what it holds then.
+fn read_into(cache: &Cache, origin: &str, now: u64, fetch: impl FnOnce(&str) -> Read) -> Option<Said> {
+    let slot = cache.slot(origin, now);
+    // Held while the file is read: one read per host, and a call that comes meanwhile waits for its answer, which the
+    // fetch's own timeout bounds.
+    let mut held = slot.locked();
+    if held.as_ref().is_none_or(|s| now >= s.at.saturating_add(s.for_secs)) {
+        let (rules, for_secs) = match fetch(origin) {
+            Read::Answered(t) => (t, OPTOUT_RECHECK),
+            Read::Failed => (None, FAILED_RETRY),
+        };
+        // Only rules that name the token at all are kept: the rest say nothing to Unbrowse.
+        let rules = rules.filter(|t| t.to_ascii_lowercase().contains(&TOKEN.to_ascii_lowercase()));
+        *held = Some(Said { at: now, for_secs, rules: rules.map(Arc::from) });
+    }
+    held.clone()
+}
+
+/// A fetch the judgement may hand to a thread of its own.
+pub type Fetch = Arc<dyn Fn(&str) -> Read + Send + Sync>;
+
+/// Why `route` may not be called, judged with `cache` at `now`: its requests' hosts (deduplicated by scheme, host and
+/// port), the first [`MAX_ORIGINS_PER_ROUTE`] of them read with `fetch` (those whose rules don't already stand), all at
+/// once, waiting at most `deadline` in all; then every request's path judged against what its host's rules say, from
+/// the cache. A read still running at the deadline says nothing this time. Someone else's route (`foreign`) with more
+/// hosts than the bound is refused and nothing is read; the node's own judges those past it from the cache alone.
+/// A host the owner excluded in Settings is never read: such a route is refused by the exclusion, not here.
+pub fn refuses_with(cache: &'static Cache, route: &store::Route, foreign: bool, now: u64, deadline: Duration, fetch: Fetch) -> Option<String> {
+    if store::excluded_host(route, &store::load_settings().excluded).is_some() {
+        return None;
+    }
+    let urls = targets(route);
+    let mut origins: Vec<String> = Vec::new();
+    for o in urls.iter().filter_map(origin) {
+        if !origins.contains(&o) {
+            origins.push(o);
+        }
+    }
+    if foreign && origins.len() > MAX_ORIGINS_PER_ROUTE {
+        return Some(format!(
+            "this route is another contributor's and sends its requests to {} hosts, more than the {MAX_ORIGINS_PER_ROUTE} whose robots rules this node reads for one route, so it isn't called",
+            origins.len()
+        ));
+    }
+    let (done, wait) = std::sync::mpsc::channel();
+    let mut reading = 0;
+    for o in origins.into_iter().take(MAX_ORIGINS_PER_ROUTE).filter(|o| !cache.fresh(o, now)) {
+        let (done, fetch) = (done.clone(), fetch.clone());
+        reading += 1;
+        // A thread of its own: a read past the deadline finishes into the cache, and never holds this call up.
+        std::thread::spawn(move || {
+            let _ = read_into(cache, &o, now, |o| fetch(o));
+            let _ = done.send(());
+        });
+    }
+    let until = std::time::Instant::now() + deadline;
+    for _ in 0..reading {
+        if wait.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_err() {
+            break;
+        }
+    }
+    urls.iter().find_map(|u| known_with(cache, u))
 }
 
 /// Why `url` may not be called, by what `cache` already holds of its host: never a read.
@@ -162,11 +239,11 @@ fn targets(route: &store::Route) -> Vec<Url> {
 static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Cache::default);
 
 /// Why this node may not call `route`: the first of the addresses it calls whose host's robots rules opt its path out
-/// for Unbrowse, read as [`judge_with`] reads them. Blocking: it may read a robots.txt, within [`FETCH_TIMEOUT`].
+/// for Unbrowse, judged as [`refuses_with`] judges them. Blocking, at most [`JUDGE_DEADLINE`].
 pub fn refuses(route: &store::Route) -> Option<String> {
     let egress = crate::share::egress(route);
-    let now = store::now();
-    targets(route).iter().find_map(|u| judge_with(&CACHE, u, now, |origin| fetch(origin, egress)))
+    let foreign = egress != unbrowse_learn::egress::Egress::Own;
+    refuses_with(&CACHE, route, foreign, store::now(), JUDGE_DEADLINE, Arc::new(move |o| fetch(o, egress)))
 }
 
 /// The same, from what the node already read: never a read, so it may be asked anywhere. A host not read yet says
@@ -422,6 +499,92 @@ mod tests {
         let asked = ASKED.locked().clone();
         assert!(asked.iter().any(|o| o == "https://api.sends-to.example:443"));
         assert!(!asked.iter().any(|o| o.contains("root-only") || o.contains("site-only") || o.contains("path-only") || o.contains("built-later")), "{asked:?}");
+    }
+
+    /// A route whose steps go to `hosts`, one step each (two on the first host, on two paths).
+    fn route_to(hosts: &[&str]) -> store::Route {
+        let mut steps: Vec<serde_json::Value> = hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| serde_json::json!({ "exchange": i, "method": "GET", "status": 200, "url": format!("https://{h}/api/{i}"), "needs_browser": false, "fields": [] }))
+            .collect();
+        steps.push(serde_json::json!({ "exchange": hosts.len(), "method": "GET", "status": 200, "url": format!("https://{}/other", hosts[0]), "needs_browser": false, "fields": [] }));
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": steps })).unwrap();
+        store::Route::from_graph("r".into(), "search".into(), format!("https://{}/", hosts[0]), graph).unwrap()
+    }
+
+    /// A fetch that counts its reads and answers `text` for every host.
+    fn counting(text: Option<&'static str>, wait: Duration) -> (Fetch, Arc<Mutex<Vec<String>>>) {
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let f: Fetch = Arc::new(move |o: &str| {
+            seen.locked().push(o.to_string());
+            std::thread::sleep(wait);
+            Read::Answered(text.map(String::from))
+        });
+        (f, asked)
+    }
+
+    fn leaked() -> &'static Cache {
+        Box::leak(Box::default())
+    }
+
+    /// Two steps on one host are one read, whatever their paths; each path is still judged.
+    #[test]
+    fn a_host_is_read_once_however_many_steps_go_to_it() {
+        let cache = leaked();
+        let (f, asked) = counting(Some("User-agent: Unbrowse\nDisallow: /other"), Duration::ZERO);
+        let why = refuses_with(cache, &route_to(&["one.bound.example"]), false, 1, JUDGE_DEADLINE, f).expect("the second step's path");
+        assert!(why.contains("/other"), "{why}");
+        assert_eq!(asked.locked().len(), 1);
+    }
+
+    /// Someone else's route that sends to more hosts than the bound isn't called, and no host is read. The node's own
+    /// reads the first `MAX_ORIGINS_PER_ROUTE` and judges the rest from the cache alone: a host past the bound whose
+    /// opt-out is already known still refuses, and one not known says nothing. One call adds at most the bound.
+    #[test]
+    fn a_route_reads_at_most_the_bound_of_hosts() {
+        let hosts = ["h0.bound.example", "h1.bound.example", "h2.bound.example", "h3.bound.example", "h4.bound.example", "h5.bound.example"];
+        let cache = leaked();
+        let (f, asked) = counting(None, Duration::ZERO);
+        let why = refuses_with(cache, &route_to(&hosts), true, 1, JUDGE_DEADLINE, f.clone()).expect("refused");
+        assert!(why.contains("6 hosts") && why.contains("more than the 4"), "{why}");
+        assert!(asked.locked().is_empty() && cache.len() == 0, "nothing read, nothing kept");
+
+        assert_eq!(refuses_with(cache, &route_to(&hosts), false, 1, JUDGE_DEADLINE, f.clone()), None);
+        assert_eq!(asked.locked().len(), MAX_ORIGINS_PER_ROUTE, "the node's own route reads the bound");
+        assert_eq!(cache.len(), MAX_ORIGINS_PER_ROUTE, "and adds no more to the cache");
+        assert!(!asked.locked().iter().any(|o| o.contains("h4") || o.contains("h5")));
+        // h5's opt-out, read before by another route, refuses from the cache.
+        let _ = judge_with(cache, &url("https://h5.bound.example/api/5"), 1, |_| Read::Answered(Some("User-agent: Unbrowse\nDisallow: /".into())));
+        let why = refuses_with(cache, &route_to(&hosts), false, 2, JUDGE_DEADLINE, f).expect("from the cache");
+        assert!(why.contains("h5.bound.example"), "{why}");
+        assert_eq!(asked.locked().len(), MAX_ORIGINS_PER_ROUTE, "the first four still stand: nothing read again");
+    }
+
+    /// Slow hosts can't hold a call past the deadline: their reads say nothing this time, and finish into the cache.
+    #[test]
+    fn slow_hosts_cannot_stall_a_call_past_the_deadline() {
+        let cache = leaked();
+        let (f, asked) = counting(Some("User-agent: Unbrowse\nDisallow: /"), Duration::from_millis(1_500));
+        let route = route_to(&["s0.slow.example", "s1.slow.example", "s2.slow.example", "s3.slow.example"]);
+        let started = std::time::Instant::now();
+        assert_eq!(refuses_with(cache, &route, false, 1, Duration::from_millis(200), f.clone()), None, "nothing said in time");
+        assert!(started.elapsed() < Duration::from_millis(1_000), "{:?}: one deadline, not one per host", started.elapsed());
+        std::thread::sleep(Duration::from_millis(1_800));
+        assert_eq!(asked.locked().len(), 4, "the four were read at once");
+        assert!(refuses_with(cache, &route, false, 1, Duration::from_millis(200), f).is_some(), "the reads finished into the cache");
+        assert_eq!(asked.locked().len(), 4);
+    }
+
+    /// A host the owner excluded in Settings is never read, whoever asks: the route is refused by the exclusion.
+    #[test]
+    fn an_excluded_host_is_never_read() {
+        let _home = store::scratch_home("optout-excluded");
+        store::save_settings(&store::Settings { excluded: vec!["excluded.bound.example".into()], ..store::load_settings() }).unwrap();
+        let (f, asked) = counting(Some("User-agent: Unbrowse\nDisallow: /"), Duration::ZERO);
+        assert_eq!(refuses_with(leaked(), &route_to(&["api.excluded.bound.example", "fine.bound.example"]), false, 1, JUDGE_DEADLINE, f), None);
+        assert!(asked.locked().is_empty(), "{:?}", asked.locked());
     }
 
     /// The cache holds at most `MAX_HOSTS`, dropping the oldest.

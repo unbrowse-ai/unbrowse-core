@@ -695,6 +695,9 @@ pub fn seeds_kept_body(settings: &store::Settings) -> bool {
 /// its content id, which every entry it serves is fetched by.
 pub async fn provide_all(node: &Node) {
     trim(node).await;
+    // What the node read of sites' opt-outs went with its last run: read again first, so a listing or a kept body whose
+    // site opted out for Unbrowse isn't announced again (`autolist::opted_out`, `listed_today`).
+    crate::autolist::opted_out(node).await;
     let on_disk: std::collections::HashSet<String> = recipe::kept_bodies().into_iter().map(|(c, _, _)| c).collect();
     let live: std::collections::HashSet<String> = store::load_routes().iter().filter(|r| listed_today(r)).map(|r| r.id.clone()).collect();
     let mut said = std::collections::HashSet::new();
