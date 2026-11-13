@@ -182,6 +182,8 @@ pub enum Clock {
     Millis,
     /// Seconds since 1970, 10 digits.
     Seconds,
+    /// No clock at all: an id drawn at random, written as a UUID is.
+    Random,
 }
 
 /// A fact about a file.

@@ -156,6 +156,7 @@ fn ways_of(graph: &Graph, step: &Step, loc: &Loc, class: &Class, open: &mut bool
             let clock = match clock {
                 crate::fresh::Clock::Millis => route::Clock::Millis,
                 crate::fresh::Clock::Seconds => route::Clock::Seconds,
+                crate::fresh::Clock::Random => route::Clock::Random,
             };
             if id.is_empty() {
                 return vec![way(0, Expr::text(value.as_str()))];
@@ -494,6 +495,33 @@ fn held_way(loc: &Loc, expr: &Expr) -> Option<Result<(String, Vec<Held>), &'stat
     Some(Ok((walked, held)))
 }
 
+/// The walk's value, the id and its clock, where `parts` are fixed texts and one made-up id, which may stand in them
+/// more than once. None for anything else: two ids, or a part that is neither.
+fn fresh_in_text(parts: &[Expr]) -> Option<(String, String, crate::fresh::Clock)> {
+    let mut found: Option<(&str, route::Clock)> = None;
+    let mut value = String::new();
+    for part in parts {
+        match part {
+            Expr::Text { is } => value.push_str(is),
+            Expr::Fresh { id, clock } => {
+                match found {
+                    Some((had, _)) if had != id => return None,
+                    _ => found = Some((id.as_str(), *clock)),
+                }
+                value.push_str(id);
+            }
+            _ => return None,
+        }
+    }
+    let (id, clock) = found?;
+    let clock = match clock {
+        route::Clock::Millis => crate::fresh::Clock::Millis,
+        route::Clock::Seconds => crate::fresh::Clock::Seconds,
+        route::Clock::Random => crate::fresh::Clock::Random,
+    };
+    Some((value, id.to_string(), clock))
+}
+
 /// The class of a graph's field that fills a hole as `expr` does, and the caller's words it holds. Err: what a graph
 /// cannot say.
 fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Class, Vec<Held>), (&'static str, String)> {
@@ -516,6 +544,12 @@ fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Cla
         Expr::Given { name } => Class::Input { name: name.clone(), secret: secret(name), default: None, optional: false },
         Expr::Cookie { name, .. } => Class::Minted { name: name.clone() },
         Expr::Read { step, at } => origin(step, at, None)?,
+        // A made-up id inside a longer value, as `from_graph` says a graph's fresh id: fixed text around one id, read
+        // anew for each call wherever it stood. Said back as that fresh id, the walk's value with the id in place.
+        Expr::Join { parts, with } if with.is_empty() && fresh_in_text(parts).is_some() => {
+            let (value, id, clock) = fresh_in_text(parts).expect("matched just above");
+            Class::Fresh { value, id, clock }
+        }
         Expr::Join { parts, with } if with.is_empty() && matches!(parts.as_slice(), [Expr::Text { .. }, Expr::Read { .. }, Expr::Text { .. }]) => {
             let [Expr::Text { is: before }, Expr::Read { step, at }, Expr::Text { is: after }] = parts.as_slice() else { unreachable!() };
             origin(step, at, Some((before.clone(), after.clone())))?
@@ -540,6 +574,7 @@ fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Cla
             clock: match clock {
                 route::Clock::Millis => crate::fresh::Clock::Millis,
                 route::Clock::Seconds => crate::fresh::Clock::Seconds,
+                route::Clock::Random => crate::fresh::Clock::Random,
             },
         },
         Expr::Pick { .. } => return Err(("a graph has no class for a value picked from a list in an earlier reply", String::new())),
@@ -820,6 +855,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
                         clock: match clock {
                             route::Clock::Millis => crate::fresh::Clock::Millis,
                             route::Clock::Seconds => crate::fresh::Clock::Seconds,
+                            route::Clock::Random => crate::fresh::Clock::Random,
                         },
                     }),
                     _ => None,
@@ -1449,6 +1485,38 @@ pub(crate) mod tests {
         assert_eq!(sent("start"), r#"{"query":"start","start":1}"#);
     }
 
+    /// An id the page draws at random on each visit (written as a UUID is) is made up afresh for every call, and the
+    /// same in every step of one call, whichever builder sends: a graph says it as a fresh id of no clock, and the
+    /// body as the same.
+    #[test]
+    fn an_id_drawn_at_random_is_made_up_afresh_by_the_body_as_by_the_graph() {
+        let mut graph = one_call();
+        let step = graph.steps.last_mut().unwrap();
+        let walked = "080dbce1-3f6b-4a45-b181-2c6c26f285ca";
+        step.url = format!("{}&sessionId={{query[sessionId]}}", step.url);
+        step.fields.push(crate::graph::Field { loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: walked.into(), id: walked.into(), clock: crate::fresh::Clock::Random } });
+        let body = from_graph(&graph, "shop.example");
+        let way = &body.steps[0].holes.iter().find(|h| h.at == route::Place::Query("sessionId".into())).unwrap().ways[0].expr;
+        assert_eq!(way, &Expr::Join { parts: vec![Expr::Fresh { id: walked.into(), clock: route::Clock::Random }], with: String::new() });
+        let sent = |fill_body: bool| {
+            let mut asked = Asked::default();
+            let _ = crate::replay::replay_by(&graph, &HashMap::from([("q".to_string(), "desk".to_string())]), &mut asked, fill_body);
+            asked.0.iter().find(|u| u.path() == "/api/search").and_then(|u| u.query_pairs().find(|(k, _)| k == "sessionId").map(|(_, v)| v.into_owned())).expect("the call sends an id")
+        };
+        for fill_body in [false, true] {
+            let id = sent(fill_body);
+            assert!(crate::fresh::a_random_id(&id) && id != walked, "a new id drawn for the call, not the walk's: {id}");
+        }
+        assert_eq!(to_graph(&body).map(|g| g.steps[0].fields.iter().any(|f| matches!(f.class, Class::Fresh { clock: crate::fresh::Clock::Random, .. }))).ok(), Some(true), "said back as the graph's own");
+        // Inside a longer value, as a graph's fresh id is when the page wraps it: said as a join, said back the same.
+        let step = graph.steps.last_mut().unwrap();
+        step.fields.retain(|f| f.loc != Loc::Query("sessionId".into()));
+        step.fields.push(crate::graph::Field { loc: Loc::Query("sessionId".into()), class: Class::Fresh { value: format!("s:{walked}:web"), id: walked.into(), clock: crate::fresh::Clock::Random } });
+        let back = to_graph(&from_graph(&graph, "shop.example")).expect("a fresh id in a longer value is said back");
+        let field = back.steps[0].fields.iter().find(|f| f.loc == Loc::Query("sessionId".into())).unwrap();
+        assert_eq!(field.class, Class::Fresh { value: format!("s:{walked}:web"), id: walked.into(), clock: crate::fresh::Clock::Random });
+    }
+
     /// The comparison is live in this crate's tests: a replay here is a request the filler was held to.
     #[test]
     fn a_replay_in_this_crates_tests_is_held_to_the_filler() {
@@ -1510,6 +1578,7 @@ pub(crate) mod tests {
             match clock {
                 route::Clock::Millis => self.now.to_string(),
                 route::Clock::Seconds => (self.now / 1000).to_string(),
+                route::Clock::Random => "080dbce1-3f6b-4a45-b181-2c6c26f285ca".to_string(),
             }
         }
         fn now_ms(&self) -> u64 {
