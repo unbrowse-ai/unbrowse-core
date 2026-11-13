@@ -192,31 +192,28 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
             }
             (Some(p), None) => {
                 unkept.push(site.clone());
-                let (_, back, _, _, _) = evidence(p);
-                format!("nothing kept to set it beside; the walks say the lab's pick heard and says its value back on {back} lines")
+                let (_, _, own, _, _) = evidence(p);
+                format!("nothing kept to set it beside; the walks say the lab's pick heard and says its value back on {own} lines of its own")
             }
             (None, Some(k)) => {
                 unsettled.push(site.clone());
-                let (t, back, _, _, _) = evidence(k);
-                format!("the walks settle nothing: no call both heard and says its value back on two lines; of the kept call they say {t:?} with {back} lines back")
+                let (t, back, own, _, _) = evidence(k);
+                format!("the walks settle nothing: no call both heard and says its value back on two lines of its own; of the kept call they say {t:?} with {back} lines back, {own} of them its own")
             }
             (Some(p), Some(k)) => {
                 differ.push(site.clone());
-                let (lt, lb, lo, lp, lr) = evidence(p);
-                let (kt, kb, _, kp, kr) = evidence(k);
+                // The pick reads whether a reply changed and how many lines of its own say the value.
+                let (lt, _, lo, lp, lr) = evidence(p);
+                let (kt, kb, ko, kp, kr) = evidence(k);
                 debug_assert_eq!(lt, Told::Hears);
-                // The rule reads whether a reply changed and how often it says the value; whether those lines are its
-                // own is said beside it, since a reply that changed for another reason says the value as often.
-                let caveat = if lo < 2 { format!("; but {lo} of the lab's {lb} lines are its own: the other walk's reply holds the rest, so it changed for another reason than the value") } else { String::new() };
-                let reason = match kt {
+                match kt {
                     Told::Deaf => "DIFFER: the walks favour the lab's pick: the kept call answered the same for both values".to_string(),
-                    Told::Unseen => format!("DIFFER: the walks say nothing of the kept call (the second walk made no such call, or its reply says too little to tell apart); of the lab's pick, that it heard and says its value back on {lb} lines"),
-                    Told::Hears if kb < 2 => format!("DIFFER: the walks favour the lab's pick: the kept call's reply changed but says its value back on {kb} line(s), the lab's on {lb}"),
-                    Told::Hears if kp && !lp => format!("DIFFER: both heard; the kept call is the page ({kb} lines back) and the lab's a call that says it back on {lb}, at least half as often: the same answer without the page around it"),
-                    Told::Hears if lr && !kr && kb * 2 >= lb.max(kb) => format!("DIFFER: both heard and say their value back as often ({lb} and {kb} lines); the lab's reads (GET) and the kept call sends a body"),
-                    Told::Hears => format!("DIFFER: both heard; the lab's pick says its value back on {lb} lines, the kept call on {kb}{}", if lp { " (the lab's is the page)" } else { "" }),
-                };
-                format!("{reason}{caveat}")
+                    Told::Unseen => format!("DIFFER: the walks say nothing of the kept call (the second walk made no such call, or its reply says too little to tell apart); of the lab's pick, that it heard and says its value back on {lo} lines of its own"),
+                    Told::Hears if ko < 2 => format!("DIFFER: the walks favour the lab's pick: the kept call's reply changed but says its value back on {ko} line(s) of its own ({kb} in all), the lab's on {lo}"),
+                    Told::Hears if kp && !lp => format!("DIFFER: both heard; the kept call is the page ({ko} lines of its own) and the lab's a call that says it back on {lo}, at least half as often: the same answer without the page around it"),
+                    Told::Hears if lr && !kr && ko * 2 >= lo.max(ko) => format!("DIFFER: both heard and say their value back as often ({lo} and {ko} lines of their own); the lab's reads (GET) and the kept call sends a body"),
+                    Told::Hears => format!("DIFFER: both heard; the lab's pick says its value back on {lo} lines of its own, the kept call on {ko}{}", if lp { " (the lab's is the page)" } else { "" }),
+                }
             }
         };
         println!("{site}: {verdict}\n    lab:  {ours}{}\n    kept: {theirs_said}", if same_both_ways { " (the same read the other way)" } else { "" });
