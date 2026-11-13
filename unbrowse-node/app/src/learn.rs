@@ -3257,6 +3257,14 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     }
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
+    // Another site's call whose answer lists nothing and holds none of what the goal asks for was told about the page
+    // (its address, its title, the word in it) and answers nothing: a route made of it hands every caller the same
+    // few lines. A search service the page uses on another site lists what it found, and is not this. A goal for one
+    // thing is left to the readers that judge one thing.
+    let elsewhere = url::Url::parse(page).ok().and_then(|p| p.host_str().map(site_of)).zip(e.url.host_str().map(site_of)).is_some_and(|(here, there)| here != there);
+    if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
+        return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
+    }
     if !h.has_shapes() {
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
@@ -6205,6 +6213,30 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// The walk that exposed it: a stays search whose page tells an advertising service, on another site, that the
+    /// page was opened, with the page's title and the caller's word in the address of that call. On one walk nothing
+    /// better stood, the call was picked "by the rule" with the engine's own reason that it held none of the goal's
+    /// fields, and every caller was handed its three kilobytes of script as the search's answer. A call to another
+    /// site that lists nothing and holds nothing of what was asked for was told about the page. It answers nothing.
+    #[test]
+    fn another_sites_call_that_lists_nothing_was_told_about_the_page_and_answers_nothing() {
+        let page = "https://www.stay.example/s/lamps/homes?s=lamps";
+        let asked = vec!["lamps".to_string()];
+        let told = walked("GET", "https://ads.elsewhere.example/conversion/1/?s=lamps&title=Lamps%20%7C%20Stay", r#"{"ok":1,"id":"abc"}"#, false);
+        let trace = Trace { exchanges: vec![told.clone()], inputs: vec![] };
+        let why = fails_goal(&told, "search stays", page, &asked, "", &trace);
+        assert!(why.as_deref().is_some_and(|w| w.contains("another site's call")), "{why:?}");
+        // A search service on another site that lists what it found is the page's search, and stands.
+        let found = walked("GET", "https://search.elsewhere.example/v2?q=lamps", r#"{"results":[{"title":"Lamps by the sea","price":"$90","url":"https://www.stay.example/h/1"},{"title":"Lamps house","price":"$70","url":"https://www.stay.example/h/2"},{"title":"Old lamps loft","price":"$60","url":"https://www.stay.example/h/3"}]}"#, false);
+        let trace = Trace { exchanges: vec![found.clone()], inputs: vec![] };
+        let why = fails_goal(&found, "search stays", page, &asked, "", &trace);
+        assert!(!why.as_deref().is_some_and(|w| w.contains("another site's call")), "{why:?}");
+        // The page's own site answering with little is judged by the other readers, not this one.
+        let own = walked("GET", "https://www.stay.example/api/ping?s=lamps", r#"{"ok":1,"id":"abc"}"#, false);
+        let trace = Trace { exchanges: vec![own.clone()], inputs: vec![] };
+        assert!(!fails_goal(&own, "search stays", page, &asked, "", &trace).as_deref().is_some_and(|w| w.contains("another site's call")));
     }
 
     /// The walk that exposed it: a shop's search was learned and the site answered two words differently, so the
