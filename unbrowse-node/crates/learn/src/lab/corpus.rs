@@ -47,8 +47,9 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
         };
         let open: Vec<String> = holes.iter().filter(|h| h.kind == Kind::Open).map(|h| h.at.to_string()).collect();
         let digests: Vec<String> = holes.iter().filter(|h| h.kind == Kind::Digest).map(|h| format!("{} = {}", h.at, serde_json::to_string(&h.ways[0].expr).unwrap_or_default())).collect();
+        let picks: Vec<String> = holes.iter().filter(|h| h.kind == Kind::Pick).map(|h| format!("{} = {}", h.at, serde_json::to_string(&h.ways[0].expr).unwrap_or_default())).collect();
         println!(
-            "{site}: {call}{}\n    {} places: {} fixed ({ties} of them tied to a reply by one walk), {} the caller's {slots:?}, {} the session's, {} read, {} the clock, {} digests {digests:?}, {} open {open:?}",
+            "{site}: {call}{}\n    {} places: {} fixed ({ties} of them tied to a reply by one walk), {} the caller's {slots:?}, {} the session's, {} read, {} the clock, {} digests {digests:?}, {} picks {picks:?}, {} open {open:?}",
             if lab.sightings(at)[1].is_none() { " (the second walk never made it)" } else { "" },
             holes.len(),
             count(Kind::Fixed),
@@ -57,6 +58,7 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
             count(Kind::Read),
             count(Kind::Clock),
             count(Kind::Digest),
+            count(Kind::Pick),
             count(Kind::Open),
         );
         let browsers = count(Kind::Browsers);

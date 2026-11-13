@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde_json::json;
-use unbrowse_route::{Algo, Answer, At, Built, Caller, Clock, Expr, FileFact, Form, Hole, How, Place, Route, Sent, Step, Stuck, Way, Why, World, Wrap, VERSION};
+use unbrowse_route::{Algo, Answer, At, Built, Caller, Clock, Expr, FileFact, Fits, Form, Hole, How, Place, Route, Sent, Step, Stuck, Way, Why, World, Wrap, VERSION};
 
 /// A world a test writes by hand.
 #[derive(Default)]
@@ -12,6 +12,8 @@ struct Hand {
     jar: HashMap<String, String>,
     /// A step's reply, as the values at the JSON pointers a test reads.
     replies: HashMap<String, HashMap<String, String>>,
+    /// A step's reply's lists, by step and pointer.
+    lists: HashMap<(String, String), Vec<serde_json::Value>>,
     now: u64,
 }
 
@@ -40,6 +42,9 @@ impl World for Hand {
     fn read(&self, step: &str, at: &At) -> Option<String> {
         let At::Json { pointer } = at else { return None };
         self.replies.get(step)?.get(pointer).cloned()
+    }
+    fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+        self.lists.get(&(step.to_string(), pointer.to_string())).cloned()
     }
     fn answered(&self, step: &str) -> bool {
         self.replies.contains_key(step)
@@ -460,4 +465,41 @@ fn a_program_runs_only_where_the_world_runs_one() {
     assert_eq!((no_runner.at, no_runner.why), (Some(Place::Header("x-sig".into())), Why::Needs(2)));
     let route = Route { v: VERSION, site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false } };
     assert!(route.holds_code(), "a body that holds a program is never shared");
+}
+
+/// A city's id, picked from the list an earlier reply gave: the first item whose name is the caller's city, in the
+/// list's order. None that fits stops the call; two that fit give the first.
+#[test]
+fn a_pick_takes_the_first_item_of_a_list_that_fits() {
+    let cities = |names: &[&str]| names.iter().enumerate().map(|(n, name)| json!({ "name": name, "id": format!("c{n}"), "region": { "code": format!("r{n}") } })).collect::<Vec<_>>();
+    let world = |names: &[&str], city: &str| Hand { lists: HashMap::from([(("x0".to_string(), "/data/cities".to_string()), cities(names))]), ..Hand::default() }.slot("city", city);
+    let pick = |fits: Fits, take: &str| Expr::Pick { step: "x0".into(), list: "/data/cities".into(), fits, take: take.into() };
+    let by_name = || Fits::Equals { at: "/name".into(), is: Box::new(slot("city")) };
+    let s = |expr: Expr| step("GET", "https://air.example/fares", vec![hole(Place::Query("city".into()), expr)]);
+    // Fits one.
+    assert_eq!(built(&s(pick(by_name(), "/id")), &mut world(&["Lisbon", "Porto", "Faro"], "Porto")).url.as_str(), "https://air.example/fares?city=c1");
+    assert_eq!(built(&s(pick(by_name(), "/region/code")), &mut world(&["Lisbon", "Porto"], "Lisbon")).url.as_str(), "https://air.example/fares?city=r0");
+    // Fits none: the call stops, as at a value the reply was to hold and did not.
+    assert_eq!(stuck(&s(pick(by_name(), "/id")), &mut world(&["Lisbon", "Porto"], "Madrid")).why, Why::Source { step: "x0".into() });
+    // Fits two: the first, in the list's order.
+    let holds = Fits::Holds { at: "/name".into(), is: Box::new(slot("city")) };
+    assert_eq!(built(&s(pick(holds, "/id")), &mut world(&["Porto Santo", "Porto", "Oporto"], "porto")).url.as_str(), "https://air.example/fares?city=c0");
+    // A list the reply does not hold stops the call too.
+    assert_eq!(stuck(&s(pick(by_name(), "/id")), &mut Hand::default().slot("city", "Porto")).why, Why::Source { step: "x0".into() });
+    // A pick reads its step, and names the slot it is held to.
+    let p = pick(by_name(), "/id");
+    assert_eq!((p.reads(), p.slots()), (vec!["x0"], vec!["city"]));
+}
+
+/// A pick is data: it reads back as it was written, and a condition this evaluator does not know refuses the body.
+#[test]
+fn a_pick_reads_back_and_an_unknown_condition_does_not_read() {
+    let pick = Expr::Pick { step: "x0".into(), list: "/items".into(), fits: Fits::Holds { at: "/title".into(), is: Box::new(Expr::Written { of: Box::new(slot("q")), how: How::Lower }) }, take: "/id".into() };
+    let written = serde_json::to_string(&pick).unwrap();
+    assert_eq!(serde_json::from_str::<Expr>(&written).unwrap(), pick);
+    let unknown = written.replace("\"when\":\"holds\"", "\"when\":\"matches\"");
+    assert_ne!(unknown, written);
+    assert!(serde_json::from_str::<Expr>(&unknown).is_err(), "a condition this node does not know");
+    let free = r#"{"op":"pick","step":"x0","list":"/items","take":"/id","fits":{"when":"equals","at":"/a","is":{"op":"text","is":"x"},"code":"item.a > 1"}}"#;
+    assert!(serde_json::from_str::<Expr>(free).is_err(), "no free-form predicate rides on a known one");
 }

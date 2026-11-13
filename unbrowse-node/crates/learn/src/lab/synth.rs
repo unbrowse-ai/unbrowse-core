@@ -44,6 +44,8 @@ pub enum Kind {
     /// A digest of parts of its own request and of the session, made anew for every call once the rest of the
     /// request is built.
     Digest,
+    /// Picked from a list an earlier reply gave: the place inside the item of the list that fits, on every walk.
+    Pick,
     /// A header the browser writes by itself (its hints, its fetch metadata), which moved between the walks as the
     /// browser's own state did. It is sent as the walk's browser sent it.
     Browsers,
@@ -114,6 +116,8 @@ pub struct Lab<'a> {
     pub walks: &'a [Walk<'a>],
     /// Where each other walk made each call of the first ([`pairs`]), read once per walk.
     paired: RefCell<HashMap<usize, HashMap<usize, usize>>>,
+    /// Each reply's JSON (`Exchange::own_json`), by walk and place, read once.
+    json: RefCell<HashMap<(usize, usize), Option<std::rc::Rc<serde_json::Value>>>>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -140,6 +144,10 @@ impl route::World for Sighted<'_, '_> {
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.lab.sightings(crate::body::exchange_of(step)?)[self.walk].filter(|&i| i < self.at)?;
         extract(&self.lab.walks[self.walk].trace.exchanges[source], &crate::body::at_back(at))
+    }
+    fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+        let source = self.lab.sightings(crate::body::exchange_of(step)?)[self.walk].filter(|&i| i < self.at)?;
+        self.lab.json_of(self.walk, source)?.pointer(pointer)?.as_array().cloned()
     }
     fn answered(&self, step: &str) -> bool {
         crate::body::exchange_of(step).is_some_and(|e| self.lab.sightings(e)[self.walk].is_some_and(|i| i < self.at))
@@ -256,7 +264,77 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()) }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()) }
+    }
+
+    /// The JSON walk `walk`'s call at `at` answered with (`Exchange::own_json`), read once.
+    fn json_of(&self, walk: usize, at: usize) -> Option<std::rc::Rc<serde_json::Value>> {
+        if let Some(json) = self.json.borrow().get(&(walk, at)) {
+            return json.clone();
+        }
+        let json = self.walks.get(walk)?.trace.exchanges.get(at)?.own_json().map(std::rc::Rc::new);
+        self.json.borrow_mut().insert((walk, at), json.clone());
+        json
+    }
+
+    /// The value sits in an item of a list an earlier reply of the first walk gave, at one place inside the item;
+    /// the item is the one a condition picks. Each candidate is a list on the way to the value in that reply, the
+    /// value's place inside its item, and a condition the item meets there: one of its fields is the caller's value
+    /// written some way, or holds it; or is the value another place of this request sends; or is a fixed text. In a
+    /// fixed order (the nearest reply first, each reply's leaves and each item's fields in their order), so a body
+    /// is the same bytes written twice. Whether it picks what each walk sent is for [`Lab::rebuilds`] to say.
+    fn pick(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Vec<Expr> {
+        let first = &seen[0];
+        let asked = self.askable(seen, loc, true);
+        let own_key = |k: &str| matches!(loc, Loc::Query(q) if q == k);
+        let query: Vec<(String, String)> = first.exchange.url.query_pairs().filter(|(k, _)| !own_key(k)).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let mut out = Vec::new();
+        for j in (0..first.at).rev() {
+            let Some(json) = self.json_of(first.walk, j) else { continue };
+            for (pointer, leaf) in crate::slots::json_leaves(&json) {
+                if leaf != values[0] {
+                    continue;
+                }
+                // Each list on the way to the value: the pointer up to a place in it, the place, and the rest.
+                let parts: Vec<&str> = pointer.split('/').collect();
+                for k in 1..parts.len() {
+                    if parts[k].parse::<usize>().is_err() {
+                        continue;
+                    }
+                    let list = parts[..k].join("/");
+                    let take: String = parts[k + 1..].iter().map(|p| format!("/{p}")).collect();
+                    if !json.pointer(&list).is_some_and(serde_json::Value::is_array) {
+                        continue;
+                    }
+                    let Some(item) = json.pointer(&format!("{list}/{}", parts[k])) else { continue };
+                    let step = crate::body::step_id(j);
+                    let mut push = |fits: route::Fits| out.push(Expr::Pick { step: step.clone(), list: list.clone(), fits, take: take.clone() });
+                    for (at, field) in crate::slots::json_leaves(item) {
+                        if at == take || field.is_empty() {
+                            continue;
+                        }
+                        for (_, name, theirs) in &asked {
+                            for hows in writings() {
+                                let written = hows.iter().fold(theirs[0].to_string(), |v, how| how.write(&v));
+                                let is = || Box::new(written_as(Self::slot(name, theirs[0]), &hows));
+                                if field == written {
+                                    push(route::Fits::Equals { at: at.clone(), is: is() });
+                                } else if written.chars().count() >= 2 && field.to_lowercase().contains(&written.to_lowercase()) {
+                                    push(route::Fits::Holds { at: at.clone(), is: is() });
+                                }
+                            }
+                        }
+                        for (key, sent) in &query {
+                            if field == *sent {
+                                push(route::Fits::Equals { at: at.clone(), is: Box::new(Expr::Sent { part: route::Sent::Query(key.clone()) }) });
+                            }
+                        }
+                        push(route::Fits::Equals { at: at.clone(), is: Box::new(Expr::text(field.as_str())) });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Where each walk made the call the first walk made at `at` (`sighting::sightings`), each other walk paired with
@@ -549,6 +627,8 @@ impl<'a> Lab<'a> {
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
                 // An expression of standard operations over the request: rung 1 (`learn.rung`).
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
+            } else if let Some(expr) = kept(self.pick(&seen, &slot.loc, &values)) {
+                out.push(hole(Kind::Pick, vec![way(expr)], None));
             } else {
                 // Nothing makes what every sighting sent. Where the first walk alone reads the place as the caller's,
                 // that reading is kept as its way: sent as walked, the place would send the first walk's word to
@@ -885,6 +965,47 @@ pub(crate) mod tests {
         let body = crate::lab::compile::step(&Lab::new(&walks), 0).unwrap();
         let place = body.holes.iter().find(|h| h.at == route::Place::Query("query".into())).unwrap();
         assert!(place.open && place.ways[0].expr.slots() == ["s"], "the step's hole is open and still asks the caller: {place:?}");
+    }
+
+    /// A value read from a different item of a list on each walk, the one whose name is the word the walk was asked,
+    /// is picked from that list by the caller's word: not read at one place, and not open. A graph has no class for a
+    /// pick, and says so; written twice, the body is the same bytes.
+    #[test]
+    fn a_value_picked_from_a_list_by_the_callers_word_is_a_pick() {
+        let cities = r#"{"cities":[{"name":"Lisbon","id":"c-11"},{"name":"Porto","id":"c-27"},{"name":"Faro","id":"c-34"}]}"#;
+        let walked = |word: &str, id: &str| trace(vec![call("GET", "https://air.example/api/cities", &[], None, cities), call("GET", &format!("https://air.example/api/fares?to={id}&q={word}"), &[], None, "{}")]);
+        let (first, second) = (walked("Porto", "c-27"), walked("Faro", "c-34"));
+        let walks = [walk(&first, &[("q", "Porto")]), walk(&second, &[("q", "Faro")])];
+        let holes = Lab::new(&walks).holes(1);
+        let to = at(&holes, &query("to"));
+        assert_eq!(to.kind, Kind::Pick);
+        assert_eq!(the_way(to), &Expr::Pick { step: "x0".into(), list: "/cities".into(), fits: route::Fits::Equals { at: "/name".into(), is: Box::new(Lab::slot("q", "Porto")) }, take: "/id".into() });
+        let body = crate::lab::compile::route(&Lab::new(&walks), 1, "air.example").unwrap();
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0", "x1"], "the list's call comes before the pick");
+        assert_eq!(serde_json::to_string(&crate::lab::compile::route(&Lab::new(&walks), 1, "air.example").unwrap()).unwrap(), serde_json::to_string(&body).unwrap());
+        let refused = crate::body::to_graph(&body).unwrap_err();
+        assert_eq!((refused.at, refused.why), (Some(route::Place::Query("to".into())), "a graph has no class for a value picked from a list in an earlier reply"));
+    }
+
+    /// A value that moved with nothing the caller asked, the id of the list's item the reply marks as the current
+    /// one, is picked by that mark: the item whose field is the same fixed text on every walk.
+    #[test]
+    fn a_value_that_moved_with_nothing_asked_is_picked_by_the_lists_own_mark() {
+        let walked = |word: &str, sessions: &str, id: &str| trace(vec![call("GET", "https://shop.example/api/sessions", &[], None, sessions), call("GET", &format!("https://shop.example/api/search?q={word}&session={id}"), &[], None, "{}")]);
+        let (first, second) = (
+            walked("lamp", r#"{"sessions":[{"id":"s-9f2a","current":false},{"id":"s-4c1d","current":true}]}"#, "s-4c1d"),
+            walked("desk", r#"{"sessions":[{"id":"s-77b0","current":true},{"id":"s-2e95","current":false},{"id":"s-0aa3","current":false}]}"#, "s-77b0"),
+        );
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(1);
+        let session = at(&holes, &query("session"));
+        assert_eq!(session.kind, Kind::Pick);
+        assert_eq!(the_way(session), &Expr::Pick { step: "x0".into(), list: "/sessions".into(), fits: route::Fits::Equals { at: "/current".into(), is: Box::new(Expr::text("true")) }, take: "/id".into() });
+        // A list whose items say nothing that picks the one sent on both walks leaves the place open.
+        let blind = |word: &str, ids: &str, id: &str| trace(vec![call("GET", "https://shop.example/api/sessions", &[], None, ids), call("GET", &format!("https://shop.example/api/search?q={word}&session={id}"), &[], None, "{}")]);
+        let (first, second) = (blind("lamp", r#"{"sessions":[{"id":"s-9f2a"},{"id":"s-4c1d"}]}"#, "s-4c1d"), blind("desk", r#"{"sessions":[{"id":"s-77b0"},{"id":"s-2e95"}]}"#, "s-77b0"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        assert_eq!(at(&Lab::new(&walks).holes(1), &query("session")).kind, Kind::Open);
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.
