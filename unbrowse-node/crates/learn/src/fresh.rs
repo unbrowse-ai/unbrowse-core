@@ -25,6 +25,14 @@ pub enum Clock {
     Millis,
     /// Seconds since the Unix epoch, 10 digits.
     Seconds,
+    /// No clock at all: an id drawn at random, written as a UUID is (`080dbce1-3f6b-4a45-b181-2c6c26f285ca`).
+    Random,
+}
+
+/// Whether a value is written as a UUID is: thirty-two hex digits in groups of 8, 4, 4, 4 and 12.
+pub fn a_random_id(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.iter().map(|g| g.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12] && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 const DAY_SECS: i64 = 86_400;
@@ -43,6 +51,18 @@ pub fn make(clock: Clock, n: usize) -> String {
     match clock {
         Clock::Millis => (now_millis() + n as i64).to_string(),
         Clock::Seconds => (now_millis() / 1000 + n as i64).to_string(),
+        Clock::Random => {
+            // The standard library's own randomly keyed hasher is draw enough for an id nobody has to guess.
+            use std::hash::{BuildHasher, Hasher};
+            let draw = |salt: usize| {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_usize(salt);
+                h.write_i64(now_millis());
+                format!("{:016x}", h.finish())
+            };
+            let hex = format!("{}{}", draw(n), draw(n + 1));
+            format!("{}-{}-4{}-a{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32])
+        }
     }
 }
 
@@ -105,6 +125,8 @@ fn near(reading: &str, clock: Clock, at: i64) -> bool {
     match clock {
         Clock::Millis => (v / 1000 - at).abs() <= MADE_WITHIN_SECS,
         Clock::Seconds => (v - at).abs() <= MADE_WITHIN_SECS,
+        // A random id reads as no time at all.
+        Clock::Random => false,
     }
 }
 

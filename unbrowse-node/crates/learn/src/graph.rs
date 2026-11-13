@@ -1321,6 +1321,11 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
             }
             if same || value.len() < MIN_TRACEABLE {
                 Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+            } else if crate::fresh::a_random_id(value) && in_b.is_some_and(crate::fresh::a_random_id) {
+                // An id drawn at random on each visit, that no answer handed over: the page makes one up for the
+                // call (a session of searching, a request's own name), and a route makes up its own. One sighting
+                // cannot tell it from an id the site issued once; two show it move with nothing behind it.
+                Class::Fresh { value: value.into(), id: value.into(), clock: crate::fresh::Clock::Random }
             } else if let Some(origin) = find_in_static(a, i, value) {
                 // It moved between the two visits, and a script the page loaded spells it out: that script was
                 // written for the visit, and is asked again for each call. One sighting cannot tell it from a
@@ -2593,6 +2598,25 @@ mod page_read_tests {
         let class_of = |t: &Trace| build(std::slice::from_ref(t), |e: &Exchange| e.url.path() == "/v1/search").unwrap().steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("visitor_id".into())).map(|f| f.class.clone()).unwrap();
         assert!(!matches!(class_of(&visit(false)), Class::Minted { .. }), "kept as the walk sent it: {:?}", class_of(&visit(false)));
         assert!(matches!(class_of(&visit(true)), Class::Minted { .. }), "sent to this host, it is the jar's: {:?}", class_of(&visit(true)));
+    }
+
+    /// The walk that exposed it: a games site whose search call carries a `sessionId` the page draws at random on
+    /// each visit. Two walks showed it move with nothing behind it, the call was read as needing the page, and the
+    /// first route stood with the walked id frozen in it. An id written as a random one is, moved between two visits
+    /// and handed over by no answer, is made up afresh for each call.
+    #[test]
+    fn an_id_drawn_at_random_each_visit_is_made_up_afresh() {
+        let visit = |word: &str, session: &str| {
+            let call = ex("GET", &format!("https://api.games.example/search?q={word}&sessionId={session}&pageType=all"), "application/json", r#"{"results":[{"name":"a"},{"name":"b"}]}"#, None);
+            Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("q", word)] }
+        };
+        let (first, second) = (visit("racing", "080dbce1-3f6b-4a45-b181-2c6c26f285ca"), visit("obby", "3a034e78-8a0a-4fec-86e2-4100927d74e0"));
+        let two = build(&[first.clone(), second], |e: &Exchange| e.url.path() == "/search").unwrap();
+        let class = two.steps[0].fields.iter().find(|f| f.loc == Loc::Query("sessionId".into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class, Class::Fresh { clock: crate::fresh::Clock::Random, .. }), "{class:?}");
+        let made = crate::fresh::make(crate::fresh::Clock::Random, 0);
+        assert!(crate::fresh::a_random_id(&made) && made != crate::fresh::make(crate::fresh::Clock::Random, 0), "{made}");
+        assert!(!crate::fresh::a_random_id("9f36aeafbe60771e321a7cc95a78140772ab3e96"));
     }
 
     /// The walk that exposed it: a site whose search is an embedded widget. The widget's loader script carries the
