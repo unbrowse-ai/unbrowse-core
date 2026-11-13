@@ -669,7 +669,8 @@ fn is_candidate(e: &Exchange, site: &str) -> bool {
         }
     }
     // Data is data however it is sent: a search that streams its results as events of JSON (`text/event-stream`), or one
-    // read back inside the name its own address gave it, answers with them as much as one that sends them at once.
+    // read back inside the name its own address gave it, or one whose whole body is the data encoded again as text, answers
+    // with them as much as one that sends them at once (`Exchange::own_json` reads them all).
     let json = e.response_mime.contains("json") || e.response_body.as_deref().is_some_and(|b| b.trim_start().starts_with(['{', '['])) || e.own_json().is_some();
     // And it answers in a form the route's call can read back (`RouteClient`): JSON, events of it, a page's state, or text
     // the site serves as data. One read as none of them (chunks of markup joined by a separator) would answer every
@@ -1483,7 +1484,7 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
             };
             let Some(f) = target.fields.iter_mut().find(|f| f.loc == Loc::Path(n)) else { return route };
             f.class = Class::Constant { value: word.clone(), origin: None };
-            target.held.push(Held { loc: Loc::Path(n), input: name, sits: word, written: Written::Plain });
+            target.held.push(Held { loc: Loc::Path(n), input: name, sits: word, written: Written::Plain, inside: None });
             target.held.len() - 1
         }
     };
@@ -1577,7 +1578,7 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
             words
                 .iter()
                 .filter(|(name, d)| value != d && value.matches(d.as_str()).count() == 1 && !target.held.iter().any(|h| h.loc == *loc && h.input == *name))
-                .map(|(name, d)| Held { loc: loc.clone(), input: name.clone(), sits: d.clone(), written: Written::Plain })
+                .map(|(name, d)| Held { loc: loc.clone(), input: name.clone(), sits: d.clone(), written: Written::Plain, inside: None })
                 .collect::<Vec<_>>()
         })
         .collect();
