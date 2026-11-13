@@ -379,6 +379,11 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         !s.held.is_empty()
             || s.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::graph::Class::Input { .. } | unbrowse_learn::graph::Class::File { .. }))
     });
+    // A page read whole that says it wants a person is the site's check, whatever its status: never an answer. Only
+    // a short page: a long one that mentions the word among its results is a page about it.
+    if ok && data.get("title").is_some() && data.get("text").and_then(Value::as_str).is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t)) {
+        return Some(json!("the site answered with a page that asks for a person, not the page asked for"));
+    }
     // A page read whole is held to it even where the route sends the value: a page for a search says the search
     // somewhere, in its title, its heading or its results, and one that says no word of it is another page the site
     // put in the way (a country to choose, a notice), read back as if it were the results.

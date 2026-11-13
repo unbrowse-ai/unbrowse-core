@@ -392,7 +392,7 @@ impl Page for CdpPage {
         // generic words the test bank labels a challenge by, never a vendor's name; the agent's look settles it.
         let lower = text.to_lowercase();
         let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        let cue = says(&["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check"]);
+        let cue = wants_a_person(&lower);
         // The site's own word that the check was passed, on the page itself: a code challenge whose page stays put.
         let passed = says(&["验证成功", "verification successful", "captcha is passed", "challenge success"]);
         let asks = !answered && !passed && (at.as_ref().is_some_and(|at| page_act::asks_a_person(&html, at)) || cue);
@@ -406,6 +406,27 @@ impl Page for CdpPage {
 
     fn settle(&mut self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms.min(20_000)));
+    }
+}
+
+/// Whether a page says, in its own words, that it wants a person: a code to type, a box to tick, a slide. The words a
+/// page uses for the ask, never a vendor's name. One reading, for the page an agent is shown and for the page a
+/// route read back: a check handed over as a route's answer is a wrong success.
+pub(crate) fn wants_a_person(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "confirm you’re human", "confirm you're human", "confirm you are human", "prove your humanity", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check", "unusual browser activity", "unusual traffic"]
+        .iter()
+        .any(|w| lower.contains(w))
+}
+
+#[cfg(test)]
+mod wants_tests {
+    /// The walk that exposed it: a shop's check ("check the box to confirm you’re human") read back as a route's
+    /// answer and handed over as ok. A results page that mentions none of it does not ask.
+    #[test]
+    fn a_page_that_says_it_wants_a_person_is_one_that_asks() {
+        assert!(super::wants_a_person("We’re noticing unusual browser activity\nCheck the box to confirm you’re human."));
+        assert!(!super::wants_a_person("1-48 of over 30,000 results for flask\nSort by: Featured"));
     }
 }
 
