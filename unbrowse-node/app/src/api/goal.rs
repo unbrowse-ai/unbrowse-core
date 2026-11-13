@@ -1064,7 +1064,7 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
             continue;
         }
         let shape = pieces(&at);
-        let taken: HashMap<usize, &String> = step
+        let mut taken: HashMap<usize, &String> = step
             .fields
             .iter()
             .filter_map(|f| match (&f.loc, &f.class) {
@@ -1072,6 +1072,21 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
                 _ => None,
             })
             .collect();
+        // A piece the step writes the caller's value into whole (`held`) is that input's too: a page that writes one
+        // value in two places (`/tag/lamps/?q=lamps`) is the same page asked another value when both have moved, and
+        // an address for it is called, not walked again.
+        let whole = |k: usize, sits: &str| {
+            step.fields.iter().any(|f| f.loc == Loc::Path(k) && matches!(&f.class, Class::Constant { value, .. } | Class::Unconfirmed { value } if value.eq_ignore_ascii_case(sits)))
+        };
+        for h in &step.held {
+            if let Loc::Path(k) = h.loc {
+                if whole(k, &h.sits) {
+                    taken.entry(k).or_insert(&h.input);
+                }
+            }
+        }
+        // Where the step writes the value with dashes for its spaces, the piece is read back with spaces for its dashes.
+        let dashed = |k: usize| step.held.iter().any(|h| h.loc == Loc::Path(k) && h.written == unbrowse_learn::Written::Dashed);
         // A piece the step fills from elsewhere (an earlier answer) is the one its page had.
         let fixed = |k: usize, want: &String| match (want.starts_with('{'), &root) {
             (false, _) => Some(want.clone()),
@@ -1083,7 +1098,10 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
         if !fits {
             continue;
         }
-        let read: HashMap<String, String> = taken.iter().map(|(k, name)| ((*name).clone(), as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]))).collect();
+        let read: HashMap<String, String> = taken
+            .iter()
+            .map(|(k, name)| ((*name).clone(), if dashed(*k) { segments[*k].replace('-', " ") } else { as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]) }))
+            .collect();
         if !read.is_empty() {
             return read;
         }
