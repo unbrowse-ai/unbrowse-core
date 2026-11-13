@@ -93,29 +93,35 @@ fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
     u.to_string()
 }
 
-/// Whether `text` carries something the session holds, however many times the address wrote it over: read as
-/// written, then decoded until decoding changes nothing.
-pub(super) fn of_the_session(text: &str, held: &[String]) -> bool {
-    let mut said = text.to_string();
+/// Every way `text` reads: as written, then decoded until decoding changes nothing. None when it is still changing
+/// after [`DECODED_MOST`] readings: nothing a page wrote to be read, so it is never shown.
+fn readings(text: &str) -> Option<Vec<String>> {
+    let mut all = vec![text.to_string()];
     for _ in 0..DECODED_MOST {
-        if held.iter().any(|h| !h.is_empty() && said.contains(h.as_str())) {
-            return true;
+        let last = &all[all.len() - 1];
+        let once = percent_encoding::percent_decode_str(last).decode_utf8_lossy().into_owned();
+        if once == *last {
+            return Some(all);
         }
-        let once = percent_encoding::percent_decode_str(&said).decode_utf8_lossy().into_owned();
-        if once == said {
-            return false;
-        }
-        said = once;
+        all.push(once);
     }
-    // Still changing after that many readings: nothing a page wrote to be read, so it is not shown.
-    true
+    None
 }
 
-/// Whether a piece of an address is written as a key and not as a word: a long run of hex, or a long unbroken run
-/// mixing letters and digits. The walk's log does not always say what a page kept in its storage or computed, so a
-/// piece written this way is named to a proposer whoever holds it; a proposer reads a site by its words.
+/// Whether `text` carries something the session holds, however many times the address wrote it over.
+pub(super) fn of_the_session(text: &str, held: &[String]) -> bool {
+    readings(text).is_none_or(|all| all.iter().any(|said| held.iter().any(|h| !h.is_empty() && said.contains(h.as_str()))))
+}
+
+/// Whether a piece of an address is written as a key and not as a word, however many times it was written over: a
+/// long run of hex, or a long unbroken run mixing letters and digits. The walk's log does not always say what a page
+/// kept in its storage or computed, so a piece written this way is named to a proposer whoever holds it; a proposer
+/// reads a site by its words.
 pub(super) fn reads_as_a_key(piece: &str) -> bool {
-    let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().into_owned();
+    readings(piece).is_none_or(|all| all.iter().any(|said| written_as_a_key(said)))
+}
+
+fn written_as_a_key(said: &str) -> bool {
     let hex = said.chars().filter(char::is_ascii_hexdigit).count();
     if hex >= KEY_HEX_LEAST && said.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && said.chars().any(|c| c.is_ascii_digit()) {
         return true;
@@ -474,6 +480,8 @@ mod tests {
         // named all the same, and a piece written as words is shown.
         assert_eq!(call("/api/u/k7Qm2xP9aL4tZ8/items"), "GET shop.example/api/u/{session}/items");
         assert_eq!(call("/api/u/3f2a9c21-77e4-4b1a-9d0e-5a6b7c8d9e0f"), "GET shop.example/api/u/{session}");
+        assert_eq!(call("/api/u/%256B%2537%2551%256D%2532%2578%2550%2539%2561%254C%2534%2574%255A%2538/items"), "GET shop.example/api/u/{session}/items", "written over twice");
+        assert!(reads_as_a_key("%25252525256B") && !reads_as_a_key("lamp%2520shade"), "still changing after every reading is never shown; a word written over is a word");
         assert_eq!(call("/p/brass-lamp-shade-2024/reviews"), "GET shop.example/p/brass-lamp-shade-2024/reviews");
         assert_eq!(call("/v2/search/iphone%2015"), "GET shop.example/v2/search/iphone%2015");
         let shown = address_shown("https://shop.example/s?q=brass&reset=Zx81kQ0pLm#frag", &["brass".to_string()], &[]);
