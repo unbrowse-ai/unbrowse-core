@@ -109,6 +109,44 @@ pub fn answered(e: &Exchange) -> bool {
     (200..300).contains(&e.status) && !body.trim().is_empty() && !(e.is_main_document() && crate::page::a_door(e.status, body, &e.url))
 }
 
+/// Whether `b` is the call `a` made again within one walk, for its next page or with a filter set, or the page asking
+/// twice: the same method and address (host and path), the same query keys, and the same value wherever both bodies
+/// hold, at their top, one that reads as a name (letters, no digits: a GraphQL `operationName`), the caller's own
+/// values (`asked`) aside. A cursor, or a filter's choice (a query's `sort=price`, a body's variables) may differ;
+/// another method at the same address (`method=photos.search` with its own keys, beside `tags.getRelated`) is another
+/// call. A later page may add the cursor or session token the previous answer handed it (`feedSessionId`, `next`): a
+/// key one of them sends and the other not, whose value is no word, does not tell them apart; one whose value is a
+/// word does.
+///
+/// The node's `learn.rs` holds the same reading (`same_operation`, which its callers hold to one address themselves),
+/// and is the copy to point at this one when `app/` is next touched. Two walks' calls are paired by another question,
+/// [`pairs`].
+pub fn made_again(a: &Exchange, b: &Exchange, asked: &[&str]) -> bool {
+    if a.method != b.method || a.url.host_str() != b.url.host_str() || a.url.path() != b.url.path() {
+        return false;
+    }
+    let name = |v: &str| !v.is_empty() && v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit()) && !asked.contains(&v);
+    let query = |e: &Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<std::collections::BTreeMap<_, _>>();
+    let (qa, qb) = (query(a), query(b));
+    if qa.keys().ne(qb.keys()) {
+        // Two operations at one address name themselves in a common key: a word that differs there is another call.
+        if qa.iter().any(|(k, v)| qb.get(k).is_some_and(|w| v != w && name(v) && name(w))) {
+            return false;
+        }
+        let only = |x: &std::collections::BTreeMap<String, String>, y: &std::collections::BTreeMap<String, String>| x.iter().filter(|(k, _)| !y.contains_key(*k)).all(|(_, v)| !name(v));
+        if !(only(&qa, &qb) && only(&qb, &qa)) {
+            return false;
+        }
+    }
+    let json = |e: &Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+    match (json(a), json(b)) {
+        (Some(serde_json::Value::Object(ja)), Some(serde_json::Value::Object(jb))) => {
+            !ja.iter().any(|(k, va)| matches!((va, jb.get(k)), (serde_json::Value::String(x), Some(serde_json::Value::String(y))) if name(x) && name(y) && x != y))
+        }
+        _ => true,
+    }
+}
+
 /// Where each walk made the call the first walk made at `at` ([`pairs`]): `at` itself for the first. None for a
 /// walk that never made it.
 pub fn sightings(walks: &[Walk], at: usize) -> Vec<Option<usize>> {
@@ -219,6 +257,25 @@ pub(crate) mod tests {
         let first = trace(vec![page("lamp", "1")]);
         let second = trace(vec![page("desk", "2"), page("desk", "1"), page("desk", "1")]);
         assert_eq!(sightings(&[walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])], 0), [Some(0), Some(1)]);
+    }
+
+    /// A call a walk makes again is one call: its next page, adding the cursor its previous answer handed it, or the
+    /// page asking twice, the same request. A filter's word, another method at one address, another operation's name
+    /// in the body: another call. (The node's `same_operation` cases.)
+    #[test]
+    fn a_call_made_again_within_a_walk_is_one_call() {
+        let get = |u: &str| call("GET", u, &[], None, "{}");
+        let first = get("https://shop.example/api/search?query=lamp&page=0");
+        assert!(made_again(&first, &get("https://shop.example/api/search?query=lamp&page=1&feedSessionId=8f14e45f"), &["lamp"]), "the later page is the same call");
+        assert!(made_again(&first, &get("https://shop.example/api/search?query=lamp&page=0"), &["lamp"]), "the page asking twice");
+        assert!(!made_again(&first, &get("https://shop.example/api/search?query=lamp&page=0&sort=relevance"), &["lamp"]), "a filter's word is another operation");
+        assert!(!made_again(&first, &get("https://shop.example/api/other?query=lamp&page=0"), &["lamp"]), "another address");
+        let tags = get("https://api.photos.example/services/rest?tag=lighthouse&method=photos.tags.getRelated&format=json");
+        let photos = get("https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=1");
+        let page2 = get("https://api.photos.example/services/rest?text=lighthouse&method=photos.photos.search&format=json&page=2");
+        assert!(!made_again(&tags, &photos, &["lighthouse"]) && made_again(&photos, &page2, &["lighthouse"]), "another method at one address is no repeat");
+        let gql = |op: &str| call("POST", "https://shop.example/graphql", &[], Some(&format!(r#"{{"operationName":"{op}","variables":{{"q":"lamp","page":2}}}}"#)), "{}");
+        assert!(!made_again(&gql("Search"), &gql("Menu"), &["lamp"]) && made_again(&gql("Search"), &gql("Search"), &["lamp"]), "an operation's name in the body");
     }
 
     fn url(u: &str) -> url::Url {
