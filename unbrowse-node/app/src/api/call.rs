@@ -70,13 +70,25 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
     }))
 }
 
+/// The longest a caller waits for the node's second look at a site before its own ask goes ahead.
+pub(crate) const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a call of `route` may need the site's one browser, which a second look may be holding: the page signs
+/// it, or a step of it is the browser's to make.
+pub(super) fn waits_for_the_browser(route: &store::Route) -> bool {
+    route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed() || s.needs_browser)
+}
+
 /// A route called by an agent straight after it was learned: the node is still holding that route to a second walk,
 /// in the site's one browser. The call waits for the verdict, as a goal for the page does, so it runs the route
 /// that stood, and a repair it may need finds the browser free and not a page half loaded under another walk.
 pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
-    if let Some(root) = store::load_route(&id).map(|r| r.root) {
+    // Only a route that needs the site's browser waits for it, and not for long: one that answers over plain calls
+    // runs beside the second look, and an id the second look replaces is answered by the route that took its place
+    // (`standing_for`). A caller held five minutes for the node's own checking was held for nothing it needed.
+    if let Some(route) = store::load_route(&id).filter(waits_for_the_browser) {
         let waited = std::time::Instant::now();
-        while crate::learn::verifying(&root) && waited.elapsed() < std::time::Duration::from_secs(300) {
+        while crate::learn::verifying(&route.root) && waited.elapsed() < VERDICT_WAIT {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }

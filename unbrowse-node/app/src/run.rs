@@ -330,7 +330,15 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
     let answer = match answer {
-        Ok(v) if !route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&v, &route.fields) => {
+        // Held against the answer as its fields were chosen from it: with the markup it carries read, since a
+        // route's fields may be that markup's links.
+        Ok(v) if !route.fields.is_empty() && {
+            let read = match url::Url::parse(&route.root) {
+                Ok(base) => unbrowse_learn::fields::with_markup_read(v.clone(), &base),
+                Err(_) => v.clone(),
+            };
+            unbrowse_learn::fields::frame_without_records(&read, &route.fields)
+        } => {
             let told = "the site answered with the frame of its answer and none of the records this route returns: its list is not there at all".to_string();
             Err((told.clone(), told))
         }
@@ -340,6 +348,12 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         Ok(v) => {
             let v = scrub.json(v);
             more = route.paging.as_ref().and_then(|p| Some(HashMap::from([(p.input().to_string(), p.next(values.get(p.input()).map(String::as_str), &v)?)])));
+            // Results a call hands back drawn already, markup in a field, are read as a page is before the fields a
+            // reply shows are chosen: what it lists is in that markup. A caller who names fields gets them as sent.
+            let (v, drawn) = match (asked_for.is_empty(), url::Url::parse(&route.root)) {
+                (true, Ok(base)) => unbrowse_learn::fields::with_markup_read_at(v, &base),
+                _ => (v, Vec::new()),
+            };
             // Fields chosen from an answer of another shape than this one (the page's state, before the page answered
             // with what it renders) name nothing here: they are chosen again. One a value's answer happens to lack (a
             // search's category, for a word that has none) is no other shape, and what an agent is shown stays the same.
@@ -349,7 +363,15 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
             let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
-            let defaults = if !route.judged.fields && (route.fields.is_empty() || stale) {
+            // What the call drew is what it answers with: the links of the markup it carried are the defaults,
+            // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
+            let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
+            let defaults = if !route.judged.fields && !links_drawn.is_empty() {
+                if route.fields != links_drawn {
+                    learned_fields = Some(links_drawn.clone());
+                }
+                links_drawn
+            } else if !route.judged.fields && (route.fields.is_empty() || stale) {
                 // What the caller asked for says which records answer it: a search's value is said back by them.
                 let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
                 let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
