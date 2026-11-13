@@ -7,6 +7,8 @@ use unbrowse_route as route;
 use unbrowse_route::{Expr, Way};
 
 use crate::body::{exchange_of, place_of, step_id};
+use crate::lab::answer::{settle, Unsettled};
+use crate::lab::sighting::Walk;
 use crate::ledger;
 use crate::lab::synth::{Hole, Kind, Lab};
 use crate::slots::{body_kind, BodyKind, Loc};
@@ -179,4 +181,33 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         }
     }
     Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), shape: None, page: false } })
+}
+
+/// Why a learn wrote no route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unlearned {
+    /// The walks settle no answer, and none is guessed.
+    Unsettled(Unsettled),
+    /// The answer's call is not one the first walk made: its place there.
+    Unwritten(usize),
+}
+
+impl std::fmt::Display for Unlearned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unlearned::Unsettled(why) => write!(f, "the walks settle no answer: {why}"),
+            Unlearned::Unwritten(at) => write!(f, "call {at} of the first walk could not be written as a step"),
+        }
+    }
+}
+
+/// The route a learn's walks bear out, with nothing kept from another learn: which call is the answer, as the two
+/// walks say it ([`crate::lab::answer`]), and that call with the steps its reads need, as [`route`] writes it. A
+/// route whose answer is the page itself says so. Where the walks settle nothing, nothing is written and the
+/// reason is said: what one walk would guess is no answer here.
+pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
+    let at = settle(walks).map_err(Unlearned::Unsettled)?;
+    let mut body = route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))?;
+    body.answer.page = walks[0].trace.exchanges[at].is_main_document();
+    Ok(body)
 }

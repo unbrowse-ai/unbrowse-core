@@ -67,41 +67,61 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
     println!("\n{read} sites read, {unkept} with no kept call to read, {unseen} whose second walk never made the call; places by kind: {totals:?}; {tied} fixed places one walk would have tied to a reply");
 }
 
-/// The body the learner writes for each site's kept call, called for each walk's own values against that walk's
-/// recording: does it send what the walk sent, step by step, and come to the walk's own answer? Prints, and judges
-/// nothing. Both walks were what the body was learned from, so this is the learner checking its own work; a word
-/// neither walk asked is the site's to answer.
+/// The route the learner writes from each site's two walks by itself (`compile::learn`: its own answer, no
+/// `learned.json`), called for each walk's own values against that walk's recording: does it send what the walk
+/// sent, step by step, and come to the walk's own answer? The call a learner kept is printed beside it. Prints, and
+/// judges nothing: both walks were what the body was learned from, so this is the learner checking its own work.
+/// It does hold the learner to one thing: written again from the same walks, a body is the same bytes.
 #[test]
-fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
+fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_recording() {
     use crate::lab::call::{call, Stopped};
     use crate::lab::compile;
     use crate::lab::site::Recorded;
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
-    let (mut both, mut only, mut part, mut neither, mut unread) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0usize);
-    let mut steps_total = 0usize;
-    // The kept calls that are not plain reads, and of those the ones the ledger's rule says only ask.
+    let named = |e: &crate::trace::Exchange| format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), e.url.path());
+    let (mut both, mut only, mut part, mut neither) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut unlearned: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let (mut walked_twice, mut steps_total, mut kept_too) = (0usize, 0usize, 0usize);
+    let mut unstable: Vec<String> = Vec::new();
+    // The answers the learner wrote that are not plain reads, and of those the ones the ledger's rule says only ask.
     let (mut posts, mut asking): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (site, cases) in &sites {
         let [first, second, ..] = cases.as_slice() else { continue };
-        let Some(at) = kept_call(first) else {
-            unread += 1;
-            continue;
-        };
+        walked_twice += 1;
         let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
-        let lab = Lab::new(&walks);
-        let found = lab.sightings(at);
-        let Some(body) = compile::route(&lab, at, site) else {
-            unread += 1;
-            continue;
+        let kept = match (kept_call(first), &first.call) {
+            (Some(k), _) => named(&first.trace.exchanges[k]),
+            (None, Some(call)) => format!("{call} (not in the walk as answered)"),
+            (None, None) => "none".to_string(),
         };
+        let body = match compile::learn(&walks, site) {
+            Ok(body) => body,
+            Err(why) => {
+                let kind = match &why {
+                    compile::Unlearned::Unsettled(u) => format!("{u:?}").split([' ', '{']).next().unwrap_or_default().to_string(),
+                    compile::Unlearned::Unwritten(_) => "Unwritten".to_string(),
+                };
+                unlearned.entry(kind).or_default().push(site.clone());
+                println!("{site}: no route: {why}\n    kept: {kept}");
+                continue;
+            }
+        };
+        if compile::learn(&walks, site).map(|again| serde_json::to_string(&again).ok()) != Ok(serde_json::to_string(&body).ok()) {
+            unstable.push(site.clone());
+        }
+        let at = crate::body::exchange_of(&body.answer.step).expect("a learned answer names a call of the first walk");
+        let ours = named(&first.trace.exchanges[at]);
+        kept_too += usize::from(ours == kept);
         steps_total += body.steps.len();
-        if let Some(kept) = body.step(&body.answer.step).filter(|s| !matches!(s.method.as_str(), "GET" | "HEAD")) {
-            posts.push(format!("{site} {} {}", kept.method, kept.url));
-            if !kept.writes {
+        if let Some(answer) = body.step(&body.answer.step).filter(|s| !matches!(s.method.as_str(), "GET" | "HEAD")) {
+            posts.push(format!("{site} {} {}", answer.method, answer.url));
+            if !answer.writes {
                 asking.push(site.clone());
             }
         }
+        let lab = Lab::new(&walks);
+        let found = lab.sightings(at);
         let mut said = Vec::new();
         let mut reached = 0;
         for (k, walk) in walks.iter().enumerate() {
@@ -126,7 +146,13 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
             }
         }
         let made = found.iter().filter(|f| f.is_some()).count();
-        println!("{site}: {} steps, {reached} of {made} walks' answers reached{}", body.steps.len(), if said.is_empty() { String::new() } else { format!("\n    {}", said.join("\n    ")) });
+        println!(
+            "{site}: {ours}{}, {} steps, {reached} of {made} walks' answers reached{}\n    kept: {kept}{}",
+            if body.answer.page { " (the page)" } else { "" },
+            body.steps.len(),
+            if said.is_empty() { String::new() } else { format!("\n    {}", said.join("\n    ")) },
+            if ours == kept { " (the same)" } else { "" }
+        );
         match (reached, made) {
             (2, 2) => both.push(site.clone()),
             (1, 1) => only.push(site.clone()),
@@ -134,14 +160,18 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
             _ => part.push(site.clone()),
         }
     }
+    let written = both.len() + only.len() + part.len() + neither.len();
     println!(
-        "\n{} sites' bodies reach both walks' answers; {} reach the one walk that made the call {only:?}; {} reach one walk of two {part:?}; {} reach none {neither:?}; {unread} sites had no kept call; {steps_total} steps in all",
+        "\n{walked_twice} sites walked twice; the learner wrote a route for {written}, and {kept_too} of those answer with the call a learner kept. {} reach both walks' answers; {} reach the one walk that made the call {only:?}; {} reach one walk of two {part:?}; {} reach none {neither:?}; {steps_total} steps in all",
         both.len(),
         only.len(),
         part.len(),
         neither.len()
     );
-    println!("{} kept calls are not plain reads, and the ledger's rule says {} of them only ask {asking:?}:\n    {}", posts.len(), asking.len(), posts.join("\n    "));
+    let not: usize = unlearned.values().map(Vec::len).sum();
+    println!("{not} sites have no route, by why: {}", unlearned.iter().map(|(why, sites)| format!("{why} {} {sites:?}", sites.len())).collect::<Vec<_>>().join("; "));
+    println!("{} learned answers are not plain reads, and the ledger's rule says {} of them only ask {asking:?}:\n    {}", posts.len(), asking.len(), posts.join("\n    "));
+    assert!(unstable.is_empty(), "written twice from the same walks, these bodies differ: {unstable:?}");
 }
 
 /// Which call two walks say is the answer (`lab::answer`), beside the call a learner kept from the first walk

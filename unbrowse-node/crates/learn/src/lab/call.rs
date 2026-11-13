@@ -123,7 +123,8 @@ mod tests {
                 &format!("https://shop.example/api/find/{word}/all?q={word}&size=20&_={ms}"),
                 &[("x-token", token), ("x-trace-id", trace_id), ("referer", &format!("https://shop.example/search?q={word}")), ("content-type", "application/json")],
                 Some(&format!(r#"{{"term":"{word}","page":1,"exact":false,"filters":{{"lang":"en"}}}}"#)),
-                &format!(r#"{{"items":[{{"name":"{found}"}}]}}"#),
+                // What a search finds is other things for another word, not the same names with the word swapped.
+                &format!(r#"{{"items":[{}]}}"#, (0..6).map(|n| format!(r#"{{"name":"{found} number {n}"}}"#)).collect::<Vec<_>>().join(",")),
             ),
         ])
     }
@@ -153,6 +154,25 @@ mod tests {
             assert_eq!(called.heard, [("x0".to_string(), Some(0)), ("x2".to_string(), Some(2))]);
             assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
         }
+    }
+
+    /// The learner's own pick, written as a route: the search, which both walks made and whose reply says each
+    /// walk's word, with the token's call its read needs before it. Written again from the same walks it is the same
+    /// bytes, however many times: nothing on the way to a body is taken in the order a map keeps.
+    #[test]
+    fn a_route_learned_twice_from_the_same_walks_is_the_same_bytes() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::learn(&walks, "shop.example").expect("the walks settle the answer");
+        assert_eq!((body.answer.step.as_str(), body.answer.page), ("x2", false));
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0", "x2"]);
+        let once = serde_json::to_string(&body).unwrap();
+        for _ in 0..8 {
+            assert_eq!(serde_json::to_string(&compile::learn(&walks, "shop.example").unwrap()).unwrap(), once);
+        }
+        // Walks that settle nothing write nothing, and say why.
+        let alone = [walk(&first, &[("q", "lamp")])];
+        assert_eq!(compile::learn(&alone, "shop.example"), Err(compile::Unlearned::Unsettled(crate::lab::answer::Unsettled::OneWalk)));
     }
 
     /// A word no walk asked is one the recording cannot answer for: the ask is named, with the places it differs
