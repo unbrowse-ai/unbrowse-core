@@ -76,6 +76,10 @@ enum Line {
         #[serde(default)]
         probes: Vec<Vec<String>>,
     },
+    /// A script the page parsed, and an origin's storage at a moment of the walk (`learn.record`): read by the
+    /// recording ([`crate::recording::Recording`]), not by the session's trace.
+    Script {},
+    OriginStorage {},
     Socket {
         t: f64,
         id: String,
@@ -128,6 +132,7 @@ impl Session {
                         exchanges.push((t, resource_type, ex));
                     }
                 }
+                Line::Script {} | Line::OriginStorage {} => {}
                 Line::SignProbe { probes: said } => {
                     for p in said {
                         let at = |n: usize| p.get(n).cloned().unwrap_or_default();
