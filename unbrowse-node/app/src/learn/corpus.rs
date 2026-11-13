@@ -215,18 +215,21 @@ fn what_the_records_offer_where_the_trial_finds_no_word() {
     println!("\n{sites} sites walked twice; the trial finds no word today on {none_today}; the records now offer one on {now_one}: said back on {} {said_back:?}, not on {} {not_said_back:?}, cannot tell on {cannot_tell}", said_back.len(), not_said_back.len());
 }
 
-/// The plan a body keeps, over each site's two walks: the body the lab learns from them, its plan written as the node
-/// writes it (every value the first walk's page was asked, at its place), and the page that plan writes for the
-/// second walk's word, set beside the page the trial builds for the same word today (`experiment::for_another_word`)
-/// and the page the second walk really went to. Offline: the path's values are read as the walk reads them, where the
-/// node first asks the site which pieces are the caller's (`trial::callers_own`), so a route word read as a value here
-/// may be one the site would have struck. Prints.
+/// The plan a body keeps, over each site's two walks: the body the lab learns from them, and its plan written two
+/// ways: from the first walk alone (one walk's reading of what its address was asked, as the node read it before),
+/// and from what the two walks' first main-frame documents differ by (`compile::plan_of` with the other walk, as the
+/// node now writes it). For each, the page the plan writes for the second walk's word, set beside the page the second
+/// walk went to; the one-walk plan beside the trial's page too (`experiment::for_another_word`). The first walk's page
+/// is its own address, the second's its first main-frame document, as the node holds them. Offline: the path's
+/// values are read as the walk reads them, where the node first asks the site which pieces are the caller's
+/// (`trial::callers_own`). Prints.
 #[test]
 fn the_page_a_bodys_plan_writes_for_the_second_word() {
     use unbrowse_learn::lab::{compile, kept, sighting::Walk, synth::Lab};
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-plans");
-    let (mut sites, mut bodies, mut planned, mut as_the_trial, mut as_walked, mut read_as_walked) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut sites, mut bodies, mut as_the_trial) = (0usize, 0usize, 0usize);
+    let (mut before, mut after, mut before_bytes, mut after_bytes, mut by_two) = (0usize, 0usize, 0usize, 0usize, 0usize);
     // The goal each walk was asked for, by its page: the node reads the path's values with it (`path_inputs`).
     let goals: std::collections::HashMap<String, String> = std::fs::read_dir(&corpus)
         .expect("the corpus folder")
@@ -235,6 +238,16 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
         .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter_map(|c| Some((c.get("url")?.as_str()?.to_string(), c.get("goal")?.as_str()?.to_string())))
         .collect();
+    // Two addresses are the same page where they read the same: host, path pieces, query and fragment pairs, each
+    // decoded (`%20` and `+` are one space).
+    let read = |at: &str| {
+        url::Url::parse(at).ok().map(|u| {
+            let pieces: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+            let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let fragment: Vec<(String, String)> = url::form_urlencoded::parse(u.fragment().unwrap_or_default().as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            (u.host_str().map(String::from), pieces, pairs, fragment)
+        })
+    };
     for (site, cases) in kept::by_site(&corpus) {
         let [first, second, ..] = &cases[..] else { continue };
         sites += 1;
@@ -247,33 +260,41 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
         let asked = asked_of(first);
         let goal = goals.get(&first.url).cloned().unwrap_or_default();
         let walks = [Walk { trace: &first.trace, asked: asked.clone(), session: 1 }, Walk { trace: &second.trace, asked: asked_of(second), session: 1 }];
-        let Some(body) = compile::route(&Lab::new(&walks), at, &site) else { continue };
+        if compile::route(&Lab::new(&walks), at, &site).is_none() {
+            continue;
+        }
         bodies += 1;
-        let Some(plan) = compile::plan_of(&first.url, &goal, &asked, &[], Vec::new()) else { continue };
-        let ours = compile::page_for_another_word(&plan, &second.value);
-        let values: Vec<String> = asked.iter().map(|(_, v)| v.clone()).collect();
-        let takes: Vec<&str> = plan.asked.iter().map(|a| a.slot.as_str()).filter(|n| body.slots.iter().any(|s| s.name == *n)).collect();
-        let trial = super::experiment::for_another_word(&first.url, &values, &second.value);
-        // Two addresses are the same page where they read the same: host, path pieces, query and fragment pairs, each
-        // decoded (`%20` and `+` are one space).
-        let read = |at: &str| {
-            url::Url::parse(at).ok().map(|u| {
-                let pieces: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
-                let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-                let fragment: Vec<(String, String)> = url::form_urlencoded::parse(u.fragment().unwrap_or_default().as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-                (u.host_str().map(String::from), pieces, pairs, fragment)
-            })
+        // The page each walk went to, as the node reads it: its first main-frame document on the page's own site.
+        let went_to = |case: &kept::Case| -> String {
+            let host = url::Url::parse(&case.url).ok().and_then(|u| u.host_str().map(String::from));
+            case.trace.exchanges.iter().find(|e| e.is_main_document() && e.url.host_str().map(String::from) == host).map(|e| e.url.to_string()).unwrap_or_else(|| case.url.clone())
         };
-        planned += usize::from(ours.is_some());
-        as_the_trial += usize::from(ours == trial);
-        as_walked += usize::from(ours.as_deref() == Some(second.url.as_str()));
-        let same_page = ours.as_deref().and_then(read).is_some_and(|o| Some(o) == read(&second.url));
-        read_as_walked += usize::from(same_page);
-        let verdict = if ours == trial { "as the trial" } else { "NOT as the trial" };
-        let walked = if same_page { "the second walk's page".to_string() } else { format!("the second walk went to {}", second.url) };
-        println!("{site}: plan {} (asked {:?}, of them the body's slots {takes:?}); for {:?}: {verdict}, {walked}{}", plan.page, plan.asked.iter().map(|a| a.slot.as_str()).collect::<Vec<_>>(), second.value, if ours == trial { format!(" (writes {ours:?})") } else { format!(": plan {ours:?}, trial {trial:?}") });
+        let (Some(one), Some(two)) = (compile::plan_of(&first.url, &[], &goal, &asked, &[], Vec::new()), compile::plan_of(&first.url, &[&went_to(second)], &goal, &asked, &[], Vec::new())) else { continue };
+        let values: Vec<String> = asked.iter().map(|(_, v)| v.clone()).collect();
+        let (ours_one, ours_two) = (compile::page_for_another_word(&one, &second.value), compile::page_for_another_word(&two, &second.value));
+        as_the_trial += usize::from(ours_one == super::experiment::for_another_word(&first.url, &values, &second.value));
+        let is_the_page = |ours: &Option<String>| ours.as_deref().and_then(read).is_some_and(|o| Some(o) == read(&second.url));
+        let (was, is) = (is_the_page(&ours_one), is_the_page(&ours_two));
+        before += usize::from(was);
+        after += usize::from(is);
+        before_bytes += usize::from(ours_one.as_deref() == Some(second.url.as_str()));
+        after_bytes += usize::from(ours_two.as_deref() == Some(second.url.as_str()));
+        by_two += usize::from(two.asked.iter().any(|a| a.by == unbrowse_learn::route::AskedBy::TwoWalks));
+        let mark = |b: bool| if b { "the page" } else { "NOT the page" };
+        println!(
+            "{site}: one walk {} ({}), two walks {} ({}, asked {:?}); for {:?} the two-walk plan writes {:?}; the second walk went to {}",
+            mark(was),
+            one.page,
+            mark(is),
+            two.page,
+            two.asked.iter().map(|a| format!("{} by {:?}", a.slot, a.by)).collect::<Vec<_>>(),
+            second.value,
+            ours_two,
+            second.url
+        );
     }
-    println!("\n{sites} sites walked twice; {bodies} bodies learned; {planned} plans write a page for the second word; {as_the_trial} of {bodies} as the trial builds it; {as_walked} the very address the second walk went to, {read_as_walked} the same page read decoded");
+    println!("\n{sites} sites walked twice; {bodies} bodies learned; {by_two} plans from two walks; the one-walk plan as the trial builds it on {as_the_trial} of {bodies}");
+    println!("the page the second walk went to, read decoded: one walk {before} of {bodies}, two walks {after} of {bodies}; byte for byte: one walk {before_bytes}, two walks {after_bytes}");
 }
 
 /// How long the routes of the kept walks are, and how many the least chain would shorten (`the_least_chain`): the

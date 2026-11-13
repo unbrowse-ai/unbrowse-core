@@ -19,29 +19,12 @@ pub(super) enum Told {
 }
 
 /// What two addresses of one page were each asked: the values they differ by, in the query (and a fragment written as
-/// one) under the same key, and in the path at the same place. The experiment chose both values, so it need not work
-/// out which parts of an address are the caller's: whatever differs is.
+/// one) under the same key, and in the path at the same place, as the engine's one reader of two addresses says them
+/// (`lab::sighting::apart`), each whole. The experiment chose both values, so it need not work out which parts of an
+/// address are the caller's: whatever differs is.
 pub(super) fn asked_apart(first: &str, second: &str) -> (Vec<String>, Vec<String>) {
     let (Ok(a), Ok(b)) = (url::Url::parse(first), url::Url::parse(second)) else { return Default::default() };
-    let segments = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default() };
-    let (pa, pb) = (segments(&a), segments(&b));
-    let mut out: (Vec<String>, Vec<String>) = Default::default();
-    let mut differ = |x: &str, y: &str| {
-        if x != y && !x.is_empty() && !y.is_empty() {
-            out.0.push(x.to_string());
-            out.1.push(y.to_string());
-        }
-    };
-    if pa.len() == pb.len() {
-        pa.iter().zip(&pb).for_each(|(x, y)| differ(x, y));
-    }
-    let asked_b = unbrowse_learn::trace::asked_pairs(&b);
-    for (k, x) in unbrowse_learn::trace::asked_pairs(&a) {
-        if let Some((_, y)) = asked_b.iter().find(|(key, _)| *key == k) {
-            differ(&x, y);
-        }
-    }
-    out
+    unbrowse_learn::lab::sighting::apart(&a, &b).into_iter().map(|d| (d.first_whole(), d.second_whole())).unzip()
 }
 
 /// The page's address asked for `word` in place of each word it was asked (`values`): in the query under the same
@@ -290,7 +273,7 @@ mod tests {
         for (url, asked) in cases {
             let named: Vec<(String, String)> = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             let values: Vec<String> = named.iter().map(|(_, v)| v.clone()).collect();
-            let plan = unbrowse_learn::lab::compile::plan_of(url, "search", &named, &[], Vec::new()).unwrap();
+            let plan = unbrowse_learn::lab::compile::plan_of(url, &[], "search", &named, &[], Vec::new()).unwrap();
             let stored: unbrowse_learn::route::Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
             for word in ["zqx", "green chair"] {
                 assert_eq!(unbrowse_learn::lab::compile::page_for_another_word(&stored, word), for_another_word(url, &values, word), "{url} for {word:?}, from the plan {}", stored.page);

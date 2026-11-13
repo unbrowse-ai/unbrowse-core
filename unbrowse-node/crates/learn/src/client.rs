@@ -103,6 +103,11 @@ pub struct RouteClient {
     body: Option<unbrowse_route::Route>,
     /// The last run was the body's.
     ran_body: bool,
+    /// Where the site drifted, the call is not healed in place: the route is learned again from its plan, as a new
+    /// route, by whoever called (`learning_again`).
+    learn_again: bool,
+    /// What the site answered that says it drifted, where a call learning again stopped for it.
+    drifted: Option<String>,
 }
 
 impl RouteClient {
@@ -110,7 +115,21 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, learn_again: false, drifted: None }
+    }
+
+    /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
+    /// root and no chain is rebuilt. The call fails and says what drifted (`drifted`), for the caller to learn the
+    /// route again from its plan as a new route. Every other failure is met as it is without this: a session renewed,
+    /// a sign-in, a door's credential earned, and a wall, a transport or a site out of asks reported as they are.
+    pub fn learning_again(mut self) -> Self {
+        self.learn_again = true;
+        self
+    }
+
+    /// What the site answered that says it drifted, where a call learning again stopped for it (`learning_again`).
+    pub fn drifted(&self) -> Option<&str> {
+        self.drifted.as_deref()
     }
 
     /// Runs the body the route was learned as (`stored`) where it says what the graph cannot: the graph as it stands,
@@ -747,6 +766,16 @@ impl RouteClient {
             // one, after the credential lapses, is the visit's.
             if holds_the_credential(&self.jar, &self.cookie_meta, door) {
                 eprintln!("   [door] {:?}: the jar holds {}, still inside its life; no browser opened", door.kind, door.credential.as_deref().unwrap_or_default());
+                return (first, first_ledger);
+            }
+        }
+        // Where the site drifted and the route can be learned again, it is not healed in place: the call fails here,
+        // before any browser walks, and says so. The caller learns the route again as a new one.
+        if self.learn_again {
+            if let Some(e) = first.as_ref().err().filter(|e| a_drift(e)) {
+                let why = e.to_string().chars().take(200).collect::<String>();
+                eprintln!("   [call] the site drifted ({why}): the route is learned again, not healed in place");
+                self.drifted = Some(why);
                 return (first, first_ledger);
             }
         }
@@ -1764,9 +1793,41 @@ fn a_walk_can_mend(e: &ReplayError) -> bool {
     }
 }
 
+/// Whether a failure says the site drifted: it answered, and not as it did when the route was learned. A step
+/// refused as malformed or no longer there (a 4xx other than a session's 401 and 403, and other than 429, a site out
+/// of asks), an answer that is none and is not a challenge, an answer in another shape, a value no longer where an
+/// earlier answer had it. Not a wall, a door (a 503 is how one refuses), a challenge, a session that ended, a
+/// transport that failed, a site out of asks or down, nor anything the caller or the call's rule got wrong.
+fn a_drift(e: &ReplayError) -> bool {
+    match e {
+        ReplayError::Failed { status, .. } => (400..500).contains(status) && !matches!(status, 401 | 403 | 429),
+        ReplayError::NotAnAnswer { challenge, .. } => !challenge,
+        ReplayError::ShapeMismatch { .. } | ReplayError::SourceMissing { .. } => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod heal_tests {
     use super::*;
+
+    /// A drift is the site answering otherwise than it did: a step refused or gone, an answer that is none or of
+    /// another shape, a value no longer where it was. A wall, a door, a challenge, a session, a transport, a site out
+    /// of asks or down are not, and neither is what a caller or the call's rule got wrong.
+    #[test]
+    fn a_drift_is_the_site_answering_otherwise_and_never_a_wall_a_door_or_a_site_out_of_asks() {
+        let failed = |status: u16| ReplayError::Failed { step: 1, url: "https://shop.example/api".into(), status, body: String::new() };
+        let not_an_answer = |challenge: bool| ReplayError::NotAnAnswer { status: 200, why: "no answer".into(), challenge };
+        for drift in [failed(400), failed(404), failed(410), failed(422), not_an_answer(false), ReplayError::ShapeMismatch { expected: Value::Null, got: Value::Null }, ReplayError::SourceMissing { step: 1, url: String::new(), loc: crate::slots::Loc::Url }] {
+            assert!(a_drift(&drift), "{drift}");
+        }
+        let door = crate::graph::Door::answered(&Exchange { method: "GET".into(), url: "https://shop.example/".parse().unwrap(), request_headers: Vec::new(), request_body: None, status: 403, response_headers: Vec::new(), response_body: Some("<html>checking your browser</html>".into()), response_mime: "text/html".into(), resource_type: None, main_frame: Some(true) });
+        let mut not = vec![failed(401), failed(403), failed(429), failed(500), failed(503), not_an_answer(true), ReplayError::Transport("EOF".into()), ReplayError::MissingInput("q".into()), ReplayError::Refused("rule".into()), ReplayError::MissingMinted("token".into()), ReplayError::NeedsBrowser { step: 1, url: String::new(), loc: crate::slots::Loc::Url }];
+        not.extend(door.map(|door| ReplayError::Door { step: 1, url: String::new(), status: 403, door }));
+        for kept in not {
+            assert!(!a_drift(&kept), "{kept}");
+        }
+    }
 
     /// A browser that failed, a network that failed, or a wall is not a drift a fresh walk mends: a walk would meet
     /// the same browser and the same wall. A step the page no longer makes is a walk's to find, and so is a value that

@@ -114,7 +114,15 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         let this = match called {
             Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
-                None => return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })),
+                None => {
+                    // A route whose call found the site drifted was learned again from its plan, and answered by the new one.
+                    let again = r.get("learned_again").and_then(|v| v.as_str()).and_then(store::load_route);
+                    let (how, answered) = match &again {
+                        Some(new) => ("learned", new),
+                        None => ("called", &route),
+                    };
+                    return Ok(json!({ "how": how, "route": route_json(answered), "result": own_records(r, &subject, &body.fields) }));
+                }
                 Some(why) => fail(why),
             },
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.

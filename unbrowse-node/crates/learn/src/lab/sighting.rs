@@ -56,6 +56,92 @@ pub fn asked_again(first: &url::Url, asked: &[(String, String)], second: &url::U
         .collect()
 }
 
+/// One place two addresses of one page differ at: where (`route::AskedAt`), the marks the page wrapped the value in
+/// on both (what is neither a letter nor a digit at either end, the same on both: `chicken-`, `pasta-`), and what
+/// stands inside them on each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Apart {
+    pub at: crate::route::AskedAt,
+    pub before: String,
+    pub first: String,
+    pub second: String,
+    pub after: String,
+}
+
+impl Apart {
+    /// The first address's value at the place, marks and all.
+    pub fn first_whole(&self) -> String {
+        format!("{}{}{}", self.before, self.first, self.after)
+    }
+
+    /// The second address's value at the place, marks and all.
+    pub fn second_whole(&self) -> String {
+        format!("{}{}{}", self.before, self.second, self.after)
+    }
+}
+
+/// The marks around a piece's word: what is neither a letter nor a digit at its start, the word, and the same at its
+/// end. A piece of marks alone is all word.
+pub fn within_marks(piece: &str) -> (&str, &str, &str) {
+    let core = piece.trim_matches(|c: char| !c.is_alphanumeric());
+    if core.is_empty() {
+        return ("", piece, "");
+    }
+    let start = piece.find(core).unwrap_or(0);
+    (&piece[..start], core, &piece[start + core.len()..])
+}
+
+/// What two addresses of one page were asked: every place they differ at, in the path at the same place (where both
+/// have as many pieces), in the query under the same key, and in a fragment written as a query (`trace::asked_pairs`)
+/// under the same key. A place where either is empty, or that one of them lacks, is not compared. Whoever chose the
+/// two values chose them apart, so whatever differs is asked, and a place the same on both is the page's own,
+/// whatever one walk would read it as. Where the page wraps the value in marks of its own and both have the same
+/// marks, the value asked is what stands inside them.
+pub fn apart(first: &url::Url, second: &url::Url) -> Vec<Apart> {
+    use crate::route::AskedAt;
+    let mut out = Vec::new();
+    let mut differ = |at: AskedAt, x: &str, y: &str| {
+        if x == y || x.is_empty() || y.is_empty() {
+            return;
+        }
+        let ((xb, _, xa), (yb, _, ya)) = (within_marks(x), within_marks(y));
+        let (before, after) = if xb == yb && xa == ya { (xb, xa) } else { ("", "") };
+        let inside = |v: &str| v[before.len()..v.len() - after.len()].to_string();
+        out.push(Apart { at, before: before.to_string(), first: inside(x), second: inside(y), after: after.to_string() });
+    };
+    let pieces = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default() };
+    let (pa, pb) = (pieces(first), pieces(second));
+    if pa.len() == pb.len() {
+        pa.iter().zip(&pb).enumerate().for_each(|(i, (x, y))| differ(AskedAt::Path(i), x, y));
+    }
+    let query = |u: &url::Url| -> Vec<(String, String)> { u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect() };
+    let (qa, qb) = (query(first), query(second));
+    for (k, x) in &qa {
+        if let Some((_, y)) = qb.iter().find(|(key, _)| key == k) {
+            differ(AskedAt::Query(k.clone()), x, y);
+        }
+    }
+    // The fragment's pairs, read as `asked_pairs` reads them: a key the query holds is the query's.
+    let fragment = |u: &url::Url, query: &[(String, String)]| -> Vec<(String, String)> {
+        let Some((_, held)) = u.fragment().and_then(crate::route::fragment_pairs) else { return Vec::new() };
+        let named = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (k, v) in url::form_urlencoded::parse(held.as_bytes()) {
+            if named(&k) && !query.iter().any(|(have, _)| *have == k) && !out.iter().any(|(have, _)| *have == k) {
+                out.push((k.into_owned(), v.into_owned()));
+            }
+        }
+        out
+    };
+    let (fa, fb) = (fragment(first, &qa), fragment(second, &qb));
+    for (k, x) in &fa {
+        if let Some((_, y)) = fb.iter().find(|(key, _)| key == k) {
+            differ(AskedAt::Fragment(k.clone()), x, y);
+        }
+    }
+    out
+}
+
 /// Where `piece` of the first address holds `value`, the value its counterpart `there` holds in the same way: the
 /// whole piece, the piece read the way a form writes a value (`slots::plus_spaced`), or what stands inside the same
 /// marks the site put around it in the first. None when `piece` does not hold `value`.
@@ -73,12 +159,11 @@ fn piece_again(piece: &str, value: &str, there: &str) -> Option<String> {
         return Some(found);
     }
     // The site's marks around the word: what is not a letter or a digit at either end of the piece.
-    let core = piece.trim_matches(|c: char| !c.is_alphanumeric());
-    if core.is_empty() || core == piece {
+    let (before, core, after) = within_marks(piece);
+    if core == piece {
         return None;
     }
-    let (before, after) = piece.split_once(core).map(|(b, a)| (b.to_string(), a.to_string()))?;
-    let inside = there.strip_prefix(before.as_str()).and_then(|t| t.strip_suffix(after.as_str())).unwrap_or_else(|| there.trim_matches(|c: char| !c.is_alphanumeric()));
+    let inside = there.strip_prefix(before).and_then(|t| t.strip_suffix(after)).unwrap_or_else(|| within_marks(there).1);
     read(core, inside)
 }
 
@@ -175,6 +260,24 @@ pub fn sightings(walks: &[Walk], at: usize) -> Vec<Option<usize>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// What two addresses of one page differ by, place by place: a path piece at the same place, a query value under
+    /// the same key, a fragment's value read as a query is; inside the page's own marks where both carry the same.
+    /// What is the same on both, or on one only, is not there.
+    #[test]
+    fn what_two_addresses_of_one_page_differ_by_is_what_was_asked() {
+        use crate::route::AskedAt;
+        let at = |a: &str, b: &str| apart(&a.parse().unwrap(), &b.parse().unwrap());
+        let found = at("https://a.example/search/chicken-?tab=all&page=1", "https://a.example/search/pasta-?tab=all&sort=new");
+        assert_eq!(found, vec![Apart { at: AskedAt::Path(1), before: String::new(), first: "chicken".into(), second: "pasta".into(), after: "-".into() }]);
+        assert_eq!(found[0].first_whole(), "chicken-");
+        let found = at("https://a.example/find#/search?q=bonds", "https://a.example/find#/search?q=gilts");
+        assert_eq!(found.iter().map(|d| (&d.at, d.first.as_str())).collect::<Vec<_>>(), [(&AskedAt::Fragment("q".into()), "bonds")]);
+        // Marks that differ are not the page's: the value is asked whole.
+        let found = at("https://a.example/s?q=lamp", "https://a.example/s?q=%22desk%20lamp%22");
+        assert_eq!((found[0].first.as_str(), found[0].second.as_str()), ("lamp", "\"desk lamp\""));
+        assert!(at("https://a.example/s/a/b", "https://a.example/s/a").is_empty(), "pieces at no common place are not compared");
+    }
 
     pub(crate) fn call(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, reply: &str) -> Exchange {
         Exchange {

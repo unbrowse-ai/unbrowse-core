@@ -52,6 +52,10 @@ pub struct CallResult {
     /// that answers only through a fallback says so each time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fell_back: Vec<String>,
+    /// The route the call was answered by, where the route it was made of found the site drifted and was learned
+    /// again from its plan, as a new route that took its place (`learn::learned_again`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_again: Option<String>,
 }
 
 /// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
@@ -205,6 +209,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut variant = None;
     // The chain a heal found and a retry proved: the route from now on.
     let mut healed = None;
+    // What the site answered that says it drifted, where the call learns the route again rather than heal it.
+    let mut drifted: Option<String> = None;
     let (answer, ledger): (Result<serde_json::Value, (String, String)>, unbrowse_learn::Ledger) = if route.socket.is_some() {
         let called = crate::socket::call(&mut route, &values, who);
         // A socket that had to be found again was found by the node's browser opening the route's page.
@@ -237,6 +243,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             Some(body) => client.with_body(body),
             None => client,
         };
+        // A route that carries the plan it was learned by is learned again where the site drifted, not healed.
+        let client = if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client };
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
@@ -297,6 +305,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         foreign_minted = !own && browser_used;
         rewalked = answer.is_err() && serde_json::to_value(client.graph()).ok() != serde_json::to_value(&route.graph).ok();
         healed = client.healed().cloned();
+        drifted = client.drifted().map(String::from);
         if let Err(unbrowse_learn::ReplayError::Refused(why) | unbrowse_learn::ReplayError::RefusedHop(why)) = &answer {
             refused = Some(why.clone());
         }
@@ -429,7 +438,24 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         tx: None,
         note: whole,
     });
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back })
+    // The site drifted: the route is learned again from its plan, for this call's values, as a new route, and the
+    // call is answered by it. The old route is never edited; the new one took its place (`learn::learned_again`).
+    if let Some(why) = drifted.filter(|_| !ok) {
+        match crate::learn::learned_again(&route, &values, who, node.as_deref()) {
+            Ok(again) => {
+                eprintln!("   [call] {}: the site drifted, so the route was learned again from its plan, as {}", route.id, again.id);
+                let mut answered = crate::learn::not_learning_again(|| call_with(again.clone(), filled, who, None, asked_for, node))?;
+                answered.fell_back.insert(0, format!("the site no longer answered the route as it was learned ({why}), so the node learned it again from the page it was learned on, as route {}", again.id));
+                answered.learned_again = Some(again.id);
+                return Ok(answered);
+            }
+            Err(not) => {
+                eprintln!("   [call] {}: the site drifted, and the route was not learned again: {not}", route.id);
+                fell_back.push(format!("the site no longer answered the route as it was learned ({why}), and it was not learned again: {not}"));
+            }
+        }
+    }
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
 }
 
 /// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
@@ -906,7 +932,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new() };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

@@ -335,9 +335,10 @@ impl Shape {
 }
 
 /// What is needed to learn a route again (`docs/REBUILD.md` §5): the page it was learned on, with each place a value
-/// was asked at written `{name}`; the goal it was learned for; which name each asked value came under; and what was
-/// done on the page beyond loading it. Never a value of the caller's: a secret's value has no place to stand in it,
-/// and a plan whose page holds a value where one was asked does not read ([`Route::refused`]).
+/// was asked at written `{name}` (inside the page's own marks, where it wraps the value in some: `{word}-`); the goal
+/// it was learned for; which name each asked value came under, and by what reading each place was found; and what
+/// was done on the page beyond loading it. Never a value of the caller's: a secret's value has no place to stand in
+/// it, and a plan whose page holds a value where one was asked does not read ([`Route::refused`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
@@ -349,6 +350,19 @@ pub struct Plan {
     pub done: Vec<Done>,
 }
 
+/// How an asked place of a plan was found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskedBy {
+    /// What two walks' addresses of the page differ by: a place that differs is asked, and one the same on both is
+    /// the page's own.
+    TwoWalks,
+    /// One walk's reading of its address: the values it was asked, wherever they stand. A place the page wrote
+    /// itself may be read as asked.
+    #[default]
+    OneWalk,
+}
+
 /// Where on the page a value was asked, under the name the walk gave it: a slot of the body where the call takes the
 /// value, and the page's own ask where it does not. Either way the page is asked it again to learn the route again,
 /// as the trial asks it for a second word.
@@ -357,6 +371,9 @@ pub struct Plan {
 pub struct Asked {
     pub slot: String,
     pub at: AskedAt,
+    /// A place written before this was said is one walk's reading.
+    #[serde(default)]
+    pub by: AskedBy,
 }
 
 /// A place of a page's address.
@@ -382,20 +399,34 @@ pub struct Done {
     pub slot: Option<String>,
 }
 
-/// The name a `{name}` stands for, where `value` is one.
-fn slot_named(value: &str) -> Option<&str> {
-    value.strip_prefix('{')?.strip_suffix('}').filter(|n| !n.is_empty() && !n.contains(['{', '}']))
+/// Where `value` is a `{name}` inside the page's own marks (what is neither a letter nor a digit, at either end): the
+/// marks before it, the name, and the marks after it.
+fn slot_within(value: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = value.split_once('{')?;
+    let (name, after) = rest.split_once('}')?;
+    let marks = |m: &str| m.chars().all(|c| !c.is_alphanumeric() && c != '{' && c != '}');
+    (!name.is_empty() && marks(before) && marks(after)).then_some((before, name, after))
+}
+
+/// A fragment read as a query is (`trace::asked_pairs`): what leads up to its pairs (`/search?`, `!/`, or nothing),
+/// and the pairs. None where the fragment holds no pair.
+pub fn fragment_pairs(fragment: &str) -> Option<(&str, &str)> {
+    let (lead, pairs) = match fragment.find('?') {
+        Some(at) => fragment.split_at(at + 1),
+        None => fragment.split_at(fragment.len() - fragment.trim_start_matches(['!', '/']).len()),
+    };
+    pairs.contains('=').then_some((lead, pairs))
 }
 
 impl Plan {
     /// The value standing at each asked place of the page, as the page writes it: `{name}` where the plan is well
-    /// formed.
+    /// formed, inside the page's own marks where it has some.
     fn stands_at(&self, at: &AskedAt) -> Option<String> {
         let u = url::Url::parse(&self.page).ok()?;
         match at {
             AskedAt::Query(key) => u.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()),
             AskedAt::Path(i) => u.path_segments()?.nth(*i).map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()),
-            AskedAt::Fragment(key) => url::form_urlencoded::parse(u.fragment()?.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned()),
+            AskedAt::Fragment(key) => url::form_urlencoded::parse(fragment_pairs(u.fragment()?)?.1.as_bytes()).find(|(k, _)| k == key).map(|(_, v)| v.into_owned()),
         }
     }
 
@@ -404,7 +435,7 @@ impl Plan {
     /// value given stands as it is. None when the page does not read as an address.
     pub fn address(&self, values: &std::collections::HashMap<String, String>) -> Option<String> {
         let mut u = url::Url::parse(&self.page).ok()?;
-        let given = |v: &str| slot_named(v).and_then(|n| values.get(n)).cloned();
+        let given = |v: &str| slot_within(v).and_then(|(before, n, after)| values.get(n).map(|now| format!("{before}{now}{after}")));
         let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         if pairs.iter().any(|(_, v)| given(v).is_some()) {
             let moved: Vec<(String, String)> = pairs.into_iter().map(|(k, v)| match given(&v) {
@@ -418,14 +449,14 @@ impl Plan {
             let moved: Vec<String> = segments.into_iter().map(|p| given(&p).unwrap_or(p)).collect();
             u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
         }
-        if let Some(fragment) = u.fragment().filter(|f| f.contains('=')).map(String::from) {
-            let pairs: Vec<(String, String)> = url::form_urlencoded::parse(fragment.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if let Some((lead, held)) = u.fragment().and_then(fragment_pairs).map(|(l, p)| (l.to_string(), p.to_string())) {
+            let pairs: Vec<(String, String)> = url::form_urlencoded::parse(held.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
             if pairs.iter().any(|(_, v)| given(v).is_some()) {
                 let moved: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.into_iter().map(|(k, v)| match given(&v) {
                     Some(now) => (k, now),
                     None => (k, v),
                 })).finish();
-                u.set_fragment(Some(&moved));
+                u.set_fragment(Some(&format!("{lead}{moved}")));
             }
         }
         Some(u.to_string())
@@ -484,7 +515,7 @@ impl Route {
             }
             for asked in &plan.asked {
                 let stands = plan.stands_at(&asked.at);
-                if stands.as_deref().and_then(slot_named) != Some(asked.slot.as_str()) {
+                if stands.as_deref().and_then(slot_within).map(|(_, name, _)| name) != Some(asked.slot.as_str()) {
                     let what = if self.slots.iter().any(|s| s.name == asked.slot && s.secret) { "a secret's value" } else { "a value" };
                     return Some(format!("the plan's page holds {what} where {} was asked, not {{{}}}", asked.slot, asked.slot));
                 }
