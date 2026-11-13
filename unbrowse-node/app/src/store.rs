@@ -107,8 +107,8 @@ pub fn scratch_home(name: &str) -> PathBuf {
     dir
 }
 
-/// `route` with a body beside its graph that holds `text` where nothing else of the route does: a slot's example, and
-/// a header its last step sends. A test reads where that text goes.
+/// `route` with a body beside its graph that holds `text` where nothing else of the route does (a slot's example, and
+/// a header its last step sends), and a check of it that says `text` too. A test reads where that text goes.
 #[cfg(test)]
 pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
     use unbrowse_learn::route as body;
@@ -118,6 +118,7 @@ pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
         step.holes.push(body::Hole { at: body::Place::Header("x-body-only".into()), ways: vec![body::Way { rung: 0, expr: body::Expr::text(text) }], over: false, open: false });
     }
     route.body = Some(learned);
+    route.checked = Some(Checked { tests: vec![text.into()], left_out: vec![text.into()], ..Checked::default() });
     route
 }
 
@@ -395,7 +396,29 @@ pub struct Route {
     /// build does not read is no body, and the route stands as its graph.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "a_body_that_reads")]
     pub body: Option<unbrowse_learn::route::Route>,
+    /// What the site said when the node checked the route it learned by example (`learn::checked`): the four tests
+    /// and what shrinking left out. The node's own record, for a later look to read; never shared, stripped as the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
     pub graph: Graph,
+}
+
+/// What the site said of a route learned by example, when the node checked it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    pub at: u64,
+    /// Each of the four tests, how it came out and why.
+    pub tests: Vec<String>,
+    /// What shrinking left out, and what it kept, as each part is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+    /// What the asks ran out before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untried: Vec<String>,
+    /// The asks of the site the check spent.
+    pub asks: usize,
 }
 
 /// A route's body as this build reads it: one written by a newer node, or one that does not read, is none, so the
@@ -588,9 +611,10 @@ impl Route {
     }
 
     /// The route as it is shown off the node's own records (the owner's window and SDKs): without the body it was
-    /// learned as, which holds the walk's own values and never leaves the node.
+    /// learned as, which holds the walk's own values and never leaves the node, nor what the node's check of it found.
     pub fn shown(mut self) -> Self {
         self.body = None;
+        self.checked = None;
         self
     }
 
@@ -664,6 +688,7 @@ impl Route {
             judged: Judged::default(),
             heard: Heard::default(),
             body: None,
+            checked: None,
             graph,
         })
     }

@@ -1685,6 +1685,26 @@ pub fn jar_name(graph: &Graph) -> Option<String> {
     })
 }
 
+/// What a caller that asks the site as a route's own client does, without being one (the node's check of a route it
+/// learned, over `lab::site::Live`), sends over and with: the transport a [`RouteClient`] of `graph` builds for a
+/// call — Chrome-shaped, held to `egress` and to the node's local proxy where the route's host is pinned to it,
+/// presenting the browser the session store's fingerprint sample names, or `walked` (the walk's own user agent) where
+/// the store keeps no sample that names one — and the session it holds in `store`, by name: its cookies and the
+/// tokens it keeps beside them. One reading of the session store for both.
+pub fn as_its_client(graph: &Graph, store: &std::path::Path, egress: crate::egress::Egress, walked: Option<&str>) -> Result<(crate::http::ChromeFetch, HashMap<String, String>), ReplayError> {
+    let host = jar_name(graph);
+    let proxy = host.as_deref().and_then(crate::proxy::pinned).and(crate::proxy::local_url());
+    let fingerprint: serde_json::Value = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
+    let jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
+    let named = fingerprint.get("ua").and_then(|u| u.as_str()).is_some_and(|u| !u.trim().is_empty());
+    let transport = crate::http::ChromeFetch::held_to_proxy(egress, proxy.as_deref())?;
+    let transport = match walked.filter(|_| !named) {
+        Some(agent) => transport.as_sampled(&fingerprint).with_identity(agent),
+        None => transport.as_sampled(&fingerprint),
+    };
+    Ok((transport, jar))
+}
+
 /// The origin (scheme, host and port) of a URL or a step's URL template, as text.
 fn origin_of(url: &str) -> String {
     let mut parts = url.splitn(4, '/');
