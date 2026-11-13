@@ -171,6 +171,40 @@ mod tests {
         }
     }
 
+    /// A site that answers every ask with an empty list, and keeps what it was asked.
+    #[derive(Default)]
+    struct Keeping {
+        asked: Vec<route::Built>,
+    }
+    impl Site for Keeping {
+        fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+            self.asked.push(built.clone());
+            Said::Reply { at: None, reply: seen(&built.method, built.url.as_str(), &[], None, r#"{"items":[]}"#) }
+        }
+    }
+
+    /// A body learned from two walks of a signed call signs each call anew, over the request it builds: a word no
+    /// walk asked goes out with the digest the page's own code would have made for it. Against each walk's own
+    /// recording it still comes to that walk's answer, though its time, and so its digest, are this call's.
+    #[test]
+    fn a_signed_call_is_signed_anew_for_each_call_and_its_recording_still_answers_it() {
+        use crate::lab::synth::tests::signed;
+        let (first, second) = (trace(vec![signed("lamps", "1794398399120", "Desk lamp")]), trace(vec![signed("kettles", "1794398401877", "Steel kettle")]));
+        let walks = [walk(&first, &[("q", "lamps")]), walk(&second, &[("q", "kettles")])];
+        let body = compile::route(&Lab::new(&walks), 0, "shop.example").unwrap();
+        let jar = HashMap::from([("_tk".to_string(), "5f3a9c21e4d7b8a6_1794402700000".to_string()), ("lang".to_string(), "en-SG-long".to_string())]);
+        for (walk, word, found) in [(&walks[0], "lamps", "Desk lamp"), (&walks[1], "kettles", "Steel kettle")] {
+            let called = call(&body, &asked(word), &jar, 1_794_402_699_999, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
+            assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
+        }
+        let mut site = Keeping::default();
+        call(&body, &asked("sofas"), &jar, 1_794_402_699_999, &mut site).expect("a call for a word no walk asked is built and sent");
+        let sent = &site.asked[0];
+        let sign = sent.url.query_pairs().find(|(k, _)| k == "sign").map(|(_, v)| v.into_owned());
+        assert_eq!(sign, Some(route::Algo::Md5.hash(r#"5f3a9c21e4d7b8a6&1794402699999&24677475&{"q":"sofas"}"#)));
+        assert!(sent.made.iter().any(|(at, rung)| *at == route::Place::Query("sign".into()) && *rung == 1), "{:?}", sent.made);
+    }
+
     /// What the step holds: the address with its made piece marked, a fixed leaf in the template as the kind of
     /// leaf it is, a made leaf as a hole, and the one value nothing explains sent as walked and marked open.
     #[test]

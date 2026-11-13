@@ -466,25 +466,36 @@ impl Expr {
 
     /// This expression and every expression inside it, outermost first.
     pub fn all(&self) -> Vec<&Expr> {
-        fn gather<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-            out.push(e);
-            match e {
-                Expr::Join { parts, .. } => parts.iter().for_each(|p| gather(p, out)),
-                Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } => gather(of, out),
-                Expr::Swap { within, now, .. } => {
-                    gather(within, out);
-                    gather(now, out);
-                }
-                Expr::Hmac { key, of, .. } => {
-                    gather(key, out);
-                    gather(of, out);
-                }
-                _ => {}
-            }
-        }
         let mut out = Vec::new();
-        gather(self, &mut out);
+        self.gather(true, &mut out);
         out
+    }
+
+    /// This expression and every expression inside it whose value the request carries as it is, outermost first:
+    /// what a digest is made over is not among them, only the digest. A reading of the clock in the clear can be
+    /// held to being one; under a digest it is either the very reading hashed or the digest is another.
+    pub fn in_the_clear(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
+        self.gather(false, &mut out);
+        out
+    }
+
+    fn gather<'a>(&'a self, into_digests: bool, out: &mut Vec<&'a Expr>) {
+        out.push(self);
+        match self {
+            Expr::Join { parts, .. } => parts.iter().for_each(|p| p.gather(into_digests, out)),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } => of.gather(into_digests, out),
+            Expr::Swap { within, now, .. } => {
+                within.gather(into_digests, out);
+                now.gather(into_digests, out);
+            }
+            Expr::Hash { of, .. } if into_digests => of.gather(into_digests, out),
+            Expr::Hmac { key, of, .. } if into_digests => {
+                key.gather(into_digests, out);
+                of.gather(into_digests, out);
+            }
+            _ => {}
+        }
     }
 
     /// The earlier steps this expression needs answered.

@@ -324,6 +324,20 @@ fn a_signature_over_the_request_is_written_after_the_request_is_built() {
     assert!(matches!(no_cookie.why, Why::NotSent(_)), "{no_cookie}");
 }
 
+/// What a digest is made over never reaches the request as itself: only the digest does. A reading of the clock
+/// joined into a value is in the clear; one hashed into it is not.
+#[test]
+fn what_a_digest_is_made_over_is_not_in_the_clear() {
+    let stamp = || Expr::Stamp { form: "{ms}".into() };
+    let sent = Expr::Join { parts: vec![Expr::text("r-"), stamp()], with: String::new() };
+    assert!(sent.in_the_clear().iter().any(|e| matches!(e, Expr::Stamp { .. })));
+    for digest in [Expr::Hash { algo: Algo::Sha1, of: Box::new(stamp()) }, Expr::Hmac { algo: Algo::Sha256, key: Box::new(Expr::text("k")), of: Box::new(stamp()) }] {
+        let beside = Expr::Join { parts: vec![Expr::text("v1."), digest], with: String::new() };
+        assert!(!beside.in_the_clear().iter().any(|e| matches!(e, Expr::Stamp { .. })), "{beside:?}");
+        assert!(beside.all().iter().any(|e| matches!(e, Expr::Stamp { .. })), "every expression inside it is still among all of them");
+    }
+}
+
 #[test]
 fn the_digests_are_the_standard_ones() {
     assert_eq!(Algo::Md5.hash("abc"), "900150983cd24fb0d6963f7d28e17f72");
