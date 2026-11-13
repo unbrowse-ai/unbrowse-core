@@ -467,7 +467,14 @@ pub fn replay_ledgered(
             continue;
         }
         let bridged = graph.page.is_some() && step.is_page_signed();
-        let values = match realize(graph, n, step, inputs, fetch, &responses, &fresh, bridged) {
+        // The body made from this graph is filled beside the replay and held to it, request for request
+        // (`crate::body`): nothing is sent for it.
+        let shadow = crate::body::shadow(graph, step, inputs, &*fetch, &responses, &fresh);
+        let realized = realize(graph, n, step, inputs, fetch, &responses, &fresh, bridged);
+        if let Err(refusal) = &realized {
+            crate::body::same_refusal(&shadow, step, refusal);
+        }
+        let values = match realized {
             Ok(values) => values,
             // A call the route can't put together — a value from the page the plain fetch doesn't hold — is the page's
             // own, and one nothing after it reads is not this call's: the route goes on without it, as a browser that
@@ -525,6 +532,7 @@ pub fn replay_ledgered(
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        crate::body::same_request(&shadow, step, &req);
         // The step's values so far are the walk's own; a value the page's code makes lifts it to whichever maker made
         // it (`learn.rung`): a recipe the node computes itself, a program run for the value, the page's scripts.
         let mut rung = Rung::Walk;
@@ -757,7 +765,7 @@ fn shape_matches(expected: &Value, got: &Value) -> bool {
 /// item's entry in its own page) follows what the caller sends now. A piece that is a place in a list (`/pages/0/id`)
 /// is not a key: it counts the answer's own entries, and reads where it read whatever the caller sends, though a
 /// caller's value was once written the same way (a first page asked for as `offset=0`).
-fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>, answer: Option<&str>) -> At {
+pub(crate) fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>, answer: Option<&str>) -> At {
     let At::Json { pointer } = at else { return at.clone() };
     let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
     let unescape = |s: &str| s.replace("~1", "/").replace("~0", "~");
@@ -1011,7 +1019,7 @@ fn place_in_a_list(pointer: &str) -> Option<(&str, usize)> {
 
 /// Whether the value at `loc` is an element, past the first, of a list whose first element the step also takes from
 /// an answer of `exchange`: a list read off a list.
-fn follows_a_list(step: &Step, loc: &Loc, exchange: usize) -> bool {
+pub(crate) fn follows_a_list(step: &Step, loc: &Loc, exchange: usize) -> bool {
     let Loc::Json(pointer) = loc else { return false };
     let Some((parent, at)) = place_in_a_list(pointer) else { return false };
     at >= 1 && followed_lists_from(step, Some(exchange)).iter().any(|p| p == parent)
@@ -1019,7 +1027,7 @@ fn follows_a_list(step: &Step, loc: &Loc, exchange: usize) -> bool {
 
 /// The lists in a step's body that follow a list in an earlier answer: two or more of their elements, the first
 /// among them, are taken from one exchange's answer.
-fn followed_lists(step: &Step) -> Vec<String> {
+pub(crate) fn followed_lists(step: &Step) -> Vec<String> {
     followed_lists_from(step, None)
 }
 
@@ -1141,7 +1149,7 @@ fn unset_optional(step: &Step, loc: &Loc) -> bool {
 
 /// Whether the request's template already holds `null` at `loc` (a JSON body): a value the walk's call carried but the
 /// request does not need, so a call that cannot derive it sends the null the template has.
-fn template_is_null(step: &Step, loc: &Loc) -> bool {
+pub(crate) fn template_is_null(step: &Step, loc: &Loc) -> bool {
     let (Some(Body::Json { template, .. }), Loc::Json(pointer)) = (&step.body, loc) else { return false };
     template.pointer(pointer).is_some_and(|v| v.is_null())
 }

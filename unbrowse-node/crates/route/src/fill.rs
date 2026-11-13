@@ -64,8 +64,22 @@ pub fn host_of(address: &str) -> Option<String> {
     url::Url::parse(&address.replace('{', "%7B").replace('}', "%7D")).ok()?.host_str().map(str::to_ascii_lowercase)
 }
 
+/// A request with everything written but what is made over the request itself.
+#[derive(Clone, Debug)]
+pub struct Draft<'s> {
+    pub built: Built,
+    /// The holes that wait for the request, each with the first of its ways that reads it.
+    waiting: Vec<(&'s Hole, usize)>,
+    host: Option<String>,
+}
+
 /// Builds `step`'s request for one call.
 pub fn request(step: &Step, world: &mut dyn World) -> Result<Built, Stuck> {
+    start(step, world)?.finish(world)
+}
+
+/// Builds `step`'s request up to the values made over the request itself.
+pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stuck> {
     let host = host_of(&step.url);
     // What each hole sends, in the holes' order; the holes an unset optional slot leaves out; the holes that wait.
     let mut values: Vec<(Place, String)> = Vec::new();
@@ -121,45 +135,51 @@ pub fn request(step: &Step, world: &mut dyn World) -> Result<Built, Stuck> {
         Some(Form::Upload { .. }) => None,
         _ => body(step, &values, &unset)?,
     };
-    let mut built = Built { method: step.method.clone(), url, headers, body, made };
-
     // The ways that read the request, cheapest first: an expression over it, then a program given it.
     waiting.sort_by_key(|(hole, n)| hole.ways[*n].rung);
-    for (hole, from) in waiting {
-        let mut first: Option<Why> = None;
-        let mut done = false;
-        for way in &hole.ways[from..] {
-            match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: Some(&built) }) {
-                Ok(Outcome::Is(value)) => {
-                    match &hole.at {
-                        Place::Header(name) => {
-                            built.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-                            built.headers.push((name.clone(), value));
+    Ok(Draft { built: Built { method: step.method.clone(), url, headers, body, made }, waiting, host })
+}
+
+impl Draft<'_> {
+    /// Writes what is made over the request into it.
+    pub fn finish(self, world: &mut dyn World) -> Result<Built, Stuck> {
+        let Draft { mut built, waiting, host } = self;
+        for (hole, from) in waiting {
+            let mut first: Option<Why> = None;
+            let mut done = false;
+            for way in &hole.ways[from..] {
+                match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: Some(&built) }) {
+                    Ok(Outcome::Is(value)) => {
+                        match &hole.at {
+                            Place::Header(name) => {
+                                built.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                                built.headers.push((name.clone(), value));
+                            }
+                            // Written last, after the address's other values as they are sent.
+                            Place::Query(key) => {
+                                let others: Vec<(String, String)> = built.url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                                built.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
+                            }
+                            // A value made over the request and sent in its body would change what it was made over.
+                            _ => return Err(Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }),
                         }
-                        // Written last, after the address's other values as they are sent.
-                        Place::Query(key) => {
-                            let others: Vec<(String, String)> = built.url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-                            built.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
-                        }
-                        // A value made over the request and sent in its body would change what it was made over.
-                        _ => return Err(Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }),
+                        built.made.push((hole.at.clone(), way.rung));
                     }
-                    built.made.push((hole.at.clone(), way.rung));
+                    Ok(_) => {}
+                    Err(why) => {
+                        first.get_or_insert(why);
+                        continue;
+                    }
                 }
-                Ok(_) => {}
-                Err(why) => {
-                    first.get_or_insert(why);
-                    continue;
-                }
+                done = true;
+                break;
             }
-            done = true;
-            break;
+            if !done {
+                return Err(Stuck { at: Some(hole.at.clone()), why: first.unwrap_or(Why::Needs(5)) });
+            }
         }
-        if !done {
-            return Err(Stuck { at: Some(hole.at.clone()), why: first.unwrap_or(Why::Needs(5)) });
-        }
+        Ok(built)
     }
-    Ok(built)
 }
 
 /// The step's address for these values.

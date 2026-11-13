@@ -3,6 +3,7 @@
 //! secrets.
 
 pub mod answer;
+pub mod body;
 pub mod blobs;
 pub mod budget;
 pub mod challenge;

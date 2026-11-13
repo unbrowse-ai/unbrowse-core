@@ -19,4 +19,4 @@ pub mod fill;
 
 pub use body::{Answer, Caller, Form, Hole, Part, Place, Route, Slot, Step, Way, VERSION};
 pub use expr::{Algo, At, Clock, Expr, FileFact, How, Outcome, Sent, Stuck, Why, World, Wrap};
-pub use fill::{request, Built};
+pub use fill::{request, start, Built, Draft};
