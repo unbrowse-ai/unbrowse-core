@@ -8,8 +8,10 @@ use unbrowse_route::{Expr, Way};
 
 use crate::body::{exchange_of, place_of, step_id};
 use crate::lab::answer::{settle, Unsettled};
+use crate::graph::Graph;
 use crate::lab::sighting::Walk;
 use crate::ledger;
+use crate::trace::Trace;
 use crate::lab::synth::{Hole, Kind, Lab};
 use crate::slots::{body_kind, BodyKind, Loc};
 use crate::trace::Exchange;
@@ -182,7 +184,9 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
             }
         }
     }
-    Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page: false } })
+    // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
+    let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
+    Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
 }
 
 /// Why a learn wrote no route.
@@ -209,10 +213,42 @@ impl std::fmt::Display for Unlearned {
 /// reason is said: what one walk would guess is no answer here.
 pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
     let at = settle(walks).map_err(Unlearned::Unsettled)?;
-    let mut body = route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))?;
-    // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
-    body.answer.page = crate::graph::reads_page(&walks[0].trace.exchanges[at], &inputs_of(&walks[0]));
-    Ok(body)
+    route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))
+}
+
+/// The graph the node's caller runs for the call a learn has chosen (the last call of `first` that `is_target`
+/// says is it), learned by example from the two walks of its page the node has in hand, as `graph::build` is given
+/// them: `first` asked what its inputs say (never a secret), `second` another walk of the page, asked what its own
+/// address asks under those names (`sighting::asked_again`, against `page`, the address `first` walked). Each walk's
+/// door is set aside as `build` sets it aside, so no step is a door's. The call is the node's choice, not the lab's
+/// pick; the route is that call and the steps its reads need (`route`), said as a graph (`body::to_graph`).
+///
+/// What a body does not keep and a graph's step holds is read off the walk as `build` reads it: whether the call's
+/// answer set a cookie. Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
+pub fn graph_by_example(first: &Trace, page: &str, second: &Trace, is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
+    let (first, second) = (crate::graph::without_its_door(first, &is_target), crate::graph::without_its_door(second, &is_target));
+    let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
+    let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
+    let other = second.exchanges.iter().find(|e| e.is_main_document()).map(|e| e.url.clone()).ok_or("the second walk has no page of its own")?;
+    let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+    let again = crate::lab::sighting::asked_again(&walked, &asked, &other);
+    let walks = [Walk { trace: &first, asked, session: 1 }, Walk { trace: &second, asked: again, session: 1 }];
+    let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
+    let body = route(&Lab::new(&walks), at, &site).ok_or("the lab wrote no step for the call")?;
+    let mut graph = crate::body::to_graph(&body).map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))?;
+    for step in &mut graph.steps {
+        step.sets_cookie = first.exchanges.get(step.exchange).is_some_and(|e| !e.set_cookies().is_empty());
+    }
+    Ok(graph)
+}
+
+/// A graph's size, as a person reads it beside another's: its steps, and the inputs it asks a caller for.
+pub fn counted(graph: &Graph) -> String {
+    let mut inputs: Vec<&str> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let crate::graph::Class::Input { name, .. } = &f.class { Some(name.as_str()) } else { None }).collect();
+    inputs.sort_unstable();
+    inputs.dedup();
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{}, {}", plural(graph.steps.len(), "step"), plural(inputs.len(), "input"))
 }
 
 /// What a walk was asked, as the engine's readers of a reply take it.

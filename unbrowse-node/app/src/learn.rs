@@ -1937,11 +1937,25 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
     }
 }
 
+/// Whether a learn writes its route by example where it has two walks of the page (`docs/REBUILD.md`): off unless
+/// `UNBROWSE_LEARN_BY_EXAMPLE` is set, read once.
+fn learns_by_example() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_some())
+}
+
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
 /// the trace's inputs as the caller's values. `on_load` says the page sent every call in the trace by itself, as it
 /// loaded, with nothing done on it (a walk). A call that is no answer (`answer::not_an_answer`), or a page the site
 /// sent the browser to instead of `root`, naming `root` to come back to (a sign-in, a wall), is never kept.
 fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Result<Route, String> {
+    route_of_by(trace, index, what, root, on_load, probes, history, learns_by_example())
+}
+
+/// [`route_of`], with the learner chosen: `by_example`, the graph is learned by example from the two walks where
+/// there are two, in place of the classifier's.
+#[allow(clippy::too_many_arguments)]
+fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, probes: &[unbrowse_learn::trace::Probe], history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)], by_example: bool) -> Result<Route, String> {
     let mut picked = trace.exchanges.get(index).ok_or("no such call in the walk")?.clone();
     // The walk before its assets are set aside: a page's scripts are where the values its own code makes come from.
     let walked = trace;
@@ -2005,10 +2019,20 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
     }
-    let mut graph = unbrowse_learn::build(&sightings, |e| {
-        e.method == target.method && e.url == target.url && e.request_body == target.request_body
-    })
-    .map_err(|e| format!("couldn't build the route: {e}"))?;
+    let is_target = |e: &Exchange| e.method == target.method && e.url == target.url && e.request_body == target.request_body;
+    let mut graph = unbrowse_learn::build(&sightings, is_target).map_err(|e| format!("couldn't build the route: {e}"))?;
+    // By example: the same two walks, read by the learner by example, write the graph in the classifier's place. Where
+    // it writes none, the classifier's stands, and says why.
+    if let Some(again) = again.filter(|_| by_example) {
+        use unbrowse_learn::lab::compile::{counted, graph_by_example};
+        match graph_by_example(trace, root, again, is_target) {
+            Ok(learned) => {
+                eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&learned), counted(&graph));
+                graph = learned;
+            }
+            Err(why) => eprintln!("   [route] not learned by example, so the classifier's graph stands: {why}"),
+        }
+    }
     if let Some(step) = graph.steps.last_mut() {
         readings.iter().for_each(|r| unbrowse_learn::paging::apply(step, r));
         // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
@@ -7076,6 +7100,68 @@ mod tests {
             response_mime: if doc { "text/html".into() } else { "application/json".into() },
             resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
             main_frame: Some(true),
+        }
+    }
+
+    /// Two walks of a shop's search for two words, as a learn has them: the page, an earlier call, and the search.
+    fn walked_twice(earlier: &dyn Fn(&str) -> Exchange, search: &dyn Fn(&str) -> Exchange) -> (Trace, Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)>) {
+        let walk = |word: &str| {
+            let root = format!("https://shop.example/search?q={word}");
+            Trace { exchanges: vec![walked("GET", &root, "<html><body>a shop</body></html>", true), earlier(word), search(word)], inputs: walk_inputs(&root, &[]) }
+        };
+        (walk("lamp"), vec![(walk("sofa"), Vec::new())])
+    }
+
+    fn records(word: &str) -> String {
+        format!(r#"{{"results":[{}]}}"#, (0..6).map(|n| format!(r#"{{"id":"p{n}","name":"{word} number {n}"}}"#)).collect::<Vec<_>>().join(","))
+    }
+
+    /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
+    fn as_every_caller_gets(trace: &Trace, index: usize, root: &str, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Option<String> {
+        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
+    }
+
+    /// One walk ties a number the search sends to an advert's earlier reply that holds it; both walks send the same
+    /// number. By example the route is one plain step, the number its own text. With the switch off the route is the
+    /// one `route_of` gives every caller.
+    #[test]
+    fn by_example_a_value_two_walks_send_the_same_is_the_calls_own_text() {
+        let advert = |_: &str| walked("GET", "https://ads.shop.example/slot", r#"{"placement":"8842190117"}"#, false);
+        let search = |word: &str| walked("GET", &format!("https://shop.example/api/search?q={word}&placement=8842190117"), &records(word), false);
+        let (first, history) = walked_twice(&advert, &search);
+        let root = "https://shop.example/search?q=lamp";
+        let by = route_of_by(&first, 2, "search the shop", root, true, &[], &history, true).unwrap();
+        assert_eq!(by.graph.steps.len(), 1, "{:?}", by.graph.steps.iter().map(|s| &s.url).collect::<Vec<_>>());
+        let step = &by.graph.steps[0];
+        assert!(step.fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Query("placement".into()) && matches!(&f.class, unbrowse_learn::graph::Class::Constant { value, .. } if value == "8842190117")), "{:?}", step.fields);
+        assert!(!step.fields.iter().any(|f| matches!(f.class, unbrowse_learn::graph::Class::Derived { .. })), "a plain step reads no earlier reply");
+        assert_eq!(by.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["q"]);
+        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, false).unwrap()).unwrap();
+        if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
+            assert_eq!(off, every, "with the switch off, the route is the one every caller gets");
+        }
+        assert_ne!(off, serde_json::to_string(&by).unwrap(), "the switch is what changed the route");
+    }
+
+    /// A page whose call the learner cannot say as a graph (a leaf of its body read from an earlier reply, which a
+    /// graph sends as its template's empty leaf when the reply lacks it, and the body does not) keeps the classifier's
+    /// route: the same route by example as with the switch off.
+    #[test]
+    fn by_example_a_call_the_learner_cannot_say_as_a_graph_keeps_the_classifiers_route() {
+        let token = |word: &str| walked("GET", "https://shop.example/api/token", &format!(r#"{{"token":"tok_{}"}}"#, if word == "lamp" { "9f8e7d6c5b4a" } else { "1a2b3c4d5e6f" }), false);
+        let search = |word: &str| {
+            let mut e = walked("POST", "https://shop.example/api/search", &records(word), false);
+            e.request_headers = vec![("content-type".into(), "application/json".into())];
+            e.request_body = Some(format!(r#"{{"token":"tok_{}","q":"{word}"}}"#, if word == "lamp" { "9f8e7d6c5b4a" } else { "1a2b3c4d5e6f" }));
+            e
+        };
+        let (first, history) = walked_twice(&token, &search);
+        let root = "https://shop.example/search?q=lamp";
+        let by = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, true).unwrap()).unwrap();
+        let off = serde_json::to_string(&route_of_by(&first, 2, "search the shop", root, true, &[], &history, false).unwrap()).unwrap();
+        assert_eq!(by, off);
+        if let Some(every) = as_every_caller_gets(&first, 2, root, &history) {
+            assert_eq!(off, every);
         }
     }
 

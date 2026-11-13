@@ -1006,7 +1006,7 @@ fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
 
 /// The trace without its front door, read against the site the walk landed on. The goal always stays: a door
 /// that would swallow it is no door of this route's.
-fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
+pub(crate) fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
     let Some(site) = crate::walk::landed_site(t) else { return t.clone() };
     let door = t.door(&site);
     match t.exchanges.iter().rposition(is_target) {
