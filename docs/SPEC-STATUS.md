@@ -14,10 +14,10 @@ the summary by chapter; the parts check every rule against the code path that do
 | [Part 1](spec-status/part-1.md) | Chapters 0 to 5: conventions, accounts and identity, routes and listings, calling and claims, fees and escrow, ranking |
 | [Part 2](spec-status/part-2.md) | Chapters 6 to 11: route coins, serving, bounties, supply, the constitution, launch. Then Annex A's parameters and the counts |
 
-Of the 256 rules, 132 are built, 31 partly, 30 differ, 18 are not built, 35 are not this repository's to build
+Of the 256 rules, 135 are built, 28 partly, 30 differ, 18 are not built, 35 are not this repository's to build
 (launch, governance, definitions), 4 could not be settled from the code and 6 were removed by the owner's decision that
-a failed fetch is always free (`decide.failed-fetch-always-free`, 12 November 2026). Of Annex A's 101 parameters, 56
-match a constant in the code, 6 differ, 35 have nothing in the code yet and 4 were removed by that decision. The spec
+a failed fetch is always free (`decide.failed-fetch-always-free`, 12 November 2026). Of Annex A's 101 parameters, 58
+match the code, 6 differ, 33 have nothing in the code yet and 4 were removed by that decision. The spec
 text in `papers/` carries that decision (§4.4). The gaps that matter most:
 
 - **No daily fee cap for a wallet** (R6.12, R3.6): the spec's limit on what a new wallet earns in a day is not built.

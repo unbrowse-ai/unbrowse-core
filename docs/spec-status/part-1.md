@@ -20,7 +20,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 |---|---|---|---|
 | R1.1 | One node learns, lists, fetches, serves and stakes under one wallet | built | `peers.rs` `start_serving` registers the wallet's identity, `derive.rs` `RootKey` holds every key the node uses |
 | R1.3 | Listing is free, contributor earns by staking, USDC only before a coin | built | `CoinFetch.onLine` and `_oweContributor` pay the contributor only when no coin exists or the buy is too small |
-| R1.4 | Contributor serves its own entries or designates hosts, serving share 0% | partly | Own nodes and seeders serve (`peers.rs` `ServedListings`), no share for servers in `LeanSettlement._claim`. No designated-host mechanism found |
+| R1.4 | Contributor serves its own entries or designates hosts, serving share 0% | built | Own nodes and seeders serve (`peers.rs` `ServedListings`), no share for servers in `LeanSettlement._claim`. The rule asks for one or the other: the contributor serves its own, and any seeder may serve (R7.1). |
 | R1.5 | Website posts no bond and its escrow accrues automatically | built | `LeanSettlement._claim` credits `escrow[domainHash]` on every paid line |
 | R1.6 | Optional index nodes, built from signed listings, pinned embedding model | partly | Each node does the index work itself by word match over chain entries (`api/search.rs` `ask_network`, `network.rs`). No embeddings, no separate index node |
 | R1.11 | Light mode searches, pays and learns locally and serves nothing | differs | `store.rs` `Settings.light` answers no lookups and seeds nothing fetched, but still serves bodies of routes it lists itself |
@@ -109,7 +109,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R3.37 | Agent may request a specific unverified entry by ID | built | `api/call.rs` `call_entry` takes an entry id, runs under `run_route` egress rules |
 | R3.9 | Content hash from signed listing, verify bytes before paying | built | `share.rs` `fetch` takes `content_id` from the signed listing, `recipe::admit` drops a mismatch and sets the provider aside |
 | R3.10 | Pay a voucher to fetch a body, browser fallback if all fail | built | `share.rs` `fetch` signs `network::sign_body_voucher` per ask, `api/goal.rs` falls back to the browser |
-| R3.11 | Server checks voucher, deposit, key and failure count before release | partly | `network.rs` `verify_body_voucher` checks key, cap, deposit less withdrawal, window. There is no failure count to read: a failed line is free (`decide.failed-fetch-always-free`). `accept_receipt` refuses a payer whose signed counts contradict the lines the server holds |
+| R3.11 | Server checks voucher, deposit, key and failure count before release | built | `network.rs` `verify_body_voucher` checks key, cap, deposit less withdrawal, window. There is no failure count to read: a failed line is free (`decide.failed-fetch-always-free`). `accept_receipt` refuses a payer whose signed counts contradict the lines the server holds |
 | R3.12 | Cache a working body and reuse it with no further fees | built | `share.rs` `keep`, `api/call.rs` `run_route` (a cached fetched route pays nothing) |
 | R3.13 | EIP-712 voucher with cumulative, lines, passedLines, receiptRoot | built | `LeanSettlement.Voucher`, `VOUCHER_TYPEHASH`, `_verify` |
 | R3.14 | Leaf Line fields with kind detail and one line per fetch | differs | `LeanSettlement.Line` is index, entryId, amount, passed, holders, bounty. No kind, author, domainHash or unanswered field. `bounty` is read by nothing |

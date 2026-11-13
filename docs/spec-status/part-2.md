@@ -39,7 +39,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R7.18 | Seeders publish signed provider records, 1 hour TTL, 20 minute refresh, max 20. | differs | `crates/net/src/node.rs` TTL 60 min, refresh 20 min, `MAX_BODY_PROVIDERS = 20`, admission drops unregistered. Records are plain Kademlia records, not signed (contentId, agentId, sig). Seeding fetched bodies is opt-in (`serve_kept`) |
 | R7.22 | One identity may run up to 16 nodes, each its own peer ID. | built | `crates/net/src/admission.rs` `admit`, `Rules { nodes_per_identity: 16 }` in `node.rs` defaults, `erc8004.rs` peer ID arrays |
 | R7.34 | Full nodes serve kept listings and advertise providers by default. | differs | `store.rs` `serve_kept` is off by default. Kept routes are announced only when the owner turns it on (`peers.rs` `announces_kept`) |
-| R7.5 | Serve bytes only against a valid voucher, funded deposit, live key, failure headroom. | partly | `network.rs` `verify_body_voucher` checks voucher, key, cap, deposit less withdrawal, overdue backstop. No failure headroom exists to check: a failed line is free (`decide.failed-fetch-always-free`) |
+| R7.5 | Serve bytes only against a valid voucher, funded deposit, live key, failure headroom. | built | `network.rs` `verify_body_voucher` checks voucher, key, cap, deposit less withdrawal, overdue backstop. No failure headroom exists to check: a failed line is free (`decide.failed-fetch-always-free`) |
 | R7.19 | Hash every received body against the signed content id, mismatch unpaid. | built | `share.rs` `fetch` via `recipe::admit` (`Refusal::NotListed`), provider marked failed, nothing paid |
 | R7.20 | Demote failing providers on doubling backoff to 32 epochs, scan bodies for credentials. | built | `crates/net/src/providers.rs` `exclusion`, `MAX_EXCLUSION = 32`. `share.rs` `fetch` refuses on `Refusal::Leaks` |
 | R7.4 | Direct fetches reveal the content id, relay fetches are open. | n/a | Open question (`privacy.relay`) |
@@ -140,7 +140,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | `listing.reserve_root_interval` | 1 hour | `reserve.rs` `interval()` default 3_600 seconds | matches |
 | `routes.binding_window` | 30 epochs | nothing in code. Grep for a binding window or TTL found none | nothing in code |
 | `routes.description_max` | not set | nothing in code | nothing in code |
-| `routes.optout_recheck` | 1 epoch | nothing in code. `crates/learn/src/robots.rs` has no recheck interval | nothing in code |
+| `routes.optout_recheck` | 1 epoch | `optout.rs` `OPTOUT_RECHECK = chain::EPOCH` | matches |
 | `routes.site_hosts_max` | 64 | `Domains.sol` `HOSTS_MAX = 64` | matches |
 | `sharing.days` | 3 | `autolist.rs` `DAYS_EARNED = 3` | matches |
 | `sharing.list_per_day` | 5 | `store.rs` `ShareMode::Used => 5` | matches |
@@ -152,7 +152,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | `fees.contributor` | 65% | `LeanSettlement.sol` `ROUTE_PCT = 65`, `chain/wallet.rs` `SPLIT` contributor 65 | matches |
 | `fees.platform` | 0% | `chain/wallet.rs` `SPLIT` platform 0. The contract has no platform share | matches |
 | `fees.server` | 0% | `chain/wallet.rs` `SPLIT` serving 0. The contract has no server share | matches |
-| `fees.smallest_unit` | $0.000001 | No constant. USDC's own unit, decimals read from the token at runtime | nothing in code |
+| `fees.smallest_unit` | $0.000001 | No constant is needed: a line's amount is in USDC's own smallest unit, decimals read from the token at runtime (`LeanSettlement._claim`, `amount != 0`) | matches |
 | `fees.suggested_detail` | not set (open) | `main.rs` `STARTING_FEE = 0.01` | differs |
 | `fees.website` | 30% | `LeanSettlement.sol` `SITE_PCT = 30`, `chain/wallet.rs` `SPLIT` site 30 | matches |
 | `refund.false_fail_gate` | 10% | nothing in code | nothing in code |
@@ -239,17 +239,17 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | Chapter | built | partly | differs | not built | n/a | unknown | removed | Rules |
 |---|---|---|---|---|---|---|---|---|
 | 0. Conventions | 1 | 0 | 1 | 0 | 5 | 0 | 0 | 7 |
-| 1. Accounts, wallets and identity | 21 | 7 | 6 | 2 | 2 | 1 | 0 | 39 |
+| 1. Accounts, wallets and identity | 22 | 6 | 6 | 2 | 2 | 1 | 0 | 39 |
 | 2. Routes, credentials and listings | 20 | 8 | 2 | 2 | 0 | 0 | 0 | 32 |
-| 3. Discovery, calling and settlement claims | 16 | 5 | 6 | 3 | 1 | 0 | 0 | 31 |
+| 3. Discovery, calling and settlement claims | 17 | 4 | 6 | 3 | 1 | 0 | 0 | 31 |
 | 4. Fee splits, website escrow and free-failure bounds | 16 | 1 | 2 | 2 | 2 | 0 | 6 | 29 |
 | 5. Ranking, selection and diagnostic reports | 12 | 4 | 0 | 5 | 0 | 0 | 0 | 21 |
 | 6. Route coins, curves and pay-then-buy settlement | 17 | 0 | 5 | 0 | 0 | 0 | 0 | 22 |
-| 7. Peer-to-peer serving, liveness and the hash table | 18 | 4 | 4 | 1 | 2 | 0 | 0 | 29 |
+| 7. Peer-to-peer serving, liveness and the hash table | 19 | 3 | 4 | 1 | 2 | 0 | 0 | 29 |
 | 8. Bounties as judge-free limit orders | 0 | 1 | 4 | 0 | 1 | 0 | 0 | 6 |
 | 9. Token supply, genesis allocation and burns | 4 | 0 | 0 | 2 | 6 | 2 | 0 | 14 |
 | 10. Constitutional commitments and voluntary upgrades | 7 | 1 | 0 | 1 | 3 | 1 | 0 | 13 |
 | 11. Staged launch, safety gates and handover | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 13 |
-| Total | 132 | 31 | 30 | 18 | 35 | 4 | 6 | 256 |
+| Total | 135 | 28 | 30 | 18 | 35 | 4 | 6 | 256 |
 
-Annex A has 101 parameters: 56 match a constant in code, 6 differ, 35 have nothing in code, and 4 were removed by `decide.failed-fetch-always-free`.
+Annex A has 101 parameters: 58 match the code, 6 differ, 33 have nothing in code, and 4 were removed by `decide.failed-fetch-always-free`.
