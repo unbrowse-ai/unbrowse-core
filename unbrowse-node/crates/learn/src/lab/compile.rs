@@ -230,66 +230,121 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
 }
 
-/// The plan to learn a route again (`route::Plan`): the page it was learned on, with each place a value it was asked
-/// stood written as that slot's `{name}`, the goal, and which slot each came from. A place holds a slot's value where
-/// it is that value whole and a word (a letter in it, not a flag, two characters or more): the places a second walk of
-/// the page for another word puts the word in (`experiment::for_another_word`), so the plan says the same address. A
-/// secret's value (`secret`, by name) is never written into the page, whatever it is made of: its place stands as
-/// `{name}` too, and nothing else of it is kept. `asked` is every value the page was asked, under the walk's names,
-/// whether or not the body takes it: to learn the route again the page is asked each again, as the trial asks it.
-pub fn plan_of(page: &str, goal: &str, asked: &[(String, String)], secret: &[(String, String)], done: Vec<route::Done>) -> Option<route::Plan> {
+/// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
+/// with each place a value was asked written `{name}`, the goal, which name each came under, and how each was found.
+///
+/// Where other walks of the page are in hand (`again`, their addresses), the places are what the addresses differ by
+/// (`sighting::apart`): a piece or a value that differs from another walk's is asked, inside the page's own marks
+/// where it wraps the value in some (`{word}-`), and one the same on every walk is the page's own, whatever one walk
+/// reads it as. Each is named as the walk named the value there (`asked`), else by its key, else by the path's word
+/// before it, else by its place. Where no other walk differs, one walk's reading stands, and each place says so: a
+/// place holds a value of `asked` where it is that value whole and a word (a letter in it, not a flag, two characters
+/// or more), the places a second walk of the page for another word puts the word in (`experiment::for_another_word`).
+/// A browser never sends an address's fragment, so where `page` asks in its fragment and no other address carries one
+/// (another walk's address read from its document), the fragment's places are one walk's reading too.
+///
+/// A secret's value (`secret`, by name) is never written into the page, whatever it is made of: its place stands as
+/// `{name}` too, and nothing else of it is kept.
+pub fn plan_of(page: &str, again: &[&str], goal: &str, asked: &[(String, String)], secret: &[(String, String)], done: Vec<route::Done>) -> Option<route::Plan> {
+    use crate::lab::sighting::{apart, Apart};
+    use route::AskedAt;
     let mut u = url::Url::parse(page).ok()?;
+    let mut differ: Vec<Apart> = Vec::new();
+    for other in again.iter().filter_map(|a| url::Url::parse(a).ok()) {
+        for d in apart(&u, &other) {
+            if !differ.iter().any(|have| have.at == d.at) {
+                differ.push(d);
+            }
+        }
+    }
+    // The fragment, where no other address can say what it asked.
+    let fragment_unsaid = again.iter().filter_map(|a| url::Url::parse(a).ok()).all(|o| o.fragment().is_none_or(str::is_empty));
+    let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    // The name of each place found apart: the walk's own name for the value there, else the place's key, else the
+    // path's word before it (one the walks share), else its place. Two places holding one value share its name.
+    let mut named: Vec<(&Apart, String)> = Vec::new();
+    for d in &differ {
+        let walks = asked.iter().find(|(_, v)| v.eq_ignore_ascii_case(&d.first) || (matches!(d.at, AskedAt::Path(_)) && crate::slots::piece_holds(&d.first, v))).map(|(n, _)| n.clone());
+        let word_before = |i: usize| -> Option<String> {
+            let j = i.checked_sub(1)?;
+            let w = segments.get(j)?;
+            let shared = !differ.iter().any(|o| o.at == AskedAt::Path(j));
+            (shared && w.chars().any(char::is_alphabetic) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| w.to_lowercase().replace('-', "_"))
+        };
+        let base = walks.unwrap_or_else(|| match &d.at {
+            AskedAt::Query(k) | AskedAt::Fragment(k) => k.clone(),
+            AskedAt::Path(i) => word_before(*i).unwrap_or_else(|| format!("part{i}")),
+        });
+        let name = match named.iter().find(|(o, n)| *n == base && o.first != d.first) {
+            None => base,
+            Some(_) => (2..).map(|k| format!("{base}_{k}")).find(|n| !named.iter().any(|(_, have)| have == n)).unwrap_or(base),
+        };
+        named.push((d, name));
+    }
     let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !crate::slots::is_flag(v) && v.chars().count() >= 2;
-    let slot_of = |v: &str| asked.iter().find(|(_, value)| value == v && a_word(v)).or_else(|| secret.iter().find(|(_, value)| !value.is_empty() && value == v)).map(|(name, _)| name.clone());
+    // What stands at a place in the plan's page, and the name it was asked under and how that was found (none for a
+    // secret's place, named in the page and nowhere else). None where the page's own value stands.
+    let write = |at: &AskedAt, v: &str| -> Option<(Option<(String, route::AskedBy)>, String)> {
+        if let Some((d, name)) = named.iter().find(|(d, _)| d.at == *at) {
+            return Some((Some((name.clone(), route::AskedBy::TwoWalks)), format!("{}{{{name}}}{}", d.before, d.after)));
+        }
+        let one_walk = differ.is_empty() || (matches!(at, AskedAt::Fragment(_)) && fragment_unsaid);
+        if let Some((name, _)) = asked.iter().find(|(_, value)| one_walk && value == v && a_word(v)) {
+            return Some((Some((name.clone(), route::AskedBy::OneWalk)), format!("{{{name}}}")));
+        }
+        secret.iter().find(|(_, value)| !value.is_empty() && value == v).map(|(name, _)| (None, format!("{{{name}}}")))
+    };
     let mut places: Vec<route::Asked> = Vec::new();
+    let mut keep = |name: Option<(String, route::AskedBy)>, at: AskedAt| {
+        if let Some((slot, by)) = name {
+            places.push(route::Asked { slot, at, by });
+        }
+    };
     let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    if pairs.iter().any(|(_, v)| slot_of(v).is_some()) {
+    if pairs.iter().any(|(k, v)| write(&AskedAt::Query(k.clone()), v).is_some()) {
         let moved: Vec<(String, String)> = pairs
             .into_iter()
-            .map(|(k, v)| match slot_of(&v) {
-                Some(name) => {
-                    places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Query(k.clone()) });
-                    (k, format!("{{{name}}}"))
+            .map(|(k, v)| match write(&AskedAt::Query(k.clone()), &v) {
+                Some((name, written)) => {
+                    keep(name, AskedAt::Query(k.clone()));
+                    (k, written)
                 }
                 None => (k, v),
             })
             .collect();
         u.query_pairs_mut().clear().extend_pairs(moved);
     }
-    let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
-    if segments.iter().any(|p| slot_of(p).is_some()) {
+    if segments.iter().enumerate().any(|(i, p)| write(&AskedAt::Path(i), p).is_some()) {
         let moved: Vec<String> = segments
-            .into_iter()
+            .iter()
             .enumerate()
-            .map(|(i, p)| match slot_of(&p) {
-                Some(name) => {
-                    places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Path(i) });
-                    format!("{{{name}}}")
+            .map(|(i, p)| match write(&AskedAt::Path(i), p) {
+                Some((name, written)) => {
+                    keep(name, AskedAt::Path(i));
+                    written
                 }
-                None => p,
+                None => p.clone(),
             })
             .collect();
         u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
     }
-    if let Some(fragment) = u.fragment().filter(|f| f.contains('=')).map(String::from) {
-        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(fragment.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-        if pairs.iter().any(|(_, v)| slot_of(v).is_some()) {
+    if let Some((lead, held)) = u.fragment().and_then(route::fragment_pairs).map(|(l, p)| (l.to_string(), p.to_string())) {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(held.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if pairs.iter().any(|(k, v)| write(&AskedAt::Fragment(k.clone()), v).is_some()) {
             let moved: String = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs.into_iter().map(|(k, v)| match slot_of(&v) {
-                    Some(name) => {
-                        places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Fragment(k.clone()) });
-                        (k, format!("{{{name}}}"))
+                .extend_pairs(pairs.into_iter().map(|(k, v)| match write(&AskedAt::Fragment(k.clone()), &v) {
+                    Some((name, written)) => {
+                        keep(name, AskedAt::Fragment(k.clone()));
+                        (k, written)
                     }
                     None => (k, v),
                 }))
                 .finish();
-            u.set_fragment(Some(&moved));
+            u.set_fragment(Some(&format!("{lead}{moved}")));
         }
     }
-    // Written as a person reads it: a slot's place as `{name}`, not its encoding. A secret's place is named in the page
-    // and nowhere else.
+    // Written as a person reads it: a place as `{name}`, not its encoding.
     let page = u.to_string().replace("%7B", "{").replace("%7D", "}");
-    places.retain(|p| asked.iter().any(|(name, _)| *name == p.slot));
     Some(route::Plan { page, goal: goal.to_string(), asked: places, done })
 }
 
@@ -439,15 +494,15 @@ mod tests {
     /// names no slot for it.
     #[test]
     fn a_plan_is_its_page_with_each_asked_word_as_its_slot_and_never_a_secrets_value() {
-        let plan = plan_of("https://a.example/s?q=brass+lamp&adults=2", "search", &pairs(&[("q", "brass lamp"), ("adults", "2")]), &[], Vec::new()).unwrap();
+        let plan = plan_of("https://a.example/s?q=brass+lamp&adults=2", &[], "search", &pairs(&[("q", "brass lamp"), ("adults", "2")]), &[], Vec::new()).unwrap();
         assert_eq!(plan.page, "https://a.example/s?q={q}&adults=2");
-        assert_eq!(plan.asked, vec![route::Asked { slot: "q".into(), at: route::AskedAt::Query("q".into()) }]);
-        let plan = plan_of("https://a.example/search/iphone%2015/", "search", &pairs(&[("search", "iphone 15")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.asked, vec![route::Asked { slot: "q".into(), at: route::AskedAt::Query("q".into()), by: route::AskedBy::OneWalk }]);
+        let plan = plan_of("https://a.example/search/iphone%2015/", &[], "search", &pairs(&[("search", "iphone 15")]), &[], Vec::new()).unwrap();
         assert_eq!(plan.page, "https://a.example/search/{search}/");
         assert_eq!(plan.asked[0].at, route::AskedAt::Path(1));
-        let plan = plan_of("https://a.example/find#q=bonds&tab=all", "search", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
+        let plan = plan_of("https://a.example/find#q=bonds&tab=all", &[], "search", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
         assert_eq!(plan.page, "https://a.example/find#q={q}&tab=all");
-        let plan = plan_of("https://a.example/in?user=lewis&code=4471", "sign in", &pairs(&[("user", "lewis")]), &pairs(&[("code", "4471")]), Vec::new()).unwrap();
+        let plan = plan_of("https://a.example/in?user=lewis&code=4471", &[], "sign in", &pairs(&[("user", "lewis")]), &pairs(&[("code", "4471")]), Vec::new()).unwrap();
         assert!(!plan.page.contains("4471"), "{}", plan.page);
         assert_eq!(plan.asked.iter().map(|a| a.slot.as_str()).collect::<Vec<_>>(), ["user"]);
     }
@@ -481,13 +536,60 @@ mod tests {
         assert!(!kept.contains("hunter22") && !kept.contains("brass lamp"), "{kept}");
     }
 
+    /// A piece of the path the site wrote itself stays the page's, though one walk reads it as a value: two walks of
+    /// the page differ only where the caller's value stands, so that is the one place asked, and the plan says it was
+    /// read from two walks.
+    #[test]
+    fn a_path_piece_that_is_the_sites_word_stays_the_pages() {
+        let one_walk = pairs(&[("s", "lisbon"), ("part2", "homes"), ("adults", "2")]);
+        let plan = plan_of("https://a.example/s/lisbon/homes?adults=2", &["https://a.example/s/bangkok/homes?adults=2"], "search stays", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/s/{s}/homes?adults=2");
+        assert_eq!(plan.asked, vec![route::Asked { slot: "s".into(), at: route::AskedAt::Path(1), by: route::AskedBy::TwoWalks }]);
+        assert_eq!(page_for_another_word(&plan, "oslo").as_deref(), Some("https://a.example/s/oslo/homes?adults=2"));
+        // With one walk, that walk's reading stands, and the plan says so.
+        let alone = plan_of("https://a.example/s/lisbon/homes?adults=2", &[], "search stays", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(alone.page, "https://a.example/s/{s}/{part2}?adults=2");
+        assert!(alone.asked.iter().all(|a| a.by == route::AskedBy::OneWalk), "{:?}", alone.asked);
+    }
+
+    /// A value of the query that is the same on both walks is the page's, whatever its key and however much it looks
+    /// like a word; one that differs is asked, under the walk's own name for it. Where nothing differs, one walk's
+    /// reading stands.
+    #[test]
+    fn a_query_value_the_same_on_both_walks_is_the_pages() {
+        let one_walk = pairs(&[("searching", "all_posts"), ("dcity", "sha"), ("acity", "sin")]);
+        let plan = plan_of("https://a.example/flights?dcity=sha&acity=sin&searching=all_posts", &["https://a.example/flights?dcity=bjs&acity=sin&searching=all_posts"], "flights", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/flights?dcity={dcity}&acity=sin&searching=all_posts");
+        assert_eq!(page_for_another_word(&plan, "hkg").as_deref(), Some("https://a.example/flights?dcity=hkg&acity=sin&searching=all_posts"));
+        let same = plan_of("https://a.example/s?q=lamp", &["https://a.example/s?q=lamp"], "search", &pairs(&[("q", "lamp")]), &[], Vec::new()).unwrap();
+        assert_eq!((same.page.as_str(), same.asked[0].by), ("https://a.example/s?q={q}", route::AskedBy::OneWalk), "two walks for one word say nothing apart");
+    }
+
+    /// A word the page wraps in marks of its own (the same on both walks) is asked inside them: the plan writes the
+    /// marks as the page's, and another word goes between them. A value one walk did not read at all is found by the
+    /// two, named for the path's word before it.
+    #[test]
+    fn a_word_the_page_wraps_in_its_own_marks_is_asked_inside_them() {
+        let plan = plan_of("https://a.example/search/chicken-", &["https://a.example/search/pasta-"], "recipes", &[], &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/search/{search}-");
+        assert_eq!(page_for_another_word(&plan, "lamb").as_deref(), Some("https://a.example/search/lamb-"));
+        let fragment = plan_of("https://a.example/funds#/search?q=bonds&tab=all", &["https://a.example/funds#/search?q=gilts&tab=all"], "funds", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
+        assert_eq!(fragment.page, "https://a.example/funds#/search?q={q}&tab=all");
+        assert_eq!(page_for_another_word(&fragment, "cash").as_deref(), Some("https://a.example/funds#/search?q=cash&tab=all"));
+        // Another walk's address read from its document carries no fragment (a browser never sends one): what the
+        // fragment asked is one walk's reading, and the rest of the address is still read from the two.
+        let unsent = plan_of("https://a.example/funds/uk#q=bonds&tab=all", &["https://a.example/funds/us"], "funds", &pairs(&[("q", "bonds"), ("tab", "all"), ("market", "uk")]), &[], Vec::new()).unwrap();
+        assert_eq!(unsent.page, "https://a.example/funds/{market}#q={q}&tab={tab}");
+        assert_eq!(unsent.asked.iter().map(|a| (a.slot.as_str(), a.by)).collect::<Vec<_>>(), [("market", route::AskedBy::TwoWalks), ("q", route::AskedBy::OneWalk), ("tab", route::AskedBy::OneWalk)]);
+    }
+
     /// From the plan alone, the page for another word: the word at every place a slot was asked, and nothing when the
     /// plan was asked nothing.
     #[test]
     fn the_page_for_another_word_is_written_from_the_plan_alone() {
-        let plan = plan_of("https://a.example/s?q=brass&sort=new", "search", &pairs(&[("q", "brass")]), &[], Vec::new()).unwrap();
+        let plan = plan_of("https://a.example/s?q=brass&sort=new", &[], "search", &pairs(&[("q", "brass")]), &[], Vec::new()).unwrap();
         assert_eq!(page_for_another_word(&plan, "zqx").as_deref(), Some("https://a.example/s?q=zqx&sort=new"));
-        let none = plan_of("https://a.example/s?adults=2", "search", &pairs(&[("adults", "2")]), &[], Vec::new()).unwrap();
+        let none = plan_of("https://a.example/s?adults=2", &[], "search", &pairs(&[("adults", "2")]), &[], Vec::new()).unwrap();
         assert_eq!(page_for_another_word(&none, "zqx"), None);
     }
 }

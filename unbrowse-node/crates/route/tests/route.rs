@@ -513,7 +513,7 @@ fn searched(secret: bool) -> Route {
 }
 
 fn plan(page: &str) -> unbrowse_route::Plan {
-    unbrowse_route::Plan { page: page.into(), goal: "search the shop".into(), asked: vec![unbrowse_route::Asked { slot: "q".into(), at: unbrowse_route::AskedAt::Query("q".into()) }], done: Vec::new() }
+    unbrowse_route::Plan { page: page.into(), goal: "search the shop".into(), asked: vec![unbrowse_route::Asked { slot: "q".into(), at: unbrowse_route::AskedAt::Query("q".into()), by: unbrowse_route::AskedBy::TwoWalks }], done: Vec::new() }
 }
 
 /// A plan keeps the page with `{name}` where a slot was asked. One that holds a value there does not read, and the
@@ -541,13 +541,34 @@ fn a_plan_with_a_value_where_a_slot_was_asked_does_not_read() {
 fn a_plan_names_what_its_page_was_asked_and_what_was_done_fills_one_of_them() {
     let mut route = searched(false);
     let mut both = plan("https://shop.example/search?q={q}&in={in}");
-    both.asked.push(unbrowse_route::Asked { slot: "in".into(), at: unbrowse_route::AskedAt::Query("in".into()) });
+    both.asked.push(unbrowse_route::Asked { slot: "in".into(), at: unbrowse_route::AskedAt::Query("in".into()), by: unbrowse_route::AskedBy::OneWalk });
     both.done = vec![unbrowse_route::Done { kind: "select".into(), target: "Department".into(), slot: Some("in".into()) }];
     route.plan = Some(both.clone());
     assert_eq!(route.refused(), None);
     both.done[0].slot = Some("colour".into());
     route.plan = Some(both);
     assert!(route.refused().is_some_and(|why| why.contains("neither a slot of the body nor asked of the page")), "{:?}", route.refused());
+}
+
+/// A slot may stand inside the page's own marks (`{q}-`): those are written back around the value. A letter or a
+/// digit beside it is a value, not a mark, and such a plan does not read.
+#[test]
+fn a_slot_inside_the_pages_own_marks_reads_and_one_beside_a_value_does_not() {
+    let mut route = searched(false);
+    let mut marked = plan("https://shop.example/search?q={q}-");
+    route.plan = Some(marked.clone());
+    assert_eq!(route.refused(), None);
+    assert_eq!(marked.address(&HashMap::from([("q".to_string(), "lamp".to_string())])).as_deref(), Some("https://shop.example/search?q=lamp-"));
+    marked.page = "https://shop.example/search?q=lamp{q}".into();
+    route.plan = Some(marked);
+    assert!(route.refused().is_some_and(|why| why.contains("where q was asked")), "{:?}", route.refused());
+}
+
+/// A plan written before it said how its places were found reads each as one walk's reading.
+#[test]
+fn a_place_that_does_not_say_how_it_was_found_is_one_walks() {
+    let plan: unbrowse_route::Plan = serde_json::from_str(r#"{"page":"https://shop.example/search?q={q}","goal":"search","asked":[{"slot":"q","at":{"query":"q"}}]}"#).unwrap();
+    assert_eq!(plan.asked[0].by, unbrowse_route::AskedBy::OneWalk);
 }
 
 /// The address a plan says for another value: the value in each place a slot was asked, in the query, the path and

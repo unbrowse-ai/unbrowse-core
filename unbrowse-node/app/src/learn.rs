@@ -2404,7 +2404,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                 // the call takes each.
                 let asked: Vec<(String, String)> = walked.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
                 let secret: Vec<(String, String)> = trace.inputs.iter().filter(|i| i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
-                kept.plan = unbrowse_learn::lab::compile::plan_of(root, what, &asked, &secret, Vec::new());
+                // The page this walk went to, set beside the page each other walk went to (its first main-frame
+                // document on the page's own site): what they differ by is what was asked (`compile::plan_of`).
+                let site = url::Url::parse(root).ok().and_then(|u| u.host_str().map(String::from));
+                let went_to = |t: &Trace| t.exchanges.iter().find(|e| e.is_main_document() && e.url.host_str().map(String::from) == site).map(|e| e.url.to_string());
+                let again: Vec<String> = others.iter().filter_map(|t| went_to(t)).collect();
+                kept.plan = unbrowse_learn::lab::compile::plan_of(root, &again.iter().map(String::as_str).collect::<Vec<_>>(), what, &asked, &secret, Vec::new());
                 match learned.graph {
                     Ok(said) => {
                         eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&said), counted(&graph));
@@ -4138,6 +4143,109 @@ pub fn learn_goal_walked(walks: &Walks, url: &str, goal: &str, who: &str, eye: S
     let id = walk_id(url);
     let r = learn_goal_from(walks, url, goal, who, eye, node, &id);
     r.map(|(route, by)| (route, by, id))
+}
+
+thread_local! {
+    /// A learn again is under way on this thread: the calls it makes of the routes it learns never learn again.
+    static LEARNING_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What learns a page again in a test: the page and the goal in, the route that stands out.
+#[cfg(test)]
+type Learner = std::rc::Rc<dyn Fn(&str, &str) -> Result<Route, String>>;
+
+#[cfg(test)]
+thread_local! {
+    static LEARNER: std::cell::RefCell<Option<Learner>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, with the switch on for this thread's calls, and a learn again made by `learner` (the page it is handed, the
+/// goal) where the node would walk: a test has no browser, and its site is made up.
+#[cfg(test)]
+pub(crate) fn learning_again_by<T>(learner: impl Fn(&str, &str) -> Result<Route, String> + 'static, f: impl FnOnce() -> T) -> T {
+    LEARNER.with(|l| *l.borrow_mut() = Some(std::rc::Rc::new(learner)));
+    let out = f();
+    LEARNER.with(|l| *l.borrow_mut() = None);
+    out
+}
+
+/// Whether a call of `route` (`writes` where it may change the site) that finds the site drifted learns the route
+/// again from its plan, rather than healing it in place: behind the switch, for a route whose body carries its plan,
+/// never a write (a write's route is its owner's to redo), and never a call a learn again makes.
+pub(crate) fn learns_again(route: &Route, writes: bool) -> bool {
+    #[cfg(test)]
+    let on = LEARNER.with(|l| l.borrow().is_some());
+    #[cfg(not(test))]
+    let on = learns_by_example();
+    on && !writes && !LEARNING_AGAIN.get() && route.body.as_ref().is_some_and(|b| b.plan.is_some())
+}
+
+/// `f`, with no call it makes learning a route again: the call of a route just learned again is answered by it as it
+/// stands, so a learn again never leads to another.
+pub(crate) fn not_learning_again<T>(f: impl FnOnce() -> T) -> T {
+    let was = LEARNING_AGAIN.replace(true);
+    let out = f();
+    LEARNING_AGAIN.set(was);
+    out
+}
+
+/// The names a page written from a plan still asks for: each `{name}` it holds.
+fn still_asked(page: &str) -> Vec<String> {
+    let page = page.replace("%7B", "{").replace("%7D", "}");
+    page.split('{').skip(1).filter_map(|rest| rest.split_once('}').map(|(name, _)| name.to_string())).filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)).collect()
+}
+
+/// `route`, learned again from its plan for a call whose values are `values` (`docs/REBUILD.md` phase 8): the plan's
+/// page written with them, walked, and learned as any learn is, its second look and its check included. The route
+/// that stands takes the old one's place (`store::retire_route_for`, as `verify_learned` does); the old route is never
+/// edited. A learn that lands on the same call writes it under its id, as learning a call again does. Err: why it was
+/// not learned again, and nothing changed.
+pub(crate) fn learned_again(route: &Route, values: &HashMap<String, String>, who: &str, node: Option<&crate::Node>) -> Result<Route, String> {
+    let plan = route.body.as_ref().and_then(|b| b.plan.as_ref()).ok_or("the route carries no plan")?;
+    // A learn walks the page twice and asks the site several times more: on a site that says it has few asks left,
+    // those are the caller's.
+    if !spares(route, SECOND_LOOK_ASKS) {
+        return Err("the site says it has few asks left, and learning the route again would spend them".into());
+    }
+    let mut given: HashMap<String, String> = HashMap::new();
+    for asked in &plan.asked {
+        let value = values.get(&asked.slot).ok_or_else(|| format!("its page asks {}, and the call gives no value for it", asked.slot))?;
+        given.insert(asked.slot.clone(), value.clone());
+    }
+    let page = plan.address(&given).ok_or("the plan's page does not read as an address")?;
+    if let Some(name) = still_asked(&page).into_iter().next() {
+        return Err(format!("its page still asks {name}, which the call does not give"));
+    }
+    eprintln!("   [call] {} is learned again from its plan: {page}, for {:?}", route.id, plan.goal);
+    #[cfg(test)]
+    let learned = not_learning_again(|| match LEARNER.with(|l| l.borrow().clone()) {
+        Some(learner) => learner(&page, &plan.goal),
+        None => Err("no learner for this test".into()),
+    });
+    #[cfg(not(test))]
+    let learned = not_learning_again(|| learn_the_page_again(&page, &plan.goal, who, node));
+    let _ = (who, node);
+    let standing = learned?;
+    if standing.id != route.id {
+        match store::retire_route_for(&route.id, &standing.id) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("   [call] {} stands beside {}: it is the owner's own or listed, and is not retired", route.id, standing.id),
+            Err(e) => eprintln!("   [call] {} could not be retired for {}: {e}", route.id, standing.id),
+        }
+    }
+    Ok(standing)
+}
+
+/// The node's learn of `page` for `goal`, as an ask's learn is (`api::goal::learn_page`), with its second look and its
+/// check run before it returns: the route that stands after them.
+#[cfg(not(test))]
+fn learn_the_page_again(page: &str, goal: &str, who: &str, node: Option<&crate::Node>) -> Result<Route, String> {
+    let own = Walks::default();
+    let walks = node.map(|n| &n.walks).unwrap_or(&own);
+    let (first, _, walk) = learn_goal_walked(walks, page, goal, who, &|_| {}, node).map_err(|e| e.to_string())?;
+    verification_begins(page);
+    verify_learned(walks, page, goal, who, &walk, &first, node);
+    store::load_route(&first.id).or_else(|| store::took_the_place_of(&first.id)).ok_or_else(|| "the route its second look stood by was let go".to_string())
 }
 
 /// The sites whose just-learned route is being held to a second walk (`verify_learned`), while the node runs: an ask
@@ -7896,6 +8004,7 @@ mod tests {
         assert!(body.tests.iter().any(|t| t.step == body.answer.step && !t.sightings.is_empty()), "the answer's step keeps what it was learned against: {:?}", body.tests);
         let plan = body.plan.as_ref().expect("the plan to learn it again");
         assert_eq!(plan.page, format!("{base}/search?q={{q}}"));
+        assert_eq!(plan.asked.iter().map(|a| (a.slot.as_str(), a.by)).collect::<Vec<_>>(), [("q", unbrowse_learn::route::AskedBy::TwoWalks)], "read from what the two walks' pages differ by");
         assert_eq!(plan.goal, "search the shop");
         assert_eq!(unbrowse_learn::lab::compile::page_for_another_word(plan, "chair"), experiment::for_another_word(&root, &["red lamp".to_string()], "chair"));
         assert!(unbrowse_learn::body::overlay(&route.graph, Some(body)).laid.is_empty(), "a body a graph says lays nothing over it");
@@ -7975,6 +8084,162 @@ mod tests {
         assert!(called.ok, "{:?}", called.error);
         let sent = last_search(&asked);
         assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
+    }
+
+    /// A shop on this machine that answers each request as `answer` says (its status, type and body), and keeps the
+    /// address of every request it is asked, as sent.
+    fn a_site_on_this_machine(answer: impl Fn(&url::Url) -> (u16, &'static str, String) + Send + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", site.local_addr().unwrap().port());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                kept.locked().push(target.clone());
+                let (status, kind, body) = answer(&url::Url::parse(&format!("http://127.0.0.1{target}")).unwrap());
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (base, asked)
+    }
+
+    /// A shop whose search moved since its route was learned: the old address says it is gone, and the new one lists
+    /// what the old one did.
+    fn a_shop_whose_search_moved(u: &url::Url) -> (u16, &'static str, String) {
+        let word = u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        match u.path() {
+            "/api/search" => (410, "application/json", r#"{"error":"gone"}"#.to_string()),
+            "/api/v2/search" => (200, "application/json", records(&word)),
+            _ => (200, "text/html", "<html><body>a shop</body></html>".to_string()),
+        }
+    }
+
+    /// The route learned by example from two walks of the shop at `base` whose search is at `path`, kept: its body
+    /// carries the plan it was learned by.
+    fn learned_by_example_on(base: &str, path: &str) -> Route {
+        let (first, history) = two_walks_of(base, &|word| format!("{base}{path}?q={}", word.replace(' ', "+")));
+        let route = route_of_by(&first, 1, "search the shop", &format!("{base}/search?q=red+lamp"), true, &[], &history, true).unwrap();
+        store::save_route(&route).unwrap();
+        route
+    }
+
+    /// What a learner was handed, and a learner that learns the shop's search at `path` whatever it is handed.
+    type Handed = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+    fn a_learner(base: &str, path: &'static str) -> (Handed, impl Fn(&str, &str) -> Result<Route, String> + 'static) {
+        let handed = Handed::default();
+        let (seen, base) = (handed.clone(), base.to_string());
+        (handed, move |page: &str, goal: &str| {
+            seen.borrow_mut().push((page.to_string(), goal.to_string()));
+            Ok(learned_by_example_on(&base, path))
+        })
+    }
+
+    /// A route whose call finds the site drifted (its search answers that it is gone) is not healed in place: its
+    /// plan's page, written with the caller's value, is learned again for its goal, the route learned takes its place,
+    /// and the caller gets that route's answer and is told so. The old route is retired as it was learned, its graph
+    /// and body untouched.
+    #[test]
+    fn a_route_whose_call_drifts_is_replaced_by_one_learned_from_its_plan_and_the_old_is_retired_not_edited() {
+        store::scratch_home("learned-again");
+        let (base, asked) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let old = learned_by_example_on(&base, "/api/search");
+        assert!(old.body.as_ref().and_then(|b| b.plan.as_ref()).is_some(), "the route carries its plan");
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let called = learning_again_by(learner, || crate::run::call(&old.id, &chair, "You")).unwrap();
+        assert!(called.ok, "{:?}", called.error);
+        assert_eq!(handed.borrow().as_slice(), [(format!("{base}/search?q=green+chair"), "search the shop".to_string())], "the plan's page, for the caller's value");
+        let new = called.learned_again.clone().expect("the reply says the route was learned again");
+        assert_ne!(new, old.id);
+        assert!(called.fell_back.iter().any(|n| n.contains("learned it again")), "{:?}", called.fell_back);
+        assert!(called.data.as_ref().is_some_and(|d| d.to_string().contains("green chair")), "{:?}", called.data);
+        assert!(asked.locked().iter().any(|t| t == "/api/v2/search?q=green+chair"), "{:?}", asked.locked());
+        assert!(store::load_route(&old.id).is_none(), "the old route no longer stands");
+        let retired = store::load_retired(&old.id).expect("the old route is retired");
+        assert_eq!((serde_json::to_value(&retired.graph).unwrap(), retired.body.clone()), (serde_json::to_value(&old.graph).unwrap(), old.body.clone()), "retired as it was learned");
+        assert_eq!(store::took_the_place_of(&old.id).map(|r| r.id), Some(new));
+    }
+
+    /// A wall, a door's refusal or a site out of asks is no drift: the call fails and says what the site said, and
+    /// nothing is learned again. The route stands as it was.
+    #[test]
+    fn a_wall_or_a_site_out_of_asks_is_reported_and_never_learned_again() {
+        store::scratch_home("learned-again-wall");
+        let walls: [fn(&url::Url) -> (u16, &'static str, String); 2] = [
+            |u| if u.path() == "/api/search" { (503, "text/html", "<html><body>Checking your browser before you reach the shop</body></html>".into()) } else { (200, "text/html", "<html><body>a shop</body></html>".into()) },
+            |u| if u.path() == "/api/search" { (429, "application/json", r#"{"error":"too many requests"}"#.into()) } else { (200, "text/html", "<html><body>a shop</body></html>".into()) },
+        ];
+        for wall in walls {
+            let (base, _) = a_site_on_this_machine(wall);
+            let old = learned_by_example_on(&base, "/api/search");
+            let (handed, learner) = a_learner(&base, "/api/v2/search");
+            let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+            let called = learning_again_by(learner, || crate::run::call(&old.id, &chair, "You")).unwrap();
+            assert!(!called.ok && called.learned_again.is_none(), "{:?}", called.error);
+            assert!(handed.borrow().is_empty(), "nothing was learned again: {:?}", called.error);
+            assert_eq!(store::load_route(&old.id).map(|r| serde_json::to_value(&r.graph).unwrap()), Some(serde_json::to_value(&old.graph).unwrap()));
+        }
+    }
+
+    /// A route that carries no plan is met as before when its site drifts: nothing is learned again, and the call
+    /// fails as it does with the switch off.
+    #[test]
+    fn a_route_with_no_plan_heals_as_today() {
+        store::scratch_home("learned-again-no-plan");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let mut old = learned_by_example_on(&base, "/api/search");
+        old.body.as_mut().unwrap().plan = None;
+        store::save_route(&old).unwrap();
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let off = crate::run::call(&old.id, &chair, "You").unwrap();
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let on = learning_again_by(learner, || crate::run::call(&old.id, &chair, "You")).unwrap();
+        assert!(handed.borrow().is_empty());
+        assert!(!on.ok && on.learned_again.is_none());
+        assert_eq!((on.error, on.fell_back), (off.error, off.fell_back), "as with the switch off");
+        assert!(store::load_route(&old.id).is_some());
+    }
+
+    /// A plan whose page asks a value the call does not give is not learned again: its page cannot be written, and
+    /// nothing is walked or retired.
+    #[test]
+    fn a_plan_the_call_gives_no_value_for_is_not_learned_again() {
+        store::scratch_home("learned-again-unfilled");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let old = learned_by_example_on(&base, "/api/search");
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let not = learning_again_by(learner, || learned_again(&old, &HashMap::new(), "You", None)).expect_err("no value for its page");
+        assert!(not.contains("asks q") && not.contains("gives no value"), "{not}");
+        assert!(handed.borrow().is_empty() && store::load_route(&old.id).is_some());
+    }
+
+    /// A write is never learned again: its route is its owner's to redo. Here the write is one an agent saw change the
+    /// site, which is a write whatever the rule reads of its request.
+    #[test]
+    fn a_write_is_not_learned_again() {
+        store::scratch_home("learned-again-write");
+        let (base, _) = a_site_on_this_machine(a_shop_whose_search_moved);
+        let mut old = learned_by_example_on(&base, "/api/search");
+        old.judged.writes = true;
+        store::save_route(&old).unwrap();
+        let (handed, learner) = a_learner(&base, "/api/v2/search");
+        let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
+        let called = learning_again_by(learner, || crate::run::call(&old.id, &chair, "You")).unwrap();
+        assert!(!called.ok && called.learned_again.is_none(), "{:?}", called.error);
+        assert!(handed.borrow().is_empty());
+        assert!(store::load_route(&old.id).is_some_and(|r| r.write));
     }
 
     /// The walk that exposed it: a hotel search whose page the site first held back (202, a check's script in it) and

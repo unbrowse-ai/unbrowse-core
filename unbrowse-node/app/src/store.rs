@@ -1952,7 +1952,7 @@ mod route_record_tests {
         ]})).unwrap()).unwrap(), "kept");
         let learned = route.body.as_mut().unwrap();
         learned.slots.push(body::Slot { name: "code".into(), secret: true, example: None, choices: Vec::new() });
-        learned.plan = Some(body::Plan { page: "https://shop.example/in?code={code}".into(), goal: "sign in".into(), asked: vec![body::Asked { slot: "code".into(), at: body::AskedAt::Query("code".into()) }], done: Vec::new() });
+        learned.plan = Some(body::Plan { page: "https://shop.example/in?code={code}".into(), goal: "sign in".into(), asked: vec![body::Asked { slot: "code".into(), at: body::AskedAt::Query("code".into()), by: body::AskedBy::OneWalk }], done: Vec::new() });
         let mut file = serde_json::to_value(&route).unwrap();
         assert_eq!(serde_json::from_value::<Route>(file.clone()).unwrap().body, route.body, "a plan with its slot in place reads");
         file["body"]["plan"]["page"] = serde_json::json!("https://shop.example/in?code=4471");
