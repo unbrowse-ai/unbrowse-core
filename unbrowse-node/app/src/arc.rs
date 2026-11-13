@@ -13,7 +13,11 @@
 //!   `receiveWithAuthorization` takes a deposit with no approval first (`chain::deposit`);
 //! - Multicall3From, which batches a key's writes as that key (`rpc::batch`) where its EIP-7702 delegate isn't set;
 //! - CCTP v2 and Gateway, through which USDC held on another chain reaches the node's address (`funding`): no bridge
-//!   of the node's own.
+//!   of the node's own;
+//! - Permit2, Uniswap's canonical deployment, through which a wallet pays the contracts by signature with one approval
+//!   per token (`arc.permit2`): the route-coin contracts and Settlement take its address at deployment. Its code on
+//!   both networks was read on 13 November 2026 and is the canonical Permit2's byte for byte, but for its two
+//!   immutables (the chain ID and the domain separator it caches).
 
 use alloy::primitives::{address, Address};
 
@@ -40,6 +44,8 @@ pub struct Network {
     pub cctp_messenger: Address,
     /// Gateway's minter here: a Gateway balance on any chain is minted to an address here.
     pub gateway_minter: Address,
+    /// Permit2 (`ISignatureTransfer`): what the contracts' `...WithPermit` entry points pull a signed payment through.
+    pub permit2: Address,
     /// Where an address gets this network's gas for free, if anywhere: a testnet's faucet.
     pub faucet: Option<&'static str>,
     /// The network's file as this build ships it (`app/networks/<name>.json`): the contracts every node on it shares
@@ -58,6 +64,7 @@ pub const ARC_MAINNET: Network = Network {
     multicall3_from: MULTICALL3_FROM,
     cctp_messenger: address!("28b5a0e9C621a5BadaA536219b3a228C8168cf5d"),
     gateway_minter: address!("2222222d7164433c4C09B0b0D809a9b52C04C205"),
+    permit2: PERMIT2,
     faucet: None,
     file: include_str!("../networks/arc-mainnet.json"),
 };
@@ -73,12 +80,15 @@ pub const ARC_TESTNET: Network = Network {
     multicall3_from: MULTICALL3_FROM,
     cctp_messenger: address!("8FE6B999Dc680CcFDD5Bf7EB0974218be2542DAA"),
     gateway_minter: address!("0022222ABE238Cc2C7Bb1f21003F0a260052475B"),
+    permit2: PERMIT2,
     faucet: Some("Circle's faucet, https://faucet.circle.com"),
     file: include_str!("../networks/arc-testnet.json"),
 };
 
 /// Multicall3From, at one address on both networks.
 pub const MULTICALL3_FROM: Address = address!("522fAf9A91c41c443c66765030741e4AaCe147D0");
+/// Permit2, at its canonical address on both networks.
+pub const PERMIT2: Address = address!("000000000022D473030F116dDEE9F6B43aC78BA3");
 /// Arc's CCTP domain, the same on both networks: what a burn on another chain names to mint here.
 pub const CCTP_DOMAIN: u32 = 26;
 
@@ -115,6 +125,11 @@ mod tests {
             function name() external view returns (string);
             function decimals() external view returns (uint8);
         }
+
+        #[sol(rpc)]
+        interface Permit2Domain {
+            function DOMAIN_SEPARATOR() external view returns (bytes32);
+        }
     }
 
     #[test]
@@ -137,6 +152,18 @@ mod tests {
             assert_eq!(usdc.name().call().await.unwrap(), "USDC", "{} USDC", n.name);
             assert_eq!(Named::new(n.identity, &p).name().call().await.unwrap(), "AgentIdentity", "{} identity", n.name);
             assert!(!p.get_code_at(n.reputation).await.unwrap().is_empty(), "{} reputation", n.name);
+            // Permit2 signs under its own EIP-712 domain: its name, this chain and its own address.
+            use alloy::sol_types::SolValue;
+            let domain = alloy::primitives::keccak256(
+                (
+                    alloy::primitives::keccak256("EIP712Domain(string name,uint256 chainId,address verifyingContract)"),
+                    alloy::primitives::keccak256("Permit2"),
+                    alloy::primitives::U256::from(n.chain_id),
+                    n.permit2,
+                )
+                    .abi_encode(),
+            );
+            assert_eq!(Permit2Domain::new(n.permit2, &p).DOMAIN_SEPARATOR().call().await.unwrap(), domain, "{} Permit2", n.name);
         }
     }
 

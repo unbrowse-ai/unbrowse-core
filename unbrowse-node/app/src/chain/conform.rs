@@ -137,6 +137,8 @@ pub(super) async fn check(p: &impl Provider, net: &arc::Network, d: &Deployment)
     names(net, "Settlement's UNB", unb, d.unb)?;
     let pool = read!(net, "Settlement's pool", s.pool());
     names(net, "Settlement's pool", pool, d.pool)?;
+    // Payments by signature go through the network's own Permit2 (`arc.permit2`), never one the deployer named.
+    names(net, "Settlement's Permit2", read!(net, "Settlement's Permit2", s.PERMIT2()), net.permit2)?;
 
     let at = read!(net, "Settlement's listings", s.listings());
     same_code(p, net, "Settlement's listings", "Listings", at).await?;
@@ -194,6 +196,7 @@ async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb:
     names(net, "The route coins' Settlement", read!(net, "the route coins' Settlement", rc.SETTLEMENT()), me)?;
     names(net, "The route coins' UNB", read!(net, "the route coins' UNB", rc.UNB()), unb)?;
     names(net, "The route coins' bounties", read!(net, "the route coins' bounties", rc.BOUNTIES()), bounties)?;
+    names(net, "The route coins' Permit2", read!(net, "the route coins' Permit2", rc.PERMIT2()), net.permit2)?;
     let e18 = U256::from(10u64).pow(U256::from(18u64));
     let supply = U256::from(ROUTE_COIN.supply) * e18;
     names(net, "The coins' supply (route_coin.supply)", read!(net, "the coins' supply", rc.SUPPLY()), supply)?;
@@ -210,6 +213,7 @@ async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb:
     names(net, "The stakes' fetch", read!(net, "the stakes' fetch", st.FETCH()), fetch)?;
     names(net, "The stakes' bounties", read!(net, "the stakes' bounties", st.BOUNTIES()), bounties)?;
     names(net, "The stakes' USDC", read!(net, "the stakes' USDC", st.USDC()), d.usdc)?;
+    names(net, "The stakes' Permit2", read!(net, "the stakes' Permit2", st.PERMIT2()), net.permit2)?;
     names(net, "The default exit delay (route_coin.unstake_delay)", read!(net, "the default exit delay", st.DEFAULT_DELAY()), ROUTE_COIN.unstake_delay)?;
 
     let b = CoinBounties::new(bounties, p);
@@ -217,6 +221,7 @@ async fn check_coins(p: &impl Provider, net: &arc::Network, d: &Deployment, unb:
     names(net, "The bounties' coins", read!(net, "the bounties' coins", b.COINS()), route_coins)?;
     names(net, "The bounties' stakes", read!(net, "the bounties' stakes", b.STAKES()), stakes)?;
     names(net, "The bounties' pool", read!(net, "the bounties' pool", b.POOL()), pool)?;
+    names(net, "The bounties' Permit2", read!(net, "the bounties' Permit2", b.PERMIT2()), net.permit2)?;
     names(net, "The lister's share (route_coin.bounty_lister_share)", read!(net, "the lister's share", b.LISTER_SHARE_BPS()), U256::from(ROUTE_COIN.bounty_lister_share_bps))?;
     names(net, "The use cap (route_coin.bounty_use_cap)", read!(net, "the use cap", b.USE_CAP_BPS()), U256::from(ROUTE_COIN.bounty_use_cap_bps))?;
 
