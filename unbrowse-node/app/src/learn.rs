@@ -1768,6 +1768,80 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     }
 }
 
+/// Which of a route's inputs in its call's path are the call's address, on the site's word. One walk cannot tell
+/// `/rest/search` + `queryText=robotics` from a call that takes two values: the page's address says both words. The
+/// site can: the call is asked with one input at a time replaced by a word nobody uses, and a path piece whose
+/// replacement is no call at all, while a replaced word elsewhere is still answered, is where the call lives. It is
+/// kept as walked and no longer offered to the caller. With no other word to tell it from, or when both fail or
+/// both answer, nothing is concluded. Learn time only, and only where the site can spare the asks.
+pub(crate) fn the_calls_address(route: Route) -> Route {
+    if !spares(&route, 2) {
+        return route;
+    }
+    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+        client.call_with_ledger(i).0.is_ok()
+    };
+    the_calls_address_with(route, &mut answers)
+}
+
+fn the_calls_address_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> bool) -> Route {
+    use unbrowse_learn::graph::Class;
+    use unbrowse_learn::Loc;
+    if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return route;
+    }
+    let Some(target) = route.graph.steps.last() else { return route };
+    let named = |loc_is_path: bool| -> Vec<String> {
+        target.fields.iter().filter(|f| matches!(f.loc, Loc::Path(_)) == loc_is_path).filter_map(|f| match &f.class {
+            Class::Input { name, .. } => Some(name.clone()),
+            _ => None,
+        }).collect()
+    };
+    let word = |name: &String| route.inputs.iter().any(|i| &i.name == name && !i.secret && i.default.as_deref().is_some_and(a_word));
+    let in_path: Vec<String> = named(true).into_iter().filter(word).collect();
+    let Some(elsewhere) = named(false).into_iter().find(|n| word(n) && !in_path.contains(n)) else { return route };
+    if in_path.is_empty() {
+        return route;
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let mut asked_with = |name: &String| {
+        let mut moved = walked.clone();
+        moved.insert(name.clone(), NOBODYS_WORD.to_string());
+        answers(&route.graph, &moved)
+    };
+    // The word elsewhere first: a call that fails for any made-up word says nothing of where it lives.
+    if !asked_with(&elsewhere) {
+        return route;
+    }
+    let address: Vec<String> = in_path.into_iter().filter(|name| !asked_with(name)).collect();
+    if address.is_empty() {
+        return route;
+    }
+    eprintln!("   [route] {} in the call's path {} its address: the site has no such call without {}, and answers another {elsewhere}", address.join(", "), if address.len() == 1 { "is" } else { "are" }, if address.len() == 1 { "it" } else { "them" });
+    for step in route.graph.steps.iter_mut() {
+        let mut written: Vec<(String, String)> = Vec::new();
+        for f in step.fields.iter_mut() {
+            if let Class::Input { name, default: Some(value), .. } = &f.class {
+                if address.contains(name) {
+                    // The address says the piece again where it had a place for a value.
+                    if let Loc::Path(at) = &f.loc {
+                        written.push((format!("{{path[{at}]}}"), value.clone()));
+                    }
+                    f.class = Class::Constant { value: value.clone(), origin: None };
+                }
+            }
+        }
+        for (hole, value) in &written {
+            step.url = step.url.replace(hole, value);
+            route.path = route.path.replace(hole, value);
+        }
+        step.held.retain(|h| !address.contains(&h.input));
+    }
+    route.inputs.retain(|i| !address.contains(&i.name));
+    route
+}
+
 /// Whether a value the page was asked is a word: letters in it, no flag. Two characters is a word in many scripts, and
 /// a short one in any (`5G`).
 fn a_word(v: &str) -> bool {
@@ -4144,9 +4218,9 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                     route = written;
                     let _ = store::save_route(&route);
                 }
-                let had = route.paging.clone();
-                route = read_on_by_trial(route);
-                if route.paging != had {
+                let had = (route.paging.clone(), route.inputs.len());
+                route = read_on_by_trial(the_calls_address(route));
+                if (route.paging.clone(), route.inputs.len()) != had {
                     let _ = store::save_route(&route);
                 }
             }
@@ -4163,7 +4237,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 }
                 Hears::Yes => {
                     let walked = walked_text(walks, &view.walk, &view.site);
-                    route = read_on_by_trial(spaced_as_the_site_writes(held_where_the_site_hears(route), &walked));
+                    route = read_on_by_trial(spaced_as_the_site_writes(held_where_the_site_hears(the_calls_address(route)), &walked));
                     route.heard = store::Heard { probed: true, deaf: Vec::new(), ..Default::default() };
                     let _ = store::save_route(&route);
                 }
@@ -5727,6 +5801,38 @@ mod tests {
         let none = Trace { exchanges: vec![], inputs: vec![] };
         assert!(the_call_alone(&graph("Authorization")).is_none() && the_least_chain(&graph("authorization"), &none).is_none());
         assert!(the_call_alone(&graph("x-installation")).is_some_and(|g| g.steps.len() == 1), "another header an earlier step filled is still left out");
+    }
+
+    /// The walk that exposed it: a paper index whose page is `/search/searchresult.jsp?queryText=robotics` and whose
+    /// call is `POST /rest/search`. The page's address says "search", the call's path says it too, and the route
+    /// offered its caller the word as a value. Asked for `/rest/<a word nobody uses>` the site has no such call;
+    /// asked for a made-up query it still answers. The piece is where the call lives.
+    #[test]
+    fn a_path_piece_the_call_cannot_do_without_is_its_address() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "url": "https://papers.example/rest/{path[1]}?queryText={queryText}", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "path", "key": 0 }, "class": "constant", "value": "rest" },
+                    { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part0", "secret": false, "default": "search" },
+                    { "loc": { "in": "query", "key": "queryText" }, "class": "input", "name": "queryText", "secret": false, "default": "robotics" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let route = || Route::from_graph("r".into(), "search papers".into(), "https://papers.example/search/searchresult.jsp?queryText=robotics".into(), graph.clone()).unwrap();
+        // The site: no call at a made-up path, an answer for a made-up query.
+        let mut site = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| i.get("part0").map(String::as_str) == Some("search");
+        let out = the_calls_address_with(route(), &mut site);
+        assert_eq!(out.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["queryText"]);
+        assert!(matches!(&out.graph.steps[0].fields[1].class, unbrowse_learn::graph::Class::Constant { value, .. } if value == "search"));
+        assert_eq!(out.graph.steps[0].url, "https://papers.example/rest/search?queryText={queryText}");
+        // A site that answers a made-up piece takes it as a value; one that fails any made-up word says nothing.
+        let mut takes_both = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| true;
+        assert_eq!(the_calls_address_with(route(), &mut takes_both).inputs.len(), 2);
+        let mut fails_all = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| !i.values().any(|v| v == NOBODYS_WORD);
+        assert_eq!(the_calls_address_with(route(), &mut fails_all).inputs.len(), 2);
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer
