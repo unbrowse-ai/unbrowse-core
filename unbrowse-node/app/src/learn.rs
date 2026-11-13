@@ -1191,16 +1191,7 @@ fn the_least_chain(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbr
     if kept.len() == graph.steps.len() {
         return None;
     }
-    let sent = |step: &unbrowse_learn::Step, loc: &Loc| -> Option<String> {
-        let path = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).ok()?.path().split('/').count();
-        // The walk's own sighting of this step is the one that sends something there: another call at an address of
-        // the same shape (the next operation under the same path) does not.
-        walked
-            .exchanges
-            .iter()
-            .filter(|e| e.method.eq_ignore_ascii_case(&step.method) && e.url.host_str().map(str::to_ascii_lowercase) == unbrowse_learn::replay::step_host(&step.url) && e.url.path().split('/').count() == path && (200..300).contains(&e.status))
-            .find_map(|e| unbrowse_learn::slots::slots(e).into_iter().find(|s| s.loc == *loc).map(|s| s.value))
-    };
+    let sent = |step: &unbrowse_learn::Step, loc: &Loc| links::walked_at(walked, step, loc);
     let mut least = graph.clone();
     least.steps.retain(|s| kept.contains(&s.exchange));
     for step in least.steps.iter_mut() {
@@ -3624,6 +3615,10 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     }
     let _over = Over(url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)));
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
+    let standing: String = match &verdict {
+        Ok((route, _)) if route.id != first.id && !(needs_the_page(route) && !needs_the_page(first)) => route.id.clone(),
+        _ => first.id.clone(),
+    };
     match verdict {
         // A route that answers over plain calls, and that the site shows hears its caller, is not given up for one
         // only the page can make: whoever named the other (a proposer reads two walks, never the cost of a call), the
@@ -3651,6 +3646,14 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         }
         Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
+    }
+    // The route that stands, where it is a chain or needs the page, is laid out for a proposer: which of its ties
+    // are real is not in one walk, and the site verifies what is proposed (`links`).
+    let walked = walks.0.locked().get(id).map(|w| w.trace.clone());
+    if let (Some(route), Some(walked)) = (store::load_route(&standing), walked) {
+        if !route.write {
+            links::with_proposed_links(route, &walked, url, goal);
+        }
     }
 }
 
@@ -5346,6 +5349,7 @@ mod trial;
 mod corpus;
 
 mod sitegraph;
+mod links;
 
 #[cfg(test)]
 mod tests {
