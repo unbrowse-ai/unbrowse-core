@@ -316,6 +316,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                     "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
         }
     };
+    // A first answer comes from one walk, and one walk ranks the page's calls by what they carry: it can land on a
+    // call that completes what was typed, or one that answers with ids and no names. The second walk behind it
+    // measures which call answers, and may put another in this route's place. The caller is told, so it can read
+    // this answer for what it is and ask again; the id it was handed goes on working either way.
+    if reply["how"] == "learned" && learn::verifying(&url) {
+        reply["checking"] = json!("This answer came from one walk of the page. The node is walking it a second time to check which call answers, and a better one may take this route's place within a minute or two: ask again then if this is not what you wanted. The route id above keeps working.");
+    }
     if let Some(f) = failed {
         reply["route_failed"] = f;
     }
