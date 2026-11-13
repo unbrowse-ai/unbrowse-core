@@ -1722,6 +1722,11 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
             _ => None,
         })
         .collect();
+    // No such value sent: the answer may still say where it is (`"page": 1` beside its records, for a call that sent
+    // no page at all). That name is put to the site as the call's own.
+    if counted.is_empty() {
+        return read_on_as_the_answer_counts(route, step, answers);
+    }
     // Exactly one such value: beside another (a tab, a flag written as a number) the site's answer cannot say which
     // is the count, since both list other records, and a wrong way on is worse than none.
     if counted.len() != 1 {
@@ -1780,6 +1785,59 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
     eprintln!("   [route] it reads on by {name}, {by} at a time: the site answered the next with records of its own");
     route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: Some(value.clone()), file: false, optional: true, options: Vec::new() });
     route.paging = Some(unbrowse_learn::paging::Paging::Count { input: name, step: *by });
+    route
+}
+
+/// How a route reads on where its call sends no counting value at all: its answer names one. An answer that says
+/// `"page": 1` beside a list of records is counting pages, and a call that never sent `page` got the first. The call
+/// is asked with that name set to 2 in its address, and the site decides: the same kind of list, records of its own,
+/// and the answer saying 2 where it said 1. Only a read sent by GET, and only where the answer names exactly one
+/// such value. Learn time only.
+fn read_on_as_the_answer_counts(mut route: Route, step: usize, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
+    use unbrowse_learn::graph::{Class, Field};
+    use unbrowse_learn::Loc;
+    if !route.graph.steps[step].method.eq_ignore_ascii_case("GET") || route.graph.steps[step].body.is_some() {
+        return route;
+    }
+    let inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
+    let Some(first) = answers(&route.graph, &inputs) else { return route };
+    if longest_list(&first) < 3 {
+        return route;
+    }
+    // A number 1 the answer says of itself, at its top or one member down, never inside a record.
+    fn ones(v: &serde_json::Value, depth: usize, out: &mut Vec<(String, String)>, at: String) {
+        let Some(o) = v.as_object() else { return };
+        for (k, x) in o {
+            let here = format!("{at}/{k}");
+            match x {
+                serde_json::Value::Number(n) if n.as_u64() == Some(1) => out.push((k.clone(), here)),
+                serde_json::Value::Object(_) if depth < 1 => ones(x, depth + 1, out, here),
+                _ => {}
+            }
+        }
+    }
+    let mut named = Vec::new();
+    ones(&first, 0, &mut named, String::new());
+    let [(name, pointer)] = &named[..] else { return route };
+    let sends = |loc: &Loc| route.graph.steps[step].fields.iter().any(|f| f.loc == *loc);
+    if route.inputs.iter().any(|i| &i.name == name) || sends(&Loc::Query(name.clone())) {
+        return route;
+    }
+    let mut tried = route.graph.clone();
+    tried.steps[step].fields.push(Field { loc: Loc::Query(name.clone()), class: Class::Unconfirmed { value: "2".into() } });
+    let Some(second) = answers(&tried, &inputs) else { return route };
+    let (was, now) = (said_lines(&first, &[]), said_lines(&second, &[]));
+    let says_two = second.pointer(pointer).and_then(|v| v.as_u64()) == Some(2);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+        eprintln!("   [route] the answer counts by {name}: asked for 2, {} of {} lines are new, and it says {:?}", now.difference(&was).count(), now.len(), second.pointer(pointer));
+    }
+    if !(says_two && longest_list(&second) >= 3 && lists_the_same_kind(&first, &second) && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len()) {
+        return route;
+    }
+    unbrowse_learn::paging::place_optional(&mut route.graph.steps[step], &Loc::Query(name.clone()), name, Some("2"));
+    eprintln!("   [route] it reads on by {name}, which its answer counts and its call never sent: the site answered 2 with records of its own");
+    route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: None, file: false, optional: true, options: Vec::new() });
+    route.paging = Some(unbrowse_learn::paging::Paging::Count { input: name.clone(), step: 1 });
     route
 }
 
@@ -6148,6 +6206,19 @@ mod tests {
         assert!(paged.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.as_deref() == Some("1")));
         let mut offsets = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| items(sent(g, "offset"));
         assert_eq!(read_on_with(route("offset=0"), &mut offsets).paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+        // The walk that exposed it: a game site's search, 917 results, 24 to a page, its call sending no page at all
+        // and its answer saying `"page": 1`. The answer's own name for the count is put to the site as the call's.
+        let counted_in_the_answer = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            let page = sent(g, "page").max(1);
+            Some(serde_json::json!({ "result": { "page": page, "numFound": 917, "results": ((page - 1) * 10..page * 10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>() } }))
+        };
+        let mut site = counted_in_the_answer;
+        let by_answer = read_on_with(route("pageSize=24"), &mut site);
+        assert_eq!(by_answer.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
+        assert!(by_answer.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.is_none()));
+        // A site that ignores the name answers 1 again: nothing is offered.
+        let mut ignores = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(serde_json::json!({ "result": { "page": 1, "results": (0..10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>() } }));
+        assert_eq!(read_on_with(route("pageSize=24"), &mut ignores).paging, None);
         // The walk that exposed it: a fund search whose answer lists ten results beside eleven filters. The longest
         // list is the filters, and an offset moved by eleven skips a result on every page. The call says it asked
         // for ten, and the list of ten is the page.
