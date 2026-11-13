@@ -115,7 +115,16 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         let this = match called {
             Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
                 None => return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })),
-                Some(why) => fail(why),
+                Some(why) => {
+                    // No answer for this value from a route that hears its caller and still answers its own: the
+                    // caller is told now, and the page is not walked again to learn the call it already has.
+                    let (held, given, reply) = (route.clone(), asked.clone(), r.clone());
+                    let told = tokio::task::spawn_blocking(move || nothing_for_this_value(&held, &given, &reply, &mut crate::run::asked_plainly)).await.ok().flatten();
+                    match told {
+                        Some(said) => return Ok(json!({ "how": "called", "route": route_json(&route), "result": said })),
+                        None => fail(why),
+                    }
+                }
             },
             // A kept copy of a route its contributor delisted ran nothing and is gone: the goal goes on without it.
             Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
@@ -350,6 +359,44 @@ pub(super) struct Asked<'a> {
 /// to judge (a search with no results), never a reason to learn the page again.
 fn came_back_empty(called: &Result<Value, Fail>, route: &store::Route, url: &str) -> bool {
     matches!(called, Ok(r) if r["ok"].as_bool() == Some(true) && !route.write && !route.judged.fields && !url.is_empty() && !has_value(&r["data"]))
+}
+
+/// What a caller is told at once where a route gave no answer for the value asked, and the page is not to be walked
+/// again for it: the route only reads and runs as plain calls; the site has shown it hears its caller (two values,
+/// two answers), so it is not a route that answers its walked request alone; the caller asked another value than the
+/// one it was learned on; the reply holds no answer (the call failed, or came back with nothing); and asked once more
+/// for its own value the site still answers (`asks`). Then the site has nothing by this name, or will not answer this
+/// one, and walking the page again would only learn the same call. Never `ok`: nothing was found. None where any of
+/// that does not hold, and the page is learned as before.
+pub(super) fn nothing_for_this_value(
+    route: &store::Route,
+    given: &HashMap<String, String>,
+    reply: &Value,
+    asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<Value>,
+) -> Option<Value> {
+    if route.write || route.socket.is_some() || route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return None;
+    }
+    if !route.heard.probed || !route.heard.deaf.is_empty() {
+        return None;
+    }
+    if reply["ok"].as_bool() == Some(true) && has_value(&reply["data"]) {
+        return None;
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+    if !walked.iter().any(|(name, was)| given.get(name).is_some_and(|now| now != was)) {
+        return None;
+    }
+    let own = asks(&route.graph, &walked)?;
+    if !has_value(&own) || (!route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&own, &route.fields)) {
+        return None;
+    }
+    let why = reply["error"].as_str().map(|e| e.chars().take(160).collect::<String>()).unwrap_or_else(|| "it came back with nothing".to_string());
+    Some(json!({
+        "ok": false,
+        "data": Value::Null,
+        "error": format!("the site gave no answer for this value ({why}), and still answers the value this route was learned on: it has nothing by this name, or will not answer this one. The page was not walked again"),
+    }))
 }
 
 /// Why a route's result doesn't answer `ask`, or None when it does and the goal ends with it. A write's answer stands
