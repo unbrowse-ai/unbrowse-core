@@ -15,6 +15,7 @@ It runs against a scratch node only: it refuses the owner's port, and any addres
     python3 run_bank.py run --cases search-cases.json --sites etsy.com --out run.json --samples /private/dir --after-judge
     python3 run_bank.py report --out run.json --reads reads.json --result mcp-runs/<date>.json
     python3 run_bank.py compare --out run.json
+    python3 run_bank.py census --node-home <scratch>/home/node --out run.json --census census.json
 """
 import argparse
 import hashlib
@@ -1825,6 +1826,93 @@ def keep_walks(log_lines, walks_dir, corpus):
     return [name for name in kept if name]
 
 
+# What binds a call to the browser, read from what the run saw of its site: a challenge or a denial is a door, a login
+# wall wants a person. Anything else that still needed a browser is not yet placed. A line that says so itself wins.
+BOUND_BY = ("person", "entropy", "door", "unplaced")
+# The outcomes of a site whose answers were right: only its calls count as answered. A no-results answer the node
+# counted as an error is still a right answer.
+RIGHT = ("pass", "pass_after_retry", "pass_after_judge", "pass_after_hands", "false_failure")
+
+
+def outcome_of(site, outcomes):
+    """What the run decided of the site a call went to. A route's site is a host of the site the run names
+    (`www.shop.example`, `api.shop.example` for `shop.example`), so the longest name it sits at or under decides."""
+    site = (site or "").lower()
+    under = [name for name in outcomes if site == name or site.endswith("." + name)]
+    return outcomes[max(under, key=len)] if under else None
+
+
+def bound_by(line, outcome):
+    said = line.get("bound_by")
+    if said in BOUND_BY:
+        return said
+    return {"blocked": "door", "requires_account": "person"}.get(outcome, "unplaced")
+
+
+def census(lines, outcomes=None, routes=None):
+    """Counts a run's calls by the highest rung each reached (made.jsonl: one line per call, `learn.rung`), and how
+    many answered with no browser process: coverage without a browser is browserless_answered / calls. `outcomes`
+    maps a site to what the run decided of it, and `routes` a route to the same for the site whose checks called it;
+    only a call of a site whose answers the run found right answered, whatever the call said of itself. The route
+    decides first: a site that sends its visitors to another host (a country's own) is still the site the run
+    asked. A call the run says nothing of, by route or by site, is taken at its word."""
+    outcomes = outcomes or {}
+    routes = routes or {}
+    by_rung = {str(r): 0 for r in range(6)}
+    answered = browserless_answered = model_calls = 0
+    browser_calls = []
+    for line in lines:
+        rung = line["rung"]
+        if not isinstance(rung, int) or not 0 <= rung <= 5:
+            raise ValueError(f"a call's rung is 0 to 5, not {rung!r}")
+        outcome = routes.get(line.get("route")) or outcome_of(line.get("site"), outcomes)
+        ok = bool(line.get("ok")) and (outcome is None or outcome in RIGHT)
+        by_rung[str(rung)] += 1
+        answered += ok
+        model_calls += int(line.get("model_requests", 0))
+        if rung <= 3:
+            browserless_answered += ok
+        else:
+            browser_calls.append({"case": line.get("site"), "route": line.get("route"), "rung": rung, "ok": ok, "bound_by": bound_by(line, outcome)})
+    return {
+        "calls": len(lines),
+        "answered": answered,
+        "browserless_answered": browserless_answered,
+        "by_rung": by_rung,
+        "browser_calls": browser_calls,
+        "model_calls": model_calls,
+    }
+
+
+def made_lines(home):
+    path = Path(home) / "made.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def command_census(args):
+    """One census over one run or several: each scratch node's calls, and what each run decided of its sites."""
+    lines = [line for home in args.node_home for line in made_lines(home)]
+    if not lines:
+        print(f"no calls in {', '.join(str(Path(h) / 'made.jsonl') for h in args.node_home)}", file=sys.stderr)
+        return 1
+    outcomes, routes = {}, {}
+    for out in args.out or []:
+        for s in load(out, {"sites": []})["sites"]:
+            outcomes[s["site"]] = judge_site(s.get("checks", []), retried=bool(s.get("retried_timeout")))
+            for check in s.get("checks", []):
+                if check.get("route_id"):
+                    routes[check["route_id"]] = outcomes[s["site"]]
+    result = census(lines, outcomes, routes)
+    result["from"] = {"node_home": [str(h) for h in args.node_home], "run": args.out, "commit": args.commit}
+    result["sites"] = outcomes
+    Path(args.census).write_text(json.dumps(result, indent=1) + "\n")
+    share = result["browserless_answered"] / result["calls"]
+    print(f"{result['calls']} calls, {result['browserless_answered']} answered with no browser ({share:.1%}); by rung {result['by_rung']}")
+    return 0
+
+
 def command_walks(args):
     lines = Path(args.node_log).read_text(errors="replace").splitlines()
     kept = keep_walks(lines, args.walks, args.corpus)
@@ -1888,6 +1976,13 @@ def main(argv=None):
     compared.add_argument("--out", required=True)
     compared.add_argument("--summary")
     compared.set_defaults(func=command_compare)
+
+    counted = commands.add_parser("census")
+    counted.add_argument("--node-home", required=True, action="append", help="a scratch node's home: its made.jsonl is what is counted (repeat for several runs)")
+    counted.add_argument("--out", action="append", help="a run's results, so only the calls of sites it found right count as answered (repeat for several runs)")
+    counted.add_argument("--commit", help="the commit the node was built from")
+    counted.add_argument("--census", required=True, help="where the counts are written")
+    counted.set_defaults(func=command_census)
 
     walks = commands.add_parser("walks", help="keep a run's walks as a corpus the learner reads again offline")
     walks.add_argument("--node-log", required=True)

@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::graph::{shape, Body, Class, Graph, Step};
 use crate::provenance::{extract, At};
+use crate::rung::Rung;
 use crate::slots::Loc;
 use crate::trace::Exchange;
 
@@ -172,6 +173,12 @@ pub trait Fetch {
     fn file_root(&self) -> std::path::PathBuf {
         crate::files::root()
     }
+
+    /// Whether the transport had its browser make the request of this exchange, having been refused plainly: the
+    /// step was the browser's, the last rung (`learn.rung`).
+    fn browser_made(&self, _exchange: usize) -> bool {
+        false
+    }
 }
 
 /// The default runner: plain HTTP, redirects not followed.
@@ -266,6 +273,8 @@ impl Fetch for HttpFetch {
 pub struct HttpReplay {
     /// Each step's request URL and status, in order.
     pub steps: Vec<(String, u16)>,
+    /// The rung that made each of those steps (`learn.rung`), in the same order.
+    pub rungs: Vec<Rung>,
     /// The target's response.
     pub target: Exchange,
     /// What the run did to the site: the commit marks it read from the route, and how far each got.
@@ -424,6 +433,7 @@ pub fn replay_ledgered(
 ) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
+    let mut rungs = Vec::new();
     // One new id for each the page made up when the route was learned, the same in every step of this call.
     let fresh = fresh_values(graph);
     for (n, step) in graph.steps.iter().enumerate() {
@@ -445,6 +455,7 @@ pub fn replay_ledgered(
                 main_frame: None,
             };
             steps.push((step.url.clone(), 200));
+            rungs.push(Rung::Walk);
             responses.insert(step.exchange, ex);
             continue;
         }
@@ -508,11 +519,15 @@ pub fn replay_ledgered(
             let base = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body: None };
             let ex = upload(n, step, &base, input, raw, protocol, fetch, ledger)?;
             steps.push((base.url.to_string(), ex.status));
+            rungs.push(if fetch.browser_made(step.exchange) { Rung::Browser } else { Rung::Walk });
             responses.insert(step.exchange, ex);
             continue;
         }
         let body = request_body(n, step, &values)?.map(String::into_bytes);
         let mut req = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body };
+        // The step's values so far are the walk's own; a value the page's code makes lifts it to whichever maker made
+        // it (`learn.rung`): a recipe the node computes itself, a program run for the value, the page's scripts.
+        let mut rung = Rung::Walk;
         // A signature whose recipe the walk proved is computed here, from the request as it stands and the session it
         // carries: no page, no scripts, no bridge. A header is set on the request; a value in the address is written
         // into it, last, from the address's other values as they are sent. One in a body stays the page's for now.
@@ -521,6 +536,7 @@ pub fn replay_ledgered(
                 let text = req.body.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
                 let cookies = sent_cookies(&req);
                 let made = crate::signing::compute(recipe, &req, text.as_deref(), &cookies);
+                rung = rung.max(Rung::Expression);
                 match (&f.loc, made) {
                     (Loc::Header(name), Some(value)) => {
                         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
@@ -548,6 +564,7 @@ pub fn replay_ledgered(
                 };
                 req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
                 req.headers.push((name.clone(), value));
+                rung = rung.max(Rung::Function);
             }
         }
         // A value the page's own code makes is asked of the transport now that the request stands: a signing bridge
@@ -561,6 +578,7 @@ pub fn replay_ledgered(
         if script_signed {
             match fetch.sign_request(&req, inputs) {
                 Some(signed) => {
+                    rung = rung.max(signed.by);
                     // The page's own request, as it made it: its address, body and signatures travel together. A
                     // header the page set is *that* header, not a second copy beside the route's own value: a stale
                     // value left in front of a signature is a signature the site reads as wrong.
@@ -658,6 +676,7 @@ pub fn replay_ledgered(
         }
         steps.push((req.url.to_string(), ex.status));
         crate::budget::note(&ex);
+        rungs.push(if fetch.browser_made(step.exchange) { Rung::Browser } else { rung });
         responses.insert(step.exchange, ex);
     }
 
@@ -680,7 +699,7 @@ pub fn replay_ledgered(
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
     }
-    Ok(HttpReplay { steps, target, ledger: ledger.clone() })
+    Ok(HttpReplay { steps, rungs, target, ledger: ledger.clone() })
 }
 
 /// Whether the target's answer is the same API's answer: at the top, most of the recorded keys with the same kind
@@ -968,8 +987,17 @@ fn realize(
     // answer may say it already.
     for h in &step.held {
         let Some(now) = inputs.get(&h.input).map(|v| h.written.write(v)) else { continue };
-        if let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc).filter(|(_, v)| !v.contains(&now)) {
-            *v = crate::graph::swapped(v, &h.sits, &now);
+        let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc) else { continue };
+        match h.inside {
+            // The value is a text encoded again: the caller's word goes into the text, and the text is encoded back the
+            // same way (`learn.derivation`).
+            Some(wrap) => {
+                if let Some(text) = wrap.open(v).filter(|text| !text.contains(&now)) {
+                    *v = wrap.close(&crate::graph::swapped(&text, &h.sits, &now));
+                }
+            }
+            None if !v.contains(&now) => *v = crate::graph::swapped(v, &h.sits, &now),
+            None => {}
         }
     }
     Ok(out)
@@ -1507,8 +1535,85 @@ mod signing_tests {
                 body: None,
                 modules: Vec::new(),
                 values: Vec::new(),
+                by: Rung::Bundle,
             })
         }
+    }
+
+    /// A route of two plain steps: a list, then an item.
+    fn plain() -> Graph {
+        serde_json::from_value(serde_json::json!({
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/list", "needs_browser": false, "fields": [] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/item", "needs_browser": false, "fields": [] }
+            ],
+            "provisional": false
+        }))
+        .unwrap()
+    }
+
+    /// Every step says which rung made it (`learn.rung`), in step order. One whose values are all the walk's own
+    /// (constants, the caller's, an earlier answer's) is the first rung: nothing of the page's ran.
+    #[test]
+    fn a_step_made_from_the_walks_own_values_reports_rung_zero() {
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        let run = replay(&plain(), &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Walk, Rung::Walk]);
+        assert_eq!(run.rungs.len(), run.steps.len(), "one rung per step made");
+        assert!(bridge.signed.borrow().is_empty(), "nothing asked the page's code for a value");
+    }
+
+    /// A step whose value the page's whole script made, booted without a browser, reports that rung: the bridge says
+    /// which maker it was, and the step carries it.
+    #[test]
+    fn a_step_the_bundle_signed_reports_rung_three() {
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        let run = replay(&signed(), &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Bundle]);
+        assert!(!run.rungs[0].needs_browser());
+    }
+
+    /// A step whose value is a recipe the walk proved (a standard digest over parts of the request) is the second
+    /// rung: the node computes it itself, and nothing of the page's runs.
+    #[test]
+    fn a_step_signed_by_a_recipe_reports_rung_one() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200,
+                "url": "https://shop.example/api/search", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "header", "key": "x-sig" }, "class": "recipe",
+                      "recipe": { "algo": "md5", "separator": "", "parts": [{ "part": "method" }, { "part": "path" }] } }
+                ]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut bridge = Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) };
+        let run = replay(&graph, &HashMap::new(), &mut bridge).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Expression]);
+        assert!(bridge.signed.borrow().is_empty(), "the page's code was not asked");
+        let sent = bridge.seen.borrow();
+        let sig = sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str()).unwrap_or_default();
+        assert!(sig.len() == 32 && sig.chars().all(|c| c.is_ascii_hexdigit()), "an md5 written as hex: {sig}");
+    }
+
+    /// A step the transport's browser had to make, refused plainly, is the browser's however its values were made.
+    #[test]
+    fn a_step_the_browser_made_reports_rung_five() {
+        struct Walled(Signs);
+        impl Fetch for Walled {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.fetch(req)
+            }
+            fn browser_made(&self, exchange: usize) -> bool {
+                exchange == 1
+            }
+        }
+        let mut walled = Walled(Signs { seen: RefCell::new(vec![]), signed: RefCell::new(vec![]) });
+        let run = replay(&plain(), &HashMap::new(), &mut walled).unwrap();
+        assert_eq!(run.rungs, vec![Rung::Walk, Rung::Browser], "only the walled step is the browser's");
+        assert!(run.rungs[1].needs_browser());
     }
 
     /// A call the page doesn't make, and whose answer nothing after it reads, is the page's own: the route goes on
@@ -1863,7 +1968,8 @@ mod signing_tests {
         }
         let program = "function sign(ctx) { return 'g-' + ctx.path.slice(1).replace('/', '.'); }";
         let mut fetch = Sends(RefCell::new(vec![]));
-        replay(&generated(program), &HashMap::new(), &mut fetch).expect("the call is sent");
+        let run = replay(&generated(program), &HashMap::new(), &mut fetch).expect("the call is sent");
+        assert_eq!(run.rungs.last(), Some(&Rung::Function), "a program run for the value is its own rung, below the page's whole script");
         let sent = fetch.0.borrow();
         assert_eq!(sent.len(), 1);
         let sig = sent[0].headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str());
@@ -2108,7 +2214,7 @@ mod rekey_tests {
     #[test]
     fn a_callers_value_replaces_the_walks_inside_a_longer_value() {
         use crate::graph::{Held, Written};
-        let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written };
+        let held = |loc: Loc, sits: &str, written| Held { loc, input: "q".into(), sits: sits.into(), written, inside: None };
         let constant = |loc: Loc, value: &str| crate::graph::Field { loc, class: Class::Constant { value: value.into(), origin: None } };
         let step = Step {
             page_signed: false,
@@ -2250,5 +2356,61 @@ mod rekey_tests {
         let e = ReplayError::Failed { step: 1, url: "https://shop.example/x".into(), status: 404, body: "<!doctype html><html><head><title>Gone</title><script>var a=1</script></head><body><h1>Nothing here</h1></body></html>".into() };
         let said = e.to_string();
         assert!(said.contains("Gone") && said.contains("Nothing here") && !said.contains('<'), "{said}");
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    use base64::Engine;
+    use std::cell::RefCell;
+
+    struct Seen(RefCell<Vec<Request>>);
+
+    impl Fetch for Seen {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.0.borrow_mut().push(req.clone());
+            Ok(Exchange {
+                method: req.method.clone(),
+                url: req.url.clone(),
+                request_headers: vec![],
+                request_body: None,
+                status: 200,
+                response_headers: vec![],
+                response_body: Some(r#"{"results":[]}"#.into()),
+                response_mime: "application/json".into(),
+                resource_type: None,
+                main_frame: None,
+            })
+        }
+    }
+
+    /// A page packed its search into JSON and sent that encoded. A call packs its own word the same way: into the
+    /// text the value decodes to, encoded back as the page encoded it, with everything else in it as it was
+    /// (`learn.derivation`).
+    #[test]
+    fn a_call_packs_its_word_the_way_the_page_packed_the_walks() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let walked = b64.encode(r#"{"query":"kettle","first":3}"#);
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{
+                "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+                "url": "https://shop.example/api/search?v={v}",
+                "fields": [{ "loc": { "in": "query", "key": "v" }, "class": "constant", "value": walked }],
+                "held": [{ "loc": { "in": "query", "key": "v" }, "input": "q", "sits": "kettle", "written": "json", "inside": "base64" }]
+            }],
+            "provisional": false
+        }))
+        .unwrap();
+        let mut seen = Seen(RefCell::new(vec![]));
+        replay(&graph, &HashMap::from([("q".to_string(), "tea \"pot\"".to_string())]), &mut seen).unwrap();
+        let sent = seen.0.borrow()[0].url.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()).expect("the packed value");
+        let text = String::from_utf8(b64.decode(&sent).expect("it is encoded as the page encoded it")).unwrap();
+        let packed: Value = serde_json::from_str(&text).expect("what it holds is still JSON");
+        assert_eq!(packed, serde_json::json!({ "query": "tea \"pot\"", "first": 3 }), "the caller's word, written as JSON writes it, and the rest as it was");
+        // With no word given, the walk's own value goes as it was.
+        let mut again = Seen(RefCell::new(vec![]));
+        replay(&graph, &HashMap::new(), &mut again).unwrap();
+        assert!(again.0.borrow()[0].url.as_str().contains(&walked.replace('=', "%3D")) || again.0.borrow()[0].url.query_pairs().any(|(_, v)| v == walked));
     }
 }

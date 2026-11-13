@@ -3,6 +3,7 @@
 //! secrets.
 
 pub mod answer;
+pub mod blobs;
 pub mod budget;
 pub mod challenge;
 pub mod client;
@@ -24,7 +25,9 @@ pub mod page;
 pub mod paging;
 pub mod provenance;
 pub mod proxy;
+pub mod recording;
 pub mod replay;
+pub mod rung;
 pub mod robots;
 pub mod sandbox;
 pub mod slice;
@@ -51,6 +54,7 @@ pub use identity::{at_or_under, on_site, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
 pub use mint::{BrowserMint, Mint, MintError, MintedSession};
 pub use replay::{HttpReplay, ReplayError};
+pub use rung::{Made, Rung};
 pub use session::{Action, Segment, Session, SocketEvent};
 pub use slots::Loc;
 pub use trace::{Exchange, Input, Trace, TraceError};
