@@ -14,6 +14,21 @@ pub struct Walk<'a> {
     pub session: u32,
 }
 
+/// What the session held when `walk` made the call at `at`, as a node's jar holds it: each cookie the call sent, and
+/// each header it sent that the session keeps (`graph::a_session_header`), under the header's name. The jar a lab's
+/// caller is given to call a body for that walk.
+#[cfg(test)]
+pub fn jar_of(walk: &Walk, at: usize) -> std::collections::HashMap<String, String> {
+    let Some(e) = walk.trace.exchanges.get(at) else { return Default::default() };
+    let mut jar: std::collections::HashMap<String, String> = e.cookies().into_iter().collect();
+    for (name, value) in &e.request_headers {
+        if crate::graph::a_session_header(walk.trace, at, name, value, e.url.host_str()) {
+            jar.insert(name.to_ascii_lowercase(), value.clone());
+        }
+    }
+    jar
+}
+
 impl Walk<'_> {
     fn words(&self) -> Vec<&str> {
         self.asked.iter().map(|(_, v)| v.as_str()).collect()

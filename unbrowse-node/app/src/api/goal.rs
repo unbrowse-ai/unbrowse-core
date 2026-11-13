@@ -1148,8 +1148,10 @@ pub(super) fn unreached(route: &store::Route, given: &HashMap<String, String>) -
         .inputs
         .iter()
         .filter(|i| given.get(&i.name).is_some_and(|v| Some(v) != i.default.as_ref()))
-        // By the graph, or by the site's own word when it was asked (`Route::heard`).
+        // By the graph, or by the site's own word when it was asked (`Route::heard`). One the body a call runs asks is
+        // sent by it (`run::calls_the_body`).
         .filter(|i| !unbrowse_learn::reaches_the_answer(&route.graph, &i.name) || route.heard.deaf.contains(&i.name))
+        .filter(|i| !(crate::run::calls_the_body() && route.body.as_ref().is_some_and(|b| b.asked().contains(&i.name.as_str()))))
         .map(|i| i.name.clone())
         .collect()
 }

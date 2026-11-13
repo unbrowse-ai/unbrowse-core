@@ -188,7 +188,9 @@ mod tests {
         assert_eq!(body.asked(), ["q"]);
         assert!(!body.holds_code());
         for (walk, word, found) in [(&walks[0], "lamp", "Desk lamp"), (&walks[1], "sofa", "Red sofa")] {
-            let called = call(&body, &asked(word), &HashMap::new(), 0, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
+            // Called with what the session held when the walk made the search, as a node calls with its jar.
+            let jar = crate::lab::sighting::jar_of(walk, 2);
+            let called = call(&body, &asked(word), &jar, 0, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
             assert_eq!(called.heard, [("x0".to_string(), Some(0)), ("x2".to_string(), Some(2))]);
             assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
         }
@@ -264,7 +266,7 @@ mod tests {
         let mut t = first.clone();
         t.exchanges[2].response_body = Some(r#"{"error":{"code":500}}"#.into());
         let w = walk(&t, &[("q", "lamp")]);
-        assert!(matches!(call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &w }), Err(Stopped::NotAnAnswer(why)) if why.contains("shape")));
+        assert!(matches!(call(&body, &asked("lamp"), &crate::lab::sighting::jar_of(&w, 2), 0, &mut Recorded { walk: &w }), Err(Stopped::NotAnAnswer(why)) if why.contains("shape")));
     }
 
     /// A site that answers every ask with an empty list, and keeps what it was asked.

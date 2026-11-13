@@ -462,7 +462,7 @@ impl CallMade {
 
 /// Whether a route that keeps the body it was learned as is called with it (`learn::learns_by_example`). A test holds
 /// it for its own thread, so both settings are called in one run.
-fn calls_the_body() -> bool {
+pub(crate) fn calls_the_body() -> bool {
     #[cfg(test)]
     if let Some(on) = CALLS_THE_BODY.with(std::cell::Cell::get) {
         return on;

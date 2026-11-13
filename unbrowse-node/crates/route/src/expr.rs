@@ -558,6 +558,37 @@ impl Expr {
         }
     }
 
+    /// The expression with each step it reads named as `rename` says: the same ways, read from the same replies, where
+    /// a body's steps are named otherwise (by another numbering of one walk's calls).
+    pub fn with_steps_renamed(&self, rename: &dyn Fn(&str) -> String) -> Expr {
+        let mut renamed = self.clone();
+        renamed.rename_steps(rename);
+        renamed
+    }
+
+    fn rename_steps(&mut self, rename: &dyn Fn(&str) -> String) {
+        match self {
+            Expr::Read { step, .. } | Expr::Nothing { after: Some(step) } => *step = rename(step),
+            Expr::Pick { step, fits, .. } => {
+                *step = rename(step);
+                match fits {
+                    Fits::Equals { is, .. } | Fits::Holds { is, .. } => is.rename_steps(rename),
+                }
+            }
+            Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_steps(rename)),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } => of.rename_steps(rename),
+            Expr::Swap { within, now, .. } => {
+                within.rename_steps(rename);
+                now.rename_steps(rename);
+            }
+            Expr::Hmac { key, of, .. } => {
+                key.rename_steps(rename);
+                of.rename_steps(rename);
+            }
+            _ => {}
+        }
+    }
+
     /// The earlier steps this expression needs answered.
     pub fn reads(&self) -> Vec<&str> {
         self.all()

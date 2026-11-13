@@ -525,6 +525,14 @@ impl<'a> Lab<'a> {
         seen[0].exchange.cookies().into_iter().filter(|(_, v)| v == values[0]).map(|(name, _)| Expr::Cookie { name, here: false }).collect()
     }
 
+    /// The name the jar keeps a header under, where the header at `loc`, sent as `value` by the first walk's call, is
+    /// one the session keeps as the classifier reads it (`graph::a_session_header`): one reader for both learners.
+    fn a_session_header(&self, seen: &[Seen<'a>], loc: &Loc, value: &str) -> Option<String> {
+        let Loc::Header(name) = loc else { return None };
+        let first = &seen[0];
+        crate::graph::a_session_header(self.walks[first.walk].trace, first.at, name, value, first.exchange.url.host_str()).then(|| name.to_ascii_lowercase())
+    }
+
     /// The value sits in an earlier reply of the first walk. Whether the same place of the same call's reply holds
     /// it on every other walk is for [`Lab::rebuilds`] to say.
     fn read(&self, seen: &[Seen<'a>], values: &[&str]) -> Option<Expr> {
@@ -615,6 +623,9 @@ impl<'a> Lab<'a> {
                 // The same on walks that differed, and nothing they were asked: not what moved between them.
                 if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
                     out.push(hole(Kind::Session, vec![way(cookie)], None));
+                } else if let Some(name) = self.a_session_header(&seen, &slot.loc, values[0]) {
+                    // A header the session keeps, as the classifier reads one: the jar holds it, and the route names it.
+                    out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None));
                 } else {
                     let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1], &slot.loc)) };
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
@@ -765,6 +776,27 @@ pub(crate) mod tests {
         assert_eq!(the_way(at(&holes, &Loc::Cookie("sid".into()))), &Expr::Cookie { name: "sid".into(), here: false });
         let header = at(&holes, &Loc::Header("x-csrf-token".into()));
         assert_eq!((header.kind, the_way(header)), (Kind::Session, &Expr::Cookie { name: "csrf".into(), here: false }));
+    }
+
+    /// A header both walks of one session send alike, that no cookie holds and that nothing the walk shows explains
+    /// (a token the page kept), is the session's, as the classifier reads one (`graph::a_session_header`): the jar
+    /// holds it, and the body only names it. A short fixed header stays the call's own text, and so does one an
+    /// earlier answer of the walk handed over.
+    #[test]
+    fn a_header_the_session_keeps_is_the_jars() {
+        let walked = |word: &str| {
+            trace(vec![
+                call("GET", "https://shop.example/api/config", &[], None, r#"{"nonce":"n0nce_7c6b5a4f3e2d1c0b"}"#),
+                call("GET", &format!("https://shop.example/api/search?q={word}"), &[("authorization", "Bearer tok_5f4e3d2c1b0a9f8e7d6c"), ("x-client", "web"), ("x-nonce", "n0nce_7c6b5a4f3e2d1c0b")], None, "{}"),
+            ])
+        };
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(1);
+        let token = at(&holes, &Loc::Header("authorization".into()));
+        assert_eq!((token.kind, the_way(token)), (Kind::Session, &Expr::Cookie { name: "authorization".into(), here: false }));
+        assert_eq!(at(&holes, &Loc::Header("x-client".into())).kind, Kind::Fixed);
+        assert_eq!(at(&holes, &Loc::Header("x-nonce".into())).kind, Kind::Fixed, "an earlier answer handed it over");
     }
 
     #[test]

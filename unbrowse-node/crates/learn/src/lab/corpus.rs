@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use crate::lab::kept::{asked, by_site, kept_call};
 use crate::lab::sighting::Walk;
 use crate::lab::synth::{Kind, Lab};
+use crate::slots::Loc;
+use unbrowse_route as route;
 
 /// A transport that answers from a walk's recording, as the learner's own site does (`Recorded`): an ask it does not
 /// hold is a failure that names the places it differs at. It keeps every request it is asked for, whole.
@@ -51,6 +53,9 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
     let sites = by_site(&corpus);
     let mut totals: BTreeMap<Kind, usize> = BTreeMap::new();
     let (mut read, mut unseen, mut unkept, mut tied) = (0usize, 0usize, 0usize, 0usize);
+    // Headers the session keeps as the classifier reads one (`graph::a_session_header`), which were fixed before the
+    // lab asked that reader: by site.
+    let mut kept_headers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (site, cases) in &sites {
         let [first, second, ..] = cases.as_slice() else { continue };
         let (Some(call), Some(at)) = (&first.call, kept_call(first)) else {
@@ -71,6 +76,16 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
         }
         let ties = holes.iter().filter(|h| h.tied.is_some()).count();
         tied += ties;
+        let cookies: Vec<String> = first.trace.exchanges[at].cookies().into_iter().map(|(k, _)| k).collect();
+        let jars: Vec<String> = holes
+            .iter()
+            .filter(|h| h.kind == Kind::Session && matches!(h.at, Loc::Header(_)))
+            .filter(|h| matches!(h.ways.first().map(|w| &w.expr), Some(route::Expr::Cookie { name, .. }) if !cookies.contains(name)))
+            .map(|h| h.at.to_string())
+            .collect();
+        if !jars.is_empty() {
+            kept_headers.insert(site.clone(), jars);
+        }
         let slots: Vec<String> = {
             let mut names: Vec<String> = holes.iter().filter(|h| h.kind == Kind::Callers).flat_map(|h| h.ways.iter().flat_map(|w| w.expr.slots()).map(String::from).collect::<Vec<_>>()).collect();
             names.sort();
@@ -99,6 +114,7 @@ fn what_two_walks_say_of_each_place_of_each_kept_call() {
         }
     }
     println!("\n{read} sites read, {unkept} with no kept call to read, {unseen} whose second walk never made the call; places by kind: {totals:?}; {tied} fixed places one walk would have tied to a reply");
+    println!("{} headers the session keeps, as the classifier reads one, on {} sites, fixed before: {kept_headers:?}", kept_headers.values().map(Vec::len).sum::<usize>(), kept_headers.len());
 }
 
 /// The route the learner writes from each site's two walks by itself (`compile::learn`: its own answer, no
@@ -165,7 +181,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
             }
             let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
             // The session as the walk's own call carried it: a value a page copies from a cookie is made from the jar.
-            let jar: std::collections::HashMap<String, String> = found[k].and_then(|i| walk.trace.exchanges.get(i)).map(|e| e.cookies().into_iter().collect()).unwrap_or_default();
+            let jar: std::collections::HashMap<String, String> = found[k].map(|i| crate::lab::sighting::jar_of(walk, i)).unwrap_or_default();
             match call(&body, &slots, &jar, 0, &mut Recorded { walk }) {
                 // A reply to another sighting of the same call is a reply to the same ask: the walk made it twice.
                 Ok(called) => {
@@ -336,7 +352,7 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
         for (k, walk) in walks.iter().enumerate() {
             let Some(sighting) = found[k] else { continue };
             let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
-            let jar: std::collections::HashMap<String, String> = walk.trace.exchanges[sighting].cookies().into_iter().collect();
+            let jar: std::collections::HashMap<String, String> = crate::lab::sighting::jar_of(walk, sighting);
             // The learner's own caller.
             let ours = call(&body, &slots, &jar, 0, &mut Recorded { walk });
             // Gate A: the body and the body its graph says fill alike, with the replies the recording gave.
@@ -403,9 +419,10 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
 }
 
 /// The node's caller runs each body the learner writes as a body (`replay_body`), and where a graph says the body, as
-/// it runs that graph (`replay`): over each walk's recording, with the walk's values and the jar its answer was asked
-/// with, the clock held, the same requests go out and the call comes to the same end, on every walk. Prints the
-/// counts; a difference fails the test.
+/// it runs that graph (`replay`), and as it runs that graph said back as a body with nothing laid over it
+/// (`body::overlay`): over each walk's recording, with the walk's values and the jar its answer was asked with, the
+/// clock held, the same requests go out and the call comes to the same end, on every walk. And the body laid over its
+/// own graph lays nothing: a graph says every hole of it. Prints the counts; a difference fails the test.
 #[test]
 fn a_learned_body_runs_as_the_graph_it_says_runs() {
     use crate::body::to_graph;
@@ -414,7 +431,7 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
 
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
-    let (mut learned, mut accepted, mut walks_run, mut requests, mut answered, mut refused) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut learned, mut accepted, mut walks_run, mut requests, mut answered, mut refused, mut overlaid) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut ends: BTreeMap<String, usize> = BTreeMap::new();
     let mut differing: Vec<String> = Vec::new();
     crate::fresh::HELD.with(|held| held.set(Some(1_794_398_400_000)));
@@ -425,12 +442,17 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
         learned += 1;
         let Ok(graph) = to_graph(&body) else { continue };
         accepted += 1;
+        let laid = crate::body::overlay(&graph, Some(&body));
+        if !laid.laid.is_empty() || !laid.dropped.is_empty() {
+            differing.push(format!("{site}: the body laid over its own graph lays {:?} and drops {:?}", laid.laid, laid.dropped));
+        }
+        let graphs_own = crate::body::overlay(&graph, None).body;
         let at = crate::body::exchange_of(&body.answer.step).expect("a learned answer names a call of the first walk");
         let found = Lab::new(&walks).sightings(at);
         for (k, walk) in walks.iter().enumerate() {
             let Some(sighting) = found[k] else { continue };
             let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
-            let jar: std::collections::HashMap<String, String> = walk.trace.exchanges[sighting].cookies().into_iter().collect();
+            let jar: std::collections::HashMap<String, String> = crate::lab::sighting::jar_of(walk, sighting);
             let end = |r: Result<HttpReplay, ReplayError>| match r {
                 Ok(called) => Ok(format!("{:?} {:?} {}", called.steps, called.rungs, called.target.status)),
                 Err(e) => Err(e.to_string()),
@@ -439,6 +461,14 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
             let mut by_graph = Answering { walk, body: &body, jar: &jar, heard: Vec::new(), sent: Vec::new() };
             let ours = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(replay_body(&body, &slots, &mut by_body))));
             let theirs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(replay(&graph, &slots, &mut by_graph))));
+            // The recording is read as the learned body reads it (which places it sends as walked, open), on every run:
+            // what is compared is what each run sends.
+            let mut by_overlay = Answering { walk, body: &body, jar: &jar, heard: Vec::new(), sent: Vec::new() };
+            let laid_over = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(replay_body(&graphs_own, &slots, &mut by_overlay))));
+            match (&ours, &laid_over) {
+                (Ok(ours), Ok(laid)) if ours == laid && by_body.sent == by_overlay.sent => overlaid += 1,
+                _ => differing.push(format!("{site} walk {}: the graph said back as a body runs otherwise: {} against {} requests, {laid_over:?}", k + 1, by_overlay.sent.len(), by_body.sent.len())),
+            }
             walks_run += 1;
             let (Ok(ours), Ok(theirs)) = (ours, theirs) else {
                 differing.push(format!("{site} walk {}: a run panicked", k + 1));
@@ -463,7 +493,7 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
     }
     crate::fresh::HELD.with(|held| held.set(None));
     println!(
-        "\n{learned} bodies learned, {accepted} said as a graph; {walks_run} walks run both ways: {requests} requests compared, {answered} answered alike, {refused} refused alike; {} differ {differing:?}",
+        "\n{learned} bodies learned, {accepted} said as a graph; {walks_run} walks run both ways: {requests} requests compared, {answered} answered alike, {refused} refused alike; {overlaid} walks run alike by the graph said back as a body; {} differ {differing:?}",
         differing.len()
     );
     println!("how the walks run alike end: {ends:?}");
