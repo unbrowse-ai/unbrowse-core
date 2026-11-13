@@ -100,7 +100,9 @@ pub fn read(body: &str, base: &url::Url) -> Value {
         if skipped.contains(&a.id()) {
             continue;
         }
-        let label = squash(&a.text().collect::<String>());
+        // What the link says, never what styles or scripts it: a card drawn as a component carries its stylesheet
+        // inside the anchor, and that is no part of its name.
+        let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
         if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
             continue;
@@ -727,6 +729,18 @@ mod tests {
         assert_eq!(meta_content(body, "build").as_deref(), Some("b-7"), "a property is read too, and the order doesn't matter");
         assert_eq!(meta_content(body, "missing"), None);
         assert_eq!(meta_content("<html><meta name='csrf-token' content='q'><html>", "csrf-token").as_deref(), Some("q"), "either quote");
+    }
+
+    /// The walk that exposed it: a marketplace's listing cards, each a link holding a stylesheet for the component it
+    /// is drawn with. The link's text came out as the stylesheet. A link says its words, not its styles.
+    #[test]
+    fn a_links_text_is_what_it_says_not_what_styles_it() {
+        let base: url::Url = "https://www.market.example/search".parse().unwrap();
+        let html = r#"<html><body><a href="/listing/1/wool-scarf"><template shadowrootmode="open"><style>:host{box-sizing:border-box}</style></template><style>.card{color:red}</style><h3>Wool scarf, hand knitted</h3><span>$12.00</span></a></body></html>"#;
+        let read = read(html, &base);
+        let text = read["links"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Wool scarf, hand knitted") && text.contains("$12.00"), "{text}");
+        assert!(!text.contains("box-sizing") && !text.contains("color:red"), "{text}");
     }
 
 }
