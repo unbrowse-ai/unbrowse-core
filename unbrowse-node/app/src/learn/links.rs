@@ -99,7 +99,7 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
     let held = unbrowse_learn::provenance::session_values(walked);
     let cut = |v: String| {
         // What the page keeps in its storage is the session's too, as an agent's script is shown it.
-        if super::sitegraph::of_the_session(&v, &held) || of_the_store(stored, &v) {
+        if super::sitegraph::of_the_session(&v, &held) || of_the_store(stored, &v) || super::sitegraph::reads_as_a_key(&v) {
             return shape_of(&v);
         }
         if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v }
