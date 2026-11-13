@@ -5546,6 +5546,12 @@ fn learn_from_session(
         if let Some(why) = not_the_page(&flow, &page) {
             return Ok(Outcome::Nothing(why));
         }
+        // Nor does a page whose own ask the site refused while it was open: what it drew then is its frame, not its
+        // answer, and a walk of the same page is held to the same (`the_pages_ask_was_refused`). Kept as "the page,
+        // read", it would answer every value with a title, a header and a footer.
+        if let Some(why) = the_pages_ask_was_refused(&flow, &page, site) {
+            return Ok(Outcome::Nothing(why));
+        }
     }
     // What sent each typed value: the first request after it that carries it, or the first frame the page sent
     // over a socket with it, whichever went first.
