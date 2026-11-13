@@ -7,6 +7,7 @@ use unbrowse_route as route;
 use unbrowse_route::{Expr, Way};
 
 use crate::body::{exchange_of, place_of, step_id};
+use crate::ledger;
 use crate::lab::synth::{Hole, Kind, Lab};
 use crate::slots::{body_kind, BodyKind, Loc};
 use crate::trace::Exchange;
@@ -34,6 +35,52 @@ fn leaf_kind(body: &Value, pointer: &str) -> &'static str {
         Some(Value::Bool(_)) => "bool",
         _ => "string",
     }
+}
+
+/// The texts a hole sends as its walk sent them and the route holds as its own: a fixed text, or the fixed pieces of
+/// a join around the caller's word. A value the caller, the session or an earlier reply makes is none of the route's.
+fn own_texts(hole: &route::Hole) -> Vec<&str> {
+    match hole.ways.first().map(|w| &w.expr) {
+        Some(Expr::Text { is }) => vec![is.as_str()],
+        Some(Expr::Join { parts, .. }) => parts.iter().filter_map(|p| if let Expr::Text { is } = p { Some(is.as_str()) } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the step may change what the site holds, asked of the one rule the ledger has ([`ledger::Call::writes`]):
+/// the step as written, what its walk's call answered, and the route's own text in its body and address. Whether the
+/// page sent the call by itself as it loaded is not read from a walk here, so the rule's exception for such a call is
+/// never taken: a POST is a read only where its address or its own text says it asks.
+pub fn writes(step: &route::Step, e: &Exchange) -> bool {
+    use std::borrow::Cow;
+    let mut body: Vec<(Loc, Cow<'_, str>)> = Vec::new();
+    match &step.body {
+        Some(route::Form::Json { template, .. }) => body.extend(crate::slots::json_leaves(template).into_iter().map(|(pointer, leaf)| (Loc::Json(pointer), Cow::Owned(leaf)))),
+        Some(route::Form::Fields { fields }) => body.extend(fields.iter().filter_map(|(name, fixed)| Some((Loc::Form(name.clone()), Cow::Borrowed(fixed.as_deref()?))))),
+        Some(route::Form::Multipart { parts, .. }) => {
+            for p in parts {
+                if let Some(json) = &p.json {
+                    body.extend(crate::slots::json_leaves(json).into_iter().map(|(pointer, leaf)| (Loc::Part(p.name.clone(), pointer), Cow::Owned(leaf))));
+                }
+                if let Some(text) = &p.text {
+                    body.push((Loc::Part(p.name.clone(), String::new()), Cow::Borrowed(text.as_str())));
+                }
+            }
+        }
+        Some(route::Form::Upload { .. } | route::Form::Other) | None => {}
+    }
+    let mut query: Vec<Cow<'_, str>> = Vec::new();
+    for hole in &step.holes {
+        let texts = own_texts(hole).into_iter().map(Cow::Borrowed);
+        match &hole.at {
+            route::Place::Json(pointer) => body.extend(texts.map(|t| (Loc::Json(pointer.clone()), t))),
+            route::Place::Form(name) => body.extend(texts.map(|t| (Loc::Form(name.clone()), t))),
+            route::Place::Part(name, pointer) => body.extend(texts.map(|t| (Loc::Part(name.clone(), pointer.clone()), t))),
+            route::Place::Query(_) => query.extend(texts),
+            _ => {}
+        }
+    }
+    ledger::Call { method: &step.method, address: &step.url, status: step.expect, foreign: false, on_load: false, sets_cookie: !e.set_cookies().is_empty(), body, query }.writes()
 }
 
 /// The call the first walk made at `at`, as a step: each place the walks say is made for the call is a hole with
@@ -92,7 +139,7 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
     // A call a page's script made goes out from that page; a page is asked for as a page.
     let page = e.resource_type.as_deref() == Some("Document");
     let from = e.request_header("origin").map(String::from).or_else(|| e.request_header("referer").and_then(crate::graph::origin_of));
-    Some(route::Step {
+    let mut step = route::Step {
         id: step_id(at),
         method: e.method.clone(),
         url: address(e, &made_pieces),
@@ -101,10 +148,11 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
         expect: e.status,
         script: (!page).then_some(route::Caller { origin: from }),
         page: false,
-        // Until the walks say otherwise, a call that is not a plain read may change what the site holds.
-        writes: !matches!(e.method.as_str(), "GET" | "HEAD"),
+        writes: true,
         lifetime: None,
-    })
+    };
+    step.writes = writes(&step, e);
+    Some(step)
 }
 
 /// A route for the call the first walk made at `at`: its step, and before it every step one of its reads needs,

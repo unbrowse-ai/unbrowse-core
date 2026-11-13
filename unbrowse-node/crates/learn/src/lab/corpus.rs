@@ -80,6 +80,8 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
     let sites = by_site(&corpus);
     let (mut both, mut only, mut part, mut neither, mut unread) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut steps_total = 0usize;
+    // The kept calls that are not plain reads, and of those the ones the ledger's rule says only ask.
+    let (mut posts, mut asking): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (site, cases) in &sites {
         let [first, second, ..] = cases.as_slice() else { continue };
         let Some(at) = kept_call(first) else {
@@ -94,6 +96,12 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
             continue;
         };
         steps_total += body.steps.len();
+        if let Some(kept) = body.step(&body.answer.step).filter(|s| !matches!(s.method.as_str(), "GET" | "HEAD")) {
+            posts.push(format!("{site} {} {}", kept.method, kept.url));
+            if !kept.writes {
+                asking.push(site.clone());
+            }
+        }
         let mut said = Vec::new();
         let mut reached = 0;
         for (k, walk) in walks.iter().enumerate() {
@@ -133,4 +141,5 @@ fn a_body_learned_from_two_walks_is_called_against_each_walks_recording() {
         part.len(),
         neither.len()
     );
+    println!("{} kept calls are not plain reads, and the ledger's rule says {} of them only ask {asking:?}:\n    {}", posts.len(), asking.len(), posts.join("\n    "));
 }
