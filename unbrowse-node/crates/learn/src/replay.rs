@@ -2326,6 +2326,27 @@ mod rekey_tests {
         assert_eq!(request_body(0, &step, &unset).unwrap().unwrap(), "q=index+funds&count=10&first=0", "left unset, the first call's value");
     }
 
+    /// The walk that exposed it: a documentation search posted as JSON, its offset a number in the body. The trial
+    /// for the next page moved the route's field and the body sent the template's own `0`: the site answered the
+    /// first page again and the search was never found to read on. A slot opened for its field sends the field's
+    /// value, typed as the walk's was; left unopened, the template's copy stands.
+    #[test]
+    fn a_json_slot_opened_for_its_field_sends_the_fields_value() {
+        use crate::graph::{Body, Class, Field, Step};
+        let mut step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
+            exchange: 0, method: "POST".into(), status: 200, url: "https://docs.example/api/search".into(),
+            fields: vec![Field { loc: Loc::Json("/offset".into()), class: Class::Unconfirmed { value: "10".into() } }],
+            body: Some(Body::Json { template: serde_json::json!({ "q": "backup", "size": 10, "offset": 0 }), types: Default::default() }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        let given = [(Loc::Json("/offset".into()), "10".to_string())];
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":0}"#, "unopened, the walk's copy");
+        crate::paging::open_slot(&mut step, &Loc::Json("/offset".into()));
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":10}"#);
+    }
+
     #[test]
     fn an_unset_optional_input_is_not_sent() {
         use crate::graph::{Body, Class, Field, Step};
