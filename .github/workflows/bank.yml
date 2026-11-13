@@ -97,6 +97,15 @@ jobs:
           cat "$RUNNER_TEMP/reads.md" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      # Coverage without a browser (docs/HARNESS.md): of the calls this run made, how many answered right with no
+      # browser process, by the run's own verdict of each site. A number to read, never a gate.
+      - name: Census
+        if: always()
+        continue-on-error: true
+        run: |
+          python3 test-banks/popular-sites/run_bank.py census --node-home "$SCRATCH/home/node" --out "$RUNNER_TEMP/reads.json" \
+            --commit "$GITHUB_SHA" --census "$RUNNER_TEMP/census.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # A token that is set can still refuse (a weekly limit): the Writes use the first one that answers.
       - name: Pick the Claude credential that answers
         id: credential
