@@ -9,6 +9,10 @@
 //! What moved between the sightings decides what can be said. A value the same on walks for two words is not the
 //! word's. Whether it is fixed for everyone or this session's alone, walks that share a session cannot say, and the
 //! hole says so ([`Hole::axes`]) and keeps what one walk would have tied it to ([`Hole::tied`]).
+//!
+//! A value that moves on every sighting and that nothing above makes may be a digest of the request itself: the
+//! engine's search for a signature's parts (`signing::fit_by_search`) proposes which, and the candidate is held to
+//! each sighting's own request exactly as the filler holds a request while it signs it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,6 +23,8 @@ use unbrowse_route::{Expr, How, Outcome, Way};
 use crate::graph::Wrap;
 use crate::lab::sighting::{axes, sightings, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
+use crate::replay::Request;
+use crate::signing::{fit_by_search, Sighting};
 use crate::slots::{bound_by_key, slots, Loc, Slot};
 use crate::trace::Exchange;
 
@@ -35,6 +41,9 @@ pub enum Kind {
     Read,
     /// A reading of the clock.
     Clock,
+    /// A digest of parts of its own request and of the session, made anew for every call once the rest of the
+    /// request is built.
+    Digest,
     /// A header the browser writes by itself (its hints, its fetch metadata), which moved between the walks as the
     /// browser's own state did. It is sent as the walk's browser sent it.
     Browsers,
@@ -87,6 +96,9 @@ struct Sighted<'l, 'a> {
     walk: usize,
     at: usize,
     exchange: &'a Exchange,
+    /// The clock as the sighting's own request read it, where a way hashes a reading of it: the time the reply is
+    /// dated is near it, and a digest of a time near it is another digest.
+    clock: Option<u64>,
 }
 
 impl route::World for Sighted<'_, '_> {
@@ -110,7 +122,7 @@ impl route::World for Sighted<'_, '_> {
         id.to_string()
     }
     fn now_ms(&self) -> u64 {
-        said_at(self.exchange).unwrap_or(0)
+        self.clock.or_else(|| said_at(self.exchange)).unwrap_or(0)
     }
     fn digits(&mut self, n: usize) -> String {
         "0".repeat(n)
@@ -127,6 +139,49 @@ impl route::World for Sighted<'_, '_> {
 /// When a call was answered, by the date its reply carries, in milliseconds since 1970.
 fn said_at(e: &Exchange) -> Option<u64> {
     crate::fresh::http_date(e.response_header("date")?).and_then(|s| u64::try_from(s).ok()).map(|s| s * 1000)
+}
+
+/// A run of digits read as the clock near `now`: 13 digits are its milliseconds, 10 its seconds. The reading in
+/// milliseconds, and how a stamp's form writes it.
+fn reading(run: &str, now: u64) -> Option<(u64, &'static str)> {
+    let v = run.parse::<u64>().ok()?;
+    match run.len() {
+        13 if v.abs_diff(now) <= NEAR_MS => Some((v, "{ms}")),
+        10 if (v * 1000).abs_diff(now) <= NEAR_MS => Some((v * 1000, "{s}")),
+        _ => None,
+    }
+}
+
+/// The readings of the clock a sighting's own request carries, in milliseconds, wherever it carries them but at
+/// `loc`, the place being made.
+fn readings(seen: &Seen<'_>, loc: &Loc) -> Vec<u64> {
+    let Some(now) = said_at(seen.exchange) else { return Vec::new() };
+    let runs = |s: &Slot| s.value.split(|c: char| !c.is_ascii_digit()).filter_map(|run| reading(run, now)).map(|(ms, _)| ms).collect::<Vec<_>>();
+    let mut out: Vec<u64> = seen.slots.iter().filter(|s| s.loc != *loc).flat_map(runs).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The request a sighting sent, as the filler holds a request while it makes a value over it (`route::Draft`):
+/// everything the sighting sent but the place being made, which is written in once it is made. Its cookies are
+/// the ones the sighting carried, as one header.
+fn sent_but(e: &Exchange, loc: &Loc) -> route::Built {
+    let mut url = e.url.clone();
+    if let Loc::Query(key) = loc {
+        let others: Vec<(String, String)> = url.query_pairs().filter(|(k, _)| k != key).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if others.is_empty() {
+            url.set_query(None);
+        } else {
+            url.query_pairs_mut().clear().extend_pairs(others);
+        }
+    }
+    let mut headers: Vec<(String, String)> = e.request_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !matches!(loc, Loc::Header(own) if own.eq_ignore_ascii_case(k))).cloned().collect();
+    let cookies = e.cookies();
+    if !cookies.is_empty() {
+        headers.push(("cookie".into(), cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")));
+    }
+    route::Built { method: e.method.clone(), url, headers, body: e.request_body.clone(), made: Vec::new() }
 }
 
 /// `value` with each reading of the clock near `now` struck out for what it is: `{ms}` for milliseconds, `{s}` for
@@ -149,16 +204,12 @@ fn stamp_form(value: &str, now: u64) -> Option<String> {
             at += 1;
         }
         let run: String = chars[start..at].iter().collect();
-        match run.parse::<u64>() {
-            Ok(v) if run.len() == 13 && v.abs_diff(now) <= NEAR_MS => {
-                out.push_str("{ms}");
+        match reading(&run, now) {
+            Some((_, form)) => {
+                out.push_str(form);
                 found = true;
             }
-            Ok(v) if run.len() == 10 && (v * 1000).abs_diff(now) <= NEAR_MS => {
-                out.push_str("{s}");
-                found = true;
-            }
-            _ => out.push_str(&run),
+            None => out.push_str(&run),
         }
     }
     found.then_some(out)
@@ -192,18 +243,30 @@ impl<'a> Lab<'a> {
         found
     }
 
-    /// Whether `expr`, worked out in each sighting's own world, makes what that sighting sent. A reading of the
-    /// clock is held to being one, not to the millisecond: when the page read its clock is not in the walk.
-    fn rebuilds(&self, expr: &Expr, seen: &[Seen<'a>], values: &[&str]) -> bool {
-        let stamped = expr.all().into_iter().any(|e| matches!(e, Expr::Stamp { .. }));
+    /// Whether `expr`, worked out in each sighting's own world, makes what that sighting sent at `loc`. An
+    /// expression over the request is given the request that sighting sent, but for `loc` itself ([`sent_but`]).
+    ///
+    /// A reading of the clock sent as itself is held to being one, not to the millisecond: when the page read its
+    /// clock is not in the walk. One hashed into a digest cannot be held so, and the digest is never compared
+    /// loosely for it: the clock is each reading the sighting's own request carries, and the digest must be the very
+    /// one made from one of them.
+    fn rebuilds(&self, expr: &Expr, seen: &[Seen<'a>], values: &[&str], loc: &Loc) -> bool {
+        let stamps = |exprs: Vec<&Expr>| exprs.into_iter().filter(|e| matches!(e, Expr::Stamp { .. })).count();
+        let loose = stamps(expr.in_the_clear()) > 0;
+        let hashed = stamps(expr.all()) > stamps(expr.in_the_clear());
+        let over_the_request = expr.reads_the_request();
         seen.iter().zip(values).all(|(s, sent)| {
-            let mut world = Sighted { lab: self, walk: s.walk, at: s.at, exchange: s.exchange };
-            let made = expr.eval(&mut route::expr::Cx { world: &mut world, host: s.exchange.url.host_str(), sent: None });
-            match made {
-                Ok(Outcome::Is(made)) if stamped => said_at(s.exchange).is_some_and(|now| stamp_form(&made, now) == stamp_form(sent, now)),
-                Ok(Outcome::Is(made)) => made == *sent,
-                _ => false,
-            }
+            let built = over_the_request.then(|| sent_but(s.exchange, loc));
+            let clocks: Vec<Option<u64>> = if hashed { readings(s, loc).into_iter().map(Some).collect() } else { vec![None] };
+            clocks.into_iter().any(|clock| {
+                let mut world = Sighted { lab: self, walk: s.walk, at: s.at, exchange: s.exchange, clock };
+                let made = expr.eval(&mut route::expr::Cx { world: &mut world, host: s.exchange.url.host_str(), sent: built.as_ref() });
+                match made {
+                    Ok(Outcome::Is(made)) if loose => said_at(s.exchange).is_some_and(|now| stamp_form(&made, now) == stamp_form(sent, now)),
+                    Ok(Outcome::Is(made)) => made == *sent,
+                    _ => false,
+                }
+            })
         })
     }
 
@@ -353,10 +416,25 @@ impl<'a> Lab<'a> {
         Some(Expr::Stamp { form })
     }
 
-    /// Every place of the call the first walk made at `at`, across its sightings, with the ways that rebuild it.
-    pub fn holes(&self, at: usize) -> Vec<Hole> {
-        let found = self.sightings(at);
-        let seen: Vec<Seen<'a>> = found
+    /// The value is a digest of parts of its own request and the session, joined: what the engine's search for a
+    /// signature's parts finds over the requests the sightings sent ([`fit_by_search`]), said as an expression over
+    /// the request. Only where a value made over the request can be written once the rest is built: the address or
+    /// a header. The search wants two sightings at least, and so does this.
+    fn digest(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+        if seen.len() < 2 || !matches!(loc, Loc::Query(_) | Loc::Header(_)) {
+            return None;
+        }
+        let built: Vec<route::Built> = seen.iter().map(|s| sent_but(s.exchange, loc)).collect();
+        let requests: Vec<Request> = built.iter().map(|b| Request { method: b.method.clone(), url: b.url.clone(), exchange: 0, headers: b.headers.clone(), body: b.body.clone().map(String::into_bytes) }).collect();
+        let cookies: Vec<Vec<(String, String)>> = built.iter().map(route::Built::cookies).collect();
+        let sightings: Vec<Sighting<'_>> = values.iter().zip(&requests).zip(&cookies).zip(&built).map(|(((value, request), cookies), b)| Sighting { value, request, body: b.body.as_deref(), cookies }).collect();
+        let own = if let Loc::Query(key) = loc { key.as_str() } else { "" };
+        fit_by_search(&sightings, own).map(|recipe| crate::body::recipe_expr(&recipe))
+    }
+
+    /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
+    fn seen(&self, at: usize) -> Vec<Seen<'a>> {
+        self.sightings(at)
             .iter()
             .enumerate()
             .filter_map(|(walk, at)| {
@@ -364,7 +442,12 @@ impl<'a> Lab<'a> {
                 let exchange = self.walks[walk].trace.exchanges.get(at)?;
                 Some(Seen { walk, at, exchange, slots: slots(exchange) })
             })
-            .collect();
+            .collect()
+    }
+
+    /// Every place of the call the first walk made at `at`, across its sightings, with the ways that rebuild it.
+    pub fn holes(&self, at: usize) -> Vec<Hole> {
+        let seen = self.seen(at);
         let Some(first) = seen.first().filter(|s| s.walk == 0) else { return Vec::new() };
         let seen_on = {
             let made: Vec<&Walk> = seen.iter().map(|s| &self.walks[s.walk]).collect();
@@ -388,7 +471,7 @@ impl<'a> Lab<'a> {
                 out.push(if browsers { hole(Kind::Browsers, vec![way(Expr::text(slot.value.as_str()))], None) } else { hole(Kind::Open, Vec::new(), None) });
                 continue;
             };
-            let kept = |candidates: Vec<Expr>| candidates.into_iter().find(|e| self.rebuilds(e, &seen, &values));
+            let kept = |candidates: Vec<Expr>| candidates.into_iter().find(|e| self.rebuilds(e, &seen, &values, &slot.loc));
             let same = values.iter().all(|v| *v == values[0]);
             if same && seen.len() > 1 {
                 // The same on walks that differed: not what moved between them. Asked the same thing under its own
@@ -399,7 +482,7 @@ impl<'a> Lab<'a> {
                 } else if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
                     out.push(hole(Kind::Session, vec![way(cookie)], None));
                 } else {
-                    let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1])) };
+                    let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1], &slot.loc)) };
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
                 }
                 continue;
@@ -421,6 +504,9 @@ impl<'a> Lab<'a> {
             } else if seen.len() == 1 {
                 // One sighting: sent as walked, and nothing yet says what it is.
                 out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None));
+            } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
+                // An expression of standard operations over the request: rung 1 (`learn.rung`).
+                out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
             } else {
                 out.push(hole(Kind::Open, Vec::new(), None));
             }
@@ -430,9 +516,10 @@ impl<'a> Lab<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::lab::sighting::tests::{call, trace, walk};
+    use crate::trace::Trace;
 
     fn at<'h>(holes: &'h [Hole], loc: &Loc) -> &'h Hole {
         holes.iter().find(|h| h.at == *loc).unwrap_or_else(|| panic!("no hole at {loc}"))
@@ -603,6 +690,79 @@ mod tests {
         let holes = Lab::new(&walks).holes(0);
         assert_eq!(at(&holes, &Loc::Header("sec-ch-viewport-width".into())).kind, Kind::Browsers);
         assert_eq!(at(&holes, &Loc::Header("x-app-width".into())).kind, Kind::Open);
+    }
+
+    /// A made-up signed call: `sign` is an MD5 over the first piece of a session cookie, the call's time, its key and
+    /// its data, joined by `&`, as a page's code makes it.
+    pub(crate) fn signed(word: &str, t: &str, found: &str) -> Exchange {
+        let data = format!(r#"{{"q":"{word}"}}"#);
+        let sign = route::Algo::Md5.hash(&format!("5f3a9c21e4d7b8a6&{t}&24677475&{data}"));
+        let url = url::Url::parse_with_params("https://api.shop.example/h5/find/1.0/", &[("jsv", "2.7.2"), ("appKey", "24677475"), ("t", t), ("sign", &sign), ("api", "find"), ("data", &data)]).unwrap();
+        call("GET", url.as_str(), &[("cookie", "_tk=5f3a9c21e4d7b8a6_1794402700000; lang=en-SG-long")], None, &format!(r#"{{"items":[{{"name":"{found}"}}]}}"#))
+    }
+
+    /// A value that moves on every sighting, that nothing the walks hold makes and that reads as a digest, is made
+    /// over parts of its own request and the session: the engine's search for a signature's parts proposes which,
+    /// and each sighting's own request bears it out. A value of a digest's shape that nothing it carries makes is
+    /// still open.
+    #[test]
+    fn a_value_that_moves_and_reads_as_a_digest_is_made_over_parts_of_its_own_request() {
+        // The replies are dated Wed, 11 Nov 2026 12:00:00 GMT: 1794398400 seconds.
+        let (first, second) = (trace(vec![signed("lamps", "1794398399120", "Desk lamp")]), trace(vec![signed("kettles", "1794398401877", "Steel kettle")]));
+        let walks = [walk(&first, &[("q", "lamps")]), walk(&second, &[("q", "kettles")])];
+        let holes = Lab::new(&walks).holes(0);
+        let sign = at(&holes, &query("sign"));
+        let sent = |part| Expr::Sent { part };
+        let expected = Expr::Hash {
+            algo: route::Algo::Md5,
+            of: Box::new(Expr::Join {
+                parts: vec![
+                    Expr::Piece { of: Box::new(sent(route::Sent::Cookie("_tk".into()))), split: "_".into(), index: 0 },
+                    sent(route::Sent::Query("t".into())),
+                    sent(route::Sent::Query("appKey".into())),
+                    sent(route::Sent::Query("data".into())),
+                ],
+                with: "&".into(),
+            }),
+        };
+        assert_eq!((sign.kind, sign.ways[0].rung, the_way(sign)), (Kind::Digest, 1, &expected));
+        assert_eq!(at(&holes, &query("t")).kind, Kind::Clock, "what it is made over is made as itself");
+        assert_eq!(at(&holes, &query("data")).kind, Kind::Callers);
+
+        // The same shape, made from something the call does not carry: open, and no digest is guessed.
+        let unmade = |word: &str, t: &str, made_of: &str| {
+            let url = format!("https://api.shop.example/h5/find/1.0/?t={t}&q={word}&sign={}", route::Algo::Md5.hash(made_of));
+            trace(vec![call("GET", &url, &[], None, "{}")])
+        };
+        let (first, second) = (unmade("lamps", "1794398399120", "a secret the page holds:lamps"), unmade("kettles", "1794398401877", "a secret the page holds:kettles"));
+        let walks = [walk(&first, &[("q", "lamps")]), walk(&second, &[("q", "kettles")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(at(&holes, &query("sign")).kind, Kind::Open);
+    }
+
+    /// A reading of the clock hashed into a digest cannot be read again from the walk to the millisecond, and the
+    /// digest is never compared loosely for it: the clock is the time the sighting's own request says, and the
+    /// digest is the one made from that or the candidate is not kept.
+    #[test]
+    fn a_clock_hashed_into_a_digest_is_the_time_its_own_request_says() {
+        let walked = |word: &str, ms: &str, hashed_ms: &str| {
+            let sig = route::Algo::Sha1.hash(&format!("{hashed_ms}:{word}"));
+            trace(vec![call("GET", &format!("https://shop.example/api/search?q={word}&_={ms}&sig={sig}"), &[], None, "{}")])
+        };
+        let candidate = |with: &str| Expr::Hash { algo: route::Algo::Sha1, of: Box::new(Expr::Join { parts: vec![Expr::Stamp { form: "{ms}".into() }, Lab::slot("q", "lamp")], with: with.into() }) };
+        let check = |first: &Trace, second: &Trace, expr: &Expr| {
+            let walks = [walk(first, &[("q", "lamp")]), walk(second, &[("q", "desk")])];
+            let lab = Lab::new(&walks);
+            let seen = lab.seen(0);
+            let values: Vec<&str> = seen.iter().map(|s| s.slots.iter().find(|t| t.loc == query("sig")).map(|t| t.value.as_str()).unwrap()).collect();
+            lab.rebuilds(expr, &seen, &values, &query("sig"))
+        };
+        let (first, second) = (walked("lamp", "1794398399120", "1794398399120"), walked("desk", "1794398401877", "1794398401877"));
+        assert!(check(&first, &second, &candidate(":")), "the time each request says, hashed with its word");
+        assert!(!check(&first, &second, &candidate(";")), "another digest is another digest");
+        // The page hashed a reading a millisecond off what its request sent: near is not the same digest.
+        let off = walked("desk", "1794398401877", "1794398401878");
+        assert!(!check(&first, &off, &candidate(":")));
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.

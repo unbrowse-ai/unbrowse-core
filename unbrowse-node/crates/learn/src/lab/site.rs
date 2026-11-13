@@ -41,13 +41,42 @@ pub struct Recorded<'a> {
 }
 
 /// The places of a step whose value is not the site's to match against a recording: a cookie (the session moves
-/// through a walk), a header the browser writes by itself, a reading of the clock, and a hole nothing explains,
-/// which is sent as one walk sent it.
+/// through a walk), a header the browser writes by itself, a reading of the clock, a hole nothing explains, which
+/// is sent as one walk sent it, and a value made over any of those in the same request (a digest over the call's
+/// time is as new as the time).
 fn loose(step: &route::Step, at: &Place) -> bool {
+    loose_in(step, at, true)
+}
+
+/// [`loose`], following a value made over the request into the places it is made over when `follow`: once, since
+/// what a value is made over is the request less the values made over it.
+fn loose_in(step: &route::Step, at: &Place, follow: bool) -> bool {
     match at {
         Place::Cookie(_) => true,
         Place::Header(name) if is_browser_header(name) => true,
-        _ => step.holes.iter().any(|h| h.at == *at && (h.open || h.ways.iter().any(|w| w.expr.all().into_iter().any(|e| matches!(e, route::Expr::Stamp { .. }))))),
+        _ => step.holes.iter().any(|h| {
+            h.at == *at
+                && (h.open
+                    || h.ways.iter().any(|w| {
+                        w.expr.all().into_iter().any(|e| match e {
+                            route::Expr::Stamp { .. } => true,
+                            route::Expr::Sent { part } if follow => made_over(step, at, part).iter().any(|p| loose_in(step, p, false)),
+                            _ => false,
+                        })
+                    }))
+        }),
+    }
+}
+
+/// The places of `step`'s request that a value at `at` reads when it reads `part` of the request.
+fn made_over(step: &route::Step, at: &Place, part: &route::Sent) -> Vec<Place> {
+    let others = |of: fn(&Place) -> bool| step.holes.iter().map(|h| h.at.clone()).filter(|p| p != at && of(p)).collect::<Vec<_>>();
+    match part {
+        route::Sent::Query(key) => vec![Place::Query(key.clone())],
+        route::Sent::Cookie(name) => vec![Place::Cookie(name.clone())],
+        route::Sent::Path => others(|p| matches!(p, Place::Path(_) | Place::Query(_))),
+        route::Sent::Body => others(|p| matches!(p, Place::Json(_) | Place::Form(_) | Place::Part(..))),
+        route::Sent::Method => Vec::new(),
     }
 }
 
