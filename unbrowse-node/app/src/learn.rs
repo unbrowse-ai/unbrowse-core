@@ -712,6 +712,23 @@ fn asked_values(url: &str, extra: &[(String, String)]) -> Vec<String> {
 /// the path word before it, or for its place when that word is a caller's value too.
 pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String)>, &'static str) {
     let (found, by) = path_inputs_read(url, goal, trace);
+    // A piece the page's own form submits to is the form's address (`controls::form_address_pieces`): the walked
+    // page says so in its markup, and it is noted as the site's own word is.
+    if !found.is_empty() {
+        if let Ok(page) = url::Url::parse(url) {
+            let written: Vec<String> = trace
+                .exchanges
+                .iter()
+                .filter(|e| e.is_main_document() && (200..300).contains(&e.status) && e.url.path() == page.path())
+                .filter_map(|e| e.response_body.as_deref())
+                .flat_map(|html| unbrowse_learn::controls::form_address_pieces(html, &page))
+                .collect();
+            if found.iter().any(|(_, value)| written.contains(&value.to_lowercase())) {
+                eprintln!("   [path] {} of the path the page's own form submits to: its address, not the caller's", written.join(", "));
+                note_address(url, &written);
+            }
+        }
+    }
     // A piece the site itself has said is its address (`note_address`) is no value, whatever one walk suggests.
     let site = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
     let known = ADDRESS_WORDS.locked().get(&site).cloned().unwrap_or_default();
