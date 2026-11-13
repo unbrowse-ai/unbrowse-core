@@ -63,6 +63,16 @@ pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Opti
         let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { p }).collect();
         u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
     }
+    // A page may be asked in its fragment, written as a query is (`/search#q=bonds`): the word sits there, and the
+    // page for another word is the same address with the word replaced there.
+    if let Some(fragment) = u.fragment().filter(|f| f.contains('=')).map(String::from) {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(fragment.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if pairs.iter().any(|(_, v)| a_word(v)) {
+            replaced = true;
+            let moved: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs.into_iter().map(|(k, v)| if a_word(&v) { (k, word.to_string()) } else { (k, v) })).finish();
+            u.set_fragment(Some(&moved));
+        }
+    }
     replaced.then(|| u.to_string())
 }
 
@@ -260,6 +270,9 @@ mod tests {
         assert_eq!(for_another_word("https://a.example/s?q=brass&adults=2&sort=new", &asked(&["brass", "2"]), "zqx").as_deref(), Some("https://a.example/s?q=zqx&adults=2&sort=new"));
         assert_eq!(for_another_word("https://a.example/search/iphone%2015/", &asked(&["iphone 15"]), "zqx").as_deref(), Some("https://a.example/search/zqx/"));
         assert_eq!(for_another_word("https://a.example/s?adults=2", &asked(&["2"]), "zqx"), None, "no word was asked");
+        // The walk that exposed it: a fund site asked in its fragment, which got no second walk at all.
+        assert_eq!(for_another_word("https://a.example/search#q=bonds&tab=all", &asked(&["bonds", "all"]), "zqx").as_deref(), Some("https://a.example/search#q=zqx&tab=zqx"));
+        assert_eq!(for_another_word("https://a.example/docs#install", &asked(&["install"]), "zqx"), None, "a place on the page is not an ask");
     }
 
     /// An answer that only says the ask back changes with the value and still has nothing of its own: the value is

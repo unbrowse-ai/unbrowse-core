@@ -1636,6 +1636,55 @@ pub(crate) fn read_on_by_trial(route: Route) -> Route {
     read_on_with(route, &mut answers)
 }
 
+/// The lengths of the lists an answer holds, longest first.
+fn list_lengths(answer: &serde_json::Value) -> Vec<u64> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<u64>) {
+        match v {
+            serde_json::Value::Array(items) => {
+                out.push(items.len() as u64);
+                items.iter().take(5).for_each(|i| walk(i, out));
+            }
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(answer, &mut out);
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.dedup();
+    out
+}
+
+/// Where an answer's longest list sits, and the keys its records carry (the first few say it).
+fn the_list_of(answer: &serde_json::Value) -> Option<(String, std::collections::BTreeSet<String>)> {
+    fn find(v: &serde_json::Value, at: String, best: &mut Option<(usize, String, std::collections::BTreeSet<String>)>) {
+        match v {
+            serde_json::Value::Array(items) => {
+                if best.as_ref().is_none_or(|(n, _, _)| items.len() > *n) {
+                    let keys = items.iter().take(5).filter_map(|i| i.as_object()).flat_map(|o| o.keys().cloned()).collect();
+                    *best = Some((items.len(), at.clone(), keys));
+                }
+                items.iter().take(5).for_each(|i| find(i, format!("{at}/*"), best));
+            }
+            serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| find(x, format!("{at}/{k}"), best)),
+            _ => {}
+        }
+    }
+    let mut best = None;
+    find(answer, String::new(), &mut best);
+    best.map(|(_, at, keys)| (at, keys))
+}
+
+/// Whether two answers list the same kind of thing in the same place: what a next page is. The rest of an answer
+/// may differ from page to page (a box of suggestions the first page fills and a later one leaves out), and says
+/// nothing of whether the list read on. Records of one kind share most of their keys.
+fn lists_the_same_kind(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (the_list_of(a), the_list_of(b)) {
+        (Some((at_a, keys_a)), Some((at_b, keys_b))) => at_a == at_b && keys_a.intersection(&keys_b).count() * 2 >= keys_a.len().max(keys_b.len()),
+        _ => false,
+    }
+}
+
 fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
     use unbrowse_learn::graph::Class;
     use unbrowse_learn::Loc;
@@ -1687,7 +1736,17 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
     let (kind, was) = (keys_of_an_answer(&first), said_lines(&first, &[]));
     let mut found: Vec<(Loc, String, u64)> = Vec::new();
     for (loc, value) in &counted {
-        let steps: Vec<u64> = if value == "1" { vec![1] } else { vec![1, listed as u64] };
+        // An offset moves by a page of records. The call often says how many it asked for (`numberOfResults=10`), and
+        // a list of that length in its answer is the page: that size is tried before the answer's longest list,
+        // which may be its filters.
+        let asked_for: Vec<u64> = route.graph.steps[step].fields.iter().filter_map(|f| match &f.class {
+            Class::Constant { value, .. } | Class::Unconfirmed { value } | Class::Input { default: Some(value), .. } => value.parse::<u64>().ok(),
+            _ => None,
+        }).collect();
+        let mut sizes: Vec<u64> = list_lengths(&first).into_iter().filter(|n| *n >= 3 && asked_for.contains(n)).collect();
+        sizes.push(listed as u64);
+        sizes.dedup();
+        let steps: Vec<u64> = if value == "1" { vec![1] } else { std::iter::once(1).chain(sizes).collect() };
         for by in steps {
             let mut tried = route.graph.clone();
             let next = (value.parse::<u64>().unwrap_or(0) + by).to_string();
@@ -1697,9 +1756,10 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
             let Some(second) = answers(&tried, &inputs) else { continue };
             let now = said_lines(&second, &[]);
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [route] read on by {loc:?} +{by}: {} of {} lines are new", now.difference(&was).count(), now.len());
+                let (a, b) = (keys_of_an_answer(&second).unwrap_or_default(), kind.clone().unwrap_or_default());
+                eprintln!("   [route] read on by {loc:?} +{by}: {} of {} lines are new; it lists {}; keys only in one answer: {:?}", now.difference(&was).count(), now.len(), longest_list(&second), a.symmetric_difference(&b).take(6).collect::<Vec<_>>());
             }
-            if longest_list(&second) >= 3 && keys_of_an_answer(&second) == kind && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len() {
+            if longest_list(&second) >= 3 && lists_the_same_kind(&first, &second) && now.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&now, &was) && now.difference(&was).count() * 3 >= now.len() {
                 found.push((loc.clone(), value.clone(), by));
                 break;
             }
@@ -2339,6 +2399,25 @@ fn keys_of_an_answer(top: &serde_json::Value) -> Option<std::collections::BTreeS
     }).collect())
 }
 
+/// Whether two answers' keys (`keys_of_an_answer`) are one kind of answer: the same members at the top, and under each
+/// the same keys, where both have any. A member one answer leaves empty (a box that had nothing to show on a later
+/// page) says nothing of the kind: only what both fill is held against the other.
+fn of_one_kind(a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>) -> bool {
+    let grouped = |keys: &std::collections::BTreeSet<String>| -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+        for key in keys {
+            match key.split_once('/') {
+                Some((top, under)) => out.entry(top.to_string()).or_default().insert(under.to_string()),
+                None => out.entry(key.clone()).or_default().insert(String::new()),
+            };
+        }
+        out
+    };
+    let (a, b) = (grouped(a), grouped(b));
+    let bare = |under: &std::collections::BTreeSet<String>| under.len() == 1 && under.contains("");
+    a.len() == b.len() && a.iter().all(|(top, under)| b.get(top).is_some_and(|other| bare(under) || bare(other) || under == other))
+}
+
 /// A key as the kind of thing it names: a made-up id inside it (a run of twelve or more letters and digits holding
 /// both, or of eight or more digits) is this answer's own, so `fetch__14a01385f61fa2315d41bfa117db11a8` and the
 /// next page's `fetch__38276b755a394d6a3747294ddf878ae8` are one key. A word, however long, has no digit in it.
@@ -2370,7 +2449,7 @@ fn kind_of_key(key: &str) -> String {
 fn answers_alike(a: &unbrowse_learn::Exchange, b: &unbrowse_learn::Exchange) -> bool {
     let keys = |e: &unbrowse_learn::Exchange| e.own_json().as_ref().and_then(keys_of_an_answer);
     match (keys(a), keys(b)) {
-        (Some(x), Some(y)) => x == y,
+        (Some(x), Some(y)) => of_one_kind(&x, &y),
         _ => true,
     }
 }
@@ -5769,6 +5848,25 @@ mod tests {
         assert_eq!(keys_of_an_answer(&first), keys_of_an_answer(&next));
         let other = serde_json::json!({ "caching": { "title_fetch__38276b755a394d6a3747294ddf878ae8": { "ttl": 1 } }, "ticker": { "items": [] } });
         assert_ne!(keys_of_an_answer(&first), keys_of_an_answer(&other), "another operation is still another kind");
+        // The walk that exposed it: a fund search whose first page fills a question-and-answer box and whose next
+        // page leaves it empty. The box left empty says nothing: the two are one kind, and the search reads on.
+        let boxed = serde_json::json!({ "results": [1, 2], "questionAnswer": { "answerFound": true, "question": "q" }, "totalCount": 9 });
+        let unboxed = serde_json::json!({ "results": [3, 4], "questionAnswer": {}, "totalCount": 9 });
+        assert!(of_one_kind(&keys_of_an_answer(&boxed).unwrap(), &keys_of_an_answer(&unboxed).unwrap()));
+        assert!(!of_one_kind(&keys_of_an_answer(&first).unwrap(), &keys_of_an_answer(&other).unwrap()));
+        // A next page is told by its list: the same kind of record in the same place, whatever else the answer holds.
+        let page = |from: usize, extra: bool| {
+            let mut v = serde_json::json!({ "results": (from..from + 10).map(|i| serde_json::json!({ "title": format!("t{i}"), "uri": "u", "raw": {} })).collect::<Vec<_>>(), "totalCount": 90 });
+            if extra {
+                v["questionAnswer"] = serde_json::json!({ "answerFound": true });
+            }
+            v
+        };
+        assert!(lists_the_same_kind(&page(0, true), &page(10, false)));
+        assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "suggestions": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })));
+        assert!(!lists_the_same_kind(&page(0, true), &serde_json::json!({ "results": (0..10).map(|i| serde_json::json!({ "term": i })).collect::<Vec<_>>() })), "another kind of record in the same place");
+        let refilled = serde_json::json!({ "results": [3, 4], "questionAnswer": { "error": "x" }, "totalCount": 9 });
+        assert!(!of_one_kind(&keys_of_an_answer(&boxed).unwrap(), &keys_of_an_answer(&refilled).unwrap()), "filled otherwise is another kind");
         assert_eq!(kind_of_key("hits_per_page"), "hits_per_page");
         assert_eq!(kind_of_key("internationalization"), "internationalization", "a long word is a word");
         assert_eq!(kind_of_key("item_1321463987"), "item_*");
@@ -6050,6 +6148,14 @@ mod tests {
         assert!(paged.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.as_deref() == Some("1")));
         let mut offsets = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| items(sent(g, "offset"));
         assert_eq!(read_on_with(route("offset=0"), &mut offsets).paging, Some(unbrowse_learn::paging::Paging::Count { input: "offset".into(), step: 10 }));
+        // The walk that exposed it: a fund search whose answer lists ten results beside eleven filters. The longest
+        // list is the filters, and an offset moved by eleven skips a result on every page. The call says it asked
+        // for ten, and the list of ten is the page.
+        let mut with_filters = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            let from = sent(g, "first");
+            Some(serde_json::json!({ "results": (from..from + 10).map(|n| serde_json::json!({ "title": format!("brass lamp number {n}") })).collect::<Vec<_>>(), "filters": (0..11).map(|n| format!("filter number {n} of the shop")).collect::<Vec<_>>() }))
+        };
+        assert_eq!(read_on_with(route("count=10&first=0"), &mut with_filters).paging, Some(unbrowse_learn::paging::Paging::Count { input: "first".into(), step: 10 }));
         // A tab beside the page: both list other records when moved, so neither is taken.
         let mut tabs = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
             let (tab, page) = (sent(g, "tab"), sent(g, "page"));
