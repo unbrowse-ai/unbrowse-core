@@ -1421,17 +1421,44 @@ async fn walk_tab(
 
     let mut awaiting_body: std::collections::HashMap<String, (serde_json::Value, String)> = std::collections::HashMap::new();
     // A page's workers, and the frames Chrome runs apart from it, make calls of their own on sessions of their own.
-    // The walk attaches to each as it starts, held until its network is being read, so a call one of them makes is
-    // part of the walk like any other (`learn.record`). It reads them; it adds nothing to them.
+    // The walk attaches to each as it starts and reads its network from then on, so a call one of them makes is part
+    // of the walk like any other (`learn.record`). It reads them; it adds nothing to them, and it never holds one
+    // back: a worker or a frame held until the walk lets it go stalls its page whenever the walk is slow to, and a
+    // page that stalls is not the page an owner sees (measured: a flight search walked in 131 s and lost a third of
+    // its calls while held, 13 s and none let run). What one of them asks for in the instant before its network is
+    // being read is not seen.
+    //
+    // Each such session, and what Chrome says it is (`worker`, `iframe`, `service_worker`). A task of its own turns
+    // their networks on as they start: the walk's loop waits on the browser between events, and must not be what a
+    // new worker waits for.
+    let contexts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
+    let attaching = {
+        let (client, contexts, mut started) = (client.clone(), contexts.clone(), client.relay());
+        tokio::spawn(async move {
+            while let Some(next) = started.recv().await {
+                let Ok(msg) = next else { continue };
+                if !msg.text.contains("\"Target.attachedToTarget\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) else { continue };
+                let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()) else { continue };
+                let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
+                if let Ok(mut known) = contexts.lock() {
+                    known.insert(child.to_string(), kind);
+                }
+                let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                read_the_pages_code(&client, child).await;
+            }
+        })
+    };
     let _ = client
         .send_command(
             "Target.setAutoAttach",
-            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
             Some(&session_id),
         )
         .await;
-    // Each such session, and what Chrome says it is (`worker`, `iframe`, `service_worker`).
-    let mut contexts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let context_of = |session: &str| contexts.lock().ok().and_then(|known| known.get(session).cloned());
     // Anti-forgery tokens the page sent in its calls' headers (`csrf-token`, `x-xsrf-token`): session values like
     // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
     // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
@@ -1494,19 +1521,6 @@ async fn walk_tab(
         };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
-                // A worker or a frame of the page started: its network is read from here on, and then it is let run.
-                // It was held so nothing it asks for is missed; it is always let go, whatever it is.
-                if msg.text.contains("\"Target.attachedToTarget\"") {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
-                        if let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()) {
-                            let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
-                            let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
-                            read_the_pages_code(client, child).await;
-                            let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
-                            contexts.insert(child.to_string(), kind);
-                        }
-                    }
-                }
                 if msg.text.contains("\"Network.") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) {
                         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
@@ -1558,7 +1572,7 @@ async fn walk_tab(
                         if method == "Debugger.scriptParsed" {
                             let params = v.get("params").cloned().unwrap_or_default();
                             if params.get("url").and_then(|u| u.as_str()) != Some(WALK_SOURCE) {
-                                let context = contexts.get(&from).cloned();
+                                let context = context_of(&from);
                                 if let Some(line) = script_line(client, &from, &params, context, &mut kept_scripts).await {
                                     log.write(line);
                                 }
@@ -1604,7 +1618,7 @@ async fn walk_tab(
                                 "frameId": v.pointer("/params/frameId").cloned().unwrap_or_default(),
                                 // What made the request when it wasn't the page itself: a worker, or a frame Chrome
                                 // runs apart from the page.
-                                "context": contexts.get(&from).cloned(),
+                                "context": context_of(&from),
                                 // The code that sent it: Chrome's account of the initiator, with the stack (and the
                                 // stacks it was scheduled from) by script id, so the learner can find the function.
                                 "initiator": v.pointer("/params/initiator").map(initiator),
@@ -1624,6 +1638,8 @@ async fn walk_tab(
             Err(_) => continue,
         }
     }
+    // The walk's reading is over: nothing more is attached to for it.
+    attaching.abort();
     if missed > 0 {
         eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
     }
