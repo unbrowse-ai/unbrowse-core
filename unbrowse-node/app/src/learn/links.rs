@@ -127,7 +127,20 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
                 rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept }));
             }
             rows.truncate(80);
-            let call = step.url.split('?').next().unwrap_or_default().to_string();
+            // The call's address is read by the same rule as its values: a piece of it the session holds, or the
+            // page keeps in its storage, is named and never shown, whatever put it there.
+            let call = step
+                .url
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .split('/')
+                .map(|piece| {
+                    let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().into_owned();
+                    if held.iter().any(|h| said.contains(h.as_str())) || stored_as(stored, &said).is_some() { "{session}".to_string() } else { piece.to_string() }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
             serde_json::json!({ "step": n, "call": format!("{} {call}", step.method), "site": if own { "the page's own" } else { "another site" }, "values": rows })
         })
         .collect();
@@ -539,6 +552,19 @@ mod tests {
         assert!(shown.contains("{session} (17 characters, letters and digits)"), "{shown}");
         assert!(shown.contains(r#""value":"50""#), "a value the session does not hold is shown: {shown}");
         assert_eq!(shape_of("0123456789"), "{session} (10 characters, digits)");
+
+        // A piece of the call's own address the page's script wrote there is no template hole: it is the session's
+        // all the same, and so is one the page keeps in its storage.
+        let kept = "st0red-Key-77aQ9zLm";
+        let mut literal = chain();
+        let last = literal.steps.last_mut().unwrap();
+        last.url = format!("https://www.stay.example/query/{token}/{kept}?dest=paris");
+        last.fields.retain(|f| !matches!(f.loc, Loc::Path(_)));
+        let mut stored = unbrowse_learn::sandbox::Storage::default();
+        stored.local.insert("auth".into(), format!("\"{kept}\""));
+        let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
+        assert!(!shown.contains(token) && !shown.contains(kept), "{shown}");
+        assert!(shown.contains("/query/{session}/{session}"), "{shown}");
     }
 
     /// The walk that exposed it: a hotel search tied by one walk to an advert service that answered with a number the
