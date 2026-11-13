@@ -46,8 +46,22 @@ pub fn writes_as(step: &Step, foreign: bool) -> bool {
     let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
     let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
-    let graphql_query = path.contains("graphql") && proves_a_query(step);
+    let graphql_query = (path.contains("graphql") || posts_a_graphql_document(step)) && proves_a_query(step);
     !(asks || graphql_query)
+}
+
+/// Whether a text is a GraphQL document that asks: it opens with `query`, or with a selection (`{`, and is no JSON),
+/// or with the fragments its query uses, the query after them. A document may define its fragments first.
+fn a_query_document(text: &str) -> bool {
+    let t = text.trim_start();
+    let opens = |t: &str| t.starts_with("query") || (t.starts_with('{') && serde_json::from_str::<serde_json::Value>(t).is_err());
+    opens(t) || (t.starts_with("fragment ") && t.lines().any(|l| l.starts_with("query") && l[5..].starts_with([' ', '(', '{'])))
+}
+
+/// Whether the step posts a GraphQL request, by the request's own shape and whatever its address: a JSON body whose
+/// `query` member is a document that asks. A site may serve GraphQL at any path (`/v1`).
+fn posts_a_graphql_document(step: &Step) -> bool {
+    matches!(&step.body, Some(crate::graph::Body::Json { template, .. }) if template.get("query").and_then(|q| q.as_str()).is_some_and(a_query_document))
 }
 
 /// Whether the step's own recorded request proves it is a GraphQL query: the route keeps the operation's text (a
@@ -76,11 +90,7 @@ fn proves_a_query(step: &Step) -> bool {
     if let Some((_, query)) = step.url.split_once('?') {
         texts.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
     }
-    let is_query = |t: &str| {
-        let t = t.trim_start();
-        t.starts_with("query") || (t.starts_with('{') && serde_json::from_str::<serde_json::Value>(t).is_err())
-    };
-    texts.iter().any(|t| is_query(t)) && !texts.iter().any(|t| t.contains("mutation"))
+    texts.iter().any(|t| a_query_document(t)) && !texts.iter().any(|t| t.contains("mutation"))
 }
 
 /// How far one commit got.
@@ -533,6 +543,17 @@ mod tests {
         assert!(writes(&with(serde_json::json!({ "query": null, "variables": { "item": null } }))), "the operation was blanked");
         assert!(writes(&with(serde_json::json!({ "operationName": "AddToCart", "extensions": { "persistedQuery": { "sha256Hash": "abc" } } }))));
         assert!(writes(&with(serde_json::json!({ "query": "mutation Buy { buy { id } }" }))));
+        // A query that defines its fragments first is still a query, and GraphQL is GraphQL at any address.
+        let fragments_first = serde_json::json!({ "operationName": "SEARCH", "variables": { "query": null }, "query": "fragment VIDEO on Video {\n  id\n}\n\nquery SEARCH($query: String!) {\n  search { videos(query: $query) { ...VIDEO } }\n}" });
+        assert!(!writes(&with(fragments_first.clone())));
+        let elsewhere = |body: serde_json::Value| {
+            let mut s = step(0, "POST", "https://search.video.example/v1", false);
+            s.body = Some(crate::graph::Body::Json { template: body, types: Default::default() });
+            s
+        };
+        assert!(!writes(&elsewhere(fragments_first)));
+        assert!(writes(&elsewhere(serde_json::json!({ "query": "fragment A on B { id }\nmutation Buy { buy { ...A } }" }))));
+        assert!(writes(&elsewhere(serde_json::json!({ "query": "lamp" }))), "a search box's word is no document");
         assert!(writes(&step(0, "POST", "https://shop.example/graphql", false)), "no body proves nothing");
         assert!(!writes(&with(serde_json::json!({ "query": "{ items { id } }" }))), "the query shorthand");
         assert!(writes(&step(0, "POST", "https://shop.example/api/orders", false)));

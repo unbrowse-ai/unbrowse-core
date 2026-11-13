@@ -1115,6 +1115,11 @@ fn the_call_alone(graph: &unbrowse_learn::Graph) -> Option<unbrowse_learn::Graph
     if target.fields.iter().any(|f| filled(f) && !matches!(f.loc, Loc::Header(_) | Loc::Cookie(_))) {
         return None;
     }
+    // The header HTTP gives a call to say who it is allowed as is not one of these: a call sent without the
+    // authorization an earlier step earned is a call the site refuses, and the trial would spend an ask to hear it.
+    if target.fields.iter().any(|f| filled(f) && authorizes(&f.loc)) {
+        return None;
+    }
     target.fields.retain(|f| !(filled(f) && matches!(f.loc, Loc::Header(_))));
     for f in target.fields.iter_mut() {
         if let (Loc::Cookie(name), true) = (f.loc.clone(), filled(f)) {
@@ -1124,6 +1129,11 @@ fn the_call_alone(graph: &unbrowse_learn::Graph) -> Option<unbrowse_learn::Graph
     let mut alone = graph.clone();
     alone.steps = vec![target];
     Some(alone)
+}
+
+/// Whether a slot is HTTP's own `Authorization` header: what a call carries to say who it is allowed as.
+fn authorizes(loc: &unbrowse_learn::slots::Loc) -> bool {
+    matches!(loc, unbrowse_learn::slots::Loc::Header(name) if name.eq_ignore_ascii_case("authorization"))
 }
 
 /// `graph` cut down to the steps its answer needs: the target, and the reads on its own site whose answers fill its
@@ -1164,6 +1174,8 @@ fn the_least_chain(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbr
             if let Class::Derived { origin } = &f.class {
                 if !kept.contains(&origin.exchange) {
                     match f.loc.clone() {
+                        // The step that earned the call's authorization is not one to leave out.
+                        loc if authorizes(&loc) => return None,
                         Loc::Header(_) => continue,
                         Loc::Cookie(name) => f.class = Class::Minted { name },
                         loc => f.class = Class::Unconfirmed { value: sent(&own, &loc)? },
@@ -1304,7 +1316,12 @@ fn mint_trial_as_walked(
     // A value the walk shows a call handed the page during this very visit (a challenge's answer, in the response
     // that issued it) was made for the visit: it still works a moment later, which is all a trial now could show,
     // and a later call needs its own. It stays the page's to make, never the session's to keep.
-    let issued_this_visit = |value: &str| value.chars().count() >= 16 && walked.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)));
+    // What the page's own code or markup spells out (a script, a stylesheet, a document as served) is the page's to
+    // say on every visit, an app's name or its build: only a call's answer hands over a value made for this one.
+    let written_in_the_page = |e: &unbrowse_learn::Exchange| e.resource_type.as_deref().is_some_and(|t| ["script", "document", "stylesheet"].iter().any(|k| t.eq_ignore_ascii_case(k)));
+    let issued_this_visit = |value: &str| {
+        value.chars().count() >= 16 && walked.exchanges.iter().any(|e| !written_in_the_page(e) && e.response_body.as_deref().is_some_and(|b| b.contains(value)))
+    };
     // The rest are the page's own to say the same on every visit (the app's name, its build): they are tried as the
     // walk sent them, with the visit's value left out. A site that answers needed the first and not the second.
     let issued = headers.iter().filter(|(_, _, value)| issued_this_visit(value)).count();
@@ -2661,7 +2678,24 @@ fn never_says_a_word(e: &Exchange, asked: &[String]) -> bool {
         .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
         .collect();
     let body = e.response_body.as_deref().unwrap_or_default().to_lowercase();
-    !words.is_empty() && !body.is_empty() && !words.iter().any(|w| body.contains(w.as_str()))
+    if words.is_empty() || body.is_empty() {
+        return false;
+    }
+    if words.iter().any(|w| body.contains(w.as_str())) {
+        return false;
+    }
+    // A site that matches a word by its stem lists "Surf" for "surfing": the word with its ending off, at the start
+    // of a word the answer says, is the word said. The stem is most of the word and never under four letters, so
+    // "phone" in an answer says nothing of "iphone", which it ends and does not begin.
+    let stems: Vec<String> = words
+        .iter()
+        .filter_map(|w| {
+            let letters = w.chars().count();
+            let stem = 4.max((letters * 11).div_ceil(20));
+            (letters > stem).then(|| w.chars().take(stem).collect())
+        })
+        .collect();
+    stems.is_empty() || !body.split(|c: char| !c.is_alphanumeric()).any(|said| stems.iter().any(|stem| said.starts_with(stem.as_str())))
 }
 
 /// The words of a call's path: each piece split at its punctuation and its case changes (`/api/v1/getMarket_v2` is
@@ -2845,7 +2879,10 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     // A search's answer is its results: a list, a call that asks for what was searched by itself, or what says it
     // back. One record from a call carrying the word only inside another value (the page's title), saying none of it
     // back, is about the page the search ran on (its ad slot, its settings).
-    if !wants_one(goal) && !asked.is_empty() && h.records < 2 && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && !asked.iter().any(|v| says_back(e, v)) {
+    // How many it lists is read off the answer itself: the reading that holds most of the goal's words may be the
+    // answer taken as one record, with twenty videos listed beneath it.
+    let listed = e.json_body().as_ref().map_or(0, longest_list);
+    if !wants_one(goal) && !asked.is_empty() && h.records.max(listed) < 2 && !e.is_main_document() && asks_for_itself(e, asked) != Some(true) && !asked.iter().any(|v| says_back(e, v)) {
         return Some(format!("its answer is {} records and never says back \"{}\"", h.records, asked.join("\" or \"")));
     }
     // A list a search answers says something of what was searched, somewhere in it: its titles, the place it searched,
@@ -3221,6 +3258,41 @@ fn asks_for_itself(e: &Exchange, values: &[String]) -> Option<bool> {
         }
     }
     found
+}
+
+/// What the site said when it refused the page's own ask: a call on the page's site that sent a word of the page's
+/// address as a value of its own (`variables: {query: "surfing"}` for `/search/surfing/videos`) and was answered
+/// with a failure in the site's own words, or told it asked too often, while no call that sent that word was
+/// answered. The page drew nothing for the word, so whatever else it fetched (a strip of featured items, its own
+/// title) is not the answer, and a route made of it would be a wrong answer kept. None when nothing was refused.
+fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<String> {
+    let page = url::Url::parse(url).ok()?;
+    let mut words: Vec<String> = page
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned())
+        .chain(page.query_pairs().map(|(_, v)| v.into_owned()))
+        .filter(|w| w.chars().count() >= 3 && w.chars().any(char::is_alphabetic))
+        .collect();
+    words.dedup();
+    let ours = |e: &Exchange| !e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site));
+    let said = |e: &Exchange| -> Option<String> {
+        if e.status == 429 {
+            return Some("it was asked too often (429)".into());
+        }
+        e.json_body().as_ref().and_then(unbrowse_learn::answer::said_failure)
+    };
+    for word in &words {
+        let asked: Vec<&Exchange> = trace.exchanges.iter().filter(|e| ours(e) && sends_as_its_own(e, word)).collect();
+        if asked.is_empty() || asked.iter().any(|e| (200..300).contains(&e.status) && said(e).is_none()) {
+            continue;
+        }
+        if let Some(why) = asked.iter().find_map(|e| said(e)) {
+            return Some(format!("the site refused the page's own call for \"{word}\": {why}"));
+        }
+    }
+    None
 }
 
 /// Whether a call answers with one thing that names the page's subject as one of its own values (`"toDisplayName":
@@ -3852,6 +3924,12 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 crate::setups::took(&site);
             }
         }
+    }
+    // The site refused the page's own ask on this walk: nothing else the page fetched is that answer.
+    let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site));
+    if let Some(why) = refused {
+        eprintln!("   [learn] {why}");
+        return Err(Unlearned::Hands(why));
     }
     // The calls the site showed deaf to the caller on this walk, with the inputs they ignore, and the one that stands
     // when none of the rest hears.
@@ -5489,8 +5567,11 @@ mod tests {
         .unwrap();
         let route = Route::from_graph("r".into(), "search videos".into(), "https://video.example/search/surfing".into(), graph).unwrap();
         let mut search = walked("GET", "https://video.example/api?q=surfing", r#"{"data":{"videos":[{"title":"a"}]}}"#, false);
-        search.request_headers = vec![("x-app".into(), "example.web".into()), ("x-visitor".into(), visitor.into())];
+        search.request_headers = vec![("x-app".into(), "example.video.web.app".into()), ("x-visitor".into(), visitor.into())];
         let hello = walked("POST", "https://video.example/hello", &format!(r#"{{"visitor":"{visitor}"}}"#), false);
+        // The app's name is spelled out in the page's script: written in the page, not issued to it.
+        let mut code = walked("GET", "https://video.example/app.js", r#"var app="example.video.web.app";"#, false);
+        code.resource_type = Some("Script".into());
         let header = |g: &unbrowse_learn::Graph, name: &str| g.steps[0].fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Header(name.into()));
         // The site answers a call that names the app, whoever the visitor.
         let mut tried_with_visitor = false;
@@ -5499,7 +5580,7 @@ mod tests {
             header(g, "x-app")
         };
         store::scratch_home("issued-left-out");
-        let out = mint_trial(route, &Trace { exchanges: vec![hello, search], inputs: vec![] }, &mut answers);
+        let out = mint_trial(route, &Trace { exchanges: vec![code, hello, search], inputs: vec![] }, &mut answers);
         assert!(!tried_with_visitor, "the visit's value is never sent as the session's");
         assert!(!out.graph.steps[0].is_page_signed() && !out.browser_assisted, "the step is plain");
         assert!(header(&out.graph, "x-app") && !header(&out.graph, "x-visitor"));
@@ -5520,6 +5601,67 @@ mod tests {
         assert_eq!(kind_of_key("internationalization"), "internationalization", "a long word is a word");
         assert_eq!(kind_of_key("item_1321463987"), "item_*");
         assert_eq!(kind_of_key("page2"), "page2");
+    }
+
+    /// The walk that exposed it: a video site's search for "surfing", answered with twenty videos titled "Surf ..."
+    /// and not one "surfing". The call was passed over for never saying the word back, read as one record because
+    /// the answer taken whole held more of the goal's words than its list did, and the query that names the page was
+    /// kept. A site matches a word by its stem, and an answer that lists twenty things is a list.
+    #[test]
+    fn a_list_that_says_the_words_stem_says_the_word() {
+        let asked = vec!["surfing".to_string()];
+        let edges: Vec<serde_json::Value> = (0..20).map(|i| serde_json::json!({ "node": { "title": format!("Surf God's Revenge {i}"), "url": format!("https://www.video.example/video/x{i}") } })).collect();
+        let mut search = walked("POST", "https://search.video.example/v1", &serde_json::json!({ "data": { "search": { "videos": { "edges": edges } } } }).to_string(), false);
+        search.request_body = Some(r#"{"operationName":"SEARCH","variables":{"query":"surfing","page":1}}"#.into());
+        assert!(!never_says_a_word(&search, &asked));
+        assert_eq!(fails_goal(&search, "search videos", "https://www.video.example/search/surfing/videos", &asked, "", &Trace { exchanges: vec![search.clone()], inputs: vec![] }), None);
+        let other = walked("GET", "https://www.video.example/api/featured", r#"{"items":[{"title":"Players will not face charges"},{"title":"Weather"}]}"#, false);
+        assert!(never_says_a_word(&other, &asked));
+        assert!(never_says_a_word(&other, &["lamp".to_string()]), "a short word has no stem shorter than itself");
+    }
+
+    /// The walk that exposed it: a video site that allows twenty searches and then answers its own page's search
+    /// with "Maximum attempts reached". The page drew no results, a strip of featured videos was kept as the search,
+    /// and every later search was handed that strip. The site's refusal of the page's own ask is the learn's answer.
+    #[test]
+    fn a_page_whose_own_ask_the_site_refused_teaches_nothing() {
+        let page = "https://www.video.example/search/surfing/videos";
+        let ask = |body: &str| {
+            let mut e = walked("POST", "https://search.video.example/v1", body, false);
+            e.request_body = Some(r#"{"variables":{"query":"surfing"}}"#.into());
+            e
+        };
+        let limited = ask(r#"{"data":{"search":{"id":"x","videos":null,"__typename":"Search"}},"errors":[{"message":"Maximum attempts reached. Please try again later."}]}"#);
+        let featured = walked("POST", "https://api.video.example/v1", r#"{"data":{"featuredVideos":{"edges":[{"node":{"title":"a"}}]}}}"#, false);
+        let refused = the_pages_ask_was_refused(&Trace { exchanges: vec![featured.clone(), limited.clone()], inputs: vec![] }, page, "video.example");
+        assert!(refused.is_some_and(|w| w.contains("surfing") && w.contains("Maximum attempts")));
+        // Asked again and answered, the page was answered: one refusal beside it settles nothing.
+        let answered = ask(r#"{"data":{"search":{"videos":{"edges":[{"node":{"title":"Surf"}}]}}}}"#);
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![limited.clone(), answered], inputs: vec![] }, page, "video.example"), None);
+        // Another site's call that failed is not the page's ask.
+        let mut theirs = limited.clone();
+        theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// A call whose authorization an earlier step earned is not tried without that step: the site can only refuse
+    /// it, and a site that counts its asks has one fewer left for the call that matters.
+    #[test]
+    fn a_call_is_not_tried_without_the_authorization_a_step_earned() {
+        let graph = |header: &str| -> unbrowse_learn::Graph {
+            serde_json::from_value(serde_json::json!({
+                "provisional": false,
+                "steps": [
+                    { "exchange": 0, "method": "POST", "status": 200, "url": "https://auth.video.example/token", "needs_browser": false, "fields": [] },
+                    { "exchange": 1, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false,
+                      "fields": [{ "loc": { "in": "header", "key": header }, "class": "derived", "origin": { "exchange": 0, "url": "https://auth.video.example/token", "at": { "from": "json", "pointer": "/access_token" } } }] }
+                ]
+            }))
+            .unwrap()
+        };
+        let none = Trace { exchanges: vec![], inputs: vec![] };
+        assert!(the_call_alone(&graph("Authorization")).is_none() && the_least_chain(&graph("authorization"), &none).is_none());
+        assert!(the_call_alone(&graph("x-installation")).is_some_and(|g| g.steps.len() == 1), "another header an earlier step filled is still left out");
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer
