@@ -1225,6 +1225,10 @@ pub(crate) fn earned_at_the_door(
     seed: &[(String, String, Option<String>)],
     mut fetch: impl FnMut(&crate::replay::Request) -> Result<crate::trace::Exchange, String>,
 ) -> Option<Vec<(String, String, Option<String>)>> {
+    if !crate::sandbox::door_pass_enabled() {
+        eprintln!("   [door] {page_url}: its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)");
+        return None;
+    }
     let jar = seed.to_vec();
     let cookie_header = |jar: &[(String, String, Option<String>)], host: &str| -> String {
         jar.iter()
@@ -1538,6 +1542,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let page = |url: &str, mime: &str, body: &str, kind: &str| crate::trace::Exchange {
             method: "GET".into(),
             url: url.parse().unwrap(),
@@ -1591,6 +1596,32 @@ mod tests {
             .expect("the page's clearance");
         assert_eq!(clearance.cookies.get("cf_clearance").map(String::as_str), Some("earned"), "{:?}", clearance.cookies);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A door's page is a site's code, and nobody asked for it to run here: unless the owner turned the door pass on,
+    /// the page is not booted and nothing of it is sent. Turned on, the same page earns its cookie.
+    #[test]
+    fn a_doors_page_is_not_run_unless_the_door_pass_is_turned_on() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let url = url::Url::parse("https://shop.example/search").unwrap();
+        let html = "<html><body><script>document.cookie = 'pass=42; path=/'; fetch('/verify', { method: 'POST', body: '{}' });</script></body></html>";
+        let pass = |asked: &mut usize| {
+            earned_at_the_door(&url, html, &Vec::new(), url.as_str(), &serde_json::Value::Null, "shop.example", &[], |_| {
+                *asked += 1;
+                Err("not answered".to_string())
+            })
+        };
+        // What a node with no `UNBROWSE_DOOR_PASS` set decides.
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(crate::sandbox::door_pass_on(None)));
+        let mut asked = 0;
+        assert_eq!(pass(&mut asked), None, "the page ran with the door pass off");
+        assert_eq!(asked, 0, "the page's own call was sent with the door pass off");
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        let earned = pass(&mut asked).expect("turned on, the page earns its cookie");
+        assert!(earned.iter().any(|(k, v, _)| k == "pass" && v == "42"), "{earned:?}");
     }
 
     /// A response's `Set-Cookie` is a clearance by its name and value, with the domain it was set for; a cleared

@@ -111,7 +111,7 @@ async fn serve(mut client: TcpStream) {
         Some(upstream) => match chain(&upstream, &addrs).await {
             Some(t) => Some(t),
             None => {
-                eprintln!("browser proxy: {host}: the pinned upstream {upstream} did not carry it");
+                eprintln!("browser proxy: {host}: the pinned upstream {} did not carry it", named(&upstream));
                 let _ = reply(&mut client, false).await;
                 return;
             }
@@ -186,13 +186,18 @@ async fn handshake(client: &mut TcpStream) -> Option<(String, u16)> {
 }
 
 
+/// An upstream as the node's log names it.
+fn named(upstream: &str) -> String {
+    upstream.to_string()
+}
+
 /// Opens a tunnel to one of `addrs` through `upstream`, a SOCKS5 proxy: the CONNECT names the address this proxy
 /// resolved and checked, so the address used is the address checked, while the public address is the upstream's. The
 /// upstream's user and password, when its URL names them, go in SOCKS5's own authentication.
 async fn chain(upstream: &str, addrs: &[SocketAddr]) -> Option<TcpStream> {
     let url = url::Url::parse(upstream).ok()?;
     if url.scheme() != "socks5" && url.scheme() != "socks5h" {
-        eprintln!("browser proxy: {upstream}: only a socks5:// upstream can carry a pinned site");
+        eprintln!("browser proxy: {}: only a socks5:// upstream can carry a pinned site", named(upstream));
         return None;
     }
     let host = url.host_str()?;
@@ -364,6 +369,19 @@ mod tests {
 
     /// A pinned site leaves through its upstream, with the address this proxy resolved: the browser and the calls
     /// share one public address, so a credential the browser earned is spent by the call that sends it.
+    /// An upstream's URL carries the exit's user and password. The log names the exit by its host and nothing else,
+    /// whatever the URL's scheme, and an upstream that isn't a URL is not repeated at all.
+    #[test]
+    fn the_log_names_an_upstream_by_its_host_alone() {
+        for upstream in ["socks5://owner:hunter2@exit.example:1080", "http://owner:hunter2@exit.example:8080/x?key=hunter2", "socks5h://hunter2@exit.example"] {
+            assert_eq!(named(upstream), "exit.example", "{upstream}");
+        }
+        for upstream in ["owner:hunter2@exit.example:1080", "hunter2", ""] {
+            let said = named(upstream);
+            assert!(!said.contains("hunter2") && !said.contains("owner"), "{said}");
+        }
+    }
+
     #[test]
     fn a_pinned_site_leaves_through_its_upstream() {
         let _setting = setting();

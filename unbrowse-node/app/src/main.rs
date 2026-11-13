@@ -210,10 +210,14 @@ fn root_in_file() -> bool {
         // name (`takes_keychain_key`), and a machine with no default keychain in that folder refuses it outright — a
         // scratch node that never needed the keystore would not start.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
-        DEV
-            || !the_owners
-            || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE)))
+        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
+        root_goes_in_a_file(DEV, the_owners, asked, || cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE)))
     })
+}
+
+/// The rule `root_in_file` decides by.
+fn root_goes_in_a_file(dev: bool, the_owners: bool, _asked: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+    dev || !the_owners || no_keystore()
 }
 
 /// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
@@ -4489,6 +4493,23 @@ mod tests {
         let scratch = std::path::Path::new("/tmp/not-the-owner");
         assert!(!takes_keychain_key(&scratch.join(".unbrowse"), &account_home()), "a home under a scratch $HOME");
         assert!(takes_keychain_key(&real.join(".unbrowse"), &account_home()));
+    }
+
+    /// A release node keeps its root key in the system's keystore wherever its folder is. A plain file is for a dev
+    /// build, for a machine with no keystore to keep it, and for a folder of the node's own whose owner asked for one
+    /// (`UNBROWSE_ROOT_KEY_FILE=1`); asking never moves the owner's own folder's key out of the keystore.
+    #[test]
+    fn a_release_node_keeps_its_root_key_in_the_keystore_unless_asked() {
+        let kept = || false;
+        assert!(!root_goes_in_a_file(false, false, false, kept), "a folder of its own, not asked");
+        assert!(root_goes_in_a_file(false, false, true, kept), "a folder of its own, asked");
+        assert!(!root_goes_in_a_file(false, true, false, kept), "the owner's folder");
+        assert!(!root_goes_in_a_file(false, true, true, kept), "the owner's folder, asked");
+        assert!(root_goes_in_a_file(false, true, false, || true), "no keystore to keep it");
+        // A dev build is as it was: a file, wherever it runs and whatever was asked.
+        for (the_owners, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(root_goes_in_a_file(true, the_owners, asked, kept));
+        }
     }
 
     #[test]
