@@ -69,6 +69,7 @@ pub const sent = [_][]const u8{
     "node_info",
     "open_link",
     "owner_nodes",
+    "payment_approver",
     "register_backers",
     "release_route",
     "request_withdraw",

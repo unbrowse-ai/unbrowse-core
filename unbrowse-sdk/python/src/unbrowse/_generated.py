@@ -1691,6 +1691,7 @@ OWNER_WEB: Dict[str, str] = {
     "passkey_remove": "never",
     "passkey_use": "never",
     "passkeys": "never",
+    "payment_approver": "asked",
     "register_backers": "sent",
     "release_route": "sent",
     "request_withdraw": "sent",
