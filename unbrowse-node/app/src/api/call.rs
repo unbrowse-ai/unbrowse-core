@@ -113,6 +113,18 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());
+    // An id the node handed out and then replaced (a second look found the better call) still does what it did:
+    // the route that took its place answers, and the reply names it.
+    let (route, now) = match route {
+        None => match standing_for(&id, &inputs) {
+            Some(r) => {
+                let now = r.id.clone();
+                (Some(r), Some(now))
+            }
+            None => (None, None),
+        },
+        some => (some, None),
+    };
     if route.is_none() && !is_network_entry(&id) {
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
@@ -129,7 +141,23 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
             node.share.demote(entry);
         }
     }
-    called
+    match (called, now) {
+        (Ok(mut answer), Some(now)) => {
+            if let Some(o) = answer.as_object_mut() {
+                o.insert("route_id".into(), json!(now));
+                o.insert("replaced".into(), json!(id));
+            }
+            Ok(answer)
+        }
+        (called, _) => called,
+    }
+}
+
+/// The route that answers a call to retired route `id` with `inputs`: the one that took its place, where it only
+/// reads and takes every value the caller sent. A route that writes is never called under another's id, and a
+/// caller's value the newer route has no place for means the caller is asking for something it doesn't do.
+pub(super) fn standing_for(id: &str, inputs: &HashMap<String, String>) -> Option<store::Route> {
+    store::took_the_place_of(id).filter(|r| !store::route_writes(r) && inputs.keys().all(|k| r.inputs.iter().any(|i| &i.name == k)))
 }
 
 /// Whether a use that came back ran and failed: neither passed, nor possibly committed.

@@ -775,6 +775,44 @@ pub fn retire_route(id: &str) -> Result<bool, String> {
     }
 }
 
+/// Retires `id` as `retire_route` does, and notes that route `by` took its place: the agent that was answered by `id`
+/// holds that id, and its next call is answered by the route that does the goal now (`took_the_place_of`).
+pub fn retire_route_for(id: &str, by: &str) -> Result<bool, String> {
+    let done = retire_route(id)?;
+    if done {
+        succeeded(id, by);
+    }
+    Ok(done)
+}
+
+/// Notes that route `by` does now what `id` did, however `id` left the store: a learn that lands on another call
+/// can drop the first before anything retires it, and the id was handed out all the same.
+pub fn succeeded(id: &str, by: &str) {
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if id != by && plain(id) && plain(by) {
+        let aside = retired_dir();
+        let _ = fs::create_dir_all(&aside);
+        let _ = fs::write(aside.join(format!("{id}.next")), by);
+    }
+}
+
+/// The route that does now what retired route `id` did: the one that took its place, or the one that took that
+/// one's, as far as a route the node still holds. None where `id` was never retired for another or the line ends.
+pub fn took_the_place_of(id: &str) -> Option<Route> {
+    let mut at = id.to_string();
+    for _ in 0..8 {
+        if !at.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return None;
+        }
+        let next = fs::read_to_string(retired_dir().join(format!("{at}.next"))).ok()?.trim().to_string();
+        if let Some(route) = load_route(&next) {
+            return Some(route);
+        }
+        at = next;
+    }
+    None
+}
+
 /// How many retired routes are kept aside for an agent to judge.
 const RETIRED_KEPT: usize = 200;
 

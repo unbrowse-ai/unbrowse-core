@@ -287,7 +287,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         Ok((route, by, r)) => {
             // A route that does the goal for the pages older ones were learned on too takes their place.
             for old in superseded(&routes, &goal, &url, &route) {
-                let _ = store::retire_route(&old.id);
+                let _ = store::retire_route_for(&old.id, &route.id);
             }
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }

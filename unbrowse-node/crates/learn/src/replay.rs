@@ -734,19 +734,42 @@ fn shape_matches(expected: &Value, got: &Value) -> bool {
 }
 
 /// Where a value sits, for this run: a JSON source keyed by what the caller sent (`/items/1321463987/uuid`, the
-/// item's entry in its own page) follows what the caller sends now.
-fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>) -> At {
+/// item's entry in its own page) follows what the caller sends now. A piece that is a place in a list (`/pages/0/id`)
+/// is not a key: it counts the answer's own entries, and reads where it read whatever the caller sends, though a
+/// caller's value was once written the same way (a first page asked for as `offset=0`).
+fn rekeyed(at: &At, graph: &Graph, inputs: &HashMap<String, String>, answer: Option<&str>) -> At {
     let At::Json { pointer } = at else { return at.clone() };
     let escape = |s: &str| s.replace('~', "~0").replace('/', "~1");
+    let unescape = |s: &str| s.replace("~1", "/").replace("~0", "~");
     let mut parts: Vec<String> = pointer.split('/').map(String::from).collect();
-    for f in graph.steps.iter().flat_map(|s| &s.fields) {
-        if let Class::Input { name, default: Some(was), .. } = &f.class {
-            if let Some(now) = inputs.get(name).filter(|now| *now != was) {
-                for p in parts.iter_mut().skip(1).filter(|p| **p == escape(was)) {
-                    *p = escape(now);
-                }
+    let moved: Vec<(String, String)> = graph
+        .steps
+        .iter()
+        .flat_map(|s| &s.fields)
+        .filter_map(|f| match &f.class {
+            Class::Input { name, default: Some(was), .. } => {
+                inputs.get(name).filter(|now| *now != was).map(|now| (escape(was), escape(now)))
+            }
+            _ => None,
+        })
+        .collect();
+    if moved.is_empty() {
+        return at.clone();
+    }
+    let parsed: Option<Value> = answer.and_then(|a| serde_json::from_str(a).ok());
+    let mut here: Option<&Value> = parsed.as_ref();
+    for p in parts.iter_mut().skip(1) {
+        let in_a_list = matches!(here, Some(Value::Array(_)));
+        if !in_a_list {
+            if let Some((_, now)) = moved.iter().find(|(was, _)| was == p) {
+                *p = now.clone();
             }
         }
+        here = here.and_then(|v| match v {
+            Value::Array(a) => p.parse::<usize>().ok().and_then(|i| a.get(i)),
+            Value::Object(o) => o.get(&unescape(p)),
+            _ => None,
+        });
     }
     At::Json { pointer: parts.join("/") }
 }
@@ -868,7 +891,7 @@ fn realize(
                 // if the store has none either, it is simply not sent.
                 let from_source = responses
                     .get(&origin.exchange)
-                    .and_then(|source| extract(source, &rekeyed(&origin.at, graph, inputs)));
+                    .and_then(|source| extract(source, &rekeyed(&origin.at, graph, inputs, source.response_body.as_deref())));
                 let v = match from_source {
                     Some(v) => match &origin.wrap {
                         Some((before, after)) => format!("{before}{v}{after}"),
@@ -1995,8 +2018,28 @@ mod rekey_tests {
         .unwrap();
         let at = At::Json { pointer: "/items/77001/uuid".into() };
         let inputs: HashMap<String, String> = [("id".to_string(), "88002".to_string())].into_iter().collect();
-        assert_eq!(rekeyed(&at, &graph, &inputs), At::Json { pointer: "/items/88002/uuid".into() });
-        assert_eq!(rekeyed(&at, &graph, &HashMap::new()), at, "with the recorded value it reads where it read");
+        assert_eq!(rekeyed(&at, &graph, &inputs, None), At::Json { pointer: "/items/88002/uuid".into() });
+        assert_eq!(rekeyed(&at, &graph, &HashMap::new(), None), at, "with the recorded value it reads where it read");
+    }
+
+    /// The walk that exposed it: a shop's search whose second call takes the page's id from the first entry of a
+    /// list in the first call's answer (`/pages/0/id`), and whose first page is asked for as `offset=0`. A call for
+    /// the next page read `/pages/24/id` and failed at a value that was there. A place in a list counts the answer's
+    /// entries and is nobody's key; an entry filed under the caller's value in an object still follows the caller.
+    #[test]
+    fn a_place_in_a_list_is_not_the_callers_key() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/s?offset={offset}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "offset"}, "class": "input", "name": "offset", "secret": false, "default": "0"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        let inputs: HashMap<String, String> = [("offset".to_string(), "24".to_string())].into_iter().collect();
+        let listed = At::Json { pointer: "/pages/0/id".into() };
+        assert_eq!(rekeyed(&listed, &graph, &inputs, Some(r#"{"pages":[{"id":"/s/lamp"}]}"#)), listed);
+        let filed = At::Json { pointer: "/by_offset/0/id".into() };
+        let answer = r#"{"by_offset":{"24":{"id":"x"}}}"#;
+        assert_eq!(rekeyed(&filed, &graph, &inputs, Some(answer)), At::Json { pointer: "/by_offset/24/id".into() });
     }
     /// A script's call to an API another host serves for the page says it comes from the page: its Origin and Referer
     /// are the page's, and the fetch is same-site. The API that exposed it: a video site's search host answered an

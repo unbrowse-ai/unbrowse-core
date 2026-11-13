@@ -1243,6 +1243,33 @@ fn a_verdict_holds_whatever_value_the_route_is_asked() {
     assert!(r.wrong_for("https://other.example/search/chair/videos?tab=all").is_none());
 }
 
+/// A second look behind the first answer can swap in a better call, and the agent still holds the id it was handed.
+/// That id is answered by the route that took its place, where it only reads and takes what the caller sends; a route
+/// that writes, or one with no place for the caller's value, is not called under another's id.
+#[test]
+fn an_id_handed_out_is_answered_by_the_route_that_took_its_place() {
+    let home = store::scratch_home("took-the-place");
+    store::use_home(&home);
+    store::save_route(&route("first", "shop.example", "search shop", &["q", "offset"])).unwrap();
+    store::save_route(&route("second", "shop.example", "search shop", &["q", "offset"])).unwrap();
+    assert!(store::retire_route_for("first", "second").unwrap());
+    assert!(store::load_route("first").is_none());
+    let sent = |names: &[&str]| names.iter().map(|n| (n.to_string(), "x".to_string())).collect::<HashMap<String, String>>();
+    assert_eq!(call::standing_for("first", &sent(&["q"])).map(|r| r.id), Some("second".to_string()));
+    assert!(call::standing_for("first", &sent(&["q", "colour"])).is_none(), "a value the newer route has no place for");
+    assert!(call::standing_for("never", &sent(&["q"])).is_none());
+    // Replaced twice: the line is followed to the route that stands.
+    store::save_route(&route("third", "shop.example", "search shop", &["q", "offset"])).unwrap();
+    assert!(store::retire_route_for("second", "third").unwrap());
+    assert_eq!(call::standing_for("first", &sent(&["q"])).map(|r| r.id), Some("third".to_string()));
+    // A route that writes is never called under another's id.
+    let mut writes = route("posts", "shop.example", "post a review", &["q"]);
+    writes.graph = serde_json::from_value(json!({ "steps": [step_of("POST", "https://shop.example/review", json!([]))], "provisional": false })).unwrap();
+    store::save_route(&writes).unwrap();
+    assert!(store::retire_route_for("third", "posts").unwrap());
+    assert!(call::standing_for("first", &sent(&["q"])).is_none());
+}
+
 /// A second learn can retire the route that answered the first ask before the agent has read that answer. Its verdict
 /// still lands: the route comes back to carry it, so the next learn of the page passes the call over.
 #[test]
