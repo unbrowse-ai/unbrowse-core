@@ -728,6 +728,24 @@ pub fn path_inputs(url: &str, goal: &str, trace: &Trace) -> (Vec<(String, String
                 eprintln!("   [path] {} of the path the page's own form submits to: its address, not the caller's", written.join(", "));
                 note_address(url, &written);
             }
+            // And a piece most of the page's own links carry in the same place is where the site lives
+            // (`controls::link_address_pieces`): a language, a region, a section.
+            let lives: Vec<String> = trace
+                .exchanges
+                .iter()
+                .filter(|e| e.is_main_document() && (200..300).contains(&e.status) && e.url.path() == page.path())
+                .filter_map(|e| e.response_body.as_deref())
+                .flat_map(|html| unbrowse_learn::controls::link_address_pieces(html, &page))
+                .map(|(_, piece)| piece)
+                .collect();
+            // Never the only thing the page was asked: a profile's own name leads most of its links too
+            // (`/someone/` and `/someone/projects`), and there the name is what the caller came for. Something else
+            // asked, in the path or the query, has to remain.
+            let asked_besides = found.iter().any(|(_, value)| !lives.contains(&value.to_lowercase())) || page.query_pairs().any(|(_, v)| a_word(&v));
+            if asked_besides && found.iter().any(|(_, value)| lives.contains(&value.to_lowercase())) {
+                eprintln!("   [path] {} of the path the page's own links all carry: where the site lives, not the caller's", lives.join(", "));
+                note_address(url, &lives);
+            }
         }
     }
     // A piece the site itself has said is its address (`note_address`) is no value, whatever one walk suggests.
