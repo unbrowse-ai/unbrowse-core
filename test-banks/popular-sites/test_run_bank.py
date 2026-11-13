@@ -1049,6 +1049,26 @@ class BrowserlessFindingTests(unittest.TestCase):
         self.assertEqual(reads_on_finding(None, False, None, first, [])["outcome"], "not_run")
         self.assertEqual(reads_on_finding({"page": "2"}, False, None, first, [])["why"], "the_site_stopped_before_it_was_asked")
 
+    def test_one_link_of_the_sites_own_is_followed(self):
+        from run_bank import link_to_follow, follows_a_link_finding
+        answer = {"title": "Search", "links": [
+            {"text": "logo", "url": "https://static.shop.example/logo.png"},
+            {"text": "this search", "url": "https://www.shop.example/search?q=chair"},
+            {"text": "elsewhere", "url": "https://ads.example/click?x=1"},
+            {"text": "Brass lamp", "url": "https://www.shop.example/p/brass-lamp-17"},
+        ]}
+        asked = "https://www.shop.example/search?q=lamp"
+        self.assertEqual(link_to_follow(answer, "shop.example", asked), "https://www.shop.example/p/brass-lamp-17")
+        self.assertIsNone(link_to_follow({"items": [{"name": "lamp", "price": "9"}]}, "shop.example", asked))
+        self.assertEqual(link_to_follow({"results": [{"pageUrl": "https://docs.shop.example/guide/lamps"}]}, "www.shop.example", asked), "https://docs.shop.example/guide/lamps")
+        link = "https://www.shop.example/p/brass-lamp-17"
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, ["Brass lamp", "$40"], "www.shop.example", "shop.example")["outcome"], "pass")
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, ["x"], "www.other.example", "shop.example")["why"], "the_link_left_the_site")
+        self.assertEqual(follows_a_link_finding(link, True, 200, True, [], "www.shop.example", "shop.example")["why"], "the_link_led_to_nothing_readable")
+        self.assertEqual(follows_a_link_finding(link, True, 502, False, [], None, "shop.example", "the site answered 404")["why"], "the_link_did_not_resolve")
+        self.assertEqual(follows_a_link_finding(link, True, 200, False, [], None, "shop.example", "the site answered with a page that asks for a person")["outcome"], "blocked")
+        self.assertEqual(follows_a_link_finding(None, False, None, None, [], None, "shop.example")["outcome"], "not_run")
+
     def test_a_warm_call_the_browser_ran_is_not_browserless(self):
         from run_bank import browserless_finding
         plain = {"step": "replay", "result_ok": True, "browser": False}
