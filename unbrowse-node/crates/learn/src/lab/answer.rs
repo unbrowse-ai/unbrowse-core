@@ -118,48 +118,53 @@ pub fn told(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[
 /// How many lines of what call `i` answered say back what its page was asked.
 pub fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
     let Some(answer) = answer_of(&trace.exchanges[i]) else { return 0 };
-    let lines = said_lines(&answer, &[]);
-    // One character is a word in a script that writes words so (`傘`); one Latin letter is not.
-    let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
-    asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
+    saying(&said_lines(&answer, &[]), asked)
 }
 
-/// Of the lines that say back what call `i`'s page was asked ([`says_back`]), how many the second walk's reply to
-/// the same call does not hold: a list of results says another word's results the second time, where a menu that
-/// lists the word as one of its own entries says that line on both walks. Evidence beside the pick, which
-/// [`answer_of_two`] does not read.
+/// How many of `lines` say one value of `asked`, for the value said most. One character is a word in a script that
+/// writes words so (`傘`); one Latin letter is not.
+fn saying<'l>(lines: impl IntoIterator<Item = &'l String> + Clone, asked: &[String]) -> usize {
+    let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
+    asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.clone().into_iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
+}
+
+/// Of the lines that say back what call `i`'s page was asked ([`says_back`]), how many are the reply's own: the
+/// second walk's reply to the same call does not hold them. A list of results says another word's results the
+/// second time, where a menu or a map that lists the word as one of its own entries says that line on both walks,
+/// whatever the second was asked, and changed between them for another reason if it changed at all. What the pick
+/// reads ([`answer_of_two`]).
 pub fn own_lines_back(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> usize {
     let Some((_, Some((_, now)))) = again(first, i, asked, second, other) else { return 0 };
     let Some(answer) = answer_of(&first.exchanges[i]) else { return 0 };
     let theirs = said_lines(&now, &[]);
-    let lines: Vec<String> = said_lines(&answer, &[]).into_iter().filter(|l| !theirs.contains(l)).collect();
-    let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
-    asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
+    let own: Vec<String> = said_lines(&answer, &[]).into_iter().filter(|l| !theirs.contains(l)).collect();
+    saying(&own, asked)
 }
 
 /// Whether two walks speak against call `i` of the first as an answer: the second walk made it too, and either it
-/// answered the same for both values, or its reply changed and still says nothing of what its own page was asked (a
-/// map beside the results changes with the city and names no hotel). A call the second walk never made is not
-/// spoken against: the experiment says nothing of it.
+/// answered the same for both values, or its reply changed and still says nothing of its own of what its page was
+/// asked (a map beside the results changes with the city and names no hotel; a menu that lists the word names it on
+/// both walks). A call the second walk never made is not spoken against: the experiment says nothing of it.
 pub fn speaks_against(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> bool {
     match told(first, i, asked, second, other) {
         Told::Deaf => true,
-        Told::Hears => says_back(first, i, asked) < 2,
+        Told::Hears => own_lines_back(first, i, asked, second, other) < 2,
         Told::Unseen => false,
     }
 }
 
 /// The answer two walks agree on, of the first walk's `candidates` (each with whether it is the page itself): the one
 /// the second walk also made, whose reply changed with the value, and which says back what its own page was asked
-/// on the most lines. A data call that says it back at least half as often as the best is taken before the page (the
-/// same answer without the page around it), and of those one that reads (a GET) before one that sends a body (a page
-/// often posts what it showed to a call that records it). None when no candidate both hears and says its value back
-/// on two lines or more: then two walks settled nothing.
+/// on the most lines of its own ([`own_lines_back`]): a line the other walk's reply also holds is no evidence that
+/// the reply answered the value. A data call that says it back at least half as often as the best is taken before
+/// the page (the same answer without the page around it), and of those one that reads (a GET) before one that sends
+/// a body (a page often posts what it showed to a call that records it). None when no candidate both hears and says
+/// its value back on two lines of its own or more: then two walks settled nothing.
 pub fn answer_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Option<usize> {
     let heard: Vec<(usize, bool, usize)> = candidates
         .iter()
         .filter(|(i, _)| told(first, *i, asked, second, other) == Told::Hears)
-        .map(|(i, page)| (*i, *page, says_back(first, *i, asked)))
+        .map(|(i, page)| (*i, *page, own_lines_back(first, *i, asked, second, other)))
         .filter(|(_, _, lines)| *lines >= 2)
         .collect();
     let most = heard.iter().map(|(_, _, lines)| *lines).max()?;
@@ -307,6 +312,26 @@ mod tests {
         assert_eq!(told(&first, 1, &of("brass"), &second, &of("glass")), Told::Hears, "the menu changed with the season");
         assert_eq!((says_back(&first, 1, &of("brass")), own_lines_back(&first, 1, &of("brass"), &second, &of("glass"))), (1, 0));
         assert_eq!((says_back(&first, 0, &of("brass")), own_lines_back(&first, 0, &of("brass"), &second, &of("glass"))), (13, 13), "every line that says the word is the first walk's own");
+    }
+
+    /// A site's menu changed between the walks for another reason (the season) and lists the asked word among its
+    /// entries on more lines than the results say it: it hears, by the letter, and says the word back more often.
+    /// None of those lines is its own, and the results are the answer.
+    #[test]
+    fn a_reply_that_changed_for_another_reason_does_not_win_for_the_lines_it_shares() {
+        let menu = |season: &str| {
+            let entries: Vec<String> = (0..30).map(|n| format!(r#""brass and glass fittings, aisle {n}""#)).collect();
+            format!(r#"{{"season":"{season} offers","menu":[{}]}}"#, entries.join(","))
+        };
+        let walked = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/menu?q={word}"), &menu(season)), get(&format!("https://shop.example/api/search?q={word}"), &records(word))]);
+        let (first, second) = (walked("brass", "summer"), walked("glass", "winter"));
+        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Hears, "the menu changed");
+        assert!(says_back(&first, 0, &of("brass")) > says_back(&first, 1, &of("brass")), "and says the word on more lines than the results");
+        assert_eq!(answer(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")])]), Some(1));
+        assert!(speaks_against(&first, 0, &of("brass"), &second, &of("glass")));
+        // The menu alone settles nothing: no reply says the word on lines of its own.
+        let alone = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/menu?q={word}"), &menu(season))]);
+        assert_eq!(answer(&[walk(&alone("brass", "summer"), &[("q", "brass")]), walk(&alone("glass", "winter"), &[("q", "glass")])]), None);
     }
 
     /// What two walks were asked apart is what differs between them under one name; what both were asked is not.
