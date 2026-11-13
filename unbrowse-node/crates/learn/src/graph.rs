@@ -908,7 +908,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
 /// when that state holds what the page shows (`page::answer`). A page whose state is a scrap of config (search
 /// parameters, a phrasebook) answers with the page read, as the learner judged it, and keeps no shape: kept, the scrap's
 /// would make every call answer with the scrap.
-fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> {
+pub(crate) fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> {
     let body = ex.response_body.as_deref()?;
     let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
     if crate::page::is_markup(content_type, body) && serde_json::from_str::<Value>(body).is_err() {
@@ -924,7 +924,7 @@ fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> 
 }
 
 /// Whether a route that targets `ex` answers with the page read rather than a state it embeds (`page::answer_asked`).
-fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
+pub(crate) fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
     let Some(body) = ex.response_body.as_deref() else { return false };
     let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
     let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
