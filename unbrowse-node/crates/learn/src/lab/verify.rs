@@ -228,6 +228,54 @@ fn walks_own(stopped: &Stopped) -> Outcome {
     }
 }
 
+/// What a body's own tests say of it, run again against a recording (`Route::tests`): the four tests over the walk's
+/// own values, and the places the body sends now held to the shapes its test kept for that walk.
+#[derive(Clone, Debug)]
+pub struct AgainstItsTests {
+    pub verdict: Verdict,
+    /// Each place whose value the body now sends otherwise than its test saw: the step, the place, and the two shapes.
+    pub differ: Vec<String>,
+    /// How many places were held to their shape.
+    pub held: usize,
+}
+
+/// A body run against `walk`, the recording of the walk it learned sighting `sighting` from, and held to its own tests:
+/// the site's four tests (`verify` over `Recorded`, the walk's own values, no second), and each place the body builds
+/// for that walk, step by step, held to the shape the test kept of it. Offline: the recording answers.
+pub fn against_its_tests(body: &route::Route, sighting: usize, walk: &crate::lab::sighting::Walk<'_>, jar: &HashMap<String, String>, now: u64) -> AgainstItsTests {
+    let walked: HashMap<String, String> = walk.asked.iter().cloned().collect();
+    // The requests the body builds, kept as the recording is asked them.
+    struct Keeping<'a, 'w> {
+        site: crate::lab::site::Recorded<'a>,
+        built: &'w mut Vec<(String, route::Built)>,
+    }
+    impl Site for Keeping<'_, '_> {
+        fn ask(&mut self, step: &route::Step, built: &route::Built) -> crate::lab::site::Said {
+            self.built.push((step.id.clone(), built.clone()));
+            self.site.ask(step, built)
+        }
+    }
+    let mut built: Vec<(String, route::Built)> = Vec::new();
+    let verdict = verify(body, &walked, None, jar, now, &mut Keeping { site: crate::lab::site::Recorded { walk }, built: &mut built });
+    let (mut differ, mut held) = (Vec::new(), 0usize);
+    for test in &body.tests {
+        let Some(seen) = test.sightings.get(sighting) else { continue };
+        // The first request the body built for this step: the walk's own value.
+        let Some((_, request)) = built.iter().find(|(id, _)| *id == test.step) else { continue };
+        let sent = crate::trace::Exchange { method: request.method.clone(), url: request.url.clone(), request_headers: request.headers.clone(), request_body: request.body.clone(), status: 0, response_headers: Vec::new(), response_body: None, response_mime: String::new(), resource_type: None, main_frame: None };
+        let places: Vec<(route::Place, String)> = crate::slots::slots(&sent).into_iter().map(|s| (crate::body::place_of(&s.loc), s.value)).collect();
+        // What the session or the browser sends moves with them: only what the body makes for the call is held.
+        for seen in seen.seen.iter().filter(|s| !matches!(s.from, route::Source::Session | route::Source::Browser | route::Source::Clock | route::Source::Digest | route::Source::Open)) {
+            match places.iter().find(|(at, _)| *at == seen.at) {
+                Some((_, value)) if route::Shape::of(value) == seen.shape => held += 1,
+                Some((_, value)) => differ.push(format!("step {}, {}: {:?} where the test saw {:?}", test.step, seen.at, route::Shape::of(value), seen.shape)),
+                None => differ.push(format!("step {}, {}: not sent, where the test saw {:?}", test.step, seen.at, seen.shape)),
+            }
+        }
+    }
+    AgainstItsTests { verdict, differ, held }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +287,7 @@ mod tests {
         use route::{Answer, Expr, Hole, Slot, Step, Way};
         let hole = Hole { at: route::Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false } }], over: false, open: false };
         let step = Step { id: "x0".into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes: vec![hole], body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
-        route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false }, steps: vec![step] }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false }, steps: vec![step] }
     }
 
     fn asked(word: &str) -> HashMap<String, String> {
@@ -363,6 +411,33 @@ mod tests {
         assert!(matches!(outcome(&v, Test::NoWriteTwice), Outcome::Held(_)));
         assert!(matches!(outcome(&v, Test::WalksOwnValue), Outcome::CouldNotAsk(w) if w.contains("writes")), "{:?}", outcome(&v, Test::WalksOwnValue));
         assert!(!asked_the_site, "a body that writes is never sent to the site");
+    }
+
+    /// A body learned from two walks carries the tests it was learned against, as shapes and with no value in them,
+    /// and run again against the first walk's recording it holds to them: the walk's own value answers, and every
+    /// place it makes for the call has the shape its test kept.
+    #[test]
+    fn a_body_run_against_its_recording_holds_to_its_own_tests() {
+        use crate::lab::sighting::tests::{call, trace, walk};
+        let walked = |word: &str, token: &str| {
+            trace(vec![
+                call("GET", "https://shop.example/api/session", &[], None, &format!(r#"{{"token":"{token}"}}"#)),
+                call("GET", &format!("https://shop.example/api/search?q={word}&size=20"), &[("x-token", token)], None, &format!(r#"{{"items":[{{"name":"{word} one"}},{{"name":"{word} two"}}]}}"#)),
+            ])
+        };
+        let (first, second) = (walked("lamp", "tok_9f8e7d6c5b4a"), walked("sofa", "tok_1a2b3c4d5e6f"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = crate::lab::compile::route(&crate::lab::synth::Lab::new(&walks), 1, "shop.example").expect("a body");
+        assert_eq!(body.refused(), None);
+        assert_eq!(body.tests.len(), body.steps.len(), "a test of every step");
+        let text = serde_json::to_string(&body.tests).unwrap();
+        assert!(!text.contains("tok_9f8e7d6c5b4a") && !text.contains("lamp"), "no value in a test: {text}");
+        let search = body.tests.iter().find(|t| t.step == "x1").expect("the search's test");
+        assert_eq!(search.sightings.len(), 2, "one sighting a walk");
+        assert!(search.sightings[0].seen.iter().any(|s| s.at == route::Place::Query("q".into()) && s.from == route::Source::Caller && s.shape == route::Shape { len: 4, of: route::Chars::Letters }));
+        let run = against_its_tests(&body, 0, &walks[0], &HashMap::new(), 1);
+        assert!(run.verdict.checks.iter().any(|(t, o)| *t == Test::WalksOwnValue && o.held()), "{:?}", run.verdict.lines());
+        assert!(run.differ.is_empty() && run.held > 0, "{:?} ({} held)", run.differ, run.held);
     }
 
     /// A nonsense value is made up the same every run, improbable, and as long as the walk's value: a verify is the

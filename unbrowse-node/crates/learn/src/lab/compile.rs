@@ -92,8 +92,40 @@ pub fn writes(step: &route::Step) -> bool {
 /// The call the first walk made at `at`, as a step: each place the walks say is made for the call is a hole with
 /// the ways they bear out, and the rest is the step's own text. None when the first walk made no such call.
 pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
+    step_of_holes(lab, at, &lab.holes(at))
+}
+
+/// The test a step was learned against (`route::Test`): for each walk that made the call, each place it sent, where
+/// the value came from and what it looked like. Read from the same places `step` is written from; a value made for the
+/// call is kept where the step has a hole for it, as the body sends it. Never a value.
+fn test_of(at: usize, holes: &[Hole], step: &route::Step) -> route::Test {
+    let from = |kind: Kind| match kind {
+        Kind::Fixed => route::Source::Fixed,
+        Kind::Callers => route::Source::Caller,
+        Kind::Session => route::Source::Session,
+        Kind::Read => route::Source::Read,
+        Kind::Clock => route::Source::Clock,
+        Kind::Digest => route::Source::Digest,
+        Kind::Pick => route::Source::Pick,
+        Kind::Browsers => route::Source::Browser,
+        Kind::Open => route::Source::Open,
+    };
+    let walks = holes.iter().map(|h| h.sent.len()).max().unwrap_or(0);
+    let sightings = (0..walks)
+        .map(|walk| route::Sighting {
+            seen: holes
+                .iter()
+                .filter(|h| matches!(h.kind, Kind::Fixed | Kind::Browsers) || step.holes.iter().any(|b| b.at == place_of(&h.at)))
+                .filter_map(|h| h.sent.get(walk)?.as_deref().map(|value| route::Seen { at: place_of(&h.at), from: from(h.kind), shape: route::Shape::of(value) }))
+                .collect(),
+        })
+        .filter(|s| !s.seen.is_empty())
+        .collect();
+    route::Test { step: step_id(at), sightings }
+}
+
+fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
     let e = lab.walks.first()?.trace.exchanges.get(at)?;
-    let holes = lab.holes(at);
     let fixed = |hole: &Hole| hole.kind == Kind::Fixed && matches!(hole.ways.as_slice(), [Way { expr: Expr::Text { .. }, .. }]);
     let made_pieces: BTreeSet<usize> = holes.iter().filter(|h| !fixed(h)).filter_map(|h| if let Loc::Path(i) = h.at { Some(i) } else { None }).collect();
     let json: Option<Value> = (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten();
@@ -101,7 +133,7 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
     let mut types: BTreeMap<String, String> = BTreeMap::new();
     let mut fields: Vec<(String, Option<String>)> = Vec::new();
     let mut out: Vec<route::Hole> = Vec::new();
-    for hole in &holes {
+    for hole in holes {
         let (ways, open) = ways_of(hole);
         if ways.is_empty() {
             continue;
@@ -170,17 +202,21 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
 /// and theirs, in the order the walk made them.
 pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     let mut steps: BTreeMap<usize, route::Step> = BTreeMap::new();
+    let mut tests: BTreeMap<usize, route::Test> = BTreeMap::new();
     let mut wanted = vec![at];
     while let Some(next) = wanted.pop() {
         if steps.contains_key(&next) {
             continue;
         }
-        let step = step(lab, next)?;
+        let holes = lab.holes(next);
+        let step = step_of_holes(lab, next, &holes)?;
         // A reply is read only from a call made before the one that reads it: anything else is no source.
         wanted.extend(step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.reads()).filter_map(exchange_of).filter(|&source| source < next));
+        tests.insert(next, test_of(next, &holes, &step));
         steps.insert(next, step);
     }
     let steps: Vec<route::Step> = steps.into_values().collect();
+    let tests: Vec<route::Test> = tests.into_values().collect();
     let mut slots: Vec<route::Slot> = Vec::new();
     for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
         if let Expr::Slot { name, or, .. } = expr {
@@ -191,7 +227,103 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     }
     // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
     let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
-    Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+}
+
+/// The plan to learn a route again (`route::Plan`): the page it was learned on, with each place a value it was asked
+/// stood written as that slot's `{name}`, the goal, and which slot each came from. A place holds a slot's value where
+/// it is that value whole and a word (a letter in it, not a flag, two characters or more): the places a second walk of
+/// the page for another word puts the word in (`experiment::for_another_word`), so the plan says the same address. A
+/// secret's value (`secret`, by name) is never written into the page, whatever it is made of: its place stands as
+/// `{name}` too, and nothing else of it is kept. `asked` is every value the page was asked, under the walk's names,
+/// whether or not the body takes it: to learn the route again the page is asked each again, as the trial asks it.
+pub fn plan_of(page: &str, goal: &str, asked: &[(String, String)], secret: &[(String, String)], done: Vec<route::Done>) -> Option<route::Plan> {
+    let mut u = url::Url::parse(page).ok()?;
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !crate::slots::is_flag(v) && v.chars().count() >= 2;
+    let slot_of = |v: &str| asked.iter().find(|(_, value)| value == v && a_word(v)).or_else(|| secret.iter().find(|(_, value)| !value.is_empty() && value == v)).map(|(name, _)| name.clone());
+    let mut places: Vec<route::Asked> = Vec::new();
+    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if pairs.iter().any(|(_, v)| slot_of(v).is_some()) {
+        let moved: Vec<(String, String)> = pairs
+            .into_iter()
+            .map(|(k, v)| match slot_of(&v) {
+                Some(name) => {
+                    places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Query(k.clone()) });
+                    (k, format!("{{{name}}}"))
+                }
+                None => (k, v),
+            })
+            .collect();
+        u.query_pairs_mut().clear().extend_pairs(moved);
+    }
+    let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    if segments.iter().any(|p| slot_of(p).is_some()) {
+        let moved: Vec<String> = segments
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| match slot_of(&p) {
+                Some(name) => {
+                    places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Path(i) });
+                    format!("{{{name}}}")
+                }
+                None => p,
+            })
+            .collect();
+        u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
+    }
+    if let Some(fragment) = u.fragment().filter(|f| f.contains('=')).map(String::from) {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(fragment.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if pairs.iter().any(|(_, v)| slot_of(v).is_some()) {
+            let moved: String = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs.into_iter().map(|(k, v)| match slot_of(&v) {
+                    Some(name) => {
+                        places.push(route::Asked { slot: name.clone(), at: route::AskedAt::Fragment(k.clone()) });
+                        (k, format!("{{{name}}}"))
+                    }
+                    None => (k, v),
+                }))
+                .finish();
+            u.set_fragment(Some(&moved));
+        }
+    }
+    // Written as a person reads it: a slot's place as `{name}`, not its encoding. A secret's place is named in the page
+    // and nowhere else.
+    let page = u.to_string().replace("%7B", "{").replace("%7D", "}");
+    places.retain(|p| asked.iter().any(|(name, _)| *name == p.slot));
+    Some(route::Plan { page, goal: goal.to_string(), asked: places, done })
+}
+
+/// The page a second walk for `word` goes to, from the plan alone: `word` written at every place the plan says a
+/// slot was asked, as the trial writes another word wherever the first walk was asked one. None when the plan was
+/// asked nothing: then there is no other page to walk.
+pub fn page_for_another_word(plan: &route::Plan, word: &str) -> Option<String> {
+    if plan.asked.is_empty() {
+        return None;
+    }
+    plan.address(&plan.asked.iter().map(|a| (a.slot.clone(), word.to_string())).collect())
+}
+
+/// What was done on the page, as a plan keeps it (`route::Done`): each step that acted on the page (not a navigation,
+/// which is the plan's page, nor the engine's own reading of it), by kind and the field it was done to, and the slot
+/// a value typed or chosen there fills, where it is the value of one in `asked`. What was typed is never kept, and a
+/// step typed as a secret keeps no slot. A target that spells a value given (a selector naming the typed text) has
+/// the value written as its slot's `{name}`; one that spells a secret's value is not kept at all.
+pub fn done_of(actions: &[crate::session::Action], asked: &[(String, String)], secret: &[(String, String)]) -> Vec<route::Done> {
+    let spelled = |text: &str, value: &str| value.chars().count() >= 2 && text.contains(value);
+    actions
+        .iter()
+        .filter(|a| !matches!(a.kind.as_str(), "navigate" | "read"))
+        .filter_map(|a| {
+            let target = a.field.clone().or_else(|| a.locator.clone()).or_else(|| a.selector.clone())?;
+            let typed = a.value.as_deref().unwrap_or_default();
+            if secret.iter().any(|(_, v)| spelled(&target, v)) || (a.secret && spelled(&target, typed)) {
+                return None;
+            }
+            let target = asked.iter().fold(target, |t, (name, v)| if spelled(&t, v) { t.replace(v.as_str(), &format!("{{{name}}}")) } else { t });
+            let slot = (!a.secret).then(|| asked.iter().find(|(_, v)| !typed.is_empty() && v == typed).map(|(name, _)| name.clone())).flatten();
+            Some(route::Done { kind: a.kind.clone(), target, slot })
+        })
+        .collect()
 }
 
 /// Why a learn wrote no route.
@@ -292,4 +424,70 @@ pub fn counted(graph: &Graph) -> String {
 /// What a walk was asked, as the engine's readers of a reply take it.
 fn inputs_of(walk: &Walk) -> Vec<crate::trace::Input> {
     walk.asked.iter().map(|(name, value)| crate::trace::Input::new(name, value)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// The plan's page holds each word it was asked as that slot's `{name}`, in the query, the path and the fragment;
+    /// a count stays as walked. A secret's value is never written into the page, whatever it looks like, and the plan
+    /// names no slot for it.
+    #[test]
+    fn a_plan_is_its_page_with_each_asked_word_as_its_slot_and_never_a_secrets_value() {
+        let plan = plan_of("https://a.example/s?q=brass+lamp&adults=2", "search", &pairs(&[("q", "brass lamp"), ("adults", "2")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/s?q={q}&adults=2");
+        assert_eq!(plan.asked, vec![route::Asked { slot: "q".into(), at: route::AskedAt::Query("q".into()) }]);
+        let plan = plan_of("https://a.example/search/iphone%2015/", "search", &pairs(&[("search", "iphone 15")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/search/{search}/");
+        assert_eq!(plan.asked[0].at, route::AskedAt::Path(1));
+        let plan = plan_of("https://a.example/find#q=bonds&tab=all", "search", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/find#q={q}&tab=all");
+        let plan = plan_of("https://a.example/in?user=lewis&code=4471", "sign in", &pairs(&[("user", "lewis")]), &pairs(&[("code", "4471")]), Vec::new()).unwrap();
+        assert!(!plan.page.contains("4471"), "{}", plan.page);
+        assert_eq!(plan.asked.iter().map(|a| a.slot.as_str()).collect::<Vec<_>>(), ["user"]);
+    }
+
+    /// What was done on the page keeps its kind, the field it was done to and the slot its value fills, and never the
+    /// value: a word typed in the search box is the slot `q`, a password typed is a step with no slot, and a target
+    /// that spells the typed word names its slot instead. A navigation is the plan's page, not a step done on it.
+    #[test]
+    fn what_was_done_keeps_its_kind_target_and_slot_and_never_a_typed_value() {
+        let act = |kind: &str, field: Option<&str>, locator: Option<&str>, value: Option<&str>, secret: bool| crate::session::Action {
+            t: 0.0,
+            kind: kind.into(),
+            selector: Some("#e12".into()),
+            field: field.map(String::from),
+            locator: locator.map(String::from),
+            value: value.map(String::from),
+            secret,
+        };
+        let actions = [
+            act("navigate", None, None, Some("https://a.example/"), false),
+            act("type", Some("Search the shop"), None, Some("brass lamp"), false),
+            act("click", None, Some("text=brass lamp"), None, false),
+            act("type", Some("Password"), None, Some("hunter22"), true),
+            act("click", None, Some("button[value=hunter22]"), None, false),
+            act("press", None, None, Some("Enter"), false),
+        ];
+        let done = done_of(&actions, &pairs(&[("q", "brass lamp")]), &pairs(&[("password", "hunter22")]));
+        let seen: Vec<(&str, &str, Option<&str>)> = done.iter().map(|d| (d.kind.as_str(), d.target.as_str(), d.slot.as_deref())).collect();
+        assert_eq!(seen, [("type", "Search the shop", Some("q")), ("click", "text={q}", None), ("type", "Password", None), ("press", "#e12", None)]);
+        let kept = serde_json::to_string(&done).unwrap();
+        assert!(!kept.contains("hunter22") && !kept.contains("brass lamp"), "{kept}");
+    }
+
+    /// From the plan alone, the page for another word: the word at every place a slot was asked, and nothing when the
+    /// plan was asked nothing.
+    #[test]
+    fn the_page_for_another_word_is_written_from_the_plan_alone() {
+        let plan = plan_of("https://a.example/s?q=brass&sort=new", "search", &pairs(&[("q", "brass")]), &[], Vec::new()).unwrap();
+        assert_eq!(page_for_another_word(&plan, "zqx").as_deref(), Some("https://a.example/s?q=zqx&sort=new"));
+        let none = plan_of("https://a.example/s?adults=2", "search", &pairs(&[("adults", "2")]), &[], Vec::new()).unwrap();
+        assert_eq!(page_for_another_word(&none, "zqx"), None);
+    }
 }

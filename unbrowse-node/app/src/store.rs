@@ -1942,6 +1942,25 @@ mod route_record_tests {
         assert!(serde_json::from_value::<Route>(file).unwrap().body.is_none());
     }
 
+    /// A body's plan is kept with it and read back as written. One whose page holds a secret's value where its slot
+    /// was asked does not read, and the route reads as its graph: no value of a session leaves in a body.
+    #[test]
+    fn a_body_whose_plan_holds_a_secrets_value_does_not_read() {
+        use unbrowse_learn::route as body;
+        let mut route = with_a_body_saying(Route::from_graph("r".into(), "sign in".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": false }
+        ]})).unwrap()).unwrap(), "kept");
+        let learned = route.body.as_mut().unwrap();
+        learned.slots.push(body::Slot { name: "code".into(), secret: true, example: None, choices: Vec::new() });
+        learned.plan = Some(body::Plan { page: "https://shop.example/in?code={code}".into(), goal: "sign in".into(), asked: vec![body::Asked { slot: "code".into(), at: body::AskedAt::Query("code".into()) }], done: Vec::new() });
+        let mut file = serde_json::to_value(&route).unwrap();
+        assert_eq!(serde_json::from_value::<Route>(file.clone()).unwrap().body, route.body, "a plan with its slot in place reads");
+        file["body"]["plan"]["page"] = serde_json::json!("https://shop.example/in?code=4471");
+        let read: Route = serde_json::from_value(file).expect("the route still reads");
+        assert!(read.body.is_none(), "a plan holding a secret's value does not read");
+        assert_eq!(serde_json::to_value(&read.graph).unwrap(), serde_json::to_value(&route.graph).unwrap());
+    }
+
     /// Every route a node holds, read as this build reads a route file and written back as it writes one, in memory
     /// (nothing is written to the folder): no body on a route that had none, and none written. Where the bytes differ
     /// it is the store's own writing out of what an older file left unsaid (its version, a stat's default), said by

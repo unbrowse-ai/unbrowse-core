@@ -275,6 +275,29 @@ mod tests {
         assert_eq!(for_another_word("https://a.example/docs#install", &asked(&["install"]), "zqx"), None, "a place on the page is not an ask");
     }
 
+    /// The plan a body keeps writes the page for another word as the trial does: from the stored plan alone (its JSON
+    /// read back), the lab's address is the one `for_another_word` gives for the same page and the same asked values,
+    /// in the query, the path and the fragment, and none where the page was asked no word.
+    #[test]
+    fn the_page_a_stored_plan_writes_for_another_word_is_the_trials() {
+        let cases: [(&str, &[(&str, &str)]); 5] = [
+            ("https://a.example/s?q=brass&adults=2&sort=new", &[("q", "brass"), ("adults", "2")]),
+            ("https://a.example/s?q=red+lamp", &[("q", "red lamp")]),
+            ("https://a.example/search/iphone%2015/", &[("search", "iphone 15")]),
+            ("https://a.example/search#q=bonds&tab=all", &[("q", "bonds"), ("tab", "all")]),
+            ("https://a.example/s?adults=2", &[("adults", "2")]),
+        ];
+        for (url, asked) in cases {
+            let named: Vec<(String, String)> = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let values: Vec<String> = named.iter().map(|(_, v)| v.clone()).collect();
+            let plan = unbrowse_learn::lab::compile::plan_of(url, "search", &named, &[], Vec::new()).unwrap();
+            let stored: unbrowse_learn::route::Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+            for word in ["zqx", "green chair"] {
+                assert_eq!(unbrowse_learn::lab::compile::page_for_another_word(&stored, word), for_another_word(url, &values, word), "{url} for {word:?}, from the plan {}", stored.page);
+            }
+        }
+    }
+
     /// An answer that only says the ask back changes with the value and still has nothing of its own: the value is
     /// struck out before two answers are compared. And a call whose path carries the value is the same call.
     #[test]

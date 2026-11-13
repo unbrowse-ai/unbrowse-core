@@ -186,6 +186,116 @@ pub fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
     saying(&said_lines(&answer, &[]), asked)
 }
 
+/// The words that say nothing of a topic in any language a site answers in: a word shorter than four letters (`a`,
+/// `the`, `of`, `de`, `und`, `les`), which is most of every language's function words, and the handful of English's
+/// commonest that are longer. A list this short is the property's exception, not a list to grow: a topic word is long,
+/// and a function word is almost always short.
+const FUNCTION_WORDS: &[&str] = &["about", "from", "have", "that", "their", "there", "this", "what", "which", "will", "with", "your"];
+
+/// The words of `text` a person would type to search: runs of letters only, four or more of them, in small letters,
+/// that are not a function word.
+fn topic_words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() >= 4).map(str::to_lowercase).filter(|w| !FUNCTION_WORDS.contains(&w.as_str()))
+}
+
+/// Whether a value names a place rather than saying something: an address, an `@`-handle, a host. It has no space,
+/// and holds an `@`, a `/`, or a dot between two letters (`programming.dev`).
+fn names_a_place(value: &str) -> bool {
+    let v = value.trim();
+    !v.contains(char::is_whitespace) && (v.contains(['@', '/']) || v.as_bytes().windows(3).any(|w| w[0].is_ascii_alphabetic() && w[1] == b'.' && w[2].is_ascii_alphabetic()))
+}
+
+/// A record's own text: each string it holds that says something in words, as the words a person would type. A piece
+/// of markup is read as the text it shows (`page::read`). A value that names a place says nothing, and neither does a
+/// single word on its own: that is a code, a setting or a label (`public` for who may see a record, a field's name),
+/// which names where a sentence or a name of several words says.
+fn record_words(record: &Value, base: &url::Url) -> Vec<String> {
+    fn strings<'v>(v: &'v Value, out: &mut Vec<&'v str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let mut leaves = Vec::new();
+    strings(record, &mut leaves);
+    let mut words: Vec<String> = Vec::new();
+    for leaf in leaves.into_iter().filter(|l| !names_a_place(l)) {
+        let text = if crate::page::is_markup("text/html", leaf) { crate::page::read(leaf, base)["text"].as_str().unwrap_or_default().to_string() } else { leaf.to_string() };
+        if text.split_whitespace().count() < 2 {
+            continue;
+        }
+        for word in topic_words(&text) {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
+    words
+}
+
+/// The longest list an answer holds, the first of them where two are as long: its records (`learn.rs` counts an
+/// answer's records the same way).
+fn the_longest_list(v: &Value) -> Option<&Vec<Value>> {
+    let mut best: Option<&Vec<Value>> = None;
+    fn walk<'v>(v: &'v Value, best: &mut Option<&'v Vec<Value>>) {
+        match v {
+            Value::Array(a) => {
+                if best.is_none_or(|b| a.len() > b.len()) {
+                    *best = Some(a);
+                }
+                a.iter().for_each(|x| walk(x, best));
+            }
+            Value::Object(o) => o.values().for_each(|x| walk(x, best)),
+            _ => {}
+        }
+    }
+    walk(v, &mut best);
+    best
+}
+
+/// The words the walk's answer says on several of its own records, beside the one it was asked: what a site says back
+/// for a second word, read from the answer itself. A person types a word, and a site says back a word its records
+/// share; a whole record's title is said back by that record alone.
+///
+/// The answer is the call of the walk that says the asked word back on the most lines ([`says_back`]), a page among
+/// them (read as a page, [`answer_of`]); its records, its longest list. A word counts once per record that says it, in the record's own text ([`record_words`]). Left
+/// out: the asked word and its words, a word under four letters or one of the handful of longer function words
+/// (`FUNCTION_WORDS`), and the site's own chrome (a word every record carries, or one the page's own address or title
+/// carries). A word said by one record only is that record's own. In order of how many records say it, the first said
+/// first where two are said as often, so the order is the same every time.
+pub fn shared_words(trace: &Trace, page: &str, asked: &[String]) -> Vec<String> {
+    let Ok(base) = url::Url::parse(page) else { return Vec::new() };
+    // A page is an answer too, read as a page (`answer_of`): its records are its longest list, the links it shows.
+    let answer = (0..trace.exchanges.len())
+        .map(|i| (i, says_back(trace, i, asked)))
+        .filter(|(_, n)| *n > 0)
+        .max_by_key(|(i, n)| (*n, std::cmp::Reverse(*i)))
+        .and_then(|(i, _)| answer_of(&trace.exchanges[i]));
+    let Some(answer) = answer else { return Vec::new() };
+    let Some(records) = the_longest_list(&answer) else { return Vec::new() };
+    let asked_words: Vec<String> = asked.iter().flat_map(|a| a.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>()).collect();
+    // The page's own chrome: the words of its address, and of its title where the walk holds the page.
+    let title = trace.exchanges.iter().find(|e| e.is_main_document() && (200..300).contains(&e.status)).and_then(|e| e.response_body.as_deref()).map(|b| crate::page::read(b, &base)["title"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    let chrome: Vec<String> = topic_words(page).chain(topic_words(&title)).collect();
+    // How many records say each word, and where it was first said.
+    let mut said: Vec<(String, usize)> = Vec::new();
+    for record in records {
+        for word in record_words(record, &base) {
+            match said.iter_mut().find(|(w, _)| *w == word) {
+                Some(seen) => seen.1 += 1,
+                None => said.push((word, 1)),
+            }
+        }
+    }
+    let every = records.len();
+    let mut shared: Vec<(String, usize)> = said.into_iter().filter(|(w, n)| *n >= 2 && *n < every && !asked_words.contains(w) && !chrome.contains(w)).collect();
+    // Stable: words said by as many records keep the order they were first said in.
+    shared.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    shared.into_iter().map(|(w, _)| w).collect()
+}
+
 /// How many of `lines` say one value of `asked`, for the value said most. One character is a word in a script that
 /// writes words so (`傘`); one Latin letter is not.
 fn saying<'l>(lines: impl IntoIterator<Item = &'l String> + Clone, asked: &[String]) -> usize {
@@ -256,6 +366,26 @@ pub fn settle(walks: &[Walk]) -> Result<usize, Unsettled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search's records share a topic word beside the asked one (`shade` on three lamps, `brass` on two), one word
+    /// every record carries (`shop`, the site's own), and one a record says alone (a whole title of its own). The words
+    /// several records share are offered, the most-shared first; the asked word, a word every record carries, the
+    /// page's own words, a function word, and a record's lone title are not.
+    #[test]
+    fn the_words_an_answers_records_share_are_offered_the_most_shared_first() {
+        let records = serde_json::json!({ "results": [
+            { "name": "lamp with linen shade", "seller": "shop", "url": "https://lamps.example/item/1", "desc": "<p>A <b>brass</b> base</p>" },
+            { "name": "brass lamp shade", "seller": "shop", "url": "https://lamps.example/item/2", "handle": "lamps@lamps.example" },
+            { "name": "lamp shade drum", "seller": "shop", "url": "https://lamps.example/item/3" },
+            { "name": "Edison bulb lamp 1994 limited release", "seller": "shop", "url": "https://lamps.example/item/4" },
+        ]});
+        let page = "https://lamps.example/search?q=lamp";
+        let answer = Exchange { response_body: Some(records.to_string()), response_mime: "application/json".into(), resource_type: Some("XHR".into()), main_frame: None, url: "https://lamps.example/api/search?q=lamp".parse().unwrap(), ..crate::lab::sighting::tests::call("GET", "https://lamps.example/api/search?q=lamp", &[], None, "{}") };
+        let doc = Exchange { response_body: Some("<html><head><title>Lamps | Search</title></head><body>a shop</body></html>".into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), main_frame: Some(true), url: page.parse().unwrap(), ..answer.clone() };
+        let trace = Trace { exchanges: vec![doc, answer], inputs: Vec::new() };
+        let words = shared_words(&trace, page, &["lamp".to_string()]);
+        assert_eq!(words, ["shade", "brass"], "{words:?}");
+    }
     use crate::lab::sighting::tests::{call, trace, walk};
 
     fn records(word: &str) -> String {
