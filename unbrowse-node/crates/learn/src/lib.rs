@@ -3,6 +3,7 @@
 //! secrets.
 
 pub mod answer;
+pub mod blobs;
 pub mod budget;
 pub mod challenge;
 pub mod client;
@@ -24,6 +25,7 @@ pub mod page;
 pub mod paging;
 pub mod provenance;
 pub mod proxy;
+pub mod recording;
 pub mod replay;
 pub mod rung;
 pub mod robots;
