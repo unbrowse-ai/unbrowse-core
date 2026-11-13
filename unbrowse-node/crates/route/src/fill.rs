@@ -37,6 +37,7 @@ impl Built {
                 let cookies = self.cookies();
                 cookies.iter().find(|(k, _)| k == name).or_else(|| cookies.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))).map(|(_, v)| v.clone())
             }
+            Sent::Header(name) => self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name) && !k.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.clone()),
         }
     }
 

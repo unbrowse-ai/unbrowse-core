@@ -106,6 +106,7 @@ pub fn recipe_expr(recipe: &Recipe) -> Expr {
             Part::Constant { value } => Expr::text(value.as_str()),
             Part::Fresh { template } => Expr::Stamp { form: template.clone() },
             Part::Query { key } => sent(route::Sent::Query(key.clone())),
+            Part::Header { name } => sent(route::Sent::Header(name.clone())),
             Part::CookiePiece { name, separator, index } => Expr::Piece { of: Box::new(sent(route::Sent::Cookie(name.clone()))), split: separator.clone(), index: *index },
         })
         .collect();
@@ -351,6 +352,7 @@ fn recipe_of(algo: route::Algo, of: &Expr) -> Option<Recipe> {
             Expr::Sent { part: route::Sent::Body } => Part::Body,
             Expr::Sent { part: route::Sent::Cookie(name) } => Part::Cookie { name: name.clone() },
             Expr::Sent { part: route::Sent::Query(key) } => Part::Query { key: key.clone() },
+            Expr::Sent { part: route::Sent::Header(name) } => Part::Header { name: name.clone() },
             Expr::Text { is } => Part::Constant { value: is.clone() },
             Expr::Stamp { form } => Part::Fresh { template: form.clone() },
             Expr::Piece { of, split, index } => match of.as_ref() {

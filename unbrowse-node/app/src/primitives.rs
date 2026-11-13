@@ -150,11 +150,14 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         "packed-base64" => simple("Search items", "fetch('/api/packed-base64/search?v=' + enc(btoa(JSON.stringify({ query: q, first: 3 })))).then(json).then(show);"),
         // The caller's value is looked up first, and the answer's id is what the search sends.
         "lookup" => simple("Search places", "fetch('/api/lookup/suggest?q=' + enc(q)).then(json).then(function (s) { return fetch('/api/lookup/search?place=' + enc(s.places[0].id)); }).then(json).then(show);"),
-        // A header the page makes from the clock and the value with a standard hash.
+        // A header the page makes from the clock and the value with a standard hash: SHA-256 over the clock reading
+        // it also sends in x-ts and the query, both carried by the call. No shared secret: every part is in the
+        // request, so two sightings and the digest search recover it (`signing::fit_by_search`). A baked-in key the
+        // request never carries is the signed-own row, made by the site's own function.
         "signed-standard" => simple(
             "Search items",
             "var ts = String(Date.now());\n\
-             crypto.subtle.digest('SHA-256', new TextEncoder().encode(ts + ':' + q + ':fixture-key')).then(function (buf) {\n\
+             crypto.subtle.digest('SHA-256', new TextEncoder().encode(ts + ':' + q)).then(function (buf) {\n\
                var hex = Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');\n\
                return fetch('/api/signed-standard/search?q=' + enc(q), { headers: { 'x-ts': ts, 'x-sig': hex } });\n\
              }).then(json).then(show);",
@@ -276,7 +279,7 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             if !now_ish(&ts) {
                 return refuse("the clock reading is not the present");
             }
-            if sig != hex::encode(Sha256::digest(format!("{ts}:{q}:fixture-key").as_bytes())) {
+            if sig != hex::encode(Sha256::digest(format!("{ts}:{q}").as_bytes())) {
                 return refuse("the signature is not of this request");
             }
             Json(results(&id, &q)).into_response()
@@ -413,10 +416,25 @@ const CALLED: &str = "teapot";
 /// Has the node learn `row` from one walk of its page asked for `first`, then call the route it kept for `second`.
 /// The home is the test's own scratch home, with the browser kept headless.
 pub fn learn_then_call(base: &str, row: &Row, first: &str, second: &str) -> Result<Ran, String> {
+    learn_then_call_with(base, row, first, second, None).map(|(ran, _)| ran)
+}
+
+/// The browser a row walks in: the Chrome for Testing the engine downloaded, named for this thread, and never the
+/// browser its owner uses (`browsers::for_this_test`).
+fn a_rows_browser() {
+    crate::browsers::for_this_test(unbrowse_learn::mint::downloaded_chromium().map(|p| p.display().to_string()));
+}
+
+/// `learn_then_call`, and where `node` is given, as an ask of the node learns: with the node, and then held to its
+/// second look (`learn::verify_learned`) before the call: the page walked for a second word the trial picks, the
+/// pick made again from both walks (by example, where the switch is on), and the route that stands put to the site's
+/// four tests. The call is made of the route that stands, which is handed back with what the call did.
+pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, node: Option<&crate::Node>) -> Result<(Ran, store::Route), String> {
     let home = store::home();
     let mut settings = store::load_settings();
     settings.headless_only = true;
     store::save_settings(&settings)?;
+    a_rows_browser();
     let walks = learn::Walks::default();
     let url = format!("{base}{}?q={}", row.page, first.replace(' ', "+"));
     // With MATRIX_SEE set, what the learner saw of the walk is printed: each call, its score, the pick.
@@ -425,14 +443,23 @@ pub fn learn_then_call(base: &str, row: &Row, first: &str, second: &str) -> Resu
             eprintln!("   [walk] {}", serde_json::to_string(&e).unwrap_or_default());
         }
     };
-    let (route, _) = learn::learn_goal_as(&walks, &url, "search items", "You", &see, None).map_err(|e| format!("not learned: {e}"))?;
+    let (route, _, walk) = learn::learn_goal_walked(&walks, &url, "search items", "You", &see, node).map_err(|e| format!("not learned: {e}"))?;
+    let route = match node {
+        None => route,
+        Some(node) => {
+            learn::verification_begins(&url);
+            learn::verify_learned(&walks, &url, "search items", "You", &walk, &route, Some(node));
+            store::load_route(&route.id).or_else(|| store::took_the_place_of(&route.id)).ok_or("the second look let the route go, and none took its place")?
+        }
+    };
     let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(first)).map(|i| i.name.clone());
     let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
     let before = run::made_log_in(&home).len();
     let called = run::call(&route.id, &HashMap::from([(input, second.to_string())]), "You")?;
     let lines = run::made_log_in(&home);
     let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
-    Ok(Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser })
+    let route = store::load_route(&route.id).unwrap_or(route);
+    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser }, route))
 }
 
 /// Runs one row in a scratch home of its own and says whether it passed, and why not.
@@ -444,6 +471,7 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
         let mut settings = store::load_settings();
         settings.headless_only = true;
         store::save_settings(&settings)?;
+        a_rows_browser();
         return match learn::learn_goal(&walks, &format!("{base}{}?q={WALKED}", row.page), "search items") {
             Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_)) => Ok(()),
             Err(other) => Err(format!("it was refused for another reason: {other}")),
@@ -503,7 +531,7 @@ mod tests {
         assert!(posted.text().unwrap().contains("kettle one"));
         // And answers one that got it right: the standard signature, made here as the page makes it.
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
-        let sig = hex::encode(Sha256::digest(format!("{ts}:kettle:fixture-key").as_bytes()));
+        let sig = hex::encode(Sha256::digest(format!("{ts}:kettle").as_bytes()));
         let signed = http.get(format!("{base}/api/signed-standard/search?q=kettle")).header("x-ts", &ts).header("x-sig", sig).send().unwrap();
         assert_eq!(signed.status(), 200);
         assert!(signed.text().unwrap().contains("kettle one"));
@@ -626,6 +654,85 @@ mod tests {
 #[cfg(test)]
 mod one_row {
     use super::*;
+
+    /// Every row through the learner the switch names (`learn::learns_by_example`), each in a scratch home of its
+    /// own: with the switch off as the matrix has always run, one walk and a call; with it on, or `MATRIX_SECOND_LOOK`
+    /// set, as an ask of the node learns, with the node and its second look, which is where a learn by example gets
+    /// its second walk. Each row's verdict, the rung its call reached and what was kept are written, a line each, to
+    /// `MATRIX_TABLE`; what the engine's readers said of the row goes to the log after a `== row` line.
+    #[test]
+    #[ignore = "walks every row's page in a real browser; writes its table to MATRIX_TABLE"]
+    fn the_matrix_through_the_learner_the_switch_names() {
+        let Some(table) = std::env::var_os("MATRIX_TABLE") else { return };
+        let second_look = learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some();
+        let base = site();
+        let mut lines = Vec::new();
+        for r in matrix().into_iter().filter(|r| std::env::var("MATRIX_ROWS").map_or(true, |only| only.split(',').any(|id| id == r.id))) {
+            eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
+            let line = if r.person {
+                json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
+            } else {
+                store::scratch_home(&format!("matrix-{}", r.id));
+                let node = second_look.then(|| crate::testchain::node("matrix"));
+                match learn_then_call_with(&base, &r, WALKED, CALLED, node.as_deref()) {
+                    Err(why) => json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": format!("fail: {why}") }),
+                    Ok((ran, route)) => {
+                        let verdict = match ran.passes(&r, CALLED) {
+                            Ok(()) => "pass".to_string(),
+                            Err(why) => format!("fail: {why}"),
+                        };
+                        let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect();
+                        let body = route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) }));
+                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
+                    }
+                }
+            };
+            eprintln!("== verdict {}: {}", r.id, line["verdict"]);
+            lines.push(line.to_string());
+        }
+        std::fs::write(&table, lines.join("\n") + "\n").expect("the table is written");
+    }
+
+    /// What the walk's recording holds for a row's signing header (`MATRIX_ROW`, default `signed-own`): each probe
+    /// the page's code left (the header it set, the string it built just before, and the stack of scripts that sent
+    /// the call), and each script the walk fetched, by the SHA-256 of its body. This is the evidence a cut function
+    /// would be read from; it builds nothing. Printed.
+    #[test]
+    #[ignore = "walks a page in a real browser to read its recording"]
+    fn what_the_recording_holds_for_a_signing_header() {
+        store::scratch_home("matrix-recording");
+        let row = row(&std::env::var("MATRIX_ROW").unwrap_or_else(|_| "signed-own".into()));
+        let base = site();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings).unwrap();
+        a_rows_browser();
+        let walks = learn::Walks::default();
+        let url = format!("{base}{}?q={WALKED}", row.page);
+        let id = learn::walk_key(&url);
+        learn::walk_as(&walks, &url, &id, "You", &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        let guard = walks.0.lock().expect("the walks");
+        let walk = guard.get(&id).expect("the walk");
+        eprintln!("== probes of {}", row.id);
+        for p in &walk.probes {
+            if !p.header.is_empty() {
+                eprintln!("  header {}={} (built from {:?}, pre {:?})", p.header, p.value.chars().take(24).collect::<String>(), p.input.chars().take(80).collect::<String>(), p.pre.chars().take(80).collect::<String>());
+            }
+            if !p.stack.is_empty() {
+                eprintln!("  call {} sent by:", p.url.split('?').next().unwrap_or_default());
+                for f in &p.stack {
+                    eprintln!("      {} {}:{} {}", f.function, f.script.split('/').next_back().unwrap_or_default(), f.line, f.column);
+                }
+            }
+        }
+        eprintln!("== scripts the walk fetched");
+        for e in walk.trace.exchanges.iter().filter(|e| e.resource_type.as_deref() == Some("Script") || e.url.path().ends_with(".js")) {
+            let body = e.response_body.as_deref().unwrap_or_default();
+            let sha = hex::encode(Sha256::digest(body.as_bytes()));
+            eprintln!("  {} sha256:{} {} bytes", e.url.path(), &sha[..16], body.len());
+            eprintln!("      {}", body.lines().find(|l| l.contains("mix") || l.contains("fetch")).unwrap_or("").trim().chars().take(140).collect::<String>());
+        }
+    }
 
     /// Runs the row named by `MATRIX_ROW`, saying what the node logged: for working on one row at a time.
     #[test]
