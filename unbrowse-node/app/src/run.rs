@@ -159,6 +159,25 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
+/// One plain ask of the site with `values`, reading only: what a learn-time probe makes (`learn::hears`).
+fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let mut client = RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+    client.call_with_ledger(values).0.ok()
+}
+
+/// Whether an answer that left its list out is the site finding nothing for the caller's value, and not the route's
+/// own answer gone: the route only reads, the caller asked a value other than the one it was learned on, and asked
+/// once more for the value it was learned on the site lists its records (`asks`). A route whose own page has lost its
+/// list answers that ask with the frame too, and the failure stands. One plain ask, made only when a list is missing.
+fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    if route.write || route.socket.is_some() {
+        return false;
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+    let another = walked.iter().any(|(name, was)| values.get(name).is_some_and(|now| now != was));
+    another && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+}
+
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
@@ -330,6 +349,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
     let answer = match answer {
+        // Some sites leave the list out when they find nothing. Where the caller asked another value than the route
+        // was learned on, and the site still lists its records for that one, the frame is its answer to this value.
+        Ok(v) if !route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&v, &route.fields) && found_nothing(&route, &values, &mut asked_plainly) => Ok(v),
         Ok(v) if !route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&v, &route.fields) => {
             let told = "the site answered with the frame of its answer and none of the records this route returns: its list is not there at all".to_string();
             Err((told.clone(), told))
@@ -442,6 +464,41 @@ pub fn log_made(m: &CallMade) {
 }
 
 /// Every line of `made.jsonl` in `dir` that reads, oldest first: what the census counts.
+#[cfg(test)]
+mod found_nothing_tests {
+    use super::*;
+
+    /// The walk that exposed it: a papers search whose answer leaves its list of records out when it finds none. A
+    /// word nobody searches for was answered with the frame alone, the call was told it had failed, and the page was
+    /// walked again to learn what it already knew. Asked for the value it was learned on, the site still lists its
+    /// records: the route stands, and the frame is what the site says when it finds nothing.
+    #[test]
+    fn an_answer_without_its_list_for_another_value_is_a_search_that_found_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search papers".into(), "https://papers.example/find?q=antenna".into(), graph).unwrap();
+        route.write = false;
+        route.fields = vec!["records[].title".to_string()];
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "antenna").then(|| serde_json::json!({"total": 2, "records": [{"title": "An antenna"}, {"title": "Another"}]}));
+        assert!(found_nothing(&route, &said("zqxv"), &mut lists));
+        // Asked for its own value and answered with the frame, the route's own answer is gone: nothing is asked again.
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again for the route's own value") };
+        assert!(!found_nothing(&route, &said("antenna"), &mut never));
+        // The site answers the route's own value with the frame too, or not at all: the route has lost its list.
+        let mut frame = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(serde_json::json!({"total": 0}));
+        assert!(!found_nothing(&route, &said("zqxv"), &mut frame));
+        let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+        assert!(!found_nothing(&route, &said("zqxv"), &mut silent));
+        // A route that writes is never asked again to find out.
+        route.write = true;
+        assert!(!found_nothing(&route, &said("zqxv"), &mut never));
+    }
+}
+
 #[cfg(test)]
 pub fn made_log_in(dir: &std::path::Path) -> Vec<CallMade> {
     let Ok(text) = std::fs::read_to_string(dir.join("made.jsonl")) else { return Vec::new() };
