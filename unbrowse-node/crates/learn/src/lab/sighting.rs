@@ -20,6 +20,53 @@ impl Walk<'_> {
     }
 }
 
+/// What a second walk of a page was asked, under the names the first walk was asked by (`asked`): the first walk's
+/// page is at `first`, the second's at `second`. A name the second address asks by itself (`trace::asked_pairs`)
+/// takes the value it asks there. A value that is a piece of the first address's path (`slots::piece_holds`: as it
+/// is, or written the way a form writes it, or inside marks the site puts around it, `/search/chicken-`) takes the
+/// piece at the same place in the second, read the same way. Anything else was asked the same on both.
+pub fn asked_again(first: &url::Url, asked: &[(String, String)], second: &url::Url) -> Vec<(String, String)> {
+    let theirs = crate::trace::asked_pairs(second);
+    let pieces = |u: &url::Url| -> Vec<String> { u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default() };
+    let (ours, again) = (pieces(first), pieces(second));
+    asked
+        .iter()
+        .map(|(name, value)| {
+            if let Some((_, v)) = theirs.iter().find(|(k, _)| k == name) {
+                return (name.clone(), v.clone());
+            }
+            let found = ours.iter().enumerate().find_map(|(at, piece)| piece_again(piece, value, again.get(at)?));
+            (name.clone(), found.unwrap_or_else(|| value.clone()))
+        })
+        .collect()
+}
+
+/// Where `piece` of the first address holds `value`, the value its counterpart `there` holds in the same way: the
+/// whole piece, the piece read the way a form writes a value (`slots::plus_spaced`), or what stands inside the same
+/// marks the site put around it in the first. None when `piece` does not hold `value`.
+fn piece_again(piece: &str, value: &str, there: &str) -> Option<String> {
+    let read = |held: &str, there: &str| -> Option<String> {
+        if held.eq_ignore_ascii_case(value) {
+            Some(there.to_string())
+        } else if crate::slots::piece_holds(held, value) {
+            Some(crate::slots::plus_spaced(there).unwrap_or_else(|| there.to_string()))
+        } else {
+            None
+        }
+    };
+    if let Some(found) = read(piece, there) {
+        return Some(found);
+    }
+    // The site's marks around the word: what is not a letter or a digit at either end of the piece.
+    let core = piece.trim_matches(|c: char| !c.is_alphanumeric());
+    if core.is_empty() || core == piece {
+        return None;
+    }
+    let (before, after) = piece.split_once(core).map(|(b, a)| (b.to_string(), a.to_string()))?;
+    let inside = there.strip_prefix(before.as_str()).and_then(|t| t.strip_suffix(after.as_str())).unwrap_or_else(|| there.trim_matches(|c: char| !c.is_alphanumeric()));
+    read(core, inside)
+}
+
 /// What differed between the walks a value was seen on. The time always did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Axes {
@@ -161,6 +208,51 @@ pub(crate) mod tests {
         let first = trace(vec![page("lamp", "1")]);
         let second = trace(vec![page("desk", "2"), page("desk", "1"), page("desk", "1")]);
         assert_eq!(sightings(&[walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])], 0), [Some(0), Some(1)]);
+    }
+
+    fn url(u: &str) -> url::Url {
+        u.parse().unwrap()
+    }
+
+    fn named(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A name the second address asks by itself takes the value it asks there, in its query or in a fragment written
+    /// as one, whatever the first walk was asked under it.
+    #[test]
+    fn a_name_the_second_address_asks_takes_its_value_there() {
+        let asked = named(&[("q", "brass"), ("adults", "2")]);
+        assert_eq!(asked_again(&url("https://a.example/s?q=brass&adults=2"), &asked, &url("https://a.example/s?q=glass&adults=3")), named(&[("q", "glass"), ("adults", "3")]));
+        assert_eq!(asked_again(&url("https://a.example/find#q=brass"), &named(&[("q", "brass")]), &url("https://a.example/find#q=desk%20lamp")), named(&[("q", "desk lamp")]));
+    }
+
+    /// A word that is a piece of the first address's path takes the piece at the same place in the second, read the
+    /// same way: as it is, or with a space for each plus where the first was written so.
+    #[test]
+    fn a_word_in_the_path_takes_the_piece_at_the_same_place_in_the_second() {
+        let asked = named(&[("word", "iphone 15")]);
+        assert_eq!(asked_again(&url("https://a.example/search/iphone%2015/"), &asked, &url("https://a.example/search/macbook%20air/")), named(&[("word", "macbook air")]));
+        let asked = named(&[("word", "coffee shops")]);
+        assert_eq!(asked_again(&url("https://maps.example/maps/search/coffee+shops/"), &asked, &url("https://maps.example/maps/search/tea+rooms/")), named(&[("word", "tea rooms")]));
+    }
+
+    /// A word inside marks the site puts around it in its path is read inside the same marks in the second address.
+    #[test]
+    fn a_word_inside_the_sites_marks_in_the_path_is_read_inside_the_same_marks() {
+        let asked = named(&[("word", "chicken")]);
+        assert_eq!(asked_again(&url("https://recipes.example/search/chicken-"), &asked, &url("https://recipes.example/search/pasta-")), named(&[("word", "pasta")]));
+        let asked = named(&[("word", "lamp")]);
+        assert_eq!(asked_again(&url("https://shop.example/c/-lamp-/all"), &asked, &url("https://shop.example/c/-desk%20fan-/all")), named(&[("word", "desk fan")]));
+    }
+
+    /// What the second address does not ask by name and does not hold where the first held it was asked the same.
+    #[test]
+    fn a_value_the_second_address_does_not_ask_was_asked_the_same() {
+        let asked = named(&[("q", "brass"), ("currency", "SGD")]);
+        assert_eq!(asked_again(&url("https://a.example/s?q=brass"), &asked, &url("https://a.example/s?q=glass")), named(&[("q", "glass"), ("currency", "SGD")]));
+        // A path shorter than the first's holds no piece at the word's place.
+        assert_eq!(asked_again(&url("https://a.example/search/brass"), &named(&[("word", "brass")]), &url("https://a.example/search")), named(&[("word", "brass")]));
     }
 
     #[test]
