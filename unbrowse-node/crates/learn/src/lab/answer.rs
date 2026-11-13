@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use crate::lab::sighting::{pairs, Walk};
+use crate::lab::sighting::{made_again, pairs, Walk};
 use crate::trace::{Exchange, Trace};
 
 /// An answer with fewer lines than this says too little to tell two answers apart.
@@ -220,9 +220,25 @@ impl std::fmt::Display for Unsettled {
 }
 
 /// Every call of a walk that may be its answer, each with whether it is the page itself: whatever answered, the
-/// main frame's own documents among them.
-pub fn candidates(trace: &Trace) -> Vec<(usize, bool)> {
-    trace.exchanges.iter().enumerate().filter(|(_, e)| (200..300).contains(&e.status)).map(|(i, e)| (i, e.is_main_document())).collect()
+/// main frame's own documents among them. Of the calls the walk made again (`sighting::made_again`: its next pages,
+/// the page asking twice), only the first that was answered with something (`sighting::answered`) is a candidate:
+/// a call made again to read on is the same answer's next page, and a person came for the first.
+pub fn candidates(walk: &Walk) -> Vec<(usize, bool)> {
+    let asked: Vec<&str> = walk.asked.iter().map(|(_, v)| v.as_str()).collect();
+    let exchanges = &walk.trace.exchanges;
+    let answered: Vec<usize> = (0..exchanges.len()).filter(|&i| (200..300).contains(&exchanges[i].status)).collect();
+    // The first of each call's copies, the first answered where one was.
+    let mut firsts: Vec<usize> = Vec::new();
+    for &i in &answered {
+        let e = &exchanges[i];
+        match firsts.iter().position(|&f| made_again(&exchanges[f], e, &asked)) {
+            Some(at) if !crate::lab::sighting::answered(&exchanges[firsts[at]]) && crate::lab::sighting::answered(e) => firsts[at] = i,
+            Some(_) => {}
+            None => firsts.push(i),
+        }
+    }
+    firsts.sort_unstable();
+    firsts.into_iter().map(|i| (i, exchanges[i].is_main_document())).collect()
 }
 
 /// Which call of the first walk is the answer, with the second as the experiment: [`Two::settle`] over every call of
@@ -234,7 +250,7 @@ pub fn answer(walks: &[Walk]) -> Option<usize> {
 /// [`answer`], saying why when the walks settle nothing.
 pub fn settle(walks: &[Walk]) -> Result<usize, Unsettled> {
     let [first, second, ..] = walks else { return Err(Unsettled::OneWalk) };
-    Two::of(first, second).settle(&candidates(first.trace))
+    Two::of(first, second).settle(&candidates(first))
 }
 
 #[cfg(test)]
@@ -305,7 +321,7 @@ mod tests {
         assert_eq!(answer_of_walks(&walked("brass", true, 12), &walked("glass", true, 12)), Some(1), "the call, over the page around it");
         assert_eq!(answer_of_walks(&walked("brass", false, 12), &walked("glass", false, 12)), Some(0), "the page, when it alone holds the records");
         assert_eq!(answer_of_walks(&walked("brass", false, 0), &walked("glass", false, 0)), None, "nothing hears: nothing is settled");
-        assert_eq!(candidates(&walked("brass", true, 12)), [(0, true), (1, false), (2, false)], "the main frame's document is the page");
+        assert_eq!(candidates(&walk(&walked("brass", true, 12), &[("q", "brass")])), [(0, true), (1, false), (2, false)], "the main frame's document is the page");
 
         // What the second walk speaks against: the strip that answers the same for both, never the search it bears
         // out, and never a call it did not make.
@@ -401,6 +417,42 @@ mod tests {
         let changed = |n: usize| format!(r#"{{"items":["garden chair {n}","desk fan {n}","wall clock {n}","door mat {n}","coat rack {n}"]}}"#);
         let (first, second) = (walked("brass", &changed(1)), walked("glass", &changed(2)));
         assert_eq!(settle(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")])]), Err(Unsettled::NoneSaysItBack { heard: 1, most: 0 }));
+    }
+
+    /// A walk reads on: it asks the search again for the next page, each later page adding the session id the page
+    /// before it handed over, and the later pages say the word on more lines. The answer is the first page: a call
+    /// made again to read on is the same answer's next page, and the route is that one call. A copy answered with
+    /// nothing before it is no first page.
+    #[test]
+    fn the_answer_is_the_first_of_a_calls_repeats() {
+        let page = |word: &str, n: usize, session: Option<&str>| {
+            // What a search finds is other things for another word, not the same titles with the word swapped.
+            let kinds = if word == "brass" { ["band", "polish", "lamp", "knocker"] } else { ["blower", "vase", "shelf", "jar"] };
+            let items: Vec<String> = (0..4 + n * 4).map(|k| format!(r#"{{"title":"{word} {} story {n}-{k}"}}"#, kinds[k % 4])).collect();
+            let next = format!("sess-{word}-{}", n + 1);
+            let address = match session {
+                Some(s) => format!("https://news.example/api/v1/post/search?query={word}&page={n}&feedSessionId={s}"),
+                None => format!("https://news.example/api/v1/post/search?query={word}&page={n}"),
+            };
+            get(&address, &format!(r#"{{"results":[{}],"feedSessionId":"{next}"}}"#, items.join(",")))
+        };
+        let walked = |word: &str| {
+            let s1 = format!("sess-{word}-1");
+            let s2 = format!("sess-{word}-2");
+            trace(vec![page(word, 0, None), page(word, 1, Some(&s1)), page(word, 2, Some(&s2))])
+        };
+        let (first, second) = (walked("brass"), walked("glass"));
+        let walks = [walk(&first, &[("query", "brass")]), walk(&second, &[("query", "glass")])];
+        assert_eq!(candidates(&walks[0]), [(0, false)], "the later pages are the first made again");
+        assert_eq!(answer(&walks), Some(0));
+        let body = crate::lab::compile::learn(&walks, "news.example").unwrap();
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0"], "one step: the first page reads no session id");
+        // The page asked once with nothing to show for it, then answered: the copy that answered is the first.
+        let mut held = walked("brass");
+        let mut empty = held.exchanges[0].clone();
+        empty.response_body = Some(String::new());
+        held.exchanges.insert(0, empty);
+        assert_eq!(candidates(&walk(&held, &[("query", "brass")])), [(1, false)]);
     }
 
     /// What two walks were asked apart is what differs between them under one name; what both were asked is not.
