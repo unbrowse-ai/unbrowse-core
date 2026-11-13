@@ -148,7 +148,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
         let made = found.iter().filter(|f| f.is_some()).count();
         println!(
             "{site}: {ours}{}, {} steps, {reached} of {made} walks' answers reached{}\n    kept: {kept}{}",
-            if body.answer.page { " (the page)" } else { "" },
+            if body.answer.page { " (the page, read)" } else { "" },
             body.steps.len(),
             if said.is_empty() { String::new() } else { format!("\n    {}", said.join("\n    ")) },
             if ours == kept { " (the same)" } else { "" }
@@ -255,4 +255,142 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
         unsettled.len(),
         unkept.len()
     );
+}
+
+/// What the node's own caller (`replay`) makes of each body the learner writes, offline. Each body is said as a graph
+/// (`body::to_graph`) or refused with the place and the reason. An accepted graph, said back as a body, fills as the
+/// body does, step for step, with each walk's values and the replies its recording gave (gate A). And replayed over
+/// a transport that answers from the walk's recording, where an ask the recording does not hold is a transport's
+/// failure naming the places it differs at, it reaches the walks' answers the learner's own caller reaches for that
+/// body (gate B). The filler is held to each replay's requests on the way (`body::shadow`), and a difference there
+/// fails this test. Prints; the gates fail the test only where a request differs.
+#[test]
+fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners() {
+    use crate::body::tests::{differs, Hand};
+    use crate::body::{step_id, to_graph};
+    use crate::lab::call::call;
+    use crate::lab::compile;
+    use crate::lab::site::{Recorded, Said, Site};
+    use crate::replay::{Fetch, ReplayError, Request};
+    use unbrowse_route as route;
+
+    /// A transport that answers from a walk's recording, as the learner's own site does (`Recorded`): an ask it does
+    /// not hold is a failure that names the places it differs at.
+    struct Answering<'a> {
+        walk: &'a Walk<'a>,
+        body: &'a route::Route,
+        jar: &'a std::collections::HashMap<String, String>,
+        heard: Vec<(String, Option<usize>)>,
+    }
+    impl Fetch for Answering<'_> {
+        fn fetch(&mut self, req: &Request) -> Result<crate::trace::Exchange, ReplayError> {
+            let id = step_id(req.exchange);
+            let step = self.body.step(&id).ok_or_else(|| ReplayError::Transport(format!("no step {id} in the body")))?;
+            let built = route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new() };
+            match (Recorded { walk: self.walk }).ask(step, &built) {
+                Said::Reply { at, reply } => {
+                    self.heard.push((id, at));
+                    Ok(reply)
+                }
+                Said::Unheard { differs, .. } => Err(ReplayError::Transport(format!("the recording holds no such ask: it differs at {differs:?}"))),
+                Said::Refused(why) => Err(ReplayError::Transport(why)),
+            }
+        }
+        fn minted(&self, name: &str) -> Option<String> {
+            self.jar.get(name).cloned()
+        }
+    }
+
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
+    let sites = by_site(&corpus);
+    let (mut learned, mut accepted) = (0usize, 0usize);
+    let mut refused: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let (mut walks_compared, mut same_outcome) = (0usize, 0usize);
+    let (mut both_reach, mut neither, mut lab_only, mut replay_only) = (0usize, 0usize, Vec::new(), Vec::new());
+    let mut unfilled: Vec<String> = Vec::new();
+    let mut shadowed: Vec<String> = Vec::new();
+    for (site, cases) in &sites {
+        let [first, second, ..] = cases.as_slice() else { continue };
+        let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
+        let Ok(body) = compile::learn(&walks, site) else { continue };
+        learned += 1;
+        let graph = match to_graph(&body) {
+            Ok(graph) => graph,
+            Err(unsaid) => {
+                println!("{site}: refused: {unsaid}");
+                refused.entry(unsaid.why).or_default().push(site.clone());
+                continue;
+            }
+        };
+        accepted += 1;
+        let at = crate::body::exchange_of(&body.answer.step).expect("a learned answer names a call of the first walk");
+        let found = Lab::new(&walks).sightings(at);
+        let mut said = Vec::new();
+        for (k, walk) in walks.iter().enumerate() {
+            let Some(sighting) = found[k] else { continue };
+            let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
+            let jar: std::collections::HashMap<String, String> = walk.trace.exchanges[sighting].cookies().into_iter().collect();
+            // The learner's own caller.
+            let ours = call(&body, &slots, &jar, 0, &mut Recorded { walk });
+            // Gate A: the body and the body its graph says fill alike, with the replies the recording gave.
+            let heard: Vec<(String, Option<usize>)> = match &ours {
+                Ok(called) => called.heard.clone(),
+                Err(_) => Vec::new(),
+            };
+            let replies: std::collections::HashMap<String, &crate::trace::Exchange> = heard.iter().filter_map(|(id, at)| Some((id.clone(), walk.trace.exchanges.get((*at)?)?))).collect();
+            let upto = if ours.is_ok() { body.steps.len() } else { body.steps.len().min(replies.len() + 1) };
+            let mut world = Hand { slots: slots.clone(), jar: jar.clone(), replies, now: 1_794_398_400_000 };
+            for d in differs(&body, &graph, &mut world, upto) {
+                unfilled.push(format!("{site} walk {}: {d}", k + 1));
+            }
+            // Gate B: the node's own caller, over the recording.
+            let mut transport = Answering { walk, body: &body, jar: &jar, heard: Vec::new() };
+            let theirs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::replay::replay(&graph, &slots, &mut transport).map(|_| ()).map_err(|e| e.to_string())));
+            let theirs = match theirs {
+                Ok(outcome) => outcome,
+                Err(panic) => {
+                    let said = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                    shadowed.push(format!("{site} walk {}: {said}", k + 1));
+                    continue;
+                }
+            };
+            walks_compared += 1;
+            let ours_at = ours.as_ref().ok().and_then(|c| c.heard.last().and_then(|(_, at)| *at));
+            let theirs_at = transport.heard.last().and_then(|(_, at)| *at).filter(|_| theirs.is_ok());
+            let same = ours.is_ok() == theirs.is_ok() && ours_at == theirs_at;
+            same_outcome += usize::from(same);
+            match (ours.is_ok(), theirs.is_ok()) {
+                (true, true) => both_reach += 1,
+                (false, false) => neither += 1,
+                (true, false) => lab_only.push(format!("{site} walk {}", k + 1)),
+                (false, true) => replay_only.push(format!("{site} walk {}", k + 1)),
+            }
+            said.push(format!(
+                "walk {}: the learner's caller {}, replay {}{}",
+                k + 1,
+                if ours.is_ok() { "reaches its answer".to_string() } else { "does not".to_string() },
+                match &theirs {
+                    Ok(()) => "reaches its answer".to_string(),
+                    Err(why) => format!("does not: {}", why.chars().take(300).collect::<String>()),
+                },
+                if same {
+                    String::new()
+                } else {
+                    let size = |at: Option<usize>| at.and_then(|i| walk.trace.exchanges.get(i)).map_or(0, |e| e.response_body.as_deref().map_or(0, str::len));
+                    format!(" (they differ: the recording answered the learner's caller with its call {ours_at:?} of {} bytes, and replay's last ask with {:?}; the walk's own sighting is {sighting}, of {} bytes)", size(ours_at), transport.heard.last().and_then(|(_, at)| *at), size(Some(sighting)))
+                }
+            ));
+        }
+        println!("{site}: {} steps said as a graph\n    {}", graph.steps.len(), said.join("\n    "));
+    }
+    let not: usize = refused.values().map(Vec::len).sum();
+    println!(
+        "\n{learned} bodies learned; {accepted} said as a graph, {not} refused: {}",
+        refused.iter().map(|(why, sites)| format!("\n    {} {why} {sites:?}", sites.len())).collect::<String>()
+    );
+    println!(
+        "of the accepted, {walks_compared} walks replayed: on {same_outcome} replay comes to the same answer as the learner's caller ({both_reach} both reach it, {neither} neither); the learner's caller alone on {lab_only:?}, replay alone on {replay_only:?}"
+    );
+    println!("gate A: {} steps fill otherwise through the graph {unfilled:?}; the filler and replay differ on {} walks {shadowed:?}", unfilled.len(), shadowed.len());
+    assert!(unfilled.is_empty() && shadowed.is_empty(), "the graph fills otherwise than the body: {unfilled:?}; replay and the filler differ: {shadowed:?}");
 }

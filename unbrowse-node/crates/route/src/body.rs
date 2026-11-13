@@ -74,6 +74,11 @@ pub struct Step {
     /// Seconds the step's reply stays good for the same values (`learn.lifetime`). None: asked on every call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u64>,
+    /// The shape of the step's reply when it was learned: its keys and the kinds of their values, with no value.
+    /// The answer's is what a call's answer is held to; another step's says what it answered with. None when the
+    /// reply held no JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Value>,
 }
 
 /// The page a script's call goes out from.
@@ -194,14 +199,12 @@ pub struct Part {
     pub types: BTreeMap<String, String>,
 }
 
-/// Which step's reply is the route's answer, and how it is known to be one.
+/// Which step's reply is the route's answer, and how it is known to be one: the shape it is held to is that
+/// step's ([`Step::shape`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Answer {
     pub step: String,
-    /// The shape of the reply when it was learned: its keys and the kinds of their values, with no value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shape: Option<Value>,
     /// The answer is the page itself, read as a page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page: bool,

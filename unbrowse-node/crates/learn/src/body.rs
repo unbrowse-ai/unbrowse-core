@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use unbrowse_route as route;
 use unbrowse_route::{Expr, Place, Way};
 
-use crate::graph::{Body, Class, Graph, Held, Step, Wrap, Written};
+use crate::graph::{Body, Class, Field, Graph, Held, Step, Wrap, Written};
 use crate::provenance::At;
 use crate::replay::{Fetch, ReplayError, Request};
 use crate::signing::{Algo, Part, Recipe};
@@ -237,6 +237,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         page: step.is_page_signed(),
         writes: crate::ledger::writes(step),
         lifetime: None,
+        shape: step.response_shape.clone(),
     }
 }
 
@@ -266,8 +267,486 @@ pub fn from_graph(graph: &Graph, site: &str) -> route::Route {
         site: site.to_string(),
         slots,
         steps: graph.steps.iter().map(|s| step_of(graph, s)).collect(),
-        answer: route::Answer { step: last.map(|s| step_id(s.exchange)).unwrap_or_default(), shape: last.and_then(|s| s.response_shape.clone()), page: last.is_some_and(|s| s.reads_page) },
+        answer: route::Answer { step: last.map(|s| step_id(s.exchange)).unwrap_or_default(), page: last.is_some_and(|s| s.reads_page) },
     }
+}
+
+/// Why a body cannot be said as a graph: where it says what a graph cannot, and what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsaid {
+    /// The step, where it is one step's.
+    pub step: Option<String>,
+    /// The place in that step, where it is one place's.
+    pub at: Option<Place>,
+    /// What a graph cannot say: the same words for the same kind of thing, so refusals can be counted by it.
+    pub why: &'static str,
+    /// What this body says there.
+    pub detail: String,
+}
+
+impl std::fmt::Display for Unsaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(step) = &self.step {
+            write!(f, "step {step}")?;
+            if let Some(at) = &self.at {
+                write!(f, ", {at}")?;
+            }
+            write!(f, ": ")?;
+        }
+        write!(f, "{}", self.why)?;
+        if !self.detail.is_empty() {
+            write!(f, " ({})", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Unsaid {}
+
+pub(crate) fn loc_of(place: &Place) -> Loc {
+    match place {
+        Place::Path(i) => Loc::Path(*i),
+        Place::Query(k) => Loc::Query(k.clone()),
+        Place::Header(k) => Loc::Header(k.clone()),
+        Place::Cookie(k) => Loc::Cookie(k.clone()),
+        Place::Json(p) => Loc::Json(p.clone()),
+        Place::Form(k) => Loc::Form(k.clone()),
+        Place::Part(n, p) => Loc::Part(n.clone(), p.clone()),
+        Place::Url => Loc::Url,
+    }
+}
+
+fn how_back(how: route::How) -> Written {
+    match how {
+        route::How::Plain => Written::Plain,
+        route::How::Json => Written::Json,
+        route::How::Percent => Written::Percent,
+        route::How::Plus => Written::Plus,
+        route::How::Upper => Written::Upper,
+        route::How::Lower => Written::Lower,
+        route::How::Dashed => Written::Dashed,
+    }
+}
+
+fn wrap_back(wrap: route::Wrap) -> Wrap {
+    match wrap {
+        route::Wrap::Base64 => Wrap::Base64,
+        route::Wrap::Base64NoPad => Wrap::Base64NoPad,
+        route::Wrap::Base64Url => Wrap::Base64Url,
+        route::Wrap::Base64UrlNoPad => Wrap::Base64UrlNoPad,
+    }
+}
+
+/// A digest over parts of the request and the session as the recipe it is ([`recipe_expr`] the other way). None
+/// for an expression no recipe's part means.
+fn recipe_of(algo: route::Algo, of: &Expr) -> Option<Recipe> {
+    let Expr::Join { parts, with } = of else { return None };
+    let part = |e: &Expr| -> Option<Part> {
+        Some(match e {
+            Expr::Sent { part: route::Sent::Path } => Part::Path,
+            Expr::Sent { part: route::Sent::Method } => Part::Method,
+            Expr::Sent { part: route::Sent::Body } => Part::Body,
+            Expr::Sent { part: route::Sent::Cookie(name) } => Part::Cookie { name: name.clone() },
+            Expr::Sent { part: route::Sent::Query(key) } => Part::Query { key: key.clone() },
+            Expr::Text { is } => Part::Constant { value: is.clone() },
+            Expr::Stamp { form } => Part::Fresh { template: form.clone() },
+            Expr::Piece { of, split, index } => match of.as_ref() {
+                Expr::Sent { part: route::Sent::Cookie(name) } => Part::CookiePiece { name: name.clone(), separator: split.clone(), index: *index },
+                _ => return None,
+            },
+            _ => return None,
+        })
+    };
+    let algo = match algo {
+        route::Algo::Md5 => Algo::Md5,
+        route::Algo::Sha1 => Algo::Sha1,
+        route::Algo::Sha256 => Algo::Sha256,
+    };
+    Some(Recipe { algo, separator: with.clone(), parts: parts.iter().map(part).collect::<Option<_>>()? })
+}
+
+/// A world that knows only what a body says by itself: what the walk sent for each slot (`or`), or a mark in its
+/// place when `marked`. It is how a value the walk sent is read back out of a way, and where the caller's word sits
+/// in it.
+struct Walked {
+    marked: bool,
+}
+
+/// The mark that stands for slot `name`'s value: no text a walk sends holds it.
+fn mark(name: &str) -> String {
+    format!("\u{e000}{name}\u{e001}")
+}
+
+impl route::World for Walked {
+    fn slot(&self, name: &str) -> Option<String> {
+        self.marked.then(|| mark(name))
+    }
+    fn cookie(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn read(&self, _: &str, _: &route::At) -> Option<String> {
+        None
+    }
+    fn answered(&self, _: &str) -> bool {
+        false
+    }
+    fn fresh(&mut self, id: &str, _: route::Clock) -> String {
+        id.to_string()
+    }
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    fn digits(&mut self, n: usize) -> String {
+        "0".repeat(n)
+    }
+    fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> {
+        Err("no file".into())
+    }
+    fn same_site(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
+}
+
+fn walked_value(expr: &Expr, marked: bool) -> Option<String> {
+    match expr.eval(&mut route::expr::Cx { world: &mut Walked { marked }, host: None, sent: None }) {
+        Ok(route::Outcome::Is(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// The caller's words a way holds inside a longer value of the walk's, as a graph holds them ([`Held`]): a value
+/// the caller's word is written into a certain way, a join of fixed text around one or more of their words, either
+/// encoded again. None for a way of any other shape. The walk's whole value comes back beside them: a graph sends it,
+/// with each word swapped for what the caller gives now.
+fn held_way(loc: &Loc, expr: &Expr) -> Option<Result<(String, Vec<Held>), &'static str>> {
+    // The caller's words, each with how it is written and what the walk sent.
+    fn leaves(e: &Expr, out: &mut Vec<(String, route::How, Option<String>, bool)>) -> bool {
+        match e {
+            Expr::Slot { name, or, optional } => {
+                out.push((name.clone(), route::How::Plain, or.clone(), *optional));
+                true
+            }
+            Expr::Written { of, how } => match of.as_ref() {
+                Expr::Slot { name, or, optional } => {
+                    out.push((name.clone(), *how, or.clone(), *optional));
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    let (inner, inside) = match expr {
+        Expr::Wrapped { of, how } => (of.as_ref(), Some(*how)),
+        e => (e, None),
+    };
+    let mut words = Vec::new();
+    match inner {
+        Expr::Join { parts, .. } => {
+            for p in parts {
+                if !matches!(p, Expr::Text { .. }) && !leaves(p, &mut words) {
+                    return None;
+                }
+            }
+        }
+        // A word written another way is the walk's value with the word swapped: plain, it is a slot (an input).
+        Expr::Written { how, .. } if *how != route::How::Plain || inside.is_some() => {
+            leaves(inner, &mut words);
+        }
+        Expr::Slot { .. } if inside.is_some() => {
+            leaves(inner, &mut words);
+        }
+        _ => return None,
+    }
+    if words.is_empty() {
+        return None;
+    }
+    if words.iter().any(|(_, _, _, optional)| *optional) {
+        return Some(Err("a word the caller may leave out of a longer value is sent with the walk's word by a graph"));
+    }
+    if words.iter().any(|(_, _, or, _)| or.is_none()) {
+        return Some(Err("a longer value with no word of the walk's in it cannot be held by a graph"));
+    }
+    let Some(walked) = walked_value(expr, false) else { return Some(Err("the walk's value cannot be read back out of the way")) };
+    let mut held: Vec<Held> = Vec::new();
+    for (name, how, or, _) in &words {
+        let h = Held { loc: loc.clone(), input: name.clone(), sits: how.write(or.as_deref().unwrap_or_default()), written: how_back(*how), inside: inside.map(wrap_back) };
+        if !held.contains(&h) {
+            held.push(h);
+        }
+    }
+    // Where a graph puts each word is where the word as the walk wrote it stands in the walk's value. Each word is
+    // put in as a mark, in the graph's order, and the value that comes out must be the one the way makes with the
+    // marks: else the walk's word stands somewhere else too, and the caller's would go there as well.
+    let text = match inside {
+        Some(wrap) => match wrap.open(&walked) {
+            Some(text) => text,
+            None => return Some(Err("the walk's value is not the text the way encodes")),
+        },
+        None => walked.clone(),
+    };
+    let swapped = held.iter().fold(text, |v, h| crate::graph::swapped(&v, &h.sits, &h.written.write(&mark(&h.input))));
+    if walked_value(inner, true).as_deref() != Some(swapped.as_str()) {
+        return Some(Err("the caller's word, as the walk wrote it, stands elsewhere in the value too, and a graph would put the new word there as well"));
+    }
+    Some(Ok((walked, held)))
+}
+
+/// The class of a graph's field that fills a hole as `expr` does, and the caller's words it holds. Err: what a graph
+/// cannot say.
+fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Class, Vec<Held>), (&'static str, String)> {
+    let loc = loc_of(&hole.at);
+    let secret = |name: &str| body.slots.iter().any(|s| s.name == name && s.secret);
+    let origin = |step: &str, at: &route::At, wrap: Option<(String, String)>| -> Result<Class, (&'static str, String)> {
+        let exchange = exchange_of(step).ok_or(("a read of a step that is no call of the walk", step.to_string()))?;
+        let url = body.step(step).map(|s| s.url.clone()).unwrap_or_default();
+        Ok(Class::Derived { origin: crate::provenance::Origin { exchange, url, at: at_back(at), wrap } })
+    };
+    if let Some(held) = held_way(&loc, expr) {
+        let (walked, held) = held.map_err(|why| (why, String::new()))?;
+        return Ok((Class::Constant { value: walked, origin: None }, held));
+    }
+    let class = match expr {
+        Expr::Text { is } if hole.open => Class::Unconfirmed { value: is.clone() },
+        Expr::Text { is } => Class::Constant { value: is.clone(), origin: None },
+        Expr::Slot { name, or, optional } => Class::Input { name: name.clone(), secret: secret(name), default: or.clone(), optional: *optional },
+        Expr::Written { of, how: route::How::Plain } if matches!(of.as_ref(), Expr::Slot { .. }) => return class_of(body, hole, of),
+        Expr::Given { name } => Class::Input { name: name.clone(), secret: secret(name), default: None, optional: false },
+        Expr::Cookie { name, .. } => Class::Minted { name: name.clone() },
+        Expr::Read { step, at } => origin(step, at, None)?,
+        Expr::Join { parts, with } if with.is_empty() && matches!(parts.as_slice(), [Expr::Text { .. }, Expr::Read { .. }, Expr::Text { .. }]) => {
+            let [Expr::Text { is: before }, Expr::Read { step, at }, Expr::Text { is: after }] = parts.as_slice() else { unreachable!() };
+            origin(step, at, Some((before.clone(), after.clone())))?
+        }
+        Expr::Slice { of, from, len } => match of.as_ref() {
+            Expr::Given { name } => Class::Piece { input: name.clone(), from: *from, len: *len },
+            _ => return Err(("a piece of anything but the caller's value is no class of a graph's", String::new())),
+        },
+        Expr::Stamp { form } => {
+            // A reading of the clock is a graph's fresh id: the walk's value with the id where the reading stood,
+            // read anew on every call. One clock to a value, and no chance in it.
+            let clocks: Vec<(&str, crate::fresh::Clock)> = [("{ms}", crate::fresh::Clock::Millis), ("{s}", crate::fresh::Clock::Seconds)].into_iter().filter(|(token, _)| form.contains(token)).collect();
+            let rest = clocks.iter().fold(form.clone(), |f, (token, _)| f.replace(token, ""));
+            match clocks.as_slice() {
+                [(token, clock)] if !rest.contains(['{', '}']) => Class::Fresh { value: form.clone(), id: token.to_string(), clock: *clock },
+                _ => return Err(("a graph's fresh id is one reading of one clock", form.clone())),
+            }
+        }
+        Expr::Fresh { id, clock } => Class::Fresh {
+            value: id.clone(),
+            id: id.clone(),
+            clock: match clock {
+                route::Clock::Millis => crate::fresh::Clock::Millis,
+                route::Clock::Seconds => crate::fresh::Clock::Seconds,
+            },
+        },
+        Expr::Hash { algo, of } => Class::Recipe { recipe: recipe_of(*algo, of).ok_or(("a digest over what no recipe's part means", format!("{of:?}")))? },
+        Expr::Program { source, evidence } => match evidence.clone().and_then(|e| serde_json::from_value(e).ok()) {
+            Some(evidence) => Class::Generated { program: source.clone(), evidence },
+            None => return Err(("a program with no evidence of how it was made", String::new())),
+        },
+        Expr::File { slot, fact } => Class::File {
+            name: slot.clone(),
+            of: match fact {
+                route::FileFact::Size => crate::upload::FileFact::Size,
+                route::FileFact::Name => crate::upload::FileFact::Name,
+            },
+        },
+        Expr::Swap { .. } => {
+            // A graph's own held word, said as a body (`held_in`), said back.
+            let mut held = Vec::new();
+            let mut at = expr;
+            while let Expr::Swap { within, was, now, inside } = at {
+                let Expr::Written { of, how } = now.as_ref() else { return Err(("a swap of anything but the caller's value written some way", String::new())) };
+                let Expr::Given { name } = of.as_ref() else { return Err(("a swap of anything but the caller's value written some way", String::new())) };
+                held.insert(0, Held { loc: loc.clone(), input: name.clone(), sits: was.clone(), written: how_back(*how), inside: inside.map(wrap_back) });
+                at = within;
+            }
+            let (class, inner) = class_of(body, hole, at)?;
+            if !inner.is_empty() || !matches!(class, Class::Constant { .. } | Class::Unconfirmed { .. } | Class::Derived { .. } | Class::Input { .. }) {
+                return Err(("a swap into a value no graph holds a word in", String::new()));
+            }
+            return Ok((class, held));
+        }
+        other => return Err(("no class of a graph's field fills a place this way", format!("{other:?}").split([' ', '{']).next().unwrap_or_default().to_string())),
+    };
+    Ok((class, Vec::new()))
+}
+
+/// A body's step as a graph's step, and whether each of its holes fills as the graph's own field does by its very
+/// ways (`step_of`), or only by what they come to (a word held in a longer value; a reading of the clock).
+fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool>), Unsaid> {
+    let here = |at: Option<&Place>, why: &'static str, detail: String| Unsaid { step: Some(step.id.clone()), at: at.cloned(), why, detail };
+    let exchange = exchange_of(&step.id).ok_or_else(|| here(None, "a graph's step is a call of the walk, named by its place there", step.id.clone()))?;
+    if step.page {
+        return Err(here(None, "the page's own code makes this step, and a graph made from a body carries no page", String::new()));
+    }
+    if step.lifetime.is_some() {
+        return Err(here(None, "a graph keeps no reply for a time", String::new()));
+    }
+    let mut fields: Vec<Field> = Vec::new();
+    let mut held: Vec<Held> = Vec::new();
+    let mut by_its_ways: Vec<bool> = Vec::new();
+    for hole in &step.holes {
+        let (class, h) = match hole.ways.as_slice() {
+            [] => return Err(here(Some(&hole.at), "a hole with no way to fill it", String::new())),
+            // A read with the fallback a graph applies by itself is that read: the fallback is checked against the
+            // graph's own below.
+            [first, ..] => class_of(body, hole, &first.expr).map_err(|(why, detail)| here(Some(&hole.at), why, detail))?,
+        };
+        by_its_ways.push(h.is_empty() && !matches!(class, Class::Fresh { .. }));
+        fields.push(Field { loc: loc_of(&hole.at), class });
+        held.extend(h);
+    }
+    let constant = |loc: &Loc| fields.iter().find_map(|f| match &f.class {
+        Class::Constant { value, .. } if f.loc == *loc && held.iter().any(|h| h.loc == *loc) => Some(value.clone()),
+        _ => None,
+    });
+    let form = match &step.body {
+        None => None,
+        Some(route::Form::Json { template, types, .. }) => {
+            // A word held in a longer value is the walk's own text in a graph's template, as `graph::build` writes it.
+            let (mut template, mut types) = (template.clone(), types.clone());
+            for h in &held {
+                if let (Loc::Json(pointer), Some(value)) = (&h.loc, constant(&h.loc)) {
+                    if let Some(leaf) = template.pointer_mut(pointer) {
+                        *leaf = serde_json::Value::String(value);
+                    }
+                    types.remove(pointer);
+                }
+            }
+            Some(Body::Json { template, types })
+        }
+        Some(route::Form::Fields { fields: named }) => Some(Body::Form { fields: named.iter().map(|(name, fixed)| (name.clone(), fixed.clone().or_else(|| constant(&Loc::Form(name.clone()))))).collect() }),
+        Some(route::Form::Multipart { boundary, parts }) => {
+            if held.iter().any(|h| matches!(h.loc, Loc::Part(..))) {
+                return Err(here(None, "a graph holds no caller's word in a part of a multipart body", String::new()));
+            }
+            Some(Body::Multipart {
+                boundary: boundary.clone(),
+                parts: parts.iter().map(|p| crate::graph::PartTemplate { name: p.name.clone(), filename: p.filename.clone(), content_type: p.content_type.clone(), text: p.text.clone(), json: p.json.clone(), types: p.types.clone() }).collect(),
+            })
+        }
+        Some(route::Form::Upload { slot, protocol, content_type }) => Some(Body::Upload {
+            input: slot.clone(),
+            protocol: serde_json::from_value(protocol.clone()).map_err(|e| here(None, "an upload whose way of sending a graph does not read", e.to_string()))?,
+            content_type: content_type.clone(),
+        }),
+        Some(route::Form::Other) => Some(Body::Other),
+    };
+    // The address as `graph::build` writes it: the path's made pieces as holes, and the query's values in their order,
+    // each one made for the call as a hole of its key.
+    fn enc(s: &str) -> String {
+        url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    }
+    let query: Vec<String> = fields
+        .iter()
+        .filter_map(|f| match (&f.loc, &f.class) {
+            (Loc::Query(k), Class::Constant { value, .. } | Class::Unconfirmed { value }) => Some(format!("{}={}", enc(k), enc(value))),
+            (Loc::Query(k), _) => Some(format!("{}={{{k}}}", enc(k))),
+            _ => None,
+        })
+        .collect();
+    let url = if query.is_empty() { step.url.clone() } else { format!("{}?{}", step.url, query.join("&")) };
+    let is_answer = step.id == body.answer.step;
+    let graph_step = Step {
+        exchange,
+        method: step.method.clone(),
+        status: step.expect,
+        url,
+        fields,
+        body: form,
+        response_shape: step.shape.clone(),
+        needs_browser: false,
+        page_signed: false,
+        page_producers: Vec::new(),
+        // What the walk's answer set is not in a body: no rule a call of this graph runs reads it of a step that was
+        // not sent by itself as the page loaded.
+        sets_cookie: false,
+        on_load: false,
+        foreign: false,
+        held,
+        reads_page: is_answer && body.answer.page,
+    };
+    Ok((graph_step, by_its_ways))
+}
+
+/// The page a script's call goes out from: the one it names, or its own origin.
+fn goes_out_from(caller: &route::Caller, step: &route::Step) -> String {
+    caller.origin.clone().unwrap_or_else(|| url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
+}
+
+/// A body as a graph the node's caller runs (`replay`), saying each hole's way as the class of field that means the
+/// same: a fixed text, a slot, a cookie, a read, a piece of the caller's value, a word held in a longer value, a
+/// reading of the clock, a recipe, a program, a fact about a file. Where the body says something a graph cannot (a
+/// way no class means, a word a graph would put in more places than the body, a read a graph would fall back from
+/// where the body stops, a page asked for as a script's call or the other way, a step one says writes and the
+/// other does not), nothing is written and the place and the reason are said. Nothing is made close.
+///
+/// What a graph keeps and a body does not (the scripts of a page, what the walk's answers set) is left out: no step
+/// of a body learned by example needs the page or was sent by itself as it loaded.
+pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
+    let whole = |why: &'static str, detail: String| Unsaid { step: None, at: None, why, detail };
+    if let Some(why) = body.refused() {
+        return Err(whole("the body is refused", why));
+    }
+    let Some(last) = body.steps.last() else { return Err(whole("a body with no step", String::new())) };
+    if last.id != body.answer.step {
+        return Err(whole("a graph's answer is its last step", format!("the answer is {}, the last step {}", body.answer.step, last.id)));
+    }
+    // A graph's scripts' calls all go out from one page. A call that names none goes out from its own origin.
+    let page_origin = if body.steps.iter().filter_map(|s| s.script.as_ref()).all(|c| c.origin.is_none()) {
+        None
+    } else {
+        let mut pages: Vec<String> = body.steps.iter().filter_map(|s| s.script.as_ref().map(|c| goes_out_from(c, s))).collect();
+        pages.dedup();
+        match pages.as_slice() {
+            [one] => Some(one.clone()),
+            more => return Err(whole("a graph's scripts' calls go out from one page, and this body's from more", format!("{more:?}"))),
+        }
+    };
+    let mut graph = Graph { page_origin, ..Graph::default() };
+    let mut ways: Vec<Vec<bool>> = Vec::new();
+    for step in &body.steps {
+        let (s, w) = graph_step(body, step)?;
+        graph.steps.push(s);
+        ways.push(w);
+    }
+    graph.provisional = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
+    // Held to the graph's own reading of itself: the body its steps say (`step_of`) is this body, step for step, but
+    // where a hole fills by what its way comes to and not by the way itself.
+    for ((step, theirs), by_its_ways) in body.steps.iter().zip(&graph.steps).zip(&ways) {
+        let said = step_of(&graph, theirs);
+        let here = |at: Option<&Place>, why: &'static str, detail: String| Unsaid { step: Some(step.id.clone()), at: at.cloned(), why, detail };
+        if said.script.is_some() != step.script.is_some() {
+            return Err(match step.script {
+                Some(_) => here(None, "a graph asks a step whose reply holds no JSON for as a page, and this body asks it as a script's call", String::new()),
+                None => here(None, "a graph asks a step whose reply holds JSON for as a script's call unless that page is the answer read as a page, and this body asks it as a page", String::new()),
+            });
+        }
+        if let (Some(theirs), Some(ours)) = (&said.script, &step.script) {
+            if goes_out_from(theirs, &said) != goes_out_from(ours, step) {
+                return Err(here(None, "a graph's step goes out from another page than the body's", format!("{:?} against {:?}", theirs.origin, ours.origin)));
+            }
+        }
+        if said.writes != step.writes {
+            return Err(here(None, "the ledger's rule says of the graph's step another thing than the body says of its own", format!("the body says {} it writes, the graph {}", step.writes, said.writes)));
+        }
+        for ((hole, theirs), by_its_ways) in step.holes.iter().zip(&said.holes).zip(by_its_ways) {
+            if *by_its_ways && (hole.ways != theirs.ways || hole.open != theirs.open || hole.over != theirs.over) {
+                return Err(here(Some(&hole.at), "a graph's field fills this place another way than the body does", format!("{:?}", theirs.ways.iter().map(|w| &w.expr).collect::<Vec<_>>())));
+            }
+            if !*by_its_ways && hole.ways.len() != 1 {
+                return Err(here(Some(&hole.at), "a graph holds a word in a longer value, or reads the clock, in one way only", String::new()));
+            }
+        }
+        if let (Some(route::Form::Json { follows: ours, .. }), Some(route::Form::Json { follows: theirs, .. })) = (&step.body, &said.body) {
+            if ours != theirs {
+                return Err(here(None, "the lists a graph cuts short where a reply's list is shorter are not the body's", format!("{theirs:?} against {ours:?}")));
+            }
+        }
+    }
+    Ok(graph)
 }
 
 /// The world of one replay: the caller's values, the transport's session, and the replies the call has had so far.
@@ -427,7 +906,7 @@ pub(crate) fn same_refusal(shadow: &Option<Result<route::Built, route::Stuck>>, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::signing::compute_with;
 
@@ -596,6 +1075,195 @@ mod tests {
         assert_eq!(body.answer.step, body.steps[0].id);
         let written = serde_json::to_string(&body).unwrap();
         assert_eq!(serde_json::from_str::<route::Route>(&written).unwrap(), body);
+    }
+
+    /// A world a test fills a body in: the caller's values, the jar, the replies so far by step, and a clock that
+    /// reads the same for a stamp and for a fresh id, so the two can be held to each other.
+    pub(crate) struct Hand<'a> {
+        pub slots: HashMap<String, String>,
+        pub jar: HashMap<String, String>,
+        pub replies: HashMap<String, &'a Exchange>,
+        pub now: u64,
+    }
+    impl route::World for Hand<'_> {
+        fn slot(&self, name: &str) -> Option<String> {
+            self.slots.get(name).cloned()
+        }
+        fn cookie(&self, name: &str) -> Option<String> {
+            self.jar.get(name).cloned()
+        }
+        fn read(&self, step: &str, at: &route::At) -> Option<String> {
+            crate::provenance::extract(self.replies.get(step)?, &at_back(at))
+        }
+        fn answered(&self, step: &str) -> bool {
+            self.replies.contains_key(step)
+        }
+        fn fresh(&mut self, _: &str, clock: route::Clock) -> String {
+            match clock {
+                route::Clock::Millis => self.now.to_string(),
+                route::Clock::Seconds => (self.now / 1000).to_string(),
+            }
+        }
+        fn now_ms(&self) -> u64 {
+            self.now
+        }
+        fn digits(&mut self, n: usize) -> String {
+            "0".repeat(n)
+        }
+        fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> {
+            Err("no files".into())
+        }
+        fn same_site(&self, a: &str, b: &str) -> bool {
+            let site = |origin: &str| url::Url::parse(origin).ok().and_then(|u| u.host_str().map(crate::identity::site_of));
+            site(a).is_some() && site(a) == site(b)
+        }
+    }
+
+    /// The steps of `body` (up to `upto` of them) that fill otherwise than the same step of the body `graph` says
+    /// (`from_graph`), in `world`: each with both requests, or the reasons they could not be built.
+    pub(crate) fn differs(body: &route::Route, graph: &Graph, world: &mut Hand, upto: usize) -> Vec<String> {
+        let back = from_graph(graph, &body.site);
+        if back.steps.len() != body.steps.len() {
+            return vec![format!("{} steps against {}", back.steps.len(), body.steps.len())];
+        }
+        let mut out = Vec::new();
+        for (ours, theirs) in body.steps.iter().zip(&back.steps).take(upto) {
+            let (a, b) = (route::request(ours, world), route::request(theirs, world));
+            if a != b {
+                out.push(format!("step {}: {a:?} against {b:?}", ours.id));
+            }
+        }
+        out
+    }
+
+    /// Each step of `body` and of the body its graph says (`from_graph(to_graph(body))`), filled in each world: the
+    /// same request, or the same reason it cannot be built.
+    pub(crate) fn fills_alike(body: &route::Route, worlds: &mut [Hand]) {
+        let graph = to_graph(body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        for world in worlds.iter_mut() {
+            let differ = differs(body, &graph, world, usize::MAX);
+            assert!(differ.is_empty(), "for {:?}: {differ:?}", world.slots);
+        }
+    }
+
+    /// Two walks of a page whose search the lab learns with every kind of way it writes: a read of an earlier reply,
+    /// the word in the path, the query, the body and a referer, written in capitals, packed and encoded, a piece of
+    /// another value, a cookie and a value that is one, a reading of the clock, a fixed text and an open one.
+    fn every_way(word: &str, token: &str, ms: &str, trace_id: &str, date: &str) -> crate::trace::Trace {
+        use crate::lab::sighting::tests::{call, trace};
+        let packed = Wrap::Base64.close(&format!(r#"{{"query":"{word}","rows":24}}"#));
+        let address = url::Url::parse_with_params(&format!("https://shop.example/api/find/{word}/all"), &[("q", word), ("code", &word.to_uppercase()), ("date", date), ("size", "20"), ("_", ms), ("s", &packed)]).unwrap();
+        let referer = format!("https://shop.example/search?q={word}&from=home");
+        trace(vec![
+            call("GET", "https://shop.example/api/session", &[], None, &format!(r#"{{"token":"{token}"}}"#)),
+            call(
+                "POST",
+                address.as_str(),
+                &[("x-token", token), ("x-trace-id", trace_id), ("referer", &referer), ("content-type", "application/json"), ("cookie", "csrf=9d8c7b6a5f4e; sid=s%3Aabc"), ("x-csrf-token", "9d8c7b6a5f4e")],
+                Some(&format!(r#"{{"term":"{word}","page":1,"exact":false}}"#)),
+                r#"{"items":[{"name":"one"}]}"#,
+            ),
+        ])
+    }
+
+    fn hand<'a>(word: &str, when: &str, replies: &[(&str, &'a Exchange)]) -> Hand<'a> {
+        Hand {
+            slots: HashMap::from([("q".to_string(), word.to_string()), ("when".to_string(), when.to_string())]),
+            jar: HashMap::from([("csrf".to_string(), "9d8c7b6a5f4e".to_string()), ("sid".to_string(), "s%3Aabc".to_string())]),
+            replies: replies.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            now: 1_794_398_400_000,
+        }
+    }
+
+    /// A body the lab learns, said as a graph and back, fills as the body does, for each walk's values and for a word
+    /// neither walk asked: every kind of way the lab writes has a class of a graph's field that means the same.
+    #[test]
+    fn a_learned_body_said_as_a_graph_fills_as_the_body_does() {
+        use crate::lab::sighting::tests::walk;
+        use crate::lab::{compile, synth::Lab};
+        let (first, second) = (every_way("lamp", "tok_9f8e7d6c5b", "1794398399120", "7f3a9c21e5b84d06", "2027-03-09"), every_way("sofa", "tok_1a2b3c4d5e", "1794398401877", "c40e18b72a9d5f63", "2027-04-17"));
+        let walks = [walk(&first, &[("q", "lamp"), ("when", "2027-03-09T20:30:00")]), walk(&second, &[("q", "sofa"), ("when", "2027-04-17T18:00:00")])];
+        let body = compile::route(&Lab::new(&walks), 1, "shop.example").unwrap();
+        let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        // Each kind of way, as the class of field that means the same.
+        let class = |loc: Loc| graph.steps[1].fields.iter().find(|f| f.loc == loc).map(|f| f.class.clone()).unwrap_or_else(|| panic!("no field at {loc:?}"));
+        assert!(matches!(class(Loc::Path(2)), Class::Input { name, .. } if name == "q"));
+        assert!(matches!(class(Loc::Json("/term".into())), Class::Input { .. }));
+        assert!(matches!(class(Loc::Query("date".into())), Class::Piece { from: 0, len: 10, .. }));
+        assert!(matches!(class(Loc::Query("_".into())), Class::Fresh { clock: crate::fresh::Clock::Millis, .. }));
+        assert!(matches!(class(Loc::Query("size".into())), Class::Constant { value, .. } if value == "20"));
+        assert!(matches!(class(Loc::Header("x-token".into())), Class::Derived { origin } if origin.exchange == 0));
+        assert!(matches!(class(Loc::Header("x-trace-id".into())), Class::Unconfirmed { .. }));
+        assert!(matches!(class(Loc::Header("x-csrf-token".into())), Class::Minted { name } if name == "csrf"));
+        assert!(matches!(class(Loc::Cookie("sid".into())), Class::Minted { .. }));
+        let held: Vec<(Loc, Written, Option<Wrap>)> = graph.steps[1].held.iter().map(|h| (h.loc.clone(), h.written, h.inside)).collect();
+        assert!(held.contains(&(Loc::Query("code".into()), Written::Upper, None)), "{held:?}");
+        assert!(held.contains(&(Loc::Query("s".into()), Written::Plain, Some(Wrap::Base64))), "{held:?}");
+        assert!(held.contains(&(Loc::Header("referer".into()), Written::Plain, None)), "{held:?}");
+        assert!(graph.provisional, "an open place is an unconfirmed field");
+        assert_eq!(graph.page_origin.as_deref(), Some("https://shop.example"));
+        let (one, two) = (&first.exchanges[0], &second.exchanges[0]);
+        fills_alike(&body, &mut [hand("lamp", "2027-03-09T20:30:00", &[("x0", one)]), hand("sofa", "2027-04-17T18:00:00", &[("x0", two)]), hand("chair", "2027-05-01T12:00:00", &[("x0", two)])]);
+        // A step that cannot be built cannot be built either way, for the same reason.
+        fills_alike(&body, &mut [hand("lamp", "2027", &[("x0", one)]), hand("lamp", "2027-03-09T20:30:00", &[])]);
+    }
+
+    /// A digest over parts of the request is a graph's recipe, and fills as the body's expression does.
+    #[test]
+    fn a_digest_said_as_a_recipe_fills_as_the_body_does() {
+        use crate::lab::sighting::tests::{trace, walk};
+        use crate::lab::synth::tests::signed;
+        use crate::lab::{compile, synth::Lab};
+        let (first, second) = (trace(vec![signed("lamps", "1794398399120", "Desk lamp")]), trace(vec![signed("kettles", "1794398401877", "Steel kettle")]));
+        let walks = [walk(&first, &[("q", "lamps")]), walk(&second, &[("q", "kettles")])];
+        let body = compile::route(&Lab::new(&walks), 0, "shop.example").unwrap();
+        let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        assert!(graph.steps[0].fields.iter().any(|f| f.loc == Loc::Query("sign".into()) && matches!(&f.class, Class::Recipe { recipe } if recipe.parts.len() == 4)));
+        let jar = HashMap::from([("_tk".to_string(), "5f3a9c21e4d7b8a6_1794402700000".to_string())]);
+        let world = |word: &str| Hand { slots: HashMap::from([("q".to_string(), word.to_string())]), jar: jar.clone(), replies: HashMap::new(), now: 1_794_402_699_999 };
+        fills_alike(&body, &mut [world("lamps"), world("kettles"), world("sofas")]);
+    }
+
+    /// Where a body says something a graph cannot, the graph is not written and the place and the reason are said:
+    /// two ways that are not a fallback a graph applies, a word a graph would also put where the body keeps the
+    /// walk's text, a way no class means, a word the caller may leave out of a longer value, a read a graph falls
+    /// back from where the body stops, a page answered by the state it embeds, and an answer that is not the last step.
+    #[test]
+    fn a_body_a_graph_cannot_say_is_refused_with_the_place_and_why() {
+        let slot = |or: &str| Expr::Slot { name: "q".into(), or: Some(or.into()), optional: false };
+        let hole = |at: Place, ways: Vec<Expr>| route::Hole { at, ways: ways.into_iter().map(|expr| Way { rung: 0, expr }).collect(), over: false, open: false };
+        let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
+        let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
+        let why = |b: route::Route| to_graph(&b).map(|_| ()).unwrap_err();
+        let at = |e: Unsaid| (e.at, e.why);
+        let q = || Place::Query("q".into());
+        assert_eq!(at(why(body(vec![step("x1", vec![hole(q(), vec![slot("lamp"), Expr::text("lamp")])])]))), (Some(q()), "a graph's field fills this place another way than the body does"));
+        let twice = Expr::Join { parts: vec![Expr::text("lamp: "), slot("lamp")], with: String::new() };
+        assert_eq!(at(why(body(vec![step("x1", vec![hole(q(), vec![twice])])]))).1, "the caller's word, as the walk wrote it, stands elsewhere in the value too, and a graph would put the new word there as well");
+        assert_eq!(at(why(body(vec![step("x1", vec![hole(q(), vec![Expr::Stored { area: route::expr::Area::Local, key: "k".into() }])])]))).1, "no class of a graph's field fills a place this way");
+        let optional = Expr::Join { parts: vec![Expr::text("in:"), Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: true }], with: String::new() };
+        assert_eq!(at(why(body(vec![step("x1", vec![hole(q(), vec![optional])])]))).1, "a word the caller may leave out of a longer value is sent with the walk's word by a graph");
+        // A leaf of a JSON body read from a reply: a graph sends its template's null when the reply lacks it, and the
+        // body stops.
+        let read = Expr::Read { step: "x0".into(), at: route::At::Json { pointer: "/token".into() } };
+        let mut with_body = step("x1", vec![hole(Place::Json("/token".into()), vec![read])]);
+        with_body.body = Some(route::Form::Json { template: serde_json::json!({"token": null}), types: [("/token".to_string(), "string".to_string())].into(), follows: vec![] });
+        let refused = why(body(vec![step("x0", vec![]), with_body]));
+        assert_eq!((refused.step.as_deref(), refused.why), (Some("x1"), "a graph's field fills this place another way than the body does"), "{refused}");
+        let mut page = step("x1", vec![]);
+        page.script = None;
+        assert_eq!(why(body(vec![page])).why, "a graph asks a step whose reply holds JSON for as a script's call unless that page is the answer read as a page, and this body asks it as a page");
+        let mut last_is_not = body(vec![step("x1", vec![]), step("x2", vec![])]);
+        last_is_not.answer.step = "x1".into();
+        assert_eq!(why(last_is_not).why, "a graph's answer is its last step");
+        // A POST to a cart may change what the site holds, by the ledger's rule, and this body says it does not.
+        let mut writes = step("x1", vec![]);
+        writes.method = "POST".into();
+        writes.url = "https://shop.example/api/cart/items".into();
+        assert_eq!(why(body(vec![writes])).why, "the ledger's rule says of the graph's step another thing than the body says of its own");
+        let mut elsewhere = step("x2", vec![]);
+        elsewhere.script = Some(route::Caller { origin: Some("https://other.example".into()) });
+        assert_eq!(why(body(vec![step("x1", vec![]), elsewhere])).why, "a graph's scripts' calls go out from one page, and this body's from more");
     }
 
     /// Every route a node holds, read from its own folder: each is said as a body, and replayed against a transport

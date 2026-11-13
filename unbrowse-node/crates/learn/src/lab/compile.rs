@@ -152,6 +152,8 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
         page: false,
         writes: true,
         lifetime: None,
+        // The shape of its reply, as a graph's step keeps it (`graph::build`): one reader for both.
+        shape: crate::graph::answer_shape(e, &inputs_of(&lab.walks[0])),
     };
     step.writes = writes(&step, e);
     Some(step)
@@ -180,7 +182,7 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
             }
         }
     }
-    Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), shape: None, page: false } })
+    Some(route::Route { v: route::VERSION, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page: false } })
 }
 
 /// Why a learn wrote no route.
@@ -203,11 +205,17 @@ impl std::fmt::Display for Unlearned {
 
 /// The route a learn's walks bear out, with nothing kept from another learn: which call is the answer, as the two
 /// walks say it ([`crate::lab::answer`]), and that call with the steps its reads need, as [`route`] writes it. A
-/// route whose answer is the page itself says so. Where the walks settle nothing, nothing is written and the
+/// route whose answer is the page read, not a state it embeds, says so. Where the walks settle nothing, nothing is written and the
 /// reason is said: what one walk would guess is no answer here.
 pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
     let at = settle(walks).map_err(Unlearned::Unsettled)?;
     let mut body = route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))?;
-    body.answer.page = walks[0].trace.exchanges[at].is_main_document();
+    // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
+    body.answer.page = crate::graph::reads_page(&walks[0].trace.exchanges[at], &inputs_of(&walks[0]));
     Ok(body)
+}
+
+/// What a walk was asked, as the engine's readers of a reply take it.
+fn inputs_of(walk: &Walk) -> Vec<crate::trace::Input> {
+    walk.asked.iter().map(|(name, value)| crate::trace::Input::new(name, value)).collect()
 }
