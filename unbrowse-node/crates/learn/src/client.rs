@@ -2010,9 +2010,21 @@ impl Fetch for Runner {
         // the chunks of an upload share an exchange, and each has its own bytes to send. A browser that failed may have
         // sent the request first, so it fails as a request that may have left, never as one that couldn't be made.
         let allowed = self.on_the_routes_site(req.url.as_str());
+        // A request the page itself made in the node's browser this run, refused as a copy: the page was answered,
+        // and its answer is the call's. Nothing is sent again.
+        let key = page_call_key(&req.method, req.url.as_str());
+        let the_pages_own = the_pages_call(&self.signed.borrow(), &key).is_some();
         let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
         if !allowed {
             return Ok(plain);
+        }
+        if the_pages_own {
+            if let Some(answered) = mint.answered_on_page(&|method, url| page_call_key(method, url) == key) {
+                self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
+                said(&self.fell_back, format!("{} refused a copy of the page's own request, so the answer the page got in the node's browser is the call's", req.url.path()));
+                self.walled.insert(req.exchange);
+                return Ok(answered);
+            }
         }
         self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
         said(&self.fell_back, format!("{} answered 403 to a plain request, so the node's browser made that step", req.url.path()));
