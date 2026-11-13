@@ -5807,6 +5807,17 @@ mod corpus;
 mod sitegraph;
 mod links;
 
+/// A route as an agent wired it, held to the site (`links::wired_by_an_agent`): the route as kept, or why nothing
+/// was.
+pub fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
+    links::wired_by_an_agent(walks, route, links, word)
+}
+
+/// How a value's place in a request is named to whoever wires a route (`header:x-request-id`, `json:/variables/id`).
+pub fn place_of(loc: &unbrowse_learn::Loc) -> String {
+    links::place(loc)
+}
+
 #[cfg(test)]
 mod tests {
 

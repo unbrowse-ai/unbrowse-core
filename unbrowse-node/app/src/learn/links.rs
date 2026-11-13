@@ -24,7 +24,7 @@ use unbrowse_learn::{Class, Field, Graph, Loc, Step};
 const LINKS: &str = "This is a chain of HTTP calls a website's page made, ending in the call that answers the goal (the last step). Each step lists the values it sends that are not plainly fixed: where the value sits (at), what the engine took it for (now: `from_step` it is read from an earlier step's answer, `page` only the page's own code can make it, `walked` it was seen once with no source, `session` the browser's session holds it), the value the walk sent, the value a second walk of the same page sent there when it was asked another word in the same session (`again`, where there was one: the same value twice did not move with the word or the time; two values with no source are written fresh on each load), and for `from_step` the step it is read from. Many ties are chance: an unrelated service answered with the same number, a tracing or telemetry header, a request id. Say for each value what a plain replay should do: `keep` (the tie is real: the value changes from call to call and the later call needs the fresh one, such as an operation's signature, a token or an id read from the site's own page), `fixed` (send the walked value as it was: a setting, a version, a number of no consequence), or `drop` (a header the site does not need: tracing, telemetry, request ids; headers only), or `session` (a header whose value the page keeps in its own storage, shown as page_keeps_it_as: the browser's session holds it and it is sent from there), or `input:<name>` (the value is what the caller asked for, under the name of an input the route already takes, where the walked value is exactly that input's). A value that is a plain name or word (an operation's name, an app's name, a language, a version) is `fixed` even where an earlier answer happens to contain the same word: that tie is chance. Prefer the fewest steps: a step on another site, or a report or sensor post, is almost never needed for the answer. Reply with JSON only: {\"fields\":[{\"step\":<step>,\"at\":\"<at>\",\"is\":\"keep|fixed|drop|session|input:<name>\"}]}, listing only the values you would change from what they are now.";
 
 /// How a place in a request is named to a proposer: `header:x-request-id`, `json:/variables/id`.
-fn place(loc: &Loc) -> String {
+pub(super) fn place(loc: &Loc) -> String {
     let v = serde_json::to_value(loc).unwrap_or_default();
     let key = match &v["key"] {
         serde_json::Value::String(s) => s.clone(),
@@ -156,8 +156,27 @@ pub(super) fn said_in(text: &str) -> Vec<Said> {
         .into_iter()
         .flatten()
         .filter_map(|f| Some(Said { step: f["step"].as_u64()? as usize, at: f["at"].as_str()?.to_string(), is: f["is"].as_str()?.to_string() }))
-        .filter(|s| matches!(s.is.as_str(), "keep" | "fixed" | "drop" | "session") || s.is.starts_with("input:"))
+        .filter(|s| a_saying(&s.is))
         .collect()
+}
+
+/// Whether `is` is something that can be said of a value: `keep`, `fixed`, `drop`, `session`, `input:<name>`, or
+/// `from:<step>:<pointer>` (read from the JSON answer of an earlier step, at that pointer).
+fn a_saying(is: &str) -> bool {
+    matches!(is, "keep" | "fixed" | "drop" | "session") || is.starts_with("input:") || read_from(is).is_some()
+}
+
+/// The step and the JSON pointer of a `from:<step>:<pointer>`, the step as the chain numbers it from 0.
+fn read_from(is: &str) -> Option<(usize, &str)> {
+    let (step, pointer) = is.strip_prefix("from:")?.split_once(':')?;
+    (pointer.is_empty() || pointer.starts_with('/')).then_some((step.trim().parse().ok()?, pointer))
+}
+
+impl Said {
+    /// One thing said of one value, when it is something that can be said (`a_saying`).
+    pub(super) fn new(step: usize, at: &str, is: &str) -> Option<Said> {
+        a_saying(is).then(|| Said { step, at: at.to_string(), is: is.to_string() })
+    }
 }
 
 /// `graph` as a proposer would have it. A value is fixed only where the walk shows what was sent; only a header is
@@ -206,6 +225,26 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = class,
                     None => step.fields.push(Field { loc: loc.clone(), class }),
+                }
+            }
+            // Read from an earlier step's answer: only where the walk bears it out. That step's answer, at that place,
+            // must hold exactly what the walk then sent here. A tie nobody saw is not written on anyone's word.
+            from if read_from(from).is_some() => {
+                let Some((source, pointer)) = read_from(from) else { continue };
+                if source >= s.step {
+                    continue;
+                }
+                let Some(sent) = walked_at(walked, &graph.steps[s.step], &loc) else { continue };
+                let Some(origin) = graph.steps.get(source) else { continue };
+                let held = sighting(walked, origin).and_then(|e| e.own_json()).and_then(|answer| answer.pointer(pointer).map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
+                if held.as_deref() != Some(sent.as_str()) {
+                    continue;
+                }
+                let class = Class::Derived { origin: unbrowse_learn::provenance::Origin { exchange: origin.exchange, url: origin.url.split('?').next().unwrap_or_default().to_string(), at: unbrowse_learn::provenance::At::Json { pointer: pointer.to_string() }, wrap: None } };
+                step.page_producers.retain(|p| p.loc != loc);
+                match step.fields.iter_mut().find(|f| f.loc == loc) {
+                    Some(f) => f.class = class,
+                    None => step.fields.push(Field { loc, class }),
                 }
             }
             named if named.starts_with("input:") => {
@@ -445,6 +484,89 @@ pub(super) fn proposed(
             route
         }
     }
+}
+
+/// `route` as an agent wired it (`said`, in a proposer's words), when the site bears it out for `word`: the agent
+/// read the route (`unbrowse_inspect`) and its answers, and says of some values what they are. Its word is a
+/// proposal like any other: applied to the same graph, checked against the walk where it names a source, and kept
+/// only when the site answers the route as walked and for `word` with an answer of its own. Why not, otherwise;
+/// nothing is changed then.
+pub(super) fn by_an_agent(mut route: Route, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, said: &[Said], asked: &[String], word: &str, answers: &mut impl FnMut(&Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Result<Route, String> {
+    if route.write || route.socket.is_some() {
+        return Err("a route that writes is not wired by trial: nothing is sent to try it".into());
+    }
+    let graph = applied(&route.graph, walked, stored, said);
+    // What was said took effect only where the graph differs from the same graph with nothing said: applying
+    // nothing still drops the steps that feed nothing.
+    if serde_json::to_value(&graph).ok() == serde_json::to_value(applied(&route.graph, walked, stored, &[])).ok() {
+        return Err("nothing changed: each value named is already that, or the walk does not bear it out (a value is fixed or read from a step only where the walk shows it; only a header is dropped; an input is one the route takes, where the walk sent exactly its value)".into());
+    }
+    keep_for_the_session(&graph, &handed(&graph, &route, walked));
+    borne_out(&graph, &route, asked, word, answers).map_err(|why| format!("the site did not bear it out: {why}"))?;
+    let plain = !graph.steps.iter().any(|s| s.is_page_signed());
+    eprintln!("   [links] wired by an agent: {} step(s) where there were {}, {}: the site answers both words", graph.steps.len(), route.graph.steps.len(), if plain { "all plain" } else { "the last still the page's to make" });
+    route.steps = graph.steps.len();
+    route.browser_assisted = !plain && route.browser_assisted;
+    route.plain_trial = plain.then_some(true).or(route.plain_trial);
+    route.graph = graph;
+    Ok(route)
+}
+
+/// The walk a route was learned from, among those the node still holds: the newest whose calls include every step
+/// of the route. And the same page walked for another word, if that is held too: one that made the route's last
+/// call and is not the first.
+pub(super) fn walks_of(walks: &Walks, route: &Route) -> Option<(Trace, Option<Trace>)> {
+    let held = walks.0.locked();
+    let mut newest: Vec<&Walk> = held.values().collect();
+    newest.sort_by_key(|w| std::cmp::Reverse(w.at));
+    let first = newest.iter().find(|w| route.graph.steps.iter().all(|s| sighting(&w.trace, s).is_some()))?;
+    let last = route.graph.steps.last()?;
+    let again = newest.iter().find(|w| !std::ptr::eq(**w, *first) && w.url != first.url && sighting_again(&w.trace, last).is_some());
+    Some((first.trace.clone(), again.map(|w| w.trace.clone())))
+}
+
+/// `by_an_agent`, with the node's walks and the site. `links` is each value as the agent named it: the step as
+/// `unbrowse_inspect` numbers it (from 1), the value's place (`at`), and what it is. `word` is the second value the
+/// agent would ask the site; else the one the route already answered, or the one the page was walked for again.
+pub(super) fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
+    let said: Vec<Said> = links.iter().filter_map(|(step, at, is)| Said::new(step.checked_sub(1)?, at, is)).collect();
+    if said.len() != links.len() {
+        return Err("each link is a step (as unbrowse_inspect numbers them, from 1), a place (at, as unbrowse_inspect names it) and what the value is: keep, fixed, drop, session, input:<name>, or from:<step>:<json pointer>".into());
+    }
+    // A `from` names its step as the agent counts them; the chain counts from 0.
+    let said: Vec<Said> = said
+        .into_iter()
+        .map(|s| match read_from(&s.is) {
+            Some((step, pointer)) if step >= 1 => Said { is: format!("from:{}:{pointer}", step - 1), ..s },
+            _ => s,
+        })
+        .collect();
+    let Some((walked, again)) = walks_of(walks, &route) else {
+        return Err("the node no longer holds the walk this route was learned from: learn the page again (unbrowse_do with its url), then say it".into());
+    };
+    let url = route.graph.page.clone().filter(|p| !p.contains('{')).unwrap_or_else(|| route.root.clone());
+    let asked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).collect();
+    let resaid = again.as_ref().and_then(|t| t.exchanges.iter().find(|e| e.is_main_document())).and_then(|page| experiment::asked_apart(&url, page.url.as_str()).1.into_iter().next());
+    let Some(word) = word.map(String::from).filter(|w| !w.trim().is_empty()).or_else(|| route.heard.said_back.clone()).or(resaid) else {
+        return Err("give a second value to ask the site with (word): the wiring is kept only when the site answers it too".into());
+    };
+    let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let stored: unbrowse_learn::sandbox::Storage = store::read_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), &host), &unbrowse_files::JAR);
+    let trial_of = route.clone();
+    let mut answers = |g: &Graph, i: &HashMap<String, String>| {
+        if !g.steps.iter().any(|s| s.is_page_signed()) {
+            return trial::asks_the_site(g, i);
+        }
+        let mut tried = trial_of.clone();
+        tried.id = format!("trial-{}", trial_of.id);
+        tried.steps = g.steps.len();
+        tried.graph = g.clone();
+        let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
+        called.data.filter(|_| called.ok)
+    };
+    let route = by_an_agent(route, &walked, &stored, &said, &asked, &word, &mut answers)?;
+    store::save_route(&route).map_err(|e| e.to_string())?;
+    Ok(route)
 }
 
 /// Puts the values a proposal handed to the session into the site's jar, by name.
@@ -886,5 +1008,46 @@ mod tests {
         assert_eq!(fields_named(&garden, None, "search pictures", &mut furniture), ["bar[].title"], "one answer cannot say");
         let mut silent = |_: &serde_json::Value| None;
         assert!(fields_named(&garden, Some(&tattoo), "search pictures", &mut silent).is_empty());
+    }
+    /// An agent that read a route says how its values are wired, in a proposer's words and one more: a value read
+    /// from an earlier step's answer, at a place it names. The walk has to bear that out (the step's answer holds
+    /// there exactly what was then sent), and the site has to answer the route so wired for a second value. A
+    /// place that does not hold the value, a site that does not hear, and a route that writes change nothing.
+    #[test]
+    fn an_agents_wiring_is_kept_only_where_the_walk_and_the_site_bear_it_out() {
+        let route = || {
+            let mut r = Route::from_graph("r".into(), "search stays".into(), "https://www.stay.example/search?dest=paris".into(), chain()).unwrap();
+            r.write = false;
+            r.inputs = vec![store::RouteInput { name: "dest".into(), secret: false, default: Some("paris".into()), file: false, optional: false, options: Vec::new() }];
+            r
+        };
+        // The page said how far to look, and the search then sent that number: one walk tied it to an advert's answer.
+        let mut walked = walk();
+        walked.exchanges.insert(0, Exchange { url: url::Url::parse("https://www.stay.example/search?dest=paris").unwrap(), method: "GET".into(), request_body: None, response_body: Some(r#"{"props":{"signature":"abc123","limit":50,"other":7}}"#.into()), ..walk().exchanges[0].clone() });
+        assert_eq!(read_from("from:0:/props/limit"), Some((0, "/props/limit")));
+        assert!(read_from("from:x:/a").is_none() && read_from("from:0:props").is_none() && Said::new(2, "json:/distance", "from the page").is_none());
+
+        let wired = [Said::new(2, "json:/distance", "from:0:/props/limit").unwrap(), Said::new(2, "header:traceparent", "drop").unwrap()];
+        let g = applied(&chain(), &walked, &Default::default(), &wired);
+        assert_eq!(g.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), [0, 2], "the advert step feeds nothing now");
+        assert!(g.steps[1].fields.iter().any(|f| f.loc == Loc::Json("/distance".into()) && matches!(&f.class, Class::Derived { origin } if origin.exchange == 0 && origin.at == unbrowse_learn::provenance::At::Json { pointer: "/props/limit".into() })));
+        // A place that holds something else, a step that comes later, and a step that is not there: left as they were.
+        for is in ["from:0:/props/other", "from:2:/props/limit", "from:9:/props/limit"] {
+            let g = applied(&chain(), &walked, &Default::default(), &[Said::new(2, "json:/distance", is).unwrap(), Said::new(2, "header:traceparent", "drop").unwrap()]);
+            assert!(g.steps.iter().any(|s| s.exchange == 1), "{is}: still read from the advert's answer");
+        }
+
+        let hotels = |city: &str| Some(serde_json::json!({ "hotels": (0..12).map(|n| format!("{city} house number {n}")).collect::<Vec<_>>() }));
+        let asked = vec!["paris".to_string()];
+        let mut hears = |_: &Graph, i: &HashMap<String, String>| hotels(if i["dest"] == "paris" { "riverside" } else { "harbour" });
+        let kept = by_an_agent(route(), &walked, &Default::default(), &wired, &asked, "tokyo", &mut hears).unwrap();
+        assert!(kept.graph.steps.len() == 2 && kept.steps == 2 && kept.plain_trial == Some(true));
+        let mut deaf = |_: &Graph, _: &HashMap<String, String>| hotels("riverside");
+        assert!(by_an_agent(route(), &walked, &Default::default(), &wired, &asked, "tokyo", &mut deaf).unwrap_err().contains("did not bear it out"));
+        let unborne = [Said::new(1, "json:/distance", "from:0:/props/other").unwrap()];
+        assert!(by_an_agent(route(), &walked, &Default::default(), &unborne, &asked, "tokyo", &mut hears).unwrap_err().contains("nothing changed"), "no such value on that step");
+        let mut writes = route();
+        writes.write = true;
+        assert!(by_an_agent(writes, &walked, &Default::default(), &wired, &asked, "tokyo", &mut hears).is_err());
     }
 }
