@@ -15,7 +15,7 @@ use super::*;
 use unbrowse_learn::{Class, Field, Graph, Loc, Step};
 
 /// What a proposer is asked of a chain.
-const LINKS: &str = "This is a chain of HTTP calls a website's page made, ending in the call that answers the goal (the last step). Each step lists the values it sends that are not plainly fixed: where the value sits (at), what the engine took it for (now: `from_step` it is read from an earlier step's answer, `page` only the page's own code can make it, `walked` it was seen once with no source, `session` the browser's session holds it), the value the walk sent, and for `from_step` the step it is read from. Many ties are chance: an unrelated service answered with the same number, a tracing or telemetry header, a request id. Say for each value what a plain replay should do: `keep` (the tie is real: the value changes from call to call and the later call needs the fresh one, such as an operation's signature, a token or an id read from the site's own page), `fixed` (send the walked value as it was: a setting, a version, a number of no consequence), or `drop` (a header the site does not need: tracing, telemetry, request ids; headers only), or `input:<name>` (the value is what the caller asked for, under the name of an input the route already takes, where the walked value is exactly that input's). A value that is a plain name or word (an operation's name, an app's name, a language, a version) is `fixed` even where an earlier answer happens to contain the same word: that tie is chance. Prefer the fewest steps: a step on another site, or a report or sensor post, is almost never needed for the answer. Reply with JSON only: {\"fields\":[{\"step\":<step>,\"at\":\"<at>\",\"is\":\"keep|fixed|drop|input:<name>\"}]}, listing only the values you would change from what they are now.";
+const LINKS: &str = "This is a chain of HTTP calls a website's page made, ending in the call that answers the goal (the last step). Each step lists the values it sends that are not plainly fixed: where the value sits (at), what the engine took it for (now: `from_step` it is read from an earlier step's answer, `page` only the page's own code can make it, `walked` it was seen once with no source, `session` the browser's session holds it), the value the walk sent, and for `from_step` the step it is read from. Many ties are chance: an unrelated service answered with the same number, a tracing or telemetry header, a request id. Say for each value what a plain replay should do: `keep` (the tie is real: the value changes from call to call and the later call needs the fresh one, such as an operation's signature, a token or an id read from the site's own page), `fixed` (send the walked value as it was: a setting, a version, a number of no consequence), or `drop` (a header the site does not need: tracing, telemetry, request ids; headers only), or `session` (a header whose value the page keeps in its own storage, shown as page_keeps_it_as: the browser's session holds it and it is sent from there), or `input:<name>` (the value is what the caller asked for, under the name of an input the route already takes, where the walked value is exactly that input's). A value that is a plain name or word (an operation's name, an app's name, a language, a version) is `fixed` even where an earlier answer happens to contain the same word: that tie is chance. Prefer the fewest steps: a step on another site, or a report or sensor post, is almost never needed for the answer. Reply with JSON only: {\"fields\":[{\"step\":<step>,\"at\":\"<at>\",\"is\":\"keep|fixed|drop|session|input:<name>\"}]}, listing only the values you would change from what they are now.";
 
 /// How a place in a request is named to a proposer: `header:x-request-id`, `json:/variables/id`.
 fn place(loc: &Loc) -> String {
@@ -59,7 +59,16 @@ pub(super) fn walked_at(walked: &Trace, step: &Step, loc: &Loc) -> Option<String
 }
 
 /// The chain as a proposer reads it.
-pub(super) fn chain_of(graph: &Graph, walked: &Trace, goal: &str) -> serde_json::Value {
+/// The key the page keeps `value` under in its own storage, when it keeps it whole: the session's, wherever a
+/// request then sends it.
+fn stored_as(stored: &unbrowse_learn::sandbox::Storage, value: &str) -> Option<String> {
+    if value.chars().count() < 8 {
+        return None;
+    }
+    stored.local.iter().chain(stored.session.iter()).find(|(_, kept)| kept.as_str() == value || kept.trim_matches('"') == value).map(|(key, _)| key.clone())
+}
+
+pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, goal: &str) -> serde_json::Value {
     let home = graph.steps.last().and_then(|s| unbrowse_learn::replay::step_host(&s.url)).unwrap_or_default();
     let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange);
     let cut = |v: String| if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v };
@@ -82,10 +91,13 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, goal: &str) -> serde_json:
                     Class::Unconfirmed { value } => Some(value.clone()),
                     _ => walked_at(walked, step, &f.loc),
                 };
-                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value.map(cut), "from_step": from }));
+                let kept = value.as_deref().and_then(|v| stored_as(stored, v));
+                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value.map(cut), "from_step": from, "page_keeps_it_as": kept }));
             }
             for p in step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)) {
-                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": walked_at(walked, step, &p.loc).map(cut), "from_step": null }));
+                let value = walked_at(walked, step, &p.loc);
+                let kept = value.as_deref().and_then(|v| stored_as(stored, v));
+                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept }));
             }
             rows.truncate(80);
             let call = step.url.split('?').next().unwrap_or_default().to_string();
@@ -112,14 +124,14 @@ pub(super) fn said_in(text: &str) -> Vec<Said> {
         .into_iter()
         .flatten()
         .filter_map(|f| Some(Said { step: f["step"].as_u64()? as usize, at: f["at"].as_str()?.to_string(), is: f["is"].as_str()?.to_string() }))
-        .filter(|s| matches!(s.is.as_str(), "keep" | "fixed" | "drop") || s.is.starts_with("input:"))
+        .filter(|s| matches!(s.is.as_str(), "keep" | "fixed" | "drop" | "session") || s.is.starts_with("input:"))
         .collect()
 }
 
 /// `graph` as a proposer would have it. A value is fixed only where the walk shows what was sent; only a header is
 /// dropped; a step whose page-made values are all gone is a plain step; and a step nothing reads from any more,
 /// other than the last, is left out (a cookie it set is the session's).
-pub(super) fn applied(graph: &Graph, walked: &Trace, said: &[Said]) -> Graph {
+pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, said: &[Said]) -> Graph {
     let mut g = graph.clone();
     // The caller's values as the route already takes them, by name: a value may be named an input only where the
     // walk sent exactly what one of them was. Nothing new is the caller's on a proposer's word alone.
@@ -147,6 +159,21 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, said: &[Said]) -> Graph {
                 match step.fields.iter_mut().find(|f| f.loc == loc) {
                     Some(f) => f.class = Class::Unconfirmed { value },
                     None => step.fields.push(Field { loc, class: Class::Unconfirmed { value } }),
+                }
+            }
+            // The session's: only a header, and only where the page's own storage holds exactly what the walk sent.
+            // It is then sent from the jar by the header's name, as a cookie is.
+            "session" => {
+                let Loc::Header(name) = &loc else { continue };
+                let Some(value) = walked_at(walked, step, &loc) else { continue };
+                if stored_as(stored, &value).is_none() {
+                    continue;
+                }
+                let class = Class::Minted { name: name.to_ascii_lowercase() };
+                step.page_producers.retain(|p| p.loc != loc);
+                match step.fields.iter_mut().find(|f| f.loc == loc) {
+                    Some(f) => f.class = class,
+                    None => step.fields.push(Field { loc: loc.clone(), class }),
                 }
             }
             named if named.starts_with("input:") => {
@@ -222,6 +249,7 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, said: &[Said]) -> Graph {
 pub(super) fn proposed(
     mut route: Route,
     walked: &Trace,
+    stored: &unbrowse_learn::sandbox::Storage,
     goal: &str,
     asked: &[String],
     word: &str,
@@ -231,9 +259,15 @@ pub(super) fn proposed(
     if route.write || route.socket.is_some() || (route.graph.steps.len() < 2 && !route.graph.steps.iter().any(|s| s.is_page_signed())) {
         return route;
     }
-    let ask = serde_json::json!({ "ask": "links", "instruction": LINKS, "chain": chain_of(&route.graph, walked, goal) });
+    let ask = serde_json::json!({ "ask": "links", "instruction": LINKS, "chain": chain_of(&route.graph, walked, stored, goal) });
     let Some(said) = propose(&ask).map(|text| said_in(&text)).filter(|s| !s.is_empty()) else { return route };
-    let graph = applied(&route.graph, walked, &said);
+    let graph = applied(&route.graph, walked, stored, &said);
+    // What the proposal hands to the session goes into the jar before the site is asked: the trial sends it from there.
+    let handed: Vec<(String, String)> = graph.steps.iter().zip(&route.graph.steps).flat_map(|(new, _)| new.fields.iter().map(move |f| (new, f))).filter_map(|(step, f)| match (&f.loc, &f.class) {
+        (Loc::Header(_), Class::Minted { name }) if !route.graph.steps.iter().flat_map(|s| &s.fields).any(|o| o.loc == f.loc && matches!(o.class, Class::Minted { .. })) => walked_at(walked, step, &f.loc).map(|v| (name.clone(), v)),
+        _ => None,
+    }).collect();
+    keep_for_the_session(&graph, &handed);
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         let count = |is: &str| said.iter().filter(|s| s.is == is).count();
         eprintln!("   [links] proposed: {} fixed, {} dropped, {} kept; the chain would be {} step(s) of {}, {}", count("fixed"), count("drop"), count("keep"), graph.steps.len(), route.graph.steps.len(), if graph.steps.iter().any(|s| s.is_page_signed()) { "the last still the page's to make" } else { "all plain" });
@@ -257,6 +291,18 @@ pub(super) fn proposed(
             route
         }
     }
+}
+
+/// Puts the values a proposal handed to the session into the site's jar, by name.
+fn keep_for_the_session(graph: &Graph, handed: &[(String, String)]) {
+    if handed.is_empty() || cfg!(test) {
+        return;
+    }
+    let Some(name) = unbrowse_learn::client::jar_name(graph) else { return };
+    let path = store::jar_path(&name);
+    let mut jar: std::collections::BTreeMap<String, String> = store::read_json(&path, &unbrowse_files::JAR);
+    jar.extend(handed.iter().cloned());
+    let _ = store::write_json(&path, &unbrowse_files::JAR, &jar);
 }
 
 /// Whether the site bears `graph` out as `route`'s chain: asked as walked it answers, and asked a second `word` in
@@ -357,7 +403,9 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, url: &str, goal:
     };
     let id = route.id.clone();
     let before = (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed()));
-    let route = proposed(route, walked, goal, &asked, &word, &mut propose, &mut answers);
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+    let stored: unbrowse_learn::sandbox::Storage = store::read_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), &host), &unbrowse_files::JAR);
+    let route = proposed(route, walked, &stored, goal, &asked, &word, &mut propose, &mut answers);
     // A route no second word has yet been heard by is asked; one that already said a second word back is not.
     let route = if route.heard.said_back.is_none() { made_by_the_page(route, walked, &asked, &word, &mut answers) } else { route };
     if (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed())) != before && route.id == id {
@@ -420,14 +468,14 @@ mod tests {
             r.inputs = vec![store::RouteInput { name: "dest".into(), secret: false, default: Some("paris".into()), file: false, optional: false, options: Vec::new() }];
             r
         };
-        let rows = chain_of(&chain(), &walk(), "search stays");
+        let rows = chain_of(&chain(), &walk(), &Default::default(), "search stays");
         assert_eq!(rows["steps"][1]["site"], "another site");
         let listed: Vec<String> = rows["steps"][2]["values"].as_array().unwrap().iter().map(|v| format!("{} {}", v["at"].as_str().unwrap(), v["now"].as_str().unwrap())).collect();
         assert_eq!(listed, ["path:1 from_step", "json:/distance from_step", "header:traceparent page"]);
         assert_eq!(rows["steps"][2]["values"][1]["value"], "50");
 
         let said = r#"Here: {"fields":[{"step":2,"at":"json:/distance","is":"fixed"},{"step":2,"at":"header:traceparent","is":"drop"},{"step":2,"at":"path:1","is":"keep"},{"step":9,"at":"x","is":"drop"},{"step":2,"at":"json:/dest","is":"delete"}]}"#;
-        let g = applied(&chain(), &walk(), &said_in(said));
+        let g = applied(&chain(), &walk(), &Default::default(), &said_in(said));
         assert_eq!(g.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), [0, 2]);
         let target = g.steps.last().unwrap();
         assert!(!target.is_page_signed() && g.scripts.is_empty());
@@ -435,25 +483,35 @@ mod tests {
         assert!(target.fields.iter().any(|f| f.loc == Loc::Path(1) && matches!(f.class, Class::Derived { .. })));
 
         // A value the walk sent that is exactly the caller's is named an input; one that is not stays as it was.
-        let named = applied(&chain(), &walk(), &said_in(r#"{"fields":[{"step":2,"at":"json:/distance","is":"input:dest"},{"step":2,"at":"header:traceparent","is":"input:dest"}]}"#));
+        let named = applied(&chain(), &walk(), &Default::default(), &said_in(r#"{"fields":[{"step":2,"at":"json:/distance","is":"input:dest"},{"step":2,"at":"header:traceparent","is":"input:dest"}]}"#));
         assert!(named.steps.last().unwrap().fields.iter().any(|f| f.loc == Loc::Json("/distance".into()) && !matches!(f.class, Class::Input { .. })), "50 is not paris");
         let mut same = walk();
         same.exchanges[0].request_headers = vec![("x-city".into(), "Paris".into())];
         let mut with_header = chain();
         with_header.steps[2].fields.push(Field { loc: Loc::Header("x-city".into()), class: Class::Unconfirmed { value: "Paris".into() } });
-        let named = applied(&with_header, &same, &said_in(r#"{"fields":[{"step":2,"at":"header:x-city","is":"input:dest"}]}"#));
+        let named = applied(&with_header, &same, &Default::default(), &said_in(r#"{"fields":[{"step":2,"at":"header:x-city","is":"input:dest"}]}"#));
         assert!(named.steps.last().unwrap().fields.iter().any(|f| f.loc == Loc::Header("x-city".into()) && matches!(&f.class, Class::Input { name, .. } if name == "dest")));
+
+        // A header the page keeps in its storage is the session's; one it does not keep is not, whatever is said.
+        let mut kept = unbrowse_learn::sandbox::Storage::default();
+        kept.local.insert("visitor".into(), "\"00-aa-bb-01\"".into());
+        let session = r#"{"fields":[{"step":2,"at":"header:traceparent","is":"session"}]}"#;
+        let rows = chain_of(&chain(), &walk(), &kept, "search stays");
+        assert_eq!(rows["steps"][2]["values"][2]["page_keeps_it_as"], "visitor");
+        let g2 = applied(&chain(), &walk(), &kept, &said_in(session));
+        assert!(g2.steps.last().unwrap().fields.iter().any(|f| f.class == Class::Minted { name: "traceparent".into() }) && !g2.steps.last().unwrap().is_page_signed());
+        assert!(applied(&chain(), &walk(), &Default::default(), &said_in(session)).steps.last().unwrap().is_page_signed());
 
         let hotels = |city: &str| Some(serde_json::json!({ "hotels": (0..12).map(|n| format!("{city} house number {n}")).collect::<Vec<_>>() }));
         let asked = vec!["paris".to_string()];
         let mut propose = |_: &serde_json::Value| Some(said.to_string());
         let mut hears = |_: &Graph, i: &HashMap<String, String>| hotels(if i["dest"] == "paris" { "riverside" } else { "harbour" });
-        let kept = proposed(route(), &walk(), "search stays", &asked, "tokyo", &mut propose, &mut hears);
+        let kept = proposed(route(), &walk(), &Default::default(), "search stays", &asked, "tokyo", &mut propose, &mut hears);
         assert_eq!((kept.graph.steps.len(), kept.steps, kept.plain_trial), (2, 2, Some(true)));
         let mut deaf = |_: &Graph, _: &HashMap<String, String>| hotels("riverside");
-        assert_eq!(proposed(route(), &walk(), "search stays", &asked, "tokyo", &mut propose, &mut deaf).graph.steps.len(), 3, "the same answer for both words");
+        assert_eq!(proposed(route(), &walk(), &Default::default(), "search stays", &asked, "tokyo", &mut propose, &mut deaf).graph.steps.len(), 3, "the same answer for both words");
         let mut refuses = |_: &Graph, _: &HashMap<String, String>| None;
-        assert_eq!(proposed(route(), &walk(), "search stays", &asked, "tokyo", &mut propose, &mut refuses).graph.steps.len(), 3);
+        assert_eq!(proposed(route(), &walk(), &Default::default(), "search stays", &asked, "tokyo", &mut propose, &mut refuses).graph.steps.len(), 3);
         // A plain chain deaf to its caller, on a page that hears: the last step alone, made by the page.
         let mut plain = route();
         plain.graph = g.clone();
@@ -465,6 +523,6 @@ mod tests {
         assert_eq!(made_by_the_page(plain.clone(), &walk(), &asked, "tokyo", &mut hears).graph.steps.len(), 2, "it hears already");
         assert_eq!(made_by_the_page(plain, &walk(), &asked, "tokyo", &mut deaf).graph.steps.len(), 2, "the page's own call is deaf too");
         let mut silent = |_: &serde_json::Value| None;
-        assert_eq!(proposed(route(), &walk(), "search stays", &asked, "tokyo", &mut silent, &mut hears).graph.steps.len(), 3, "no proposer, no change");
+        assert_eq!(proposed(route(), &walk(), &Default::default(), "search stays", &asked, "tokyo", &mut silent, &mut hears).graph.steps.len(), 3, "no proposer, no change");
     }
 }
