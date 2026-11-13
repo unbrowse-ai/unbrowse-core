@@ -721,19 +721,26 @@ pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url
     // site's, not the ask: its answers say it whatever was asked.
     let path = path.to_lowercase();
     let pieces: Vec<String> = url::Url::parse(url).ok().and_then(|u| u.path_segments().map(|s| s.map(str::to_lowercase).collect())).unwrap_or_default();
-    let asked = given.values().cloned().chain(page_values(url));
     // Each value's words, said together: a value is said where one string says more than half its words (`macbook air`
     // by `MacBook Air M1`, not by every `Air Purifier`; a sentence by a page that leaves out one code of it).
-    let words: Vec<Vec<String>> = asked
-        .map(|v| {
-            v.split(|c: char| !c.is_alphanumeric())
-                .map(str::to_lowercase)
-                .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
-                .filter(|w| !path.contains(w.as_str()) && !pieces.contains(w))
-                .collect::<Vec<_>>()
-        })
-        .filter(|ws| !ws.is_empty())
-        .collect();
+    let words_of = |v: &str, the_sites: &dyn Fn(&String) -> bool| -> Vec<String> {
+        v.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic))
+            .filter(|w| !the_sites(w))
+            .collect()
+    };
+    let in_the_call = |w: &String| path.contains(w.as_str());
+    let names_the_page = |w: &String| in_the_call(w) || pieces.contains(w);
+    let mut words: Vec<Vec<String>> = given.values().map(|v| words_of(v, &names_the_page)).filter(|ws| !ws.is_empty()).collect();
+    // A piece of the page's address is the site's own word (`search`) only beside a value that says more: where the
+    // caller's one word is itself a piece of the address (`/search/climate`), it is the ask, and the answer is held to
+    // it. Without it the answer would be judged by the page's settings alone (`?searching=all_posts`), which no answer
+    // says.
+    if words.is_empty() {
+        words = given.values().map(|v| words_of(v, &in_the_call)).filter(|ws| !ws.is_empty()).collect();
+    }
+    words.extend(page_values(url).iter().map(|v| words_of(v, &names_the_page)).filter(|ws| !ws.is_empty()));
     // An empty list says nothing either way: the site may hold nothing for the ask.
     fn lists(v: &Value) -> bool {
         match v {
