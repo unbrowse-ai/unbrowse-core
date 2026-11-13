@@ -1726,47 +1726,76 @@ mod session_header_tests {
 /// Pairs each exchange in `a` with the same request in `b`: same method, host and
 /// number of path segments, most segments equal, at least one. Each `b` exchange
 /// pairs at most once, so requests that arrive in a different order still pair.
+///
+/// A pair holds only where each is the other's best: the request of `b` that `a`'s call is most like must itself
+/// be most like that call, among all of `a`. Several calls may share an address (the operations of one endpoint),
+/// and a walk may never have made one of them: the best of what it did make is then some other call, which is
+/// more like its own twin in `a` than like this one. That is no pair, and a call the other walk never made is a
+/// call seen once. And a path that differs at a piece the walk cannot source (`find_origin_on`, or what the page
+/// was asked) is another address: only a value moves. This is the one reader for "the same call on another walk" (`the_same_call_there`).
 fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
+    align_asked(a, b, &[], None)
+}
+
+/// `align`, knowing more of what `a` was asked than its typed inputs say (`asked`: the values its page's address
+/// carried, which a walk reached by address never typed), and what stands in their place on `b` where that is known
+/// (`now`): a piece that is an asked value moved only where `b`'s piece is the value it moved to.
+fn align_asked(a: &Trace, b: &Trace, asked: &[String], now: Option<&str>) -> HashMap<usize, usize> {
+    // What each request sends, read once: the pieces of its path, and its values with their places.
+    let sent = |e: &Exchange| -> Vec<Slot> { slots(e).into_iter().filter(|s| !matches!(s.loc, Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_))).collect() };
+    let pieces = |e: &Exchange| -> Vec<String> { e.url.path_segments().map(|s| s.map(String::from).collect()).unwrap_or_default() };
+    let (sa, sb): (Vec<Vec<Slot>>, Vec<Vec<Slot>>) = (a.exchanges.iter().map(sent).collect(), b.exchanges.iter().map(sent).collect());
+    let (pa, pb): (Vec<Vec<String>>, Vec<Vec<String>>) = (a.exchanges.iter().map(pieces).collect(), b.exchanges.iter().map(pieces).collect());
+    // How alike two requests are, when they can be the same request at all: mostly by the pieces of the path they
+    // share, then by the values they send alike in the same places (an operation's name, a query's text).
+    let alike = |i: usize, j: usize| -> Option<usize> {
+        let (ea, eb) = (&a.exchanges[i], &b.exchanges[j]);
+        let comparable = ea.method == eb.method && ea.url.host() == eb.url.host() && pa[i].len() == pb[j].len();
+        let score = pa[i].iter().zip(&pb[j]).filter(|(x, y)| x == y).count();
+        if !(comparable && score >= 1) {
+            return None;
+        }
+        let sent_alike = sa[i].iter().filter(|x| sb[j].iter().any(|y| y.loc == x.loc && y.value == x.value)).count();
+        Some(score * 10_000 + sent_alike.min(9_999))
+    };
     let mut pairs = HashMap::new();
     let mut used = vec![false; b.exchanges.len()];
-    for (i, ea) in a.exchanges.iter().enumerate() {
-        let sa: Vec<&str> = ea.url.path_segments().map(|s| s.collect()).unwrap_or_default();
-        let best = b.exchanges.iter().enumerate().filter(|(j, _)| !used[*j]).filter_map(|(j, eb)| {
-            let sb: Vec<&str> = eb.url.path_segments().map(|s| s.collect()).unwrap_or_default();
-            let comparable = ea.method == eb.method
-                && ea.url.host() == eb.url.host()
-                && sa.len() == sb.len();
-            let score = sa.iter().zip(&sb).filter(|(x, y)| x == y).count();
-            if !(comparable && score >= 1) {
-                return None;
-            }
-            // Two addresses that differ are the same call only where they differ by what the caller asked: the
-            // piece of the first is one of its walk's values (`/search/lamps` beside `/search/chairs`). Another
-            // operation under the same prefix (`/api/27015/FlightList` beside `/api/27015/FlightCalendar`) is
-            // another call, and held against this one would make every value of it look as if it had moved.
-            let asked = |piece: &str| {
-                let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().to_lowercase();
-                a.inputs.iter().any(|i| i.value.chars().count() >= 2 && said.contains(&i.value.to_lowercase()))
-            };
-            if sa.iter().zip(&sb).any(|(x, y)| x != y && !asked(x)) {
-                return None;
-            }
-            // Several calls may share an address (the operations of one endpoint): the same call is the one that
-            // sends most of the same values in the same places, an operation's name or a query's text among them.
-            let (va, vb) = (slots(ea), slots(eb));
-            let sent_alike = va.iter().filter(|x| !matches!(x.loc, Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_))).filter(|x| vb.iter().any(|y| y.loc == x.loc && y.value == x.value)).count();
-            Some((score * 10_000 + sent_alike.min(9_999), j))
-        });
+    for i in 0..a.exchanges.len() {
         // Highest score, and the earliest unused among equals.
-        if let Some((_, j)) = best.fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
+        let best = (0..b.exchanges.len()).filter(|j| !used[*j]).filter_map(|j| alike(i, j).map(|score| (score, j))).fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
             Some((s, _)) if s >= score => acc,
             _ => Some((score, j)),
-        }) {
+        });
+        let Some((score, j)) = best else { continue };
+        // A piece of the path that differs is a value only where the walk says whose: what the page was asked, or
+        // something an earlier answer handed over. One with no such source is the address itself, and two addresses
+        // are two calls (`/resource/Search/get/` beside `/resource/Topic/get/`). Asked of the one pair chosen: where
+        // a value came from is read from every answer before it.
+        let is = |piece: &str, value: &str| {
+            let plain = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().replace('+', " ");
+            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || plain.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(value))
+        };
+        let a_value = |x: &str, y: &str| {
+            let moved = a.inputs.iter().map(|inp| &inp.value).chain(asked).any(|v| is(x, v)) && now.is_none_or(|w| is(y, w));
+            moved || find_origin_on(a, i, x, None).is_some()
+        };
+        if !pa[i].iter().zip(&pb[j]).all(|(x, y)| x == y || a_value(x, y)) {
+            continue;
+        }
+        // Its best must hold it as dear: no call of `a` is more like that request than this one is.
+        if (0..a.exchanges.len()).filter_map(|k| alike(k, j)).all(|other| other <= score) {
             pairs.insert(i, j);
             used[j] = true;
         }
     }
     pairs
+}
+
+/// The request of `b` that is the same call as `a`'s `i`th, if `b` made it: the one reader for "the same call on
+/// another walk" (`align`), for whoever asks it of one call. `asked` is what `a`'s page was asked beyond what was
+/// typed in it, and `now` what `b`'s was asked in its place, where the caller knows.
+pub fn the_same_call_there(a: &Trace, i: usize, b: &Trace, asked: &[String], now: Option<&str>) -> Option<usize> {
+    align_asked(a, b, asked, now).get(&i).copied()
 }
 
 fn url_template(ex: &Exchange, fields: &[Field]) -> String {
@@ -3037,5 +3066,33 @@ mod held_tests {
         let trace = Trace { exchanges: vec![page], inputs: vec![crate::trace::Input::new("search", "coffee shops")] };
         let g = build(std::slice::from_ref(&trace), |e| e.url.path().starts_with("/maps/search/")).unwrap();
         assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Path(2) && matches!(&f.class, Class::Input { name, .. } if name == "search")), "{:?}", g.steps[0].fields);
+    }
+    /// The walk that exposed it: a news site's search and its breaking-news ticker are two operations at one
+    /// address. A second walk that met the site's door made only the ticker, and the builder paired the search with
+    /// it as "the same request": the operation's name read as a value that moves, and the route then asked for the
+    /// ticker. A walk that never made the call pairs nothing, and the call is read as seen once.
+    #[test]
+    fn a_call_pairs_only_with_the_same_call_on_the_other_walk() {
+        let call = |url: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let search = |word: &str| call(&format!("https://news.example/graphql?operationName=SearchQuery&variables=%7B%22query%22%3A%22{word}%22%2C%22start%22%3A1%7D"));
+        let ticker = || call("https://news.example/graphql?operationName=BreakingTicker&variables=%7B%7D");
+        let first = Trace { exchanges: vec![ticker(), search("climate")], inputs: vec![crate::trace::Input::new("search", "climate")] };
+        let behind_a_door = Trace { exchanges: vec![ticker(), ticker()], inputs: vec![] };
+        let pairs = align(&first, &behind_a_door);
+        assert_eq!(pairs.get(&0), Some(&0), "the ticker is the ticker");
+        assert_eq!(pairs.get(&1), None, "the search was never made there");
+        let again = Trace { exchanges: vec![search("election"), ticker()], inputs: vec![] };
+        assert_eq!(align(&first, &again).get(&1), Some(&0), "the same search for another word");
     }
 }

@@ -118,6 +118,7 @@ so nothing showed until someone timed a call or read an answer.
   | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
+  | Is this the same call on another walk? | `graph::the_same_call_there` (`align`): each is the other's best match, and a path piece that differs is one the walk can source; a step against a request is `same_call` in the node |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
   | Is this step a value of the caller's? | `Action::gives_a_value` (text typed, an option selected, a radio or box chosen by a click) |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |

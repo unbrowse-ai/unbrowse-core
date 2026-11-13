@@ -2225,9 +2225,10 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     // Another walk of the page already in memory that made this call too is a second sighting of it (the walk for a
     // second word, made behind every learn): the builder settles from the two what one walk leaves unexplained. A
     // value the same on both is the site's constant; one that moved is traced to whatever handed it over each time.
-    let again = history.iter().map(|(t, _)| t).find(|t| {
-        t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status))
-    });
+    // Made this call: the same call by the one reader for that (`graph::the_same_call_there`), never just some call
+    // at its address. A walk that met a door made the page's other calls and not this one.
+    let here = trace.exchanges.iter().position(|e| e.method == target.method && e.url == target.url && e.request_body == target.request_body);
+    let again = history.iter().map(|(t, _)| t).find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
     let sightings: Vec<Trace> = std::iter::once(trace.clone()).chain(again.cloned()).collect();
     if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
@@ -4239,23 +4240,6 @@ fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url, body: Opti
         && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g)
         && at.query_pairs().all(|(k, v)| filled(&v) || u.query_pairs().find(|(gk, _)| *gk == k).is_none_or(|(_, gv)| gv == v))
         && names_the_same_operation(step, u, body)
-}
-
-/// Whether a request is at `step`'s address and names its operation, whatever else it sends: the call as a walk of
-/// the same page for another word makes it. `same_call` holds a request to every value the step fixes in its query,
-/// and on that other walk some of those are the other word's (the word inside a longer value, the page's address
-/// sent along).
-fn same_address(step: &unbrowse_learn::Step, method: &str, u: &url::Url, body: Option<&str>) -> bool {
-    let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return false };
-    if !step.method.eq_ignore_ascii_case(method) || at.host_str() != u.host_str() {
-        return false;
-    }
-    let pieces = |x: &url::Url| -> Vec<String> {
-        x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default()
-    };
-    let filled = |v: &str| v.starts_with('{') && v.ends_with('}');
-    let (want, got) = (pieces(&at), pieces(u));
-    want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g) && names_the_same_operation(step, u, body)
 }
 
 /// The walk's candidates without the rejected calls.
