@@ -537,7 +537,9 @@ pub enum Part {
     /// A value the page read off the clock (a request id): `template` holds `{ms}`, `{s}` and `{dN}` (N random
     /// digits), and is rendered anew on every call.
     Fresh { template: String },
-    /// A literal, kept as it was. Only an empty one is fitted: any other could be a per-call value frozen.
+    /// A literal, kept as it was: an empty string (a page joins a present part with an absent one), or a constant the
+    /// sending script holds (`fit_by_search_with`'s `constants`) — a value the site ships to everyone, verified like
+    /// any part by rebuilding every other sighting, so a per-call value frozen into one sighting is never kept.
     Constant { value: String },
     /// A value the call's own address sends, by its key: the request's as it stands when the value is made, so a
     /// caller's word and the call's own time are hashed as they are sent.
@@ -633,14 +635,25 @@ pub struct Sighting<'a> {
 
 /// The most candidates a search hashes: enough for four parts of a busy call, and over in a moment.
 const MOST_TRIED: usize = 6_000_000;
+/// The most constants a sending script offers the search, and the longest each: a salt is short, and a script's own
+/// literals are few that matter; the bound keeps the search over in a moment whatever the bundle's size.
+const MOST_CONSTANTS: usize = 64;
+const MOST_PART: usize = 64;
+
+/// [`fit_by_search_with`] with no constants of the page's code: the search over what the call itself carries alone.
+pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
+    fit_by_search_with(sightings, own, &[])
+}
 
 /// A recipe for a value the page's code made, found by search where no probe saw what was hashed: the value is a
 /// hash by its length, and what a page hashes into a signature is what the call itself carries (its query values,
-/// its body, the pieces of its session's cookies), joined by a separator. Every ordered choice of two to four of
-/// those is hashed and held against the first sighting; one that matches is kept only if it rebuilds every other
-/// sighting too, and there must be another: one sighting could be a coincidence of parts. `own` is the key the value
-/// itself sits under, which a page cannot have hashed. Search proposes; the walk's own values verify.
-pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
+/// its headers, its body, the pieces of its session's cookies) and the constants the page's own code holds
+/// (`constants`: the string literals of the script that sent the call, a salt a site ships to everyone), joined by a
+/// separator. Every ordered choice of two to four of those is hashed and held against the first sighting; one that
+/// matches is kept only if it rebuilds every other sighting too, and there must be another: one sighting could be a
+/// coincidence of parts. `own` is the key the value itself sits under, which a page cannot have hashed. Search
+/// proposes; the walk's own values verify.
+pub fn fit_by_search_with(sightings: &[Sighting<'_>], own: &str, constants: &[String]) -> Option<Recipe> {
     let (first, rest) = sightings.split_first()?;
     if rest.is_empty() || !first.value.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -675,6 +688,19 @@ pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
     for (name, value) in first.request.headers.iter().filter(|(k, v)| !k.eq_ignore_ascii_case("cookie") && !crate::slots::is_browser_header(k) && (1..=256).contains(&v.len())).take(24) {
         held.push((Part::Header { name: name.clone() }, value.clone()));
     }
+    // The constants the sending script holds, each as it is and split on the separators the search joins by: a page
+    // writes a salt bundled with its delimiter (`":key"`, `"&sign="`), and the uniform-join search needs the piece
+    // without the delimiter. A page ships the same constant to everyone, so it is kept as fixed text in the body.
+    let mut consts: Vec<String> = Vec::new();
+    for literal in constants {
+        for piece in std::iter::once(literal.as_str()).chain(["&", "|", ":", "=", ","].iter().flat_map(|sep| literal.split(sep))) {
+            if (1..=MOST_PART).contains(&piece.len()) && !consts.iter().any(|c| c == piece) {
+                consts.push(piece.to_string());
+            }
+        }
+    }
+    consts.truncate(MOST_CONSTANTS);
+    held.extend(consts.into_iter().map(|value| (Part::Constant { value: value.clone() }, value)));
     held.retain(|(_, v)| !v.is_empty());
     let mut tried = 0usize;
     let holds = |recipe: &Recipe| rest.iter().all(|s| compute_with(recipe, s.request, s.body, s.cookies, 0, |_| String::new()).as_deref() == Some(s.value));
@@ -1029,6 +1055,37 @@ mod tests {
         // A third call, a value never seen, its own time: the recipe makes what the page would have.
         let third = call("1794402699999", "ladle");
         assert_eq!(compute_with(&recipe, &third, None, &[], 0, |_| String::new()), Some(made("1794402699999", "ladle")));
+    }
+
+    /// A signature over the clock, the query and a constant the sending script holds (a salt a page ships to
+    /// everyone, the matrix's `signed-standard`): found when that constant is offered, and rebuilt for a value never
+    /// seen. The constant is offered as the script wrote it (`":fixture-key"`) and split on the search's separators,
+    /// so the uniform join finds the piece. A literal of another script is never a part: only the sender's is
+    /// offered, as the recording names it.
+    #[test]
+    fn a_signature_over_the_clock_the_query_and_a_literal_of_the_sending_script_is_fitted() {
+        let made = |ts: &str, q: &str| Algo::Sha256.hash(&format!("{ts}:{q}:fixture-key"));
+        let call = |ts: &str, q: &str| crate::replay::Request {
+            method: "GET".into(),
+            url: url::Url::parse_with_params("https://shop.example/api/signed-standard/search", &[("q", q)]).unwrap(),
+            exchange: 0,
+            headers: vec![("x-ts".into(), ts.into()), ("user-agent".into(), "Mozilla/5.0".into())],
+            body: None,
+        };
+        let (one, two) = (made("1794402610160", "kettle"), made("1794402629232", "teapot"));
+        let (first, second) = (call("1794402610160", "kettle"), call("1794402629232", "teapot"));
+        let sightings = [Sighting { value: &one, request: &first, body: None, cookies: &[] }, Sighting { value: &two, request: &second, body: None, cookies: &[] }];
+        // The sender script's literals, as `slice::literals` reads them: the salt is bundled with its delimiter.
+        let senders = vec!["SHA-256".to_string(), ":".to_string(), ":fixture-key".to_string()];
+        assert!(fit_by_search(&sightings, "").is_none(), "without the script's constant, no request part makes it");
+        let recipe = fit_by_search_with(&sightings, "", &senders).expect("a recipe over the clock, the query and the salt");
+        assert_eq!(recipe.separator, ":");
+        assert_eq!(recipe.parts, vec![Part::Header { name: "x-ts".into() }, Part::Query { key: "q".into() }, Part::Constant { value: "fixture-key".into() }]);
+        let third = call("1794402699999", "ladle");
+        assert_eq!(compute_with(&recipe, &third, None, &[], 0, |_| String::new()), Some(made("1794402699999", "ladle")));
+        // A literal of another script (the salt lives only in the sender) is never offered, so it is never a part.
+        let elsewhere = vec!["SHA-256".to_string(), "x-other".to_string()];
+        assert!(fit_by_search_with(&sightings, "", &elsewhere).is_none(), "another script's literals do not make it");
     }
 
     /// Two scripts spell the header's name: one lists it among the headers a logger may read, the other writes it.

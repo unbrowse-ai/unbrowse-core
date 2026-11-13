@@ -290,6 +290,14 @@ impl Recording {
         self.initiator_of(exchange)?.all_frames().find_map(|f| self.script(f).map(|s| (s, f)))
     }
 
+    /// The script and place that sent the first request this recording holds of `method` to `url`: the same as
+    /// [`sent_by`], found by what was sent rather than by an exchange of this recording's own trace, so a caller
+    /// holding a call read from a trace whose doors were struck out (the lab's) can still name its sender.
+    pub fn sent_by_value(&self, method: &str, url: &str) -> Option<(&Script, &StackFrame)> {
+        let hit = self.sent.iter().find(|s| s.method.eq_ignore_ascii_case(method) && s.url == url)?;
+        hit.initiator.as_ref()?.all_frames().find_map(|f| self.script(f).map(|s| (s, f)))
+    }
+
     /// The storage of `origin` at `at` (`settle` or `end`).
     pub fn storage_at(&self, at: &str, origin: &str) -> Option<&StorageSnapshot> {
         self.storage.iter().find(|s| s.at == at && s.origin == origin)

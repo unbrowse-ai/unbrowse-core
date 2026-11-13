@@ -680,7 +680,8 @@ mod one_row {
                         };
                         let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect();
                         let body = route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) }));
-                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
+                        let over_scripts: Vec<String> = route.body.as_ref().map(|b| b.tests.iter().flat_map(|t| t.over_scripts.clone()).collect()).unwrap_or_default();
+                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
                     }
                 }
             };

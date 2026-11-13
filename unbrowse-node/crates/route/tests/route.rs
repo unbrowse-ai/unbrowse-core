@@ -594,10 +594,10 @@ fn a_test_is_of_a_step_the_body_has_and_keeps_shapes() {
     assert_eq!(Shape::of("tok_9f8e-7d"), Shape { len: 11, of: Chars::Token });
     let seen = |at: Place, from: Source| Seen { at, from, shape: Shape::of("lamp") };
     let mut route = searched(false);
-    route.tests = vec![Test { step: "search".into(), sightings: vec![Sighting { seen: vec![seen(Place::Query("q".into()), Source::Caller), seen(Place::Header("x-client".into()), Source::Fixed)] }] }];
+    route.tests = vec![Test { step: "search".into(), sightings: vec![Sighting { seen: vec![seen(Place::Query("q".into()), Source::Caller), seen(Place::Header("x-client".into()), Source::Fixed)] }], over_scripts: Vec::new() }];
     assert_eq!(route.refused(), None, "a fixed value may sit in the step's own text");
     route.tests[0].sightings[0].seen.push(seen(Place::Header("x-token".into()), Source::Read));
     assert!(route.refused().is_some_and(|why| why.contains("where the step has no hole")), "{:?}", route.refused());
-    route.tests = vec![Test { step: "other".into(), sightings: Vec::new() }];
+    route.tests = vec![Test { step: "other".into(), sightings: Vec::new(), over_scripts: Vec::new() }];
     assert!(route.refused().is_some_and(|why| why.contains("step other")), "{:?}", route.refused());
 }
