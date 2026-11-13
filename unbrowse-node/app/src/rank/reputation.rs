@@ -21,17 +21,16 @@
 //!   (h `SPEND_HALF`) and its spread, the distinct routes and sites it paid for (h `SPREAD_HALF`). Each is increasing,
 //!   and each must be there for any weight; `g`'s shape is the client's default while `rating.payer_weight` is OPEN. A
 //!   ring that pays only itself earns no standing.
-//! - **A passed use counts in shared reputation from any payer with standing** (R5.3), weighted by `w(j)`, unless the
-//!   payer is serving a canary penalty or the line was a canary. Those sums are the entry's `P`, its pass rate and the
-//!   incumbent default's evidence. **Switch evidence** (R5.18) is the same uses less those by payers linked to the
+//! - **A passed use counts in shared reputation from any payer with standing** (R5.3), weighted by `w(j)`. Those sums
+//!   are the entry's `P`, its pass rate and the incumbent default's evidence. **Switch evidence** (R5.18) is the same uses less those by payers linked to the
 //!   entry's contributor: a challenger's `P_c` and `F_c`, and its counted uses. An entry with fewer than
 //!   `UNVERIFIED_USES` counted uses is unverified (R3.36).
-//! - **A failure counts only from a verified person** (R1.33, R5.4), at most once per person per route per epoch,
-//!   weighted the same way, and in switch evidence only from one not linked to the contributor. No proof of
-//!   personhood is chosen yet (R1.34), so the hook (`Personhood`) verifies nobody, and failures reach shared reputation
-//!   from nobody. A failure this node saw demotes the entry in this node only, for `LOCAL_DEMOTION` (`Demoted`).
-//! - **The pass rate** is `θ̂ = (a₀ + P) / (a₀ + b₀ + P + F)` (R5.16), with `P` and `F` each use's weight, decayed by
-//!   `δ` per epoch (`decay`, a half-life of `HALF_LIFE` epochs). Volume enters only as evidence, never as a term.
+//! - **No failure reaches shared reputation.** A failed call is free and reported off chain
+//!   (`decide.failures-reported-off-chain`, telemetry's `route_failed`), and a failure this node saw demotes the entry
+//!   in this node only, for `LOCAL_DEMOTION` (`Demoted`). Shared failure complaints, with the personhood hook that
+//!   verified nobody, are gone (the owner's answer to Q2, `decide.match-plan-answers`), so `F` below is zero.
+//! - **The pass rate** is `θ̂ = (a₀ + P) / (a₀ + b₀ + P + F)` (R5.16), with `P` each use's weight, decayed by `δ` per
+//!   epoch (`decay`, a half-life of `HALF_LIFE` epochs), and `F` zero. Volume enters only as evidence, never as a term.
 //! - **The default** is a route's earliest live listing until a challenger shows `P(θ_c − θ_i > SWITCH_MARGIN) ≥
 //!   SWITCH_CONFIDENCE` under the Beta posteriors, tested at every epoch (R5.17): any live entry may challenge, with no
 //!   evidence floor, since the posterior already shrinks thin evidence. Ties keep the earlier listing. An entry that
@@ -40,14 +39,14 @@
 //!   contributor's travelling pass rate (R3.4, R5.5): only uses on domains whose escrow a wallet other than the
 //!   contributor claimed travel; uses on the contributor's own domain lift only its entries there, and uses on a
 //!   domain nobody claimed count for nobody.
-//! - **Canaries** are the disclosed operator's test calls (R5.8 to R5.10). A revealed set counts once its epoch has
-//!   closed, when the operator committed to it first. A payer that passed a known-bad canary or failed a known-good one
-//!   has no standing for `CANARY_PENALTY` epochs.
+//!
+//! There are no canaries: Settlement discloses no operator since route coins, and the commitments and reveals that
+//! nothing filled are gone (Q2).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use alloy::primitives::{keccak256, Address, B256};
+use alloy::primitives::{Address, B256};
 
 /// The ranking function's version (R5.20): two clients on the same version, reading the same chain, pick the same
 /// default.
@@ -76,14 +75,8 @@ pub const RECORD_WINDOW: u64 = 30;
 pub const AGE_HALF: f64 = 7.0;
 pub const SPEND_HALF: f64 = 0.5;
 pub const SPREAD_HALF: f64 = 5.0;
-/// Epochs a payer that misreported a canary has no standing (R5.10, `rating.canary_penalty`): the refund window.
-pub const CANARY_PENALTY: u64 = 30;
-/// Failures that count per verified person per route per epoch (R5.4, `rating.complaints_per_day`).
-pub const COMPLAINTS_PER_DAY: usize = 1;
 /// How long a failure that doesn't count in shared reputation demotes an entry in this node (`rating.local_demotion`).
 pub const LOCAL_DEMOTION: Duration = Duration::from_secs(2 * 3600);
-// One complaint per person per route per epoch is what `standings` keeps (`complained`).
-const _: () = assert!(COMPLAINTS_PER_DAY == 1);
 /// Cells of the grid the switch test integrates over: the margin is a whole number of them.
 const GRID: usize = 5000;
 
@@ -98,13 +91,6 @@ pub struct History {
     pub entries: Vec<Listed>,
     pub uses: Vec<Use>,
     pub links: Vec<Link>,
-    /// Failed uses the chain shows: claimed lines whose event marks them failed. A failed line pays nobody and
-    /// Settlement emits `Claimed` only for passed lines, so a failure of this Settlement never reaches the chain.
-    pub failures: Vec<Failure>,
-    /// The disclosed canary operator (R5.9): the platform.
-    pub canary_operator: Option<Address>,
-    pub canary_commitments: Vec<CanaryCommitment>,
-    pub canary_reveals: Vec<CanaryReveal>,
     /// Each site whose domain's escrow was claimed (`Domains.EscrowClaimed`), and the wallet that claimed it: what
     /// decides where a contributor's reputation travels (R5.5). A site missing here is unclaimed.
     pub escrow_claimed: HashMap<String, Address>,
@@ -150,79 +136,6 @@ pub enum Link {
     Key { wallet: Address, agent: Address },
 }
 
-/// A payer's report that a use of an entry failed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Failure {
-    pub entry: B256,
-    pub payer: Address,
-    pub epoch: u64,
-}
-
-/// The canary operator's commitment to an epoch's canary set, made before the epoch (R5.8).
-#[derive(Clone, Debug, PartialEq)]
-pub struct CanaryCommitment {
-    pub epoch: u64,
-    pub by: Address,
-    pub hash: B256,
-}
-
-/// An epoch's canary set, revealed after the epoch closed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CanaryReveal {
-    pub epoch: u64,
-    pub by: Address,
-    pub salt: B256,
-    pub canaries: Vec<Canary>,
-}
-
-/// One canary: a fetch of a public route whose answer was known good or known bad, and what its payer reported.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Canary {
-    pub entry: B256,
-    pub payer: Address,
-    pub good: bool,
-    pub passed: bool,
-}
-
-impl CanaryReveal {
-    /// The hash the operator commits to before the epoch: Keccak-256 over the epoch (8 bytes, big-endian), the salt,
-    /// then each canary's entry, payer, and known-good and passed bytes, in order.
-    pub fn commitment(&self) -> B256 {
-        let mut b = Vec::with_capacity(40 + self.canaries.len() * 54);
-        b.extend_from_slice(&self.epoch.to_be_bytes());
-        b.extend_from_slice(self.salt.as_slice());
-        for c in &self.canaries {
-            b.extend_from_slice(c.entry.as_slice());
-            b.extend_from_slice(c.payer.as_slice());
-            b.push(c.good as u8);
-            b.push(c.passed as u8);
-        }
-        keccak256(b)
-    }
-}
-
-impl Canary {
-    /// Whether the payer reported it wrong: passed a known-bad answer, or failed a known-good one.
-    pub fn misreported(&self) -> bool {
-        self.good != self.passed
-    }
-}
-
-/// Which payers are verified persons (R1.33). Which proofs count, and how a person is bound to a wallet, are OPEN
-/// (R1.34): this is where they plug in.
-pub trait Personhood {
-    fn verified(&self, payer: Address) -> bool;
-}
-
-/// No proof of personhood is chosen yet: nobody is verified, so failures reach shared reputation from nobody.
-pub struct NoProofYet;
-
-impl Personhood for NoProofYet {
-    fn verified(&self, _: Address) -> bool {
-        false
-    }
-}
-
 /// One entry's standing among its route's entries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Standing {
@@ -231,9 +144,8 @@ pub struct Standing {
     pub fee: f64,
     pub live: bool,
     pub counted_uses: u64,
-    /// The decayed, weighted passes and failures (`P`, `F`).
+    /// The decayed, weighted passes (`P`).
     pub passes: f64,
-    pub fails: f64,
     /// `θ̂`.
     pub pass_rate: f64,
     pub default: bool,
@@ -439,37 +351,12 @@ impl Record {
     }
 }
 
-/// Every route's standings at epoch `now`, from history `h`, with `people` saying who is a verified person.
-pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
+/// Every route's standings at epoch `now`, from history `h`.
+pub fn standings(h: &History, now: u64) -> Standings {
     let entries = &h.entries;
     let index: HashMap<B256, usize> = entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
     let contributor_of: HashMap<B256, Address> = entries.iter().map(|e| (e.id, e.contributor)).collect();
     let mut links = Links { graph: Graph::of(h, &contributor_of), near: HashMap::new() };
-
-    // Canary sets count once their epoch has closed, from the disclosed operator, matching the first commitment it
-    // made for that epoch.
-    let mut committed: BTreeMap<u64, B256> = BTreeMap::new();
-    for c in &h.canary_commitments {
-        if Some(c.by) == h.canary_operator {
-            committed.entry(c.epoch).or_insert(c.hash);
-        }
-    }
-    let mut canary_lines: HashSet<(Address, B256, u64)> = HashSet::new();
-    let mut misreported: HashMap<Address, Vec<u64>> = HashMap::new();
-    let mut revealed: HashSet<u64> = HashSet::new();
-    for r in &h.canary_reveals {
-        let counts = Some(r.by) == h.canary_operator && r.epoch < now && committed.get(&r.epoch) == Some(&r.commitment());
-        if !counts || !revealed.insert(r.epoch) {
-            continue;
-        }
-        for c in &r.canaries {
-            canary_lines.insert((c.payer, c.entry, r.epoch));
-            if c.misreported() {
-                misreported.entry(c.payer).or_default().push(r.epoch);
-            }
-        }
-    }
-    let penalised = |payer: Address, epoch: u64| misreported.get(&payer).is_some_and(|at| at.iter().any(|&m| m <= epoch && epoch < m + CANARY_PENALTY));
 
     // The routes: entries grouped by site and the words of what they do, in listing order.
     let mut keys: Vec<(String, BTreeSet<String>)> = Vec::new();
@@ -495,47 +382,25 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
     // same on every node.
     let mut uses: Vec<&Use> = h.uses.iter().filter(|u| index.contains_key(&u.entry)).collect();
     uses.sort_by(|a, b| (a.epoch, a.entry, a.payer, a.agent).cmp(&(b.epoch, b.entry, b.payer, b.agent)).then(a.amount.total_cmp(&b.amount)));
-    let mut failures: Vec<&Failure> = h.failures.iter().filter(|f| index.contains_key(&f.entry)).collect();
-    failures.sort_by_key(|f| (f.epoch, f.entry, f.payer));
     let mut records: HashMap<Address, Record> = HashMap::new();
     // epoch => (entry, weight, whether its payer isn't linked to the entry's contributor) for each use that counts in
-    // shared reputation (R5.3), and for each failure that does (R5.4). The unlinked ones are also switch evidence
-    // (R5.18).
+    // shared reputation (R5.3). The unlinked ones are also switch evidence (R5.18).
     let mut passes_in: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
-    let mut fails_in: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
-    let (mut u, mut f) = (0, 0);
-    let mut complained: HashSet<(Address, usize, u64)> = HashSet::new();
-    while u < uses.len() || f < failures.len() {
-        let epoch = match (uses.get(u), failures.get(f)) {
-            (Some(a), Some(b)) => a.epoch.min(b.epoch),
-            (Some(a), None) => a.epoch,
-            (None, Some(b)) => b.epoch,
-            (None, None) => break,
-        };
+    let mut u = 0;
+    while let Some(epoch) = uses.get(u).map(|x| x.epoch) {
         // Weights come from the record before this epoch; this epoch's lines join the record after.
         let mut joining = Vec::new();
         while let Some(x) = uses.get(u).filter(|x| x.epoch == epoch) {
             let i = index[&x.entry];
             let independent = !links.linked(x.payer, entries[i].contributor);
             let w = records.get(&x.payer).map_or(0.0, |r| r.weight(epoch));
-            let canary = canary_lines.contains(&(x.payer, x.entry, epoch));
-            if w > 0.0 && !canary && !penalised(x.payer, epoch) {
+            if w > 0.0 {
                 passes_in.entry(epoch).or_default().push((i, w, independent));
             }
-            if independent && !canary {
+            if independent {
                 joining.push((x.payer, x.amount, entries[i].site.clone(), route_of[i]));
             }
             u += 1;
-        }
-        while let Some(x) = failures.get(f).filter(|x| x.epoch == epoch) {
-            let i = index[&x.entry];
-            let w = records.get(&x.payer).map_or(0.0, |r| r.weight(epoch));
-            let counts = people.verified(x.payer) && w > 0.0 && !penalised(x.payer, epoch) && complained.insert((x.payer, route_of[i], epoch));
-            if counts {
-                let independent = !links.linked(x.payer, entries[i].contributor);
-                fails_in.entry(epoch).or_default().push((i, w, independent));
-            }
-            f += 1;
         }
         for (payer, amount, site, route) in joining {
             let r = records.entry(payer).or_default();
@@ -552,15 +417,15 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
     let delta = decay();
     let n = entries.len();
     // Shared reputation from every payer (R5.3), and the switch evidence from payers not linked to the contributor
-    // (R5.18), with the uses it counts (R3.36).
-    let (mut p, mut fl) = (vec![0.0f64; n], vec![0.0f64; n]);
-    let (mut pu, mut fu, mut counted) = (vec![0.0f64; n], vec![0.0f64; n], vec![0u64; n]);
+    // (R5.18), with the uses it counts (R3.36). No failure reaches either: `F` is zero.
+    let (mut p, mut pu, mut counted) = (vec![0.0f64; n], vec![0.0f64; n], vec![0u64; n]);
+    let no_failures = vec![0.0f64; n];
     let mut default: Vec<Option<usize>> = vec![None; keys.len()];
-    let start = entries.iter().map(|e| e.listed_epoch).chain(uses.iter().map(|u| u.epoch)).chain(failures.iter().map(|f| f.epoch)).min();
+    let start = entries.iter().map(|e| e.listed_epoch).chain(uses.iter().map(|u| u.epoch)).min();
     let live_at = |i: usize, e: u64| entries[i].listed_epoch <= e && entries[i].ended_epoch.is_none_or(|x| e < x);
     if let Some(start) = start.filter(|&s| s <= now) {
         for e in start..=now {
-            for x in p.iter_mut().chain(fl.iter_mut()).chain(pu.iter_mut()).chain(fu.iter_mut()) {
+            for x in p.iter_mut().chain(pu.iter_mut()) {
                 *x *= delta;
             }
             if let Some(closed) = e.checked_sub(1) {
@@ -571,16 +436,10 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
                         counted[i] += 1;
                     }
                 }
-                for &(i, w, unlinked) in fails_in.get(&closed).into_iter().flatten() {
-                    fl[i] += w;
-                    if unlinked {
-                        fu[i] += w;
-                    }
-                }
             }
             for (r, d) in default.iter_mut().enumerate() {
                 let live: Vec<usize> = members[r].iter().copied().filter(|&i| live_at(i, e)).collect();
-                *d = next_default(*d, &live, (&p, &fl), (&pu, &fu));
+                *d = next_default(*d, &live, (&p, &no_failures), (&pu, &no_failures));
             }
         }
     }
@@ -594,7 +453,6 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
         let c = contributors.entry(e.contributor).or_default();
         let into = if claimant == e.contributor { c.own.entry(site).or_default() } else { &mut c.travels };
         into.0 += p[i];
-        into.1 += fl[i];
     }
     let mut routes = Vec::with_capacity(keys.len());
     let mut by_entry = HashMap::new();
@@ -610,8 +468,7 @@ pub fn standings(h: &History, now: u64, people: &dyn Personhood) -> Standings {
                     live: live_at(i, now),
                     counted_uses: counted[i],
                     passes: p[i],
-                    fails: fl[i],
-                    pass_rate: rate(p[i], fl[i]),
+                    pass_rate: rate(p[i], 0.0),
                     default: default[r] == Some(i),
                     unverified: counted[i] < UNVERIFIED_USES,
                     listed_at: e.listed_at,
@@ -697,7 +554,6 @@ pub fn order<T>(s: &Standings, found: Vec<T>, of: impl Fn(&T) -> Candidate, read
             live: true,
             counted_uses: 0,
             passes: 0.0,
-            fails: 0.0,
             pass_rate: rate(0.0, 0.0),
             default: false,
             unverified: true,
@@ -887,7 +743,7 @@ mod tests {
         }
 
         fn at(&self, epoch: u64) -> Standings {
-            standings(&self.h, epoch, &NoProofYet)
+            standings(&self.h, epoch)
         }
     }
 
@@ -898,7 +754,7 @@ mod tests {
     fn entries_with_no_listing_read_are_never_one_route() {
         let mut t = Script::default();
         let (a, b) = (t.list(1, 1, "", "", 1), t.list(2, 2, "", "", 1));
-        let s = standings(&t.h, 5, &NoProofYet);
+        let s = standings(&t.h, 5);
         assert_eq!(s.routes.len(), 2);
         assert_ne!(s.route_of(a).map(|r| r.entries[0].entry), s.route_of(b).map(|r| r.entries[0].entry));
     }
@@ -1145,10 +1001,10 @@ mod tests {
         s.h.escrow_claimed.insert("claimed.example".into(), wallet(77));
         s.h.escrow_claimed.insert("own.example".into(), wallet(1));
         let st = s.at(11);
-        let (p, f) = (st.of(claimed).unwrap().passes, st.of(claimed).unwrap().fails);
-        assert_eq!(st.contributor_rate(wallet(1), "elsewhere.example"), rate(p, f), "only the domain another wallet claimed travels");
-        let (op, of) = (st.of(own).unwrap().passes, st.of(own).unwrap().fails);
-        assert_eq!(st.contributor_rate(wallet(1), "own.example"), rate(p + op, f + of), "its own domain lifts its entries there");
+        let p = st.of(claimed).unwrap().passes;
+        assert_eq!(st.contributor_rate(wallet(1), "elsewhere.example"), rate(p, 0.0), "only the domain another wallet claimed travels");
+        let op = st.of(own).unwrap().passes;
+        assert_eq!(st.contributor_rate(wallet(1), "own.example"), rate(p + op, 0.0), "its own domain lifts its entries there");
         assert!(st.of(open).unwrap().passes > 0.0, "the unclaimed domain's uses are real, and travel nowhere");
     }
 
@@ -1228,77 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_counts_only_from_a_verified_person_once_a_route_a_day() {
-        struct Only(Address);
-        impl Personhood for Only {
-            fn verified(&self, payer: Address) -> bool {
-                payer == self.0
-            }
-        }
-        let mut s = Script::default();
-        s.honest_payers(PAYERS, PAYERS + 2);
-        let x = s.list(1, 1, "shop.example", "search items", 1);
-        for _ in 0..5 {
-            s.h.failures.push(Failure { entry: x, payer: wallet(PAYERS), epoch: 4 });
-            s.h.failures.push(Failure { entry: x, payer: wallet(PAYERS + 1), epoch: 4 });
-        }
-        assert_eq!(standings(&s.h, 5, &NoProofYet).of(x).unwrap().fails, 0.0, "nobody is verified yet");
-        let verified = standings(&s.h, 5, &Only(wallet(PAYERS)));
-        let one = Record { lines: [(0, 7), (1, 7), (2, 7)].into(), spend: 0.21, sites: ["a.example", "b.example", "c.example"].map(String::from).into(), routes: [0, 1, 2].into(), first: Some(0) }.weight(4);
-        assert!((verified.of(x).unwrap().fails - one).abs() < 1e-12, "one complaint, from the verified person: {}", verified.of(x).unwrap().fails);
-        assert!(verified.of(x).unwrap().pass_rate < rate(0.0, 0.0));
-    }
-
-    #[test]
-    fn a_payer_that_misreports_a_canary_has_no_standing_for_the_penalty() {
-        let operator = wallet(5);
-        let mut s = Script::default();
-        s.h.canary_operator = Some(operator);
-        s.honest_payers(PAYERS, PAYERS + 30);
-        let x = s.list(1, 1, "shop.example", "search items", 1);
-        for e in 5..=6 {
-            for j in PAYERS..PAYERS + 30 {
-                s.pay(j, x, e);
-            }
-        }
-        let clean = s.at(7).of(x).unwrap().counted_uses;
-        assert_eq!(clean, 60);
-        let reveal = CanaryReveal { epoch: 4, by: operator, salt: id(9), canaries: vec![Canary { entry: x, payer: wallet(PAYERS), good: false, passed: true }] };
-        let mut cheat = s.h.clone();
-        cheat.canary_commitments.push(CanaryCommitment { epoch: 4, by: operator, hash: reveal.commitment() });
-        cheat.canary_reveals.push(reveal.clone());
-        assert_eq!(standings(&cheat, 7, &NoProofYet).of(x).unwrap().counted_uses, 58, "the payer that passed a known-bad answer counts for nothing");
-        assert_eq!(standings(&cheat, 4, &NoProofYet).of(x).unwrap().counted_uses, 0, "nothing yet: x's uses come later");
-        // Past the penalty, it counts again, once it has a record in the window again.
-        let mut later = cheat.clone();
-        for k in 0..RECORD_LINES {
-            later.uses.push(Use { entry: id(901 + k % 3), payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: 4 + CANARY_PENALTY - 1 });
-        }
-        for e in 4 + CANARY_PENALTY..4 + CANARY_PENALTY + 2 {
-            later.uses.push(Use { entry: x, payer: wallet(PAYERS), agent: wallet(PAYERS + 1_000_000), amount: FEE, epoch: e });
-        }
-        assert_eq!(standings(&later, 4 + CANARY_PENALTY + 2, &NoProofYet).of(x).unwrap().counted_uses, 60);
-        // A reveal that doesn't match the first commitment, or comes from anyone but the operator, changes nothing.
-        let mut wrong = s.h.clone();
-        wrong.canary_commitments.push(CanaryCommitment { epoch: 4, by: operator, hash: id(1) });
-        wrong.canary_commitments.push(CanaryCommitment { epoch: 4, by: operator, hash: reveal.commitment() });
-        wrong.canary_reveals.push(reveal.clone());
-        assert_eq!(standings(&wrong, 7, &NoProofYet).of(x).unwrap().counted_uses, clean);
-        let mut stranger = s.h.clone();
-        let theirs = CanaryReveal { by: wallet(6), ..reveal.clone() };
-        stranger.canary_commitments.push(CanaryCommitment { epoch: 4, by: wallet(6), hash: theirs.commitment() });
-        stranger.canary_reveals.push(theirs);
-        assert_eq!(standings(&stranger, 7, &NoProofYet).of(x).unwrap().counted_uses, clean);
-        // A canary line is the operator's test, never a use of the entry.
-        let mut planted = s.h.clone();
-        let good = CanaryReveal { epoch: 5, by: operator, salt: id(3), canaries: vec![Canary { entry: x, payer: wallet(PAYERS + 1), good: true, passed: true }] };
-        planted.canary_commitments.push(CanaryCommitment { epoch: 5, by: operator, hash: good.commitment() });
-        planted.canary_reveals.push(good);
-        assert_eq!(standings(&planted, 6, &NoProofYet).of(x).unwrap().counted_uses, 29);
-        assert_eq!(standings(&planted, 7, &NoProofYet).of(x).unwrap().counted_uses, 59);
-    }
-
-    #[test]
     fn the_switch_test_is_monotone_and_ties_keep_the_incumbent() {
         // More passes for a challenger never lose a switch it had won.
         let mut last = 0.0;
@@ -1367,7 +1152,7 @@ mod tests {
         let mut shuffled = s.h.clone();
         shuffled.uses.reverse();
         shuffled.entries.reverse();
-        let two = standings(&shuffled, 31, &NoProofYet);
+        let two = standings(&shuffled, 31);
         assert_eq!(one.routes, two.routes);
     }
 }

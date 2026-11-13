@@ -103,6 +103,21 @@ pub struct SignedListing {
 /// The most bytes a listing's response shape takes in its terms: listings travel many to a peer answer.
 const MAX_SHAPE_BYTES: usize = 4096;
 
+/// The most characters a listing's description holds (Q12, `decide.match-plan-answers`): a client rule, with nothing
+/// on the chain reading it. A listing is signed only within it (`SignedListing::signed`, `publish`), and a listing
+/// received from another node beyond it is never shown or ranked (`Proven::check`, which every reading of one passes).
+/// What an agent is shown of a description is cut at it too (`api::listed_text`).
+pub const MAX_DESCRIPTION_CHARS: usize = 1_000;
+
+/// Whether `description` fits a listing: at most `MAX_DESCRIPTION_CHARS` characters.
+pub fn description_fits(description: &str) -> Result<(), String> {
+    let n = description.chars().count();
+    if n > MAX_DESCRIPTION_CHARS {
+        return Err(format!("the listing's description is {n} characters, over the {MAX_DESCRIPTION_CHARS} a listing holds"));
+    }
+    Ok(())
+}
+
 /// The shape as terms carry it: whole when small, else cut to the depth that fits, deeper values named only by kind.
 pub fn bounded_shape(shape: Option<Value>) -> Option<Value> {
     fn cut(v: &Value, depth: usize) -> Value {
@@ -171,6 +186,7 @@ impl SignedListing {
 
     /// The same listing, signed by `key`.
     pub fn signed(mut self, key: &PrivateKeySigner, domain: &Eip712Domain) -> Result<SignedListing, String> {
+        description_fits(&self.terms.description)?;
         let sig = key.sign_hash_sync(&self.digest(domain)).map_err(|e| e.to_string())?;
         self.sig = format!("0x{}", hex::encode(sig.as_bytes()));
         Ok(self)
@@ -213,9 +229,10 @@ pub struct Proven {
 pub const MAX_DEPTH: usize = 24;
 
 impl Proven {
-    /// Checks what needs no chain: the signature is `identity`'s key, and the leaf is this listing's and is at its
-    /// index under the root. Returns the signer.
+    /// Checks what needs no chain: the description fits a listing (`MAX_DESCRIPTION_CHARS`), the signature is
+    /// `identity`'s key, and the leaf is this listing's and is at its index under the root. Returns the signer.
     pub fn check(&self, domain: &Eip712Domain, identity: Address) -> Result<Address, String> {
+        description_fits(&self.listing.terms.description)?;
         let signer = self.listing.signer(domain)?;
         if signer != identity {
             return Err("the listing isn't signed by its contributor's key".into());
@@ -1148,6 +1165,8 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     // The listed price, the node's fee: the least a use pays, and the price the entry takes on the chain when a claim
     // first credits it, which a line must pay to count (R4.33, R6.29). There is no fee on the chain to read.
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
+    // Within the description's bound even when the owner's wallet, not this node, signs it.
+    description_fits(description)?;
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let first = first_version(chain::owner_address(keys)?, who.key.is_none());
     let _held = BOOK.lock().await;
@@ -1656,6 +1675,29 @@ mod tests {
     fn proven_alone(l: SignedListing, d: &Eip712Domain) -> Proven {
         let leaf = l.leaf(d);
         Proven { listing: l, leaf, root: leaf, index: 0, proof: vec![] }
+    }
+
+    /// Q12: a description of 1,000 characters signs and is read; one of 1,001 is refused at signing, and a listing
+    /// another node signed with one is refused on reading, so it is never shown or ranked. Characters, not bytes.
+    #[test]
+    fn a_description_of_1000_characters_lists_and_1001_is_refused_on_both_sides() {
+        let key = PrivateKeySigner::random();
+        let d = domain(5042002, Address::repeat_byte(0x11));
+        let with = |n: usize| {
+            let mut l = listing(1);
+            l.terms.description = "é".repeat(n);
+            l
+        };
+        assert_eq!(MAX_DESCRIPTION_CHARS, 1_000);
+        let fits = with(1_000).signed(&key, &d).expect("1,000 characters sign");
+        assert_eq!(proven_alone(fits, &d).check(&d, key.address()).unwrap(), key.address(), "and are read");
+        let err = with(1_001).signed(&key, &d).unwrap_err();
+        assert!(err.contains("1001 characters"), "{err}");
+        // A node that skipped the rule signs one anyway: the reader refuses it before anything else.
+        let mut long = with(1_001);
+        long.sig = format!("0x{}", hex::encode(key.sign_hash_sync(&long.digest(&d)).unwrap().as_bytes()));
+        assert_eq!(long.signer(&d).unwrap(), key.address(), "a good signature");
+        assert!(proven_alone(long, &d).check(&d, key.address()).unwrap_err().contains("over the 1000"));
     }
 
     /// A signed listing checks against its contributor's key; changing any field it carries, or checking it on another

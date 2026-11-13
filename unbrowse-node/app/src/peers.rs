@@ -91,10 +91,10 @@ impl Registry for Registries {
 /// What this node answers when a seeker asks for a site's listings: its own signed listings for that site, each with
 /// its leaf, root and proof, whose entries are live on the chain; when the owner has turned on holding (§6 serving
 /// role) and the node isn't in light mode, the signed listings of the other contributors' routes it holds for that
-/// site; and, by default, the listings of the routes it fetched and keeps (R7.21, spec §103): a route stays findable
-/// while its contributor is offline, by whoever kept its body. A light node serves nothing for others (R1.11). Its own
-/// come first, then those it holds, then those it keeps: an answer carries what fits of them in that order
-/// (`unbrowse_net` bounds it).
+/// site; and, only when the owner turns it on (`serve_kept`, off by default), the listings of the routes it fetched and
+/// keeps (R7.21, spec §103): a route then stays findable while its contributor is offline, by whoever kept its body. A
+/// light node serves nothing for others (R1.11). Its own come first, then those it holds, then those it keeps: an
+/// answer carries what fits of them in that order (`unbrowse_net` bounds it).
 struct ServedListings(Arc<Node>);
 
 /// How long this node's own listings, as read from the chain, answer seekers before the chain is read again.

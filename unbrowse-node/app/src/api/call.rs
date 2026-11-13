@@ -662,7 +662,7 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             "contributor": paying.as_ref().map(|u| format!("{:#x}", u.contributor)),
             "served_by": paying.as_ref().and_then(|u| u.server).map(|s| format!("{s:#x}")),
             "cached": paying.is_none(),
-            "listed_as": listed_text(&f.listed_as, 300),
+            "listed_as": listed_text(&f.listed_as, crate::listing::MAX_DESCRIPTION_CHARS),
             "ran_on": "this node, under its own session: the node that served the body never sees the call",
         });
     }

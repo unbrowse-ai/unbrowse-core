@@ -82,7 +82,6 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     assert_eq!(h.entries.len(), 1);
     let e = &h.entries[0];
     assert_eq!((e.contributor, e.site.as_str(), e.what.as_str(), e.fee, e.ended_epoch), (c_addr, "shop.example", "Search items", 0.25, None));
-    assert_eq!(h.canary_operator, None, "Settlement names no platform since route coins, so no canary operator");
 
     // The standings from it: the entry is its route's only one, so it is the default (R5.17: a new route's default
     // is its earliest live listing), and unverified, below ranking.unverified_uses counted uses.
