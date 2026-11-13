@@ -657,6 +657,7 @@ pub fn replay_ledgered(
             return Err(ReplayError::Failed { step: n, url: req.url.to_string(), status: ex.status, body: body.to_string() });
         }
         steps.push((req.url.to_string(), ex.status));
+        crate::budget::note(&ex);
         responses.insert(step.exchange, ex);
     }
 
