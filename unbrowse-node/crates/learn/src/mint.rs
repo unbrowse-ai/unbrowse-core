@@ -225,12 +225,12 @@ pub fn most_for<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::time::Duration {
 /// command's own exit, and reading files, ends with the command on every system.
 pub fn ran(mut cmd: Command, most: std::time::Duration) -> Result<std::process::Output, String> {
     use std::process::Stdio;
-    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file = |what: &str| std::env::temp_dir().join(format!("unbrowse-program-{}-{n}.{what}", std::process::id()));
+    // What the program says may be a page's: files nobody can name beforehand, which only the owner may read.
+    let name = crate::sandbox::random_name().map_err(|e| e.to_string())?;
+    let file = |what: &str| std::env::temp_dir().join(format!("unbrowse-program-{name}.{what}"));
     let (out_path, err_path) = (file("out"), file("err"));
     let made = (|| -> std::io::Result<std::process::Child> {
-        let (out, err) = (std::fs::File::create(&out_path)?, std::fs::File::create(&err_path)?);
+        let (out, err) = (unbrowse_files::private::open(&out_path, false)?, unbrowse_files::private::open(&err_path, false)?);
         cmd.stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).spawn()
     })();
     let ended = made.map_err(|e| e.to_string()).and_then(|mut child| {

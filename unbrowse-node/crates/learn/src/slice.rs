@@ -194,10 +194,7 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
 /// definitions. None when no runtime is on the machine or the helper can't answer, and the scanner below carries on.
 fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
     let runtime = crate::sandbox::runtime()?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = crate::sandbox::scratch_dir("slice").ok()?;
     let answer = (|| -> Option<Slice> {
         std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
         std::fs::write(dir.join("helper.js"), AST_HELPER).ok()?;
@@ -208,7 +205,8 @@ fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
             "frame": producer.frame,
         });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        let out = std::process::Command::new(&runtime)
+        // The helper reads a site's scripts: it is held as the sandbox's children are, reading its own folder alone.
+        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir), false)?
             .arg(dir.join("helper.js"))
             .arg(dir.join("spec.json"))
             .current_dir(&dir)

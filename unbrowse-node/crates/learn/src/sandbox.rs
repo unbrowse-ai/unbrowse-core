@@ -47,16 +47,21 @@ fn script_ms() -> u64 {
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
-/// What a script may have of the runtime's bytes and hashes, made inside the context it runs in: the `Buffer`, `crypto`
-/// and `require` it returns are that context's own objects, and only strings cross to the runtime's. A runtime object
+/// What a script may have of the runtime's bytes and hashes, made inside the context it runs in: the `Buffer`, `crypto`,
+/// `require` and named hashes (`md5(text)` and the rest) it returns are that context's own, and only strings cross to
+/// the runtime's. A runtime object
 /// handed in whole is a way out of the context: its constructor's constructor is the runtime's own `Function`. Both
 /// harnesses start with this.
 const SHIMS: &str = r#"
+// Before any page's or program's code: a script that reaches this `process` signals no other process with it. The
+// runtime's permission flags don't cover signals.
+process.kill = undefined; process._kill = undefined;
 const installShims = (context) => {
   const nodeCrypto = require('crypto');
   const quietly = (f) => (...a) => { try { return f(...a); } catch (e) { return null; } };
   // shortcut: this Buffer is from/alloc/concat/isBuffer/byteLength/toString/equals over a Uint8Array; a program that
-  // calls more of Node's (readUInt32BE, write) fails and its call falls back to the browser, add the method then.
+  // calls more of Node's (readUInt32BE, write, a toString of a part) fails and its call falls back to the browser,
+  // add the method then.
   return require('vm').runInContext(`(function (enc, dec, hash, hmac) {
     'use strict';
     const toHex = (b) => { let s = ''; for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16); return s; };
@@ -73,7 +78,11 @@ const installShims = (context) => {
       static isBuffer(v) { return v instanceof Buffer; }
       static byteLength(v, e) { return Buffer.from(v, e).length; }
       static concat(list) { let n = 0; for (const b of list) n += b.length; const all = new Buffer(n); let at = 0; for (const b of list) { all.set(b, at); at += b.length; } return all; }
-      toString(e) { return known(dec(toHex(this), String(e || 'utf8')), 'Unknown encoding: ' + e); }
+      toString(e, start, end) {
+        // A part of the bytes is refused, not answered with the whole: a wrong value would pass for the program's.
+        if (start !== undefined || end !== undefined) throw new TypeError('Buffer.toString(encoding, start, end) is not given here');
+        return known(dec(toHex(this), String(e || 'utf8')), 'Unknown encoding: ' + e);
+      }
       equals(other) { return toHex(this) === toHex(other); }
     }
     const hexOf = (v, e) => (typeof v === 'string' ? known(enc(v, String(e || 'utf8')), 'Unknown encoding: ' + e) : toHex(Buffer.from(v)));
@@ -92,7 +101,15 @@ const installShims = (context) => {
       if (name === 'buffer') return { Buffer };
       throw new Error('the program may not require ' + name);
     };
-    return { Buffer, crypto, require };
+    // The primitives a page's own module calls (n.md5(x), base64(x)): a program names them directly.
+    const hashed = (alg) => (v) => crypto.createHash(alg).update(String(v)).digest('hex');
+    const encoded = (e) => (v) => Buffer.from(String(v), 'utf8').toString(e);
+    return {
+      Buffer, crypto, require,
+      md5: hashed('md5'), sha1: hashed('sha1'), sha256: hashed('sha256'), sha512: hashed('sha512'),
+      hmacSha256: (k, v) => crypto.createHmac('sha256', String(k)).update(String(v)).digest('hex'),
+      base64: encoded('base64'), base64url: encoded('base64url'), hex: encoded('hex'),
+    };
   })`, context)(
     quietly((s, e) => Buffer.from(s, e).toString('hex')),
     quietly((hex, e) => Buffer.from(hex, 'hex').toString(e)),
@@ -1392,20 +1409,15 @@ pub(crate) fn runtime() -> Option<String> {
     })
 }
 
-/// Whether this machine can run a bundle at all.
+/// Whether this machine can run a bundle at all: it has a runtime, and one that can be held (`contained`).
 pub fn available() -> bool {
-    runtime().is_some()
-}
-
-/// Whether `program` is Node itself, by its name: the one runtime whose flags are known here.
-fn is_node(program: &str) -> bool {
-    program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe"))
+    runtime().is_some_and(|r| permits(&r).0)
 }
 
 /// What the runtime can be denied: whether it has Node's permission model (`--permission`: no filesystem, child
 /// process or worker but what a flag grants), and whether that model also closes the network until `--allow-net`
-/// opens it. Asked of the runtime itself, once: which release has which flag is its business, and a runtime that takes
-/// the flag and doesn't enforce it is not one that has it.
+/// opens it. Asked of the runtime itself, once, whatever it is called: which release has which flag is its business,
+/// Node goes by other names (`nodejs`), and a runtime that takes the flag and doesn't enforce it is not one that has it.
 fn permits(runtime: &str) -> (bool, bool) {
     static ASKED: std::sync::Mutex<Vec<(String, (bool, bool))>> = std::sync::Mutex::new(Vec::new());
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1413,19 +1425,18 @@ fn permits(runtime: &str) -> (bool, bool) {
         return *known;
     }
     let denies = |flags: &[&str]| {
-        is_node(runtime)
-            && bare(runtime)
-                .args(flags)
-                .args(["-e", "process.exit(process.permission && !process.permission.has('child') ? 0 : 1)"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+        bare(runtime)
+            .args(flags)
+            .args(["-e", "process.exit(process.permission && !process.permission.has('child') ? 0 : 1)"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     };
     let known = if denies(&["--permission", "--allow-net"]) { (true, true) } else { (denies(&["--permission"]), false) };
     if !known.0 {
-        eprintln!("   [sign] {runtime} has no permission model (Node 22.13 and later do): a script that leaves its context is not held by one");
+        eprintln!("   [sign] {runtime} has no permission model (Node 22.13 and later do): nothing could hold a script that left its context, so no page's code is run in it");
     }
     asked.push((runtime.to_string(), known));
     known
@@ -1444,24 +1455,26 @@ fn bare(runtime: &str) -> Command {
     cmd
 }
 
-/// A sandbox child's command: the runtime, started with nothing of the node's (`bare`) and, where it can be denied
-/// (`permits`), able to read `reads` and nothing else, to write nothing, to start no process or worker, and to open
-/// the network only when the page has a line to the node (`net`). Neither the context a script runs in nor these
-/// flags is an isolate, by the runtime's own account of both: they are what stands behind a script that got out, and
-/// why the node runs no site's page on its own (`door_pass_enabled`).
-fn contained(runtime: &str, reads: &[std::path::PathBuf], net: bool) -> Command {
-    let mut cmd = bare(runtime);
+/// A sandbox child's command: the runtime, started with nothing of the node's (`bare`), able to read `reads` and
+/// nothing else, to write nothing, to start no process or worker, and to open the network only when the page has a
+/// line to the node (`net`). None for a runtime that can't be denied these (`permits`): nothing is run in it, and the
+/// caller falls back as it does with no runtime at all. Neither the context a script runs in nor these flags is an
+/// isolate, by the runtime's own account of both: they are what stands behind a script that got out, and why the
+/// node runs no site's page on its own (`door_pass_enabled`).
+pub(crate) fn contained(runtime: &str, reads: &[std::path::PathBuf], net: bool) -> Option<Command> {
     let (denies, closes_net) = permits(runtime);
-    if denies {
-        cmd.arg("--permission");
-        for dir in reads {
-            cmd.arg(format!("--allow-fs-read={}", dir.display()));
-        }
-        if net && closes_net {
-            cmd.arg("--allow-net");
-        }
+    if !denies {
+        return None;
     }
-    cmd
+    let mut cmd = bare(runtime);
+    cmd.arg("--permission");
+    for dir in reads {
+        cmd.arg(format!("--allow-fs-read={}", dir.display()));
+    }
+    if net && closes_net {
+        cmd.arg("--allow-net");
+    }
+    Some(cmd)
 }
 
 /// What a child that loads the DOM module at `dom` must be able to read: the `node_modules` it sits in, where its own
@@ -1479,7 +1492,7 @@ fn dom_reads(dom: &str) -> Vec<std::path::PathBuf> {
 }
 
 /// A name nobody can guess: 128 bits of the system's randomness.
-fn random_name() -> std::io::Result<String> {
+pub(crate) fn random_name() -> std::io::Result<String> {
     let mut raw = [0u8; 16];
     getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
@@ -1488,7 +1501,7 @@ fn random_name() -> std::io::Result<String> {
 /// A folder for one run's files, which hold the session's cookies and the token of its line to the node: the owner's
 /// alone (0700), under a name nobody can guess, so no one else on the machine can read it or be there first. By the
 /// path the system resolves it to, which is how the runtime's permission flags name a folder.
-fn scratch_dir(kind: &str) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn scratch_dir(kind: &str) -> std::io::Result<std::path::PathBuf> {
     let dir = std::env::temp_dir().join(format!("unbrowse-{kind}-{}", random_name()?));
     unbrowse_files::private::dir_at(&dir)?;
     // Windows resolves to a `\\?\` path, which its runtimes don't all take as a script's; its temporary folder is no link.
@@ -1577,17 +1590,6 @@ const ctx = spec.ctx || {};
 // canvas and storage it read in the page, so its arithmetic is the page's. No site is named here; the walk is.
 const F = spec.fingerprint || {};
 const storage = spec.storage || {};
-const crypto = require('crypto');
-// The primitives a page's own module calls (`n.md5(x)`, `base64(x)`): a program can name them directly, with no
-// bundler and no module graph. They are the runtime's, not a site's.
-const md5 = (v) => crypto.createHash('md5').update(String(v)).digest('hex');
-const sha1 = (v) => crypto.createHash('sha1').update(String(v)).digest('hex');
-const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest('hex');
-const sha512 = (v) => crypto.createHash('sha512').update(String(v)).digest('hex');
-const hmacSha256 = (k, v) => crypto.createHmac('sha256', String(k)).update(String(v)).digest('hex');
-const base64 = (v) => Buffer.from(String(v), 'utf8').toString('base64');
-const base64url = (v) => Buffer.from(String(v), 'utf8').toString('base64url');
-const hex = (v) => Buffer.from(String(v), 'utf8').toString('hex');
 const quiet = () => {};
 // Every read the program makes of the world outside its own arithmetic goes through here: the clock, randomness,
 // the page's cookies and storage, the browser it runs in, the document. What it read is said back with its answer,
@@ -1616,7 +1618,6 @@ const out = { ok: false, value: null, error: '', reads, unanswered };
 let g = {
   ctx,
   TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
-  md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex,
   console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
   module: { exports: {} },
   exports: {},
@@ -1667,7 +1668,8 @@ g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'st
 g.window = g;
 try {
   vm.createContext(g);
-  // The program's Buffer, crypto and require: its own context's (`installShims`), never the runtime's objects.
+  // The program's Buffer, crypto, require and named hashes (`md5(text)` and the rest, which a page's own module calls
+  // and a program can name directly): its own context's (`installShims`), never the runtime's objects.
   Object.assign(g, installShims(g));
   vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
   const expr = "(typeof sign === 'function') ? sign(ctx) : (module.exports && typeof module.exports === 'function' ? module.exports(ctx) : undefined)";
@@ -1726,7 +1728,7 @@ fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_js
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
         // No page and no line to the node: the program's child reads its own folder and nothing else.
-        let mut cmd = contained(&runtime, std::slice::from_ref(&dir), false);
+        let mut cmd = contained(&runtime, std::slice::from_ref(&dir), false).ok_or_else(|| "the signing runtime on this machine has no permission model to hold a program in".to_string())?;
         if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
@@ -1880,11 +1882,10 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         let dom = dom_module().or_else(|| std::env::var("UNBROWSE_DOM_MODULE").ok()).filter(|d| d != "shim");
         let mut reads = vec![dir.clone()];
         reads.extend(dom.as_deref().map(dom_reads).unwrap_or_default());
-        let mut cmd = contained(program, &reads, port.is_some());
-        // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
-        if is_node(program) {
-            cmd.arg("--experimental-vm-modules");
-        }
+        let mut cmd = contained(program, &reads, port.is_some())?;
+        // Node evaluates an ES module chunk only with the flag, and a runtime that got here takes Node's flags
+        // (`permits`), whatever it is called.
+        cmd.arg("--experimental-vm-modules");
         if let Some(dom) = &dom { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
