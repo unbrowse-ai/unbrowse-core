@@ -1,5 +1,21 @@
 use super::*;
 
+/// What an agent is shown of a route (a search's, an open's, a `do`'s reply) says nothing of the body it was learned
+/// as: the body holds the walk's own values.
+#[test]
+fn a_route_an_agent_is_shown_carries_no_body() {
+    let route: store::Route = serde_json::from_value(json!({
+        "id": "items", "site": "shop.example", "what": "search items", "method": "GET", "path": "/api/items", "root": "https://shop.example/?q=lamps",
+        "inputs": [{ "name": "q", "secret": false, "default": "lamps" }], "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+        "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/items?q={q}", "needs_browser": false,
+            "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
+    }))
+    .unwrap();
+    let shown = route_json(&store::with_a_body_saying(route.clone(), "only-the-body-says-this"));
+    assert!(!shown.to_string().contains("only-the-body-says-this") && shown.get("body").is_none(), "{shown}");
+    assert_eq!(shown, route_json(&route));
+}
+
 /// The owner's window is told what a picture is by what it is: a PNG (what a window off a Mac draws) as a PNG.
 #[test]
 fn a_picture_is_served_as_what_it_is() {

@@ -234,6 +234,21 @@ pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
 ///
 /// Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
 pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
+    let learned = body_by_example(first, page, others, is_target)?;
+    learned.graph.map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))
+}
+
+/// What the learner by example writes for a call: the body, and the graph that says it where a graph can.
+#[derive(Clone, Debug)]
+pub struct ByExample {
+    pub body: route::Route,
+    /// The graph `body::to_graph` says the body as, or where and why it cannot.
+    pub graph: Result<Graph, crate::body::Unsaid>,
+}
+
+/// [`graph_by_example`], handing back the body as well as what a graph makes of it, so the node keeps the body beside
+/// whichever graph stands. Err: why no body was written.
+pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<ByExample, String> {
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
@@ -255,7 +270,14 @@ pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target:
     walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
     let body = route(&Lab::new(&walks), at, &site).ok_or("the lab wrote no step for the call")?;
-    crate::body::to_graph(&body).map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))
+    let graph = crate::body::to_graph(&body);
+    Ok(ByExample { body, graph })
+}
+
+/// A body's size, as [`counted`] says a graph's: its steps, and the slots it asks a caller for.
+pub fn counted_body(body: &route::Route) -> String {
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{}, {}", plural(body.steps.len(), "step"), plural(body.asked().len(), "input"))
 }
 
 /// A graph's size, as a person reads it beside another's: its steps, and the inputs it asks a caller for.

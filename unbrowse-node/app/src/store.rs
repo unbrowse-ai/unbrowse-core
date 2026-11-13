@@ -107,6 +107,20 @@ pub fn scratch_home(name: &str) -> PathBuf {
     dir
 }
 
+/// `route` with a body beside its graph that holds `text` where nothing else of the route does: a slot's example, and
+/// a header its last step sends. A test reads where that text goes.
+#[cfg(test)]
+pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
+    use unbrowse_learn::route as body;
+    let mut learned = unbrowse_learn::body::from_graph(&route.graph, &route.site);
+    learned.slots.push(body::Slot { name: "body-only".into(), secret: false, example: Some(text.into()), choices: Vec::new() });
+    if let Some(step) = learned.steps.last_mut() {
+        step.holes.push(body::Hole { at: body::Place::Header("x-body-only".into()), ways: vec![body::Way { rung: 0, expr: body::Expr::text(text) }], over: false, open: false });
+    }
+    route.body = Some(learned);
+    route
+}
+
 /// Makes `dir` this test thread's home (a thread a test starts takes the test's home this way).
 #[cfg(test)]
 pub fn use_home(dir: &Path) {
@@ -375,7 +389,20 @@ pub struct Route {
     /// (`learn::hears`): the pick is the learner's proposal, and this is the site's word on it.
     #[serde(default, skip_serializing_if = "Heard::is_unasked")]
     pub heard: Heard,
+    /// The body the route was learned as by example (`docs/REBUILD.md`), from the same walks as `graph`, kept beside
+    /// it: the node calls it where the switch says so. None for a route learned otherwise, and once a heal or a learn
+    /// puts a graph of other walks in its place. It never leaves the node: it holds the walk's own values. One this
+    /// build does not read is no body, and the route stands as its graph.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "a_body_that_reads")]
+    pub body: Option<unbrowse_learn::route::Route>,
     pub graph: Graph,
+}
+
+/// A route's body as this build reads it: one written by a newer node, or one that does not read, is none, so the
+/// route still reads as its graph.
+fn a_body_that_reads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<unbrowse_learn::route::Route>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value::<unbrowse_learn::route::Route>(v).ok()).filter(|b| b.refused().is_none()))
 }
 
 /// The site's word on whether a route hears its caller (`learn::hears`).
@@ -547,6 +574,13 @@ impl Route {
         self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
     }
 
+    /// The route as it is shown off the node's own records (the owner's window and SDKs): without the body it was
+    /// learned as, which holds the walk's own values and never leaves the node.
+    pub fn shown(mut self) -> Self {
+        self.body = None;
+        self
+    }
+
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
         let target = graph.steps.last()?;
         let url: url::Url = target.url.replace('{', "%7B").replace('}', "%7D").parse().ok()?;
@@ -616,6 +650,7 @@ impl Route {
             fields: Vec::new(),
             judged: Judged::default(),
             heard: Heard::default(),
+            body: None,
             graph,
         })
     }
@@ -1852,6 +1887,72 @@ mod settings_tests {
 #[cfg(test)]
 mod route_record_tests {
     use super::*;
+
+    /// A body this build reads is kept, and one it does not (a newer body's version, or one that no longer reads) is
+    /// none: the route still reads, as its graph.
+    #[test]
+    fn a_body_this_build_does_not_read_leaves_the_route_as_its_graph() {
+        let route = with_a_body_saying(Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": false }
+        ]})).unwrap()).unwrap(), "kept");
+        let mut file = serde_json::to_value(&route).unwrap();
+        assert_eq!(serde_json::from_value::<Route>(file.clone()).unwrap().body, route.body);
+        file["body"]["v"] = serde_json::json!(unbrowse_learn::route::VERSION + 1);
+        let newer: Route = serde_json::from_value(file.clone()).expect("the route still reads");
+        assert!(newer.body.is_none() && serde_json::to_value(&newer.graph).unwrap() == serde_json::to_value(&route.graph).unwrap());
+        file["body"] = serde_json::json!({ "steps": "not a body" });
+        assert!(serde_json::from_value::<Route>(file).unwrap().body.is_none());
+    }
+
+    /// Every route a node holds, read as this build reads a route file and written back as it writes one, in memory
+    /// (nothing is written to the folder): no body on a route that had none, and none written. Where the bytes differ
+    /// it is the store's own writing out of what an older file left unsaid (its version, a stat's default), said by
+    /// path: a body is no part of that.
+    ///
+    /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-node-app --bin unbrowse-node the_routes_a_node_holds -- --nocapture`.
+    #[test]
+    fn the_routes_a_node_holds_read_and_write_back_as_they_were() {
+        let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        files.sort();
+        let (mut read, mut unread, mut same_bytes, mut bodied, mut written_with_one) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut differing: Vec<String> = Vec::new();
+        for file in &files {
+            let bytes = fs::read(file).expect("a route file");
+            let Ok(route) = unbrowse_files::ROUTE.read::<Route>(&bytes).map(relabel) else {
+                unread += 1;
+                continue;
+            };
+            read += 1;
+            bodied += usize::from(route.body.is_some());
+            let back = unbrowse_files::ROUTE.to_vec_pretty(&route).expect("a route is written");
+            written_with_one += usize::from(serde_json::from_slice::<serde_json::Value>(&back).ok().is_some_and(|v| v.get("body").is_some()));
+            if back == bytes {
+                same_bytes += 1;
+                continue;
+            }
+            let (was, now): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&bytes).unwrap_or_default(), serde_json::from_slice(&back).unwrap_or_default());
+            // Where the two first part, by path alone: a route holds values that stay out of a test's output.
+            fn parted(was: &serde_json::Value, now: &serde_json::Value, at: String) -> String {
+                match (was, now) {
+                    (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                        let gained = b.keys().find(|k| !a.contains_key(*k)).map(|k| format!("{at}/{k} (written, absent before)"));
+                        let lost = a.keys().find(|k| !b.contains_key(*k)).map(|k| format!("{at}/{k} (left out)"));
+                        gained.or(lost).unwrap_or_else(|| a.iter().find(|(k, v)| b.get(k.as_str()) != Some(*v)).map(|(k, v)| parted(v, &b[k.as_str()], format!("{at}/{k}"))).unwrap_or(at))
+                    }
+                    (serde_json::Value::Array(a), serde_json::Value::Array(b)) if a.len() == b.len() => a.iter().zip(b).position(|(x, y)| x != y).map(|i| parted(&a[i], &b[i], format!("{at}/{i}"))).unwrap_or(at),
+                    _ => format!("{at} (another value)"),
+                }
+            }
+            let keys: Vec<String> = now.as_object().into_iter().flatten().filter(|(k, v)| was.get(k.as_str()) != Some(*v)).map(|(k, v)| if k == "v" { "v (written, absent before)".to_string() } else { parted(&was[k.as_str()], v, k.clone()) }).chain(was.as_object().into_iter().flatten().filter(|(k, _)| now.get(k.as_str()).is_none()).map(|(k, _)| format!("{k} (left out)"))).collect();
+            differing.push(format!("{}: {}", file.file_name().unwrap_or_default().to_string_lossy(), if keys.is_empty() { "the same fields, written otherwise".to_string() } else { keys.join(", ") }));
+        }
+        eprintln!("{} files: {read} read, {unread} not; {bodied} carry a body, {written_with_one} written back with one; {same_bytes} written back the same bytes, {} otherwise:", files.len(), differing.len());
+        for d in &differing {
+            eprintln!("  {d}");
+        }
+        assert_eq!((bodied, written_with_one), (0, 0), "no body appears on a route that had none");
+    }
 
     fn route(id: &str) -> Route {
         serde_json::from_value(serde_json::json!({

@@ -232,6 +232,11 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
         let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
+        // The body the route was learned as by example runs in the graph's place, where the switch says so.
+        let client = match route.body.clone().filter(|_| calls_the_body()) {
+            Some(body) => client.with_body(body),
+            None => client,
+        };
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
@@ -278,6 +283,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
             let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
+        }
+        if route.body.is_some() && calls_the_body() {
+            eprintln!("   [call] {}: ran {}", route.id, if client.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
         browser_used = client.used_browser();
         fell_back = client.fell_back();
@@ -452,6 +460,30 @@ impl CallMade {
     }
 }
 
+/// Whether a route that keeps the body it was learned as is called with it (`learn::learns_by_example`). A test holds
+/// it for its own thread, so both settings are called in one run.
+fn calls_the_body() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CALLS_THE_BODY.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::learn::learns_by_example()
+}
+
+#[cfg(test)]
+thread_local! {
+    static CALLS_THE_BODY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f`, with this thread's calls of a route that keeps a body calling it or not as `on` says.
+#[cfg(test)]
+pub(crate) fn calling_the_body<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    CALLS_THE_BODY.with(|c| c.set(Some(on)));
+    let out = f();
+    CALLS_THE_BODY.with(|c| c.set(None));
+    out
+}
+
 /// Appends a call's line to `made.jsonl` in the node's home. Like the activity log it is appended to, never written
 /// over, and a line that can't be written costs the call nothing.
 pub fn log_made(m: &CallMade) {
@@ -489,6 +521,8 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
     let kept = store::update_route(&route.id, |now| {
         if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
             now.graph = g;
+            // A heal's chain is from a walk of its own, not the walks the body was learned from.
+            now.body = None;
         }
         if let Some(f) = fields.filter(|_| !now.judged.fields && (now.fields.is_empty() || now.fields == route.fields)) {
             now.fields = f;
@@ -825,6 +859,45 @@ mod tests {
         let now = store::load_route("healed").unwrap();
         record(&now, None, false, 1, None, None, None);
         assert_eq!(store::load_route("healed").unwrap().graph.steps[0].url, "https://shop.example/new", "a call with no proved heal changes nothing");
+    }
+
+    /// A route's body is learned from the walks its graph is: a heal's chain, found on a walk of its own, takes the
+    /// body's place with it, and a learn of the same call again puts its own body beside its own graph, or none. A
+    /// call that healed nothing keeps the body.
+    #[test]
+    fn a_heal_or_a_learn_again_carries_its_own_body_and_never_the_old_one() {
+        store::scratch_home("run-body-goes");
+        let chain = |url: &str| -> unbrowse_learn::Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": url, "fields": [], "needs_browser": false }
+            ]}))
+            .unwrap()
+        };
+        let bodied = |url: &str| {
+            let mut r = route();
+            r.id = "bodied".into();
+            r.graph = chain(url);
+            r.body = Some(unbrowse_learn::body::from_graph(&r.graph, "shop.example"));
+            r
+        };
+        let r = bodied("https://shop.example/old");
+        store::save_route(&r).unwrap();
+        assert_eq!(store::load_route("bodied").unwrap().body, r.body, "a body is kept on the route's record");
+        record(&r, None, true, 1, None, None, None);
+        assert!(store::load_route("bodied").unwrap().body.is_some(), "a call that healed nothing keeps it");
+        record(&store::load_route("bodied").unwrap(), None, true, 1, None, None, Some(chain("https://shop.example/new")));
+        let healed = store::load_route("bodied").unwrap();
+        assert_eq!(healed.graph.steps[0].url, "https://shop.example/new");
+        assert!(healed.body.is_none(), "the heal's chain is from another walk, and the body goes");
+        // Learned again: the new record's own body, or none, whatever the old one carried.
+        store::save_route(&r).unwrap();
+        let mut again = bodied("https://shop.example/again");
+        again.body = None;
+        let (kept, fresh) = store::keep_learned(again).unwrap();
+        assert!(fresh && kept.body.is_none() && store::load_route("bodied").unwrap().body.is_none(), "learned again with no body, it keeps none");
+        let with = bodied("https://shop.example/with");
+        let (kept, _) = store::keep_learned(with.clone()).unwrap();
+        assert_eq!((kept.body.clone(), store::load_route("bodied").unwrap().body), (with.body.clone(), with.body), "learned again with a body, it keeps that one");
     }
 
     #[test]

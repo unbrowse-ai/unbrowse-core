@@ -413,6 +413,8 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, url: &str, goal:
         tried.id = format!("trial-{}", trial_of.id);
         tried.steps = g.steps.len();
         tried.graph = g.clone();
+        // The trial is of this graph: a body beside the route's own is not what is tried.
+        tried.body = None;
         let called = crate::run::call_watched(tried, &crate::vault::Filled { values: i.clone(), secrets: Vec::new() }, "the node", None, &["*".to_string()], None).ok()?;
         called.data.filter(|_| called.ok)
     };
