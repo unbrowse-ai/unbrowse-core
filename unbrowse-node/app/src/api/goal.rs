@@ -21,7 +21,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     // A route of this site learned a moment ago is being held to a second walk: this ask waits for the verdict, so
     // it is answered by the route that stood. Bounded: an experiment that hangs holds no one for long.
     let waited = std::time::Instant::now();
-    while learn::verifying(&url) && waited.elapsed() < std::time::Duration::from_secs(300) {
+    while learn::verifying(&url) && waited.elapsed() < call::VERDICT_WAIT {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     let routes = store::load_routes();

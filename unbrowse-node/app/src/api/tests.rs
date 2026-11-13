@@ -1307,6 +1307,19 @@ fn what_the_node_said_of_a_route_before_the_site_was_acted_on_is_dropped() {
     assert_eq!(store::load_route("far").unwrap().judged.wrong.len(), 1, "another site's routes are left alone");
 }
 
+/// The walk that exposed it: a hotel site whose second look ran long behind a gate. A call made meanwhile waited
+/// five minutes for it before it was even tried. A route that answers over plain calls needs nothing the second
+/// look holds and is not kept waiting; one the page signs waits for the browser, and only up to a minute.
+#[test]
+fn only_a_route_that_needs_the_browser_waits_for_the_second_look() {
+    let plain = route("plain", "shop.example", "search shop", &["q"]);
+    assert!(!call::waits_for_the_browser(&plain));
+    let mut signed = route("signed", "shop.example", "search shop", &["q"]);
+    signed.browser_assisted = true;
+    assert!(call::waits_for_the_browser(&signed));
+    assert!(call::VERDICT_WAIT <= std::time::Duration::from_secs(60));
+}
+
 /// A second look behind the first answer can swap in a better call, and the agent still holds the id it was handed.
 /// That id is answered by the route that took its place, where it only reads and takes what the caller sends; a route
 /// that writes, or one with no place for the caller's value, is not called under another's id.

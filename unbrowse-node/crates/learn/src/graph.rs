@@ -1127,7 +1127,12 @@ fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
 /// Whether the walk's browser held a cookie of this name with this value by exchange `i`: the session's own value, which
 /// the jar carries from the walk and a call sends, rather than one the page's code makes.
 fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
-    a.exchanges.iter().take(i + 1).rev().any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
+    // Only a cookie the browser sent this call's own host: the jar a route runs with is that host's, and a cookie
+    // the page's site keeps for another of its hosts is not in it. The page read such a value in its own code and
+    // wrote it into the call; named as the session's, it would be looked for in a jar that never held it and the
+    // call would go out without it.
+    let host = a.exchanges.get(i).and_then(|e| e.url.host_str());
+    a.exchanges.iter().take(i + 1).rev().filter(|e| e.url.host_str() == host).any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
@@ -2569,6 +2574,26 @@ mod header_minted_tests {
 #[cfg(test)]
 mod page_read_tests {
     use super::*;
+
+    /// The walk that exposed it: a shop whose page keeps a visitor id in a cookie for its own host and writes it into
+    /// a call to another of its hosts. Named as the session's, the id was looked for in that host's jar, which never
+    /// held the cookie, and the call went out without it: "required argument not specified", one learn in five. A
+    /// value is the session's by a cookie only where the browser sends that cookie to the call's own host.
+    #[test]
+    fn a_cookie_another_host_keeps_does_not_name_a_calls_value_as_the_sessions() {
+        let visit = |cookie_on_the_calls_host: bool| {
+            let mut page = ex("GET", "https://www.shop.example/s?q=lamp", "text/html", "<html><body><div id=app></div></body></html>", None);
+            page.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            let mut call = ex("GET", "https://api.shop.example/v1/search?q=lamp&visitor_id=01A1D3A1CAD102009F00CFE6234A6754", "application/json", r#"{"products":[{"title":"brass lamp"},{"title":"desk lamp"}]}"#, None);
+            if cookie_on_the_calls_host {
+                call.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            }
+            Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "lamp")] }
+        };
+        let class_of = |t: &Trace| build(std::slice::from_ref(t), |e: &Exchange| e.url.path() == "/v1/search").unwrap().steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("visitor_id".into())).map(|f| f.class.clone()).unwrap();
+        assert!(!matches!(class_of(&visit(false)), Class::Minted { .. }), "kept as the walk sent it: {:?}", class_of(&visit(false)));
+        assert!(matches!(class_of(&visit(true)), Class::Minted { .. }), "sent to this host, it is the jar's: {:?}", class_of(&visit(true)));
+    }
 
     /// The walk that exposed it: a site whose search is an embedded widget. The widget's loader script carries the
     /// token every search call must send, a new one on each visit. One walk left the token as the walk sent it, and
