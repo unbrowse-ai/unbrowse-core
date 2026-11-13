@@ -1132,7 +1132,12 @@ fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
 /// Whether the walk's browser held a cookie of this name with this value by exchange `i`: the session's own value, which
 /// the jar carries from the walk and a call sends, rather than one the page's code makes.
 fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
-    a.exchanges.iter().take(i + 1).rev().any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
+    // Only a cookie the browser sent this call's own host: the jar a route runs with is that host's, and a cookie
+    // the page's site keeps for another of its hosts is not in it. The page read such a value in its own code and
+    // wrote it into the call; named as the session's, it would be looked for in a jar that never held it and the
+    // call would go out without it.
+    let host = a.exchanges.get(i).and_then(|e| e.url.host_str());
+    a.exchanges.iter().take(i + 1).rev().filter(|e| e.url.host_str() == host).any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
@@ -1321,6 +1326,11 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
             }
             if same || value.len() < MIN_TRACEABLE {
                 Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+            } else if crate::fresh::a_random_id(value) && in_b.is_some_and(crate::fresh::a_random_id) {
+                // An id drawn at random on each visit, that no answer handed over: the page makes one up for the
+                // call (a session of searching, a request's own name), and a route makes up its own. One sighting
+                // cannot tell it from an id the site issued once; two show it move with nothing behind it.
+                Class::Fresh { value: value.into(), id: value.into(), clock: crate::fresh::Clock::Random }
             } else if let Some(origin) = find_in_static(a, i, value) {
                 // It moved between the two visits, and a script the page loaded spells it out: that script was
                 // written for the visit, and is asked again for each call. One sighting cannot tell it from a
@@ -2597,6 +2607,45 @@ mod header_minted_tests {
 #[cfg(test)]
 mod page_read_tests {
     use super::*;
+
+    /// The walk that exposed it: a shop whose page keeps a visitor id in a cookie for its own host and writes it into
+    /// a call to another of its hosts. Named as the session's, the id was looked for in that host's jar, which never
+    /// held the cookie, and the call went out without it: "required argument not specified", one learn in five. A
+    /// value is the session's by a cookie only where the browser sends that cookie to the call's own host.
+    #[test]
+    fn a_cookie_another_host_keeps_does_not_name_a_calls_value_as_the_sessions() {
+        let visit = |cookie_on_the_calls_host: bool| {
+            let mut page = ex("GET", "https://www.shop.example/s?q=lamp", "text/html", "<html><body><div id=app></div></body></html>", None);
+            page.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            let mut call = ex("GET", "https://api.shop.example/v1/search?q=lamp&visitor_id=01A1D3A1CAD102009F00CFE6234A6754", "application/json", r#"{"products":[{"title":"brass lamp"},{"title":"desk lamp"}]}"#, None);
+            if cookie_on_the_calls_host {
+                call.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            }
+            Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "lamp")] }
+        };
+        let class_of = |t: &Trace| build(std::slice::from_ref(t), |e: &Exchange| e.url.path() == "/v1/search").unwrap().steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("visitor_id".into())).map(|f| f.class.clone()).unwrap();
+        assert!(!matches!(class_of(&visit(false)), Class::Minted { .. }), "kept as the walk sent it: {:?}", class_of(&visit(false)));
+        assert!(matches!(class_of(&visit(true)), Class::Minted { .. }), "sent to this host, it is the jar's: {:?}", class_of(&visit(true)));
+    }
+
+    /// The walk that exposed it: a games site whose search call carries a `sessionId` the page draws at random on
+    /// each visit. Two walks showed it move with nothing behind it, the call was read as needing the page, and the
+    /// first route stood with the walked id frozen in it. An id written as a random one is, moved between two visits
+    /// and handed over by no answer, is made up afresh for each call.
+    #[test]
+    fn an_id_drawn_at_random_each_visit_is_made_up_afresh() {
+        let visit = |word: &str, session: &str| {
+            let call = ex("GET", &format!("https://api.games.example/search?q={word}&sessionId={session}&pageType=all"), "application/json", r#"{"results":[{"name":"a"},{"name":"b"}]}"#, None);
+            Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("q", word)] }
+        };
+        let (first, second) = (visit("racing", "080dbce1-3f6b-4a45-b181-2c6c26f285ca"), visit("obby", "3a034e78-8a0a-4fec-86e2-4100927d74e0"));
+        let two = build(&[first.clone(), second], |e: &Exchange| e.url.path() == "/search").unwrap();
+        let class = two.steps[0].fields.iter().find(|f| f.loc == Loc::Query("sessionId".into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class, Class::Fresh { clock: crate::fresh::Clock::Random, .. }), "{class:?}");
+        let made = crate::fresh::make(crate::fresh::Clock::Random, 0);
+        assert!(crate::fresh::a_random_id(&made) && made != crate::fresh::make(crate::fresh::Clock::Random, 0), "{made}");
+        assert!(!crate::fresh::a_random_id("9f36aeafbe60771e321a7cc95a78140772ab3e96"));
+    }
 
     /// The walk that exposed it: a site whose search is an embedded widget. The widget's loader script carries the
     /// token every search call must send, a new one on each visit. One walk left the token as the walk sent it, and

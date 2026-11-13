@@ -61,7 +61,7 @@ LONG_PAGE_LINES = 20
 MIN_RECORDS = 3  # one record is a config object, not a list
 MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
 FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
-FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless")  # per site, from the Eden report
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless", "reads_on", "follows_a_link")  # per site, from the Eden report; reads_on is scenarios.json's public.pagination, follows_a_link its public.navigation
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -1102,6 +1102,91 @@ def browserless_finding(warm_checks):
     return {"outcome": "pass", "why": None}
 
 
+def reads_on_finding(offered, asked, ok, first_lines, next_lines, browser=None):
+    """Whether a search reads on to its next page (`public.pagination` in scenarios.json): the route's answer offered
+    a way on, the call for it answered, and what it lists is not the first page again.
+
+    A route that offers no way on is not run: a search may fit on one page, and the bank's words don't say which do.
+    A next page that is the first one over again is the repeated-page loop the scenario names, and fails; so does one
+    that lists nothing, or that only the node's browser could fetch. The first page again is told by how few lines
+    of its own the next one has, not by how much the two share."""
+    if not offered:
+        return {"outcome": "not_run", "why": "the_route_offered_no_next_page"}
+    if not asked:
+        return {"outcome": "not_run", "why": "the_site_stopped_before_it_was_asked"}
+    if not ok:
+        return {"outcome": "fail", "why": "the_call_for_the_next_page_failed"}
+    if not next_lines:
+        return {"outcome": "fail", "why": "the_next_page_lists_nothing"}
+    # A page's frame is the same on every page of it (a results page may carry hundreds of lines of filters), so how
+    # much the two share says little. A next page has lines of its own; the first page over again has almost none.
+    own = set(next_lines) - set(first_lines)
+    if first_lines and len(own) < max(3, len(set(next_lines)) // 50):
+        return {"outcome": "fail", "why": "the_next_page_is_the_first_again"}
+    if browser is True:
+        return {"outcome": "fail", "why": "the_browser_ran_the_next_page"}
+    return {"outcome": "pass", "why": None}
+
+
+NOT_PAGES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".ico", ".pdf", ".zip", ".mp4", ".woff", ".woff2")
+
+
+def link_to_follow(data, site, asked_url):
+    """One link of an answer to follow (`public.navigation`): the first address it holds on the site's own hosts that
+    is a page and not the page that was asked. An answer's links are what a reader of it would go to next: a result,
+    a document, a product. None when the answer holds no such address."""
+    core = site.lower().removeprefix("www.")
+    asked = urllib.parse.urlsplit(asked_url)
+    found = []
+
+    def walk(value, depth=0):
+        if depth > 8 or len(found) >= 40:
+            return
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v, depth + 1)
+        elif isinstance(value, list):
+            for v in value[:60]:
+                walk(v, depth + 1)
+        elif isinstance(value, str) and value.startswith(("http://", "https://")) and " " not in value and len(value) < 400:
+            found.append(value)
+
+    walk(data)
+    for link in found:
+        parts = urllib.parse.urlsplit(link)
+        host = (parts.hostname or "").lower()
+        if not (host == core or host.endswith("." + core)):
+            continue
+        if parts.path in ("", "/") or parts.path.lower().endswith(NOT_PAGES) or parts.path == asked.path:
+            continue
+        return link
+    return None
+
+
+def follows_a_link_finding(link, asked, status, ok, lines, route_host, site, error=""):
+    """Whether one link of the site's own, found in an answer, could be followed (`public.navigation` in
+    scenarios.json): it resolved to something readable, on the site.
+
+    An answer with no link of the site's own is not run. A link that leads off the site, or to nothing readable,
+    fails; one the site meets with a wall is blocked, classified and not held against the route."""
+    if not link:
+        return {"outcome": "not_run", "why": "the_answer_held_no_link_of_the_sites_own"}
+    if not asked:
+        return {"outcome": "not_run", "why": "the_site_stopped_before_it_was_asked"}
+    said = (error or "").lower()
+    if any(w in said for w in ("asks for a person", "wall", "challenge", "refused the page", "403", "429")):
+        return {"outcome": "blocked", "why": "the_site_met_the_link_with_a_wall"}
+    if not ok:
+        return {"outcome": "fail", "why": "the_link_did_not_resolve"}
+    core = site.lower().removeprefix("www.")
+    host = (route_host or "").lower()
+    if host and not (host == core or host.endswith("." + core) or core.endswith("." + host)):
+        return {"outcome": "fail", "why": "the_link_left_the_site"}
+    if not lines:
+        return {"outcome": "fail", "why": "the_link_led_to_nothing_readable"}
+    return {"outcome": "pass", "why": None}
+
+
 def record_step(step, value, status, reply, route, kept):
     """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
     result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
@@ -1246,6 +1331,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     }
     route = None
     stop = None
+    offered_next = None
+    link = None
     for step, value in (("first", values[0]), ("replay", values[1])):
         status, reply, got, check = do(step, value)
         route = got or route
@@ -1296,6 +1383,10 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             check = record_step(step, value, status, reply, route, kept)
             check["ms"] = int((time.monotonic() - started) * 1000)
             errors[step] = str(reply.get("error") or "")
+            if step == "call_unrelated" and isinstance(reply.get("more"), dict) and reply.get("ok") is True:
+                offered_next = dict(reply["more"])  # the way on this answer offers: public.pagination follows it
+            if step == "call_unrelated" and reply.get("ok") is True:
+                link = link_to_follow(reply.get("data"), site, url_for(case, value))  # public.navigation follows it
             said = files.node_log_lines()[log_before:]
             check["healed"] = any("[heal]" in l for l in said)
             checks.append(check)
@@ -1314,6 +1405,37 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
                 stop = "blocked"  # nothing is retried past a block
                 break
             time.sleep(gap)
+
+    # public.pagination: the next page of the last real search, by the way on its own answer offered. One call, kept
+    # apart from the search's own checks: a search is right or wrong whether or not it reads on.
+    next_page = {"offered": offered_next, "asked": False}
+    if route and not stop and input_name and offered_next and calls[0] < MAX_CALLS_PER_SITE:
+        time.sleep(gap)
+        started = time.monotonic()
+        status, reply = node.call(route["id"], {input_name: as_sent(case, values[2]), **offered_next})
+        calls[0] += 1
+        beside = {}
+        record_step("next_page", values[2], status, reply, route, beside)
+        next_page.update({"asked": True, "ok": reply.get("ok") is True, "ms": int((time.monotonic() - started) * 1000), "browser": reply.get("browser"),
+                          "lines": beside["next_page"][1]["lines"], "error": shorten_error(str(reply.get("error") or "")) or None})
+    reads_on = reads_on_finding(next_page["offered"], next_page["asked"], next_page.get("ok"), kept["call_unrelated"][1]["lines"] if "call_unrelated" in kept else [], next_page.get("lines") or [], next_page.get("browser"))
+    site_result["next_page"] = {k: v for k, v in next_page.items() if k != "lines"} | {"listed": len(next_page.get("lines") or [])}
+
+    # public.navigation: one link of the site's own from the last real search's answer, asked for once as a page to
+    # read. Kept apart from the search's checks, as the next page is.
+    followed = {"link": link, "asked": False}
+    if route and not stop and link and calls[0] < MAX_CALLS_PER_SITE:
+        time.sleep(gap)
+        started = time.monotonic()
+        status, reply = node.do("read this page", link)
+        calls[0] += 1
+        went = reply.get("route") if isinstance(reply.get("route"), dict) else None
+        beside = {}
+        landed = record_step("follow_link", link, status, reply, went, beside)
+        followed.update({"asked": True, "status": status, "ok": landed["result_ok"] is True, "ms": int((time.monotonic() - started) * 1000), "how": reply.get("how"),
+                         "route_host": landed["route_host"], "lines": beside["follow_link"][1]["lines"], "error": landed["error"] or shorten_error(str(reply.get("why") or "")) or None})
+    follows = follows_a_link_finding(followed["link"], followed["asked"], followed.get("status"), followed.get("ok"), followed.get("lines") or [], followed.get("route_host"), site, followed.get("error") or "")
+    site_result["followed_link"] = {k: v for k, v in followed.items() if k != "lines"} | {"listed": len(followed.get("lines") or [])}
 
     answers = {s: kept[s] for s in kept if s != "recheck"}
     compared = compare(answers, aliases)
@@ -1451,6 +1573,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             "short_values": short_values_finding(route, url_for(case, values[0])),
             "inputs": inputs_finding(route, input_name, added),
             "browserless": browserless_finding(warm_checks),
+            "reads_on": reads_on,
+            "follows_a_link": follows,
         }
     site_result["findings"] = findings
     site_result["model"] = {
