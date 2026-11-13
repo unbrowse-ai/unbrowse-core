@@ -185,7 +185,9 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
                     } else {
                         ""
                     };
-                    let of_the_session = relation.is_empty() && of_the_session(&v, &held);
+                    // The asked value is the caller's and is shown. Anything else the session holds, or written as
+                    // a key, is named: beside the asked value in one part as much as alone.
+                    let of_the_session = relation != "the asked value" && (of_the_session(&v, &held) || reads_as_a_key(&v));
                     let mut part = json!({ "at": at, "value": if of_the_session { "{session}".to_string() } else { shown(&v) } });
                     if !relation.is_empty() {
                         part["is"] = json!(relation);
@@ -250,7 +252,7 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
                 let on_other = second.1.exchanges[..j].iter().rev().filter(|e| place_of(e) == there).filter_map(data_of).any(|v| v.pointer(&pointer).is_some_and(|leaf| is_value(leaf.to_string().trim_matches('"'), vb)));
                 on_other.then(|| json!({ "call": place_shown(&first.1.exchanges[n], &held.0), "pointer": pointer }))
             });
-            let seen = |v: &str, held: &[String]| if of_the_session(v, held) { "{session}".to_string() } else { shown(v) };
+            let seen = |v: &str, held: &[String]| if of_the_session(v, held) || reads_as_a_key(v) { "{session}".to_string() } else { shown(v) };
             settled.push(json!({ "at": key, "on_a": seen(va, &held.0), "on_b": seen(vb, &held.1), "comes_from": from }));
         }
     }
@@ -468,6 +470,16 @@ mod tests {
         let graph = for_a_proposer(of_two_walks("search the shop", ("https://shop.example/s?q=brass", &a), ("https://shop.example/s?q=glass", &b), None)).to_string();
         assert!(!graph.contains("tok9f3aQ77zLm21xP") && !graph.contains("tok5c8dR02yKn64wS"), "{graph}");
         assert!(graph.contains("{session}") && graph.contains("brass") && graph.contains("glass"), "{graph}");
+        // A value a call sends that no answer of the walk delivered (the page made it, or kept it in its storage) is
+        // named when it is written as a key, alone or beside the asked value; a word it sends is shown.
+        let made = |word: &str| {
+            let mut t = walk(word, "tok9f3aQ77zLm21xP");
+            t.exchanges[2].url = url::Url::parse(&format!("https://shop.example/api/search?q={word}&device=k7Qm2xP9aL4tZ8&mix={word}.m3Rk8vT2pQ6xW9&sort=newest")).unwrap();
+            t
+        };
+        let graph = for_a_proposer(of_two_walks("search the shop", ("https://shop.example/s?q=brass", &made("brass")), ("https://shop.example/s?q=glass", &made("glass")), None)).to_string();
+        assert!(!graph.contains("k7Qm2xP9aL4tZ8") && !graph.contains("m3Rk8vT2pQ6xW9"), "{graph}");
+        assert!(graph.contains("newest") && graph.contains("brass"), "{graph}");
         // The address itself: what was asked is shown, any other value of its query is named by its key alone.
         // A call's own place is read by the same rule, however the address wrote the value over.
         let held = vec!["Zx81kQ0pLm".to_string()];
