@@ -383,7 +383,7 @@ pub(super) fn measured(graph: &Graph, walked: &Trace, again: &Trace, stored: &un
 /// out. Tried with the headers written fresh on each load left out; where the site refuses that, once more with
 /// them kept, since one of them may be what the site checks. The route as it was, otherwise. No proposer is asked.
 pub(super) fn by_two_walks(
-    mut route: Route,
+    route: Route,
     walked: &Trace,
     again: &Trace,
     stored: &unbrowse_learn::sandbox::Storage,
@@ -399,6 +399,14 @@ pub(super) fn by_two_walks(
         let made = route.graph.steps.iter().filter(|s| sighting_again(again, s).is_some()).count();
         eprintln!("   [links] two walks: the second made {made} of the chain's {} step(s); measured {}", route.graph.steps.len(), all.iter().map(|s| format!("{} {} {}", s.step, s.at, s.is)).collect::<Vec<_>>().join(", "));
     }
+    put_to_the_site(route, walked, stored, all, "two walks", asked, word, answers)
+}
+
+/// `route` with `said` applied, when that makes the chain shorter or plain and the site bears it out. Tried with the
+/// headers left out as said; where the site refuses that, once more with them kept, since one of them may be what
+/// the site checks. The route as it was, otherwise. `by` says whose reading it is, for the log.
+#[allow(clippy::too_many_arguments)]
+fn put_to_the_site(mut route: Route, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, all: Vec<Said>, by: &str, asked: &[String], word: &str, answers: &mut impl FnMut(&Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
     let kept: Vec<Said> = all.iter().filter(|s| s.is != "drop").cloned().collect();
     let tries = if kept.len() == all.len() { vec![all] } else { vec![all, kept] };
     for said in tries.into_iter().filter(|s| !s.is_empty()) {
@@ -409,10 +417,10 @@ pub(super) fn by_two_walks(
         }
         keep_for_the_session(&graph, &handed(&graph, &route, walked));
         let count = |is: &str| said.iter().filter(|s| s.is == is).count();
-        let what = format!("{} the same on both walks, {} written fresh on each load", count("fixed") + count("session"), count("drop"));
+        let what = format!("{} sent as walked, {} left out", count("fixed") + count("session"), count("drop"));
         match borne_out(&graph, &route, asked, word, answers) {
             Ok(()) => {
-                eprintln!("   [links] two walks: {what}; {} step(s) where there were {}, {}: the site answers both words", graph.steps.len(), route.graph.steps.len(), if signed(&graph) { "the last still the page's to make" } else { "all plain" });
+                eprintln!("   [links] {by}: {what}; {} step(s) where there were {}, {}: the site answers both words", graph.steps.len(), route.graph.steps.len(), if signed(&graph) { "the last still the page's to make" } else { "all plain" });
                 let plain = !signed(&graph);
                 route.steps = graph.steps.len();
                 route.browser_assisted = !plain && route.browser_assisted;
@@ -420,10 +428,38 @@ pub(super) fn by_two_walks(
                 route.graph = graph;
                 return route;
             }
-            Err(why) => eprintln!("   [links] two walks: {what}; not kept: {why}"),
+            Err(why) => eprintln!("   [links] {by}: {what}; not kept: {why}"),
         }
     }
     route
+}
+
+/// What the site settles with nobody's word: `route` asked as its last call alone. One walk cannot say which of that
+/// call's values the site reads, and where there was no second walk and there is no proposer, nothing else can
+/// either. So the plainest reading is put to the site: every value the call read from another step is sent as the
+/// walk sent it, every header the page writes is left out, and the call stands by itself. The site answers it for
+/// two words, or it does not; a header it turns out to check is put back (`put_to_the_site`). The step that earned
+/// the call's authorization is never left out this way. The route as it was where it is already one plain call,
+/// where it writes, or where the site does not bear the reading out.
+pub(super) fn by_the_site_alone(route: Route, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, asked: &[String], word: &str, answers: &mut impl FnMut(&Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
+    if route.write || route.socket.is_some() || (route.graph.steps.len() < 2 && !route.graph.steps.iter().any(|s| s.is_page_signed())) {
+        return route;
+    }
+    let Some((n, last)) = route.graph.steps.iter().enumerate().next_back() else { return route };
+    let mut said = Vec::new();
+    for f in last.fields.iter().filter(|f| !matches!(f.loc, Loc::Cookie(_)) && !authorizes(&f.loc)) {
+        let is = match (&f.class, &f.loc) {
+            (Class::Derived { .. }, _) => "fixed",
+            (Class::Computed | Class::Script { .. } | Class::Generated { .. } | Class::Recipe { .. }, Loc::Header(_)) => "drop",
+            (Class::Computed | Class::Script { .. } | Class::Generated { .. } | Class::Recipe { .. }, _) => "fixed",
+            _ => continue,
+        };
+        said.push(Said { step: n, at: place(&f.loc), is: is.to_string() });
+    }
+    for p in last.page_producers.iter().filter(|p| !last.fields.iter().any(|f| f.loc == p.loc) && !authorizes(&p.loc)) {
+        said.push(Said { step: n, at: place(&p.loc), is: if matches!(p.loc, Loc::Header(_)) { "drop" } else { "fixed" }.to_string() });
+    }
+    put_to_the_site(route, walked, stored, said, "the last call alone", asked, word, answers)
 }
 
 /// The header values `graph` hands to the session that `route` did not: what goes into the jar before a trial.
@@ -662,9 +698,9 @@ pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String
     }
 }
 
-/// The links step for `route`: what two walks measure (`by_two_walks`, where the page was walked `again`), then what
-/// the configured proposer says of the rest (`proposed`), each put to the site. The route as it was when there is
-/// neither a second walk nor a proposer.
+/// The links step for `route`: what two walks measure (`by_two_walks`, where the page was walked `again`), then the
+/// last call alone as the site settles it (`by_the_site_alone`), then what the configured proposer says of the rest
+/// (`proposed`), each put to the site. The route as it was when there is no second word to ask the site with.
 pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&Trace>, url: &str, goal: &str) -> Route {
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty());
     // A second walk that never reached the page's calls measures nothing.
@@ -672,13 +708,11 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
         eprintln!("   [links] a second walk {}", match again { None => "was not kept".to_string(), Some(t) => format!("of {} exchange(s), the route's call {}", t.exchanges.len(), if route.graph.steps.last().is_some_and(|s| sighting_again(t, s).is_some()) { "among them" } else { "not among them" }) });
     }
     let again = again.filter(|t| route.graph.steps.last().is_some_and(|s| sighting_again(t, s).is_some()));
-    if command.is_none() && again.is_none() {
-        return route;
-    }
     let asked = asked_values(url, &path_inputs(url, goal, walked).0);
     // The word the second walk asked, read from its page's address beside the first's.
     let resaid = again.and_then(|t| t.exchanges.iter().find(|e| e.is_main_document())).and_then(|page| experiment::asked_apart(url, page.url.as_str()).1.into_iter().next());
-    let Some(word) = route.heard.said_back.clone().or(resaid).or_else(|| trial::proposed_word(url, goal, &asked, &[])) else { return route };
+    // Then a proposer's, and last a word the page itself offers beside the one it was asked.
+    let Some(word) = route.heard.said_back.clone().or(resaid).or_else(|| trial::proposed_word(url, goal, &asked, &[])).or_else(|| trial::another_word(walked, url, &asked)) else { return route };
     let mut propose = |ask: &serde_json::Value| command.as_ref().and_then(|c| unbrowse_learn::generated::run_agent(c, &ask.to_string()));
     // The site, asked as a call asks it: plain where the chain is plain, through the node's browser where a step is
     // still the page's. Under a name of its own, so nothing a trial does is kept against the route.
@@ -702,6 +736,8 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
         Some(again) => by_two_walks(route, walked, again, &stored, &asked, &word, &mut answers),
         None => route,
     };
+    // What two walks did not settle, or could not for want of a second walk, the site is asked outright.
+    let route = by_the_site_alone(route, walked, &stored, &asked, &word, &mut answers);
     let route = proposed(route, walked, again, &stored, goal, &asked, &word, &mut propose, &mut answers);
     // A route no second word has yet been heard by is asked; one that already said a second word back is not.
     let route = if route.heard.said_back.is_none() { made_by_the_page(route, walked, &asked, &word, &mut answers) } else { route };
@@ -1049,5 +1085,44 @@ mod tests {
         let mut writes = route();
         writes.write = true;
         assert!(by_an_agent(writes, &walked, &Default::default(), &wired, &asked, "tokyo", &mut hears).is_err());
+    }
+    /// The walk that exposed it: a hotel search behind a door that refused the page a second walk, on a node with no
+    /// proposer. The route stood as a chain that needed the browser, and nothing in the engine asked the one question
+    /// that settles it. Now the site is asked: the last call alone, what it read from other steps sent as walked,
+    /// the headers the page writes left out. Kept where the site answers two words; a header the site checks is put
+    /// back; a site that does not hear leaves the route as it was.
+    #[test]
+    fn a_chain_is_asked_of_the_site_as_its_last_call_alone_without_what_the_page_writes() {
+        let route = || {
+            let mut r = Route::from_graph("r".into(), "search stays".into(), "https://www.stay.example/search?dest=paris".into(), chain()).unwrap();
+            r.write = false;
+            r.inputs = vec![store::RouteInput { name: "dest".into(), secret: false, default: Some("paris".into()), file: false, optional: false, options: Vec::new() }];
+            r
+        };
+        let hotels = |city: &str| Some(serde_json::json!({ "hotels": (0..12).map(|n| format!("{city} house number {n}")).collect::<Vec<_>>() }));
+        let asked = vec!["paris".to_string()];
+        let mut hears = |_: &Graph, i: &HashMap<String, String>| hotels(if i["dest"] == "paris" { "riverside" } else { "harbour" });
+        let alone = by_the_site_alone(route(), &walk(), &Default::default(), &asked, "tokyo", &mut hears);
+        assert_eq!(alone.graph.steps.iter().map(|s| s.exchange).collect::<Vec<_>>(), [2]);
+        assert!(!alone.graph.steps[0].is_page_signed() && alone.plain_trial == Some(true) && alone.graph.provisional);
+        assert!(alone.graph.steps[0].fields.iter().any(|f| f.loc == Loc::Json("/distance".into()) && f.class == Class::Unconfirmed { value: "50".into() }));
+        assert!(!alone.graph.steps[0].fields.iter().any(|f| f.loc == Loc::Header("traceparent".into())) && alone.graph.steps[0].page_producers.is_empty());
+        // The site checks the header the page writes: it is put back, and the call is the page's to make, alone.
+        let mut checks = |g: &Graph, i: &HashMap<String, String>| if g.steps.iter().any(|s| s.is_page_signed()) { hotels(if i["dest"] == "paris" { "riverside" } else { "harbour" }) } else { None };
+        let signed = by_the_site_alone(route(), &walk(), &Default::default(), &asked, "tokyo", &mut checks);
+        assert!(signed.graph.steps.len() == 1 && signed.graph.steps[0].is_page_signed());
+        let mut deaf = |_: &Graph, _: &HashMap<String, String>| hotels("riverside");
+        assert_eq!(by_the_site_alone(route(), &walk(), &Default::default(), &asked, "tokyo", &mut deaf).graph.steps.len(), 3);
+        // One plain call already, and a route that writes: nothing is asked.
+        let mut asked_at_all = 0;
+        let mut counts = |_: &Graph, _: &HashMap<String, String>| {
+            asked_at_all += 1;
+            hotels("riverside")
+        };
+        let mut writes = route();
+        writes.write = true;
+        by_the_site_alone(writes, &walk(), &Default::default(), &asked, "tokyo", &mut counts);
+        by_the_site_alone(alone, &walk(), &Default::default(), &asked, "tokyo", &mut counts);
+        assert_eq!(asked_at_all, 0);
     }
 }
