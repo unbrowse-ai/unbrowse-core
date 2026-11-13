@@ -233,7 +233,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         body: step.body.as_ref().map(|b| form_of(step, b)),
         expect: step.status,
         // A page is asked for as a page; a call a page's script made goes out from that page.
-        script: (!step.reads_page && step.response_shape.is_some()).then(|| route::Caller { origin: graph.page_origin.clone() }),
+        script: (!graph.asks_as_a_page(step)).then(|| route::Caller { origin: graph.page_origin.clone() }),
         page: step.is_page_signed(),
         writes: crate::ledger::writes(step),
         lifetime: None,
@@ -713,6 +713,9 @@ pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
         ways.push(w);
     }
     graph.provisional = graph.steps.iter().flat_map(|s| &s.fields).any(|f| matches!(f.class, Class::Unconfirmed { .. }));
+    // A step the body asks for as a page, whose reply holds JSON and is not the answer read as a page, is a page the
+    // browser went to, answered by the state it embeds: the graph says so, and asks it as a page.
+    graph.visited = body.steps.iter().filter(|s| s.script.is_none() && s.shape.is_some() && !(s.id == body.answer.step && body.answer.page)).filter_map(|s| exchange_of(&s.id)).collect();
     // Held to the graph's own reading of itself: the body its steps say (`step_of`) is this body, step for step, but
     // where a hole fills by what its way comes to and not by the way itself.
     for ((step, theirs), by_its_ways) in body.steps.iter().zip(&graph.steps).zip(&ways) {
@@ -1260,6 +1263,45 @@ pub(crate) mod tests {
         fills_alike(&body, &mut [world("lamps"), world("kettles"), world("sofas")]);
     }
 
+    /// A page the browser went to, answered by the state it embeds, is said as a graph that asks it for as a page:
+    /// marked `visited`, though its reply holds JSON. Said back as a body it is still asked for as a page, and it
+    /// fills as the body does; with the mark gone, the same graph would ask it as a script's call.
+    #[test]
+    fn a_page_the_browser_went_to_is_said_as_a_graph_that_asks_it_for_as_a_page() {
+        let page = route::Step {
+            id: "x0".into(),
+            method: "GET".into(),
+            url: "https://www.stays.example/searchresults.html".into(),
+            holes: vec![route::Hole { at: Place::Query("ss".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "ss".into(), or: Some("Lisbon".into()), optional: false } }], over: false, open: false }],
+            body: None,
+            expect: 200,
+            script: None,
+            page: false,
+            writes: false,
+            lifetime: None,
+            shape: Some(serde_json::json!({ "results": [{ "name": "string" }] })),
+        };
+        let body = route::Route { v: route::VERSION, site: "stays.example".into(), slots: vec![], steps: vec![page], answer: route::Answer { step: "x0".into(), page: false } };
+        let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        assert_eq!(graph.visited, [0]);
+        assert!(graph.asks_as_a_page(&graph.steps[0]));
+        assert_eq!(from_graph(&graph, "stays.example").steps[0].script, None);
+        let world = |city: &str| Hand { slots: HashMap::from([("ss".to_string(), city.to_string())]), jar: HashMap::new(), replies: HashMap::new(), now: 0 };
+        fills_alike(&body, &mut [world("Lisbon"), world("Porto")]);
+        let unmarked = Graph { visited: Vec::new(), ..graph };
+        assert!(!unmarked.asks_as_a_page(&unmarked.steps[0]), "unmarked, a step whose reply holds JSON is a script's call");
+    }
+
+    /// A classifier's graph marks no page as gone to: its steps are asked as they always were, and the graph it
+    /// writes is the same bytes, with no mark in them.
+    #[test]
+    fn a_classifiers_step_is_asked_as_it_was() {
+        let graph = one_call();
+        assert!(graph.visited.is_empty());
+        assert!(!serde_json::to_string(&graph).unwrap().contains("visited"));
+        assert_eq!(graph.asks_as_a_page(&graph.steps[0]), graph.steps[0].reads_page || graph.steps[0].response_shape.is_none());
+    }
+
     /// Where a body says something a graph cannot, the graph is not written and the place and the reason are said:
     /// two ways that are not a fallback a graph applies, a word a graph would also put where the body keeps the
     /// walk's text, a way no class means, a word the caller may leave out of a longer value, a read a graph falls
@@ -1286,9 +1328,10 @@ pub(crate) mod tests {
         with_body.body = Some(route::Form::Json { template: serde_json::json!({"token": null}), types: [("/token".to_string(), "string".to_string())].into(), follows: vec![] });
         let refused = why(body(vec![step("x0", vec![]), with_body]));
         assert_eq!((refused.step.as_deref(), refused.why), (Some("x1"), "a graph's field fills this place another way than the body does"), "{refused}");
-        let mut page = step("x1", vec![]);
-        page.script = None;
-        assert_eq!(why(body(vec![page])).why, "a graph asks a step whose reply holds JSON for as a script's call unless that page is the answer read as a page, and this body asks it as a page");
+        // A script's call whose reply holds no JSON: a graph asks such a step for as a page.
+        let mut bare = step("x1", vec![]);
+        bare.shape = None;
+        assert_eq!(why(body(vec![bare])).why, "a graph asks a step whose reply holds no JSON for as a page, and this body asks it as a script's call");
         let mut last_is_not = body(vec![step("x1", vec![]), step("x2", vec![])]);
         last_is_not.answer.step = "x1".into();
         assert_eq!(why(last_is_not).why, "a graph's answer is its last step");

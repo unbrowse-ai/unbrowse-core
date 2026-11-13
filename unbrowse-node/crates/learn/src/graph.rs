@@ -465,6 +465,11 @@ pub struct Graph {
     /// refusal as the site drifting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<Door>,
+    /// The steps, by their exchange, that are pages the browser went to, answered by the state they embed: each is
+    /// asked for as a page, though its reply holds JSON. The classifier marks none; a body said as a graph does
+    /// (`body::to_graph`), for a step the body asks for as a page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visited: Vec<usize>,
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
@@ -1903,6 +1908,13 @@ fn merge_shapes(a: Value, b: &Value) -> Value {
 }
 
 impl Graph {
+    /// Whether `step` is asked for as a page, and not as a call a page's script made: its answer is the page read, or
+    /// its reply holds no JSON, or it is a page the browser went to (`visited`). One answer for every caller that
+    /// asks it: the request replay builds (`replay::script_shape`) and the body a graph says (`body::step_of`).
+    pub fn asks_as_a_page(&self, step: &Step) -> bool {
+        step.reads_page || step.response_shape.is_none() || self.visited.contains(&step.exchange)
+    }
+
     /// Whether a step after `n` needs a value from step `n`'s answer. A call whose answer nothing later needs is the
     /// page's own: a route that can't make it can go on without it, as a browser that never made that call would.
     ///
