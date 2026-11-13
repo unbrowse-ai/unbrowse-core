@@ -2342,15 +2342,19 @@ mod reattach_tests {
     /// process that died counts for nothing.
     #[test]
     fn the_last_user_of_a_browser_is_the_only_one_told_it_is_last() {
+        // A lock is held by the open file, and a child another test forks in this process holds a copy of every open
+        // file until it execs: for that moment a dropped place still counts. Asking again until then is what a process
+        // that is alone would hear; a process that isn't alone never hears yes, however often it asks.
+        let alone = |hold: &mut BrowserHold| (0..100).any(|_| hold.last_out() || { std::thread::sleep(Duration::from_millis(10)); false });
         let dir = tempfile::tempdir().unwrap();
         let (mut first, mut second) = (BrowserHold::take(dir.path()), BrowserHold::take(dir.path()));
         assert!(!first.last_out(), "another process is on the browser");
-        assert!(second.last_out());
+        assert!(alone(&mut second));
         drop((first, second));
 
         let (mut leaving, crashed) = (BrowserHold::take(dir.path()), BrowserHold::take(dir.path()));
         drop(crashed);
-        assert!(leaving.last_out(), "nobody else is left");
+        assert!(alone(&mut leaving), "nobody else is left");
     }
 
     /// A dir that can't hold a lock says nothing about anyone else, and a process there acts as it would alone.
