@@ -1243,6 +1243,30 @@ fn a_verdict_holds_whatever_value_the_route_is_asked() {
     assert!(r.wrong_for("https://other.example/search/chair/videos?tab=all").is_none());
 }
 
+/// The walk that exposed it: a newsletter site's `/search/climate?searching=all_posts`, whose call sends the word
+/// and a page number. The page's tab reached the call only inside its referer, and the route asked its caller for
+/// it. What rides only in the referer is where the page was, not what the call asks.
+#[test]
+fn a_value_that_rides_only_in_the_referer_is_no_input() {
+    let graph: unbrowse_learn::Graph = serde_json::from_value(json!({
+        "provisional": false,
+        "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://letters.example/api/search?query={query}", "needs_browser": false,
+            "fields": [
+                { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "search", "secret": false, "default": "climate" },
+                { "loc": { "in": "header", "key": "referer" }, "class": "constant", "value": "https://letters.example/search/climate?searching=all_posts" }
+            ],
+            "held": [
+                { "loc": { "in": "header", "key": "referer" }, "input": "searching", "sits": "all_posts", "written": "percent" },
+                { "loc": { "in": "header", "key": "referer" }, "input": "search", "sits": "climate", "written": "percent" }
+            ]
+        }]
+    }))
+    .unwrap();
+    let route = store::Route::from_graph("r".into(), "search posts".into(), "https://letters.example/search/climate?searching=all_posts".into(), graph).unwrap();
+    assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["search"]);
+}
+
 /// A second look behind the first answer can swap in a better call, and the agent still holds the id it was handed.
 /// That id is answered by the route that took its place, where it only reads and takes what the caller sends; a route
 /// that writes, or one with no place for the caller's value, is not called under another's id.

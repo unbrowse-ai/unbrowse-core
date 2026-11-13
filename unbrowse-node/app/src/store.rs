@@ -579,8 +579,11 @@ impl Route {
                 }
             }
         }
-        // A value that rides only inside longer ones is an input all the same.
-        for h in graph.steps.iter().flat_map(|s| &s.held) {
+        // A value that rides only inside longer ones is an input all the same. Not one that rides only in the
+        // referer: that is the page's own address said back, as a browser says it for every call, and a value of
+        // the page's that the call sends nowhere else is no ask of the call's (a tab of the page, a sort).
+        let said_back = |h: &&unbrowse_learn::graph::Held| matches!(&h.loc, unbrowse_learn::Loc::Header(name) if name.eq_ignore_ascii_case("referer"));
+        for h in graph.steps.iter().flat_map(|s| &s.held).filter(|h| !said_back(h)) {
             if !inputs.iter().any(|i| i.name == h.input) {
                 inputs.push(RouteInput { name: h.input.clone(), secret: false, default: Some(h.sits.clone()), file: false, optional: false, options: Vec::new() });
             }
