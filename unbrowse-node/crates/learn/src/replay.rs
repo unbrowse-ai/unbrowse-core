@@ -714,7 +714,7 @@ pub fn replay_ledgered(
 /// of value (an object, a list, a scalar). Below that, an API varies by query (a product search lists differently
 /// shaped cards than a listing search), and that is still an answer, not drift. A block page or another endpoint
 /// still fails here, as does any answer that isn't an object when the recording was.
-fn answers_like(expected: &Value, got: &Value) -> bool {
+pub(crate) fn answers_like(expected: &Value, got: &Value) -> bool {
     let kind = |v: &Value| match v {
         Value::Object(_) => 0,
         Value::Array(_) => 1,
