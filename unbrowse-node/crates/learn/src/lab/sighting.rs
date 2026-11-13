@@ -1,6 +1,6 @@
 //! Every sighting of one call, across the walks of a learn.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::trace::{Exchange, Trace};
 
@@ -90,61 +90,33 @@ pub fn place(e: &Exchange, asked: &[&str]) -> String {
     format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path)
 }
 
-/// Whether two requests at one place are the same operation. An API that answers every operation at one address
-/// tells them apart by a value that reads as a name (letters, no digits) under a key both send: where those
-/// differ, the calls differ. What the walks were asked is struck out of a value first, so a value that holds the
-/// word (the page's own address, sent along) is the same value on a walk for another word. A cursor or a filter's
-/// choice may differ, and so may a key only one of them sends, when what it holds is no name.
-pub fn same_operation(a: &Exchange, b: &Exchange, asked: &[&str]) -> bool {
-    let struck = |v: &str| asked.iter().filter(|w| w.chars().count() >= 2).fold(v.to_lowercase(), |s, w| s.replace(&w.to_lowercase(), "\u{a7}"));
-    let name = |v: &str| v.chars().any(char::is_alphabetic) && !v.chars().any(|c| c.is_ascii_digit());
-    let another = |x: &str, y: &str| {
-        let (x, y) = (struck(x), struck(y));
-        x != y && name(&x) && name(&y)
-    };
-    let query = |e: &Exchange| e.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect::<BTreeMap<_, _>>();
-    let (qa, qb) = (query(a), query(b));
-    if qa.iter().any(|(k, v)| qb.get(k).is_some_and(|w| another(v, w))) {
-        return false;
-    }
-    let only = |x: &BTreeMap<String, String>, y: &BTreeMap<String, String>| x.iter().filter(|(k, _)| !y.contains_key(*k)).all(|(_, v)| !name(&struck(v)));
-    if !(only(&qa, &qb) && only(&qb, &qa)) {
-        return false;
-    }
-    let json = |e: &Exchange| e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
-    match (json(a), json(b)) {
-        (Some(serde_json::Value::Object(ja)), Some(serde_json::Value::Object(jb))) => {
-            !ja.iter().any(|(k, va)| matches!((va, jb.get(k)), (serde_json::Value::String(x), Some(serde_json::Value::String(y))) if another(x, y)))
-        }
-        _ => true,
-    }
+/// Where `other` made each call `first` made, by its place in each walk: the one reader of "the same call on another
+/// walk" (`graph::align_by`, which the classifier asks too), asked with what `first` was asked, a call [`answered`] with
+/// something paired first. A call pairs with the call of the other walk at the same address, but for pieces of the
+/// path that hold what the first walk was asked, that sends the most of the same values; each call of the other walk
+/// pairs once. A value one walk sent otherwise is that call's own value made otherwise, whatever it reads as, never
+/// another call.
+pub fn pairs(first: &Walk, other: &Walk) -> HashMap<usize, usize> {
+    crate::graph::align_by(first.trace, other.trace, &first.words(), answered)
 }
 
-/// Where each walk made the call the first walk made at `at`: `at` itself for the first, and for each other walk
-/// the answered call of the same operation that sends the most of what the first sent, the earliest of those that
-/// tie (a later repeat of a call is its next page). None for a walk that never made it.
+/// Whether a walk's call was answered with something: a 2xx whose reply is not empty, and not a page that runs code
+/// and says nothing (`page::a_door`). A walk often asks once and is answered on its second try (a page held back, then
+/// served): the copy that answered pairs before the copy that answered nothing. Whether what it answered is a route's
+/// answer is the judges' to say, later.
+pub fn answered(e: &Exchange) -> bool {
+    let body = e.response_body.as_deref().unwrap_or_default();
+    (200..300).contains(&e.status) && !body.trim().is_empty() && !(e.is_main_document() && crate::page::a_door(e.status, body, &e.url))
+}
+
+/// Where each walk made the call the first walk made at `at` ([`pairs`]): `at` itself for the first. None for a
+/// walk that never made it.
 pub fn sightings(walks: &[Walk], at: usize) -> Vec<Option<usize>> {
     let Some(first) = walks.first() else { return Vec::new() };
-    let Some(call) = first.trace.exchanges.get(at) else { return vec![None; walks.len()] };
-    let here = place(call, &first.words());
-    let sent = crate::slots::slots(call);
-    let mut out = vec![Some(at)];
-    for walk in &walks[1..] {
-        let asked: Vec<&str> = first.words().into_iter().chain(walk.words()).collect();
-        let mut best: Option<(usize, usize)> = None;
-        for (i, e) in walk.trace.exchanges.iter().enumerate() {
-            if !(200..300).contains(&e.status) || place(e, &walk.words()) != here || !same_operation(call, e, &asked) {
-                continue;
-            }
-            let theirs = crate::slots::slots(e);
-            let agree = sent.iter().filter(|s| theirs.iter().any(|t| t.loc == s.loc && t.value == s.value)).count();
-            if best.is_none_or(|(most, _)| agree > most) {
-                best = Some((agree, i));
-            }
-        }
-        out.push(best.map(|(_, i)| i));
+    if first.trace.exchanges.get(at).is_none() {
+        return vec![None; walks.len()];
     }
-    out
+    std::iter::once(Some(at)).chain(walks[1..].iter().map(|w| pairs(first, w).get(&at).copied())).collect()
 }
 
 #[cfg(test)]
@@ -189,15 +161,54 @@ pub(crate) mod tests {
         assert_eq!(sightings(&[walk(&first, &[("q", "lamp")]), walk(&alone, &[("q", "desk")])], 1), [Some(1), None]);
     }
 
-    /// A value that holds what the page was asked (the page's own address, sent along with the call) is the same
-    /// value on a walk for another word: it does not make the call another operation.
+    /// A value that holds what the page was asked (the page's own address, sent along with the call) does not keep
+    /// the call from being found again on a walk for another word. Nor does a value that reads as a name and was sent
+    /// otherwise (`kind=related`): by the one reader, that is the call's own value sent otherwise, not another call.
+    /// The name rule this replaced said the second walk never made the call.
     #[test]
-    fn a_value_that_holds_the_word_does_not_make_another_operation() {
+    fn a_value_that_holds_the_word_does_not_keep_a_call_from_being_found_again() {
         let resource = |word: &str| call("GET", &format!("https://pins.example/resource/get/?source_url=%2Fsearch%2Fpins%2F%3Fq%3D{word}%26rs%3Dtyped&kind=search"), &[], None, "{}");
         let (first, second) = (trace(vec![resource("garden")]), trace(vec![resource("coffee")]));
         assert_eq!(sightings(&[walk(&first, &[("q", "garden")]), walk(&second, &[("q", "coffee")])], 0), [Some(0), Some(0)]);
         let other = trace(vec![call("GET", "https://pins.example/resource/get/?source_url=%2Fsearch%2Fpins%2F%3Fq%3Dcoffee%26rs%3Dtyped&kind=related", &[], None, "{}")]);
-        assert_eq!(sightings(&[walk(&first, &[("q", "garden")]), walk(&other, &[("q", "coffee")])], 0), [Some(0), None], "a name that differs is still another call");
+        assert_eq!(sightings(&[walk(&first, &[("q", "garden")]), walk(&other, &[("q", "coffee")])], 0), [Some(0), Some(0)]);
+    }
+
+    /// The classifier's own case (`graph::a_value_the_second_walk_sent_otherwise_is_never_a_constant`): two walks of
+    /// one call that send a signature all of letters, and a kind, otherwise, and a mode alike. It is one call, made
+    /// again: its sighting is found, and the values it sent otherwise are not the call's fixed text.
+    #[test]
+    fn a_value_the_second_walk_sent_otherwise_is_the_calls_own_value_made_otherwise() {
+        let order = |sig: &str, kind: &str| call("POST", "https://shop.example/api/order", &[("x-sig", sig)], Some(&format!(r#"{{"kind":"{kind}","mode":"Express"}}"#)), r#"{"ok":true}"#);
+        let (first, second) = (trace(vec![order("bfcdebca", "parcel")]), trace(vec![order("dacefbbe", "letter")]));
+        let walks = [walk(&first, &[]), walk(&second, &[])];
+        assert_eq!(sightings(&walks, 0), [Some(0), Some(0)]);
+        let holes = crate::lab::synth::Lab::new(&walks).holes(0);
+        let kind = |loc: crate::slots::Loc| holes.iter().find(|h| h.at == loc).map(|h| h.kind).unwrap();
+        use crate::lab::synth::Kind;
+        assert_ne!(kind(crate::slots::Loc::Header("x-sig".into())), Kind::Fixed);
+        assert_ne!(kind(crate::slots::Loc::Json("/kind".into())), Kind::Fixed);
+        assert_eq!(kind(crate::slots::Loc::Json("/mode".into())), Kind::Fixed);
+    }
+
+    /// A walk that asked a page twice and was answered with nothing the first time (an empty reply, a page that runs
+    /// code and says nothing): the copy that answered pairs with the other walk's, though the empty copy sent the same
+    /// and came first. The empty copy pairs with whatever the other walk has left: here, nothing.
+    #[test]
+    fn a_copy_answered_with_nothing_is_no_sighting_of_the_call() {
+        let page = |word: &str, body: &str| {
+            let mut e = call("GET", &format!("https://shop.example/s?k={word}"), &[], None, body);
+            e.resource_type = Some("Document".into());
+            e.main_frame = Some(true);
+            e.response_mime = "text/html".into();
+            e
+        };
+        let results = |word: &str| format!("<html><body><h1>Results for {word}</h1><ul><li><a href='/p/1'>{word} one</a></li><li><a href='/p/2'>{word} two</a></li></ul></body></html>");
+        let first = trace(vec![page("lamp", ""), page("lamp", &results("lamp"))]);
+        let second = trace(vec![page("desk", &results("desk"))]);
+        let walks = [walk(&first, &[("k", "lamp")]), walk(&second, &[("k", "desk")])];
+        assert_eq!(sightings(&walks, 1), [Some(1), Some(0)], "the copy that answered");
+        assert_eq!(sightings(&walks, 0), [Some(0), None], "the copy that answered nothing pairs with nothing");
     }
 
     /// Where a walk made the call more than once, the sighting is the one that sends the most of what the first

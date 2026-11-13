@@ -14,7 +14,7 @@ use unbrowse_route as route;
 use unbrowse_route::Place;
 
 use crate::body::place_of;
-use crate::lab::sighting::{same_operation, Walk};
+use crate::lab::sighting::Walk;
 use crate::replay::{Fetch, Request};
 use crate::slots::{is_browser_header, slots};
 use crate::trace::Exchange;
@@ -95,7 +95,6 @@ fn at_the_address(step: &route::Step, e: &Exchange) -> bool {
 
 impl Site for Recorded<'_> {
     fn ask(&mut self, step: &route::Step, built: &route::Built) -> Said {
-        let asked: Vec<&str> = self.walk.asked.iter().map(|(_, v)| v.as_str()).collect();
         let ask = Exchange {
             method: built.method.clone(),
             url: built.url.clone(),
@@ -111,7 +110,9 @@ impl Site for Recorded<'_> {
         let sent = slots(&ask);
         let mut nearest: Option<(usize, Vec<String>)> = None;
         for (i, e) in self.walk.trace.exchanges.iter().enumerate() {
-            if !at_the_address(step, e) || !same_operation(&ask, e, &asked) {
+            // A walked call at the step's address holds this ask when every value it sent is the ask's: no rule of
+            // which operation a call is comes first, since the values say it.
+            if !at_the_address(step, e) {
                 continue;
             }
             let walked = slots(e);

@@ -21,7 +21,7 @@ use unbrowse_route as route;
 use unbrowse_route::{Expr, How, Outcome, Way};
 
 use crate::graph::Wrap;
-use crate::lab::sighting::{axes, sightings, Axes, Walk};
+use crate::lab::sighting::{axes, pairs, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
 use crate::signing::{fit_by_search, Sighting};
@@ -112,7 +112,8 @@ struct Seen<'a> {
 /// The walks of one learn, and where each made the calls of the first.
 pub struct Lab<'a> {
     pub walks: &'a [Walk<'a>],
-    found: RefCell<HashMap<usize, Vec<Option<usize>>>>,
+    /// Where each other walk made each call of the first ([`pairs`]), read once per walk.
+    paired: RefCell<HashMap<usize, HashMap<usize, usize>>>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -255,17 +256,23 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, found: RefCell::new(HashMap::new()) }
+        Lab { walks, paired: RefCell::new(HashMap::new()) }
     }
 
-    /// Where each walk made the call the first walk made at `at` ([`sightings`]), worked out once.
+    /// Where each walk made the call the first walk made at `at` (`sighting::sightings`), each other walk paired with
+    /// the first once.
     pub fn sightings(&self, at: usize) -> Vec<Option<usize>> {
-        if let Some(found) = self.found.borrow().get(&at) {
-            return found.clone();
+        let Some(first) = self.walks.first() else { return Vec::new() };
+        if first.trace.exchanges.get(at).is_none() {
+            return vec![None; self.walks.len()];
         }
-        let found = sightings(self.walks, at);
-        self.found.borrow_mut().insert(at, found.clone());
-        found
+        let mut out = vec![Some(at)];
+        for (k, walk) in self.walks.iter().enumerate().skip(1) {
+            let mut paired = self.paired.borrow_mut();
+            let pairs = paired.entry(k).or_insert_with(|| pairs(first, walk));
+            out.push(pairs.get(&at).copied());
+        }
+        out
     }
 
     /// Whether `expr`, worked out in each sighting's own world, makes what that sighting sent at `loc`. An

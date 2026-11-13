@@ -8,14 +8,14 @@
 //!
 //! The properties are the node's two-walk experiment's (`told`, `says_back`, `speaks_against`, `answer_of_two` in the
 //! node's `learn/experiment.rs`), asked of the engine's readers: a reply's JSON is [`Exchange::own_json`], a page is
-//! [`crate::page::read`], and a call made again on the second walk is found by the lab's own [`place`] and
-//! [`same_operation`], so another operation at a shared address is never held against it. Nothing here asks a site.
+//! [`crate::page::read`], and a call made again on the second walk is the one the engine pairs it with
+//! ([`crate::lab::sighting::pairs`], the classifier's reader too). Nothing here asks a site.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 
-use crate::lab::sighting::{place, same_operation, Walk};
+use crate::lab::sighting::{pairs, Walk};
 use crate::trace::{Exchange, Trace};
 
 /// An answer with fewer lines than this says too little to tell two answers apart.
@@ -84,34 +84,99 @@ fn words(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
 
-/// Call `i` of `first` made again on `second`: the lines of the first's reply, the words its page was asked struck
-/// out, and the reply of the second walk's call of the same operation at the same place whose lines, struck the same
-/// way, share the most with them. None for a call with no reply to compare; no reply of the second's when it made no
-/// such call.
-fn again(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> Option<(BTreeSet<String>, Option<(BTreeSet<String>, Value)>)> {
-    let e = &first.exchanges[i];
-    let was = said_lines(&answer_of(e)?, &words(asked));
-    let both: Vec<&str> = words(asked).into_iter().chain(words(other)).collect();
-    let at = place(e, &words(asked));
-    let nearest = second
-        .exchanges
-        .iter()
-        .filter(|o| (200..300).contains(&o.status) && place(o, &words(other)) == at && same_operation(e, o, &both))
-        .filter_map(answer_of)
-        .map(|v| (said_lines(&v, &words(other)), v))
-        .max_by_key(|(now, _)| was.intersection(now).count());
-    Some((was, nearest))
+/// Two walks of a page for two values, the second the experiment: what each was asked that the other was not
+/// ([`apart`]), and where the second made each call of the first ([`pairs`]).
+pub struct Two<'a> {
+    pub first: &'a Trace,
+    pub asked: Vec<String>,
+    pub second: &'a Trace,
+    pub other: Vec<String>,
+    paired: HashMap<usize, usize>,
 }
 
-/// What `second`, a walk of the same page asked `other`, says of call `i` of `first`, which was asked `asked`. Where
-/// the page made the call more than once, the reply nearest the first's is the one it is held against.
-pub fn told(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> Told {
-    match again(first, i, asked, second, other) {
-        None => Told::Unseen,
-        Some((was, _)) if was.len() < TOO_LITTLE_TO_TELL => Told::Unseen,
-        Some((_, None)) => Told::Unseen,
-        Some((was, Some((now, _)))) if nothing_of_its_own(&was, &now) => Told::Deaf,
-        Some(_) => Told::Hears,
+impl<'a> Two<'a> {
+    pub fn of(first: &'a Walk<'a>, second: &'a Walk<'a>) -> Two<'a> {
+        let (asked, other) = apart(first, second);
+        Two { first: first.trace, asked, second: second.trace, other, paired: pairs(first, second) }
+    }
+
+    /// Call `i` of the first walk made again on the second: the lines of the first's reply, the words its page was
+    /// asked struck out, and the reply of the call the second walk made in its place ([`pairs`]), where it made one
+    /// and it was answered, its lines struck the same way. None for a call with no reply to compare.
+    fn again(&self, i: usize) -> Option<(BTreeSet<String>, Option<(BTreeSet<String>, Value)>)> {
+        let was = said_lines(&answer_of(&self.first.exchanges[i])?, &words(&self.asked));
+        let there = self.paired.get(&i).and_then(|j| self.second.exchanges.get(*j)).filter(|o| (200..300).contains(&o.status));
+        let now = there.and_then(answer_of).map(|v| (said_lines(&v, &words(&self.other)), v));
+        Some((was, now))
+    }
+
+    /// What the second walk says of call `i` of the first.
+    pub fn told(&self, i: usize) -> Told {
+        match self.again(i) {
+            None => Told::Unseen,
+            Some((was, _)) if was.len() < TOO_LITTLE_TO_TELL => Told::Unseen,
+            Some((_, None)) => Told::Unseen,
+            Some((was, Some((now, _)))) if nothing_of_its_own(&was, &now) => Told::Deaf,
+            Some(_) => Told::Hears,
+        }
+    }
+
+    /// How many lines of what call `i` of the first walk answered say back what its page was asked.
+    pub fn says_back(&self, i: usize) -> usize {
+        says_back(self.first, i, &self.asked)
+    }
+
+    /// Of the lines that say back what call `i`'s page was asked ([`says_back`]), how many are the reply's own: the
+    /// second walk's reply to the same call does not hold them. A list of results says another word's results the
+    /// second time, where a menu or a map that lists the word as one of its own entries says that line on both walks,
+    /// whatever the second was asked, and changed between them for another reason if it changed at all. What the pick
+    /// reads ([`Two::settle`]).
+    pub fn own_lines_back(&self, i: usize) -> usize {
+        let Some((_, Some((_, now)))) = self.again(i) else { return 0 };
+        let Some(answer) = answer_of(&self.first.exchanges[i]) else { return 0 };
+        let theirs = said_lines(&now, &[]);
+        let own: Vec<String> = said_lines(&answer, &[]).into_iter().filter(|l| !theirs.contains(l)).collect();
+        saying(&own, &self.asked)
+    }
+
+    /// Whether the two walks speak against call `i` of the first as an answer: the second walk made it too, and
+    /// either it answered the same for both values, or its reply changed and still says nothing of its own of what its
+    /// page was asked (a map beside the results changes with the city and names no hotel; a menu that lists the word
+    /// names it on both walks). A call the second walk never made is not spoken against: the experiment says nothing
+    /// of it.
+    pub fn speaks_against(&self, i: usize) -> bool {
+        match self.told(i) {
+            Told::Deaf => true,
+            Told::Hears => self.own_lines_back(i) < 2,
+            Told::Unseen => false,
+        }
+    }
+
+    /// The answer the two walks agree on, of the first walk's `candidates` (each with whether it is the page itself):
+    /// the one the second walk also made, whose reply changed with the value, and which says back what its own page
+    /// was asked on the most lines of its own ([`Two::own_lines_back`]): a line the other walk's reply also holds is no
+    /// evidence that the reply answered the value. A data call that says it back at least half as often as the best is
+    /// taken before the page (the same answer without the page around it), and of those one that reads (a GET) before
+    /// one that sends a body (a page often posts what it showed to a call that records it). Err, saying why, when no
+    /// candidate both hears and says its value back on two lines of its own or more: then two walks settled nothing.
+    pub fn settle(&self, candidates: &[(usize, bool)]) -> Result<usize, Unsettled> {
+        if self.asked.is_empty() {
+            return Err(Unsettled::AskedAlike);
+        }
+        let told: Vec<(usize, bool, Told)> = candidates.iter().map(|(i, page)| (*i, *page, self.told(*i))).collect();
+        let deaf = told.iter().filter(|(_, _, t)| *t == Told::Deaf).count();
+        let lines: Vec<(usize, bool, usize)> = told.iter().filter(|(_, _, t)| *t == Told::Hears).map(|(i, page, _)| (*i, *page, self.own_lines_back(*i))).collect();
+        if lines.is_empty() {
+            return Err(Unsettled::NoneHeard { deaf });
+        }
+        let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
+        let Some(most) = heard.iter().map(|(_, _, lines)| *lines).max() else {
+            return Err(Unsettled::NoneSaysItBack { heard: lines.len(), most: lines.iter().map(|(_, _, n)| *n).max().unwrap_or(0) });
+        };
+        let reads = |i: usize| self.first.exchanges[i].method.eq_ignore_ascii_case("GET");
+        let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(i, _, lines)| (reads(*i), *lines));
+        let (i, _, _) = call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).expect("a call heard and said it back");
+        Ok(*i)
     }
 }
 
@@ -126,42 +191,6 @@ pub fn says_back(trace: &Trace, i: usize, asked: &[String]) -> usize {
 fn saying<'l>(lines: impl IntoIterator<Item = &'l String> + Clone, asked: &[String]) -> usize {
     let a_word = |a: &&String| a.chars().count() >= 2 || a.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
     asked.iter().filter(a_word).map(|a| a.to_lowercase()).map(|a| lines.clone().into_iter().filter(|l| l.contains(&a)).count()).max().unwrap_or(0)
-}
-
-/// Of the lines that say back what call `i`'s page was asked ([`says_back`]), how many are the reply's own: the
-/// second walk's reply to the same call does not hold them. A list of results says another word's results the
-/// second time, where a menu or a map that lists the word as one of its own entries says that line on both walks,
-/// whatever the second was asked, and changed between them for another reason if it changed at all. What the pick
-/// reads ([`answer_of_two`]).
-pub fn own_lines_back(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> usize {
-    let Some((_, Some((_, now)))) = again(first, i, asked, second, other) else { return 0 };
-    let Some(answer) = answer_of(&first.exchanges[i]) else { return 0 };
-    let theirs = said_lines(&now, &[]);
-    let own: Vec<String> = said_lines(&answer, &[]).into_iter().filter(|l| !theirs.contains(l)).collect();
-    saying(&own, asked)
-}
-
-/// Whether two walks speak against call `i` of the first as an answer: the second walk made it too, and either it
-/// answered the same for both values, or its reply changed and still says nothing of its own of what its page was
-/// asked (a map beside the results changes with the city and names no hotel; a menu that lists the word names it on
-/// both walks). A call the second walk never made is not spoken against: the experiment says nothing of it.
-pub fn speaks_against(first: &Trace, i: usize, asked: &[String], second: &Trace, other: &[String]) -> bool {
-    match told(first, i, asked, second, other) {
-        Told::Deaf => true,
-        Told::Hears => own_lines_back(first, i, asked, second, other) < 2,
-        Told::Unseen => false,
-    }
-}
-
-/// The answer two walks agree on, of the first walk's `candidates` (each with whether it is the page itself): the one
-/// the second walk also made, whose reply changed with the value, and which says back what its own page was asked
-/// on the most lines of its own ([`own_lines_back`]): a line the other walk's reply also holds is no evidence that
-/// the reply answered the value. A data call that says it back at least half as often as the best is taken before
-/// the page (the same answer without the page around it), and of those one that reads (a GET) before one that sends
-/// a body (a page often posts what it showed to a call that records it). None when no candidate both hears and says
-/// its value back on two lines of its own or more: then two walks settled nothing.
-pub fn answer_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Option<usize> {
-    settle_of_two(first, candidates, asked, second, other).ok()
 }
 
 /// Why two walks settle no answer.
@@ -190,35 +219,14 @@ impl std::fmt::Display for Unsettled {
     }
 }
 
-/// [`answer_of_two`], saying why when the two walks settle nothing.
-pub fn settle_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Result<usize, Unsettled> {
-    if asked.is_empty() {
-        return Err(Unsettled::AskedAlike);
-    }
-    let told: Vec<(usize, bool, Told)> = candidates.iter().map(|(i, page)| (*i, *page, told(first, *i, asked, second, other))).collect();
-    let deaf = told.iter().filter(|(_, _, t)| *t == Told::Deaf).count();
-    let lines: Vec<(usize, bool, usize)> = told.iter().filter(|(_, _, t)| *t == Told::Hears).map(|(i, page, _)| (*i, *page, own_lines_back(first, *i, asked, second, other))).collect();
-    if lines.is_empty() {
-        return Err(Unsettled::NoneHeard { deaf });
-    }
-    let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
-    let Some(most) = heard.iter().map(|(_, _, lines)| *lines).max() else {
-        return Err(Unsettled::NoneSaysItBack { heard: lines.len(), most: lines.iter().map(|(_, _, n)| *n).max().unwrap_or(0) });
-    };
-    let reads = |i: usize| first.exchanges[i].method.eq_ignore_ascii_case("GET");
-    let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(i, _, lines)| (reads(*i), *lines));
-    let (i, _, _) = call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).expect("a call heard and said it back");
-    Ok(*i)
-}
-
 /// Every call of a walk that may be its answer, each with whether it is the page itself: whatever answered, the
 /// main frame's own documents among them.
 pub fn candidates(trace: &Trace) -> Vec<(usize, bool)> {
     trace.exchanges.iter().enumerate().filter(|(_, e)| (200..300).contains(&e.status)).map(|(i, e)| (i, e.is_main_document())).collect()
 }
 
-/// Which call of the first walk is the answer, with the second as the experiment: [`answer_of_two`] over every call
-/// of the first ([`candidates`]). None with fewer than two walks, or when the two settle nothing.
+/// Which call of the first walk is the answer, with the second as the experiment: [`Two::settle`] over every call of
+/// the first ([`candidates`]). None with fewer than two walks, or when the two settle nothing.
 pub fn answer(walks: &[Walk]) -> Option<usize> {
     settle(walks).ok()
 }
@@ -226,8 +234,7 @@ pub fn answer(walks: &[Walk]) -> Option<usize> {
 /// [`answer`], saying why when the walks settle nothing.
 pub fn settle(walks: &[Walk]) -> Result<usize, Unsettled> {
     let [first, second, ..] = walks else { return Err(Unsettled::OneWalk) };
-    let (asked, other) = apart(first, second);
-    settle_of_two(first.trace, &candidates(first.trace), &asked, second.trace, &other)
+    Two::of(first, second).settle(&candidates(first.trace))
 }
 
 #[cfg(test)]
@@ -275,9 +282,9 @@ mod tests {
             trace(calls)
         };
         let (first, second) = (walked("brass", true), walked("glass", false));
-        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Hears);
-        assert_eq!(told(&first, 1, &of("brass"), &second, &of("glass")), Told::Deaf);
-        assert_eq!(told(&first, 2, &of("brass"), &second, &of("glass")), Told::Unseen);
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(0), Told::Hears);
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(1), Told::Deaf);
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(2), Told::Unseen);
     }
 
     /// The answer is the call both walks make whose reply changes with the value and says its own walk's value back:
@@ -303,8 +310,8 @@ mod tests {
         // What the second walk speaks against: the strip that answers the same for both, never the search it bears
         // out, and never a call it did not make.
         let (one, two) = (walked("brass", true, 12), walked("glass", true, 12));
-        assert!(speaks_against(&one, 2, &of("brass"), &two, &of("glass")) && !speaks_against(&one, 1, &of("brass"), &two, &of("glass")));
-        assert!(!speaks_against(&one, 1, &of("brass"), &walked("glass", false, 12), &of("glass")), "a call the second walk never made is not spoken against");
+        assert!(Two::of(&walk(&one, &[("q", "brass")]), &walk(&two, &[("q", "glass")])).speaks_against(2) && !Two::of(&walk(&one, &[("q", "brass")]), &walk(&two, &[("q", "glass")])).speaks_against(1));
+        assert!(!Two::of(&walk(&one, &[("q", "brass")]), &walk(&walked("glass", false, 12), &[("q", "glass")])).speaks_against(1), "a call the second walk never made is not spoken against");
     }
 
     /// A call that posts what the page showed says the value back as often as the search that read it: the call that
@@ -328,21 +335,26 @@ mod tests {
         let echo = |word: &str| format!(r#"{{"query":"{word}","tracking":"search for {word} logged","shelf":"popular this week","hint":"try another word","note":"results may vary","zone":"header banner"}}"#);
         let walked = |word: &str| trace(vec![call("POST", &format!("https://shop.example/log?q={word}"), &[], None, &echo(word)), get(&format!("https://shop.example/find/{word}/list"), &records(word))]);
         let (first, second) = (walked("brass"), walked("glass"));
-        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Deaf);
-        assert_eq!(told(&first, 1, &of("brass"), &second, &of("glass")), Told::Hears);
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(0), Told::Deaf);
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(1), Told::Hears);
     }
 
-    /// At an address that answers every operation, the second walk's call of another operation is not the first's
-    /// call made again: a menu that changed is not a search that heard.
+    /// The second walk's call made again is the one the engine pairs with the first's (`sighting::pairs`): at an
+    /// address that answers every operation, the call of the second walk that sends the most of the same values. With
+    /// the search there, it is the search, and not the menu beside it. With only the menu there, the one reader pairs
+    /// the two (a value the second walk sent otherwise is that call's own value, as the classifier reads it), and the
+    /// menu's reply is held against the search's; the name rule this replaced said the second walk made no search.
     #[test]
-    fn another_operation_at_the_same_address_is_not_the_call_made_again() {
+    fn the_call_made_again_is_the_one_the_engine_pairs_it_with() {
         let gql = |op: &str, word: &str, reply: &str| call("POST", "https://shop.example/graphql", &[], Some(&format!(r#"{{"operationName":"{op}","variables":{{"q":"{word}"}}}}"#)), reply);
         let menu = |season: &str| format!(r#"{{"menu":["{season} garden chairs","{season} desk fans","{season} wall clocks","{season} door mats","{season} coat racks"]}}"#);
         let first = trace(vec![gql("Search", "brass", &records("brass"))]);
-        let second = trace(vec![gql("Menu", "glass", &menu("winter"))]);
-        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Unseen, "the second walk made no search");
         let second = trace(vec![gql("Menu", "glass", &menu("winter")), gql("Search", "glass", &records("glass"))]);
-        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Hears);
+        let (a, b) = (walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")]));
+        assert_eq!(pairs(&a, &b).get(&0), Some(&1), "the search, which sends the same operation's name");
+        assert_eq!(Two::of(&a, &b).told(0), Told::Hears);
+        let only_the_menu = trace(vec![gql("Menu", "glass", &menu("winter"))]);
+        assert_eq!(pairs(&a, &walk(&only_the_menu, &[("q", "glass")])).get(&0), Some(&0), "the one call at the address, by the one reader");
     }
 
     /// A menu that lists the word among its own entries says it back on both walks, whatever the second was asked:
@@ -352,9 +364,9 @@ mod tests {
         let menu = |season: &str| format!(r#"{{"menu":["{season} offers","brass fittings","glass shelves","garden chairs","desk fans","wall clocks"]}}"#);
         let walked = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/search?q={word}"), &records(word)), get(&format!("https://shop.example/api/menu?q={word}"), &menu(season))]);
         let (first, second) = (walked("brass", "summer"), walked("glass", "winter"));
-        assert_eq!(told(&first, 1, &of("brass"), &second, &of("glass")), Told::Hears, "the menu changed with the season");
-        assert_eq!((says_back(&first, 1, &of("brass")), own_lines_back(&first, 1, &of("brass"), &second, &of("glass"))), (1, 0));
-        assert_eq!((says_back(&first, 0, &of("brass")), own_lines_back(&first, 0, &of("brass"), &second, &of("glass"))), (13, 13), "every line that says the word is the first walk's own");
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(1), Told::Hears, "the menu changed with the season");
+        assert_eq!((says_back(&first, 1, &of("brass")), Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).own_lines_back(1)), (1, 0));
+        assert_eq!((says_back(&first, 0, &of("brass")), Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).own_lines_back(0)), (13, 13), "every line that says the word is the first walk's own");
     }
 
     /// A site's menu changed between the walks for another reason (the season) and lists the asked word among its
@@ -368,10 +380,10 @@ mod tests {
         };
         let walked = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/menu?q={word}"), &menu(season)), get(&format!("https://shop.example/api/search?q={word}"), &records(word))]);
         let (first, second) = (walked("brass", "summer"), walked("glass", "winter"));
-        assert_eq!(told(&first, 0, &of("brass"), &second, &of("glass")), Told::Hears, "the menu changed");
+        assert_eq!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).told(0), Told::Hears, "the menu changed");
         assert!(says_back(&first, 0, &of("brass")) > says_back(&first, 1, &of("brass")), "and says the word on more lines than the results");
         assert_eq!(answer(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")])]), Some(1));
-        assert!(speaks_against(&first, 0, &of("brass"), &second, &of("glass")));
+        assert!(Two::of(&walk(&first, &[("q", "brass")]), &walk(&second, &[("q", "glass")])).speaks_against(0));
         // The menu alone settles nothing: no reply says the word on lines of its own.
         let alone = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/menu?q={word}"), &menu(season))]);
         assert_eq!(answer(&[walk(&alone("brass", "summer"), &[("q", "brass")]), walk(&alone("glass", "winter"), &[("q", "glass")])]), None);

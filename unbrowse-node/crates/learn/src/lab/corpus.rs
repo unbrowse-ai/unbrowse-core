@@ -181,7 +181,7 @@ fn a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_record
 /// many lines say the value back, whether it is the page) and so which of them it favours, and why.
 #[test]
 fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
-    use crate::lab::answer::{answer, apart, own_lines_back, says_back, told, Told};
+    use crate::lab::answer::{answer, Told, Two};
     use crate::lab::sighting::place;
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
@@ -192,12 +192,13 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
         let [first, second, ..] = cases.as_slice() else { continue };
         read += 1;
         let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
-        let (a, b) = apart(&walks[0], &walks[1]);
+        let two = Two::of(&walks[0], &walks[1]);
+        let (a, b) = (&two.asked, &two.other);
         // What the two walks say of one call of the first: whether it heard, how many lines say its value back and
         // how many of those the other walk's reply does not hold, whether it is the page, and whether it reads.
         let evidence = |i: usize| {
             let e = &first.trace.exchanges[i];
-            (told(&first.trace, i, &a, &second.trace, &b), says_back(&first.trace, i, &a), own_lines_back(&first.trace, i, &a, &second.trace, &b), e.is_main_document(), e.method == "GET")
+            (two.told(i), two.says_back(i), two.own_lines_back(i), e.is_main_document(), e.method == "GET")
         };
         let said = |(t, back, own, page, _): (Told, usize, usize, bool, bool)| format!("{t:?}, {back} lines back, {own} of them its own{}", if page { ", the page" } else { "" });
         let pick = answer(&walks);
@@ -206,7 +207,7 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
         fn words(v: &[String]) -> Vec<&str> {
             v.iter().map(String::as_str).collect()
         }
-        let same_both_ways = matches!((pick, theirs), (Some(x), Some(y)) if place(&first.trace.exchanges[x], &words(&a)) == place(&second.trace.exchanges[y], &words(&b)));
+        let same_both_ways = matches!((pick, theirs), (Some(x), Some(y)) if place(&first.trace.exchanges[x], &words(a)) == place(&second.trace.exchanges[y], &words(b)));
         both_ways += usize::from(same_both_ways);
         let kept = kept_call(first);
         let ours = pick.map(|i| format!("{} ({})", named(&first.trace.exchanges[i]), said(evidence(i)))).unwrap_or_else(|| "none".into());
@@ -395,3 +396,4 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
     println!("gate A: {} steps fill otherwise through the graph {unfilled:?}; the filler and replay differ on {} walks {shadowed:?}", unfilled.len(), shadowed.len());
     assert!(unfilled.is_empty() && shadowed.is_empty(), "the graph fills otherwise than the body: {unfilled:?}; replay and the filler differ: {shadowed:?}");
 }
+
