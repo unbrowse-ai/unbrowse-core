@@ -372,6 +372,11 @@ owner's own account.
   plain word, or made by the page's code). Words the page offers are the page's text, so a page can write to that
   program's input; its answer is used only as a word to ask the site or as the number of a call the walk already
   holds. The program runs as the owner and sends what it is given wherever the owner pointed it.
+  It is also shown a kept route's chain of calls (`learn/links.rs`): each step's address, and the values it sends
+  that are not plainly fixed, cut to 60 characters. There too a value the session holds is told by its shape alone
+  (`{session}`, its length, what it is written in). What it says of the chain (keep a value, fix it as the walk
+  sent it, drop a header) is applied only to a route that reads, and kept only if the site then answers the walked
+  value and a second one with answers of their own; a value fixed that way is never carried by a shared route.
 - **A learn walks the page twice.** A page learned for a caller's value is walked a second time for another word
   (one the page offers, or the proposer's), in the same browser profile as the first. That is one more load of the
   same site's page with one value of its address changed, by the same caller; an agent that may learn a page could
