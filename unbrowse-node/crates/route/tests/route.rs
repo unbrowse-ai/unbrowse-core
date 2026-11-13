@@ -53,6 +53,7 @@ impl World for Hand {
         match clock {
             Clock::Millis => self.now.to_string(),
             Clock::Seconds => (self.now / 1000).to_string(),
+            Clock::Random => "080dbce1-3f6b-4a45-b181-2c6c26f285ca".to_string(),
         }
     }
     fn now_ms(&self) -> u64 {

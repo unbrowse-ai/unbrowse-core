@@ -58,6 +58,8 @@ impl route::World for Calling<'_> {
             .or_insert_with(|| match clock {
                 route::Clock::Millis => (now + n).to_string(),
                 route::Clock::Seconds => (now / 1000 + n).to_string(),
+                // The learner's caller draws no chance of its own: an id drawn at random is one of its shape.
+                route::Clock::Random => format!("00000000-0000-4000-a000-{n:012x}"),
             })
             .clone()
     }
