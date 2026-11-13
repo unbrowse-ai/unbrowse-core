@@ -740,6 +740,9 @@ Found while measuring.
   its payer's word and a voucher is claimable in its epoch and the next, so a payer's key can label a voucher signed in
   epoch N+1 as epoch N and pay N's price. Closing it on chain would make honest lines signed just before a raise stop
   counting.
+- **Who submits a contributor's cheaper newer listing chooses when it applies** (audit K1-R1, accepted). Sent through
+  `Listings.relist` it holds from the next epoch; shown in `show` or `showAndClaim` it also lowers this epoch and the
+  last to it. Anyone may do either, but it is only ever a price the contributor itself signed.
 - **A wallet the chain can't link to an entry's contributor is another party** (accepted). The contracts tell one party
   from another only by the agent keys that signed for a payer (`LeanSettlement.controllerOf`). A line its contributor's
   own party paid is paid but counts for nothing. A contributor that pays its own entry through a wallet the chain can't
