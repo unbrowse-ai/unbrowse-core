@@ -513,6 +513,49 @@ impl BrowserMint {
             .collect()
     }
 
+    /// The answer the page itself got, in the node's browser, to one of its own calls: the last request the open page
+    /// made that `wanted` names (by method and address) and that the site answered 2xx, with the body the browser
+    /// holds for it. A site that refuses a copy of the page's request sent from anywhere else has still answered
+    /// the page, and that answer is the call's. None when the page made no such call, or its answer is not text.
+    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str) -> bool) -> Option<crate::trace::Exchange> {
+        let ab = |args: &[&str]| -> Option<serde_json::Value> {
+            let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
+            cmd.args(args);
+            let out = bounded(cmd, CLI_WAIT)?;
+            serde_json::from_str(out.get(out.find('{')?..=out.rfind('}')?)?.trim()).ok()
+        };
+        let listed = ab(&["--json", "network", "requests"])?;
+        let made = listed.pointer("/data/requests")?.as_array()?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u))).collect();
+            eprintln!("   [mint] the open page lists {} requests, {} of them the call asked for, with statuses {:?}", made.len(), named.len(), named.iter().map(|r| r.get("status").cloned().unwrap_or_default()).collect::<Vec<_>>());
+        }
+        let (id, entry) = made.iter().rev().find_map(|r| {
+            let (method, url, status) = (r.get("method")?.as_str()?, r.get("url")?.as_str()?, r.get("status")?.as_i64()?);
+            ((200..300).contains(&status) && wanted(method, url)).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
+        })?;
+        let detail = ab(&["--json", "network", "request", &id])?;
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [mint] its answer as the browser holds it: {}", detail.pointer("/data/responseBody").and_then(|b| b.as_str()).map_or("none".to_string(), |b| format!("{} characters", b.len())));
+        }
+        let body = detail.pointer("/data/responseBody")?.as_str()?.to_string();
+        if body.is_empty() || body.starts_with("[base64, ") {
+            return None;
+        }
+        Some(crate::trace::Exchange {
+            method: entry.get("method")?.as_str()?.to_string(),
+            url: entry.get("url")?.as_str()?.parse().ok()?,
+            request_headers: vec![],
+            request_body: None,
+            status: entry.get("status")?.as_i64()? as u16,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: entry.get("mimeType").and_then(|m| m.as_str()).unwrap_or("application/json").to_string(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        })
+    }
+
     pub fn execute(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, MintError> {
         let origin = format!("{}://{}/", req.url.scheme(), req.url.host_str().unwrap_or_default());
         let ab = |args: &[&str]| -> Result<String, MintError> {
