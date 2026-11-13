@@ -174,6 +174,10 @@ contract Listings {
     ///         of the entry's content and site, signed by the entry's contributor, under a posted root, and of a later
     ///         version than the one the entry was last priced from, so an older listing is never replayed. Delisting and
     ///         listing again are `LeanSettlement`'s and change no price.
+    ///         Known limit (audit K1-R1): the same newer listing shown instead (`show`, `showAndClaim`) also judges this
+    ///         epoch and the last at the lower of its price and the one held, so whoever submits a contributor's cheaper
+    ///         newer version, not the contributor, chooses whether it applies now or from the next epoch. Either way it
+    ///         is only ever a price the contributor itself signed.
     function relist(Shown calldata x, bytes calldata terms) external {
         Listing calldata l = x.listing;
         bytes32 id = entryIdOf(l.contentId);
@@ -285,7 +289,9 @@ contract Listings {
         } catch {
             return;
         }
-        if (wallet != c || _site(l.site) != domainHash || !ListingTerms.signedFor(wallet, d, x.sig)) return;
+        // The signature before the site, so a forged listing is turned away quietly whatever site it names: the site's
+        // canonical form reverts on a malformed one (audit K1 re-check).
+        if (wallet != c || !ListingTerms.signedFor(wallet, d, x.sig) || _site(l.site) != domainHash) return;
         if (wallet.code.length != 0) _pin(wallet, d, x.sig);
         (, uint256 price) = ListingTerms.price(t);
         _place[id].version = l.version;

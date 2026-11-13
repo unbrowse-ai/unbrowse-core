@@ -151,9 +151,15 @@ contract StackHandler is Test {
 
     function _stakeFor(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) private {
         address coin = _coin(c);
-        address who = _unstakingAt(coin, a);
+        (address who, uint64 delay, bool asked) = _unstakingAt(coin, a);
         address giver = _holderOf(coin, src);
         if (giver == address(0)) return;
+        // The wallet points its fetch stake at its lot with coins asked back, as its owner may (`setFetchDelay`): a
+        // stake for it then lands there, the case the rule is about.
+        if (asked && stakes.fetchDelayOf(who) != delay) {
+            vm.prank(who);
+            stakes.setFetchDelay(delay);
+        }
         uint256 amount = bound(share, 1, IERC20(coin).balanceOf(giver));
         address staker = via % 2 == 0 ? address(fetch) : address(bounties);
         bool into = _lotOf(coin, who, stakes.fetchDelayOf(who)).unstaking != 0;
@@ -186,13 +192,17 @@ contract StackHandler is Test {
         _check(s, giver, "stakeFor");
     }
 
-    /// A wallet whose lot of `coin` at its fetch delay has coins asked back, from `a` on; else `a`'s.
-    function _unstakingAt(address coin, uint256 a) private view returns (address) {
+    /// A wallet with coins of `coin` asked back from one of its lots, from `a` on, and that lot's delay; else `a`'s,
+    /// with none.
+    function _unstakingAt(address coin, uint256 a) private view returns (address, uint64, bool) {
         for (uint256 k; k < actors.length; ++k) {
             address w = actors[(a % actors.length + k) % actors.length];
-            if (_lotOf(coin, w, stakes.fetchDelayOf(w)).unstaking != 0) return w;
+            ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, w);
+            for (uint256 l; l < lots.length; ++l) {
+                if (lots[l].unstaking != 0) return (w, lots[l].delay, true);
+            }
         }
-        return _actor(a);
+        return (_actor(a), 0, false);
     }
 
     /// An actor holding coins of `coin`, from `src` on; none when nobody does.
@@ -469,12 +479,12 @@ contract StackInvariantsTest is StackBase {
         _list(_entries[2], _actors[0], keccak256("r1")); // no coin: its lines are owed to its contributor
         _buy(_actors[2], _launch(_actors[0], _entries[0], 300), 3000);
         _buy(_actors[2], _launch(_actors[1], _entries[1], 30), 300);
-        // A wallet with coins asked back from its lot at its fetch delay, in each coin, from the start: the state the
-        // ready-time rule guards (audit K2-2).
+        // A wallet with coins asked back, in each coin, from the start, in a lot of ten years' delay that no run waits
+        // out: the state the ready-time rule guards (audit K2-2) is there in every run.
         for (uint256 i; i < 2; ++i) {
             address coin = rc.coinOf(_entries[i]);
             uint256 held = IERC20(coin).balanceOf(_actors[2]);
-            uint64 delay = stakes.fetchDelayOf(_actors[2]);
+            uint64 delay = 3650 days;
             vm.startPrank(_actors[2]);
             IERC20(coin).approve(address(stakes), held / 2);
             stakes.stake(coin, held / 2, delay);

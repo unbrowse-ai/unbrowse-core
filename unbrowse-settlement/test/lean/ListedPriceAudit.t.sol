@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {Vm} from "forge-std/Vm.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
 import {PricedTerms} from "../utils/PricedTerms.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {Listings} from "../../src/lean/Listings.sol";
+import {FixedDNSSEC} from "../../src/lean/dnssec/FixedDNSSEC.sol";
 import {ICoinBounties} from "../../src/coins/ICoins.sol";
 
 /// @notice Audit K1 (route-coin-build-notes/AUDIT-K1.md, poc-k1/KAudit.t.sol) as regression tests. F1's three PoCs are
@@ -246,6 +248,92 @@ contract ListedPriceAuditTest is LeanClaims {
         s.listings().correctCredit(original, ot);
         assertEq(_quoted(id), 1, "the squatter's own price for this epoch, as before the move");
         assertEq(s.priceAt(id, s.epoch() + 1), FEE, "the builder's from the next");
+    }
+
+    // ─────────────────────────────────────────── the re-check of 87e245f75
+
+    /// `who`'s identity on a listing of `content` for `site` as `version`, signed by `pk`'s key, under a root posted now.
+    function _forged(address who, uint256 pk, string memory content, string memory site, uint64 version)
+        internal
+        returns (Listings.Shown memory x, bytes memory t)
+    {
+        Listings L = s.listings();
+        t = PricedTerms.at(1);
+        Listings.Listing memory l =
+            Listings.Listing(content, site, content, vm.toLowercase(vm.toString(who)), version, "", keccak256(t));
+        bytes32 d = L.digest(l);
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(pk, d);
+        bytes32 leaf = L.leafOf(d);
+        s.postRoot(leaf);
+        x = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
+    }
+
+    /// A forged listing naming the contributor and a malformed site is turned away on its signature before its site is
+    /// read, so it never reverts the call carrying it on the site's form: a later one shown is passed over quietly, as
+    /// every later listing that isn't the contributor's own is; an earlier one, and one sent to `relist` or
+    /// `correctCredit`, is refused as a bad signature.
+    function test_a_forged_listing_with_a_malformed_site_is_refused_on_its_signature() public {
+        Listings L = s.listings();
+        (Listings.Shown memory early, bytes memory et) = _forged(lister, ownerKey[rival], "entry-f", "shop..example", 1);
+        FixedDNSSEC dnssec = FixedDNSSEC(s.dnssec());
+        vm.expectRevert(FixedDNSSEC.BadDomain.selector); // the site's canonical form refuses it
+        dnssec.canonicalDomain("shop..example");
+        vm.roll(vm.getBlockNumber() + 3);
+        bytes32 id = _list(lister, "entry-f", "shop.example", FEE);
+        // Later, at a newer version: passed over quietly.
+        (Listings.Shown memory later, bytes memory lt) = _forged(lister, ownerKey[rival], "entry-f", "shop..example", 5);
+        _show(later, lt);
+        assertEq(L.versionOf(id), 1, "nothing priced from it");
+        assertEq(s.priceAt(id, s.epoch() + 1), FEE);
+        // Earlier, or sent to relist or correctCredit: a bad signature.
+        Listings.Shown[] memory shown = new Listings.Shown[](1);
+        shown[0] = early;
+        vm.expectRevert(Listings.BadSignature.selector);
+        L.show(shown, PricedTerms.each(shown, et));
+        vm.expectRevert(Listings.BadSignature.selector);
+        L.correctCredit(early, et);
+        vm.expectRevert(Listings.BadSignature.selector);
+        L.relist(later, lt);
+        (address c,,,) = s.entry(id);
+        assertEq(c, lister);
+    }
+
+    /// K1-R2: a move that lowers only the last epoch's price says so, and the events, replayed, hold the prices
+    /// `priceAt` reads. The squatter held 5 USDC in the last epoch and 2 in this one; the builder's credit at 3 lowers
+    /// the last epoch to 3, keeps this one at 2, and holds 3 from the next.
+    function test_events_say_a_lowered_last_epoch_as_priceAt_reads_it() public {
+        (Listings.Shown memory original, bytes memory ot) = _signedListing(lister, "entry-e", "shop.example", 3 * FEE, 1);
+        vm.roll(vm.getBlockNumber() + 3);
+        (Listings.Shown memory copy, bytes memory ct) = _signedListing(rival, "entry-e", "shop.example", 5 * FEE, 1);
+        _show(copy, ct);
+        bytes32 id = s.listings().entryIdOf("entry-e");
+        (Listings.Shown memory cheaper, bytes memory cht) = _signedListing(rival, "entry-e", "shop.example", 2 * FEE, 2);
+        s.listings().relist(cheaper, cht); // 2 USDC from the next epoch
+        _nextEpoch();
+        uint64 n = s.epoch();
+        assertEq(s.priceAt(id, n - 1), 5 * FEE);
+        assertEq(s.priceAt(id, n), 2 * FEE);
+        vm.recordLogs();
+        s.listings().correctCredit(original, ot);
+        assertEq(s.priceAt(id, n - 1), 3 * FEE, "the last epoch lowered to the builder's");
+        assertEq(s.priceAt(id, n), 2 * FEE, "this one already lower");
+        assertEq(s.priceAt(id, n + 1), 3 * FEE, "the builder's from the next");
+        // Replayed in order, each EntryPriced sets the price from its epoch on.
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256[3] memory seen;
+        uint256 events;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(s) || logs[i].topics[0] != LeanSettlement.EntryPriced.selector) continue;
+            (uint256 price, uint64 from) = abi.decode(logs[i].data, (uint256, uint64));
+            for (uint64 ep = from; ep <= n + 1; ++ep) {
+                if (ep + 1 >= n) seen[ep + 1 - n] = price;
+            }
+            ++events;
+        }
+        assertEq(events, 3, "the last epoch, this one, and the next");
+        assertEq(seen[0], s.priceAt(id, n - 1), "the last epoch, as priceAt reads it");
+        assertEq(seen[1], s.priceAt(id, n), "this one");
+        assertEq(seen[2], s.priceAt(id, n + 1), "the next");
     }
 
     // ─────────────────────────────────────────── F2: a known limit, unchanged

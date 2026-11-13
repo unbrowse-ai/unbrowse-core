@@ -737,12 +737,13 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         uint64 now_ = epoch();
         uint96 last = _priceAt(e, now_ == 0 ? 0 : now_ - 1);
         uint96 held = _priceAt(e, now_);
-        if (lower) {
+        if (lower && (p < last || p < held)) {
+            // The two epochs lowered are said as `priceAt` now reads them, the last one's included, so an indexer
+            // replaying the events holds the same prices (audit K1-R2).
             if (p < last) last = p;
-            if (p < held) {
-                held = p;
-                emit EntryPriced(entryId, p, now_);
-            }
+            if (p < held) held = p;
+            if (now_ != 0) emit EntryPriced(entryId, last, now_ - 1);
+            emit EntryPriced(entryId, held, now_);
         }
         (e.oldest, e.prior, e.priorFrom, e.price, e.priceFrom) = (last, held, now_, p, now_ + 1);
         emit EntryPriced(entryId, p, now_ + 1);
