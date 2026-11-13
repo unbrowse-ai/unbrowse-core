@@ -364,7 +364,7 @@ fn came_back_empty(called: &Result<Value, Fail>, route: &store::Route, url: &str
 /// What a caller is told at once where a route gave no answer for the value asked, and the page is not to be walked
 /// again for it: the route only reads and runs as plain calls; the site has shown it hears its caller (two values,
 /// two answers), so it is not a route that answers its walked request alone; the caller asked another value than the
-/// one it was learned on; the reply holds no answer (the call failed, or came back with nothing); and asked once more
+/// one it was learned on; the call failed with the site's "not found" for this value; and asked once more
 /// for its own value the site still answers (`asks`). Then the site has nothing by this name, or will not answer this
 /// one, and walking the page again would only learn the same call. Never `ok`: nothing was found. None where any of
 /// that does not hold, and the page is learned as before.
@@ -380,7 +380,10 @@ pub(super) fn nothing_for_this_value(
     if !route.heard.probed || !route.heard.deaf.is_empty() {
         return None;
     }
-    if reply["ok"].as_bool() == Some(true) && has_value(&reply["data"]) {
+    // Only the site's plain "not found" for this value (`ReplayError::Failed`, as it is written): an answer in another
+    // shape, a door or a refusal may be the site walling new asks, and is healed and learned as before.
+    let said = reply["error"].as_str().unwrap_or_default();
+    if reply["ok"].as_bool() == Some(true) || !(said.contains(" answered 404") || said.contains(" answered 410")) {
         return None;
     }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
@@ -391,11 +394,11 @@ pub(super) fn nothing_for_this_value(
     if !has_value(&own) || (!route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&own, &route.fields)) {
         return None;
     }
-    let why = reply["error"].as_str().map(|e| e.chars().take(160).collect::<String>()).unwrap_or_else(|| "it came back with nothing".to_string());
+    let why: String = said.chars().take(160).collect();
     Some(json!({
         "ok": false,
         "data": Value::Null,
-        "error": format!("the site gave no answer for this value ({why}), and still answers the value this route was learned on: it has nothing by this name, or will not answer this one. The page was not walked again"),
+        "error": format!("the site says nothing is there for this value ({why}), and still answers the value this route was learned on. The page was not walked again"),
     }))
 }
 
