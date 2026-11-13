@@ -174,6 +174,64 @@ pub struct Held {
     /// Its text in the recorded value.
     pub sits: String,
     pub written: Written,
+    /// The longer value is that text encoded again (`learn.derivation`): the caller's value sits in what it decodes
+    /// to, and a call encodes it back the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<Wrap>,
+}
+
+/// How a page encoded a text before sending it: base64 in either alphabet, padded or not. A page packs a search into
+/// JSON and sends that encoded, so the caller's word is in no value the request shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wrap {
+    Base64,
+    Base64NoPad,
+    Base64Url,
+    Base64UrlNoPad,
+}
+
+impl Wrap {
+    /// In the order a value is tried. One value cannot always say which it is (a text whose length needs no padding
+    /// reads the same padded or not), so the commoner way of each alphabet comes first: the browser's own encoder
+    /// pads, and the address-safe alphabet is mostly sent bare.
+    const ALL: [Wrap; 4] = [Wrap::Base64, Wrap::Base64UrlNoPad, Wrap::Base64NoPad, Wrap::Base64Url];
+
+    fn engine(self) -> base64::engine::GeneralPurpose {
+        use base64::engine::general_purpose as b64;
+        match self {
+            Wrap::Base64 => b64::STANDARD,
+            Wrap::Base64NoPad => b64::STANDARD_NO_PAD,
+            Wrap::Base64Url => b64::URL_SAFE,
+            Wrap::Base64UrlNoPad => b64::URL_SAFE_NO_PAD,
+        }
+    }
+
+    /// The text `value` holds, when it is that text encoded this way.
+    pub fn open(self, value: &str) -> Option<String> {
+        use base64::Engine;
+        String::from_utf8(self.engine().decode(value).ok()?).ok()
+    }
+
+    /// `text` encoded this way.
+    pub fn close(self, text: &str) -> String {
+        use base64::Engine;
+        self.engine().encode(text)
+    }
+
+    /// The encoding a value is in, and the text it holds: read from the value alone. It is long enough to hold
+    /// something, decodes to text a person could read (no control characters), and encodes back to itself exactly, so
+    /// a word or an id that merely fits the alphabet is not taken for one.
+    pub fn of(value: &str) -> Option<(Wrap, String)> {
+        if value.len() < 16 {
+            return None;
+        }
+        Wrap::ALL.into_iter().find_map(|w| {
+            let text = w.open(value)?;
+            let readable = !text.is_empty() && text.chars().all(|c| !c.is_control() || c.is_whitespace());
+            (readable && w.close(&text) == value).then_some((w, text))
+        })
+    }
 }
 
 /// How a value is written where it sits, so a new one goes in the same way.
@@ -287,12 +345,27 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
             .filter(|i| !i.secret && i.value != slot.value && i.value.chars().count() >= 2 && i.value.eq_ignore_ascii_case(core))
             .take(1)
             // As it is: a piece of an address is escaped when the address is written.
-            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Plain })
+            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Plain, inside: None })
             .collect();
     }
     if !matches!(slot.loc, Loc::Query(_) | Loc::Form(_) | Loc::Json(_) | Loc::Header(_)) {
         return Vec::new();
     }
+    let held = held_in_text(&slot.loc, &slot.value, inputs, None);
+    if !held.is_empty() {
+        return held;
+    }
+    // Nothing of the caller's shows in the value as sent: it may be a text encoded again, with their word inside it.
+    match Wrap::of(&slot.value) {
+        Some((wrap, text)) => held_in_text(&slot.loc, &text, inputs, Some(wrap)),
+        None => Vec::new(),
+    }
+}
+
+/// The caller's values in `value`, the text of the slot at `loc` (as sent, or as what it decodes to: `inside`).
+fn held_in_text(loc: &Loc, value: &str, inputs: &[crate::trace::Input], inside: Option<Wrap>) -> Vec<Held> {
+    let slot = Slot { loc: loc.clone(), value: value.to_string() };
+    let slot = &slot;
     let json = serde_json::from_str::<Value>(&slot.value).is_ok_and(|v| v.is_object() || v.is_array());
     let address = slot.value.starts_with('/') || slot.value.contains("://") || slot.value.contains('=');
     let mut out = Vec::new();
@@ -315,7 +388,7 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
         forms.dedup_by(|a, b| a.0 == b.0);
         for (sits, written) in forms {
             if !stands_in(&slot.value, &sits).is_empty() && !out.iter().any(|h: &Held| h.sits == sits) {
-                out.push(Held { loc: slot.loc.clone(), input: i.name.clone(), sits, written });
+                out.push(Held { loc: slot.loc.clone(), input: i.name.clone(), sits, written, inside });
             }
         }
     }
@@ -2337,7 +2410,7 @@ mod tests {
         let g = build(&[trace], |e| e.url.path().starts_with("/search/")).unwrap();
         let step = g.steps.last().unwrap();
         assert_eq!(step.url, "https://www.recipes.example/search/{path[1]}");
-        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Plain }]);
+        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Plain, inside: None }]);
     }
 
     /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
@@ -2686,6 +2759,20 @@ mod held_tests {
     #[test]
     fn only_a_value_standing_whole_is_the_callers() {
         assert!(held_in(&slot(Loc::Query("x".into()), "an address of dresses"), &asked("dress")).is_empty());
+        // A search packed into JSON and sent encoded: the word is in no value the request shows, and is found in what
+        // the value decodes to, with how it was encoded kept so a call packs its own word the same way.
+        use base64::Engine;
+        let packed = base64::engine::general_purpose::STANDARD.encode(r#"{"query":"tiny house","first":3}"#);
+        let inner = held_in(&slot(Loc::Query("v".into()), &packed), &asked("tiny house"));
+        assert_eq!(inner.len(), 1, "{inner:?}");
+        assert_eq!((inner[0].sits.as_str(), inner[0].written, inner[0].inside), ("tiny house", Written::Json, Some(Wrap::Base64)));
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"query":"tiny house?","first":3}"#);
+        assert_eq!(held_in(&slot(Loc::Query("v".into()), &url_safe), &asked("tiny house?"))[0].inside, Some(Wrap::Base64UrlNoPad));
+        // An encoded value that holds none of the caller's words holds nothing of theirs, and a word that merely fits
+        // the alphabet is no encoding.
+        assert!(held_in(&slot(Loc::Query("v".into()), &packed), &asked("garden shed")).is_empty());
+        assert_eq!(Wrap::of("tinyhousetinyhouse"), None);
+        assert_eq!(Wrap::of("deadbeefdeadbeefdeadbeef"), None);
         assert!(held_in(&slot(Loc::Query("q".into()), "dress"), &asked("dress")).is_empty(), "the slot is the value: an input, not held");
         assert!(held_in(&slot(Loc::Query("x".into()), "a 10 b"), &asked("10")).is_empty());
         assert!(held_in(&slot(Loc::Query("x".into()), "true or not"), &asked("true")).is_empty());
@@ -2768,7 +2855,7 @@ mod held_tests {
         assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![from(0)])]), "q"), "the call reads the step");
         assert!(reaches_the_answer(&graph(vec![step(0, "POST", vec![input()]), step(1, "GET", vec![])]), "q"), "a POST may keep it in the session");
         let mut rides = step(0, "GET", vec![]);
-        rides.held.push(Held { loc: Loc::Query("data".into()), input: "q".into(), sits: "a".into(), written: Written::Json });
+        rides.held.push(Held { loc: Loc::Query("data".into()), input: "q".into(), sits: "a".into(), written: Written::Json, inside: None });
         assert!(reaches_the_answer(&graph(vec![rides]), "q"), "inside a longer value");
         assert!(!reaches_the_answer(&graph(vec![step(0, "GET", vec![input()])]), "another"));
     }

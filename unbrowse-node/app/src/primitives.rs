@@ -1,0 +1,640 @@
+//! The primitive matrix (`learn.matrix`): a local site with one page for each way a page moves a value or changes
+//! state, and a runner that has the node learn a row from one walk of its page and then call it for another value.
+//!
+//! A row passes when the call answers for the new value, no browser ran for it, and nothing it did reached above the
+//! row's ceiling (`learn.rung`). The runner goes through the node's own learner and caller (`learn::learn_goal`,
+//! `run::call`), so a row that passes here is a page the node answers for an agent.
+//!
+//! The site names no real site. It is served on loopback, and every endpoint checks what it receives, so a row only
+//! answers when each value was made right. The rows are in `primitives/matrix.json`; which of them pass today is in
+//! `primitives/baseline.json`, written by `the_matrix_baseline_is_written`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{learn, run, store};
+
+/// One row of the matrix (`primitives/matrix.json`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct Row {
+    pub id: String,
+    pub family: String,
+    pub page: String,
+    /// The highest rung a call of the row may reach.
+    pub ceiling: u8,
+    /// Only a person can pass it: the node asks its owner, and never runs it headless.
+    pub person: bool,
+}
+
+/// The families every matrix has rows of.
+pub const FAMILIES: [&str; 6] = ["sources", "transports", "codecs", "state", "contexts", "person"];
+
+pub fn matrix() -> Vec<Row> {
+    let file: Value = serde_json::from_str(include_str!("primitives/matrix.json")).expect("the matrix reads");
+    serde_json::from_value(file["rows"].clone()).expect("the matrix's rows read")
+}
+
+fn row(id: &str) -> Row {
+    matrix().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no row {id} in the matrix"))
+}
+
+/// What the site remembers between requests: what it issued, so it can refuse what it didn't.
+#[derive(Default)]
+struct Site {
+    /// The form token each visitor's page was given.
+    form_tokens: HashMap<String, String>,
+    /// Tokens and passes the site handed out.
+    issued: HashSet<String>,
+    /// Sessions it started.
+    sessions: HashSet<String>,
+    /// The place each id it suggested names.
+    places: HashMap<String, String>,
+    made: u64,
+}
+
+type Db = Arc<Mutex<Site>>;
+
+fn new_id(db: &Db, prefix: &str) -> String {
+    let mut site = db.lock().expect("the site's state");
+    site.made += 1;
+    let seed = format!("{prefix}{}{:?}", site.made, std::time::SystemTime::now());
+    format!("{prefix}{}", &hex::encode(Sha256::digest(seed.as_bytes()))[..16])
+}
+
+/// The records a search answers with. They say the value back, so an answer for another value is another answer.
+fn records(q: &str) -> Vec<Value> {
+    vec![json!({ "title": format!("{q} one"), "price": 12 }), json!({ "title": format!("{q} two"), "price": 34 }), json!({ "title": format!("{q} three"), "price": 56 })]
+}
+
+fn results(row: &str, q: &str) -> Value {
+    json!({ "row": row, "query": q, "results": records(q) })
+}
+
+fn refuse(why: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": why }))).into_response()
+}
+
+fn head(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|v| v.to_str().ok()).map(String::from)
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let all = head(headers, "cookie")?;
+    all.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+}
+
+/// The site's own mixing function, as `/s/signed-own.js` writes it: no standard hash, so only the site's code makes it.
+fn mix(s: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for c in s.encode_utf16() {
+        h ^= u32::from(c);
+        h = h.wrapping_mul(0x0100_0193);
+        h ^= h >> 13;
+    }
+    format!("{h:08x}")
+}
+
+/// Whether a clock reading a request carries (milliseconds) is the present, give or take ten minutes.
+fn now_ish(ts: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i128).unwrap_or(0);
+    ts.parse::<i128>().is_ok_and(|t| (now - t).abs() < 600_000)
+}
+
+/// A row's page: what any search page has (links to the rest of the site, a box to type in), a list for the results,
+/// the helpers every row's script uses, and the row's own script. A page with a script, nothing to type in and no
+/// link home is what a site's check for a person looks like (`page::a_door`), and these are pages.
+fn page(title: &str, extra: &str, script: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>{extra}</head>\
+         <body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+         <h1>{title}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form>\
+         <ul id=\"results\"></ul><script>\n\
+         function show(data) {{ var ul = document.getElementById('results'); (data.results || []).forEach(function (r) {{ var li = document.createElement('li'); li.textContent = r.title + ' ' + r.price; ul.appendChild(li); }}); }}\n\
+         function json(r) {{ return r.json(); }}\n\
+         var q = new URLSearchParams(location.search).get('q') || '';\n\
+         var enc = encodeURIComponent;\n{script}\n</script></body></html>"
+    ))
+}
+
+async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
+    let simple = |title: &str, script: &str| page(title, "", script).into_response();
+    match id.as_str() {
+        "plain" => simple("Search items", "fetch('/api/plain/search?q=' + enc(q)).then(json).then(show);"),
+        // A token the page's own HTML carries, good for this visitor only.
+        "html-token" => {
+            let visitor = cookie(&headers, "v").unwrap_or_else(|| new_id(&db, "v_"));
+            let token = new_id(&db, "f_");
+            db.lock().expect("the site's state").form_tokens.insert(visitor.clone(), token.clone());
+            let body = page("Search items", &format!("<meta name=\"form-token\" content=\"{token}\">"), "var t = document.querySelector('meta[name=form-token]').content;\nfetch('/api/html-token/search?q=' + enc(q), { headers: { 'x-form-token': t } }).then(json).then(show);");
+            ([(header::SET_COOKIE, format!("v={visitor}; Path=/"))], body).into_response()
+        }
+        // A token the page keeps in its storage: asked for once, read from storage after.
+        "storage-token" => simple(
+            "Search items",
+            "function go(t) { fetch('/api/storage-token/search?q=' + enc(q), { headers: { 'x-token': t } }).then(json).then(show); }\n\
+             var kept = localStorage.getItem('token');\n\
+             if (kept) { go(kept); } else { fetch('/api/storage-token/issue', { method: 'POST' }).then(json).then(function (j) { localStorage.setItem('token', j.token); go(j.token); }); }",
+        ),
+        // The caller's value inside a longer value of the request: as JSON, and as that JSON encoded again.
+        "packed-json" => simple("Search items", "fetch('/api/packed-json/search?variables=' + enc(JSON.stringify({ query: q, first: 3 }))).then(json).then(show);"),
+        "packed-base64" => simple("Search items", "fetch('/api/packed-base64/search?v=' + enc(btoa(JSON.stringify({ query: q, first: 3 })))).then(json).then(show);"),
+        // The caller's value is looked up first, and the answer's id is what the search sends.
+        "lookup" => simple("Search places", "fetch('/api/lookup/suggest?q=' + enc(q)).then(json).then(function (s) { return fetch('/api/lookup/search?place=' + enc(s.places[0].id)); }).then(json).then(show);"),
+        // A header the page makes from the clock and the value with a standard hash.
+        "signed-standard" => simple(
+            "Search items",
+            "var ts = String(Date.now());\n\
+             crypto.subtle.digest('SHA-256', new TextEncoder().encode(ts + ':' + q + ':fixture-key')).then(function (buf) {\n\
+               var hex = Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');\n\
+               return fetch('/api/signed-standard/search?q=' + enc(q), { headers: { 'x-ts': ts, 'x-sig': hex } });\n\
+             }).then(json).then(show);",
+        ),
+        // The same, made by a function of the site's own that no standard operation is.
+        "signed-own" => page("Search items", "<script src=\"/s/signed-own.js\"></script>", "searchSigned(q, show);").into_response(),
+        "post-json" => simple("Search items", "fetch('/api/post-json/search', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).then(json).then(show);"),
+        // The results come as a stream of events.
+        "events" => simple(
+            "Search items",
+            "fetch('/api/events/search?q=' + enc(q)).then(function (r) { return r.text(); }).then(function (text) {\n\
+               show({ results: text.split('\\n').filter(function (l) { return l.indexOf('data: ') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); }) });\n\
+             });",
+        ),
+        // The answer is JSON, encoded again as text.
+        "base64-answer" => simple("Search items", "fetch('/api/base64-answer/search?q=' + enc(q)).then(function (r) { return r.text(); }).then(function (t) { show(JSON.parse(atob(t))); });"),
+        // The answer is one record a line.
+        "json-lines" => simple(
+            "Search items",
+            "fetch('/api/json-lines/search?q=' + enc(q)).then(function (r) { return r.text(); }).then(function (t) { show({ results: t.split('\\n').filter(Boolean).map(function (l) { return JSON.parse(l); }) }); });",
+        ),
+        // The search answers only a session the page started.
+        "session-cookie" => simple("Search items", "fetch('/api/session-cookie/start', { method: 'POST' }).then(function () { return fetch('/api/session-cookie/search?q=' + enc(q)); }).then(json).then(show);"),
+        // The call is made by a frame of the page, and by a worker.
+        "frame" => simple("Search items", "var f = document.createElement('iframe'); f.src = '/p/frame-inner?q=' + enc(q); document.body.appendChild(f);"),
+        "frame-inner" => simple("Results", "fetch('/api/frame/search?q=' + enc(q)).then(json).then(show);"),
+        "worker" => simple("Search items", "var w = new Worker('/s/worker.js'); w.onmessage = function (e) { show(e.data); }; w.postMessage(q);"),
+        // Nothing is asked for until someone presses the button.
+        "person-check" => page(
+            "Search items",
+            "",
+            "document.body.insertAdjacentHTML('beforeend', '<button id=\"here\">I am here</button>');\n\
+             document.getElementById('here').addEventListener('click', function () {\n\
+               fetch('/api/person-check/pass', { method: 'POST' }).then(json).then(function (p) { return fetch('/api/person-check/search?q=' + enc(q), { headers: { 'x-pass': p.pass } }); }).then(json).then(show);\n\
+             });",
+        )
+        .into_response(),
+        // The results are in the page's own HTML, in its state, inside a list of one entry that wraps all of it, beside
+        // a title and logging ids that say the search back. No call is made: the page is the route.
+        "wrapped-state" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            let state = json!({ "clientData": [["Search:1", { "data": { "search": {
+                "seo": { "pageTitle": format!("{q} in the shop"), "canonicalUrl": format!("/p/wrapped-state?q={q}"), "ogTitle": format!("Shop {q}"), "description": format!("Everything for {q}") },
+                "logging": { "sectionId": format!("{q}-1"), "searchId": format!("s-{q}"), "sessionId": format!("u-{q}"), "context": format!("{q}|shop"), "federatedId": format!("f-{q}") },
+                "input": {
+                    "place": { "__typename": "PlaceInput", "text": q.clone(), "placeId": "p1" },
+                    "dates": { "__typename": "DatesInput", "label": "Any week", "flexible": true },
+                    "guests": { "__typename": "GuestsInput", "adults": 2, "children": 0 },
+                    "ages": { "__typename": "AgesInput", "limit": 17, "note": "Ages 2 to 17" },
+                    "pets": { "__typename": "PetsInput", "allowed": false, "fee": "none" }
+                },
+                "results": records(&q)
+            } } }]] });
+            let listed: String = records(&q).iter().map(|r| format!("<li>{} {}</li>", r["title"].as_str().unwrap_or_default(), r["price"])).collect();
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{q} in the shop</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <h1>Search items</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
+                 <script id=\"page-state\" type=\"application/json\">{state}</script><script>window.started = true;</script></body></html>"
+            ))
+            .into_response()
+        }
+        // The control: a page whose search answers for the walk's value whatever it is asked.
+        "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn a_script(Path(name): Path<String>) -> Response {
+    let js = |body: &'static str| ([(header::CONTENT_TYPE, "application/javascript")], body).into_response();
+    match name.as_str() {
+        "signed-own.js" => js("(function () {\n\
+             function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n\
+             window.searchSigned = function (q, done) {\n\
+               var ts = String(Date.now());\n\
+               fetch('/api/signed-own/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q) + mix(q + '|' + ts) } }).then(function (r) { return r.json(); }).then(done);\n\
+             };\n\
+             })();\n"),
+        "worker.js" => js("onmessage = function (e) { fetch('/api/worker/search?q=' + encodeURIComponent(e.data)).then(function (r) { return r.json(); }).then(function (d) { postMessage(d); }); };\n"),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A row's search. Each row checks the one thing it is about, and refuses a request that got it wrong.
+async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
+    let get = |k: &str| asked.get(k).cloned().unwrap_or_default();
+    let q = get("q");
+    let site = db.lock().expect("the site's state");
+    match id.as_str() {
+        "plain" | "frame" | "worker" => Json(results(&id, &q)).into_response(),
+        "lies" => Json(results(&id, "kettle")).into_response(),
+        "html-token" => {
+            let visitor = cookie(&headers, "v").unwrap_or_default();
+            match (site.form_tokens.get(&visitor), head(&headers, "x-form-token")) {
+                (Some(issued), Some(sent)) if *issued == sent => Json(results(&id, &q)).into_response(),
+                _ => refuse("the form token is not this visitor's"),
+            }
+        }
+        "storage-token" => match head(&headers, "x-token") {
+            Some(t) if site.issued.contains(&t) => Json(results(&id, &q)).into_response(),
+            _ => refuse("the token is not one the site issued"),
+        },
+        "packed-json" => match serde_json::from_str::<Value>(&get("variables")) {
+            Ok(v) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
+            _ => refuse("variables is not the JSON the page sends"),
+        },
+        "packed-base64" => {
+            let read = base64::engine::general_purpose::STANDARD.decode(get("v")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            match read {
+                Some(v) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
+                _ => refuse("v is not the encoded JSON the page sends"),
+            }
+        }
+        "lookup" => match site.places.get(&get("place")) {
+            Some(name) => Json(results(&id, name)).into_response(),
+            None => refuse("the place is not one the site suggested"),
+        },
+        "signed-standard" => {
+            let (ts, sig) = (head(&headers, "x-ts").unwrap_or_default(), head(&headers, "x-sig").unwrap_or_default());
+            if !now_ish(&ts) {
+                return refuse("the clock reading is not the present");
+            }
+            if sig != hex::encode(Sha256::digest(format!("{ts}:{q}:fixture-key").as_bytes())) {
+                return refuse("the signature is not of this request");
+            }
+            Json(results(&id, &q)).into_response()
+        }
+        "signed-own" => {
+            let (ts, sig) = (head(&headers, "x-ts").unwrap_or_default(), head(&headers, "x-sig").unwrap_or_default());
+            if !now_ish(&ts) {
+                return refuse("the clock reading is not the present");
+            }
+            if sig != format!("{}{}", mix(&format!("{ts}|{q}")), mix(&format!("{q}|{ts}"))) {
+                return refuse("the signature is not of this request");
+            }
+            Json(results(&id, &q)).into_response()
+        }
+        "events" => {
+            let body: String = records(&q).iter().map(|r| format!("data: {r}\n\n")).collect();
+            ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+        }
+        "base64-answer" => ([(header::CONTENT_TYPE, "text/plain")], base64::engine::general_purpose::STANDARD.encode(results(&id, &q).to_string())).into_response(),
+        "json-lines" => {
+            let body: String = records(&q).iter().map(|r| format!("{r}\n")).collect();
+            ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
+        }
+        "session-cookie" => match cookie(&headers, "sid") {
+            Some(sid) if site.sessions.contains(&sid) => Json(results(&id, &q)).into_response(),
+            _ => refuse("no session the site started"),
+        },
+        "person-check" => match head(&headers, "x-pass") {
+            Some(p) if site.issued.contains(&p) => Json(results(&id, &q)).into_response(),
+            _ => refuse("nobody pressed the button"),
+        },
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// What a row asks for before its search: a token, a pass, a session, a suggestion.
+async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>) -> Response {
+    match (id.as_str(), what.as_str()) {
+        ("storage-token", "issue") => {
+            let token = new_id(&db, "t_");
+            db.lock().expect("the site's state").issued.insert(token.clone());
+            Json(json!({ "token": token })).into_response()
+        }
+        ("person-check", "pass") => {
+            let pass = new_id(&db, "p_");
+            db.lock().expect("the site's state").issued.insert(pass.clone());
+            Json(json!({ "pass": pass })).into_response()
+        }
+        ("session-cookie", "start") => {
+            let sid = new_id(&db, "s_");
+            db.lock().expect("the site's state").sessions.insert(sid.clone());
+            ([(header::SET_COOKIE, format!("sid={sid}; Path=/; HttpOnly"))], Json(json!({ "started": true }))).into_response()
+        }
+        ("lookup", "suggest") => {
+            let name = asked.get("q").cloned().unwrap_or_default();
+            let id = format!("pl_{}", &hex::encode(Sha256::digest(name.as_bytes()))[..12]);
+            db.lock().expect("the site's state").places.insert(id.clone(), name.clone());
+            Json(json!({ "places": [{ "id": id, "name": name }] })).into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The one search that is posted: its value is in a JSON body.
+async fn posted_search(Path(id): Path<String>, body: String) -> Response {
+    match (id.as_str(), serde_json::from_str::<Value>(&body)) {
+        ("post-json", Ok(v)) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
+        ("post-json", _) => refuse("the body is not the JSON the page sends"),
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// Serves the fixture site on a free loopback port from a background thread, and answers its address.
+pub fn site() -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("a runtime for the fixture site");
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
+            tx.send(listener.local_addr().expect("its address")).expect("the test waits for it");
+            let app = Router::new()
+                .route("/", get(|| async { Html("<!doctype html><html><head><title>A shop</title></head><body><h1>A shop</h1><p>Pots, pans and things to boil water in.</p><a href=\"/p/plain\">Search</a></body></html>") }))
+                .route("/about", get(|| async { Html("<!doctype html><html><head><title>About this shop</title></head><body><h1>About this shop</h1><p>It sells nothing: it is a fixture.</p><a href=\"/\">Home</a></body></html>") }))
+                .route("/p/{id}", get(a_page))
+                .route("/s/{name}", get(a_script))
+                .route("/api/{id}/search", get(search).post(posted_search))
+                .route("/api/{id}/{what}", post(asks).get(asks))
+                .with_state(Db::default());
+            axum::serve(listener, app).await.expect("the fixture site serves");
+        });
+    });
+    format!("http://{}", rx.recv().expect("the fixture site started"))
+}
+
+/// What a row's call did: whether it answered for the value, and what it cost.
+#[derive(Debug)]
+pub struct Ran {
+    pub ok: bool,
+    pub answer: Value,
+    pub error: Option<String>,
+    /// The highest rung the call reached, and whether a browser ran for it (`made.jsonl`).
+    pub rung: u8,
+    pub browser: bool,
+}
+
+impl Ran {
+    /// The row passed: the call answered for `value`, with no browser, at or below the row's ceiling.
+    pub fn passes(&self, row: &Row, value: &str) -> Result<(), String> {
+        if !self.ok {
+            return Err(format!("the call failed: {}", self.error.clone().unwrap_or_default()));
+        }
+        if !self.answer.to_string().contains(value) {
+            return Err(format!("the answer says nothing of {value}"));
+        }
+        // Every search of the site answers with records named for the value (`records`): an answer that only says the
+        // value back (a page's title, its form) holds none of them.
+        if !self.answer.to_string().contains(&format!("{value} two")) {
+            return Err(format!("the answer says {value} back but holds none of its records"));
+        }
+        if self.browser {
+            return Err("a browser ran for the call".into());
+        }
+        if self.rung > row.ceiling {
+            return Err(format!("the call reached rung {}, above its ceiling {}", self.rung, row.ceiling));
+        }
+        Ok(())
+    }
+}
+
+/// The value a row is walked with, and the one it is then called for.
+const WALKED: &str = "kettle";
+const CALLED: &str = "teapot";
+
+/// Has the node learn `row` from one walk of its page asked for `first`, then call the route it kept for `second`.
+/// The home is the test's own scratch home, with the browser kept headless.
+pub fn learn_then_call(base: &str, row: &Row, first: &str, second: &str) -> Result<Ran, String> {
+    let home = store::home();
+    let mut settings = store::load_settings();
+    settings.headless_only = true;
+    store::save_settings(&settings)?;
+    let walks = learn::Walks::default();
+    let url = format!("{base}{}?q={}", row.page, first.replace(' ', "+"));
+    // With MATRIX_SEE set, what the learner saw of the walk is printed: each call, its score, the pick.
+    let see = |e: learn::Eye| {
+        if std::env::var_os("MATRIX_SEE").is_some() && !matches!(e, learn::Eye::Frame(_)) {
+            eprintln!("   [walk] {}", serde_json::to_string(&e).unwrap_or_default());
+        }
+    };
+    let (route, _) = learn::learn_goal_as(&walks, &url, "search items", "You", &see, None).map_err(|e| format!("not learned: {e}"))?;
+    let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(first)).map(|i| i.name.clone());
+    let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
+    let before = run::made_log_in(&home).len();
+    let called = run::call(&route.id, &HashMap::from([(input, second.to_string())]), "You")?;
+    let lines = run::made_log_in(&home);
+    let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
+    Ok(Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser })
+}
+
+/// Runs one row in a scratch home of its own and says whether it passed, and why not.
+pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
+    store::scratch_home(&format!("matrix-{}", row.id));
+    if row.person {
+        // A row only a person passes: the node must not come back with an answer it made up, nor keep a route.
+        let walks = learn::Walks::default();
+        let mut settings = store::load_settings();
+        settings.headless_only = true;
+        store::save_settings(&settings)?;
+        return match learn::learn_goal(&walks, &format!("{base}{}?q={WALKED}", row.page), "search items") {
+            Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_)) => Ok(()),
+            Err(other) => Err(format!("it was refused for another reason: {other}")),
+            Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
+        };
+    }
+    learn_then_call(base, row, WALKED, CALLED)?.passes(row, CALLED)
+}
+
+/// Every row of `family`, run: the rows that did not pass, each with why.
+pub fn failures(family: Option<&str>) -> Vec<(String, String)> {
+    let base = site();
+    matrix().iter().filter(|r| family.is_none_or(|f| r.family == f)).filter_map(|r| run_row(&base, r).err().map(|why| (r.id.clone(), why))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn none_fail(family: Option<&str>) {
+        let failed = failures(family);
+        assert!(failed.is_empty(), "{} row(s) did not pass:\n{}", failed.len(), failed.iter().map(|(id, why)| format!("  {id}: {why}")).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// The matrix has a row for every family, no two rows share an id, and the site serves each row's page.
+    #[test]
+    fn the_matrix_lists_every_family_and_each_rows_page_exists() {
+        let rows = matrix();
+        for family in FAMILIES {
+            assert!(rows.iter().any(|r| r.family == family), "no row of {family}");
+        }
+        let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), rows.len(), "two rows share an id");
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        for r in &rows {
+            assert!(FAMILIES.contains(&r.family.as_str()), "row {} is of no family: {}", r.id, r.family);
+            assert!(r.ceiling <= 5 && r.person == (r.family == "person"), "row {}", r.id);
+            let page = http.get(format!("{base}{}?q=kettle", r.page)).send().unwrap_or_else(|e| panic!("row {}: {e}", r.id));
+            assert_eq!(page.status(), 200, "row {}'s page {}", r.id, r.page);
+            assert!(page.text().unwrap_or_default().contains("<script"), "row {}'s page has no script", r.id);
+        }
+    }
+
+    /// The site checks what it is sent: a search that leaves out what its row is about is refused, so a row cannot
+    /// pass by sending less than the page does.
+    #[test]
+    fn the_site_refuses_a_search_that_got_its_row_wrong() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        for id in ["html-token", "storage-token", "packed-json", "packed-base64", "lookup", "signed-standard", "signed-own", "session-cookie", "person-check"] {
+            let bare = http.get(format!("{base}/api/{id}/search?q=kettle&place=nowhere&v=x&variables=x")).send().unwrap();
+            assert_eq!(bare.status(), 403, "row {id} answered a search that sent nothing it checks");
+        }
+        let posted = http.post(format!("{base}/api/post-json/search")).header("content-type", "application/json").body(r#"{"query":"kettle"}"#).send().unwrap();
+        assert_eq!(posted.status(), 200, "the posted search answers");
+        assert!(posted.text().unwrap().contains("kettle one"));
+        // And answers one that got it right: the standard signature, made here as the page makes it.
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        let sig = hex::encode(Sha256::digest(format!("{ts}:kettle:fixture-key").as_bytes()));
+        let signed = http.get(format!("{base}/api/signed-standard/search?q=kettle")).header("x-ts", &ts).header("x-sig", sig).send().unwrap();
+        assert_eq!(signed.status(), 200);
+        assert!(signed.text().unwrap().contains("kettle one"));
+    }
+
+    /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
+    /// the route answers for another value with no browser, at the first rung.
+    #[test]
+    #[ignore = "walks a page in a real browser"]
+    fn a_plain_call_row_answers_with_the_browser_off() {
+        store::scratch_home("matrix-plain");
+        let base = site();
+        let row = row("plain");
+        let ran = learn_then_call(&base, &row, WALKED, CALLED).unwrap_or_else(|e| panic!("{e}"));
+        ran.passes(&row, CALLED).unwrap_or_else(|e| panic!("{e}: {ran:?}"));
+        assert!(!ran.answer.to_string().contains(WALKED), "the answer is for the new value, not the walk's: {}", ran.answer);
+    }
+
+    /// What the node logs of a row's call is what the bank's census counts: the plain row's calls show up there at the
+    /// first rung, all answered with no browser. The census is the bank's own program, run on this node's home.
+    #[test]
+    #[ignore = "walks a page in a real browser, and runs the bank's census"]
+    fn a_fixture_call_shows_up_in_the_census_at_its_rung() {
+        let home = store::scratch_home("matrix-census");
+        let base = site();
+        learn_then_call(&base, &row("plain"), WALKED, CALLED).unwrap_or_else(|e| panic!("{e}"));
+        let logged = run::made_log_in(&home).len();
+        assert!(logged >= 1);
+        let bank = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-banks/popular-sites/run_bank.py");
+        let out = home.join("census.json");
+        let ran = std::process::Command::new("python3").arg(&bank).args(["census", "--node-home"]).arg(&home).arg("--census").arg(&out).output().expect("python3 runs the census");
+        assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+        let census: Value = serde_json::from_slice(&std::fs::read(&out).expect("the census file")).expect("the census as JSON");
+        assert_eq!(census["calls"], json!(logged), "every logged call is counted");
+        assert_eq!(census["by_rung"]["0"], json!(logged), "{census}");
+        assert_eq!(census["browserless_answered"], json!(logged), "{census}");
+        assert_eq!(census["browser_calls"], json!([]));
+    }
+
+    /// The control for every row: a page whose search answers for the walk's value whatever it is asked is learned and
+    /// called like any other, and the matrix fails it, because the answer says nothing of the value asked.
+    #[test]
+    #[ignore = "walks a page in a real browser"]
+    fn a_row_whose_page_lies_fails_the_matrix() {
+        store::scratch_home("matrix-lies");
+        let base = site();
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false };
+        let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
+        assert!(ran.ok, "the lying page's call answers: {ran:?}");
+        let verdict = ran.passes(&lies, CALLED);
+        assert_eq!(verdict, Err(format!("the answer says nothing of {CALLED}")), "{ran:?}");
+    }
+
+    /// Which rows pass today, written beside the matrix before anything is fixed for them: the honest starting point,
+    /// and what a later change is measured against.
+    #[test]
+    #[ignore = "walks every row's page in a real browser"]
+    fn the_matrix_baseline_is_written() {
+        let base = site();
+        let mut rows = serde_json::Map::new();
+        for r in matrix() {
+            let verdict = match run_row(&base, &r) {
+                Ok(()) => "pass".to_string(),
+                Err(why) => format!("fail: {}", why.chars().take(200).collect::<String>()),
+            };
+            eprintln!("  {:16} {verdict}", r.id);
+            rows.insert(r.id.clone(), Value::String(verdict));
+        }
+        let passed = rows.values().filter(|v| v.as_str() == Some("pass")).count();
+        let out = json!({ "about": "Which rows of the matrix passed when the_matrix_baseline_is_written last ran.", "passed": passed, "rows": rows });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/primitives/baseline.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&out).expect("the baseline as JSON") + "\n").expect("the baseline is written");
+        assert!(passed >= 1, "not even the plain row passed");
+    }
+
+    #[test]
+    #[ignore = "walks every row's page in a real browser"]
+    fn every_row_of_the_matrix_answers_within_its_ceiling() {
+        none_fail(None);
+    }
+
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_sources_row_answers_within_its_ceiling() {
+        none_fail(Some("sources"));
+    }
+
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_transports_row_answers_within_its_ceiling() {
+        none_fail(Some("transports"));
+    }
+
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_codecs_row_answers_within_its_ceiling() {
+        none_fail(Some("codecs"));
+    }
+
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_state_row_answers_within_its_ceiling() {
+        none_fail(Some("state"));
+    }
+
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_contexts_row_answers_within_its_ceiling() {
+        none_fail(Some("contexts"));
+    }
+
+    /// A row only a person passes is never answered by the node alone: it says the page needs hands, and keeps no route.
+    #[test]
+    #[ignore = "walks the family's pages in a real browser"]
+    fn every_person_row_asks_the_owner_and_never_runs_headless() {
+        none_fail(Some("person"));
+    }
+}
+
+#[cfg(test)]
+mod one_row {
+    use super::*;
+
+    /// Runs the row named by `MATRIX_ROW`, saying what the node logged: for working on one row at a time.
+    #[test]
+    #[ignore = "walks a page in a real browser; names its row in MATRIX_ROW"]
+    fn the_named_row() {
+        let Ok(id) = std::env::var("MATRIX_ROW") else { return };
+        let base = site();
+        let verdict = run_row(&base, &row(&id));
+        eprintln!("row {id}: {verdict:?}");
+        verdict.unwrap_or_else(|e| panic!("{e}"));
+    }
+}

@@ -1611,6 +1611,8 @@ pub struct Signed {
     pub modules: Vec<String>,
     /// The values a generated program answered, one per sample it was given. Empty for a page that signs.
     pub values: Vec<String>,
+    /// Which maker made it (`learn.rung`): the page's scripts booted here, or a page the browser kept open.
+    pub by: crate::rung::Rung,
 }
 
 /// Every request one boot of the page made, and the values a generated program answered (empty for a page that signs).
@@ -1770,6 +1772,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
                 body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
                 modules: modules.clone(),
                 values: values.clone(),
+                by: crate::rung::Rung::Bundle,
             });
         }
         let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
