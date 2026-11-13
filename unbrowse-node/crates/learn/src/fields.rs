@@ -622,6 +622,33 @@ fn steps(path: &str) -> Vec<Step> {
     out
 }
 
+/// Whether `answer` is the frame of an answer with none of the records `fields` name: for every field that sits under
+/// a list, the list it sits under is not there at all. A search that found nothing still answers with its list,
+/// empty (`"results": []`); a page served without the data its script would fetch answers with the request's key
+/// and nothing beneath it. A list that is there and empty, or reached through an empty list, is there. False where
+/// no field sits under a list.
+pub fn frame_without_records(answer: &Value, fields: &[String]) -> bool {
+    fn there(v: &Value, path: &[Step]) -> bool {
+        match path.split_first() {
+            None => true,
+            Some((Step::Key(k), rest)) => v.get(k).is_some_and(|x| there(x, rest)),
+            Some((Step::Each, rest)) => match v {
+                Value::Array(items) => items.is_empty() || items.iter().any(|x| there(x, rest)),
+                Value::Object(members) => members.is_empty() || members.values().any(|x| there(x, rest)),
+                _ => false,
+            },
+        }
+    }
+    // Each field's path as far as the last list it sits under, the list itself and not its records.
+    let lists: Vec<Vec<Step>> = fields
+        .iter()
+        .map(|f| steps(f))
+        .filter_map(|s| s.iter().rposition(|x| *x == Step::Each).map(|last| s[..last].to_vec()))
+        .filter(|s| s.iter().any(|x| matches!(x, Step::Key(_))))
+        .collect();
+    !lists.is_empty() && !lists.iter().any(|list| there(answer, list))
+}
+
 #[derive(Default, Debug)]
 struct Tree {
     whole: bool,
@@ -1188,4 +1215,21 @@ mod tests {
         assert!(!names("markets[].close_time", "markets"), "a list's name is not its records' field");
         assert!(!names("data.pageProps.budget", "get"));
     }
+    /// The walk that exposed it: a stays search read from the page's own state. After a few plain asks the site
+    /// served the page without that state, the request's key and nothing beneath it, and the call handed the frame
+    /// back as an answer. Its records' list is not there at all; a search that found nothing has its list, empty.
+    #[test]
+    fn a_frame_with_none_of_the_routes_records_is_told_from_a_search_that_found_nothing() {
+        let fields = vec!["client[][].data.search.results[].title".to_string(), "client[][].data.search.results[].price".to_string()];
+        let answered: Value = serde_json::from_str(r#"{"client":[["key",{"data":{"search":{"results":[{"title":"Flat","price":"$9"}]}}}]]}"#).unwrap();
+        let nothing_found: Value = serde_json::from_str(r#"{"client":[["key",{"data":{"search":{"results":[]}}}]]}"#).unwrap();
+        let frame: Value = serde_json::from_str(r#"{"client":[["key"]]}"#).unwrap();
+        assert!(!frame_without_records(&answered, &fields));
+        assert!(!frame_without_records(&nothing_found, &fields), "the list is there, empty");
+        assert!(frame_without_records(&frame, &fields));
+        assert!(!frame_without_records(&frame, &["title".to_string(), "text".to_string()]), "no field under a list says nothing");
+        assert!(!frame_without_records(&serde_json::json!({ "results": [] }), &["results[].title".to_string()]));
+        assert!(frame_without_records(&serde_json::json!({ "error": "x" }), &["results[].title".to_string()]));
+    }
+
 }

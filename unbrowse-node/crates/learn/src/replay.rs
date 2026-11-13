@@ -1259,8 +1259,10 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
             for (name, constant) in fields {
                 let loc = Loc::Form(name.clone());
                 let value = || values.iter().find(|(l, _)| *l == loc).map(|(_, v)| v.clone());
-                // A constant is sent as it stood, unless a caller's value rides inside it.
-                let given = if step.held.iter().any(|h| h.loc == loc) { value() } else { constant.clone().or_else(value) };
+                // What the route's field gives is what is sent: a caller's value, a value an earlier answer gave, a
+                // trial's. The template's own copy is what the walk sent, and stands only where nothing gives one
+                // (an optional input left unset sends the first call's value).
+                let given = value().or_else(|| constant.clone());
                 if given.is_none() && unset_optional(step, &Loc::Form(name.clone())) {
                     continue;
                 }
@@ -2419,6 +2421,51 @@ mod rekey_tests {
         let read = |ns: &[usize]| ns.iter().map(|n| (Loc::Json(format!("/ids/{n}")), (n + 7).to_string())).collect::<Vec<_>>();
         assert_eq!(request_body(1, &step, &read(&[0, 1])).unwrap().unwrap(), r#"{"ids":[7,8]}"#);
         assert!(request_body(1, &step, &read(&[0, 3])).is_err(), "a hole with an element after it");
+    }
+
+    /// The walk that exposed it: a fund search posted as a form, its result count and its first result among the
+    /// fields. The route offered the count to its caller and tried the next page at learn time, and the form sent the
+    /// walk's own values both times: the template's copy was written and the field's value never was. So a form's
+    /// input was heard by no site, and no form-posted search was ever found to read on.
+    #[test]
+    fn a_forms_field_sends_what_the_route_gives_it() {
+        use crate::graph::{Body, Class, Field, Step};
+        let step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
+            exchange: 0, method: "POST".into(), status: 200, url: "https://funds.example/rest/search".into(),
+            fields: vec![
+                Field { loc: Loc::Form("q".into()), class: Class::Input { name: "q".into(), secret: false, default: Some("bonds".into()), optional: false } },
+                Field { loc: Loc::Form("count".into()), class: Class::Input { name: "count".into(), secret: false, default: Some("10".into()), optional: true } },
+            ],
+            body: Some(Body::Form { fields: vec![("q".into(), None), ("count".into(), Some("10".into())), ("first".into(), Some("0".into()))] }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        let given = [(Loc::Form("q".into()), "index funds".to_string()), (Loc::Form("count".into()), "25".to_string())];
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), "q=index+funds&count=25&first=0");
+        let unset = [(Loc::Form("q".into()), "index funds".to_string())];
+        assert_eq!(request_body(0, &step, &unset).unwrap().unwrap(), "q=index+funds&count=10&first=0", "left unset, the first call's value");
+    }
+
+    /// The walk that exposed it: a documentation search posted as JSON, its offset a number in the body. The trial
+    /// for the next page moved the route's field and the body sent the template's own `0`: the site answered the
+    /// first page again and the search was never found to read on. A slot opened for its field sends the field's
+    /// value, typed as the walk's was; left unopened, the template's copy stands.
+    #[test]
+    fn a_json_slot_opened_for_its_field_sends_the_fields_value() {
+        use crate::graph::{Body, Class, Field, Step};
+        let mut step = Step {
+            page_signed: false,
+            page_producers: Vec::new(),
+            exchange: 0, method: "POST".into(), status: 200, url: "https://docs.example/api/search".into(),
+            fields: vec![Field { loc: Loc::Json("/offset".into()), class: Class::Unconfirmed { value: "10".into() } }],
+            body: Some(Body::Json { template: serde_json::json!({ "q": "backup", "size": 10, "offset": 0 }), types: Default::default() }),
+            response_shape: None, needs_browser: false, sets_cookie: false, on_load: false, foreign: false, held: Vec::new(), reads_page: false,
+        };
+        let given = [(Loc::Json("/offset".into()), "10".to_string())];
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":0}"#, "unopened, the walk's copy");
+        crate::paging::open_slot(&mut step, &Loc::Json("/offset".into()));
+        assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":10}"#);
     }
 
     #[test]

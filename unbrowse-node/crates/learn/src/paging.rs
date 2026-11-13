@@ -231,6 +231,18 @@ fn bind(step: &mut Step, loc: &Loc, name: &str, first: Option<&str>, sample: Opt
     }
 }
 
+/// Opens `loc` for the field that now gives its value: a JSON body's template keeps its own copy of a value the walk
+/// sent, typed, and writes that copy unless its place is blanked. A value a trial moves, or a caller is now offered,
+/// would otherwise never reach the site. The value's type is kept, so a number is sent as a number.
+pub fn open_slot(step: &mut Step, loc: &Loc) {
+    if let (Loc::Json(pointer), Some(Body::Json { template, types })) = (loc, step.body.as_mut()) {
+        if let Some(slot) = template.pointer_mut(pointer).filter(|slot| !slot.is_null()) {
+            types.insert(pointer.clone(), json_type(slot).to_string());
+            *slot = Value::Null;
+        }
+    }
+}
+
 /// The first call's value stands. A value in a JSON body it never meant for the first page is left out of it.
 fn pin(step: &mut Step, loc: &Loc) {
     if let Loc::Json(pointer) = loc {

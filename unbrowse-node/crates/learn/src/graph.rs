@@ -1745,6 +1745,17 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
             if !(comparable && score >= 1) {
                 return None;
             }
+            // Two addresses that differ are the same call only where they differ by what the caller asked: the
+            // piece of the first is one of its walk's values (`/search/lamps` beside `/search/chairs`). Another
+            // operation under the same prefix (`/api/27015/FlightList` beside `/api/27015/FlightCalendar`) is
+            // another call, and held against this one would make every value of it look as if it had moved.
+            let asked = |piece: &str| {
+                let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().to_lowercase();
+                a.inputs.iter().any(|i| i.value.chars().count() >= 2 && said.contains(&i.value.to_lowercase()))
+            };
+            if sa.iter().zip(&sb).any(|(x, y)| x != y && !asked(x)) {
+                return None;
+            }
             // Several calls may share an address (the operations of one endpoint): the same call is the one that
             // sends most of the same values in the same places, an operation's name or a query's text among them.
             let (va, vb) = (slots(ea), slots(eb));
@@ -2607,6 +2618,16 @@ mod page_read_tests {
         assert!(matches!(class_of(&two, "lib"), Class::Constant { .. }), "the same on both visits: {:?}", class_of(&two, "lib"));
         assert!(matches!(class_of(&two, "q"), Class::Input { .. }));
         assert!(!matches!(class_of(&two, "from"), Class::Computed | Class::Script { .. }), "a value holding the caller's word is not the page computing: {:?}", class_of(&two, "from"));
+        // Another operation under the same prefix is another call: a second walk that never made this one settles
+        // nothing about it, and its address stays its address.
+        let op = |name: &str, word: &str| {
+            let call = ex("POST", &format!("https://fly.example/restapi/27015/{name}"), "application/json", r#"{"list":[{"price":1},{"price":2}]}"#, Some(&format!(r#"{{"from":"{word}"}}"#)));
+            Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("from", word)] }
+        };
+        let alone = build(&[op("FlightListSearch", "bkk"), op("FlightCalendar", "kul")], |e: &Exchange| e.url.path().ends_with("FlightListSearch")).unwrap();
+        let last = alone.steps.last().unwrap();
+        assert!(last.url.ends_with("/restapi/27015/FlightListSearch"), "{}", last.url);
+        assert!(last.fields.iter().filter(|f| matches!(f.loc, Loc::Path(_))).all(|f| matches!(f.class, Class::Constant { .. })), "{:?}", last.fields);
     }
 
     fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {

@@ -1243,6 +1243,70 @@ fn a_verdict_holds_whatever_value_the_route_is_asked() {
     assert!(r.wrong_for("https://other.example/search/chair/videos?tab=all").is_none());
 }
 
+/// The walk that exposed it: a newsletter site's `/search/climate?searching=all_posts`, whose call sends the word
+/// and a page number. The page's tab reached the call only inside its referer, and the route asked its caller for
+/// it. What rides only in the referer is where the page was, not what the call asks.
+#[test]
+fn a_value_that_rides_only_in_the_referer_is_no_input() {
+    let graph: unbrowse_learn::Graph = serde_json::from_value(json!({
+        "provisional": false,
+        "steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "url": "https://letters.example/api/search?query={query}", "needs_browser": false,
+            "fields": [
+                { "loc": { "in": "query", "key": "query" }, "class": "input", "name": "search", "secret": false, "default": "climate" },
+                { "loc": { "in": "header", "key": "referer" }, "class": "constant", "value": "https://letters.example/search/climate?searching=all_posts" }
+            ],
+            "held": [
+                { "loc": { "in": "header", "key": "referer" }, "input": "searching", "sits": "all_posts", "written": "percent" },
+                { "loc": { "in": "header", "key": "referer" }, "input": "search", "sits": "climate", "written": "percent" }
+            ]
+        }]
+    }))
+    .unwrap();
+    let route = store::Route::from_graph("r".into(), "search posts".into(), "https://letters.example/search/climate?searching=all_posts".into(), graph).unwrap();
+    assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["search"]);
+}
+
+/// The walk that exposed it: a shop whose results page was learned as a plain route of one step, and whose
+/// suggestions call was learned later, three steps and unsettled, while someone clicked about the page. The newer
+/// one was tried first: twenty-five seconds through the browser for a list of suggestions. The route that asks
+/// least of the site goes first.
+#[test]
+fn of_routes_that_read_the_same_thing_the_one_that_asks_least_goes_first() {
+    let plain = route("page", "shop.example", "search shop", &["q"]);
+    let mut later = route("suggest", "shop.example", "search shop", &["q"]);
+    later.graph = serde_json::from_value(json!({ "steps": [step_of("GET", "https://shop.example/a", json!([])), step_of("GET", "https://shop.example/b", json!([])), step_of("GET", "https://shop.example/suggest", json!([]))], "provisional": true })).unwrap();
+    let mut needs_page = route("signed", "shop.example", "search shop", &["q"]);
+    needs_page.browser_assisted = true;
+    let mut tries = [needs_page, later, plain];
+    tries.sort_by_key(goal::asks_least);
+    assert_eq!(tries.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["page", "suggest", "signed"]);
+}
+
+/// The walk that exposed it: a shop that shows "choose a country" from this address. The search page's route was
+/// learned off that page, answered nothing of the search, and the node marked it wrong for the page. A country was
+/// then chosen in the node's browser, the same route answered the search, and the old verdict still passed it over
+/// for a suggestions call. What the node said before something was done on the site is dropped; an agent's word is not.
+#[test]
+fn what_the_node_said_of_a_route_before_the_site_was_acted_on_is_dropped() {
+    let home = store::scratch_home("node-verdicts");
+    store::use_home(&home);
+    let wrong = |by: &str| store::WrongPage { page: "https://www.shop.example/search".into(), why: "its answer never says a word of what this page asks for".into(), by: by.into(), at: 1 };
+    let mut by_node = route("page", "www.shop.example", "search shop", &["q"]);
+    by_node.judged.wrong = vec![wrong("the node")];
+    let mut by_agent = route("other", "www.shop.example", "search shop", &["q"]);
+    by_agent.judged.wrong = vec![wrong("an agent"), wrong("the node")];
+    let mut elsewhere = route("far", "www.else.example", "search", &["q"]);
+    elsewhere.judged.wrong = vec![wrong("the node")];
+    for r in [&by_node, &by_agent, &elsewhere] {
+        store::save_route(r).unwrap();
+    }
+    assert_eq!(store::forget_node_verdicts("shop.example"), 2);
+    assert!(store::load_route("page").unwrap().judged.wrong.is_empty());
+    assert_eq!(store::load_route("other").unwrap().judged.wrong.iter().map(|w| w.by.as_str()).collect::<Vec<_>>(), vec!["an agent"]);
+    assert_eq!(store::load_route("far").unwrap().judged.wrong.len(), 1, "another site's routes are left alone");
+}
+
 /// A second look behind the first answer can swap in a better call, and the agent still holds the id it was handed.
 /// That id is answered by the route that took its place, where it only reads and takes what the caller sends; a route
 /// that writes, or one with no place for the caller's value, is not called under another's id.
