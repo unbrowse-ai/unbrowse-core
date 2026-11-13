@@ -816,7 +816,22 @@ pub(super) fn fields_named(first: &serde_json::Value, second: Option<&serde_json
     // count, the caller's own word said back) is not its result, however much those differ between two words.
     let listed = lists_of_things(first);
     let lists = listed.is_empty() || named.iter().any(|n| listed.iter().any(|l| n.starts_with(l.as_str())));
-    if hears && lists { named } else { Vec::new() }
+    // Every field named must be one the answer holds something at, read back the way a call reads it. A path through
+    // a key that itself holds a dot reads nothing back; a naming with such a path would hand back the rest and leave
+    // out, unseen, what the proposer chose it for (each record's title).
+    let read_back = named.iter().all(|n| says_something(&held(first, n)));
+    if hears && lists && read_back { named } else { Vec::new() }
+}
+
+/// Whether a projection holds anything at all: a text that is not empty, a number, a flag.
+fn says_something(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => a.iter().any(says_something),
+        serde_json::Value::Object(o) => o.values().any(says_something),
+        _ => true,
+    }
 }
 
 /// The paths of the lists an answer holds two or more things in, as `fields::paths` writes them (`result.items[]`).
@@ -1128,6 +1143,12 @@ mod tests {
         assert!(fields_named(&first, Some(&second), "search the site", &mut count_and_word).is_empty(), "the rule's defaults stay");
         let mut with_the_list = |_: &serde_json::Value| Some(r#"{"fields":["result.found[].title","result.found[].path","result.total"]}"#.to_string());
         assert_eq!(fields_named(&first, Some(&second), "search the site", &mut with_the_list), ["result.found[].title", "result.found[].path", "result.total"]);
+        // A field named that reads nothing back (a key that holds a dot of its own) leaves the naming untrusted: kept,
+        // it would hand back the dates and drop the titles it was chosen for, unseen.
+        let dotted = |word: &str| serde_json::json!({"results": (0..3).map(|i| serde_json::json!({"fields": {"title.default": format!("{word} {i}"), "date": format!("2026-0{}-01", i + 1)}})).collect::<Vec<_>>()});
+        let mut titles = |_: &serde_json::Value| Some(r#"{"fields":["results[].fields.title.default","results[].fields.date"]}"#.to_string());
+        let stood = fields_named(&dotted("themes"), Some(&dotted("domains")), "search help", &mut titles);
+        assert!(stood.is_empty() || stood.iter().all(|p| says_something(&unbrowse_learn::fields::project(&dotted("themes"), std::slice::from_ref(p)))), "{stood:?}");
         // An answer that lists nothing has no list to be held to.
         let one = |name: &str| serde_json::json!({"name": name, "price": "12.00"});
         assert!(lists_of_things(&one("lamp")).is_empty());
