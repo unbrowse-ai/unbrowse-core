@@ -19,7 +19,7 @@ pub enum Stopped {
     Stuck { step: String, why: String },
     /// A step was built and the site (or its recording) has no reply for it.
     Unheard { step: String, nearest: Option<usize>, differs: Vec<String> },
-    /// The body cannot be run as it stands.
+    /// The body cannot be run as it stands, or a step was not sent or not answered: why.
     Refused(String),
 }
 
@@ -96,6 +96,7 @@ pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<
                 world.replies.insert(step.id.clone(), reply);
             }
             Said::Unheard { nearest, differs } => return Err(Stopped::Unheard { step: step.id.clone(), nearest, differs }),
+            Said::Refused(why) => return Err(Stopped::Refused(format!("step {}: {why}", step.id))),
         }
     }
     let answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
