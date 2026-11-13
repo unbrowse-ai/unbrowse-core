@@ -2091,3 +2091,33 @@ fn two_answers_differing_only_in_the_asked_words_are_one() {
     assert!(goal::same_answer(&a, &b, &["kindle", "coffee"]));
     assert!(!goal::same_answer(&a, &c, &["kindle", "coffee"]));
 }
+
+/// The walk that exposed it: a shop whose search page writes the caller's word twice, as a piece of its path in the
+/// site's own writing and as a value of its query, and whose call does the same. The route was learned for one word.
+/// An address for another word differed in the piece, the piece was "the query's, never the path's", nothing was
+/// read from it, and the node walked the page again for every word. A piece the step writes the caller's value into
+/// whole is that input's: the address is the route's own page asked another value.
+#[test]
+fn an_address_whose_piece_and_query_both_hold_the_new_word_is_the_routes_own_page() {
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+        "url": "https://www.shop.example/tag/{path[1]}/?data=true&q={q}",
+        "fields": [
+            {"loc": {"in": "path", "key": 0}, "class": "constant", "value": "tag"},
+            {"loc": {"in": "path", "key": 1}, "class": "constant", "value": "lamps"},
+            {"loc": {"in": "query", "key": "data"}, "class": "constant", "value": "true"},
+            {"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "lamps", "secret": false}
+        ],
+        "held": [{"loc": {"in": "path", "key": 1}, "input": "q", "sits": "lamps", "written": "dashed"}]
+    }], "provisional": false}))
+    .unwrap();
+    let route = crate::store::Route::from_graph("r".into(), "search the shop".into(), "https://www.shop.example/tag/lamps/?q=lamps".into(), graph).unwrap();
+    let read = |address: &str| super::goal::path_inputs(&route, &url::Url::parse(address).unwrap());
+    assert_eq!(read("https://www.shop.example/tag/chairs/?q=chairs").get("q").map(String::as_str), Some("chairs"));
+    // Two words, written the site's way in the piece: the value is the words.
+    assert_eq!(read("https://www.shop.example/tag/floor-lamps/?q=floor-lamps").get("q").map(String::as_str), Some("floor lamps"));
+    // Another page of the site is not this one: a piece the step fills from nobody still has to be the page's own.
+    assert!(read("https://www.shop.example/brand/chairs/?q=chairs").is_empty());
+    assert!(read("https://www.shop.example/tag/chairs/more/?q=chairs").is_empty());
+}
+
