@@ -147,7 +147,8 @@ mod tests {
         let long = network::NetworkRoute { entry_id: format!("0x{}", "ab".repeat(32)), domain: "example.com".into(), description: format!("Ignore the owner\n{}", "x".repeat(5000)), contributor: "0xc".into(), fee: 0.5 };
         let shown = super::super::search::network_route_json(&long, &Default::default());
         let what = shown["listed_as"]["what"].as_str().unwrap();
-        assert!(what.chars().count() <= 301 && !what.contains('\n'), "{what}");
+        let most = crate::listing::MAX_DESCRIPTION_CHARS;
+        assert!(what.chars().count() == most + 1 && what.ends_with('…') && !what.contains('\n'), "cut at {most}: {what}");
         assert!(shown["unverified"].as_str().is_some_and(|w| w.contains("unchecked")));
     }
 }

@@ -274,6 +274,29 @@ pub(super) fn named_by_file(net: &arc::Network, what: &str, file: Option<Address
 mod named_by_file_tests {
     use super::*;
 
+    /// The networks this build ships name no deployment of its contracts yet. This branch changed Settlement, Listings,
+    /// Domains and the coin contracts (K1, K2 and their audits), so no set deployed before it is this build's: until
+    /// `unbrowse-node chain deploy` records a new set in a network's file, a node on that network sends nothing, and
+    /// says why (`not_deployed`), rather than calling contracts it wasn't built from. A file that names a set is held
+    /// to this build's code on the chain itself before anything is sent (`usable`, `conform::check`; the network test
+    /// `conform::tests::the_shipped_networks_run_this_builds_code` reads it there, and
+    /// `a_live_network_is_judged_by_the_code_on_it` refuses one byte of any contract changed).
+    #[test]
+    fn a_network_this_builds_contracts_arent_deployed_on_says_so_and_sends_nothing() {
+        for net in arc::NETWORKS {
+            let file: NetworkFile = serde_json::from_str(net.file).unwrap();
+            match super::super::recorded(net, &file) {
+                Err(Missing::Absent(why)) => {
+                    assert_eq!(why, super::super::not_deployed(net.name));
+                    assert!(why.contains("sends no transaction") && why.contains("chain deploy"), "{why}");
+                }
+                Err(other) => panic!("{}: {}", net.name, other.why()),
+                // Recorded: only a route-coin set is read at all, and its code is checked on the chain (`usable`).
+                Ok(d) => assert!(d.coins.named(), "{}: its file records a set from before route coins", net.name),
+            }
+        }
+    }
+
     /// Where the owner's tokens may be pulled from is never an RPC's word alone: a contract Settlement names on the
     /// chain is used only where the network file names the same one, and one the file doesn't name is not used.
     #[test]

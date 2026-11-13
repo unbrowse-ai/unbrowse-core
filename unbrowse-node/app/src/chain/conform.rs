@@ -277,7 +277,12 @@ mod tests {
     async fn the_shipped_networks_run_this_builds_code() {
         for net in arc::NETWORKS {
             let file: NetworkFile = serde_json::from_str(net.file).unwrap();
-            let Some(d) = file.deployment else { continue };
+            // A file that names no set: this build's contracts aren't on the network yet, and the node says so and sends
+            // nothing there (`network::named_by_file_tests`, the test of a network this build isn't deployed on).
+            let Some(d) = file.deployment else {
+                println!("{}: names no deployment: {}", net.name, super::super::not_deployed(net.name));
+                continue;
+            };
             let p = ProviderBuilder::new().connect_http(net.rpc.parse().unwrap());
             check(&p, net, &d).await.unwrap_or_else(|e| panic!("{}: {}", net.name, e.why()));
         }

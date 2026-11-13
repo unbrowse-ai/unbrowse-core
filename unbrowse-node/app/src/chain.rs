@@ -657,6 +657,13 @@ pub(crate) fn agent_signer(keys: &(dyn KeyStore + Sync), index: u32) -> Result<P
 /// What a node on a live network with no deployment recorded says, wherever a chain write or read is refused: this
 /// build runs only on the route-coin contracts (`decide.old-testnet-dropped`: the deployment from before them is no
 /// longer read), so until they are deployed there it sends nothing there, and runs its identity and nothing else.
+/// The deployment `file` records for `net`, or why there is none to run on: a file that names none is a network this
+/// build's contracts aren't deployed on yet (`not_deployed`). One it names is then held to this build's code on the
+/// chain itself (`usable`, `conform::check`) before anything is sent.
+fn recorded(net: &arc::Network, file: &NetworkFile) -> Result<Deployment, Missing> {
+    file.deployment.clone().ok_or_else(|| Missing::Absent(not_deployed(net.name)))
+}
+
 pub fn not_deployed(network: &str) -> String {
     format!(
         "{network} has no route-coin contracts yet: this build runs only on them (the deployment from before route coins is no longer used), so the node sends no transaction on {network} until they are deployed and recorded in its network file (`unbrowse-node chain deploy`)"
@@ -708,9 +715,9 @@ impl Chain {
     /// Takes the Settlement `file` records on the live network `l`, if it can be used, or says why not.
     async fn settle(&self, l: &Live, file: &NetworkFile) -> Result<Deployment, Missing> {
         let p = ProviderBuilder::new().connect_http(l.rpc.clone());
-        let found = match &file.deployment {
-            Some(d) => usable(&p, l.net, d, file.epoch_blocks).await,
-            None => Err(Missing::Absent(not_deployed(l.net.name))),
+        let found = match recorded(l.net, file) {
+            Ok(d) => usable(&p, l.net, &d, file.epoch_blocks).await,
+            Err(why) => Err(why),
         };
         // A folder still holding another deployment's state is no state to run on: Settlement waits until it is moved.
         let found = found.and_then(|d| own_folder(&d, false).map(|()| d).map_err(Missing::Absent));
