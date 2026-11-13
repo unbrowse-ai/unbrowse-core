@@ -41,8 +41,13 @@ contract StackHandler is Test {
     bool public exitLengthened;
     /// A stake made for a wallet (`stakeFor`) moved some wallet's ready time, the wallet's own included.
     bool public stakeForMovedReadyAt;
-    /// Stakes made for a wallet while some wallet had coins asked back: the path the ready-time rule guards.
+    /// Stakes made for a wallet while some wallet had coins asked back.
     uint256 public stakeForsWhileUnstaking;
+    /// Stakes made for a wallet that landed in its own lot while coins of that lot were asked back: the state the
+    /// ready-time rule guards (audit K2-2). Every run must reach it (`StackInvariantsTest.afterInvariant`).
+    uint256 public stakeForsIntoUnstakingLot;
+    /// Requests to ask coins back that the stakes contract took.
+    uint256 public unstakeOk;
     string public what;
 
     struct Snapshot {
@@ -129,22 +134,37 @@ contract StackHandler is Test {
 
     /// The fetch or the bounties stake coins for a wallet (`stakeFor`), as a paid line's buy or a bounty's grant does,
     /// with coins an actor hands them. The stake lands in the wallet's lot of its own fetch delay; no wallet's ready time
-    /// moves, the wallet's own included (`decide.no-bond-no-slash-11nov`).
+    /// moves, the wallet's own included (`decide.no-bond-no-slash-11nov`). It goes to a wallet whose lot at its fetch
+    /// delay has coins asked back whenever there is one, the case the rule is about (audit K2-2), and there are three
+    /// doors into it, so a run of calls makes several.
     function stakeFor(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) external {
-        address giver = _actor(src);
-        address who = _actor(a);
+        _stakeFor(src, a, c, share, via);
+    }
+
+    function stakeForAgain(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) external {
+        _stakeFor(src, a, c, share, via);
+    }
+
+    function stakeForOnceMore(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) external {
+        _stakeFor(src, a, c, share, via);
+    }
+
+    function _stakeFor(uint256 src, uint256 a, uint256 c, uint256 share, uint256 via) private {
         address coin = _coin(c);
-        uint256 held = IERC20(coin).balanceOf(giver);
-        if (held == 0) return;
-        uint256 amount = bound(share, 1, held);
+        address who = _unstakingAt(coin, a);
+        address giver = _holderOf(coin, src);
+        if (giver == address(0)) return;
+        uint256 amount = bound(share, 1, IERC20(coin).balanceOf(giver));
         address staker = via % 2 == 0 ? address(fetch) : address(bounties);
+        bool into = _lotOf(coin, who, stakes.fetchDelayOf(who)).unstaking != 0;
         Snapshot memory s = _snap();
         vm.prank(giver);
         IERC20(coin).transfer(staker, amount);
         vm.startPrank(staker);
         IERC20(coin).approve(address(stakes), amount);
-        try stakes.stakeFor(coin, who, amount) {}
-        catch {
+        try stakes.stakeFor(coin, who, amount) returns (bool staked) {
+            if (staked && into) ++stakeForsIntoUnstakingLot;
+        } catch {
             IERC20(coin).transfer(giver, amount);
         }
         IERC20(coin).approve(address(stakes), 0);
@@ -166,11 +186,39 @@ contract StackHandler is Test {
         _check(s, giver, "stakeFor");
     }
 
+    /// A wallet whose lot of `coin` at its fetch delay has coins asked back, from `a` on; else `a`'s.
+    function _unstakingAt(address coin, uint256 a) private view returns (address) {
+        for (uint256 k; k < actors.length; ++k) {
+            address w = actors[(a % actors.length + k) % actors.length];
+            if (_lotOf(coin, w, stakes.fetchDelayOf(w)).unstaking != 0) return w;
+        }
+        return _actor(a);
+    }
+
+    /// An actor holding coins of `coin`, from `src` on; none when nobody does.
+    function _holderOf(address coin, uint256 src) private view returns (address) {
+        for (uint256 k; k < actors.length; ++k) {
+            address w = actors[(src % actors.length + k) % actors.length];
+            if (IERC20(coin).balanceOf(w) != 0) return w;
+        }
+        return address(0);
+    }
+
+    /// A wallet asks back part of one of its lots, no more than the lot holds (audit K2-2: asking for more than any
+    /// lot holds was refused every time, and no lot ever had coins asked back).
     function unstake(uint256 a, uint256 c, uint256 d, uint256 amount) external {
         address who = _actor(a);
+        address coin = _coin(c);
+        ICoinStakes.Lot[] memory lots = stakes.lotsOf(coin, who);
+        if (lots.length == 0) return;
+        ICoinStakes.Lot memory lot = lots[d % lots.length];
+        uint256 held = lot.earning + lot.pending;
+        if (held == 0) return;
         Snapshot memory s = _snap();
         vm.prank(who);
-        try stakes.requestUnstake(_coin(c), _delays[d % 3], bound(amount, 1, 1_000_000)) {} catch {}
+        try stakes.requestUnstake(coin, lot.delay, bound(amount, 1, held)) {
+            ++unstakeOk;
+        } catch {}
         _check(s, who, "unstake");
     }
 
@@ -421,6 +469,18 @@ contract StackInvariantsTest is StackBase {
         _list(_entries[2], _actors[0], keccak256("r1")); // no coin: its lines are owed to its contributor
         _buy(_actors[2], _launch(_actors[0], _entries[0], 300), 3000);
         _buy(_actors[2], _launch(_actors[1], _entries[1], 30), 300);
+        // A wallet with coins asked back from its lot at its fetch delay, in each coin, from the start: the state the
+        // ready-time rule guards (audit K2-2).
+        for (uint256 i; i < 2; ++i) {
+            address coin = rc.coinOf(_entries[i]);
+            uint256 held = IERC20(coin).balanceOf(_actors[2]);
+            uint64 delay = stakes.fetchDelayOf(_actors[2]);
+            vm.startPrank(_actors[2]);
+            IERC20(coin).approve(address(stakes), held / 2);
+            stakes.stake(coin, held / 2, delay);
+            stakes.requestUnstake(coin, delay, held / 4);
+            vm.stopPrank();
+        }
         h = new StackHandler(rc, stakes, fetch, bounties, unb, usdc, settlement, pool, _actors, _entries);
         unb.transferOwnership(address(h));
         targetContract(address(h));
@@ -522,6 +582,12 @@ contract StackInvariantsTest is StackBase {
     /// (`decide.no-bond-no-slash-11nov`, MATCH-PLAN row): nobody lengthens another's exit by staking for it.
     function invariant_a_stake_for_never_moves_another_wallets_ready_at() public view {
         assertFalse(h.stakeForMovedReadyAt(), h.what());
+    }
+
+    /// Every run reaches the state the invariant above guards (audit K2-2): a stake made for a wallet landed in its own
+    /// lot while coins of that lot were asked back. A run that never got there proves nothing, and fails.
+    function afterInvariant() public view {
+        assertGt(h.stakeForsIntoUnstakingLot(), 0, "no stake-for landed in a lot with coins asked back");
     }
 
     /// The path the invariant guards, once by hand: a wallet asks back coins of its lot at its fetch delay, then the

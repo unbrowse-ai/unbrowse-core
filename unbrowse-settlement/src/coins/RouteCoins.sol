@@ -163,7 +163,10 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     /// @notice `launch` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner`, the
     ///         entry's contributor, signs `unbIn` UNB to this contract under `nonce` and `deadline`, bound to the entry,
-    ///         `unbIn` and `minCoins` (`LAUNCH_TYPEHASH`). Anyone may submit it; the coins go to `owner`.
+    ///         `unbIn` and `minCoins` (`LAUNCH_TYPEHASH`). Anyone may submit it; the coins go to `owner`. One Permit2 nonce space per owner is shared by all five
+    ///         `...WithPermit` entry points (and by every other Permit2 spender the wallet signs for): a client picks
+    ///         nonces wallet-wide. Whoever holds the signature chooses when it runs, up to its deadline: clients sign
+    ///         short deadlines (audit K2-4, K2-5).
     function launchWithPermit(
         address owner,
         bytes32 entryId,
@@ -211,7 +214,11 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
 
     /// @notice `buy` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs `unbIn`
     ///         UNB to this contract under `nonce` and `deadline`, bound to the coin, `unbIn` and `minCoins`
-    ///         (`BUY_TYPEHASH`). Anyone may submit it; the coins go to `owner`, at no fewer than `minCoins`.
+    ///         (`BUY_TYPEHASH`). Anyone may submit it; the coins go to `owner`, at no fewer than `minCoins`, at the
+    ///         price that stands when it runs. One Permit2 nonce space per owner is shared by all five
+    ///         `...WithPermit` entry points (and by every other Permit2 spender the wallet signs for): a client picks
+    ///         nonces wallet-wide. Whoever holds the signature chooses when it runs, up to its deadline: clients sign
+    ///         short deadlines (audit K2-4, K2-5).
     function buyWithPermit(
         address owner,
         address coin,

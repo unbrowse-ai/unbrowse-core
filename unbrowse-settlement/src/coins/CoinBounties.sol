@@ -156,7 +156,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
 
     /// @notice `post` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs `amount`
     ///         UNB to this contract under `nonce` and `permitDeadline`, bound to the bounty's site, amount, limit price
-    ///         and deadline (`POST_TYPEHASH`). Anyone may submit it; the bounty is `owner`'s.
+    ///         and deadline (`POST_TYPEHASH`). Anyone may submit it; the bounty is `owner`'s, posted when it runs: a late
+    ///         submission shortens the bounty's window, and a counting line made before it doesn't confirm it. One Permit2 nonce space per owner is shared by all five
+    ///         `...WithPermit` entry points (and by every other Permit2 spender the wallet signs for): a client picks
+    ///         nonces wallet-wide. Whoever holds the signature chooses when it runs, up to its deadline: clients sign
+    ///         short deadlines (audit K2-4, K2-5).
     function postWithPermit(
         address owner,
         bytes32 site,

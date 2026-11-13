@@ -64,6 +64,11 @@ abstract contract DeployCoins is Script {
     bytes32 internal constant ERC1967_BEACON = 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50;
 
     /// @notice What the coin contracts are built on: the addresses `DeployLean` deployed or predicted for them.
+    /// @notice Arc's Permit2, Uniswap's canonical deployment, and the chain IDs it is pinned on (`arc.rs`).
+    address public constant ARC_PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
+    uint256 public constant ARC_MAINNET_CHAIN_ID = 5042;
+    uint256 public constant ARC_TESTNET_CHAIN_ID = 5042002;
+
     struct Inputs {
         address unb;
         address usdc;
@@ -101,6 +106,12 @@ abstract contract DeployCoins is Script {
         _hasCode(inputs.usdc, "COINS_USDC");
         _hasCode(inputs.unbPool, "COINS_UNB_POOL");
         if (inputs.permit2 != address(0)) _hasCode(inputs.permit2, "PERMIT2");
+        // On Arc the set pays by signature only through Arc's own Permit2 (`arc.permit2`, the node's `arc.rs`): a
+        // deployment naming any other is refused, as the node's `conform` would refuse it (audit K2-1). Other chains
+        // (tests, a devnet) may name one that has code.
+        if (block.chainid == ARC_MAINNET_CHAIN_ID || block.chainid == ARC_TESTNET_CHAIN_ID) {
+            require(inputs.permit2 == ARC_PERMIT2, "DeployCoins: on Arc, PERMIT2 must be Arc's Permit2");
+        }
         require(
             IERC20Metadata(inputs.unb).decimals() == 18,
             "DeployCoins: COINS_UNB must count in 18 decimals (route_coin numbers are in 18-decimal units)"

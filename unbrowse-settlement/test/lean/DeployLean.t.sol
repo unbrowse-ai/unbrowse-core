@@ -263,6 +263,30 @@ contract DeployLeanTest is LeanClaims {
         script.validate(bad);
     }
 
+    /// @notice Audit K2-1: on an Arc chain ID the inputs must name Arc's own Permit2; any other address, one with code
+    ///         included, or none, is refused. Elsewhere one with code passes.
+    function test_on_arc_only_arcs_permit2_is_taken() public {
+        DeployLean.Lean memory l = script.runFrom(deployer);
+        DeployCoins.Inputs memory inputs = _inputsOf(l, deployer);
+        address other = address(new PoolWithoutMean(address(l.unb), address(l.usdc))); // any contract
+        inputs.permit2 = other;
+        script.validate(inputs); // a devnet: one with code passes
+        uint256[2] memory arc = [script.ARC_MAINNET_CHAIN_ID(), script.ARC_TESTNET_CHAIN_ID()];
+        for (uint256 i; i < 2; ++i) {
+            vm.chainId(arc[i]);
+            inputs.permit2 = other;
+            vm.expectRevert(bytes("DeployCoins: on Arc, PERMIT2 must be Arc's Permit2"));
+            script.validate(inputs);
+            inputs.permit2 = address(0);
+            vm.expectRevert(bytes("DeployCoins: on Arc, PERMIT2 must be Arc's Permit2"));
+            script.validate(inputs);
+            vm.etch(script.ARC_PERMIT2(), hex"00");
+            inputs.permit2 = script.ARC_PERMIT2();
+            script.validate(inputs);
+        }
+        vm.chainId(31337);
+    }
+
     /// @notice The admin probe finds an owner where one is: the devnet's test USDC and UNB (faucet owners) fail it, and
     ///         none of the set does. The DNSSEC verifier keeps ENS's
     ///         `owner` slot, given up at construction, so the probe would name it too: its owner is checked to be zero

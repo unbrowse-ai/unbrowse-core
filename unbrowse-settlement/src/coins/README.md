@@ -203,6 +203,27 @@ however many bounties its site has, for however long. Events: `Posted`, `Release
 **The 5% use cap.** `USE_CAP_BPS` is 500: a release by use is at most 5% of the USDC the site's counting lines paid,
 the burn's part of each line, the one part a self-dealing payer can't get back.
 
+## Payments by signature (`arc.permit2`)
+
+`RouteCoins.buyWithPermit` and `launchWithPermit`, `CoinStakes.stakeWithPermit`, `CoinBounties.postWithPermit` and
+`LeanSettlement.depositWithPermit` take a payment through the chain's Permit2 instead of an allowance
+(`permitWitnessTransferFrom`, `../lean/Permit2Pull.sol`). `RouteCoins` names the Permit2 at deployment (`Config.permit2`;
+on Arc it must be Arc's canonical one, `0x000000000022D473030F116dDEE9F6B43aC78BA3`, which `DeployCoins.validate` and the
+node's `conform` both hold to), and the other three read it there; zero refuses every payment by signature. The payer
+signs the token and exact amount, this contract as spender, a nonce, a deadline and a witness naming what it pays for,
+which the contract computes from its own call; the coins, stake, bounty or deposit are always the signer's, and the
+tokens always come to the contract, which checks exactly the signed amount arrived before it credits anything (audit
+K2-1).
+
+Two things a client holds to (audit K2-4, K2-5):
+
+- **One nonce space per owner.** All five entry points, and every other Permit2 spender the wallet signs for, share
+  Permit2's nonce bitmap for that owner. A nonce spent by one is spent for all, so a client allocates nonces
+  wallet-wide.
+- **Whoever holds the signature chooses when it runs**, up to its deadline. Everything else is signed, but a buy runs
+  at the price that stands then (bounded by `minCoins`), a stake earns from the epoch after it lands, and a late
+  `postWithPermit` posts the bounty later, shortening its window. Clients sign short deadlines.
+
 ## What a claim calls
 
 Settlement calls the coin contracts only after every line of a claim call has settled its own books (spent, debited,

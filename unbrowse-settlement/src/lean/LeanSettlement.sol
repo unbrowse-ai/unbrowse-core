@@ -334,6 +334,8 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     // ─────────────────────────────────────────────────────────────── errors
 
     error ZeroAmount();
+    /// @notice A payment by signature that didn't bring exactly the amount signed (`depositWithPermit`).
+    error NotReceived(uint256 expected, uint256 received);
     error InsufficientSpendable();
     error NothingPending();
     error TooEarly();
@@ -469,15 +471,23 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
 
     /// @notice Deposits `amount` for `owner`, pulled through Permit2 (`arc.permit2`) under `owner`'s signature instead of
     ///         an allowance: `owner` signs `amount` USDC to this contract under `nonce` and `deadline`, bound to its own
-    ///         account and the amount (`DEPOSIT_TYPEHASH`). Anyone may submit it; the deposit is `owner`'s.
+    ///         account and the amount (`DEPOSIT_TYPEHASH`). Anyone may submit it; the deposit is `owner`'s. It is
+    ///         credited only once exactly `amount` has arrived (audit K2-1), whatever the Permit2 named at deployment
+    ///         does. One Permit2 nonce space per owner is shared by all five
+    ///         `...WithPermit` entry points (and by every other Permit2 spender the wallet signs for): a client picks
+    ///         nonces wallet-wide. Whoever holds the signature chooses when it runs, up to its deadline: clients sign
+    ///         short deadlines (audit K2-4, K2-5).
     function depositWithPermit(address owner, uint256 amount, uint256 nonce, uint256 deadline, bytes calldata sig)
         external
         nonReentrant
     {
         if (amount == 0) revert ZeroAmount();
-        _accounts[owner].balance += amount;
         bytes32 witness = keccak256(abi.encode(DEPOSIT_TYPEHASH, owner, amount));
+        uint256 before = _balance(usdc);
         Permit2Pull.pull(PERMIT2, address(usdc), amount, owner, nonce, deadline, witness, DEPOSIT_WITNESS, sig);
+        uint256 received = _balance(usdc) - before;
+        if (received != amount) revert NotReceived(amount, received);
+        _accounts[owner].balance += amount;
         emit Deposited(owner, amount);
     }
 

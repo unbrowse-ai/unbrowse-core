@@ -138,7 +138,11 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
 
     /// @notice `stake` paid by `owner`'s Permit2 signature (`arc.permit2`) instead of an allowance: `owner` signs
     ///         `amount` of `coin` to this contract under `nonce` and `deadline`, bound to the coin, the amount and the
-    ///         exit `delay` (`STAKE_TYPEHASH`). Anyone may submit it; the stake is `owner`'s, in its lot of that delay.
+    ///         exit `delay` (`STAKE_TYPEHASH`). Anyone may submit it; the stake is `owner`'s, in its lot of that delay,
+    ///         once exactly `amount` has arrived. One Permit2 nonce space per owner is shared by all five
+    ///         `...WithPermit` entry points (and by every other Permit2 spender the wallet signs for): a client picks
+    ///         nonces wallet-wide. Whoever holds the signature chooses when it runs, up to its deadline: clients sign
+    ///         short deadlines (audit K2-4, K2-5).
     function stakeWithPermit(
         address owner,
         address coin,
@@ -366,8 +370,13 @@ contract CoinStakes is ICoinStakes, ReentrancyGuardTransient {
         if (sig.length == 0) {
             IERC20(coin).safeTransferFrom(from, address(this), amount);
         } else {
+            // The stake stands only once exactly `amount` has arrived (audit K2-1), whatever the Permit2 named at
+            // deployment does.
             bytes32 witness = keccak256(abi.encode(STAKE_TYPEHASH, coin, amount, delay));
+            uint256 before = IERC20(coin).balanceOf(address(this));
             Permit2Pull.pull(PERMIT2, coin, amount, from, nonce, deadline, witness, STAKE_WITNESS, sig);
+            uint256 received = IERC20(coin).balanceOf(address(this)) - before;
+            if (received != amount) revert AmountNotReceived(amount, received);
         }
         emit Staked(coin, wallet, from, delay, amount);
     }

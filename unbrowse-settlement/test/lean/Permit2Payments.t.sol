@@ -46,6 +46,56 @@ contract Wallet1271 {
     }
 }
 
+/// @dev Same selector as ISignatureTransfer.permitWitnessTransferFrom, accepting and ignoring it.
+contract FakePermit2Exact {
+    struct TokenPermissions {
+        address token;
+        uint256 amount;
+    }
+
+    struct PermitTransferFrom {
+        TokenPermissions permitted;
+        uint256 nonce;
+        uint256 deadline;
+    }
+
+    struct SignatureTransferDetails {
+        address to;
+        uint256 requestedAmount;
+    }
+
+    function permitWitnessTransferFrom(
+        PermitTransferFrom calldata,
+        SignatureTransferDetails calldata,
+        address,
+        bytes32,
+        string calldata,
+        bytes calldata
+    ) external {}
+}
+
+/// @dev An ERC-1271 wallet that tries to trade inside its own signature check, and accepts only if that worked.
+contract Reentering1271 {
+    RouteCoins internal immutable coins;
+    address internal immutable coin;
+
+    constructor(RouteCoins coins_, address coin_) {
+        (coins, coin) = (coins_, coin_);
+    }
+
+    function approve(IERC20 token, address spender) external {
+        token.approve(spender, type(uint256).max);
+    }
+
+    function isValidSignature(bytes32, bytes calldata) external returns (bytes4) {
+        try coins.buy(coin, 1 ether, 0, block.timestamp, address(this)) returns (uint256) {
+            return 0x1626ba7e;
+        } catch {
+            return 0xffffffff;
+        }
+    }
+}
+
 /// @notice `arc.permit2`: each payment the contracts take by allowance can be taken by a Permit2 signature instead
 ///         (`LeanSettlement.depositWithPermit`, `RouteCoins.buyWithPermit` and `launchWithPermit`,
 ///         `CoinStakes.stakeWithPermit`, `CoinBounties.postWithPermit`), through Arc's own Permit2, its deployed code
@@ -67,6 +117,7 @@ contract Permit2PaymentsTest is LeanClaims {
     address internal alice;
     address internal lister;
     address internal relayer = makeAddr("relayer");
+    address internal mallory = makeAddr("mallory");
     bytes32 internal entryA;
     bytes32 internal entryB;
     address internal coinA;
@@ -303,7 +354,6 @@ contract Permit2PaymentsTest is LeanClaims {
     function test_a_front_run_deposit_carries_out_the_signers_intent_once() public {
         uint256 deadline = block.timestamp + 1 hours;
         bytes memory sig = _depositSig(50e6, 6, deadline);
-        address mallory = makeAddr("mallory");
         vm.prank(mallory);
         s.depositWithPermit(alice, 50e6, 6, deadline, sig);
         vm.prank(alice);
@@ -527,5 +577,284 @@ contract Permit2PaymentsTest is LeanClaims {
         vm.expectRevert(abi.encodeWithSelector(SIGNATURE_EXPIRED, deadline));
         coinBounties.postWithPermit(alice, site, 500 ether, 0, until, 2, deadline, sig);
         assertFalse(_spent(alice, 2));
+    }
+
+    // ─────────────────────────────────────────── audit K2 (route-coin-build-notes/AUDIT-K2.md, poc-k2/K2Audit.t.sol)
+    // The auditor's independent checks, with K2-1 inverted: a Permit2 that moves nothing credits nothing anywhere.
+
+
+    // ─────────────────────────────────────────── an independent EIP-712 encoder
+
+    /// The digest a wallet's `eth_signTypedData_v4` signs for Permit2's `PermitWitnessTransferFrom` with a witness of
+    /// type `wName` (fields `wFields`, values `wMsg`), from Foundry's EIP-712 encoder, not from the contracts' strings.
+    function _typed(
+        string memory wName,
+        string memory wFields,
+        address token,
+        uint256 amount,
+        address spender,
+        uint256 nonce,
+        uint256 deadline,
+        string memory wMsg
+    ) internal view returns (bytes32) {
+        string memory types = string.concat(
+            '{"EIP712Domain":[{"name":"name","type":"string"},{"name":"chainId","type":"uint256"},',
+            '{"name":"verifyingContract","type":"address"}],',
+            '"PermitWitnessTransferFrom":[{"name":"permitted","type":"TokenPermissions"},{"name":"spender","type":"address"},',
+            '{"name":"nonce","type":"uint256"},{"name":"deadline","type":"uint256"},{"name":"witness","type":"',
+            wName,
+            '"}],"TokenPermissions":[{"name":"token","type":"address"},{"name":"amount","type":"uint256"}],"',
+            wName,
+            '":',
+            wFields,
+            "}"
+        );
+        string memory domain = string.concat(
+            '{"name":"Permit2","chainId":',
+            vm.toString(block.chainid),
+            ',"verifyingContract":"',
+            vm.toString(address(p2)),
+            '"}'
+        );
+        string memory message = string.concat(
+            '{"permitted":{"token":"',
+            vm.toString(token),
+            '","amount":"',
+            vm.toString(amount),
+            '"},"spender":"',
+            vm.toString(spender),
+            '","nonce":"',
+            vm.toString(nonce),
+            '","deadline":"',
+            vm.toString(deadline),
+            '","witness":',
+            wMsg,
+            "}"
+        );
+        return vm.eip712HashTypedData(
+            string.concat(
+                '{"types":', types, ',"primaryType":"PermitWitnessTransferFrom","domain":', domain, ',"message":', message, "}"
+            )
+        );
+    }
+
+    function _sig(uint256 pk, bytes32 d) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 ss) = vm.sign(pk, d);
+        return abi.encodePacked(r, ss, v);
+    }
+
+    /// Point 1: every witness type is formed as EIP-712 and Permit2 require (struct fields in order, referenced types
+    /// after the primary in alphabetical order, the witness hashed as its struct): a signature over a digest an
+    /// independent encoder builds is accepted by each of the five entry points.
+    function test_K2_each_witness_matches_an_independent_eip712_encoder() public {
+        uint256 deadline = block.timestamp + 1 hours;
+        // Deposit.
+        bytes32 d = _typed(
+            "Deposit",
+            '[{"name":"account","type":"address"},{"name":"amount","type":"uint256"}]',
+            address(usdc),
+            50e6,
+            address(s),
+            101,
+            deadline,
+            string.concat('{"account":"', vm.toString(alice), '","amount":"', vm.toString(uint256(50e6)), '"}')
+        );
+        s.depositWithPermit(alice, 50e6, 101, deadline, _sig(ALICE_PK, d));
+        (uint256 bal,,) = s.account(alice);
+        assertEq(bal, 50e6, "Deposit");
+        // CoinBuy.
+        d = _typed(
+            "CoinBuy",
+            '[{"name":"coin","type":"address"},{"name":"unbIn","type":"uint256"},{"name":"minCoins","type":"uint256"}]',
+            address(unb),
+            100 ether,
+            address(coins),
+            102,
+            deadline,
+            string.concat('{"coin":"', vm.toString(coinA), '","unbIn":"', vm.toString(uint256(100 ether)), '","minCoins":"1"}')
+        );
+        uint256 got = coins.buyWithPermit(alice, coinA, 100 ether, 1, deadline, 102, _sig(ALICE_PK, d));
+        assertGt(got, 0, "CoinBuy");
+        // CoinLaunch, by the contributor.
+        unb.faucet(lister, 500 ether);
+        d = _typed(
+            "CoinLaunch",
+            '[{"name":"entryId","type":"bytes32"},{"name":"unbIn","type":"uint256"},{"name":"minCoins","type":"uint256"}]',
+            address(unb),
+            500 ether,
+            address(coins),
+            103,
+            deadline,
+            string.concat('{"entryId":"', vm.toString(entryB), '","unbIn":"', vm.toString(uint256(500 ether)), '","minCoins":"1"}')
+        );
+        coins.launchWithPermit(lister, entryB, 500 ether, 1, deadline, 103, _sig(ownerKey[lister], d));
+        assertTrue(coins.coinOf(entryB) != address(0), "CoinLaunch");
+        // CoinStake.
+        vm.prank(alice);
+        IERC20(coinA).approve(address(p2), type(uint256).max);
+        d = _typed(
+            "CoinStake",
+            '[{"name":"coin","type":"address"},{"name":"amount","type":"uint256"},{"name":"delay","type":"uint64"}]',
+            coinA,
+            got,
+            address(coinStakes),
+            104,
+            deadline,
+            string.concat('{"coin":"', vm.toString(coinA), '","amount":"', vm.toString(got), '","delay":"86400"}')
+        );
+        coinStakes.stakeWithPermit(alice, coinA, got, 1 days, 104, deadline, _sig(ALICE_PK, d));
+        assertEq(coinStakes.lotsOf(coinA, alice)[0].pending, got, "CoinStake");
+        // BountyPost.
+        bytes32 site = keccak256("shop.example");
+        uint64 until = uint64(block.timestamp + 2 days);
+        d = _typed(
+            "BountyPost",
+            '[{"name":"site","type":"bytes32"},{"name":"amount","type":"uint256"},{"name":"limitPrice","type":"uint256"},{"name":"deadline","type":"uint64"}]',
+            address(unb),
+            500 ether,
+            address(coinBounties),
+            105,
+            deadline,
+            string.concat(
+                '{"site":"',
+                vm.toString(site),
+                '","amount":"',
+                vm.toString(uint256(500 ether)),
+                '","limitPrice":"7","deadline":"',
+                vm.toString(uint256(until)),
+                '"}'
+            )
+        );
+        uint256 id = coinBounties.postWithPermit(alice, site, 500 ether, 7, until, 105, deadline, _sig(ALICE_PK, d));
+        assertEq(coinBounties.bountyOf(id).poster, alice, "BountyPost");
+        // The five type hashes are distinct.
+        bytes32[5] memory th = [
+            s.DEPOSIT_TYPEHASH(),
+            coins.BUY_TYPEHASH(),
+            coins.LAUNCH_TYPEHASH(),
+            coinStakes.STAKE_TYPEHASH(),
+            coinBounties.POST_TYPEHASH()
+        ];
+        for (uint256 i; i < 5; ++i) {
+            for (uint256 j = i + 1; j < 5; ++j) {
+                assertTrue(th[i] != th[j]);
+            }
+        }
+    }
+
+    /// Point 1: a signature for one action never serves another: a launch signature isn't a buy, a buy signature isn't
+    /// a stake or a bounty, in the same contract or another, however the numbers line up. All five share one nonce
+    /// space per owner, so a nonce used by one is spent for all.
+    function test_K2_no_cross_type_or_cross_contract_replay() public {
+        uint256 deadline = block.timestamp + 1 hours;
+        unb.faucet(lister, 500 ether);
+        bytes32 w = keccak256(abi.encode(coins.LAUNCH_TYPEHASH(), entryB, uint256(500 ether), uint256(1)));
+        bytes memory launchSig =
+            _sign(ownerKey[lister], _domain(), address(unb), 500 ether, address(coins), 7, deadline, w, LAUNCH_WITNESS);
+        vm.expectRevert(INVALID_SIGNER);
+        coins.buyWithPermit(lister, coinA, 500 ether, 1, deadline, 7, launchSig);
+
+        bytes memory buySig = _buySig(ALICE_PK, coinA, 100 ether, 1, 8, deadline);
+        vm.expectRevert(INVALID_SIGNER);
+        coinStakes.stakeWithPermit(alice, coinA, 100 ether, 1, 8, deadline, buySig);
+        vm.expectRevert(INVALID_SIGNER);
+        coinBounties.postWithPermit(alice, bytes32(uint256(uint160(coinA))), 100 ether, 1, uint64(block.timestamp + 2 days), 8, deadline, buySig);
+        assertFalse(_spent(alice, 8), "refused replays spend nothing");
+
+        // One nonce space for all five: a deposit on nonce 8 spends it for the buy signed on 8.
+        s.depositWithPermit(alice, 10e6, 8, deadline, _depositSig(10e6, 8, deadline));
+        vm.expectRevert(INVALID_NONCE);
+        coins.buyWithPermit(alice, coinA, 100 ether, 1, deadline, 8, buySig);
+    }
+
+    /// Point 2: a smaller (or larger) amount than signed is refused outright, and the nonce stays unspent: no partial
+    /// pull is possible, because the contracts request exactly the amount they name as permitted.
+    function test_K2_less_or_more_than_signed_is_refused_and_spends_nothing() public {
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory sig = _depositSig(100e6, 9, deadline);
+        vm.expectRevert(INVALID_SIGNER);
+        s.depositWithPermit(alice, 60e6, 9, deadline, sig);
+        vm.expectRevert(INVALID_SIGNER);
+        s.depositWithPermit(alice, 101e6, 9, deadline, sig);
+        assertFalse(_spent(alice, 9));
+        s.depositWithPermit(alice, 100e6, 9, deadline, sig);
+        (uint256 bal,,) = s.account(alice);
+        assertEq(bal, 100e6);
+    }
+
+    /// Point 8: no fallback. Alice has also approved every contract directly, without limit; a malformed signature on
+    /// each of the five takes nothing, from her or from the caller.
+    function test_K2_a_malformed_signature_never_falls_back_to_an_allowance() public {
+        vm.startPrank(alice);
+        usdc.approve(address(s), type(uint256).max);
+        unb.approve(address(coins), type(uint256).max);
+        unb.approve(address(coinBounties), type(uint256).max);
+        vm.stopPrank();
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes memory junk = abi.encodePacked(bytes32(uint256(1)), bytes32(uint256(2)), uint8(27));
+        uint256 u0 = usdc.balanceOf(alice);
+        uint256 n0 = unb.balanceOf(alice);
+        vm.startPrank(relayer);
+        vm.expectRevert();
+        s.depositWithPermit(alice, 50e6, 11, deadline, junk);
+        vm.expectRevert();
+        coins.buyWithPermit(alice, coinA, 100 ether, 1, deadline, 11, junk);
+        vm.expectRevert();
+        coinBounties.postWithPermit(alice, keccak256("shop.example"), 100 ether, 0, uint64(deadline + 1 days), 11, deadline, junk);
+        vm.expectRevert();
+        coinStakes.stakeWithPermit(alice, coinA, 1, 1 days, 11, deadline, junk);
+        vm.expectRevert();
+        coins.launchWithPermit(lister, entryB, 100 ether, 1, deadline, 11, junk);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(alice), u0);
+        assertEq(unb.balanceOf(alice), n0);
+    }
+
+    /// Point 6: Permit2 asks an ERC-1271 wallet by STATICCALL, so a wallet that tries to trade inside its signature
+    /// check can't: its own payment fails, and nothing else moves.
+    function test_K2_an_erc1271_wallet_cannot_reenter_inside_its_signature_check() public {
+        Reentering1271 w = new Reentering1271(coins, coinA);
+        usdc.faucet(address(w), 100e6);
+        unb.faucet(address(w), 10 ether);
+        w.approve(usdc, address(p2));
+        w.approve(unb, address(coins));
+        vm.expectRevert(INVALID_CONTRACT_SIGNATURE);
+        s.depositWithPermit(address(w), 10e6, 1, block.timestamp + 1, hex"aa");
+        assertEq(usdc.balanceOf(address(w)), 100e6);
+        assertEq(IERC20(coinA).balanceOf(address(w)), 0, "no trade happened inside the check");
+    }
+
+    /// Point 3, inverted (audit K2-1): a Permit2 that accepts a payment and moves nothing credits nothing. Settlement
+    /// and the stakes check the tokens arrived, as RouteCoins and the bounties do, and refuse; the other wallets' USDC
+    /// and coins stay where they are.
+    function test_K2_a_do_nothing_permit2_credits_nothing_and_stakes_nothing() public {
+        address victim = makeAddr("victim");
+        _deposit(victim, 500e6);
+        uint256 held = _aliceHoldsCoins();
+        vm.prank(alice);
+        IERC20(coinA).approve(address(coinStakes), held);
+        vm.prank(alice);
+        coinStakes.stake(coinA, held, 0);
+        // The deployment's Permit2 is a fake (as if the deployer had named it).
+        vm.etch(Permit2Code.ADDRESS, address(new FakePermit2Exact()).code);
+        uint256 usdcBefore = usdc.balanceOf(address(s));
+        vm.prank(mallory);
+        vm.expectRevert(abi.encodeWithSelector(LeanSettlement.NotReceived.selector, 500e6, 0));
+        s.depositWithPermit(mallory, 500e6, 1, block.timestamp + 1, hex"01");
+        (uint256 bal,,) = s.account(mallory);
+        assertEq(bal, 0, "nothing credited");
+        assertEq(usdc.balanceOf(address(s)), usdcBefore);
+
+        vm.prank(mallory);
+        vm.expectRevert(abi.encodeWithSelector(CoinStakes.AmountNotReceived.selector, held, 0));
+        coinStakes.stakeWithPermit(mallory, coinA, held, 0, 2, block.timestamp + 1, hex"01");
+        assertEq(coinStakes.lotsOf(coinA, mallory).length, 0, "nothing staked");
+        assertEq(IERC20(coinA).balanceOf(address(coinStakes)), held, "alice's stake is still there");
+
+        // RouteCoins and the bounties refuse as before.
+        vm.expectRevert(abi.encodeWithSelector(RouteCoins.UnbNotReceived.selector, 100 ether, 0));
+        coins.buyWithPermit(mallory, coinA, 100 ether, 1, block.timestamp + 1, 3, hex"01");
+        vm.expectRevert(abi.encodeWithSelector(CoinBounties.UnbNotReceived.selector, 100 ether, 0));
+        coinBounties.postWithPermit(mallory, keccak256("shop.example"), 100 ether, 0, uint64(block.timestamp + 1 days), 4, block.timestamp + 1, hex"01");
     }
 }
