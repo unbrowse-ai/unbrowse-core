@@ -1072,18 +1072,36 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
                 _ => None,
             })
             .collect();
-        // A piece the step writes the caller's value into whole (`held`) is that input's too: a page that writes one
-        // value in two places (`/tag/lamps/?q=lamps`) is the same page asked another value when both have moved, and
-        // an address for it is called, not walked again.
-        let whole = |k: usize, sits: &str| {
-            step.fields.iter().any(|f| f.loc == Loc::Path(k) && matches!(&f.class, Class::Constant { value, .. } | Class::Unconfirmed { value } if value.eq_ignore_ascii_case(sits)))
+        // A piece the step writes the caller's value into (`held`) is that input's too: a page that writes one value in
+        // two places (`/tag/lamps/?q=lamps`), or inside marks of its own (`/search/lamps-`), is the same page asked
+        // another value when the piece has moved, and an address for it is called, not walked again. What the site
+        // puts around the value stays as it was: a piece without those marks is another address.
+        let marks = |k: usize, sits: &str| -> Option<(String, String)> {
+            step.fields.iter().find(|f| f.loc == Loc::Path(k)).and_then(|f| match &f.class {
+                Class::Constant { value, .. } | Class::Unconfirmed { value } => {
+                    let (piece, sits) = (value.to_lowercase(), sits.to_lowercase());
+                    (!sits.is_empty() && piece.matches(sits.as_str()).count() == 1).then(|| piece.split_once(sits.as_str()).map(|(before, after)| (before.to_string(), after.to_string()))).flatten()
+                }
+                _ => None,
+            })
         };
+        let mut around: HashMap<usize, (String, String)> = HashMap::new();
         for h in &step.held {
             if let Loc::Path(k) = h.loc {
-                if whole(k, &h.sits) {
-                    taken.entry(k).or_insert(&h.input);
+                if let Some(m) = marks(k, &h.sits).filter(|_| !taken.contains_key(&k)) {
+                    taken.insert(k, &h.input);
+                    around.insert(k, m);
                 }
             }
+        }
+        // The value a piece holds between the site's marks, where the piece has them and something between.
+        let between = |k: usize, piece: &str| -> Option<String> {
+            let (before, after) = around.get(&k)?;
+            let low = piece.to_lowercase();
+            (low.len() > before.len() + after.len() && low.starts_with(before.as_str()) && low.ends_with(after.as_str())).then(|| piece[before.len()..piece.len() - after.len()].to_string())
+        };
+        if around.keys().any(|k| segments.get(*k).is_none_or(|piece| between(*k, piece).is_none())) {
+            continue;
         }
         // Where the step writes the value with dashes for its spaces, the piece is read back with spaces for its dashes.
         let dashed = |k: usize| step.held.iter().any(|h| h.loc == Loc::Path(k) && h.written == unbrowse_learn::Written::Dashed);
@@ -1100,7 +1118,14 @@ pub(super) fn path_inputs(route: &store::Route, url: &url::Url) -> HashMap<Strin
         }
         let read: HashMap<String, String> = taken
             .iter()
-            .map(|(k, name)| ((*name).clone(), if dashed(*k) { segments[*k].replace('-', " ") } else { as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]) }))
+            .map(|(k, name)| {
+                let value = match between(*k, &segments[*k]) {
+                    Some(inside) if dashed(*k) => inside.replace('-', " "),
+                    Some(inside) => inside,
+                    None => as_value(route, name, root.as_ref().and_then(|r| r.get(*k)), &segments[*k]),
+                };
+                ((*name).clone(), value)
+            })
             .collect();
         if !read.is_empty() {
             return read;

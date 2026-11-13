@@ -2119,5 +2119,24 @@ fn an_address_whose_piece_and_query_both_hold_the_new_word_is_the_routes_own_pag
     // Another page of the site is not this one: a piece the step fills from nobody still has to be the page's own.
     assert!(read("https://www.shop.example/brand/chairs/?q=chairs").is_empty());
     assert!(read("https://www.shop.example/tag/chairs/more/?q=chairs").is_empty());
+
+    // A site that writes the caller's word inside marks of its own (`/search/lamps-`): the piece moved between the
+    // marks is the page asked another value, and a piece without them is another address.
+    let marked: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+        "url": "https://www.cook.example/search/{path[1]}",
+        "fields": [
+            {"loc": {"in": "path", "key": 0}, "class": "constant", "value": "search"},
+            {"loc": {"in": "path", "key": 1}, "class": "constant", "value": "chicken-"}
+        ],
+        "held": [{"loc": {"in": "path", "key": 1}, "input": "search", "sits": "chicken", "written": "plain"}]
+    }], "provisional": false}))
+    .unwrap();
+    let route = crate::store::Route::from_graph("m".into(), "search recipes".into(), "https://www.cook.example/search/chicken-".into(), marked).unwrap();
+    let read = |address: &str| super::goal::path_inputs(&route, &url::Url::parse(address).unwrap());
+    assert_eq!(read("https://www.cook.example/search/pasta-").get("search").map(String::as_str), Some("pasta"));
+    assert_eq!(read("https://www.cook.example/search/gluten-free-pancakes-").get("search").map(String::as_str), Some("gluten-free-pancakes"));
+    assert!(read("https://www.cook.example/search/pasta").is_empty(), "without the site's mark it is another address");
+    assert!(read("https://www.cook.example/recipes/pasta-").is_empty());
 }
 
