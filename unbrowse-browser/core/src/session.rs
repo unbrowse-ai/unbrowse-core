@@ -446,6 +446,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A request's initiator keeps the frames that sent it and each async hop they were scheduled from, and the HAR
+    /// entry carries it; a log from before initiators reads as before, with none.
+    #[test]
+    fn a_requests_initiator_keeps_its_stack_and_its_hops() {
+        let frame = |id: &str, f: &str| serde_json::json!({"scriptId": id, "url": "https://shop.example/app.js", "functionName": f, "lineNumber": 3, "columnNumber": 9});
+        let raw = serde_json::json!({"type": "script", "stack": {
+            "callFrames": [frame("12", "askForData")],
+            "parent": {"description": "await", "callFrames": [frame("12", "load")], "parent": {"description": "setTimeout", "callFrames": [frame("9", "")]}},
+        }});
+        let kept = initiator(&raw);
+        assert_eq!(kept["type"], "script");
+        assert_eq!(kept["frames"][0], serde_json::json!({"scriptId": "12", "url": "https://shop.example/app.js", "function": "askForData", "line": 3, "column": 9}));
+        assert_eq!(kept["parents"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["parents"][0]["description"], "await");
+        assert_eq!(kept["parents"][1]["frames"][0]["scriptId"], "9");
+        let parser = initiator(&serde_json::json!({"type": "parser", "url": "https://shop.example/", "lineNumber": 4}));
+        assert_eq!(parser, serde_json::json!({"type": "parser", "url": "https://shop.example/", "line": 4}));
+
+        let dir = std::env::temp_dir().join(format!("core-initiator-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "GET", "url": "https://shop.example/api", "headers": {}, "initiator": kept}),
+            serde_json::json!({"type": "response", "requestId": "1", "url": "https://shop.example/api", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+            serde_json::json!({"type": "request", "requestId": "2", "method": "GET", "url": "https://shop.example/old", "headers": {}}),
+            serde_json::json!({"type": "response", "requestId": "2", "url": "https://shop.example/old", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+            serde_json::json!({"type": "script", "scriptId": "12", "url": "https://shop.example/app.js", "language": "js", "sha256": "00", "length": 0}),
+        ];
+        std::fs::write(capture_path(&dir, "i"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let har = walk_har(&dir, "i");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "a script line is no exchange");
+        assert_eq!(entries[0]["_initiator"]["frames"][0]["function"], "askForData");
+        assert!(entries[1]["_initiator"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The walk says what Chrome measured: a beacon is a `Ping` whatever it answers, and a frame's page is not the
     /// walk's page. The main frame is the frame of the walk's first document.
     #[test]
@@ -723,7 +759,7 @@ async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> St
     client
         .send_command(
             "Runtime.evaluate",
-            Some(serde_json::json!({"expression": PAGE_STATE, "returnByValue": true})),
+            Some(serde_json::json!({"expression": own(PAGE_STATE), "returnByValue": true})),
             Some(session),
         )
         .await
@@ -1276,6 +1312,10 @@ async fn walk_tab(
             Some(&session_id),
         )
         .await?;
+    // The page's code, read the way DevTools reads it (`learn.record`): each script it parses, the stack behind each
+    // request, and its storage. Read, never added to: no script is put on the page for this.
+    read_the_pages_code(client, session_id).await;
+    let _ = client.send_command("DOMStorage.enable", Some(serde_json::json!({})), Some(&session_id)).await;
 
     // The browser's own identity, before the page reads it: a launch mode is
     // not a product, and a page that can see the mode knows the session is
@@ -1372,6 +1412,12 @@ async fn walk_tab(
     if let Some(c) = cast.as_mut() {
         c.stop_pumping();
     }
+    // What the page keeps in its storage once it has settled: a value a call sends can come from there.
+    if let Some(log) = log.as_mut() {
+        for line in storage_lines(client, session_id, "settle").await {
+            log.write(line);
+        }
+    }
 
     let mut awaiting_body: std::collections::HashMap<String, (serde_json::Value, String)> = std::collections::HashMap::new();
     // A page's workers, and the frames Chrome runs apart from it, make calls of their own on sessions of their own.
@@ -1390,6 +1436,8 @@ async fn walk_tab(
     // its cookies, bound to them, and often handed to the page where no response shows them on their own. Each is
     // kept with the host its call went to, in the order sent, so only the walked host's are harvested.
     let mut header_tokens: Vec<(String, String, String)> = Vec::new();
+    // The hashes of the script bodies already written: a body is kept once per walk, however often it is parsed.
+    let mut kept_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
     // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
@@ -1415,7 +1463,7 @@ async fn walk_tab(
         }
         if opts.browse && nudges < 4 && now >= next_nudge {
             let _ = client
-                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": NUDGE, "returnByValue": true })), Some(&session_id))
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(NUDGE), "returnByValue": true })), Some(&session_id))
                 .await;
             nudges += 1;
             next_nudge = now + nudge_every;
@@ -1425,7 +1473,7 @@ async fn walk_tab(
         let browsing = opts.browse && nudges < 4;
         if trying && !browsing && now >= next_try {
             let said = client
-                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": try_control(&tried, undo.as_deref(), home.as_deref()), "returnByValue": true })), Some(&session_id))
+                .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(&try_control(&tried, undo.as_deref(), home.as_deref())), "returnByValue": true })), Some(&session_id))
                 .await
                 .ok()
                 .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()))
@@ -1453,6 +1501,7 @@ async fn walk_tab(
                         if let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()) {
                             let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
                             let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                            read_the_pages_code(client, child).await;
                             let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
                             contexts.insert(child.to_string(), kind);
                         }
@@ -1504,6 +1553,17 @@ async fn walk_tab(
                         // The session the event came on: the page's, or a worker's or frame's of its own. A body is
                         // asked of the session that made the request.
                         let from = v.get("sessionId").and_then(|s| s.as_str()).unwrap_or(session_id.as_str()).to_string();
+                        // A script the page (or one of its workers) parsed: listed once per parse, its body kept once
+                        // per hash. The walk's own reads of the page are not the page's code.
+                        if method == "Debugger.scriptParsed" {
+                            let params = v.get("params").cloned().unwrap_or_default();
+                            if params.get("url").and_then(|u| u.as_str()) != Some(WALK_SOURCE) {
+                                let context = contexts.get(&from).cloned();
+                                if let Some(line) = script_line(client, &from, &params, context, &mut kept_scripts).await {
+                                    log.write(line);
+                                }
+                            }
+                        }
                         if method == "Network.responseReceived" {
                             let resp = v.pointer("/params/response").cloned().unwrap_or_default();
                             awaiting_body.insert(request_id.clone(), (resp, from.clone()));
@@ -1545,6 +1605,9 @@ async fn walk_tab(
                                 // What made the request when it wasn't the page itself: a worker, or a frame Chrome
                                 // runs apart from the page.
                                 "context": contexts.get(&from).cloned(),
+                                // The code that sent it: Chrome's account of the initiator, with the stack (and the
+                                // stacks it was scheduled from) by script id, so the learner can find the function.
+                                "initiator": v.pointer("/params/initiator").map(initiator),
                             }));
                         }
                     }
@@ -1570,6 +1633,10 @@ async fn walk_tab(
         for (request_id, (resp, asked_on)) in awaiting_body.drain() {
             let body = response_body(&client, &asked_on, &request_id).await;
             log.write(response_line(&request_id, &resp, &body));
+        }
+        // What the storage holds when the walk ends: what the page wrote while it ran.
+        for line in storage_lines(client, session_id, "end").await {
+            log.write(line);
         }
     }
 
@@ -1836,6 +1903,196 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 /// site gave it is not one Chrome reads as text, and that says nothing of the bytes: an answer of one record a line,
 /// or data under a type of the site's own, is text all the same. So what a body is is read from its bytes
 /// ([`body_text`]), and only one that isn't text is left out.
+/// The name the walk's own reads of a page go by, so the script list leaves them out: what the walk evaluates to read
+/// the page's state is not the page's code. The name goes to DevTools, not to the page.
+const WALK_SOURCE: &str = "agent-browser:walk";
+
+/// One of the walk's own expressions, named so its parse is known as the walk's.
+fn own(expression: &str) -> String {
+    format!("{expression}\n//# sourceURL={WALK_SOURCE}")
+}
+
+/// How many async hops of a stack Chrome keeps for a request's initiator: a call a page signs after an `await` or a
+/// timer is sent from a stack whose signer is a hop or two back.
+const ASYNC_STACK_DEPTH: u64 = 32;
+
+/// Turns on what lets the walk read a session's code (`learn.record`): its parsed scripts, and stacks that reach back
+/// across async hops. Pauses are skipped, so a `debugger` statement in the page runs as it would with no one reading.
+/// Nothing is evaluated in the page and nothing is put on it.
+async fn read_the_pages_code(client: &crate::cdp::client::CdpClient, session_id: &str) {
+    let empty = Some(serde_json::json!({}));
+    let _ = client.send_command("Debugger.enable", empty.clone(), Some(session_id)).await;
+    let _ = client.send_command("Debugger.setSkipAllPauses", Some(serde_json::json!({ "skip": true })), Some(session_id)).await;
+    let _ = client
+        .send_command("Debugger.setAsyncCallStackDepth", Some(serde_json::json!({ "maxDepth": ASYNC_STACK_DEPTH })), Some(session_id))
+        .await;
+}
+
+/// A request's initiator as the capture keeps it: what kind of thing sent it (`parser`, `script`, `preflight`, ...),
+/// where (for a parser, the document and line), and, for a script, the stack: its own frames and those of each async
+/// hop it was scheduled from (`parents`), each frame by script id, url, function, line and column (zero-based).
+pub fn initiator(raw: &serde_json::Value) -> serde_json::Value {
+    fn frames(stack: &serde_json::Value) -> Vec<serde_json::Value> {
+        stack
+            .get("callFrames")
+            .and_then(|f| f.as_array())
+            .map(|fs| {
+                fs.iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "scriptId": f.get("scriptId").cloned().unwrap_or_default(),
+                            "url": f.get("url").cloned().unwrap_or_default(),
+                            "function": f.get("functionName").cloned().unwrap_or_default(),
+                            "line": f.get("lineNumber").cloned().unwrap_or_default(),
+                            "column": f.get("columnNumber").cloned().unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    let mut out = serde_json::json!({ "type": raw.get("type").cloned().unwrap_or_default() });
+    for (from, to) in [("url", "url"), ("lineNumber", "line"), ("columnNumber", "column"), ("requestId", "requestId")] {
+        if let Some(v) = raw.get(from) {
+            out[to] = v.clone();
+        }
+    }
+    if let Some(stack) = raw.get("stack") {
+        out["frames"] = serde_json::Value::Array(frames(stack));
+        let mut parents = Vec::new();
+        let mut next = stack.get("parent");
+        while let Some(hop) = next {
+            parents.push(serde_json::json!({
+                "description": hop.get("description").cloned().unwrap_or_default(),
+                "frames": frames(hop),
+            }));
+            next = hop.get("parent");
+        }
+        out["parents"] = serde_json::Value::Array(parents);
+    }
+    out
+}
+
+/// The hex sha256 of a body.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A parsed script as the capture lists it: its id in the session that parsed it, its url (empty for an inline or
+/// evaluated one), its language (`js` or `wasm`), the sha256 and length of its body, and the body itself the first
+/// time that hash is met in the walk: a script's text as `source`, a wasm module's bytes as `bytes` (base64). A body
+/// Chrome won't give is listed without its hash, so the list still says the script ran.
+async fn script_line(
+    client: &crate::cdp::client::CdpClient,
+    session_id: &str,
+    params: &serde_json::Value,
+    context: Option<String>,
+    kept: &mut std::collections::HashSet<String>,
+) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let script_id = params.get("scriptId").and_then(|s| s.as_str())?;
+    let wasm = params.get("scriptLanguage").and_then(|l| l.as_str()) == Some("WebAssembly");
+    let got = client
+        .send_command("Debugger.getScriptSource", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
+        .await
+        .ok();
+    let mut line = serde_json::json!({
+        "type": "script",
+        "t": now_secs(),
+        "scriptId": script_id,
+        "url": params.get("url").cloned().unwrap_or_default(),
+        "language": if wasm { "wasm" } else { "js" },
+        "module": params.get("isModule").cloned().unwrap_or(serde_json::Value::Bool(false)),
+        "context": context,
+    });
+    let body: Option<Vec<u8>> = if wasm {
+        let encoded = match got.as_ref().and_then(|g| g.get("bytecode")).and_then(|b| b.as_str()) {
+            Some(b) => Some(b.to_string()),
+            // An older Chrome hands a module's bytes over by their own command.
+            None => client
+                .send_command("Debugger.getWasmBytecode", Some(serde_json::json!({ "scriptId": script_id })), Some(session_id))
+                .await
+                .ok()
+                .and_then(|g| g.get("bytecode").and_then(|b| b.as_str()).map(String::from)),
+        };
+        encoded.and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+    } else {
+        got.as_ref().and_then(|g| g.get("scriptSource")).and_then(|s| s.as_str()).map(|s| s.as_bytes().to_vec())
+    };
+    if let Some(body) = body {
+        let sha = sha256_hex(&body);
+        line["sha256"] = serde_json::Value::String(sha.clone());
+        line["length"] = serde_json::json!(body.len());
+        if kept.insert(sha) {
+            if wasm {
+                line["bytes"] = serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&body));
+            } else {
+                line["source"] = serde_json::Value::String(String::from_utf8_lossy(&body).into_owned());
+            }
+        }
+    }
+    Some(line)
+}
+
+/// The page's storage, one line per origin its frames are on: what local and session storage hold, read over
+/// DevTools at `at` (`settle` or `end`). An origin whose storage can't be read is left out.
+async fn storage_lines(client: &crate::cdp::client::CdpClient, session_id: &str, at: &str) -> Vec<serde_json::Value> {
+    fn frames(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        if let Some(frame) = node.get("frame") {
+            let id = frame.get("id").and_then(|i| i.as_str()).unwrap_or_default();
+            let origin = frame.get("securityOrigin").and_then(|o| o.as_str()).unwrap_or_default();
+            if origin.starts_with("http") && !out.iter().any(|(_, o)| o == origin) {
+                out.push((id.to_string(), origin.to_string()));
+            }
+        }
+        for child in node.get("childFrames").and_then(|c| c.as_array()).into_iter().flatten() {
+            frames(child, out);
+        }
+    }
+    let Ok(tree) = client.send_command("Page.getFrameTree", Some(serde_json::json!({})), Some(session_id)).await else {
+        return Vec::new();
+    };
+    let mut origins = Vec::new();
+    if let Some(root) = tree.get("frameTree") {
+        frames(root, &mut origins);
+    }
+    let mut lines = Vec::new();
+    for (frame, origin) in origins {
+        let key = client
+            .send_command("Storage.getStorageKeyForFrame", Some(serde_json::json!({ "frameId": frame })), Some(session_id))
+            .await
+            .ok()
+            .and_then(|k| k.get("storageKey").and_then(|s| s.as_str()).map(String::from));
+        let mut line = serde_json::json!({ "type": "storage", "t": now_secs(), "at": at, "origin": origin });
+        let mut read_any = false;
+        for (local, field) in [(true, "local"), (false, "session")] {
+            let id = match &key {
+                Some(key) => serde_json::json!({ "storageKey": key, "isLocalStorage": local }),
+                None => serde_json::json!({ "securityOrigin": origin, "isLocalStorage": local }),
+            };
+            let Ok(items) = client
+                .send_command("DOMStorage.getDOMStorageItems", Some(serde_json::json!({ "storageId": id })), Some(session_id))
+                .await
+            else {
+                continue;
+            };
+            let mut map = serde_json::Map::new();
+            for pair in items.get("entries").and_then(|e| e.as_array()).into_iter().flatten() {
+                if let (Some(k), Some(v)) = (pair.get(0).and_then(|k| k.as_str()), pair.get(1).and_then(|v| v.as_str())) {
+                    map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+                }
+            }
+            line[field] = serde_json::Value::Object(map);
+            read_any = true;
+        }
+        if read_any {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
     client
         .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
@@ -1941,6 +2198,8 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                 entries.push(serde_json::json!({
                     "_resourceType": resource_type,
                     "_mainFrame": in_main_frame(&req, &main),
+                    // Which code sent it, as the walk recorded it (`initiator`); absent in logs from before.
+                    "_initiator": req.get("initiator").cloned().filter(|i| !i.is_null()),
                     "request": {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
