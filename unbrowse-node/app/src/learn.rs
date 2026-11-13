@@ -1789,6 +1789,7 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
             if let Some(f) = tried.steps[step].fields.iter_mut().find(|f| f.loc == *loc) {
                 f.class = Class::Unconfirmed { value: next };
             }
+            unbrowse_learn::paging::open_slot(&mut tried.steps[step], loc);
             let Some(second) = answers(&tried, &inputs) else { continue };
             let now = said_lines(&second, &[]);
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -1813,6 +1814,7 @@ fn read_on_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::Grap
     if let Some(f) = route.graph.steps[step].fields.iter_mut().find(|f| f.loc == *loc) {
         f.class = Class::Input { name: name.clone(), secret: false, default: Some(value.clone()), optional: true };
     }
+    unbrowse_learn::paging::open_slot(&mut route.graph.steps[step], loc);
     eprintln!("   [route] it reads on by {name}, {by} at a time: the site answered the next with records of its own");
     route.inputs.push(store::RouteInput { name: name.clone(), secret: false, default: Some(value.clone()), file: false, optional: true, options: Vec::new() });
     route.paging = Some(unbrowse_learn::paging::Paging::Count { input: name, step: *by });
