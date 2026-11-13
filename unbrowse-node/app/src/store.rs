@@ -694,6 +694,16 @@ pub fn save_route(route: &Route) -> Result<(), String> {
 
 /// Changes route `id` as it is on disk now, not as some earlier copy had it. A route deleted meanwhile stays
 /// deleted: `None`.
+/// Drops the node's own verdicts on the routes of `site`: something was just done on the site in its browser (a
+/// country chosen, a sign-in), and what a route answered before that says nothing of what it answers now. A route
+/// the node passed over for answering a "choose your country" page answers the search once a country is chosen.
+/// A verdict an agent gave stays: it read an answer and said what it saw. How many routes were given another try.
+pub fn forget_node_verdicts(site: &str) -> usize {
+    let own = |w: &WrongPage| w.by == "the node";
+    let ids: Vec<String> = load_routes().into_iter().filter(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.judged.wrong.iter().any(own)).map(|r| r.id).collect();
+    ids.iter().filter(|id| matches!(update_route(id, |r| r.judged.wrong.retain(|w| !own(w))), Ok(Some(_)))).count()
+}
+
 pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<Route>, String> {
     let _held = routes_held();
     let Some(mut route) = load_route(id) else { return Ok(None) };
