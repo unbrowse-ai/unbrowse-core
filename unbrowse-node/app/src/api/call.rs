@@ -464,6 +464,28 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
 /// made: it makes no line, and its body is set aside.
 pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, inputs: HashMap<String, String>, paying: Option<Use>, fields: Vec<String>) -> Result<Value, Fail> {
     let id = route.id.clone();
+    // A route whose site opted out for Unbrowse (R4.32) is out of this node's live set: it isn't called, and it didn't
+    // fail. Nothing is paid and no line written (the place a fetch took is given back as `paying` goes), nothing is
+    // demoted, counted or reported. A body fetched for this call rests, so a goal doesn't fetch it again at once.
+    if let Some(why) = crate::optout::refuses_async(&route).await {
+        if let (Some(_), Some(f)) = (&paying, &route.fetched) {
+            node.share.rest(&f.content_id, &why);
+        }
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: a.name.clone(),
+            site: route.site.clone(),
+            what: format!("Didn't call {}: the site opted out of Unbrowse", route.what),
+            kind: "call".into(),
+            result: "refused".into(),
+            ms: None,
+            unb: None,
+            tx: None,
+            note: Some(why.clone()),
+        });
+        node.events.emit("activity", ());
+        return Err((StatusCode::FORBIDDEN, why));
+    }
     let (inputs, mut ignored) = bind_inputs(&route, inputs);
     // A value that never reaches the answer is said the same way: the call would answer what the walk asked.
     ignored.extend(unreached(&route, &inputs));
@@ -682,6 +704,73 @@ async fn approve_route_payment(node: &Arc<Node>, a: &Agent, route: &store::Route
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A site that opts out for Unbrowse in its own /robots.txt is never called (R4.32): the call is refused before
+    /// anything reaches the site, no line is written, the place the fetch took is given back, and nothing counts it a
+    /// failure (no demotion, no `route_failed`/`fetch_failed`, no report). The robots file is a real one, served by the
+    /// test site; its other paths stay callable.
+    #[test]
+    fn a_site_that_opts_out_is_not_called_and_nothing_is_paid() {
+        use std::io::{BufRead, Write};
+        let home = store::scratch_home("opted-out-call");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = site.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = seen.clone();
+        std::thread::spawn(move || {
+            for stream in site.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                heard.locked().push(first.trim().to_string());
+                let body = if first.contains("/robots.txt") { "User-agent: *\nDisallow: /\n\nUser-agent: Unbrowse\nDisallow: /private\nAllow: /private/open" } else { r#"{"items":[1]}"# };
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        crate::optout::READ_IN_TESTS.locked().push(format!("http://127.0.0.1:{port}"));
+        let route = |id: &str, path: &str| -> store::Route {
+            let r: store::Route = serde_json::from_value(json!({
+                "id": id, "site": "127.0.0.1", "what": "list the lamps", "method": "GET", "path": path,
+                "root": format!("http://127.0.0.1:{port}/"), "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+                "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("http://127.0.0.1:{port}{path}"), "needs_browser": false, "fields": [] }] }
+            }))
+            .unwrap();
+            store::save_route(&r).unwrap();
+            r
+        };
+        let node = crate::testchain::node("opted-out");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        let entry = alloy::primitives::FixedBytes::repeat_byte(0x0e);
+        // Places under the cap are the process's: an epoch no other test reserves in.
+        const OWN_EPOCH: u64 = 913_713;
+        let held = chain::reserve(agent.index, OWN_EPOCH, 1.0, 0.0, 1.0, 100.0).unwrap();
+        let paying = Use { entry, contributor: Default::default(), server: None, server_peer: None, epoch: OWN_EPOCH, held: Some(held), body: Vec::new() };
+        let (status, why) = rt.block_on(run_route(&node, &agent, route("opted-out-paid", "/private/items"), HashMap::new(), Some(paying), Vec::new())).expect_err("refused");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(why.contains("127.0.0.1's robots rules ask Unbrowse not to call /private/items"), "{why}");
+        assert_eq!(seen.locked().as_slice(), ["GET /robots.txt HTTP/1.1"], "only the robots file was read");
+        assert!(chain::receipts(agent.index, OWN_EPOCH).unwrap().is_empty(), "no line");
+        chain::reserve(agent.index, OWN_EPOCH, 1.0, 0.0, 1.0, 100.0).expect("the whole cap is free again: the place was given back");
+        assert!(!node.share.demoted(entry), "not a failure of the entry");
+        assert!(crate::report::FAILED_USES.locked().iter().all(|(r, ..)| r != "opted-out-paid"), "not counted or reported");
+        // The rest of the site, the `*` group's disallow included, is called; the Allow inside the named group too.
+        for (id, path) in [("opted-out-open", "/private/open/items"), ("opted-out-other", "/items")] {
+            let r = rt.block_on(run_route(&node, &agent, route(id, path), HashMap::new(), None, Vec::new())).expect("called");
+            assert_eq!(r["ok"], true, "{id}: {r}");
+        }
+        assert_eq!(seen.locked().iter().filter(|l| l.contains("robots")).count(), 1, "the file was read once");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// Every agent's route use goes through `run_route`, and one that ran and failed is counted off the chain there
     /// (`decide.failures-reported-off-chain`), whatever the tool's own reply then says (a goal that goes on to the next

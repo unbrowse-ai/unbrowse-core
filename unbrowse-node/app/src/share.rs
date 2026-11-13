@@ -481,8 +481,10 @@ impl Bodies for Served {
 /// A listing made under an older reader, or by a build from before a guard existed, stands only while that holds: one
 /// that fails it is served, spread and announced no more from this moment, before its withdrawal lands
 /// (`autolist::withdraw_refused`). The one reader of whether the node's own listing stands.
+/// One whose site opted out for Unbrowse in its robots rules, as the node last read them (`optout::known_refusal`,
+/// R4.32), stands no more either: nothing is sent to the chain for it, and the owner is told (`autolist::opted_out`).
 pub fn listed_today(r: &store::Route) -> bool {
-    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok()
+    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok() && crate::optout::known_refusal(r).is_none()
 }
 
 /// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A
@@ -521,6 +523,10 @@ fn held(chain: &chain::Chain, content_id: &str) -> Vec<(FixedBytes<32>, String, 
     }
     if seeds_kept_body(&store::load_settings()) {
         for r in store::load_routes() {
+            // A kept route whose site opted out for Unbrowse (R4.32) is served no more from here.
+            if crate::optout::known_refusal(&r).is_some() {
+                continue;
+            }
             let Some(f) = r.fetched.filter(|f| f.content_id == content_id) else { continue };
             let Ok(entry) = f.entry_id.parse::<FixedBytes<32>>() else { continue };
             if !out.iter().any(|(e, _, _)| *e == entry) {
@@ -698,6 +704,10 @@ pub async fn provide_all(node: &Node) {
         }
     }
     for r in store::load_routes() {
+        // Nor is a kept body announced whose site opted out for Unbrowse (R4.32).
+        if crate::optout::known_refusal(&r).is_some() {
+            continue;
+        }
         if let Some(f) = r.fetched {
             if on_disk.contains(&f.content_id) && said.insert(f.content_id.clone()) {
                 provide(node, &f.content_id, false).await;

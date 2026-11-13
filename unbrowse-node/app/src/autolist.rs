@@ -252,6 +252,8 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     // A listing stands only while its route would be listed today: one that wouldn't is withdrawn first.
     withdraw_refused(node).await;
+    // One whose site opted out for Unbrowse since is served and announced no more, with nothing sent to the chain.
+    opted_out(node).await;
     let s = store::load_settings();
     let routes = listed_here(store::load_routes(), &crate::listing::load_book(&node.chain));
     let (ready, standing) = plan(&routes, &s, signed_in_since());
@@ -261,6 +263,31 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
         let st = state();
         ready.into_iter().filter(|id| st.failed.get(id).is_none_or(|(at, _)| now >= at + RETRY_AFTER)).collect()
     };
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    // A route whose site opted out for Unbrowse (R4.32) isn't listed, and spends nothing of the day's count.
+    let (ready, skipped) = {
+        let routes = routes.clone();
+        tokio::task::spawn_blocking(move || not_opted_out(ready, &routes, crate::optout::refuses)).await.unwrap_or_default()
+    };
+    for (id, why) in skipped {
+        if let Some(r) = routes.iter().find(|r| r.id == id).filter(|_| tell_once(&OPTED_OUT_TOLD, &id)) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: r.site.clone(),
+                what: format!("Didn't list {}: the site opted out of Unbrowse", r.what),
+                kind: "list".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(why),
+            });
+            node.events.emit("activity", ());
+        }
+    }
     if ready.is_empty() {
         return Vec::new();
     }
@@ -531,6 +558,70 @@ pub async fn withdraw_refused(node: &std::sync::Arc<Node>) -> Vec<String> {
     withdrawn
 }
 
+/// `ready` without the routes whose site opted out for Unbrowse (`refuses`, `optout::refuses`), and those, each with
+/// why.
+pub fn not_opted_out(ready: Vec<String>, routes: &[Route], refuses: impl Fn(&Route) -> Option<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut out = (Vec::new(), Vec::new());
+    for id in ready {
+        match routes.iter().find(|r| r.id == id).and_then(&refuses) {
+            Some(why) => out.1.push((id, why)),
+            None => out.0.push(id),
+        }
+    }
+    out
+}
+
+/// The routes the owner was told this run were skipped or stopped for their site's opt-out: told once each.
+static OPTED_OUT_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static STOPPED_TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn tell_once(told: &std::sync::Mutex<Vec<String>>, route_id: &str) -> bool {
+    let mut told = told.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if told.iter().any(|t| t == route_id) {
+        return false;
+    }
+    told.push(route_id.to_string());
+    true
+}
+
+/// Reads again the robots rules of the sites of the node's own live listings and of the bodies it keeps (at most once
+/// an epoch a host, `optout::OPTOUT_RECHECK`). A route whose site has since opted out for Unbrowse (R4.32) is served,
+/// spread and announced no more from this node (`share::listed_today` reads what was read here): no withdrawal, no
+/// delist, nothing sent to the chain, which a site's opt-out needs none of. Its listing still stands where the chain
+/// and other nodes keep it, for the owner to delist if they choose. The owner is told once, by route.
+pub async fn opted_out(node: &std::sync::Arc<Node>) -> Vec<String> {
+    let routes: Vec<Route> = store::load_routes().into_iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live) || r.fetched.is_some()).collect();
+    let mut stopped = Vec::new();
+    for r in routes {
+        let Some(why) = crate::optout::refuses_async(&r).await else { continue };
+        match &r.fetched {
+            None => crate::share::stop_serving_own(node, &r.id).await,
+            Some(f) => {
+                if let Some(net) = node.net.get() {
+                    let _ = net.stop_providing_body(&f.content_id).await;
+                }
+            }
+        }
+        if r.fetched.is_none() && tell_once(&STOPPED_TOLD, &r.id) {
+            store::log_activity(&store::Activity {
+                at: store::now(),
+                who: "Node".into(),
+                site: r.site.clone(),
+                what: format!("Stopped serving and announcing your listing of {}: the site opted out of Unbrowse", r.what),
+                kind: "list".into(),
+                result: "refused".into(),
+                ms: None,
+                unb: None,
+                tx: None,
+                note: Some(format!("{why}. Nothing was sent to the chain: the listing stands there until you delist it (Routes, Delist)")),
+            });
+            node.events.emit("activity", ());
+        }
+        stopped.push(r.id);
+    }
+    stopped
+}
+
 /// Whether the withdrawal of `route_id` is still to be told this run: the owner hears it once, not on every pass that
 /// tries the write again.
 fn tell_withdrawal_once(route_id: &str) -> bool {
@@ -653,6 +744,24 @@ mod tests {
         .unwrap();
         r.stats = RouteStats { calls: passed, passed, pass_days: days, last_pass_day: 1, ..Default::default() };
         r
+    }
+
+    /// A route whose site opted out for Unbrowse in its robots rules is left out of the pass, and says why; the rest
+    /// go on, in order. The real rules, read as the node reads them (`optout::refuses`), with the site's file injected.
+    #[test]
+    fn a_route_whose_site_opted_out_is_never_listed() {
+        let (ok, out) = (route("a", "keeps.optout-list.example", 9, 9), route("b", "leaves.optout-list.example", 9, 9));
+        crate::optout::ANSWERS.locked().insert("https://leaves.optout-list.example:443".into(), Some("User-agent: Unbrowse\nDisallow: /api".into()));
+        crate::optout::ANSWERS.locked().insert("https://keeps.optout-list.example:443".into(), Some("User-agent: *\nDisallow: /".into()));
+        let routes = vec![ok, out];
+        let (ready, skipped) = not_opted_out(vec!["b".into(), "a".into()], &routes, crate::optout::refuses);
+        assert_eq!(ready, ["a"], "a wildcard disallow lists on");
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].0 == "b" && skipped[0].1.contains("ask Unbrowse not to call /api/items"), "{skipped:?}");
+        // What was read stands for what is served: the listing of b is served no more.
+        let mut listed = routes[1].clone();
+        listed.listing = Some(crate::store::Listing { entry_id: String::new(), tx: String::new(), listed_at: 1, live: true });
+        assert!(!crate::share::listed_today(&listed) && crate::optout::known_refusal(&listed).is_some());
     }
 
     /// Settings in mode `m`, the owner shown what the node shares.

@@ -1786,7 +1786,7 @@ class OwnerCommands:
         return self.command("browsers")
 
     def call_route(self, id: str, inputs: Optional[Dict[str, str]] = None) -> OwnerCallResult:
-        """Runs a kept route as the owner, with no fee."""
+        """Runs a kept route as the owner, with no fee. A route whose site opted out of Unbrowse in its robots rules isn't called."""
         return self.command("call_route", _args({"id": id}, inputs=inputs))
 
     def card_limit(self, card: str, site: str, per_payment: float, per_day: float) -> Optional[CardLimit]:
@@ -1974,7 +1974,7 @@ class OwnerCommands:
         return self.command("link_wallet", {"owner": owner, "nonce": nonce, "signature": signature})
 
     def list_route(self, id: str) -> KeptRoute:
-        """Lists a route on the network at the node's fee, so other nodes' agents can fetch it."""
+        """Lists a route on the network at the node's fee, so other nodes' agents can fetch it. A route whose site opted out of Unbrowse in its robots rules (a User-agent: Unbrowse group disallowing its path) isn't listed."""
         return self.command("list_route", {"id": id})
 
     def listing_sign(self, id: str, signature: str) -> ListingSigned:

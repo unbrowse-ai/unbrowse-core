@@ -242,7 +242,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | 1. Accounts, wallets and identity | 21 | 7 | 6 | 2 | 2 | 1 | 0 | 39 |
 | 2. Routes, credentials and listings | 20 | 8 | 2 | 2 | 0 | 0 | 0 | 32 |
 | 3. Discovery, calling and settlement claims | 16 | 5 | 6 | 3 | 1 | 0 | 0 | 31 |
-| 4. Fee splits, website escrow and free-failure bounds | 16 | 0 | 2 | 3 | 2 | 0 | 6 | 29 |
+| 4. Fee splits, website escrow and free-failure bounds | 16 | 1 | 2 | 2 | 2 | 0 | 6 | 29 |
 | 5. Ranking, selection and diagnostic reports | 12 | 4 | 0 | 5 | 0 | 0 | 0 | 21 |
 | 6. Route coins, curves and pay-then-buy settlement | 17 | 0 | 5 | 0 | 0 | 0 | 0 | 22 |
 | 7. Peer-to-peer serving, liveness and the hash table | 18 | 4 | 4 | 1 | 2 | 0 | 0 | 29 |
@@ -250,6 +250,6 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | 9. Token supply, genesis allocation and burns | 4 | 0 | 0 | 2 | 6 | 2 | 0 | 14 |
 | 10. Constitutional commitments and voluntary upgrades | 7 | 1 | 0 | 1 | 3 | 1 | 0 | 13 |
 | 11. Staged launch, safety gates and handover | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 13 |
-| Total | 132 | 30 | 30 | 19 | 35 | 4 | 6 | 256 |
+| Total | 132 | 31 | 30 | 18 | 35 | 4 | 6 | 256 |
 
 Annex A has 101 parameters: 56 match a constant in code, 6 differ, 35 have nothing in code, and 4 were removed by `decide.failed-fetch-always-free`.

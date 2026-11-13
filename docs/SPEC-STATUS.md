@@ -14,7 +14,7 @@ the summary by chapter; the parts check every rule against the code path that do
 | [Part 1](spec-status/part-1.md) | Chapters 0 to 5: conventions, accounts and identity, routes and listings, calling and claims, fees and escrow, ranking |
 | [Part 2](spec-status/part-2.md) | Chapters 6 to 11: route coins, serving, bounties, supply, the constitution, launch. Then Annex A's parameters and the counts |
 
-Of the 256 rules, 132 are built, 30 partly, 30 differ, 19 are not built, 35 are not this repository's to build
+Of the 256 rules, 132 are built, 31 partly, 30 differ, 18 are not built, 35 are not this repository's to build
 (launch, governance, definitions), 4 could not be settled from the code and 6 were removed by the owner's decision that
 a failed fetch is always free (`decide.failed-fetch-always-free`, 12 November 2026). Of Annex A's 101 parameters, 56
 match a constant in the code, 6 differ, 35 have nothing in the code yet and 4 were removed by that decision. The spec
@@ -27,7 +27,8 @@ text in `papers/` carries that decision (§4.4). The gaps that matter most:
   5 USDC of paid use by others.
 - **A line counts against the contributor's fee as read at the claim**, not the listed price (R4.33), and lines paid by
   the contributor's own party count for nothing.
-- **A website's opt-out through `robots.txt` is not enforced** (R4.32, R2.12): the checker exists and nothing calls it.
+- **A website's opt-out through `robots.txt` covers calls, listing and serving, not yet a browser walk** (R4.32, R2.12,
+  `decide.optout-client-side`): a client rule, read by each node; the learner's walks don't check it yet.
 - **Bounties release by use once, after the deadline**, at a steady price, and what a limit doesn't fill stays the
   entry's; the spec releases a slice per line and returns the rest to the sponsor (`coin.bounty-by-use`).
 - **Coins a bounty buys for a lister are staked but not checked** (`coin.bounty-launch`), so they earn only after the
