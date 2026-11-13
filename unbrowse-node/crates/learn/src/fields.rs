@@ -74,14 +74,19 @@ fn join(prefix: &str, key: &str) -> String {
 }
 
 /// An object of records keyed by their ids (`{"a1": {...}, "b2": {...}}`): five or more members, nearly all objects
-/// alike enough to share a key. Its keys are values, not field names, so a path reads every record through `{}`.
+/// alike: each holds at least half the first one's keys. Its keys are values, not field names, so a path reads every
+/// record through `{}`. Members that share one key and no more (a form's parts, each with its own fields and the same
+/// `__typename`) are an object's parts, not records.
 fn keyed_records(map: &Map<String, Value>) -> bool {
     let records: Vec<&Map<String, Value>> = map.values().filter_map(Value::as_object).collect();
     if records.len() < 5 || records.len() * 5 < map.len() * 4 {
         return false;
     }
     let first: std::collections::BTreeSet<&String> = records[0].keys().collect();
-    let alike = records.iter().filter(|r| r.keys().any(|k| first.contains(k))).count();
+    if first.is_empty() {
+        return false;
+    }
+    let alike = records.iter().filter(|r| r.keys().filter(|k| first.contains(k)).count() * 2 >= first.len()).count();
     alike * 5 >= records.len() * 4
 }
 
@@ -993,6 +998,28 @@ mod tests {
         assert!(envelopes(&paths(&two)).is_empty());
         let nested = serde_json::json!({ "results": (0..6).map(|n| serde_json::json!({ "title": format!("Flat {n}"), "photos": [{ "url": "https://img.example/1", "alt": "a", "w": 1 }, { "url": "https://img.example/2", "alt": "b", "w": 2 }, { "url": "https://img.example/3", "alt": "c", "w": 3 }] })).collect::<Vec<_>>() });
         assert!(envelopes(&paths(&nested)).is_empty(), "six records each with three photos: the six are the records");
+    }
+
+    /// An object whose members are the parts of one thing (a search form's place, dates, guests), each with fields of its
+    /// own and one key in common, is not a set of records keyed by id: it is read as the object it is. Records keyed by
+    /// id hold the same fields, and are still read as records.
+    #[test]
+    fn the_parts_of_one_thing_are_not_records_keyed_by_id() {
+        let form = serde_json::json!({ "input": {
+            "place": { "__typename": "PlaceInput", "text": "Tokyo", "placeId": "p1" },
+            "dates": { "__typename": "DatesInput", "label": "Any week", "flexible": true },
+            "guests": { "__typename": "GuestsInput", "adults": 2, "children": 0 },
+            "ages": { "__typename": "AgesInput", "limit": 17, "note": "Ages 2 to 17" },
+            "pets": { "__typename": "PetsInput", "allowed": false, "fee": "none" }
+        } });
+        let all = paths(&form);
+        assert!(all.iter().all(|f| !f.path.contains("{}")), "{:?}", all.iter().map(|f| &f.path).collect::<Vec<_>>());
+        assert!(all.iter().any(|f| f.path == "input.guests.adults"));
+        let by_id = serde_json::json!({ "items": {
+            "a1": { "name": "Kettle", "price": 12, "stock": 3 }, "b2": { "name": "Teapot", "price": 30, "stock": 1 }, "c3": { "name": "Mug", "price": 5, "stock": 9 },
+            "d4": { "name": "Jug", "price": 9, "stock": 2 }, "e5": { "name": "Cup", "price": 4 }
+        } });
+        assert!(paths(&by_id).iter().any(|f| f.path == "items{}.name"), "{:?}", paths(&by_id).iter().map(|f| &f.path).collect::<Vec<_>>());
     }
 
     /// Defaults chosen before the rule told a search's results from its counts (`meta.*`) are chosen again: they miss
