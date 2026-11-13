@@ -80,7 +80,7 @@ fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
         .flatten()
         .map(|p| {
             let said = percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned();
-            if !is_asked(&said) && of_the_session(&said) { "{session}".to_string() } else { p.to_string() }
+            if !is_asked(&said) && (of_the_session(&said) || reads_as_a_key(p)) { "{session}".to_string() } else { p.to_string() }
         })
         .collect();
     u.set_path(&path.join("/"));
@@ -111,6 +111,25 @@ pub(super) fn of_the_session(text: &str, held: &[String]) -> bool {
     true
 }
 
+/// Whether a piece of an address is written as a key and not as a word: a long run of hex, or a long unbroken run
+/// mixing letters and digits. The walk's log does not always say what a page kept in its storage or computed, so a
+/// piece written this way is named to a proposer whoever holds it; a proposer reads a site by its words.
+pub(super) fn reads_as_a_key(piece: &str) -> bool {
+    let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().into_owned();
+    let hex = said.chars().filter(char::is_ascii_hexdigit).count();
+    if hex >= KEY_HEX_LEAST && said.chars().all(|c| c.is_ascii_hexdigit() || c == '-') && said.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    said.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
+        let (digits, letters) = (run.chars().filter(char::is_ascii_digit).count(), run.chars().filter(char::is_ascii_alphabetic).count());
+        run.len() >= KEY_RUN_LEAST && digits >= 2 && letters >= 2
+    })
+}
+
+/// The shortest run of hex, and the shortest unbroken run of letters and digits together, read as a key.
+const KEY_HEX_LEAST: usize = 16;
+const KEY_RUN_LEAST: usize = 12;
+
 /// How many times a piece of an address is decoded before it is taken as written to hide something.
 const DECODED_MOST: usize = 4;
 
@@ -121,7 +140,7 @@ pub(super) fn path_shown(path: &str, hidden: impl Fn(&str) -> bool) -> String {
 
 /// A call's place as a proposer reads it.
 fn place_shown(e: &Exchange, held: &[String]) -> String {
-    format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path_shown(e.url.path(), |p| of_the_session(p, held)))
+    format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path_shown(e.url.path(), |p| of_the_session(p, held) || reads_as_a_key(p)))
 }
 
 fn place_of(e: &Exchange) -> String {
@@ -451,6 +470,12 @@ mod tests {
         assert_eq!(call("/api/u/v2.Zx81kQ0pLm.sig/items"), "GET shop.example/api/u/{session}/items");
         assert_eq!(call("/api/u/Zx81kQ%2530pLm/items"), "GET shop.example/api/u/{session}/items");
         assert_eq!(call("/api/search"), "GET shop.example/api/search");
+        // What the page kept in its storage, or computed, the walk's log may not say: a piece written as a key is
+        // named all the same, and a piece written as words is shown.
+        assert_eq!(call("/api/u/k7Qm2xP9aL4tZ8/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/3f2a9c21-77e4-4b1a-9d0e-5a6b7c8d9e0f"), "GET shop.example/api/u/{session}");
+        assert_eq!(call("/p/brass-lamp-shade-2024/reviews"), "GET shop.example/p/brass-lamp-shade-2024/reviews");
+        assert_eq!(call("/v2/search/iphone%2015"), "GET shop.example/v2/search/iphone%2015");
         let shown = address_shown("https://shop.example/s?q=brass&reset=Zx81kQ0pLm#frag", &["brass".to_string()], &[]);
         assert!(shown.contains("q=brass") && shown.contains("reset=") && !shown.contains("Zx81kQ0pLm") && !shown.contains("frag"), "{shown}");
         // And the drafted call's parts that differ between the walks: a token each walk was given is named.

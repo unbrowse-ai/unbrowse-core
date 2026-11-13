@@ -438,7 +438,7 @@ pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String
 pub(super) fn with_proposed_links(route: Route, walked: &Trace, url: &str, goal: &str) -> Route {
     let Some(command) = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty()) else { return route };
     let asked = asked_values(url, &path_inputs(url, goal, walked).0);
-    let Some(word) = route.heard.said_back.clone().or_else(|| trial::proposed_word(url, goal, &asked, &[])) else { return route };
+    let Some(word) = route.heard.said_back.clone().or_else(|| trial::proposed_word(url, goal, &asked, &[], &unbrowse_learn::provenance::session_values(walked))) else { return route };
     let mut propose = |ask: &serde_json::Value| unbrowse_learn::generated::run_agent(&command, &ask.to_string());
     // The site, asked as a call asks it: plain where the chain is plain, through the node's browser where a step is
     // still the page's. Under a name of its own, so nothing a trial does is kept against the route.
