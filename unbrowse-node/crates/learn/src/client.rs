@@ -97,6 +97,12 @@ pub struct RouteClient {
     /// Signs the site in again in its browser, handing back the session that earned: tried before a re-walk when an
     /// answer says the session is gone, since a walk signed out can only learn the signed-out page.
     sign_in: Option<SignIn>,
+    /// The body the route was learned as by example, run in the graph's place (`with_body`): each step's request is
+    /// the body's, and the graph keeps what the node keeps beside a body. Let go when a heal rebuilds the graph from
+    /// another walk.
+    body: Option<unbrowse_route::Route>,
+    /// The last run was the body's.
+    ran_body: bool,
 }
 
 impl RouteClient {
@@ -104,7 +110,26 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
+    }
+
+    /// Runs `body` in the graph's place: each step's request is the one the body's own step builds
+    /// (`replay::replay_body_ledgered`), and the run reads everything else off the body's skeleton with the graph's
+    /// page context on it (`body::skeleton_beside`). The session store, a heal, the door, a sign-in and the browser
+    /// read the graph as they do without a body. A body this build will not run (one it refuses, or one whose answer
+    /// is not its last step, which a run reads as its target) is left out, and the graph runs, saying why.
+    pub fn with_body(mut self, body: unbrowse_route::Route) -> Self {
+        let unrun = body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)));
+        match unrun {
+            Some(why) => eprintln!("   [call] the route's body is not run, so its graph is: {why}"),
+            None => self.body = Some(body),
+        }
+        self
+    }
+
+    /// Whether the last run of this client was the body's (`with_body`), and not the graph's.
+    pub fn ran_body(&self) -> bool {
+        self.ran_body
     }
 
     /// Holds the route to the write rules when someone saw a call of it change the site (an agent's judgement, R1.25),
@@ -608,13 +633,20 @@ impl RouteClient {
     /// Calls the route, and says what the call did to the site whether or not it answered: a write that may have
     /// reached the site is never sent twice, and the ledger is how the caller learns it must check before retrying.
     pub fn call_with_ledger(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
-        self.writes = self.judged_write || route_writes(&self.graph);
-        // Every step the route says enough about is checked against the call's rule before any is sent: a step the
-        // rule refuses fails the call with nothing sent, not after the steps before it ran.
-        for (n, s) in self.graph.steps.iter().enumerate() {
-            if let Err(e) = self.egress.template(&s.url) {
-                return (Err(ReplayError::Refused(format!("step {} of the route: {e}", n + 1))), Ledger::of_route(&self.graph, self.judged_write));
-            }
+        // What a run reads besides each step's request: the graph, or the body's skeleton beside it.
+        let (writes, refused, alone) = {
+            let runs = self.runs();
+            let writes = self.judged_write || route_writes(&self.graph) || route_writes(&runs);
+            // Every step the route says enough about is checked against the call's rule before any is sent: a step the
+            // rule refuses fails the call with nothing sent, not after the steps before it ran. A body's steps are what
+            // is sent when it runs, and are checked too.
+            let sent = self.graph.steps.iter().enumerate().chain(self.body.is_some().then_some(runs.steps.iter().enumerate()).into_iter().flatten());
+            let refused = sent.into_iter().find_map(|(n, s)| self.egress.template(&s.url).err().map(|e| (ReplayError::Refused(format!("step {} of the route: {e}", n + 1)), Ledger::of_route(&runs, self.judged_write))));
+            (writes, refused, target_may_run_alone(&runs, self.judged_write))
+        };
+        self.writes = writes;
+        if let Some((refused, ledger)) = refused {
+            return (Err(refused), ledger);
         }
         // Target-first: the chain's job is to mint the session, and a warm jar
         // may already carry it. The target exchange runs alone; its fields that
@@ -622,11 +654,22 @@ impl RouteClient {
         // chain runs instead — so the fast path only wins when it can, and a
         // route's side effects (a login POST that refreshes the session) are
         // only skipped when the minted values already answer.
-        if target_may_run_alone(&self.graph, self.judged_write) {
-            let mut target_only = self.graph.clone();
-            let target = target_only.steps.pop().expect("steps.len() > 1");
-            target_only.steps = vec![target];
-            let (answer, ledger) = self.run_with(&target_only, inputs);
+        if alone {
+            let (answer, ledger) = match self.body.clone() {
+                // A body's target alone is its last step: the steps before it, which its reads name, have not answered.
+                Some(mut body) => {
+                    let target = body.steps.pop().expect("steps.len() > 1");
+                    body.steps = vec![target];
+                    let graph = self.graph.clone();
+                    self.run_with(&graph, Some(&body), inputs)
+                }
+                None => {
+                    let mut target_only = self.graph.clone();
+                    let target = target_only.steps.pop().expect("steps.len() > 1");
+                    target_only.steps = vec![target];
+                    self.run_with(&target_only, None, inputs)
+                }
+            };
             if let Ok(v) = answer {
                 return (Ok(v), ledger);
             }
@@ -776,6 +819,10 @@ impl RouteClient {
         }
         eprintln!("   [heal] route drifted; chain recomputed from a fresh root sighting ({} steps)", g.steps.len());
         self.graph = g;
+        // The body was learned from the walks the old graph was, not this one: the rebuilt graph runs alone.
+        if self.body.take().is_some() {
+            eprintln!("   [heal] the route's learned body is let go: the rebuilt chain is from another walk");
+        }
         let (retried, retried_ledger) = self.run(inputs);
         match retried {
             Ok(v) => {
@@ -791,12 +838,31 @@ impl RouteClient {
 
     fn run(&mut self, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
         let graph = self.graph.clone();
-        self.run_with(&graph, inputs)
+        let body = self.body.clone();
+        self.run_with(&graph, body.as_ref(), inputs)
     }
 
-    /// One replay of the given graph: the fast path's single-step graph and
-    /// the full chain share this.
-    fn run_with(&mut self, graph: &Graph, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+    /// What a run reads besides each step's request: the graph, or with a body, the body's skeleton with the graph's
+    /// page context on it.
+    fn runs(&self) -> std::borrow::Cow<'_, Graph> {
+        match &self.body {
+            Some(body) => std::borrow::Cow::Owned(crate::body::skeleton_beside(body, &self.graph)),
+            None => std::borrow::Cow::Borrowed(&self.graph),
+        }
+    }
+
+    /// One replay of the given graph, or of `body` beside it (each step's request the body's, everything else read off
+    /// its skeleton with the graph's page context): the fast path's single step and the full chain share this.
+    fn run_with(&mut self, graph: &Graph, body: Option<&unbrowse_route::Route>, inputs: &HashMap<String, String>) -> (Result<Value, ReplayError>, Ledger) {
+        let beside;
+        let graph = match body {
+            Some(body) => {
+                beside = crate::body::skeleton_beside(body, graph);
+                &beside
+            }
+            None => graph,
+        };
+        self.ran_body = body.is_some();
         let session_steps = session_steps(graph, self.judged_write);
         let mut ledger = Ledger::of_route(graph, self.judged_write);
         let proxy = self.local_proxy();
@@ -855,7 +921,10 @@ impl RouteClient {
                 (s.method.to_uppercase(), url::Url::parse(&clean).map(|u| u.path().to_string()).unwrap_or_default())
             }).collect(),
         };
-        let run = replay_ledgered(graph, inputs, &mut runner, &mut ledger);
+        let run = match body {
+            Some(body) => crate::replay::replay_body_ledgered(body, graph, inputs, &mut runner, &mut ledger),
+            None => replay_ledgered(graph, inputs, &mut runner, &mut ledger),
+        };
         // A walled step kept the browser open for the steps after it. Its session is this client's alone: the next
         // call opens its own, so this one is closed with the run.
         if !runner.walled.is_empty() {
@@ -3602,7 +3671,7 @@ mod tests {
         // The jar serves the minted token, so the request goes out — a
         // network error (shop.example does not resolve), not a missing-source
         // one: the fast path realized every field without the chain.
-        match client.run_with(&target_only, &HashMap::new()).0 {
+        match client.run_with(&target_only, None, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("jar should have served the minted token"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }
@@ -3616,12 +3685,12 @@ mod tests {
         let target = target_only_chain.steps.pop().unwrap();
         target_only_chain.steps = vec![target];
         assert!(
-            chain_client.run_with(&target_only_chain, &HashMap::new()).0.is_err(),
+            chain_client.run_with(&target_only_chain, None, &HashMap::new()).0.is_err(),
             "target-only must fail when the token derives from an earlier step"
         );
         // The full chain also gets past field realization (network error,
         // not a source error).
-        match chain_client.run_with(&cg, &HashMap::new()).0 {
+        match chain_client.run_with(&cg, None, &HashMap::new()).0 {
             Err(ReplayError::SourceMissing { .. }) => panic!("full chain must realize every field"),
             other => assert!(other.is_err(), "shop.example must not resolve: {other:?}"),
         }

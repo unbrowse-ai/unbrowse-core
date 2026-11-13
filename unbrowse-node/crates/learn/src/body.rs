@@ -809,8 +809,10 @@ pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
 /// cookie, whether the page's own code makes it, whether it is a page the browser went to or the answer read as a
 /// page, its body's template, and whether it writes, as the body says. Per hole, fields at its place saying what the
 /// loop reads off a field: each earlier step a way reads, and where; each caller's value it takes, by name, whether
-/// secret, and what the walk sent; a file's fact; a fresh id; the text the step sends as its own, which the ledger's
-/// rule reads. Anything else is a constant with no value in it.
+/// secret, and what the walk sent; a file's fact; a fresh id; a value the jar holds, by name (the client's runner
+/// tells the jar's tokens from its cookies by it); the text the step sends as its own, which the ledger's rule reads.
+/// Anything else is a constant with no value in it. What the node keeps beside a body is set on it by
+/// [`skeleton_beside`].
 pub fn skeleton(body: &route::Route) -> Graph {
     // Each step's exchange: the one its id names, or the next free one.
     let mut next = body.steps.iter().filter_map(|s| exchange_of(&s.id)).max().map_or(0, |m| m + 1);
@@ -849,6 +851,8 @@ pub fn skeleton(body: &route::Route) -> Graph {
                             route::FileFact::Name => crate::upload::FileFact::Name,
                         },
                     }),
+                    // A value the jar holds: the runner tells the jar's tokens from its cookies by these.
+                    Expr::Cookie { name, .. } => Some(Class::Minted { name: name.clone() }),
                     Expr::Fresh { id, clock } => Some(Class::Fresh {
                         value: id.clone(),
                         id: id.clone(),
@@ -945,6 +949,21 @@ pub fn skeleton(body: &route::Route) -> Graph {
     graph.page_origin = body.steps.iter().find_map(|s| s.script.as_ref().and_then(|c| c.origin.clone()));
     graph.visited = body.steps.iter().filter(|s| s.script.is_none() && s.shape.is_some() && !(s.id == body.answer.step && body.answer.page)).map(|s| number[s.id.as_str()]).collect();
     graph
+}
+
+/// A body's [`skeleton`], with what the node keeps beside a body set on it from the route's stored `graph`: the page
+/// the route carries (`page_html`), the door it met, the page a signing bridge boots, the scripts it runs and the
+/// answers that page read, and the page its calls go out from. A body never carries any of these (markup can hold a
+/// session, and a body may be shared): the node's route record keeps them, as it keeps them on a graph.
+pub fn skeleton_beside(body: &route::Route, graph: &Graph) -> Graph {
+    let mut skeleton = skeleton(body);
+    skeleton.page_html = graph.page_html.clone();
+    skeleton.door = graph.door.clone();
+    skeleton.page = graph.page.clone();
+    skeleton.scripts = graph.scripts.clone();
+    skeleton.api = graph.api.clone();
+    skeleton.page_origin = graph.page_origin.clone().or(skeleton.page_origin);
+    skeleton
 }
 
 /// The clock and the chance one step of a call is made with: read once, and handed to every maker of that step's

@@ -323,7 +323,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeptRoute"),
         sdk_ts: "shareRoute",
         sdk_py: "share_route",
-        run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?) }),
+        run: |node, a| Box::pin(async move { out(autolist::share_route(node, arg(a, "id")?, arg(a, "on")?).await?.shown()) }),
     },
     OwnerCommand {
         name: "delist_all",
@@ -414,7 +414,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || list(r("KeptRoute")),
         sdk_ts: "routes",
         sdk_py: "routes",
-        run: |_, _| Box::pin(async move { out(routes()) }),
+        run: |_, _| Box::pin(async move { out(routes().into_iter().map(store::Route::shown).collect::<Vec<_>>()) }),
     },
     OwnerCommand {
         name: "delete_route",
@@ -1040,7 +1040,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeptRoute"),
         sdk_ts: "listRoute",
         sdk_py: "list_route",
-        run: |node, a| Box::pin(async move { out(list_route(node, arg(a, "id")?).await?) }),
+        run: |node, a| Box::pin(async move { out(list_route(node, arg(a, "id")?).await?.shown()) }),
     },
     OwnerCommand {
         name: "set_pricing",
@@ -1058,7 +1058,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         returns: || r("KeptRoute"),
         sdk_ts: "delistRoute",
         sdk_py: "delist_route",
-        run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?) }),
+        run: |node, a| Box::pin(async move { out(delist_route(node, arg(a, "id")?).await?.shown()) }),
     },
     OwnerCommand {
         name: "hold_route",
@@ -1594,7 +1594,8 @@ mod tests {
                     "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamps" }] }] }
             }))
             .unwrap();
-            store::save_route(&route).unwrap();
+            // Each keeps a body beside its graph: what the owner is shown of a route carries none of it.
+            store::save_route(&store::with_a_body_saying(route, "only-the-body-says-this")).unwrap();
         }
         store::log_activity(&store::Activity {
             at: 1,
@@ -1678,6 +1679,8 @@ mod tests {
                 Err(OwnerError::Unknown) => panic!("{name} is unknown"),
             };
             check(&(c.returns)(), &answer, &t).unwrap_or_else(|e| panic!("{name} answered {answer}: {e}"));
+            // A route the owner is shown carries none of the body it keeps beside its graph.
+            assert!(!answer.to_string().contains("only-the-body-says-this"), "{name} carries a route's body: {answer}");
         }
         // Signing in with the owner's own wallet: the message, then what the wallet signed of it.
         {
@@ -1699,6 +1702,7 @@ mod tests {
         // What was read is what was set up: the answers weren't empty by accident.
         let routes = rt.block_on(owner(&node, "routes", json!({}))).ok().unwrap();
         assert_eq!(routes.as_array().map(Vec::len), Some(1), "{routes}");
+        assert!(store::load_routes().iter().all(|r| r.body.is_some()), "the routes keep their bodies on the node");
         assert_eq!(routes[0]["share"], json!(true));
         let agents = rt.block_on(owner(&node, "agents_list", json!({}))).ok().unwrap();
         assert_eq!(agents.as_array().map(Vec::len), Some(2), "{agents}");

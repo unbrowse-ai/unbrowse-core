@@ -52,6 +52,8 @@ pub mod walk;
 
 pub use graph::{build, reaches_the_answer, Body, Class, Field, Graph, GraphError, Held, PartTemplate, Step, Written};
 pub use client::RouteClient;
+/// The body a route is learned as by example (`unbrowse-route`), for the node to keep and call.
+pub use unbrowse_route as route;
 pub use identity::{at_or_under, on_site, same_site, site_of};
 pub use ledger::{CommitMark, Effect, Ledger, MarkState, Retry};
 pub use mint::{BrowserMint, Mint, MintError, MintedSession};

@@ -941,6 +941,19 @@ mod tests {
         String::from_utf8(canonical(r)).unwrap()
     }
 
+    /// The body a route was learned as by example holds the walk's own values: the recipe a route is shared as, and so
+    /// what a listing names and a peer fetches, is the same bytes with it as without it.
+    #[test]
+    fn a_shared_route_carries_no_body() {
+        let r = route_of(serde_json::json!([step("https://shop.example/api/search?q={q}", serde_json::json!([
+            field(serde_json::json!({ "in": "query", "key": "q" }), serde_json::json!({ "class": "input", "name": "q", "secret": false, "default": "red shoes" })),
+        ]))]));
+        let bodied = store::with_a_body_saying(r.clone(), "only-the-body-says-this");
+        let (with, without) = (text(&of_route(&bodied).unwrap()), text(&of_route(&r).unwrap()));
+        assert!(!with.contains("only-the-body-says-this") && !with.contains("x-body-only"), "{with}");
+        assert_eq!(with, without);
+    }
+
     /// Each kind of personal value is taken out, and what stands in its place names its source: a typed value and a
     /// vault login become parameters, a cookie and a session's header become the caller's session, a value seen once
     /// becomes a parameter; the start page loses its query. Nothing of any value is left in the body.
