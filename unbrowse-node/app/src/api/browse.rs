@@ -218,6 +218,14 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 if let Some((r, sent)) = learn::learn_auto(&on, &session, None, &who, &eye) {
                     crate::browse::credit_learned(&on, &session, &r.id, sent);
                 }
+                // The browser is the truth for the session: what a step did to it (signed in, signed out, chose a
+                // country) is what the site's routes run with from now on. A route that still read a members' page
+                // after its browser had signed out was running on a copy the browser no longer held.
+                let site = unbrowse_learn::identity::site_of(&on);
+                let hosts: std::collections::BTreeSet<String> = store::load_routes().into_iter().map(|r| r.site).filter(|h| unbrowse_learn::identity::site_of(h) == site).collect();
+                for host in hosts {
+                    learn::refresh_jar(&host, &on);
+                }
             }
             n.events.emit("activity", ());
         });
