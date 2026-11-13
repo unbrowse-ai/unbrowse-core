@@ -317,7 +317,7 @@ mod tests {
     use serde_json::json;
 
     fn call(url: &str, answer: Value) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),

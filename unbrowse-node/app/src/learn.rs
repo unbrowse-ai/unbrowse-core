@@ -1655,7 +1655,7 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
     if !data || !(200..300).contains(&got.status) {
         return Plain::Page(None);
     }
-    let ex = Exchange {
+    let ex = Exchange { initiator: None,
         method: "GET".into(),
         // The route asks for the page as it was named; redirects are followed on every call, as here.
         url: parsed,
@@ -3284,7 +3284,7 @@ mod tests {
     }
 
     fn main_page(status: u16, url: &str, html: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: vec![],
@@ -3340,7 +3340,7 @@ mod tests {
     #[test]
     fn hands_are_for_a_page_that_was_reached() {
         let url = "https://shop.example/items/9";
-        let page = |at: &str, status: u16| Exchange { method: "GET".into(), url: url::Url::parse(at).unwrap(), request_headers: Vec::new(), request_body: None, status, response_headers: Vec::new(), response_body: Some("<html></html>".into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), main_frame: Some(true) };
+        let page = |at: &str, status: u16| Exchange { initiator: None, method: "GET".into(), url: url::Url::parse(at).unwrap(), request_headers: Vec::new(), request_body: None, status, response_headers: Vec::new(), response_body: Some("<html></html>".into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), main_frame: Some(true) };
         let walk = |exchanges| Trace { exchanges, inputs: Vec::new() };
         assert!(matches!(page_unreached(&walk(vec![page(url, 404)]), url), Some(Unlearned::Gone(_))));
         assert!(matches!(page_unreached(&walk(vec![page("https://shop.example/login?next=/items/9", 200)]), url), Some(Unlearned::Hands(_))));
@@ -3553,7 +3553,7 @@ mod tests {
     }
 
     fn walked(method: &str, url: &str, body: &str, doc: bool) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4494,7 +4494,7 @@ $(document).ready(function() {
 
     #[test]
     fn empty_third_party_event_is_not_a_typed_route() {
-        let mut e = Exchange {
+        let mut e = Exchange { initiator: None,
             method: "POST".into(),
             url: "https://event.example.net/".parse().unwrap(),
             request_headers: vec![],
@@ -4553,7 +4553,7 @@ $(document).ready(function() {
     /// for, or its path or keys say the goal's words, never because it is the most data the page loaded.
     #[test]
     fn the_biggest_call_on_the_page_answers_only_a_goal_it_carries() {
-        let ex = |url: &str, body: &str, doc: bool| Exchange {
+        let ex = |url: &str, body: &str, doc: bool| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4585,7 +4585,7 @@ $(document).ready(function() {
     /// form body's `q=apollo+11` all send "apollo 11", so the call that sends it is the one that answers the page.
     #[test]
     fn a_value_is_sent_however_the_call_encodes_it() {
-        let ex = |url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange {
+        let ex = |url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange { initiator: None,
             method: if body.is_some() { "POST" } else { "GET" }.into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4626,7 +4626,7 @@ $(document).ready(function() {
     /// earns nothing over the page it belongs to, and a page that renders its own results is its own answer.
     #[test]
     fn a_call_answering_markup_earns_nothing_over_its_page() {
-        let ex = |method: &str, url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange {
+        let ex = |method: &str, url: &str, body: Option<&str>, answer: &str, doc: bool| Exchange { initiator: None,
             method: method.into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4660,7 +4660,7 @@ $(document).ready(function() {
     /// page itself is held to what it shows.
     #[test]
     fn a_call_that_never_carries_the_asked_value_never_answers_the_page() {
-        let ex = |url: &str, answer: &str, doc: bool| Exchange {
+        let ex = |url: &str, answer: &str, doc: bool| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4708,7 +4708,7 @@ $(document).ready(function() {
         if std::env::var("TYPESAFE_API_KEY").is_ok() {
             return;
         }
-        let call = |url: &str, answer: &str| Exchange {
+        let call = |url: &str, answer: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4730,7 +4730,7 @@ $(document).ready(function() {
     /// record about the page is never kept for the search; a goal for one thing is not held to this.
     #[test]
     fn a_search_is_never_answered_by_one_record_that_never_says_it_back() {
-        let ex = |url: &str, answer: &str| Exchange {
+        let ex = |url: &str, answer: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4766,7 +4766,7 @@ $(document).ready(function() {
         if std::env::var("TYPESAFE_API_KEY").is_ok() {
             return;
         }
-        let api = |url: &str| Exchange {
+        let api = |url: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4880,7 +4880,7 @@ $(document).ready(function() {
     #[test]
     fn a_call_reporting_the_page_never_wins() {
         let page = "https://www.sistic.com.sg/search-results?query=concert";
-        let call = |url: &str, body: &str| Exchange {
+        let call = |url: &str, body: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4917,7 +4917,7 @@ $(document).ready(function() {
     /// site set, not an answer. The page's own data call is the only candidate left.
     #[test]
     fn a_call_reporting_the_page_is_not_the_pages_data() {
-        let call = |url: &str, body: &str| Exchange {
+        let call = |url: &str, body: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -4954,7 +4954,7 @@ $(document).ready(function() {
     /// paging cursor because it changed between the two.
     #[test]
     fn the_same_call_made_before_anything_was_typed_is_not_the_route() {
-        let search = |query: &str| Exchange {
+        let search = |query: &str| Exchange { initiator: None,
             method: "POST".into(),
             url: url::Url::parse("https://api.search.example/1/indexes/items/query?app=demo").unwrap(),
             request_headers: vec![("content-type".into(), "application/x-www-form-urlencoded".into())],

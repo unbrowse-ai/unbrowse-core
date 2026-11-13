@@ -196,7 +196,7 @@ impl ChromeFetch {
                     send_hop_cookies(&mut at, &kept);
                 }
                 _ => {
-                    return Ok(Exchange {
+                    return Ok(Exchange { initiator: None,
                         method: req.method.clone(),
                         // Where the request landed after the redirects it followed: a page the site sent it to
                         // instead is told apart by its address (`answer::detour`).

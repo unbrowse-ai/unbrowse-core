@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(shape[0], "results[2].title:str", "{shape:?}");
         assert!(shape.contains(&"results[2].price:num".to_string()), "{shape:?}");
         assert!(!shape.iter().any(|l| l.contains("Tokyo") || l.contains("a1b2c3d4e5")), "{shape:?}");
-        let mut e = crate::trace::Exchange {
+        let mut e = crate::trace::Exchange { initiator: None,
             method: "POST".into(),
             url: url::Url::parse("https://stay.example/graphql?lang=en").unwrap(),
             request_headers: vec![("content-type".into(), "application/json".into())],

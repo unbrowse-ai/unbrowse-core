@@ -178,7 +178,7 @@ mod tests {
     fn ex(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, status: u16, answer_headers: &[(&str, &str)], answer: &str, mime: &str) -> Exchange {
         let mut response_headers: Vec<(String, String)> = answer_headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         response_headers.push(("date".into(), DATE.into()));
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -328,7 +328,7 @@ mod tests {
         fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
             self.seen.push(req.clone());
             let (status, response_headers, body) = (self.answer)(req);
-            Ok(Exchange {
+            Ok(Exchange { initiator: None,
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),

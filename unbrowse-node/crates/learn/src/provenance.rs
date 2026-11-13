@@ -373,7 +373,7 @@ mod tests {
     }
 
     fn ex(body: &str, headers: &[(&str, &str)]) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/x".parse().unwrap(),
             request_headers: vec![],

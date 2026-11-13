@@ -24,6 +24,68 @@ pub struct Exchange {
     /// Whether the walk's main frame made the request, rather than a frame inside it (a challenge widget, an ad,
     /// a consent banner). `None` when the log predates frames.
     pub main_frame: Option<bool>,
+    /// The code that sent it, as Chrome reported it (`learn.record`): a script's stack, or the parser that met it in a
+    /// document. `None` when the log predates initiators.
+    pub initiator: Option<Initiator>,
+}
+
+/// What sent a request, as the walk recorded it (`learn.record`): what kind of thing (`parser`, `script`,
+/// `preflight`, `other`), where a parser met it, and for a script the stack it was sent from and each async hop that
+/// stack was scheduled from.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct Initiator {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub line: Option<u64>,
+    #[serde(default)]
+    pub column: Option<u64>,
+    /// The stack the request was sent from, innermost first.
+    #[serde(default)]
+    pub frames: Vec<StackFrame>,
+    /// The stacks it was scheduled from (an `await`, a timer, a promise), nearest first.
+    #[serde(default)]
+    pub parents: Vec<AsyncHop>,
+}
+
+/// One frame of a stack: the script (by the id the walk listed it under), its url, the function, and the place in it
+/// (zero-based line and column).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct StackFrame {
+    #[serde(rename = "scriptId", default)]
+    pub script_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub function: String,
+    #[serde(default)]
+    pub line: u64,
+    #[serde(default)]
+    pub column: u64,
+}
+
+/// An async hop of a stack: what scheduled it (`await`, `setTimeout`, `Promise.then`) and its frames.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct AsyncHop {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub frames: Vec<StackFrame>,
+}
+
+impl Initiator {
+    /// Every frame of the stack, the request's own first, then each hop's in order.
+    pub fn all_frames(&self) -> impl Iterator<Item = &StackFrame> {
+        self.frames.iter().chain(self.parents.iter().flat_map(|h| h.frames.iter()))
+    }
+
+    /// The frame that sent the request: the innermost one that is in a script (a frame of the browser's own has no
+    /// script id).
+    pub fn sender(&self) -> Option<&StackFrame> {
+        self.all_frames().find(|f| !f.script_id.is_empty())
+    }
 }
 
 impl Exchange {
@@ -574,6 +636,7 @@ impl HarEntry {
             response_mime: self.response.content.mime_type.unwrap_or_default(),
             resource_type: self.resource_type,
             main_frame: self.main_frame,
+            initiator: self.initiator,
         })
     }
 }
@@ -600,6 +663,9 @@ pub(crate) struct HarEntry {
     /// Whether the main frame made it; logs without frames say nothing.
     #[serde(rename = "_mainFrame", default)]
     main_frame: Option<bool>,
+    /// What sent it (`_initiator`, as the walk records it); logs without it say nothing.
+    #[serde(rename = "_initiator", default)]
+    initiator: Option<Initiator>,
 }
 
 #[derive(Deserialize)]
@@ -645,7 +711,7 @@ mod tests {
     use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, Exchange};
 
     fn script(url: &str, body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: Vec::new(),
@@ -732,7 +798,7 @@ mod tests {
     }
 
     fn exchange_stub() -> super::Exchange {
-        super::Exchange {
+        super::Exchange { initiator: None,
             method: "POST".into(),
             url: "https://air.example/api/search".parse().unwrap(),
             request_headers: vec![],

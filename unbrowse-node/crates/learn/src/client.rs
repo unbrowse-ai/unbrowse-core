@@ -1068,7 +1068,7 @@ mod tests {
     /// A heal's walk used no filter, and the site still takes one: it goes back, and the heal isn't refused for it.
     #[test]
     fn a_heal_keeps_an_input_the_walk_left_out() {
-        let page = |url: &str| Exchange {
+        let page = |url: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),
@@ -1112,7 +1112,7 @@ mod tests {
     /// takes a value from an excluded host is refused, and the route stays as it was.
     #[test]
     fn a_heal_never_takes_the_route_onto_a_host_the_owner_excluded() {
-        let ex = |url: &str, headers: Vec<(String, String)>, body: &str| Exchange {
+        let ex = |url: &str, headers: Vec<(String, String)>, body: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: headers,
@@ -1267,7 +1267,7 @@ mod tests {
     #[test]
     fn a_heal_keeps_the_callers_inputs() {
         let search = |q: &str| Trace {
-            exchanges: vec![Exchange {
+            exchanges: vec![Exchange { initiator: None,
                 method: "GET".into(),
                 url: format!("https://crates.example/api/v1/crates?q={q}").parse().unwrap(),
                 request_headers: vec![],
@@ -1295,7 +1295,7 @@ mod tests {
     fn chain_traces() -> Vec<Trace> {
         // An API exchange (not a page): pages belong to the mint, and a page's
         // exchanged values classify as minted rather than derived.
-        let page = |tok: &str| Exchange {
+        let page = |tok: &str| Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/session".parse().unwrap(),
             request_headers: vec![],
@@ -1307,7 +1307,7 @@ mod tests {
             resource_type: Some("XHR".into()),
             main_frame: None,
         };
-        let api = |tok: &str| Exchange {
+        let api = |tok: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("x-token".into(), tok.into())],
@@ -1326,7 +1326,7 @@ mod tests {
     }
 
     fn traces() -> Vec<Trace> {
-        let page = Exchange {
+        let page = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/app".parse().unwrap(),
             request_headers: vec![],
@@ -1338,7 +1338,7 @@ mod tests {
             resource_type: Some("Document".into()),
             main_frame: None,
         };
-        let api = |tok: &str| Exchange {
+        let api = |tok: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("x-token".into(), tok.into())],
@@ -1380,7 +1380,7 @@ mod tests {
             });
         });
         let base = format!("http://{}", rx.recv().unwrap());
-        let me = Exchange {
+        let me = Exchange { initiator: None,
             method: "GET".into(),
             url: format!("{base}/api/me").parse().unwrap(),
             request_headers: vec![],
@@ -1416,7 +1416,7 @@ mod tests {
             });
         });
         let base = format!("http://{}", rx.recv().unwrap());
-        let results = Exchange {
+        let results = Exchange { initiator: None,
             method: "GET".into(),
             url: format!("{base}/search/results").parse().unwrap(),
             request_headers: vec![],
@@ -1456,7 +1456,7 @@ mod tests {
         let addr = rx.recv().unwrap();
         let base = format!("http://{addr}");
 
-        let page = Exchange {
+        let page = Exchange { initiator: None,
             method: "GET".into(),
             url: format!("{base}/app").parse().unwrap(),
             request_headers: vec![],
@@ -1468,7 +1468,7 @@ mod tests {
             resource_type: Some("Document".into()),
             main_frame: None,
         };
-        let api = |tok: &str| Exchange {
+        let api = |tok: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: format!("{base}/api/p/list").parse().unwrap(),
             request_headers: vec![("x-token".into(), tok.into())],
@@ -1708,7 +1708,7 @@ mod tests {
     #[test]
     fn a_cookie_set_to_expire_leaves_the_jar() {
         let mut r = runner("https://www.shop.example/");
-        let answer = |line: &str| Exchange {
+        let answer = |line: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: "https://www.shop.example/signout".parse().unwrap(),
             request_headers: vec![],
@@ -1737,7 +1737,7 @@ mod tests {
     #[test]
     fn a_domain_cookie_set_on_a_subdomain_joins_the_session_where_the_browser_sends_it() {
         let mut r = runner("https://www.shop.example.com/");
-        let answer = |url: &str, line: &str| Exchange {
+        let answer = |url: &str, line: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: vec![],
@@ -1787,7 +1787,7 @@ mod tests {
         impl Fetch for Sent {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.lock().unwrap().push(req.clone());
-                Ok(Exchange {
+                Ok(Exchange { initiator: None,
                     method: req.method.clone(),
                     url: req.url.clone(),
                     request_headers: vec![],
@@ -1838,7 +1838,7 @@ mod tests {
         impl Fetch for Walls {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 *self.0.lock().unwrap() += 1;
-                Ok(Exchange {
+                Ok(Exchange { initiator: None,
                     method: req.method.clone(),
                     url: req.url.clone(),
                     request_headers: vec![],
@@ -1951,7 +1951,7 @@ mod tests {
             fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
                 self.0.lock().unwrap().push(req.url.path().to_string());
                 let visitor = req.url.path().ends_with("visitor");
-                Ok(Exchange {
+                Ok(Exchange { initiator: None,
                     method: req.method.clone(),
                     url: req.url.clone(),
                     request_headers: vec![],
@@ -2030,7 +2030,7 @@ mod tests {
     /// the same fragment (a beacon the page fires after the site's own call) is never taken for it.
     #[test]
     fn a_heal_never_moves_the_route_to_another_host() {
-        let ex = |url: &str| Exchange {
+        let ex = |url: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: vec![],
@@ -2111,7 +2111,7 @@ mod tests {
     #[test]
     fn a_write_that_may_have_committed_is_not_retried() {
         // A write route: the session POST answers with a cookie, then the order POST is the commit.
-        let session = Exchange {
+        let session = Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/session".parse().unwrap(),
             request_headers: vec![],
@@ -2123,7 +2123,7 @@ mod tests {
             resource_type: Some("XHR".into()),
             main_frame: None,
         };
-        let order = Exchange {
+        let order = Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/orders".parse().unwrap(),
             request_headers: vec![],
@@ -2157,7 +2157,7 @@ mod tests {
     /// A walk that wrote twice: `first` (sending `first_body`) answered with a cookie, and `target` sent it back.
     fn two_writes(first: &str, first_body: &str, target: &str) -> Graph {
         let json = ("content-type".to_string(), "application/json".to_string());
-        let ex = |path: &str, body: &str, set: Option<&str>, sent: Option<&str>| Exchange {
+        let ex = |path: &str, body: &str, set: Option<&str>, sent: Option<&str>| Exchange { initiator: None,
             method: "POST".into(),
             url: format!("https://shop.example{path}").parse().unwrap(),
             request_headers: sent.map(|c| vec![("cookie".to_string(), c.to_string()), json.clone()]).unwrap_or_else(|| vec![json.clone()]),
@@ -2181,7 +2181,7 @@ mod tests {
             let path = req.url.path().to_string();
             self.0.lock().unwrap().push(path.clone());
             let (status, set) = (self.1)(&path);
-            Ok(Exchange {
+            Ok(Exchange { initiator: None,
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: vec![],
@@ -2241,7 +2241,7 @@ mod tests {
     /// ledger shows nothing sent. Nor does such a route ever run in the browser.
     #[test]
     fn someone_elses_route_fails_before_anything_is_sent() {
-        let session = Exchange {
+        let session = Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/session".parse().unwrap(),
             request_headers: vec![],

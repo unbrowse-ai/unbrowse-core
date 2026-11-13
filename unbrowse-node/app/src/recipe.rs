@@ -1000,7 +1000,7 @@ mod tests {
                 "/api/token" => r#"{"token":"tk_live_000111222333"}"#,
                 _ => r#"{"items":[{"id":1,"name":"a"}]}"#,
             };
-            Ok(Exchange {
+            Ok(Exchange { initiator: None,
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: vec![],

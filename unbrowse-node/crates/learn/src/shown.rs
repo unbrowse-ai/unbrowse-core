@@ -210,7 +210,7 @@ mod tests {
     use super::*;
 
     fn exchange(url: &str, mime: &str, body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),

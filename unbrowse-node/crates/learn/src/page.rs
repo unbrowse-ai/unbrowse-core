@@ -512,7 +512,7 @@ mod tests {
             let rows: String = (0..30).map(|n| format!("<p>{item} number {n} in a fine cut with a long name</p>")).collect();
             format!("<html><head><title>Search: {item}</title></head><body>{menu}{rows}</body></html>")
         };
-        let ex = |html: String, url: &str| crate::trace::Exchange {
+        let ex = |html: String, url: &str| crate::trace::Exchange { initiator: None,
             method: "GET".into(),
             url: url.parse().unwrap(),
             request_headers: Vec::new(),

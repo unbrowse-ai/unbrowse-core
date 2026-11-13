@@ -113,7 +113,7 @@ mod tests {
     use crate::trace::Exchange;
 
     fn script(body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: "https://cdn.example/app.js".parse().unwrap(),
             request_headers: vec![],

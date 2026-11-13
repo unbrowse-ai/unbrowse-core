@@ -354,7 +354,7 @@ mod tests {
 
     /// A write that never reached the site (refused, or refused before dispatch) may run again as it was.
     fn answer(url: &str, status: u16, body: &str) -> crate::trace::Exchange {
-        crate::trace::Exchange {
+        crate::trace::Exchange { initiator: None,
             method: "POST".into(),
             url: url.parse().unwrap(),
             request_headers: vec![],

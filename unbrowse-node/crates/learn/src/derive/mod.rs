@@ -133,7 +133,7 @@ mod tests {
     use sha2::Digest;
 
     fn exchange(method: &str, url: &str, headers: &[(&str, &str)], kind: &str, mime: &str, body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),

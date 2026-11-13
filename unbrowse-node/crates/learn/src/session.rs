@@ -82,6 +82,10 @@ enum Line {
         #[serde(default)]
         data: Option<String>,
     },
+    /// A script the page parsed, and its storage at a moment of the walk (`learn.record`): read by the recording
+    /// ([`crate::recording::Recording`]), not by the session's trace.
+    Script {},
+    Storage {},
 }
 
 impl Session {
@@ -113,6 +117,7 @@ impl Session {
                         .collect();
                     sockets.push(SocketEvent { t, id, kind: event, url, headers, opcode: opcode.unwrap_or(1), data });
                 }
+                Line::Script {} | Line::Storage {} => {}
             }
         }
         actions.sort_by(|a, b| a.t.total_cmp(&b.t));

@@ -39,7 +39,7 @@ mod tests {
     use crate::trace::Exchange;
 
     fn ex(url: &str, kind: &str, status: u16, main_frame: Option<bool>) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: "GET".into(),
             url: url::Url::parse(url).unwrap(),
             request_headers: Vec::new(),

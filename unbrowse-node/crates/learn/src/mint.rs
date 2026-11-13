@@ -539,7 +539,7 @@ impl BrowserMint {
                 }
             }
         }
-        Ok(crate::trace::Exchange {
+        Ok(crate::trace::Exchange { initiator: None,
             method: req.method.clone(),
             // Where the page's fetch landed: it follows redirects and its status is the last hop's, so the ledger
             // reads the move from this.

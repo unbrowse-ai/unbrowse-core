@@ -1069,7 +1069,7 @@ mod session_header_tests {
     /// graph names the header and holds no value of it, and is still provisional.
     #[test]
     fn a_header_seen_once_is_never_kept_in_the_graph() {
-        let ex = Exchange {
+        let ex = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://api.shop.example/v1/me".parse().unwrap(),
             request_headers: vec![("authorization".into(), "Bearer tok_dummy_123456".into())],
@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     fn walked(method: &str, url: &str, sent: &[(&str, &str)], set_cookie: Option<&str>, body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: sent.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
@@ -1391,7 +1391,7 @@ mod tests {
 
 
     fn page_and_api(pxhd: &str) -> Trace {
-        let page = Exchange {
+        let page = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/app".parse().unwrap(),
             request_headers: vec![],
@@ -1403,7 +1403,7 @@ mod tests {
             resource_type: None,
             main_frame: None,
         };
-        let api = Exchange {
+        let api = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("cookie".into(), format!("_pxhd={pxhd}"))],
@@ -1438,7 +1438,7 @@ mod tests {
         if let Some((kind, _)) = body {
             request_headers.push(("content-type".into(), kind.into()));
         }
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers,
@@ -1513,7 +1513,7 @@ mod tests {
     /// pairing must still match them, so the path segment they share is constant.
     #[test]
     fn reordered_requests_still_pair() {
-        let page = |v: &str| Exchange {
+        let page = |v: &str| Exchange { initiator: None,
             method: "GET".into(),
             url: format!("https://shop.example/x/{v}").parse().unwrap(),
             request_headers: vec![],
@@ -1525,7 +1525,7 @@ mod tests {
             resource_type: None,
             main_frame: None,
         };
-        let api = Exchange {
+        let api = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/api/list".parse().unwrap(),
             request_headers: vec![],
@@ -1555,7 +1555,7 @@ mod header_minted_tests {
     /// (Carousell's csrf-token) is minted, not computed: the step stays replayable.
     #[test]
     fn a_session_header_token_is_minted() {
-        let page = Exchange {
+        let page = Exchange { initiator: None,
             method: "GET".into(),
             url: "https://shop.example/app".parse().unwrap(),
             request_headers: vec![],
@@ -1567,7 +1567,7 @@ mod header_minted_tests {
             resource_type: None,
             main_frame: None,
         };
-        let api = |csrf: &str| Exchange {
+        let api = |csrf: &str| Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("csrf-token".into(), csrf.into())],
@@ -1593,7 +1593,7 @@ mod header_minted_tests {
     /// word both walks sent alike stays the call's own.
     #[test]
     fn a_value_the_second_walk_sent_otherwise_is_never_a_constant() {
-        let call = |sig: &str, kind: &str, mode: &str| Exchange {
+        let call = |sig: &str, kind: &str, mode: &str| Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/order".parse().unwrap(),
             request_headers: vec![("x-sig".into(), sig.into())],
@@ -1617,7 +1617,7 @@ mod header_minted_tests {
     /// One sighting is enough for an anti-forgery header: it is the session's, not a value to confirm.
     #[test]
     fn one_sighting_of_a_csrf_header_is_minted() {
-        let api = Exchange {
+        let api = Exchange { initiator: None,
             method: "POST".into(),
             url: "https://shop.example/api/p/list".parse().unwrap(),
             request_headers: vec![("csrf-token".into(), "tok_aaa_111111".into())],
@@ -1640,7 +1640,7 @@ mod page_read_tests {
     use super::*;
 
     fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: vec![],
@@ -1832,7 +1832,7 @@ mod held_tests {
     }
 
     fn exchange(method: &str, url: &str, request: Option<&str>, headers: Vec<(&str, &str)>, answer: &str) -> crate::trace::Exchange {
-        crate::trace::Exchange {
+        crate::trace::Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: headers.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),

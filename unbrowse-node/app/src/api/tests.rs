@@ -711,7 +711,7 @@ fn the_urls_query_fills_the_inputs_it_names_and_the_agents_win() {
 
 /// One exchange of a walk, as the capture records it: the walked page itself when `page`, else a call it made.
 fn walked(method: &str, url: &str, body: Option<&str>, answer: &str, page: bool) -> unbrowse_learn::Exchange {
-    unbrowse_learn::Exchange {
+    unbrowse_learn::Exchange { initiator: None,
         method: method.into(),
         url: url.parse().unwrap(),
         request_headers: body.map(|_| ("content-type".to_string(), "application/json".to_string())).into_iter().collect(),

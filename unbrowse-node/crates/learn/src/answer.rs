@@ -288,7 +288,7 @@ mod tests {
     }
 
     fn ex(method: &str, url: &str, status: u16, body: &str) -> Exchange {
-        Exchange {
+        Exchange { initiator: None,
             method: method.into(),
             url: url.parse().unwrap(),
             request_headers: vec![],
