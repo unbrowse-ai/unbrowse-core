@@ -105,7 +105,7 @@ fn header<'a>(built: &'a Built, name: &str) -> Option<&'a str> {
 #[test]
 fn a_body_read_back_is_the_body_written() {
     let route = Route {
-        v: VERSION,
+        v: VERSION, tests: Vec::new(), plan: None,
         site: "shop.example".into(),
         slots: vec![unbrowse_route::Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: vec![] }],
         steps: vec![
@@ -174,7 +174,7 @@ fn a_body_with_an_expression_this_node_does_not_know_does_not_read() {
 #[test]
 fn a_read_of_a_step_that_does_not_come_before_is_refused() {
     let read = |from: &str| hole(Place::Query("t".into()), Expr::Read { step: from.into(), at: At::Json { pointer: "/t".into() } });
-    let route = |first: Step, second: Step| Route { v: VERSION, site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false } };
+    let route = |first: Step, second: Step| Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![first, second], answer: Answer { step: "search".into(), page: false } };
     let token = Step { id: "token".into(), ..step("GET", "https://shop.example/t", vec![]) };
     assert_eq!(route(token.clone(), step("GET", "https://shop.example/s", vec![read("token")])).refused(), None);
     assert!(route(step("GET", "https://shop.example/s", vec![read("token")]), token).refused().is_some_and(|why| why.contains("does not come before")));
@@ -464,7 +464,7 @@ fn a_program_runs_only_where_the_world_runs_one() {
     let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Header("x-sig".into()), ways: vec![Way { rung: 2, expr: Expr::Program { source: "function sign(ctx) {}".into(), evidence: None } }], over: false, open: false }]);
     let no_runner = stuck(&s, &mut Hand::default());
     assert_eq!((no_runner.at, no_runner.why), (Some(Place::Header("x-sig".into())), Why::Needs(2)));
-    let route = Route { v: VERSION, site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false } };
+    let route = Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], steps: vec![s], answer: Answer { step: "search".into(), page: false } };
     assert!(route.holds_code(), "a body that holds a program is never shared");
 }
 
@@ -503,4 +503,80 @@ fn a_pick_reads_back_and_an_unknown_condition_does_not_read() {
     assert!(serde_json::from_str::<Expr>(&unknown).is_err(), "a condition this node does not know");
     let free = r#"{"op":"pick","step":"x0","list":"/items","take":"/id","fits":{"when":"equals","at":"/a","is":{"op":"text","is":"x"},"code":"item.a > 1"}}"#;
     assert!(serde_json::from_str::<Expr>(free).is_err(), "no free-form predicate rides on a known one");
+}
+
+/// A search body with one slot, `q` (secret where `secret`), filled into the query.
+fn searched(secret: bool) -> Route {
+    let s = step("GET", "https://shop.example/search", vec![Hole { at: Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: None, optional: false } }], over: false, open: false }]);
+    let slot = unbrowse_route::Slot { name: "q".into(), secret, example: None, choices: Vec::new() };
+    Route { v: VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], steps: vec![s], answer: Answer { step: "search".into(), page: false } }
+}
+
+fn plan(page: &str) -> unbrowse_route::Plan {
+    unbrowse_route::Plan { page: page.into(), goal: "search the shop".into(), asked: vec![unbrowse_route::Asked { slot: "q".into(), at: unbrowse_route::AskedAt::Query("q".into()) }], done: Vec::new() }
+}
+
+/// A plan keeps the page with `{name}` where a slot was asked. One that holds a value there does not read, and the
+/// refusal says a secret's value where the slot is one: a secret's value has no place to stand in a plan.
+#[test]
+fn a_plan_with_a_value_where_a_slot_was_asked_does_not_read() {
+    let mut route = searched(false);
+    route.plan = Some(plan("https://shop.example/search?q={q}&sort=new"));
+    assert_eq!(route.refused(), None);
+    route.plan = Some(plan("https://shop.example/search?q=lamp&sort=new"));
+    assert!(route.refused().is_some_and(|why| why.contains("holds a value where q was asked")), "{:?}", route.refused());
+    let mut secret = searched(true);
+    secret.plan = Some(plan("https://shop.example/login?q=hunter2"));
+    assert!(secret.refused().is_some_and(|why| why.contains("a secret's value")), "{:?}", secret.refused());
+    // Read and written again, a well-formed plan is the same.
+    route.plan = Some(plan("https://shop.example/search?q={q}&sort=new"));
+    let written = serde_json::to_string(&route).unwrap();
+    assert_eq!(serde_json::from_str::<Route>(&written).unwrap(), route);
+}
+
+/// A plan names every value its page was asked, whether or not the call takes it: a page's own ask the body has no
+/// slot for reads, as long as its place stands as `{name}`. What was done on the page fills a slot of the body or a
+/// value the page was asked, and nothing else.
+#[test]
+fn a_plan_names_what_its_page_was_asked_and_what_was_done_fills_one_of_them() {
+    let mut route = searched(false);
+    let mut both = plan("https://shop.example/search?q={q}&in={in}");
+    both.asked.push(unbrowse_route::Asked { slot: "in".into(), at: unbrowse_route::AskedAt::Query("in".into()) });
+    both.done = vec![unbrowse_route::Done { kind: "select".into(), target: "Department".into(), slot: Some("in".into()) }];
+    route.plan = Some(both.clone());
+    assert_eq!(route.refused(), None);
+    both.done[0].slot = Some("colour".into());
+    route.plan = Some(both);
+    assert!(route.refused().is_some_and(|why| why.contains("neither a slot of the body nor asked of the page")), "{:?}", route.refused());
+}
+
+/// The address a plan says for another value: the value in each place a slot was asked, in the query, the path and
+/// the fragment, the rest of the page as it was.
+#[test]
+fn a_plans_address_writes_each_slot_where_it_was_asked() {
+    let values = HashMap::from([("q".to_string(), "desk lamp".to_string())]);
+    let at = |page: &str| plan(page).address(&values).unwrap();
+    assert_eq!(at("https://shop.example/search?q={q}&sort=new"), "https://shop.example/search?q=desk+lamp&sort=new");
+    assert_eq!(at("https://shop.example/search/{q}/all"), "https://shop.example/search/desk%20lamp/all");
+    assert_eq!(at("https://shop.example/search#q={q}&page=1"), "https://shop.example/search#q=desk+lamp&page=1");
+}
+
+/// A test is of a step the body has, and a value made for the call is seen at one of its holes: one of another step,
+/// or that saw the caller's value where the step has no hole, does not read. A value is kept as its shape.
+#[test]
+fn a_test_is_of_a_step_the_body_has_and_keeps_shapes() {
+    use unbrowse_route::{Chars, Seen, Shape, Sighting, Source, Test};
+    assert_eq!(Shape::of("lamp"), Shape { len: 4, of: Chars::Letters });
+    assert_eq!(Shape::of("desk lamp"), Shape { len: 9, of: Chars::Words });
+    assert_eq!(Shape::of("1794398399120"), Shape { len: 13, of: Chars::Digits });
+    assert_eq!(Shape::of("9f8e7d6c5b4a"), Shape { len: 12, of: Chars::Hex });
+    assert_eq!(Shape::of("tok_9f8e-7d"), Shape { len: 11, of: Chars::Token });
+    let seen = |at: Place, from: Source| Seen { at, from, shape: Shape::of("lamp") };
+    let mut route = searched(false);
+    route.tests = vec![Test { step: "search".into(), sightings: vec![Sighting { seen: vec![seen(Place::Query("q".into()), Source::Caller), seen(Place::Header("x-client".into()), Source::Fixed)] }] }];
+    assert_eq!(route.refused(), None, "a fixed value may sit in the step's own text");
+    route.tests[0].sightings[0].seen.push(seen(Place::Header("x-token".into()), Source::Read));
+    assert!(route.refused().is_some_and(|why| why.contains("where the step has no hole")), "{:?}", route.refused());
+    route.tests = vec![Test { step: "other".into(), sightings: Vec::new() }];
+    assert!(route.refused().is_some_and(|why| why.contains("step other")), "{:?}", route.refused());
 }

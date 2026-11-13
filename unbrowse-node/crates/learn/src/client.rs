@@ -130,6 +130,9 @@ impl RouteClient {
         };
         let dropped = if laid.dropped.is_empty() { String::new() } else { format!("; dropped from it: {}", laid.dropped.join("; ")) };
         match unrun {
+            // A body a graph says lays nothing: the graph runs, as it does for every such route, and there is nothing
+            // to say.
+            Some(_) if laid.laid.is_empty() && laid.dropped.is_empty() => {}
             Some(why) => eprintln!("   [call] the route's body is not run, so its graph is: {why}{dropped}"),
             None => {
                 if !dropped.is_empty() {

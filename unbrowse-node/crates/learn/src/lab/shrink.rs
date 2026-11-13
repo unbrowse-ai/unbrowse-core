@@ -316,7 +316,7 @@ mod tests {
             ],
         );
         let slot = route::Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() };
-        route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: "x2".into(), page: false }, steps: vec![step("x0", "/api/token", vec![]), step("x1", "/api/menu", vec![]), search] }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: "x2".into(), page: false }, steps: vec![step("x0", "/api/token", vec![]), step("x1", "/api/menu", vec![]), search] }
     }
 
     fn asked(word: &str) -> HashMap<String, String> {

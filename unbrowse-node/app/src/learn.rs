@@ -2393,18 +2393,26 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
         match body_by_example(trace, root, &others, is_target) {
             Ok(learned) => {
-                // Where a graph says the body, the graph is the body, and every later pass edits it; only a body a graph
-                // cannot say is kept beside the graph, for what the graph cannot say (`body::overlay`).
+                // Where a graph says the body, the graph is the body, and every later pass edits it. The body is kept
+                // beside the graph all the same, for what only it holds: its tests and its plan, what it was learned
+                // against and how to learn it again. A call lays over the graph only what a graph cannot say
+                // (`body::overlay`), so a body a graph says lays nothing, and the graph runs.
+                let mut kept = learned.body;
+                // Every value the learn took as the caller's, as the walk came in (the address's own, and the pieces of
+                // its path the site said are the caller's), not the path's reading added here: the values the trial
+                // asks the page again for another word. The page is learned again from all of them, whether or not
+                // the call takes each.
+                let asked: Vec<(String, String)> = walked.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+                let secret: Vec<(String, String)> = trace.inputs.iter().filter(|i| i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+                kept.plan = unbrowse_learn::lab::compile::plan_of(root, what, &asked, &secret, Vec::new());
                 match learned.graph {
                     Ok(said) => {
                         eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&said), counted(&graph));
                         graph = said;
                     }
-                    Err(unsaid) => {
-                        eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&learned.body));
-                        body = Some(learned.body);
-                    }
+                    Err(unsaid) => eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&kept)),
                 }
+                body = Some(kept);
             }
             Err(why) => eprintln!("   [route] not learned by example, so the classifier's graph stands: {why}"),
         }
@@ -7871,17 +7879,26 @@ mod tests {
         asked.locked().iter().rev().find(|t| t.starts_with("/api/search")).cloned().unwrap_or_default()
     }
 
-    /// By example, a route whose body a graph can say keeps no body: the graph is the body, and every pass after the
-    /// learn edits the graph. A call with the switch on sends what the graph says.
+    /// By example, a route whose body a graph can say is that graph, and every pass after the learn edits the graph.
+    /// The body is kept beside it for what only it holds, its tests and its plan, and lays nothing over the graph: a
+    /// call with the switch on sends what the graph says. From the plan alone, the page for another word is the
+    /// address the trial walks for it.
     #[test]
-    fn by_example_a_body_a_graph_says_is_the_graph_and_no_body_is_kept() {
+    fn by_example_a_body_a_graph_says_is_the_graph_and_its_body_keeps_its_tests_and_plan() {
         store::scratch_home("by-example-said");
         let (base, asked) = a_shop_on_this_machine();
         let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}&placement=8842190117", word.replace(' ', "+")));
         let root = format!("{base}/search?q=red+lamp");
         let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
-        assert!(route.body.is_none(), "a body a graph says is not kept beside it");
         assert_eq!(route.graph.steps.len(), 1, "the graph the body is said as");
+        let body = route.body.as_ref().expect("the body is kept for its tests and plan");
+        assert!(unbrowse_learn::body::to_graph(body).is_ok(), "a graph says it");
+        assert!(body.tests.iter().any(|t| t.step == body.answer.step && !t.sightings.is_empty()), "the answer's step keeps what it was learned against: {:?}", body.tests);
+        let plan = body.plan.as_ref().expect("the plan to learn it again");
+        assert_eq!(plan.page, format!("{base}/search?q={{q}}"));
+        assert_eq!(plan.goal, "search the shop");
+        assert_eq!(unbrowse_learn::lab::compile::page_for_another_word(plan, "chair"), experiment::for_another_word(&root, &["red lamp".to_string()], "chair"));
+        assert!(unbrowse_learn::body::overlay(&route.graph, Some(body)).laid.is_empty(), "a body a graph says lays nothing over it");
         store::save_route(&route).unwrap();
         let chair = HashMap::from([("q".to_string(), "chair".to_string())]);
         let on = crate::run::calling_the_body(true, || crate::run::call(&route.id, &chair, "You")).unwrap();

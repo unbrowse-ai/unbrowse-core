@@ -19,13 +19,27 @@ fn words_in(value: &str) -> Vec<String> {
 /// the page's own links to itself with another value in the asked one's place (related searches, a "did you mean"),
 /// the one it links to most first: the address is the site's own, so the word is one it answers. Then each longer
 /// wording of the asked word that an answer in the walk offers (a suggestion, a completion), as the answers list them.
-/// Each word once.
+/// Last, the words the answer's own records share beside the asked one (`lab::answer::shared_words`), the most-shared
+/// first: a person types a word, and a site says back a word its records share, where a whole record's title is said
+/// back by that record alone. Each word once.
 ///
 /// A word is another value only if it holds a word of its own: read as its words, one the asked value does not
 /// hold. A name the asked word is decorated with (`Linux ✅` beside `linux`, an account's display name; `Linux
 /// :linux:`) reads as the asked word again: a search for it is a search for the first, so its answer can tell
 /// nothing apart, and no person would type it to search for something else.
 pub(super) fn offered_words(trace: &Trace, url: &str, asked: &[String]) -> Vec<String> {
+    let mut out = offered_without_records(trace, url, asked);
+    for word in unbrowse_learn::lab::answer::shared_words(trace, url, asked) {
+        if !out.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// [`offered_words`]' first two sources: the page's own links and the answers' longer wordings, without the words the
+/// records share.
+pub(super) fn offered_without_records(trace: &Trace, url: &str, asked: &[String]) -> Vec<String> {
     let Ok(page) = url::Url::parse(url) else { return Vec::new() };
     let had: Vec<String> = asked.iter().flat_map(|a| words_in(a)).collect();
     let of_its_own = |w: &str| words_in(w).iter().any(|word| !had.contains(word));
@@ -456,6 +470,21 @@ mod tests {
         // A word that adds one of its own, answered with records that say it, is said back.
         let mut its_own = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(accounts(&["Linux Foundation", "Linux Foundation Events", "Linux Foundation Europe"]));
         assert_eq!(says_back(&route, &asked, "Linux Foundation", &mut its_own), Some(true));
+    }
+
+    /// What a walk a node kept offers as a second word, by source and in order: `UNBROWSE_WALK=<capture.jsonl>
+    /// UNBROWSE_WALK_URL=<the page it walked> cargo test -p unbrowse-node-app what_a_kept_walk_offers -- --nocapture`.
+    /// The capture is the owner's and stays outside the repository. Prints; it judges nothing.
+    #[test]
+    fn what_a_kept_walk_offers() {
+        let (Some(capture), Some(url)) = (std::env::var_os("UNBROWSE_WALK").map(std::path::PathBuf::from), std::env::var("UNBROWSE_WALK_URL").ok()) else { return };
+        let (dir, session) = (capture.parent().expect("a folder"), capture.file_stem().and_then(|s| s.to_str()).expect("a name"));
+        let trace = trace_from_walk(dir, session).expect("the capture holds a walk");
+        let asked: Vec<String> = walk_inputs(&url, &[]).into_iter().map(|i| i.value).collect();
+        println!("asked {asked:?}");
+        println!("the page's links and the answers' wordings: {:?}", offered_without_records(&trace, &url, &asked));
+        println!("the words the answer's records share: {:?}", unbrowse_learn::lab::answer::shared_words(&trace, &url, &asked));
+        println!("offered, in the order a trial asks them: {:?}", offered_words(&trace, &url, &asked));
     }
 
     /// The site says which pieces of a path are its address: asked for with one piece replaced, the page is gone
