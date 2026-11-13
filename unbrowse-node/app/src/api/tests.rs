@@ -1009,6 +1009,18 @@ fn a_call_never_waits_for_the_owner_and_a_cached_body_pays_nothing() {
     assert!(!home.join("devnet").join("receipts").exists(), "no line was written");
 }
 
+/// The walk that exposed it: a shop that answers a search, from abroad, with a page to choose a country on. Read
+/// back, the page says nothing of the search but its own address in its links, and it was handed over as the answer.
+#[test]
+fn a_pages_own_address_in_its_links_says_nothing_of_what_was_asked() {
+    let url = "https://www.shop.example/site/searchpage.jsp?st=headphones";
+    let given: HashMap<String, String> = [("st".to_string(), "headphones".to_string())].into();
+    let chooser = json!({ "title": "Select your country", "text": "Choose a country.\nCanada\nUnited States", "links": [{ "text": "Canada", "url": "https://www.shop.example/site/searchpage.jsp?st=headphones#" }, { "text": "United States", "url": "https://www.shop.example/site/searchpage.jsp?st=headphones#" }] });
+    assert!(goal::says_none_asked(&chooser, &given, url, "/site/searchpage.jsp?st={st}"));
+    let results = json!({ "title": "headphones - Shop", "text": "Wireless Headphones\n$59", "links": [{ "text": "Wireless Headphones", "url": "https://www.shop.example/p/1" }] });
+    assert!(!goal::says_none_asked(&results, &given, url, "/site/searchpage.jsp?st={st}"));
+}
+
 /// A route learned by typing takes its word from a box, not from the page's address, so an address says nothing of
 /// what to put in it. The goal does: said again with another word where the learned goal spelled the route's own, it
 /// names the input and its value. A goal that differs anywhere else, or says nothing in the word's place, names none.
