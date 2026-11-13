@@ -267,7 +267,12 @@ def read_answer(data):
         return {"kind": kind, "lines": lines, "head": f"{data.get('title') or ''}\n{text[:1500]}", "count": len(records) if len(records) >= 3 else None}
     records = largest_records(data)
     if records:
-        return {"kind": "records", "lines": [record_title(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records], "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
+        lines = [record_title(r) or json.dumps(r, sort_keys=True, ensure_ascii=False)[:200] for r in records]
+        # A name every record shares names none of them (each result's own site, the same on every one): the records are
+        # then read by all they say, or every search of that site reads as one answer.
+        if len(records) >= 3 and len(set(lines)) == 1:
+            lines = [json.dumps(r, sort_keys=True, ensure_ascii=False)[:SAMPLE_CHARS] for r in records]
+        return {"kind": "records", "lines": lines, "head": json.dumps(data, ensure_ascii=False)[:600], "count": len(records)}
     return {"kind": "object", "lines": [f"{k}: {str(v)[:120]}" for k, v in data.items()] if isinstance(data, dict) else [str(data)[:200]], "head": json.dumps(data, ensure_ascii=False)[:600], "count": None}
 
 

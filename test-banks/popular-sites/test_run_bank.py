@@ -158,6 +158,18 @@ class EvidenceTests(unittest.TestCase):
     def test_a_records_own_name_beats_a_title_deeper_in_it(self):
         self.assertEqual(record_title({"name": "Ana Lim", "profile": {"title": "Ms"}}), "Ana Lim")
 
+    def test_a_name_every_record_shares_names_none_of_them(self):
+        def answer(word):
+            return {"results": [{"fields": {"site_name": "Help Centre"}, "highlight": {"title": [f"<mark>{word}</mark> basics {n}"]}} for n in range(4)]}
+        read = {step: (word, read_answer(answer(word))) for step, word in (("first", "domains"), ("replay", "themes"))}
+        self.assertEqual(len(set(read["first"][1]["lines"])), 4, "each record reads as what it says, not as the site they share")
+        own = compare(read)
+        self.assertEqual(own["first"]["own_lines"], 4)
+        self.assertEqual(judge_check("first", "domains", read["first"][1], own["first"], True), ("pass", None))
+        # Records that name themselves are read by their names, as before.
+        named = read_answer({"results": [{"title": f"Story {n}"} for n in range(4)]})
+        self.assertEqual(named["lines"], [f"Story {n}" for n in range(4)])
+
     def test_of_two_lists_as_long_the_one_that_names_itself_is_the_records(self):
         slots = [{"component_id": f"950463{n}-sponsored-{n}"} for n in range(3)]
         products = [{"item": {"product_description": {"title": f"LEGO set {n}"}}} for n in range(3)]

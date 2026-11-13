@@ -2,6 +2,9 @@
 # Runs the regression bank on a scratch node built from the current checkout, then counts its calls by rung.
 #   sh scripts/harness/bank-run.sh <scratch folder> <census file> [sites csv]
 #
+# Each answer's own lines are kept in <scratch folder>/samples, outside the repository: read them before trusting a
+# verdict, which is the rule's and no person's. KEEP_NODE=1 leaves the scratch node running afterwards, to ask it more.
+#
 # Keep <scratch folder> short (the browser's socket path holds it). CHROME names the browser when none is on the path.
 # It goes to live sites, read only, at the bank's own pace: run it alone, and not while anything else is building.
 set -eu
@@ -29,14 +32,14 @@ stop_node() {
   pkill -P "$pid" 2>/dev/null || true
   kill "$pid" 2>/dev/null || true
 }
-trap stop_node EXIT
+[ "${KEEP_NODE:-0}" = 1 ] || trap stop_node EXIT
 
 cd "$bank"
 echo "$sites" | tr ',' '\n' | paste -d, - - - - - | sed 's/,*$//' | while read -r batch; do
   echo "== batch $batch"
   python3 run_bank.py run --node http://127.0.0.1:17810 --token-file "$dir/token" --cases search-cases.json \
     --sites "$batch" --seed "$(date -u +%F)" --out "$dir/reads.json" --node-home "$dir/home/node" \
-    --node-log "$dir/node.log" --guard-log "$dir/guard.log" 2>&1 | tail -4 || echo "batch failed: $batch"
+    --node-log "$dir/node.log" --guard-log "$dir/guard.log" --samples "$dir/samples" 2>&1 | tail -4 || echo "batch failed: $batch"
 done
 python3 run_bank.py compare --out "$dir/reads.json" --summary "$dir/reads.md" || true
 python3 run_bank.py census --node-home "$dir/home/node" --out "$dir/reads.json" --commit "$(git -C "$root" rev-parse --short HEAD)" --census "$census"
