@@ -143,6 +143,12 @@ pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stu
 impl Draft<'_> {
     /// Writes what is made over the request into it.
     pub fn finish(self, world: &mut dyn World) -> Result<Built, Stuck> {
+        self.finish_keeping(world).map_err(|(stuck, _)| stuck)
+    }
+
+    /// [`Draft::finish`], keeping the request as far as it was built when a value made over it could not be: a caller
+    /// that names the request in what it says of the failure names it as it then stood.
+    pub fn finish_keeping(self, world: &mut dyn World) -> Result<Built, (Stuck, Built)> {
         let Draft { mut built, waiting, host } = self;
         for (hole, from) in waiting {
             let mut first: Option<Why> = None;
@@ -161,7 +167,7 @@ impl Draft<'_> {
                                 built.url.query_pairs_mut().clear().extend_pairs(others).append_pair(key, &value);
                             }
                             // A value made over the request and sent in its body would change what it was made over.
-                            _ => return Err(Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }),
+                            _ => return Err((Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }, built)),
                         }
                         built.made.push((hole.at.clone(), way.rung));
                     }
@@ -175,7 +181,7 @@ impl Draft<'_> {
                 break;
             }
             if !done {
-                return Err(Stuck { at: Some(hole.at.clone()), why: first.unwrap_or(Why::Needs(5)) });
+                return Err((Stuck { at: Some(hole.at.clone()), why: first.unwrap_or(Why::Needs(5)) }, built));
             }
         }
         Ok(built)

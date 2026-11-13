@@ -752,7 +752,43 @@ pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
     Ok(graph)
 }
 
-/// The world of one replay: the caller's values, the transport's session, and the replies the call has had so far.
+/// The clock and the chance one step of a call is made with: read once, and handed to every maker of that step's
+/// values, the body's filler and the graph's own loops alike, so a digest over a reading of the clock or a run of
+/// random digits is the same digest whichever made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// Milliseconds since 1970.
+    pub now: u64,
+    /// Where the step's random digits start.
+    pub seed: u64,
+}
+
+static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Reading {
+    /// A reading of the clock now, and a seed of chance no other reading shares.
+    pub fn take() -> Reading {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        Reading { now: crate::fresh::now_millis() as u64, seed: nanos ^ (std::process::id() as u64) << 32 ^ DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The step's random digits, drawn in turn: every maker that draws the same counts in the same order gets the same
+    /// digits.
+    pub fn chance(&self) -> impl FnMut(usize) -> String {
+        let mut state = self.seed | 1;
+        move |n| {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    char::from(b'0' + ((state >> 33) % 10) as u8)
+                })
+                .collect()
+        }
+    }
+}
+
+/// The world of one replay: the caller's values, the transport's session, the replies the call has had so far, and
+/// the step's reading of the clock and of chance.
 pub struct Replaying<'a, F: Fetch + ?Sized> {
     pub graph: &'a Graph,
     pub inputs: &'a HashMap<String, String>,
@@ -760,9 +796,10 @@ pub struct Replaying<'a, F: Fetch + ?Sized> {
     pub responses: &'a HashMap<usize, Exchange>,
     /// A new reading for each id the walk's page made up, the same in every step of the call.
     pub fresh: &'a HashMap<String, String>,
+    pub reading: Reading,
+    /// The step's random digits, as `reading` draws them.
+    pub chance: Box<dyn FnMut(usize) -> String + 'a>,
 }
-
-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     fn slot(&self, name: &str) -> Option<String> {
@@ -791,20 +828,11 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     }
 
     fn now_ms(&self) -> u64 {
-        crate::fresh::now_millis() as u64
+        self.reading.now
     }
 
     fn digits(&mut self, n: usize) -> String {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
-            ^ (std::process::id() as u64) << 32
-            ^ DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut state = seed | 1;
-        (0..n)
-            .map(|_| {
-                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-                char::from(b'0' + ((state >> 33) % 10) as u8)
-            })
-            .collect()
+        (self.chance)(n)
     }
 
     fn file(&self, named: &str, fact: route::FileFact) -> Result<String, String> {
@@ -826,27 +854,63 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     }
 }
 
-/// Whether a replay also fills the body made from its graph and compares the two.
-fn shadowing() -> bool {
+/// Whether a replay also builds each step's request the other way, and holds the two to each other: in this crate's
+/// tests, and wherever `UNBROWSE_FILL_SHADOW` is set.
+pub(crate) fn shadowing() -> bool {
     cfg!(test) || std::env::var_os("UNBROWSE_FILL_SHADOW").is_some()
 }
 
-/// What the body made from `graph` builds for `step` on this call, up to the values made over the request itself.
-/// None when no comparison is being made.
-pub(crate) fn shadow<F: Fetch + ?Sized>(
+/// The request the body made from `graph` builds for `step` on this call, the values made over the request written
+/// into it (`route::start`, then `finish`). Where it stops, the request as far as it was built when it stopped, where
+/// it got that far.
+pub(crate) fn filled<F: Fetch + ?Sized>(
     graph: &Graph,
     step: &Step,
     inputs: &HashMap<String, String>,
     fetch: &F,
     responses: &HashMap<usize, Exchange>,
     fresh: &HashMap<String, String>,
-) -> Option<Result<route::Built, route::Stuck>> {
-    if !shadowing() {
-        return None;
-    }
+    reading: Reading,
+) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
     let body = step_of(graph, step);
-    let mut world = Replaying { graph, inputs, fetch, responses, fresh };
-    Some(route::start(&body, &mut world).map(|draft| draft.built))
+    let mut world = Replaying { graph, inputs, fetch, responses, fresh, reading, chance: Box::new(reading.chance()) };
+    let draft = route::start(&body, &mut world).map_err(|stuck| (stuck, None))?;
+    draft.finish_keeping(&mut world).map_err(|(stuck, built)| (stuck, Some(built)))
+}
+
+/// The rung a request the filler built was made at (`Built::rung`), as replay counts rungs.
+pub(crate) fn rung_of(built: &route::Built) -> crate::rung::Rung {
+    use crate::rung::Rung;
+    match built.rung() {
+        0 => Rung::Walk,
+        1 => Rung::Expression,
+        2 => Rung::Function,
+        3 => Rung::Bundle,
+        4 => Rung::Page,
+        _ => Rung::Browser,
+    }
+}
+
+/// What replay says when the body's filler stops at a step (`n`, 1-based): the error replay gives for that case, and
+/// whether it is a value the page did not hand over, which replay steps past where nothing after reads it. `url` is
+/// the request as far as it was built, where a value made over it was what failed.
+pub(crate) fn refusal_of(stuck: &route::Stuck, n: usize, step: &Step, built: Option<&route::Built>) -> (ReplayError, bool) {
+    use route::Why;
+    let loc = || stuck.at.as_ref().map(loc_of).unwrap_or(Loc::Url);
+    let url = || step.url.clone();
+    match &stuck.why {
+        Why::Slot(name) => (ReplayError::MissingInput(name.clone()), false),
+        // A value of a field: what replay's fields would not have found either, and may step past.
+        Why::Source { .. } | Why::Short => (ReplayError::SourceMissing { step: n, url: url(), loc: loc() }, true),
+        // A list with a hole in it, as the body is written: replay says it the same way, and does not step past it.
+        Why::Gap | Why::NotWrapped => (ReplayError::SourceMissing { step: n, url: url(), loc: loc() }, false),
+        Why::File { slot, reason } => (ReplayError::File { input: slot.clone(), reason: reason.clone() }, false),
+        Why::Needs(_) | Why::NotSent(_) | Why::Unbuilt => (ReplayError::NeedsBrowser { step: n, url: built.map(|b| b.url.to_string()).unwrap_or_else(url), loc: loc() }, false),
+        Why::Body => (ReplayError::UnsupportedBody { step: n, url: url() }, false),
+        Why::Breaks { part } => (ReplayError::BreaksBody { step: n, url: url(), part: part.clone() }, false),
+        Why::BadUrl(why) => (ReplayError::BadUrl(why.clone()), false),
+        Why::OtherOrigin { own, to } => (ReplayError::Transport(format!("an earlier answer handed {own} over to {to}, another origin: the node doesn't send it there")), false),
+    }
 }
 
 #[cfg(test)]
@@ -865,46 +929,50 @@ fn differs(step: &Step, what: String) {
     eprintln!("   [fill] {said}");
 }
 
-/// Holds the filler to the request replay built for a step.
-pub(crate) fn same_request(shadow: &Option<Result<route::Built, route::Stuck>>, step: &Step, req: &Request) {
-    let Some(shadow) = shadow else { return };
-    #[cfg(test)]
-    HELD.with(|held| held.set((held.get().0 + 1, held.get().1)));
-    let built = match shadow {
-        Ok(built) => built,
-        Err(stuck) => return differs(step, format!("replay built a request, and the filler stopped ({stuck})")),
-    };
-    if built.method != req.method {
-        differs(step, format!("the method: {} against {}", built.method, req.method));
-    }
-    if built.url != req.url {
-        differs(step, format!("the address: {} against {}", built.url, req.url));
-    }
-    if built.headers != req.headers {
-        differs(step, format!("the headers: {:?} against {:?}", built.headers, req.headers));
-    }
-    if built.body.as_deref().map(str::as_bytes) != req.body.as_deref() {
-        differs(step, format!("the body: {:?} against {:?}", built.body, req.text()));
-    }
-}
-
-/// Holds the filler to replay's refusal to build a step: both stop, at the same place, for the same kind of reason.
-pub(crate) fn same_refusal(shadow: &Option<Result<route::Built, route::Stuck>>, step: &Step, refusal: &ReplayError) {
-    let Some(shadow) = shadow else { return };
-    #[cfg(test)]
-    HELD.with(|held| held.set((held.get().0, held.get().1 + 1)));
-    let stuck = match shadow {
-        Err(stuck) => stuck,
-        Ok(_) => return differs(step, format!("replay stopped ({refusal}), and the filler built a request")),
-    };
-    let same = match (refusal, &stuck.why) {
-        (ReplayError::MissingInput(name), route::Why::Slot(slot)) => name == slot,
-        (ReplayError::SourceMissing { loc, .. }, route::Why::Source { .. } | route::Why::Short | route::Why::Gap) => stuck.at.as_ref() == Some(&place_of(loc)),
-        (ReplayError::File { input, .. }, route::Why::File { slot, .. }) => input == slot,
-        _ => false,
-    };
-    if !same {
-        differs(step, format!("replay stopped ({refusal}), and the filler stopped for another reason ({stuck})"));
+/// Holds the body's filler and the graph's own builders to each other on one step, whichever of them sent: the same
+/// finished request (its method, address, headers and body, the values made over it written in) at the same rung, or
+/// the same refusal at the same place. `fields` is what the graph's builders made: the request and its rung, or the
+/// error replay gives.
+pub(crate) fn held_alike(step: &Step, filled: &Result<route::Built, (route::Stuck, Option<route::Built>)>, fields: Result<(&Request, crate::rung::Rung), &ReplayError>) {
+    match (filled, fields) {
+        (Ok(built), Ok((req, rung))) => {
+            #[cfg(test)]
+            HELD.with(|held| held.set((held.get().0 + 1, held.get().1)));
+            if built.method != req.method {
+                differs(step, format!("the method: {} against {}", built.method, req.method));
+            }
+            if built.url != req.url {
+                differs(step, format!("the address: {} against {}", built.url, req.url));
+            }
+            if built.headers != req.headers {
+                differs(step, format!("the headers: {:?} against {:?}", built.headers, req.headers));
+            }
+            if built.body.as_deref().map(str::as_bytes) != req.body.as_deref() {
+                differs(step, format!("the body: {:?} against {:?}", built.body, req.text()));
+            }
+            if rung_of(built) != rung {
+                differs(step, format!("the rung: {:?} against {rung:?}", rung_of(built)));
+            }
+        }
+        (Err((stuck, _)), Ok(_)) => differs(step, format!("replay built a request, and the filler stopped ({stuck})")),
+        (Ok(_), Err(refusal)) => differs(step, format!("replay stopped ({refusal}), and the filler built a request")),
+        (Err((stuck, built)), Err(refusal)) => {
+            #[cfg(test)]
+            HELD.with(|held| held.set((held.get().0, held.get().1 + 1)));
+            // The same kind of refusal, at the same place: replay's error for the filler's stop, read the same way.
+            let (theirs, _) = refusal_of(stuck, 0, step, built.as_ref());
+            // Where it stopped: the place, the caller's value, or the part of the body.
+            let place = |e: &ReplayError| match e {
+                ReplayError::SourceMissing { loc, .. } | ReplayError::NeedsBrowser { loc, .. } => Some(loc.to_string()),
+                ReplayError::MissingInput(name) | ReplayError::File { input: name, .. } => Some(name.clone()),
+                ReplayError::BreaksBody { part, .. } => Some(part.clone()),
+                _ => None,
+            };
+            let same = std::mem::discriminant(&theirs) == std::mem::discriminant(refusal) && place(&theirs) == place(refusal);
+            if !same {
+                differs(step, format!("replay stopped ({refusal}), and the filler stopped for another reason ({stuck})"));
+            }
+        }
     }
 }
 
@@ -1101,7 +1169,7 @@ pub(crate) mod tests {
         let step = &graph.steps[0];
         let theirs = Request { method: "GET".into(), url: "https://shop.example/api/search?q=desk&n=10".parse().unwrap(), exchange: 0, headers: vec![], body: None };
         let ours = route::Built { method: "GET".into(), url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(), headers: vec![], body: None, made: vec![] };
-        same_request(&Some(Ok(ours)), step, &theirs);
+        held_alike(step, &Ok(ours), Ok((&theirs, crate::rung::Rung::Walk)));
     }
 
     /// A graph said as a body and read back is the same body, and names what the graph names.
