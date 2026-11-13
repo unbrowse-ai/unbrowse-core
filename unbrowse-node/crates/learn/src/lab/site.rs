@@ -199,7 +199,7 @@ mod tests {
     }
 
     fn step(method: &str, writes: bool) -> (route::Step, route::Built) {
-        let step = route::Step { id: "s".into(), method: method.into(), url: "https://shop.example/api/x".into(), holes: vec![], body: None, expect: 200, script: None, page: false, writes, lifetime: None, shape: None };
+        let step = route::Step { id: "s".into(), method: method.into(), url: "https://shop.example/api/x".into(), holes: vec![], body: None, expect: 200, script: None, page: false, writes, on_load: false, lifetime: None, shape: None };
         let built = route::Built { method: method.into(), url: "https://shop.example/api/x".parse().unwrap(), headers: vec![], body: None, made: vec![] };
         (step, built)
     }

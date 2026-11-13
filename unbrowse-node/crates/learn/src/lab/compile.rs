@@ -155,6 +155,8 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
         script: (!page).then_some(route::Caller { origin: from }),
         page: false,
         writes: true,
+        // Whether the page sent it by itself as it loaded is not read from a walk here yet.
+        on_load: false,
         lifetime: None,
         // The shape of its reply, as a graph's step keeps it (`graph::build`): one reader for both.
         shape: crate::graph::answer_shape(e, &inputs_of(&lab.walks[0])),

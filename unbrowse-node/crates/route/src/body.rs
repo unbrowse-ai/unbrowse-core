@@ -71,6 +71,11 @@ pub struct Step {
     /// The step may change what the site holds. It is never sent to try something and never sent twice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes: bool,
+    /// The page sent this call by itself as it loaded, before anything was done on it, and was answered with data:
+    /// every visit to the page sends it again. What the node's caller reads of a step beside its address: such a call
+    /// only asks, and one that nothing after it reads need not be sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_load: bool,
     /// Seconds the step's reply stays good for the same values (`learn.lifetime`). None: asked on every call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u64>,
