@@ -104,5 +104,10 @@ The vault keeps no card security code unless you choose to: a checkout that asks
 page, and a route call that needs one is refused. Card rules (PCI DSS) forbid keeping a code after a payment is
 authorised, even encrypted. To keep them anyway, so agents pay without you, turn on Keep card security codes in Settings
 or run `unbrowse-node vault card codes on`; a card added from then on keeps its code. Turning it off forgets every code.
+A payment that asks waits on your yes in the node's dialog on this machine's screen (or the owner passphrase on its
+terminal). To answer away from the machine, run `unbrowse-node vault card approver sdk` there once and say yes in the
+dialog: from then on a program holding the owner token, such as the daemon hub's Telegram bot, may approve one waiting
+payment it names (`hands_give_back` with the ask's id), with no dialog. Each approval is in Activity, saying where it came
+from. It covers card payments only; `unbrowse-node vault card approver dialog` turns it off.
 
 Related: [Unbrowse a site](unbrowse-a-site.md) · [CLI.md §2](../CLI.md#vault).

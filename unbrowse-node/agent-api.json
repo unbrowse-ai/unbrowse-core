@@ -2126,6 +2126,12 @@
               "items": {
                 "type": "string"
               }
+            },
+            "amount": {
+              "type": "number"
+            },
+            "over": {
+              "type": "string"
             }
           },
           "required": [
@@ -3364,6 +3370,26 @@
         "on",
         "never",
         "passkeys"
+      ],
+      "additionalProperties": false
+    },
+    "PaymentApprover": {
+      "title": "PaymentApprover",
+      "type": "object",
+      "properties": {
+        "approver": {
+          "type": "string",
+          "enum": [
+            "dialog",
+            "sdk"
+          ]
+        },
+        "since": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "approver"
       ],
       "additionalProperties": false
     },
@@ -6892,7 +6918,7 @@
     },
     {
       "command": "hands_give_back",
-      "description": "Gives a page back to the agents, telling the one that asked whether the owner did what it needed.",
+      "description": "Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered (\"Telegram\"), for the activity they read.",
       "input": {
         "type": "object",
         "properties": {
@@ -6902,6 +6928,18 @@
           "done": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "ask": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "via": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -7500,6 +7538,34 @@
       "sdk": {
         "ts": "passkeys",
         "py": "passkeys"
+      }
+    },
+    {
+      "command": "payment_approver",
+      "description": "Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "approver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "dialog",
+              "sdk",
+              null
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/PaymentApprover"
+      },
+      "sdk": {
+        "ts": "paymentApprover",
+        "py": "payment_approver"
       }
     },
     {
