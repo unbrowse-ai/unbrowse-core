@@ -20,6 +20,7 @@ pub mod graph;
 pub mod http;
 pub mod identity;
 pub mod judge;
+pub mod lab;
 pub mod ledger;
 pub mod mint;
 pub mod page;

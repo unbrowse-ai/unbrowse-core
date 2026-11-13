@@ -28,7 +28,7 @@ pub fn step_id(exchange: usize) -> String {
     format!("x{exchange}")
 }
 
-fn exchange_of(step: &str) -> Option<usize> {
+pub(crate) fn exchange_of(step: &str) -> Option<usize> {
     step.strip_prefix('x')?.parse().ok()
 }
 
@@ -45,7 +45,7 @@ pub fn place_of(loc: &Loc) -> Place {
     }
 }
 
-fn at_of(at: &At) -> route::At {
+pub(crate) fn at_of(at: &At) -> route::At {
     match at {
         At::Json { pointer } => route::At::Json { pointer: pointer.clone() },
         At::Header { name } => route::At::Header { name: name.clone() },
@@ -54,7 +54,7 @@ fn at_of(at: &At) -> route::At {
     }
 }
 
-fn at_back(at: &route::At) -> At {
+pub(crate) fn at_back(at: &route::At) -> At {
     match at {
         route::At::Json { pointer } => At::Json { pointer: pointer.clone() },
         route::At::Header { name } => At::Header { name: name.clone() },

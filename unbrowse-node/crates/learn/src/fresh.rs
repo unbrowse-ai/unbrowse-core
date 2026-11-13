@@ -47,7 +47,7 @@ pub fn make(clock: Clock, n: usize) -> String {
 }
 
 /// An HTTP date (`Sat, 31 Oct 2026 02:42:19 GMT`) as seconds since the epoch.
-fn http_date(v: &str) -> Option<i64> {
+pub(crate) fn http_date(v: &str) -> Option<i64> {
     let parts: Vec<&str> = v.split_whitespace().collect();
     let [_, day, month, year, time, ..] = parts.as_slice() else { return None };
     let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
