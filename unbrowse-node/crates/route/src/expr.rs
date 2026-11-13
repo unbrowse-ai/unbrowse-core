@@ -75,8 +75,10 @@ pub enum Expr {
     /// The text an encoded value holds.
     Unwrapped { of: Box<Expr>, how: Wrap },
     /// A longer value with `now` where the walk's `was` stood whole. With `inside`, the longer value is a text encoded
-    /// again: `now` goes into the text and the text is encoded back. A value that already says `now`, or a `now`
-    /// the caller did not give, leaves it as it is.
+    /// again: `now` goes into the text and the text is encoded back. A `now` the caller did not give leaves the value
+    /// as it is. So does a value read from an earlier reply that already says `now`: the site wrote it for this
+    /// call. The walk's own text is never left for saying `now` somewhere else (a key of the JSON the word rides
+    /// in): the caller's word goes where the walk's stood.
     Swap {
         within: Box<Expr>,
         was: String,
@@ -621,12 +623,15 @@ impl Expr {
                     Ok(_) | Err(Why::Slot(_)) => return Ok(Is(value)),
                     Err(why) => return Err(why),
                 };
+                // Only a value this call read from a reply may say `now` already.
+                let fresh = !within.reads().is_empty();
+                let said = |text: &str| fresh && text.contains(&now);
                 match inside {
-                    Some(wrap) => match wrap.open(&value).filter(|text| !text.contains(&now)) {
+                    Some(wrap) => match wrap.open(&value).filter(|text| !said(text)) {
                         Some(text) => Is(wrap.close(&swapped(&text, was, &now))),
                         None => Is(value),
                     },
-                    None if !value.contains(&now) => Is(swapped(&value, was, &now)),
+                    None if !said(&value) => Is(swapped(&value, was, &now)),
                     None => Is(value),
                 }
             }

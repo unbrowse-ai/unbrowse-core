@@ -992,19 +992,23 @@ fn realize(
         out.push((f.loc.clone(), value));
     }
     // What the caller asks now goes where the walk's own value rode inside a longer one. A value taken from a fresh
-    // answer may say it already.
+    // answer may say it already, and is left as the site wrote it. The walk's own text is never left for saying it
+    // somewhere else (a key of the JSON the word rides in, an earlier search a history holds): asked for `query`, a
+    // call whose walked value was `{"query":"lamp"}` searches for `query`, not for the walk's lamp.
     for h in &step.held {
         let Some(now) = inputs.get(&h.input).map(|v| h.written.write(v)) else { continue };
+        let fresh = step.fields.iter().any(|f| f.loc == h.loc && matches!(f.class, Class::Derived { .. }));
         let Some((_, v)) = out.iter_mut().find(|(l, _)| *l == h.loc) else { continue };
+        let said = |text: &str| fresh && text.contains(&now);
         match h.inside {
             // The value is a text encoded again: the caller's word goes into the text, and the text is encoded back the
             // same way (`learn.derivation`).
             Some(wrap) => {
-                if let Some(text) = wrap.open(v).filter(|text| !text.contains(&now)) {
+                if let Some(text) = wrap.open(v).filter(|text| !said(text)) {
                     *v = wrap.close(&crate::graph::swapped(&text, &h.sits, &now));
                 }
             }
-            None if !v.contains(&now) => *v = crate::graph::swapped(v, &h.sits, &now),
+            None if !said(v) => *v = crate::graph::swapped(v, &h.sits, &now),
             None => {}
         }
     }

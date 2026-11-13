@@ -289,6 +289,23 @@ fn the_callers_word_goes_where_the_walks_stood_in_a_longer_value() {
     assert_eq!(Wrap::Base64.open(&sent).as_deref(), Some(r#"{"q":"desk","n":10}"#));
 }
 
+/// The walk's own text may say the caller's new word somewhere else: as a key of the JSON the word rides in, or as
+/// an earlier search a history holds. The word still goes where the walk's stood. Only a value this call read from
+/// a reply, which the site wrote for this call, is left for saying it already.
+#[test]
+fn a_word_the_walked_value_says_elsewhere_is_still_written_where_the_walks_stood() {
+    let swap = |within: Expr| Expr::Swap { within: Box::new(within), was: "lamp".into(), now: Box::new(Expr::Written { of: Box::new(Expr::Given { name: "q".into() }), how: How::Json }), inside: None };
+    let walked = step("GET", "https://shop.example/gql", vec![hole(Place::Query("variables".into()), swap(Expr::text(r#"{"query":"lamp","past":["desk"]}"#)))]);
+    let sent = |word: &str| built(&walked, &mut Hand::default().slot("q", word)).url.query_pairs().next().unwrap().1.into_owned();
+    assert_eq!(sent("query"), r#"{"query":"query","past":["desk"]}"#, "asked for a word that is a key of the value");
+    assert_eq!(sent("desk"), r#"{"query":"desk","past":["desk"]}"#, "asked for a word the value holds elsewhere");
+    // Read from a reply that already says the caller's word: the site's own text for this call, sent as it is.
+    let read = step("GET", "https://shop.example/gql", vec![hole(Place::Query("cursor".into()), swap(Expr::Read { step: "page".into(), at: At::Json { pointer: "/cursor".into() } }))]);
+    let from = |reply: &str| built(&read, &mut Hand::default().slot("q", "desk").reply("page", &[("/cursor", reply)])).url.query_pairs().next().unwrap().1.into_owned();
+    assert_eq!(from("after:desk:lamp:20"), "after:desk:lamp:20", "the reply says the word already");
+    assert_eq!(from("after:lamp:20"), "after:desk:20", "the reply says the walk's word: the caller's goes there");
+}
+
 #[test]
 fn a_piece_of_the_callers_value_is_cut_from_what_they_give_now() {
     let piece = |from, len| Expr::Slice { of: Box::new(Expr::Given { name: "when".into() }), from, len };

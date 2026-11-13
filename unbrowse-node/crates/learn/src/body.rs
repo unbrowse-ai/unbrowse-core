@@ -1028,10 +1028,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn one_call() -> Graph {
-        let search = Exchange {
+    /// A search call a page's script made at `url`, as a walk holds it.
+    fn searched(url: &str) -> Exchange {
+        Exchange {
             method: "GET".into(),
-            url: "https://shop.example/api/search?q=lamp&n=10".parse().unwrap(),
+            url: url.parse().unwrap(),
             request_headers: vec![("x-client".into(), "web".into())],
             request_body: None,
             status: 200,
@@ -1040,8 +1041,43 @@ pub(crate) mod tests {
             response_mime: "application/json".into(),
             resource_type: Some("XHR".into()),
             main_frame: None,
-        };
+        }
+    }
+
+    fn one_call() -> Graph {
+        let search = searched("https://shop.example/api/search?q=lamp&n=10");
         crate::graph::build(&[crate::trace::Trace { exchanges: vec![search], inputs: vec![crate::trace::Input::new("q", "lamp")] }], |_| true).unwrap()
+    }
+
+    /// A transport that keeps the address of every request it is asked for.
+    #[derive(Default)]
+    struct Asked(Vec<url::Url>);
+    impl Fetch for Asked {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.0.push(req.url.clone());
+            Empty { jar: false }.fetch(req)
+        }
+    }
+
+    /// A caller's word that the walked value already says somewhere else (a key of the JSON it rides in) is still
+    /// written where the walk's word stood: asked for `query`, the call searches for `query`, and not for the
+    /// walk's word again. The replay and the body's filler agree on it, as on every request.
+    #[test]
+    fn a_callers_word_the_walked_value_says_elsewhere_is_still_written_where_the_walks_stood() {
+        let variables = r#"{"query":"gaza","start":1}"#;
+        let page = Exchange { url: "https://www.news.example/search/gaza".parse().unwrap(), response_body: Some("<html></html>".into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), ..searched("https://www.news.example/") };
+        let call = searched(&format!("https://www.news.example/graphql?operationName=SearchQuery&variables={}", url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()));
+        let graph = crate::graph::build(&[crate::trace::Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "gaza")] }], |e| e.url.path() == "/graphql").unwrap();
+        assert!(graph.steps.last().unwrap().held.iter().any(|h| h.input == "q" && h.sits == "gaza"), "the word rides inside the JSON: {:?}", graph.steps.last().unwrap().held);
+        let sent = |word: &str| {
+            let mut asked = Asked::default();
+            let _ = crate::replay::replay(&graph, &HashMap::from([("q".to_string(), word.to_string())]), &mut asked);
+            let call = asked.0.iter().find(|u| u.path() == "/graphql").expect("the call was made").clone();
+            call.query_pairs().find(|(k, _)| k == "variables").map(|(_, v)| v.into_owned()).unwrap_or_default()
+        };
+        assert_eq!(sent("syria"), r#"{"query":"syria","start":1}"#);
+        assert_eq!(sent("query"), r#"{"query":"query","start":1}"#, "a word the walked value says as its own key");
+        assert_eq!(sent("start"), r#"{"query":"start","start":1}"#);
     }
 
     /// The comparison is live in this crate's tests: a replay here is a request the filler was held to.
