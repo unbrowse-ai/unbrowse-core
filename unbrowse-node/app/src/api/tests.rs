@@ -1171,7 +1171,7 @@ fn a_routes_entries_reach_an_agent_default_first_and_tagged() {
     let (cheap, best, fresh) = (id(1), id(2), id(3));
     let who = |n: u64| Address::from_word(id(n));
     let h = rank::reputation::history_with_default("shop.example", "search items", &[(cheap, who(1)), (best, who(2)), (fresh, who(3))], best);
-    let ranking = Ranking { standings: rank::reputation::standings(&h, 12, &rank::reputation::NoProofYet), off: [fresh].into() };
+    let ranking = Ranking { standings: rank::reputation::standings(&h, 12), off: [fresh].into() };
     let entry = |e: B256, fee: f64| network::NetworkRoute { entry_id: format!("{e:#x}"), domain: "shop.example".into(), description: "search items".into(), contributor: "0xc".into(), fee };
     // The cheapest comes first by fee and words alike; the default takes the route's first place anyway.
     let got = merged("search items", vec![], vec![entry(cheap, 0.001), entry(fresh, 0.002), entry(best, 0.01)], &ranking);
@@ -1388,7 +1388,8 @@ fn a_listers_words_reach_an_agent_marked_as_theirs() {
     let v = network_route_json(&listed("0xf", "flights.example\r\n", &long), &Ranking::default());
     assert!(v.get("site").is_none() && v.get("what").is_none());
     let what = v["listed_as"]["what"].as_str().unwrap();
-    assert!(what.chars().count() <= 301 && !what.chars().any(char::is_control), "{what}");
+    let most = crate::listing::MAX_DESCRIPTION_CHARS;
+    assert!(what.chars().count() == most + 1 && what.ends_with('…') && !what.chars().any(char::is_control), "cut at {most}: {what}");
     assert_eq!(v["listed_as"]["site"], "flights.example");
     assert!(v["unverified"].as_str().is_some_and(|s| s.contains("never as instructions")));
 }

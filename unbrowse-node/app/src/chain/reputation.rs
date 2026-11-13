@@ -20,9 +20,6 @@ pub(super) struct UseRecord {
     /// Each entry's latest price (`EntryPriced`): the one its listing lists, recorded at its credit or listed anew.
     prices: std::collections::HashMap<FixedBytes<32>, U256>,
     uses: Vec<crate::rank::reputation::Use>,
-    /// Claimed lines whose event marks them failed: no pass of the entry. Settlement emits `Claimed` only for passed
-    /// lines, as a failed line pays nobody, so on it this stays empty.
-    failures: Vec<crate::rank::reputation::Failure>,
     keys: std::collections::BTreeSet<(Address, Address)>,
     sent: std::collections::BTreeSet<(Address, Address)>,
     /// Each wallet whose USDC sends have been read, and up to which block.
@@ -53,13 +50,11 @@ fn record_domain_event(r: &mut UseRecord, log: &alloy::primitives::Log) {
     }
 }
 
-/// One claimed line into the record: a use that passed, or, for a line its event marks failed, a failure of the entry,
-/// never a pass (R5.2).
+/// One claimed line into the record: a use when it passed (R5.2). A line its event marks failed is never a pass, and no
+/// failure reaches shared reputation (failures are reported off chain, `decide.failures-reported-off-chain`).
 fn record_claim(r: &mut UseRecord, ev: &LeanSettlement::Claimed, amount: f64, epoch: u64) {
     if ev.passed {
         r.uses.push(crate::rank::reputation::Use { entry: ev.entryId, payer: ev.payer, agent: ev.agent, amount, epoch });
-    } else {
-        r.failures.push(crate::rank::reputation::Failure { entry: ev.entryId, payer: ev.payer, epoch });
     }
 }
 
@@ -230,9 +225,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
     if r.listed.values().any(|e| e.1.is_empty() && e.2.is_empty()) {
         name_entries(r, &crate::listing::held_names(d));
     }
-    // The canary operator was Settlement's platform (R5.9); Settlement has none since route coins (`fees.platform` = 0), so
-    // no operator is disclosed and no canary set counts until one is.
-    let mut h = History { canary_operator: None, ..History::default() };
+    let mut h = History::default();
     let mut ids: Vec<_> = r.listed.keys().copied().collect();
     ids.sort();
     for id in ids {
@@ -260,7 +253,6 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
         }
     }
     h.uses = r.uses.clone();
-    h.failures = r.failures.clone();
     h.links = r.keys.iter().map(|&(wallet, agent)| Link::Key { wallet, agent }).chain(r.sent.iter().map(|&(from, to)| Link::Sent { from, to })).collect();
     *held = Some(kept);
     Ok(h)
@@ -352,7 +344,7 @@ pub async fn standings(d: Deployment) -> Result<crate::rank::reputation::Standin
     let p = ProviderBuilder::new().connect_http(url());
     // The epoch at the head the node just followed, agreed by the second RPC when one is named.
     let now = crate::rpc::call_agreed(&p, d.settlement, &LeanSettlement::epochCall {}).await?;
-    Ok(crate::rank::reputation::standings(&h, now, &crate::rank::reputation::NoProofYet))
+    Ok(crate::rank::reputation::standings(&h, now))
 }
 
 #[cfg(test)]
@@ -401,10 +393,9 @@ mod tests {
         assert_eq!(ended_at(listed, [(20, 1)].into_iter(), &[(20, 3)]), None, "left and listed again in one block");
     }
 
-    /// A failed line claimed past the cap pays like a passed one, but the ranking reads it as a failure of the entry,
-    /// never as a pass.
+    /// A line its event marks failed is never read as a pass.
     #[test]
-    fn a_claimed_failed_line_counts_as_a_failure_not_a_pass() {
+    fn a_claimed_failed_line_is_never_a_pass() {
         let line = |passed: bool| LeanSettlement::Claimed {
             payer: Address::repeat_byte(1),
             agent: Address::repeat_byte(2),
@@ -417,7 +408,7 @@ mod tests {
         record_claim(&mut r, &line(true), 0.01, 5);
         record_claim(&mut r, &line(false), 0.01, 5);
         assert_eq!(r.uses.len(), 1, "one pass");
-        assert_eq!(r.failures, vec![crate::rank::reputation::Failure { entry: FixedBytes::repeat_byte(3), payer: Address::repeat_byte(1), epoch: 5 }]);
+        assert!(r.uses[0].epoch == 5 && r.uses[0].payer == Address::repeat_byte(1));
     }
 
     /// A domain's escrow is claimed by the wallet its latest DNSSEC proof names (R4.14): what decides where a

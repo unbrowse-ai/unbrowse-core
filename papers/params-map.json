@@ -128,16 +128,6 @@
       ]
     },
     {
-      "key": "rating.complaints_per_day",
-      "sites": [
-        {
-          "file": "unbrowse-node/app/src/rank/reputation.rs",
-          "pattern": "(?:pub(?:\\([a-z]+\\))? )?const COMPLAINTS_PER_DAY: usize = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-          "scale": 1
-        }
-      ]
-    },
-    {
       "key": "rating.local_demotion",
       "sites": [
         {
@@ -669,12 +659,12 @@
         "note": "USDC; spec: core uses the old 0.01 until the owner decides"
       }
     ],
-    "rating.canary_penalty": [
+    "routes.description_max": [
       {
-        "file": "unbrowse-node/app/src/rank/reputation.rs",
-        "pattern": "(?:pub(?:\\([a-z]+\\))? )?const CANARY_PENALTY: u64 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
+        "file": "unbrowse-node/app/src/listing.rs",
+        "pattern": "pub const MAX_DESCRIPTION_CHARS: usize = ([0-9][0-9_]*);",
         "scale": 1,
-        "note": "epochs ('the refund window')"
+        "note": "characters, a client rule (the owner's answer to Q12, decide.match-plan-answers): signed only within it, a longer received listing is never shown or ranked"
       }
     ],
     "rating.decay": [
@@ -707,15 +697,10 @@
     ],
     "fraud.detector": [
       {
-        "file": "unbrowse-settlement/src/lean/FraudCourt.sol",
-        "pattern": "uint32 (?:public|private|internal) constant DETECTOR = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-        "scale": 1,
-        "note": "pins unbrowse-detector/1"
-      },
-      {
         "file": "unbrowse-node/crates/detector/src/lib.rs",
         "pattern": "pub const VERSION_NUMBER: u32 = ([0-9][0-9_]*(?:\\.[0-9]+)?(?:e[0-9]+)?);",
-        "scale": 1
+        "scale": 1,
+        "note": "pins unbrowse-detector/1, which every listing is checked by (R6.15 (b), R6.36); the fraud court that also pinned it on chain is gone"
       }
     ],
     "listing.credit_final": [
@@ -753,7 +738,8 @@
     "privacy.relay": "open: no value in code",
     "ranking.evidence_cap": "open: no value in code",
     "ranking.link_recall_min": "proposed: pilot measurement rule, not in code",
-    "rating.canary_penalty": "open (text): code fixes 30 epochs, see open_in_code",
+    "rating.canary_penalty": "removed with canary commitments (the owner's answer to Q2, decide.match-plan-answers): Settlement names no canary operator since route coins, so core states no value",
+    "rating.complaints_per_day": "removed with shared failure complaints (the owner's answer to Q2, decide.match-plan-answers): no failure reaches shared reputation, failures are reported off chain, so core states no value",
     "rating.canary_share": "launch: no value in code (update.rs canary_share is the release channel, unrelated)",
     "rating.decay": "open (text): code fixes a 7-epoch half-life, see open_in_code",
     "rating.declared_fault": "open: no value in code",
@@ -762,7 +748,7 @@
     "rating.rebuttal_window": "open: no value in code",
     "refund.false_fail_gate": "client default not in code",
     "routes.binding_window": "proposed: no value in code",
-    "routes.description_max": "open: no value in code",
+    "routes.description_max": "open (text): code fixes 1,000 characters, see open_in_code",
     "routes.optout_recheck": "proposed: no value in code",
     "supply.minted_after_launch": "live token on Arc mainnet; not stated in core code",
     "supply.total": "live token on Arc mainnet; core's UNB.sol is a faucet test token with no supply constant",

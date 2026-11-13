@@ -183,9 +183,9 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | `ranking.switch_confidence` | 95% | `rank/reputation.rs` `SWITCH_CONFIDENCE = 0.95` | matches |
 | `ranking.switch_margin` | 0.02 | `rank/reputation.rs` `SWITCH_MARGIN = 0.02` | matches |
 | `ranking.unverified_uses` | 30 | `rank/reputation.rs` `UNVERIFIED_USES = 30` | matches |
-| `rating.canary_penalty` | not set (open) | `rank/reputation.rs` `CANARY_PENALTY = 30` epochs | differs |
+| `rating.canary_penalty` | not set (open) | nothing in code: canaries removed (Q2) | nothing in code |
 | `rating.canary_share` | 5% | nothing in code. `update.rs` `canary_share` is the release channel, unrelated | nothing in code |
-| `rating.complaints_per_day` | 1 | `rank/reputation.rs` `COMPLAINTS_PER_DAY = 1` | matches |
+| `rating.complaints_per_day` | 1 | nothing in code: shared failure complaints removed (Q2) | nothing in code |
 | `rating.decay` | not set (open) | `rank/reputation.rs` `HALF_LIFE = 7.0` epochs | differs |
 | `rating.declared_fault` | not set | nothing in code | nothing in code |
 | `rating.escalation_start` | not set | nothing in code | nothing in code |

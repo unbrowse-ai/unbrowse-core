@@ -36,7 +36,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R1.16 | Deposits indexed by agentId, payouts to getAgentWallet | differs | `LeanSettlement._accounts` is keyed by payer address and payouts go to addresses. No `getAgentWallet` call anywhere |
 | R1.18 | Wallet certifies each node's peer key for sibling vault sync | not built | No sibling certificate or vault sync between an owner's nodes found (searched sibling, certificate, same owner) |
 | R1.19 | Dashboard sign-in uses EIP-4361 | differs | `link.rs` `message` is a plain EIP-191 text, not an EIP-4361 message |
-| R1.33 | Personhood is optional and gates only failure complaints | partly | `rank/reputation.rs` `Personhood` hook exists, `NoProofYet` verifies nobody |
+| R1.33 | Personhood is optional and gates only failure complaints | differs | No shared failure complaints, so nothing to gate: the hook that verified nobody is removed (owner's answer to Q2). Failures are reported off chain |
 | R1.34 | Which personhood providers qualify is open | n/a | Open question |
 | R1.20 | App makes a capped, expiring spending key and authorises it on chain | built | `agents.rs` `ensure_first` ($5 `AUTO_CAP_USDC`) and `keep_granted`, `chain/grants.rs` `authorize`, `LeanSettlement.authorizeAgent` |
 | R1.21 | Wallet and spending keys are ECDSA, checked with one ecrecover | built | `LeanSettlement._verify` (`ECDSA.tryRecover`) |
@@ -86,7 +86,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R2.19 | Anchor the listing hash in a root before gossiping the body | built | `listing.rs` `post_pending` and `adopt_reserve_roots`. `autolist.rs` `Waiting::Unspread` holds a listing unspread until its root is posted |
 | R2.20 | Reserve posts one batched listing root every hour | partly | `reserve.rs` poster posts one root an hour, run by any node with `UNBROWSE_RESERVE_POSTER=1`. The reserve does not fund it: the poster pays its own gas |
 | R2.22 | Descriptions are untrusted hints, selection uses stake and verified calls | built | `rank.rs` uses descriptions for BM25 recall only. `api/goal.rs` picks with `rank::coin::order` |
-| R2.23 | Descriptions have a maximum length | partly | `api/search.rs` `network_route_json` cuts a shown description to 300 characters. Nothing bounds it when a listing is signed. The spec leaves the value open |
+| R2.23 | Descriptions have a maximum length | built (client) | 1,000 characters (`listing::MAX_DESCRIPTION_CHARS`, owner's answer to Q12): a listing is signed only within it, and a received listing beyond it is never shown or ranked (`Proven::check`). Nothing on the chain reads it |
 | R2.24 | Nodes compute embeddings locally with a pinned open model | not built | No embedding code or pinned model found. `rank.rs` matches by BM25 over words and field names |
 | R2.25 | Wrap untrusted listing text as quoted data for any model | built | `api/search.rs` `network_route_json` puts lister text under `listed_as`, cut short, with an `unverified` note to read it as data |
 | R2.26 | Indexers may bootstrap from a verified registry snapshot | not built | No registry snapshot export or import found in `peers.rs`, `network.rs` or `crates/net` |
@@ -188,8 +188,8 @@ The spec text in `papers/` carries the same change (unbrowse-papers PR 111): §4
 | R5.20 | Version rank.score and R5.16 to R5.19 together. | partly | `rank/reputation.rs` `VERSION = 1` covers the pass rate only. `rank/coin.rs` carries no version |
 | R5.2 | Entry reputation is weighted, decayed mean of report outcomes. | built | `rank/reputation.rs` `standings` over claimed lines from `chain/reputation.rs`, `w(j)` a client default while open |
 | R5.3 | Passed lines count from any caller weighted by w(j). | built | `rank/reputation.rs` `standings` |
-| R5.4 | Failures count only from verified persons, 1 a day, else 2-hour local demotion. | partly | `rank/reputation.rs` `Demoted`, `LOCAL_DEMOTION`, `COMPLAINTS_PER_DAY`. `Personhood` hook `NoProofYet` verifies nobody, so no failure reaches shared reputation |
+| R5.4 | Failures count only from verified persons, 1 a day, else 2-hour local demotion. | differs | No failure reaches shared reputation (owner's answer to Q2): failures are reported off chain (telemetry `route_failed`) and demote locally for 2 hours (`rank/reputation.rs` `Demoted`, `LOCAL_DEMOTION`) |
 | R5.5 | Cross-domain contributor reputation counts only independently claimed domains. | built | `rank/reputation.rs` `contributor_rate` |
 | R5.6 | Write routes get a delayed read-back check in the caller's client. | not built | No read-back check found (grepped read_back, readback in node and crates) |
-| R5.7 | Reports commit by hash in epoch and reveal after close. | not built | No report commitments. Reputation reads claimed lines directly. Only canary sets use commit and reveal |
+| R5.7 | Reports commit by hash in epoch and reveal after close. | not built | No report commitments. Reputation reads claimed lines directly. The canary commit and reveal, which nothing filled, is removed (Q2) |
 
