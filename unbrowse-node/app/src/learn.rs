@@ -4728,7 +4728,8 @@ fn learn_from_session(
         let value = a.value.clone().unwrap_or_default();
         let call = (0..trace.exchanges.len()).find(|&i| {
             let (e, t) = (&trace.exchanges[i], session.time_of(i));
-            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
+            // A preflight is the browser asking leave to send the call, never the call.
+            t >= a.t && t > sent && t <= until && !door.contains(&i) && !e.is_asset() && !e.method.eq_ignore_ascii_case("OPTIONS") && e.status < 400 && carries(e, std::slice::from_ref(&value)) && !reports_a_page(e) && !reports_an_event(e, site) && !reporting(e) && !an_empty_landing(e, &value)
         });
         let frame = session.sockets.iter().position(|f| {
             f.kind == "sent" && f.opcode == 1 && f.t >= a.t && f.t > sent && f.t <= until && f.data.as_deref().is_some_and(|d| frame_carries(d, &value))
