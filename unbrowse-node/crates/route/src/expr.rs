@@ -42,6 +42,12 @@ pub enum Expr {
     Stored { area: Area, key: String },
     /// A place in an earlier step's reply.
     Read { step: String, at: At },
+    /// A place in the item of a list in an earlier step's reply that fits: `list` is where the list sits in the
+    /// reply's JSON (a pointer), `fits` what the item must hold, `take` the place inside the item that is sent (a
+    /// pointer; empty for the item itself, when it is a text). The first item that fits, in the list's order, as a
+    /// page's own code takes the first match of its list, and the list's order is the site's own ranking. No item that
+    /// fits stops the call, as a value a reply was to hold and did not.
+    Pick { step: String, list: String, fits: Fits, take: String },
     /// An id the page made up from the clock: read anew for each call, and the same in every step of that call.
     Fresh { id: String, clock: Clock },
     /// A text written from the clock and from chance: `{ms}` and `{s}` are the time now, `{dN}` is N random digits.
@@ -99,6 +105,49 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+}
+
+/// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
+/// refuses the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "when", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Fits {
+    /// The item's field at `at` (a pointer inside the item) is, as text, the value of `is`.
+    Equals { at: String, is: Box<Expr> },
+    /// The item's field at `at` holds the value of `is`, case aside. An empty value holds nothing.
+    Holds { at: String, is: Box<Expr> },
+}
+
+impl Fits {
+    /// The expression the item's field is held to.
+    pub fn is(&self) -> &Expr {
+        match self {
+            Fits::Equals { is, .. } | Fits::Holds { is, .. } => is,
+        }
+    }
+
+    /// Whether `item` fits, given what `is` came to.
+    fn fits(&self, item: &serde_json::Value, wanted: &str) -> bool {
+        let (at, holds) = match self {
+            Fits::Equals { at, .. } => (at, false),
+            Fits::Holds { at, .. } => (at, true),
+        };
+        match item.pointer(at).and_then(text_of) {
+            Some(field) if holds => !wanted.is_empty() && field.to_lowercase().contains(&wanted.to_lowercase()),
+            Some(field) => field == wanted,
+            None => false,
+        }
+    }
+}
+
+/// A leaf of JSON as the text a request sends of it. A list or an object is no one text.
+fn text_of(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 /// Which of a page's two stores.
@@ -356,6 +405,11 @@ pub trait World {
     /// The value at a place of the reply to an earlier step of this call. None when the step has no reply yet or
     /// its reply does not hold the place.
     fn read(&self, step: &str, at: &At) -> Option<String>;
+    /// The list at `pointer` in the JSON of the reply to an earlier step of this call. None when the step has no reply
+    /// yet, or its reply holds no list there. A world that reads no lists has none.
+    fn list(&self, _step: &str, _pointer: &str) -> Option<Vec<serde_json::Value>> {
+        None
+    }
     /// Whether a step of this call has been answered.
     fn answered(&self, step: &str) -> bool;
     /// A new reading of the clock for the id the walk sent as `id`: one for each id, the same every time it is
@@ -492,6 +546,8 @@ impl Expr {
                 now.gather(into_digests, out);
             }
             Expr::Hash { of, .. } if into_digests => of.gather(into_digests, out),
+            // What an item is held to is no part of what is sent.
+            Expr::Pick { fits, .. } if into_digests => fits.is().gather(into_digests, out),
             Expr::Hmac { key, of, .. } if into_digests => {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
@@ -505,7 +561,7 @@ impl Expr {
         self.all()
             .into_iter()
             .filter_map(|e| match e {
-                Expr::Read { step, .. } | Expr::Nothing { after: Some(step) } => Some(step.as_str()),
+                Expr::Read { step, .. } | Expr::Pick { step, .. } | Expr::Nothing { after: Some(step) } => Some(step.as_str()),
                 _ => None,
             })
             .collect()
@@ -553,6 +609,16 @@ impl Expr {
                 None => Absent,
             },
             Expr::Read { step, at } => Is(cx.world.read(step, at).ok_or_else(|| Why::Source { step: step.clone() })?),
+            Expr::Pick { step, list, fits, take } => {
+                let items = cx.world.list(step, list).ok_or_else(|| Why::Source { step: step.clone() })?;
+                let wanted = match fits.is().eval(cx)? {
+                    Is(v) => v,
+                    other => return Ok(other),
+                };
+                let item = items.iter().find(|item| fits.fits(item, &wanted)).ok_or_else(|| Why::Source { step: step.clone() })?;
+                let taken = if take.is_empty() { Some(item) } else { item.pointer(take) };
+                Is(taken.and_then(text_of).ok_or(Why::Short)?)
+            }
             Expr::Fresh { id, clock } => Is(cx.world.fresh(id, *clock)),
             Expr::Stamp { form } => {
                 let now = cx.world.now_ms();

@@ -540,6 +540,7 @@ fn class_of(body: &route::Route, hole: &route::Hole, expr: &Expr) -> Result<(Cla
                 route::Clock::Seconds => crate::fresh::Clock::Seconds,
             },
         },
+        Expr::Pick { .. } => return Err(("a graph has no class for a value picked from a list in an earlier reply", String::new())),
         Expr::Hash { algo, of } => Class::Recipe { recipe: recipe_of(*algo, of).ok_or(("a digest over what no recipe's part means", format!("{of:?}")))? },
         Expr::Program { source, evidence } => match evidence.clone().and_then(|e| serde_json::from_value(e).ok()) {
             Some(evidence) => Class::Generated { program: source.clone(), evidence },
@@ -817,6 +818,10 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.responses.get(&exchange_of(step)?)?;
         crate::provenance::extract(source, &crate::replay::rekeyed(&at_back(at), self.graph, self.inputs, source.response_body.as_deref()))
+    }
+
+    fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+        self.responses.get(&exchange_of(step)?)?.own_json()?.pointer(pointer)?.as_array().cloned()
     }
 
     fn answered(&self, step: &str) -> bool {
@@ -1201,6 +1206,9 @@ pub(crate) mod tests {
         }
         fn read(&self, step: &str, at: &route::At) -> Option<String> {
             crate::provenance::extract(self.replies.get(step)?, &at_back(at))
+        }
+        fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+            self.replies.get(step)?.own_json()?.pointer(pointer)?.as_array().cloned()
         }
         fn answered(&self, step: &str) -> bool {
             self.replies.contains_key(step)

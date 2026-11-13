@@ -44,6 +44,9 @@ impl route::World for Calling<'_> {
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         crate::provenance::extract(self.replies.get(step)?, &at_back(at))
     }
+    fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+        self.replies.get(step)?.own_json()?.pointer(pointer)?.as_array().cloned()
+    }
     fn answered(&self, step: &str) -> bool {
         self.replies.contains_key(step)
     }
