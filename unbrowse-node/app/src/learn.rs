@@ -1645,11 +1645,7 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// number of records the first answer listed, as an offset moves), it must answer with the same kind of list and
 /// records of its own. Only where the call sends exactly one such value: beside a second, the site's answer cannot
 /// say which is the count. Learn time only.
-pub(crate) fn read_on_by_trial(route: Route) -> Route {
-    read_on_by_trial_for(route, None)
-}
-
-/// `read_on_by_trial`, with a second word the page was walked for: where the walk's own word lists too little to
+/// With a second word the page was walked for, where there is one: where the walk's own word lists too little to
 /// have a next page, the question is asked with that one (`asked_where_it_lists`).
 pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>) -> Route {
     // Whether it reads on is a question the route can do without, on a site that has said it has few asks left.
@@ -4044,7 +4040,7 @@ fn next_page_linked(page: &Exchange) -> Option<String> {
         // The same page: its path, or its path under a prefix the site puts before it (a language: `/-/en/s` for `/s`).
         // Or another address of the site's that carries everything this page was asked: a site may answer a search
         // at its front page and read on from its search page. Whether the value reads on at this page's own
-        // address is the site's to say, when the route is asked for its next page (`read_on_by_trial`).
+        // address is the site's to say, when the route is asked for its next page (`read_on_by_trial_for`).
         let same_page = link.path() == page.url.path() || (page.url.path().len() > 1 && link.path().ends_with(page.url.path()));
         let sent: Vec<(String, String)> = link.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         let carries_the_ask = !asked.is_empty() && asked.iter().all(|pair| sent.contains(pair));
