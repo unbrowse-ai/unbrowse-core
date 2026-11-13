@@ -87,7 +87,12 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
     // An answer that says the walked value and no word of the one this call gave answered the walk, whatever the
     // site's status says: handed back as ok, the caller reads another search's results as its own. A read only.
     if let (Ok(reply), Some(route)) = (called.as_mut(), store::load_route(&id).filter(|r| !r.write)) {
-        if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
+        // A page that asks for a person, read back as the answer, is the site's check and not what was called for.
+        let a_check = reply["data"].get("title").is_some() && reply["data"].get("text").and_then(Value::as_str).is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t));
+        if reply["ok"].as_bool() == Some(true) && a_check {
+            reply["ok"] = json!(false);
+            reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
+        } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
         }
