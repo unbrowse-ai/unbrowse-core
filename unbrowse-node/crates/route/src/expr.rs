@@ -210,6 +210,9 @@ pub enum Sent {
     Query(String),
     /// A cookie the request carries, by name.
     Cookie(String),
+    /// A header the request carries, by name: a page that signs over a clock reading it also sends in a header
+    /// (`x-ts`) hashes what that header carries, so the signature reads it off the request being built.
+    Header(String),
 }
 
 /// How a value is written where it sits.

@@ -545,6 +545,9 @@ pub enum Part {
     /// One piece of a session value, by cookie name: the cookie split at `separator`, counted from zero. A site
     /// hands a token and its expiry over in one cookie and signs with the token alone.
     CookiePiece { name: String, separator: String, index: usize },
+    /// A header the same call carries, by name: a page that signs over a clock reading it also sends in a sibling
+    /// header (`x-ts`) hashes what that header carries, as the request stands when the signature is made.
+    Header { name: String },
 }
 
 /// A producer expressed as what it is: a hash over a joined tuple of the call and the session, fitted from what the
@@ -570,6 +573,7 @@ fn part_value(part: &Part, request: &crate::replay::Request, body: Option<&str>,
         Part::Constant { value } => value.clone(),
         Part::Fresh { template } => render(template, now_ms, digits),
         Part::Query { key } => request.url.query_pairs().find(|(k, _)| k == key)?.1.into_owned(),
+        Part::Header { name } => request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name) && !k.eq_ignore_ascii_case("cookie"))?.1.clone(),
         Part::CookiePiece { name, separator, index } => cookies.iter().find(|(k, _)| k == name)?.1.split(separator.as_str()).nth(*index)?.to_string(),
     })
 }
@@ -664,6 +668,12 @@ pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
                 held.push((Part::CookiePiece { name: name.clone(), separator: separator.into(), index: 0 }, value.split(separator).next().unwrap_or_default().to_string()));
             }
         }
+    }
+    // A sibling header the same call carries: a page that signs over a clock reading (`x-ts`) sends that reading in a
+    // header of its own and hashes it from there. Not a header the browser writes by itself (its shape is the
+    // browser's, the same for every call and never what a signature is over), and not the joined cookie header.
+    for (name, value) in first.request.headers.iter().filter(|(k, v)| !k.eq_ignore_ascii_case("cookie") && !crate::slots::is_browser_header(k) && (1..=256).contains(&v.len())).take(24) {
+        held.push((Part::Header { name: name.clone() }, value.clone()));
     }
     held.retain(|(_, v)| !v.is_empty());
     let mut tried = 0usize;
@@ -992,6 +1002,33 @@ mod tests {
         assert!(fit_by_search(&sightings[..1], "sign").is_none(), "one sighting proves nothing");
         let plain = [Sighting { value: "not-a-hash", request: &first, body: None, cookies: &cookies }, Sighting { value: "not-a-hash", request: &second, body: None, cookies: &cookies }];
         assert!(fit_by_search(&plain, "sign").is_none());
+    }
+
+    /// A header the page hashes over a clock reading it sends in a sibling header and the query (the matrix's
+    /// `signed-standard`): the signature is a value the call itself carries, one part in a header of its own, found
+    /// from two sightings and rebuilt for a value never seen. The clock reading is a part like any the request
+    /// carries; a header the browser writes by itself is never one.
+    #[test]
+    fn a_signature_over_a_clock_in_a_sibling_header_and_the_query_is_fitted() {
+        let made = |ts: &str, q: &str| Algo::Sha256.hash(&format!("{ts}:{q}"));
+        let call = |ts: &str, q: &str| crate::replay::Request {
+            method: "GET".into(),
+            url: url::Url::parse_with_params("https://shop.example/api/signed-standard/search", &[("q", q)]).unwrap(),
+            exchange: 0,
+            // x-ts is the clock reading the call carries; user-agent is the browser's own shape, never a part.
+            headers: vec![("x-ts".into(), ts.into()), ("user-agent".into(), "Mozilla/5.0".into()), ("accept".into(), "*/*".into())],
+            body: None,
+        };
+        let (one, two) = (made("1794402610160", "kettle"), made("1794402629232", "teapot"));
+        let (first, second) = (call("1794402610160", "kettle"), call("1794402629232", "teapot"));
+        let sightings = [Sighting { value: &one, request: &first, body: None, cookies: &[] }, Sighting { value: &two, request: &second, body: None, cookies: &[] }];
+        let recipe = fit_by_search(&sightings, "").expect("a recipe over the clock header and the query");
+        assert_eq!(recipe.algo, Algo::Sha256);
+        assert_eq!(recipe.separator, ":");
+        assert_eq!(recipe.parts, vec![Part::Header { name: "x-ts".into() }, Part::Query { key: "q".into() }]);
+        // A third call, a value never seen, its own time: the recipe makes what the page would have.
+        let third = call("1794402699999", "ladle");
+        assert_eq!(compute_with(&recipe, &third, None, &[], 0, |_| String::new()), Some(made("1794402699999", "ladle")));
     }
 
     /// Two scripts spell the header's name: one lists it among the headers a logger may read, the other writes it.

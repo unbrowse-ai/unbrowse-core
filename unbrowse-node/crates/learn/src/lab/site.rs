@@ -74,6 +74,7 @@ fn made_over(step: &route::Step, at: &Place, part: &route::Sent) -> Vec<Place> {
     match part {
         route::Sent::Query(key) => vec![Place::Query(key.clone())],
         route::Sent::Cookie(name) => vec![Place::Cookie(name.clone())],
+        route::Sent::Header(name) => vec![Place::Header(name.clone())],
         route::Sent::Path => others(|p| matches!(p, Place::Path(_) | Place::Query(_))),
         route::Sent::Body => others(|p| matches!(p, Place::Json(_) | Place::Form(_) | Place::Part(..))),
         route::Sent::Method => Vec::new(),
