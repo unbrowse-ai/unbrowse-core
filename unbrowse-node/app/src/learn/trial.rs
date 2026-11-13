@@ -116,24 +116,33 @@ pub(super) fn places_to_move(url: &str, asked: &[String], named: Option<&String>
 }
 
 /// Whether a walk for `word` asked the same page as `first`, which was asked `moved` where `word` now sits: it made
-/// one of the calls of the first that carried what was moved, at the same address, the word where the first's was.
-/// A walk that made none of them landed somewhere else (a word written over a piece that names the page), and what
-/// it sent says nothing of the first. Where no call of the first carried the moved values there is nothing to hold
-/// it to, and it stands.
+/// the call of the first that sent a moved value as a value of its own and answered with the most, at the same
+/// address, sending the word that way too. A value of its own is a whole value of the query or the body, a field of a JSON one of them
+/// carries, or a piece of the path. A word that only sits inside something longer (the page's own address, sent
+/// along by every call of every page) is not one. A walk that made none of those calls landed somewhere else (a
+/// word written over a piece that names the page), and what it sent says nothing of the first. Where no call of
+/// the first sent a moved value as its own there is nothing to hold it to, and it stands.
 pub(super) fn asked_the_same_page(first: &Trace, second: &Trace, moved: &[String], word: &str) -> bool {
-    let text = |e: &Exchange| {
-        let address = percent_encoding::percent_decode_str(e.url.as_str()).decode_utf8_lossy().replace('+', " ").to_lowercase();
-        format!("{address} {}", e.request_body.as_deref().unwrap_or_default().to_lowercase())
+    let plain = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().replace('+', " ").to_lowercase();
+    let is = |piece: &str, value: &str| piece.eq_ignore_ascii_case(value) || piece.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(value);
+    let pieces = |e: &Exchange| -> Vec<String> { e.url.path_segments().map(|s| s.map(plain).collect()).unwrap_or_default() };
+    // Whether the call sends `value` as a value of its own.
+    let sends = |e: &Exchange, value: &str| {
+        value.chars().count() >= 2
+            && (pieces(e).iter().any(|p| is(p, value))
+                || unbrowse_learn::slots::slots(e).iter().any(|s| !matches!(s.loc, unbrowse_learn::Loc::Header(_) | unbrowse_learn::Loc::Cookie(_) | unbrowse_learn::Loc::Path(_)) && holds_as_a_value(&s.value, value)))
     };
-    let call = |e: &Exchange, words: &[String]| {
-        let path = percent_encoding::percent_decode_str(e.url.path()).decode_utf8_lossy().to_lowercase();
-        let path = words.iter().filter(|w| !w.is_empty()).fold(path, |p, w| p.replace(&w.to_lowercase(), "{}"));
-        (e.method.to_ascii_uppercase(), e.url.host_str().unwrap_or_default().to_string(), path)
+    // Two calls at one address: the same method, host and path, a piece of the first that is a moved value (as it
+    // is, or inside the site's own marks) answered by the word in the same place of the second.
+    let same_address = |a: &Exchange, b: &Exchange| {
+        let (pa, pb) = (pieces(a), pieces(b));
+        a.method.eq_ignore_ascii_case(&b.method) && a.url.host_str() == b.url.host_str() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(x, y)| x == y || (moved.iter().any(|m| is(x, m)) && is(y, word)))
     };
     let a_call = |e: &&Exchange| !e.is_main_document() && (200..300).contains(&e.status);
-    let carried: Vec<_> = first.exchanges.iter().filter(a_call).filter(|e| moved.iter().any(|m| m.chars().count() >= 2 && text(e).contains(&m.to_lowercase()))).map(|e| call(e, moved)).collect();
-    let now = [word.to_string()];
-    carried.is_empty() || second.exchanges.iter().filter(a_call).any(|e| carried.contains(&call(e, &now)))
+    // Of the first's calls that sent a moved value, the one that answered with the most: a box that completes what
+    // is typed asks for the word on any page that shows it, and the page's answer is the heavier call.
+    let Some(heaviest) = first.exchanges.iter().filter(a_call).filter(|e| moved.iter().any(|m| sends(e, m))).max_by_key(|e| e.response_body.as_deref().map_or(0, str::len)) else { return true };
+    second.exchanges.iter().filter(a_call).any(|e| same_address(heaviest, e) && sends(e, word))
 }
 
 /// The word in a proposer's answer: `{"second_word": "..."}`, wherever it sits in what it wrote.
@@ -477,11 +486,17 @@ mod tests {
     fn a_second_walk_that_makes_none_of_the_firsts_calls_asked_another_page() {
         let url = "https://pics.example/search/pins/?q=garden";
         let asked = vec!["garden".to_string(), "search".to_string(), "pins".to_string()];
-        let first = Trace { exchanges: vec![seen("GET", url, "<html>", true), seen("GET", "https://pics.example/resource/Search/get/?data=%7B%22query%22%3A%22garden%22%2C%22scope%22%3A%22pins%22%7D", "{}", false)], inputs: Vec::new() };
-        let same = Trace { exchanges: vec![seen("GET", "https://pics.example/search/pins/?q=tattoo", "<html>", true), seen("GET", "https://pics.example/resource/Search/get/?data=%7B%22query%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
-        let elsewhere = Trace { exchanges: vec![seen("GET", "https://pics.example/tattoo/tattoo/?q=tattoo", "<html>", true), seen("GET", "https://pics.example/resource/Topic/get/?data=%7B%22name%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
+        // Every page of the site reports its own address in a call; only the search carries the word as its own.
+        let reports = |page: &str| seen("GET", &format!("https://pics.example/resource/Experience/get/?source_url={}", percent_encoding::utf8_percent_encode(page, percent_encoding::NON_ALPHANUMERIC)), "{}", false);
+        // And every page with the search box asks for completions of the word in it: a light call, made anywhere.
+        let completes = |w: &str| seen("GET", &format!("https://pics.example/resource/Typeahead/get/?data=%7B%22term%22%3A%22{w}%22%7D"), r#"{"s":[]}"#, false);
+        let results = "{\"results\":[1,2,3,4,5,6,7,8,9,10,11,12]}";
+        let first = Trace { exchanges: vec![seen("GET", url, "<html>", true), completes("garden"), reports("/search/pins/?q=garden"), seen("GET", "https://pics.example/resource/Search/get/?source_url=%2Fsearch%2Fpins%2F%3Fq%3Dgarden&data=%7B%22query%22%3A%22garden%22%2C%22scope%22%3A%22pins%22%7D", results, false)], inputs: Vec::new() };
+        let same = Trace { exchanges: vec![seen("GET", "https://pics.example/search/pins/?q=tattoo", "<html>", true), completes("tattoo"), reports("/search/pins/?q=tattoo"), seen("GET", "https://pics.example/resource/Search/get/?source_url=%2Fsearch%2Fpins%2F%3Fq%3Dtattoo&data=%7B%22query%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
+        let elsewhere = Trace { exchanges: vec![seen("GET", "https://pics.example/tattoo/tattoo/?q=tattoo", "<html>", true), completes("tattoo"), reports("/tattoo/tattoo/?q=tattoo"), seen("GET", "https://pics.example/resource/Topic/get/?data=%7B%22name%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
+        assert!(asked_the_same_page(&first, &same, &asked, "tattoo"), "every value moved, on a page that is the same page");
         assert!(asked_the_same_page(&first, &same, &["garden".to_string()], "tattoo"));
-        assert!(!asked_the_same_page(&first, &elsewhere, &asked, "tattoo"));
+        assert!(!asked_the_same_page(&first, &elsewhere, &asked, "tattoo"), "a call that reports the page's address, and one that completes the word in the box, are made by any page");
         // A word that sits in the call's own path is the same call for another word.
         let by_path = |w: &str| Trace { exchanges: vec![seen("GET", &format!("https://food.example/api/search/{w}-/results"), "{}", false)], inputs: Vec::new() };
         assert!(asked_the_same_page(&by_path("chicken"), &by_path("salmon"), &["chicken".to_string()], "salmon"));
