@@ -3301,6 +3301,11 @@ pub fn learn_plain(url: &str, goal: &str, who: &str) -> Plain {
         // Only a session may change a 401 or a 403, and the browser holds the site's: it walks.
         return if data && !matches!(got.status, 401 | 403) { Plain::Refused(told) } else { Plain::Page(Some(format!("{told} (to a plain request for the page)"))) };
     }
+    // An address that answers with a file (a document to download, a picture, an archive) is neither a page to walk
+    // nor data to call: it is said as what it is, where a walk would end "the page needs clicks or typing".
+    if (200..300).contains(&got.status) && a_file(&content_type, page, data) {
+        return Plain::Refused(format!("the address answers with a file ({}), not a page or data: fetch it as a file", content_type.split(';').next().unwrap_or_default().trim()));
+    }
     if !data || !(200..300).contains(&got.status) {
         return Plain::Page(None);
     }
@@ -3485,13 +3490,17 @@ fn next_page_linked(page: &Exchange) -> Option<String> {
         let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         rest[1..].split(quote).next()
     }) {
-        let Ok(link) = page.url.join(&href.replace("&amp;", "&")) else { continue };
+        let Ok(link) = page.url.join(&href.replace("&amp;", "&").replace("&#038;", "&").replace("&#38;", "&")) else { continue };
         // The same page: its path, or its path under a prefix the site puts before it (a language: `/-/en/s` for `/s`).
+        // Or another address of the site's that carries everything this page was asked: a site may answer a search
+        // at its front page and read on from its search page. Whether the value reads on at this page's own
+        // address is the site's to say, when the route is asked for its next page (`read_on_by_trial`).
         let same_page = link.path() == page.url.path() || (page.url.path().len() > 1 && link.path().ends_with(page.url.path()));
-        if link.host_str() != page.url.host_str() || !same_page {
+        let sent: Vec<(String, String)> = link.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let carries_the_ask = !asked.is_empty() && asked.iter().all(|pair| sent.contains(pair));
+        if link.host_str() != page.url.host_str() || !(same_page || carries_the_ask) {
             continue;
         }
-        let sent: Vec<(String, String)> = link.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
         if !asked.iter().all(|pair| sent.contains(pair)) {
             continue;
         }
@@ -3504,6 +3513,13 @@ fn next_page_linked(page: &Exchange) -> Option<String> {
         1 => keys.into_iter().next(),
         _ => None,
     }
+}
+
+/// Whether an answer is a file: the site names a kind for it that is no page, no data and no text.
+fn a_file(content_type: &str, page: bool, data: bool) -> bool {
+    let kind = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let readable = kind.is_empty() || kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") || kind.contains("javascript") || kind.contains("html");
+    !page && !data && !readable
 }
 
 /// Whether a plain request's answer is data: JSON holding something, or text that says more than one bare line.
@@ -6615,6 +6631,9 @@ mod tests {
     /// characters `200-OK`, under a JSON content type. It was kept as the page's data and answered every search.
     #[test]
     fn a_bare_acknowledgement_is_not_a_plain_requests_data() {
+        // A link followed to a document: a file, said as one; a page, data or text with no kind named is not.
+        assert!(a_file("application/pdf", false, false) && a_file("image/png; q=1", false, false));
+        assert!(!a_file("text/html; charset=utf-8", true, false) && !a_file("application/json", false, true) && !a_file("", false, false) && !a_file("text/plain", false, false));
         assert!(!plain_data(None, true, "200-OK"));
         assert!(!plain_data(Some(&serde_json::json!("ok")), true, "\"ok\""));
         assert!(!plain_data(Some(&serde_json::json!({})), false, "{}"));
@@ -6635,6 +6654,7 @@ mod tests {
         assert!(next.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.is_none()));
         assert_eq!(route(r#"<a href="/s?k=bottle&amp;page=2">Bottles</a><a href="/deals?page=2">Deals</a>"#).paging, None);
         assert_eq!(next_page_linked(&page(r#"<a href="/-/en/s?k=flask&amp;page=2&amp;qid=17">Next</a>"#)).as_deref(), Some("page"), "under the site's language prefix");
+        assert_eq!(next_page_linked(&page(r#"<a href="/search/?k=flask&#038;search_page=2">Go to next page</a>"#)).as_deref(), Some("search_page"), "from the site's search page, carrying the ask");
         assert_eq!(next_page_linked(&page(r#"<a href="/s?k=flask&amp;page=2">Next</a><a href="/s?k=flask&amp;size=2">Size 2</a>"#)), None, "two keys say 2: nothing to choose by");
     }
 
