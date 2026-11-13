@@ -9,13 +9,27 @@
 
 use super::*;
 
-/// Another word the page offers where it was asked `asked`, read from the walk. First, the page's own links to
-/// itself with another value in the asked one's place (related searches, a "did you mean"): the address is the
-/// site's own, so the word is one it answers. Then a longer wording of the asked word that an answer in the walk
-/// offers (a suggestion, a completion). None when the walk offers neither.
-pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option<String> {
-    let page = url::Url::parse(url).ok()?;
-    let a_word = |w: &str| (2..=40).contains(&w.chars().count()) && w.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(w) && !w.contains(['/', '<', '>', '{', '"']);
+/// The words of a value as a search reads them: its runs of letters and digits, in small letters. A symbol, an
+/// emoji, a mark a name is decorated with, is no word.
+fn words_in(value: &str) -> Vec<String> {
+    value.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// The words the page offers where it was asked `asked`, read from the walk, in the order a trial asks them. First,
+/// the page's own links to itself with another value in the asked one's place (related searches, a "did you mean"),
+/// the one it links to most first: the address is the site's own, so the word is one it answers. Then each longer
+/// wording of the asked word that an answer in the walk offers (a suggestion, a completion), as the answers list them.
+/// Each word once.
+///
+/// A word is another value only if it holds a word of its own: read as its words, one the asked value does not
+/// hold. A name the asked word is decorated with (`Linux ✅` beside `linux`, an account's display name; `Linux
+/// :linux:`) reads as the asked word again: a search for it is a search for the first, so its answer can tell
+/// nothing apart, and no person would type it to search for something else.
+pub(super) fn offered_words(trace: &Trace, url: &str, asked: &[String]) -> Vec<String> {
+    let Ok(page) = url::Url::parse(url) else { return Vec::new() };
+    let had: Vec<String> = asked.iter().flat_map(|a| words_in(a)).collect();
+    let of_its_own = |w: &str| words_in(w).iter().any(|word| !had.contains(word));
+    let a_word = |w: &str| (2..=40).contains(&w.chars().count()) && w.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(w) && !w.contains(['/', '<', '>', '{', '"']) && of_its_own(w);
     let other_than = |w: &str| !asked.iter().any(|a| a.eq_ignore_ascii_case(w));
     // Links, counted: the word the page links to most is the one it offers first.
     let mut linked: Vec<(String, usize)> = Vec::new();
@@ -34,9 +48,13 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
             }
         }
     }
-    if let Some((word, _)) = linked.iter().max_by_key(|(_, n)| *n) {
-        return Some(word.clone());
+    let mut out: Vec<String> = Vec::new();
+    if let Some((first, _)) = linked.iter().max_by_key(|(_, n)| *n) {
+        out.push(first.clone());
     }
+    let mut rest: Vec<&(String, usize)> = linked.iter().filter(|(w, _)| !out.contains(w)).collect();
+    rest.sort_by_key(|a| std::cmp::Reverse(a.1));
+    out.extend(rest.into_iter().map(|(w, _)| w.clone()));
     // A wording an answer offers beside the asked one: a longer one (`lamp shade` beside `lamp`), or one that opens
     // with the same word and goes on otherwise (`iphone 16` beside `iphone 15`). What a site offers beside a search
     // is a search it answers.
@@ -47,13 +65,25 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
             a.chars().count() >= 2 && (leaf.starts_with(&format!("{a} ")) || opens.is_some_and(|w| leaf.starts_with(&format!("{w} "))))
         })
     };
-    trace
+    let wordings = trace
         .exchanges
         .iter()
         .filter(|e| !e.is_main_document())
         .filter_map(|e| e.own_json())
         .flat_map(|v| unbrowse_learn::slots::json_leaves(&v).into_iter().map(|(_, leaf)| leaf).collect::<Vec<_>>())
-        .find(|leaf| a_word(leaf) && longer(leaf))
+        .filter(|leaf| a_word(leaf) && longer(leaf));
+    for leaf in wordings {
+        if !out.iter().any(|w| w.eq_ignore_ascii_case(&leaf)) {
+            out.push(leaf);
+        }
+    }
+    out
+}
+
+/// Another word the page offers where it was asked `asked`: the first of [`offered_words`]. None when the walk offers
+/// none.
+pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option<String> {
+    offered_words(trace, url, asked).into_iter().next()
 }
 
 /// What a proposer is asked for a second word: a search a person would plainly make on this site that has nothing to
@@ -392,6 +422,40 @@ mod tests {
         assert_eq!(another_word(&trace, page, &["iphone 15".to_string()]).as_deref(), Some("iphone 16"), "a wording that opens the same and goes on otherwise");
         let bare = Trace { exchanges: vec![seen("GET", url, "<html></html>", true)], inputs: Vec::new() };
         assert_eq!(another_word(&bare, url, &["lamp".to_string()]), None);
+    }
+
+    /// The live run that exposed it: a social site's search for `linux` lists accounts whose display names decorate
+    /// the word (`Linux ✅`, `Linux :linux:`), beside one that adds a word (`Linux Foundation`). A decorated name read
+    /// as its words is the asked word again: it is not offered, and the trial no longer asks it. Asked, as the run did,
+    /// the route's answer says it back on one line only (the account's own name, where the rest say `linux`), so the
+    /// trial could never have heard it: no answer tells a search for `Linux ✅` from one for `linux`. The word that
+    /// adds one of its own is offered.
+    #[test]
+    fn a_name_that_decorates_the_asked_word_is_not_another_word() {
+        let url = "https://social.example/search?q=linux";
+        let accounts = |names: &[&str]| serde_json::json!({
+            "accounts": names.iter().enumerate().map(|(n, name)| serde_json::json!({ "display_name": name, "acct": format!("linux@host{n}.example"), "username": "linux" })).collect::<Vec<_>>(),
+            "statuses": [{ "content": "<p>Linux kernel news</p>" }],
+            "hashtags": [{ "name": "linux" }, { "name": "linuxmint" }],
+        });
+        let answer = accounts(&["Linux ✅", "Linux", "Linux :linux:", "Linux", "Asahi Linux", "Linux Foundation"]);
+        let search = seen("GET", "https://social.example/api/v2/search?q=linux&limit=11", &answer.to_string(), false);
+        let trace = Trace { exchanges: vec![seen("GET", url, "<html><body>a search</body></html>", true), search], inputs: Vec::new() };
+        let asked = ["linux".to_string()];
+        assert_eq!(offered_words(&trace, url, &asked), ["Linux Foundation"], "a decorated name is the asked word again");
+        assert_eq!(another_word(&trace, url, &asked).as_deref(), Some("Linux Foundation"));
+        // What the run asked, read by the trial's own reader: the route answered the same accounts, and the whole value
+        // stands on one line of them, so it was never heard said back.
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{ "exchange": 1, "method": "GET", "status": 200,
+            "url": "https://social.example/api/v2/search?q={q}&limit=11", "needs_browser": false,
+            "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "linux" }] }] }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "search".into(), url.into(), graph).unwrap();
+        let mut same = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(answer.clone());
+        assert_eq!(says_back(&route, &asked, "Linux ✅", &mut same), Some(false), "said back on one line only");
+        // A word that adds one of its own, answered with records that say it, is said back.
+        let mut its_own = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(accounts(&["Linux Foundation", "Linux Foundation Events", "Linux Foundation Europe"]));
+        assert_eq!(says_back(&route, &asked, "Linux Foundation", &mut its_own), Some(true));
     }
 
     /// The site says which pieces of a path are its address: asked for with one piece replaced, the page is gone
