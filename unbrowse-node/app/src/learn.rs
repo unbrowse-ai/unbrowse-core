@@ -1860,8 +1860,16 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     };
     let what = if what.trim().is_empty() { format!("{} {}", target.method, target.url.path()) } else { what.trim().to_string() };
     let offered = offered_by(&target, &readings, &mut graph);
+    // A page that links to its own next page says how it is read on, with nothing clicked: the link is its own
+    // address with one value more, and that value is 2 (`next_page_linked`).
+    let linked = offered.paging.is_none().then(|| next_page_linked(&target)).flatten();
+    if let (Some(key), Some(step)) = (&linked, graph.steps.last_mut()) {
+        if !step.fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Query(key.clone())) {
+            unbrowse_learn::paging::place_optional(step, &unbrowse_learn::Loc::Query(key.clone()), key, Some("2"));
+        }
+    }
     let mut route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
-    route.paging = offered.paging;
+    route.paging = offered.paging.or_else(|| linked.filter(|key| route.inputs.iter().any(|i| i.name == *key && i.optional)).map(|input| unbrowse_learn::paging::Paging::Count { input, step: 1 }));
     // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
     // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -3675,6 +3683,42 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         if !route.write {
             links::with_proposed_links(route, &walked, url, goal);
         }
+    }
+}
+
+/// The query key by which a page links to its own next page: a link on it to its own address (the same host and
+/// path, every value its query asked kept as it was) with other values added, exactly one of which is `2`, under a
+/// key the page's own address does not send. None for anything but a page, or where no link or more than one key
+/// says so.
+fn next_page_linked(page: &Exchange) -> Option<String> {
+    if !page.is_main_document() || !page.method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let asked: Vec<(String, String)> = page.url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let body = page.response_body.as_deref()?;
+    let mut keys = std::collections::BTreeSet::new();
+    for href in body.split("href=").skip(1).filter_map(|rest| {
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        rest[1..].split(quote).next()
+    }) {
+        let Ok(link) = page.url.join(&href.replace("&amp;", "&")) else { continue };
+        // The same page: its path, or its path under a prefix the site puts before it (a language: `/-/en/s` for `/s`).
+        let same_page = link.path() == page.url.path() || (page.url.path().len() > 1 && link.path().ends_with(page.url.path()));
+        if link.host_str() != page.url.host_str() || !same_page {
+            continue;
+        }
+        let sent: Vec<(String, String)> = link.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if !asked.iter().all(|pair| sent.contains(pair)) {
+            continue;
+        }
+        let twos: Vec<&String> = sent.iter().filter(|(k, v)| v == "2" && !asked.iter().any(|(a, _)| a == k)).map(|(k, _)| k).collect();
+        if let [key] = twos[..] {
+            keys.insert(key.clone());
+        }
+    }
+    match keys.len() {
+        1 => keys.into_iter().next(),
+        _ => None,
     }
 }
 
@@ -7106,6 +7150,22 @@ mod tests {
         assert!(!plain_data(Some(&serde_json::json!({})), false, "{}"));
         assert!(plain_data(Some(&serde_json::json!({"hotels": [{"name": "a"}]})), false, ""));
         assert!(plain_data(None, true, "id,name\n1,Avenida\n2,Baixa"));
+    }
+
+    /// The walk that exposed it: a shop's results page, rendered by the server, with a link to its next page that is
+    /// its own address plus `page=2` and a tracking value. Nothing on the walk turned the page, so the route offered
+    /// none. The page's own link says how it is read on; a link that changes what was asked, or goes elsewhere, does not.
+    #[test]
+    fn a_page_that_links_to_its_own_next_page_offers_it() {
+        let url = "https://www.shop.example/s?k=flask";
+        let page = |links: &str| walked("GET", url, &format!("<html><body><a href=\"/p/1\">Steel flask</a>{links}</body></html>"), true);
+        let route = |links: &str| route_of(&Trace { exchanges: vec![page(links)], inputs: walk_inputs(url, &[], &[]) }, 0, "search the shop", url, true, &[], &[], None).unwrap();
+        let next = route(r#"<a href="/s?k=flask&amp;page=2&amp;ref=sr_pg_2">Next</a><a href="/s?k=flask&amp;page=3&amp;ref=sr_pg_3">3</a>"#);
+        assert_eq!(next.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }));
+        assert!(next.inputs.iter().any(|i| i.name == "page" && i.optional && i.default.is_none()));
+        assert_eq!(route(r#"<a href="/s?k=bottle&amp;page=2">Bottles</a><a href="/deals?page=2">Deals</a>"#).paging, None);
+        assert_eq!(next_page_linked(&page(r#"<a href="/-/en/s?k=flask&amp;page=2&amp;qid=17">Next</a>"#)).as_deref(), Some("page"), "under the site's language prefix");
+        assert_eq!(next_page_linked(&page(r#"<a href="/s?k=flask&amp;page=2">Next</a><a href="/s?k=flask&amp;size=2">Size 2</a>"#)), None, "two keys say 2: nothing to choose by");
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
