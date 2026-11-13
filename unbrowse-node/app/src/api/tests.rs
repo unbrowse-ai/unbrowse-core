@@ -2004,6 +2004,14 @@ fn a_list_that_says_no_word_of_the_ask_is_not_its_answer() {
     // One record that is the ask whole, beside its id, is the answer.
     let lamp: HashMap<String, String> = [("q".to_string(), "desk lamp".to_string())].into();
     assert!(!goal::says_none_asked(&json!({"items": [{"id": 1, "name": "desk lamp"}], "total": 1}), &lamp, "https://shop.example/search?q=desk%20lamp", "/api/items"));
+    // The caller's one word is a piece of the page's address, and the page carries a setting of its own beside it: the
+    // answer is held to the word, never to the setting, which no answer says.
+    let climate: HashMap<String, String> = [("search".to_string(), "climate".to_string()), ("page".to_string(), "1".to_string())].into();
+    let posts = json!({"results": [{"title": "What the climate models miss", "id": 7}, {"title": "A year of floods", "id": 8}], "more": true});
+    let page = "https://letters.example/search/climate?searching=all_posts";
+    assert!(!goal::says_none_asked(&posts, &climate, page, "/api/v1/post/search?query={query}&page={page}"), "an answer that says the caller's word answers it");
+    let other = json!({"results": [{"title": "Ten sourdough mistakes", "id": 1}, {"title": "A year of floods", "id": 8}]});
+    assert!(goal::says_none_asked(&other, &climate, page, "/api/v1/post/search?query={query}&page={page}"), "and one that never says it does not");
     // Records that each carry the ask whole (every restaurant's cuisine) say it.
     let cuisine: HashMap<String, String> = [("cuisine".to_string(), "italian".to_string())].into();
     let places = json!({"places": [{"name": "Da Paolo", "cuisine": "Italian"}, {"name": "Lino", "cuisine": "Italian"}, {"name": "Pasta Bar", "cuisine": "Italian"}]});
