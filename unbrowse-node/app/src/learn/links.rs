@@ -389,19 +389,24 @@ fn borne_out(graph: &Graph, route: &Route, asked: &[String], word: &str, answers
 /// value, and it is kept only if the site, asked that way for a second word, answers with an answer of its own.
 /// The route as it was where it already hears, where the page-made call does not either, or where it writes.
 pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String], word: &str, answers: &mut impl FnMut(&Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
-    if route.write || route.socket.is_some() || route.graph.page.is_none() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
-        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            eprintln!("   [links] not asked whether the page should make the call: write {}, page {}, already the page's {}", route.write, route.graph.page.is_some(), route.graph.steps.iter().any(|s| s.is_page_signed()));
-        }
+    if route.write || route.socket.is_some() || route.graph.page.is_none() {
         return route;
     }
-    match borne_out(&route.graph, &route, asked, word, answers) {
-        Err("its answer to a second word is the first word's") => {}
-        other => {
-            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-                eprintln!("   [links] the plain route, asked {word:?}: {}", other.err().unwrap_or("it hears its caller"));
+    // A chain that still needs the page for its last step, behind steps of its own: the page makes that request
+    // whole, so nothing before it feeds it, and it is tried alone. A lone step the page already makes is that.
+    let needs_the_page = route.graph.steps.iter().any(|s| s.is_page_signed());
+    if needs_the_page && route.graph.steps.len() < 2 {
+        return route;
+    }
+    if !needs_the_page {
+        match borne_out(&route.graph, &route, asked, word, answers) {
+            Err("its answer to a second word is the first word's") => {}
+            other => {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [links] the plain route, asked {word:?}: {}", other.err().unwrap_or("it hears its caller"));
+                }
+                return route;
             }
-            return route;
         }
     }
     let mut graph = route.graph.clone();
@@ -424,14 +429,14 @@ pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String
     graph.steps = vec![target];
     match borne_out(&graph, &route, asked, word, answers) {
         Ok(()) => {
-            eprintln!("   [links] the plain call does not hear {word:?} and the page's own does: the call is the page's to make");
+            eprintln!("   [links] made by the page alone, the call answers {word:?} with an answer of its own: the call is the page's to make");
             route.steps = 1;
             route.plain_trial = Some(false);
             route.graph = graph;
             route
         }
         Err(why) => {
-            eprintln!("   [links] the plain call does not hear its caller, and made by the page: {why}");
+            eprintln!("   [links] tried as the page's own call, alone: {why}");
             route
         }
     }
@@ -650,6 +655,11 @@ mod tests {
         assert!(made.graph.steps[0].fields.iter().any(|f| f.loc == Loc::Path(1) && f.class == Class::Unconfirmed { value: "abc123".into() }));
         assert_eq!(made_by_the_page(plain.clone(), &walk(), &asked, "tokyo", &mut hears).graph.steps.len(), 2, "it hears already");
         assert_eq!(made_by_the_page(plain, &walk(), &asked, "tokyo", &mut deaf).graph.steps.len(), 2, "the page's own call is deaf too");
+        // A chain whose last step is still the page's, behind steps of its own: that step alone, made by the page.
+        let mut chained = route();
+        chained.graph.page = Some("https://www.stay.example/search?dest={dest}".into());
+        let alone = made_by_the_page(chained, &walk(), &asked, "tokyo", &mut by_page);
+        assert!(alone.graph.steps.len() == 1 && alone.graph.steps[0].is_page_signed() && alone.steps == 1);
         let mut silent = |_: &serde_json::Value| None;
         assert_eq!(proposed(route(), &walk(), &Default::default(), "search stays", &asked, "tokyo", &mut silent, &mut hears).graph.steps.len(), 3, "no proposer, no change");
     }
