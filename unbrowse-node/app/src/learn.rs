@@ -3853,6 +3853,20 @@ fn plain_data(json: Option<&serde_json::Value>, text: bool, body: &str) -> bool 
     }
 }
 
+/// A route an agent picked from a walk (`unbrowse_walk`), held to the site as a learned one is: the same links
+/// step, behind the reply. The site's verification mark is cleared when it ends.
+pub fn hold_picked(walks: &Walks, walk: &str, id: &str, url: &str, goal: &str) {
+    let walked = walks.0.locked().get(walk).map(|w| w.trace.clone());
+    if let (Some(route), Some(walked)) = (store::load_route(id), walked) {
+        if !route.write {
+            links::with_proposed_links(route, &walked, url, goal);
+        }
+    }
+    if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
+        VERIFYING.locked().remove(&site);
+    }
+}
+
 /// What a walk's own site answered with, and the scripts its page ran wherever they are served from, as text: where
 /// the addresses the page links to, and the ones its own code writes, are read from.
 fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
