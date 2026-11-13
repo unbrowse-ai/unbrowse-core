@@ -1,0 +1,188 @@
+//! A body, called: each step filled from the caller's values, the session and the replies before it, and asked of
+//! a [`Site`].
+//!
+//! This is the learner's own caller, for checking a body it has just written against a recording or the site. The
+//! node's caller, with its ledger of writes, its doors and its rungs, is `replay` until phase 5 of the rebuild.
+
+use std::collections::HashMap;
+
+use unbrowse_route as route;
+
+use crate::body::at_back;
+use crate::lab::site::{Said, Site};
+use crate::trace::Exchange;
+
+/// Why a call of a body stopped before its answer.
+#[derive(Clone, Debug)]
+pub enum Stopped {
+    /// A step could not be built.
+    Stuck { step: String, why: String },
+    /// A step was built and the site (or its recording) has no reply for it.
+    Unheard { step: String, nearest: Option<usize>, differs: Vec<String> },
+    /// The body cannot be run as it stands.
+    Refused(String),
+}
+
+/// What one call of a body is filled from.
+struct Calling<'a> {
+    slots: &'a HashMap<String, String>,
+    jar: &'a HashMap<String, String>,
+    replies: HashMap<String, Exchange>,
+    fresh: HashMap<String, String>,
+    now: u64,
+}
+
+impl route::World for Calling<'_> {
+    fn slot(&self, name: &str) -> Option<String> {
+        self.slots.get(name).cloned()
+    }
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.jar.get(name).cloned()
+    }
+    fn read(&self, step: &str, at: &route::At) -> Option<String> {
+        crate::provenance::extract(self.replies.get(step)?, &at_back(at))
+    }
+    fn answered(&self, step: &str) -> bool {
+        self.replies.contains_key(step)
+    }
+    fn fresh(&mut self, id: &str, clock: route::Clock) -> String {
+        let n = self.fresh.len() as u64;
+        let now = self.now;
+        self.fresh
+            .entry(id.to_string())
+            .or_insert_with(|| match clock {
+                route::Clock::Millis => (now + n).to_string(),
+                route::Clock::Seconds => (now / 1000 + n).to_string(),
+            })
+            .clone()
+    }
+    fn now_ms(&self) -> u64 {
+        self.now
+    }
+    fn digits(&mut self, n: usize) -> String {
+        // The learner's caller draws no chance of its own: a value that needs some is checked by its shape.
+        "0".repeat(n)
+    }
+    fn file(&self, _named: &str, _fact: route::FileFact) -> Result<String, String> {
+        Err("the learner sends no file".into())
+    }
+    fn same_site(&self, a: &str, b: &str) -> bool {
+        let site = |origin: &str| url::Url::parse(origin).ok().and_then(|u| u.host_str().map(crate::identity::site_of));
+        site(a).is_some() && site(a) == site(b)
+    }
+}
+
+/// What a call of a body came to: the answer step's reply, and where each step's reply sits in the recording
+/// when it came from one.
+#[derive(Clone, Debug)]
+pub struct Called {
+    pub answer: Exchange,
+    pub heard: Vec<(String, Option<usize>)>,
+}
+
+/// Calls `body` for `slots`, with the session's cookies in `jar`, asking `site` each step in turn. Whether a step
+/// may be asked at all is the site's to say: a recording answers whatever it holds, and nothing is sent.
+pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<String, String>, now: u64, site: &mut dyn Site) -> Result<Called, Stopped> {
+    if let Some(why) = body.refused() {
+        return Err(Stopped::Refused(why));
+    }
+    let mut world = Calling { slots, jar, replies: HashMap::new(), fresh: HashMap::new(), now };
+    let mut heard = Vec::new();
+    for step in &body.steps {
+        let built = route::request(step, &mut world).map_err(|stuck| Stopped::Stuck { step: step.id.clone(), why: stuck.to_string() })?;
+        match site.ask(step, &built) {
+            Said::Reply { at, reply } => {
+                heard.push((step.id.clone(), at));
+                world.replies.insert(step.id.clone(), reply);
+            }
+            Said::Unheard { nearest, differs } => return Err(Stopped::Unheard { step: step.id.clone(), nearest, differs }),
+        }
+    }
+    let answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
+    Ok(Called { answer, heard })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lab::compile;
+    use crate::lab::sighting::tests::{call as seen, trace, walk};
+    use crate::lab::site::Recorded;
+    use crate::lab::synth::Lab;
+    use crate::trace::Trace;
+
+    /// A page that asks for a token, then searches with it: the token differs on each walk, the search sends the
+    /// word in its address, its body and its referer, a reading of the clock, and a tracing id nothing explains.
+    fn walked(word: &str, token: &str, ms: &str, trace_id: &str, found: &str) -> Trace {
+        trace(vec![
+            seen("GET", "https://shop.example/api/session", &[], None, &format!(r#"{{"token":"{token}"}}"#)),
+            seen("GET", "https://shop.example/api/menu", &[], None, r#"{"items":["home","deals"]}"#),
+            seen(
+                "POST",
+                &format!("https://shop.example/api/find/{word}/all?q={word}&size=20&_={ms}"),
+                &[("x-token", token), ("x-trace-id", trace_id), ("referer", &format!("https://shop.example/search?q={word}")), ("content-type", "application/json")],
+                Some(&format!(r#"{{"term":"{word}","page":1,"exact":false,"filters":{{"lang":"en"}}}}"#)),
+                &format!(r#"{{"items":[{{"name":"{found}"}}]}}"#),
+            ),
+        ])
+    }
+
+    fn two_walks() -> (Trace, Trace) {
+        // The replies are dated Wed, 11 Nov 2026 12:00:00 GMT.
+        (walked("lamp", "tok_9f8e7d6c5b", "1794398399120", "7f3a9c21e5b84d06", "Desk lamp"), walked("sofa", "tok_1a2b3c4d5e", "1794398401877", "c40e18b72a9d5f63", "Red sofa"))
+    }
+
+    fn asked(word: &str) -> HashMap<String, String> {
+        HashMap::from([("q".to_string(), word.to_string())])
+    }
+
+    /// The whole of it, with no site asked: a body written from two walks, called for the word each walk was asked,
+    /// sends the requests that walk sent, in order, and comes to the answer that walk got.
+    #[test]
+    fn a_body_learned_from_two_walks_sends_what_each_walk_sent_and_hears_its_answer() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").expect("the search is a call of the first walk");
+        assert_eq!(body.refused(), None);
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0", "x2"], "the token's call comes before the search, and the menu is not needed");
+        assert_eq!(body.asked(), ["q"]);
+        assert!(!body.holds_code());
+        for (walk, word, found) in [(&walks[0], "lamp", "Desk lamp"), (&walks[1], "sofa", "Red sofa")] {
+            let called = call(&body, &asked(word), &HashMap::new(), 0, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
+            assert_eq!(called.heard, [("x0".to_string(), Some(0)), ("x2".to_string(), Some(2))]);
+            assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
+        }
+    }
+
+    /// A word no walk asked is one the recording cannot answer for: the ask is named, with the places it differs
+    /// at, and no reply is made up.
+    #[test]
+    fn an_ask_the_recording_does_not_hold_is_named_and_never_answered() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").unwrap();
+        match call(&body, &asked("chair"), &HashMap::new(), 0, &mut Recorded { walk: &walks[0] }) {
+            Err(Stopped::Unheard { step, differs, .. }) => {
+                assert_eq!(step, "x2");
+                assert!(differs.iter().any(|d| d == "query q") && differs.iter().any(|d| d == "body /term"), "{differs:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What the step holds: the address with its made piece marked, a fixed leaf in the template as the kind of
+    /// leaf it is, a made leaf as a hole, and the one value nothing explains sent as walked and marked open.
+    #[test]
+    fn a_step_keeps_what_is_fixed_as_its_own_text_and_what_is_made_as_holes() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let step = compile::step(&Lab::new(&walks), 2).unwrap();
+        assert_eq!(step.url, "https://shop.example/api/find/{path[2]}/all");
+        let Some(route::Form::Json { template, types, .. }) = &step.body else { panic!("{:?}", step.body) };
+        assert_eq!(template, &serde_json::json!({"term": null, "page": 1, "exact": false, "filters": {"lang": "en"}}));
+        assert_eq!(types.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("/term", "string")]);
+        let open: Vec<String> = step.holes.iter().filter(|h| h.open).map(|h| h.at.to_string()).collect();
+        assert_eq!(open, ["header x-trace-id"]);
+        assert!(step.writes, "a call that is not a plain read is taken to write until something says it reads");
+    }
+}

@@ -10,7 +10,10 @@
 //! Nothing here asks a site: the walks are read. Nothing here names one either. What the walks cannot settle goes
 //! to a proposer and then to the site (`learn.proposer`), which this module does not do yet.
 
+pub mod call;
+pub mod compile;
 pub mod sighting;
+pub mod site;
 pub mod synth;
 
 #[cfg(test)]
