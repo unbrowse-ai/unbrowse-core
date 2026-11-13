@@ -9,6 +9,11 @@
 //! address. The reading must be within two minutes of that first request's date: a server's token that embeds the
 //! time it was issued, and a page's own timestamp, are older than that by the time an upload starts, and stay what
 //! the rest of the graph says they are.
+//!
+//! A reading only one address carries ties nothing together, and one walk cannot say what it is: a time the page
+//! worked out from something the site handed it (when a token was issued) is as near to the request. Two sightings
+//! can ([`read_anew`]): the call's own reading is another reading on a second walk, as near to that walk's request,
+//! where the handed one is the same on both.
 
 use std::collections::BTreeSet;
 
@@ -117,13 +122,37 @@ fn answered(ex: &Exchange, id: &str) -> bool {
     ex.response_body.as_deref().is_some_and(|b| b.contains(id)) || ex.response_headers.iter().any(|(_, v)| v.contains(id))
 }
 
+/// The reading of the clock `value` holds that request `i` of `walk` may have made for itself: taken just before the
+/// request, carried by no response before it, and not what the caller gave. Ten digits count only as a whole value.
+/// One sighting says no more than "may": see [`read_anew`].
+pub fn reading_of(walk: &Trace, i: usize, value: &str) -> Option<(String, Clock)> {
+    readings(value).into_iter().find(|(id, clock)| {
+        (*clock == Clock::Millis || value == id)
+            && near(id, *clock, sent_at(walk, i))
+            && !walk.exchanges[..i].iter().any(|e| answered(e, id))
+            && !walk.inputs.iter().any(|inp| inp.value.contains(id.as_str()))
+    })
+}
+
+/// The reading of the clock a call makes for itself, as two sightings of the call say it: request `i` of `first` sent
+/// `value`, which holds a reading it may have made ([`reading_of`]); request `j` of `second`, the same call on another
+/// walk, sent `again` at the same place, which is the same value with another reading of that clock where the first
+/// stood, as near to its own request. A time the site handed over is the same on both walks, and is not this.
+pub fn read_anew(first: &Trace, i: usize, value: &str, second: &Trace, j: usize, again: &str) -> Option<(String, Clock)> {
+    let (id, clock) = reading_of(first, i, value)?;
+    let moved = readings(again).into_iter().any(|(other, c)| c == clock && other != id && near(&other, c, sent_at(second, j)) && value.replacen(id.as_str(), &other, 1) == again);
+    moved.then_some((id, clock))
+}
+
 /// The ids the walk's own code made up for the call, with the clock each reads. `b`, a second sighting, rules out a
-/// reading it sends too: a value two walks share is the site's, not the call's.
+/// reading it sends too: a value two walks share is the site's, not the call's. And it settles a reading only one
+/// address carries: the call's own where `b` makes the same request and sends another reading there ([`read_anew`]).
 pub(crate) fn ids(a: &Trace, b: Option<&Trace>) -> Vec<(String, Clock)> {
     let mut out: Vec<(String, Clock)> = Vec::new();
     let mut ruled_out: BTreeSet<String> = BTreeSet::new();
     for (i, ex) in a.exchanges.iter().enumerate() {
-        for value in sent(ex) {
+        for slot in slots(ex).into_iter().filter(|s| !matches!(s.loc, Loc::Cookie(_))) {
+            let value = slot.value.clone();
             for (id, clock) in readings(&value) {
                 if out.iter().any(|(o, _)| *o == id) || ruled_out.contains(&id) {
                     continue;
@@ -142,7 +171,15 @@ pub(crate) fn ids(a: &Trace, b: Option<&Trace>) -> Vec<(String, Clock)> {
                     .filter(|e| e.method != "OPTIONS" && sent(e).iter().any(|v| holds(v, &id)))
                     .map(|e| format!("{}{}", e.url.host_str().unwrap_or_default(), e.url.path()))
                     .collect();
-                if made_here && places.len() >= 2 {
+                // One address carries it: the second walk's request to that address says whether it is read anew.
+                let anew = || {
+                    b.is_some_and(|b| {
+                        b.exchanges.iter().enumerate().filter(|(_, eb)| eb.method == ex.method && eb.url.host_str() == ex.url.host_str() && eb.url.path() == ex.url.path()).any(|(j, eb)| {
+                            slots(eb).iter().any(|s| s.loc == slot.loc && read_anew(a, i, &value, b, j, &s.value).is_some_and(|(found, _)| found == id))
+                        })
+                    })
+                };
+                if made_here && (places.len() >= 2 || anew()) {
                     out.push((id, clock));
                 } else {
                     ruled_out.insert(id);
@@ -167,6 +204,47 @@ pub(crate) fn carries(ex: &Exchange, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One request of a walk, answered at `date`.
+    fn asked(url: &str, date: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("date".into(), date.into())],
+            response_body: None,
+            response_mime: "application/json".into(),
+            resource_type: None,
+            main_frame: None,
+        }
+    }
+
+    #[test]
+    fn a_reading_one_address_carries_is_the_calls_own_only_where_a_second_walk_reads_the_clock_anew() {
+        // 1_793_383_794 is Fri, 30 Oct 2026 18:09:54 GMT. The first walk's call sends that second in milliseconds
+        // beside the caller's word; nothing else carries it.
+        let first = Trace { exchanges: vec![asked("https://shop.example/api/find?q=lamps&_=1793383794120&v=7", "Fri, 30 Oct 2026 18:09:54 GMT")], inputs: vec![crate::trace::Input::new("q", "lamps")] };
+        // One walk cannot say what it is: a time the page worked out from what the site handed it is as near.
+        assert!(ids(&first, None).is_empty(), "{:?}", ids(&first, None));
+        // A second walk, four minutes on, sends its own reading there: the call reads the clock for itself.
+        let later = Trace { exchanges: vec![asked("https://shop.example/api/find?q=chairs&_=1793384034733&v=7", "Fri, 30 Oct 2026 18:13:54 GMT")], inputs: vec![] };
+        assert_eq!(ids(&first, Some(&later)), vec![("1793383794120".to_string(), Clock::Millis)]);
+        assert_eq!(read_anew(&first, 0, "1793383794120", &later, 0, "1793384034733"), Some(("1793383794120".to_string(), Clock::Millis)));
+        // A second walk that sends the same digits says the site handed them over: it is nobody's reading.
+        let same = Trace { exchanges: vec![asked("https://shop.example/api/find?q=chairs&_=1793383794120&v=7", "Fri, 30 Oct 2026 18:13:54 GMT")], inputs: vec![] };
+        assert!(ids(&first, Some(&same)).is_empty());
+        // A second walk whose number there is nowhere near its own request says nothing about a clock.
+        let far = Trace { exchanges: vec![asked("https://shop.example/api/find?q=chairs&_=1793000000000&v=7", "Fri, 30 Oct 2026 18:13:54 GMT")], inputs: vec![] };
+        assert!(ids(&first, Some(&far)).is_empty());
+        // Nor does a second walk that never made the call.
+        let elsewhere = Trace { exchanges: vec![asked("https://shop.example/api/other?_=1793384034733", "Fri, 30 Oct 2026 18:13:54 GMT")], inputs: vec![] };
+        assert!(ids(&first, Some(&elsewhere)).is_empty());
+        // A reading inside a longer value is found the same way, where only the reading moved.
+        assert!(read_anew(&first, 0, "t-1793383794120-x", &later, 0, "t-1793384034733-x").is_some());
+        assert!(read_anew(&first, 0, "t-1793383794120-x", &later, 0, "u-1793384034733-y").is_none());
+    }
 
     #[test]
     fn an_http_date_reads_as_seconds_since_the_epoch() {
