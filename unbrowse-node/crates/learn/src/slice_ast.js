@@ -182,7 +182,9 @@ for (const name of names) {
 }
 // How the function is called: which variable holds the request (the object of `<x>.headers[...] = …`), where it
 // comes from (`this`, a parameter, or a local alias), and the function's parameters in order.
-if (!best) done({ pieces });
+// A frame has no write site: the sending function is run whole and the request it sends is read off its network, so
+// the one thing a caller needs of it is its parameters, to know where the caller's value goes.
+if (!best) done({ pieces, call: { request: '', source: '', params: (fn && fn.params || []).map((p) => (p.type === 'Identifier' ? p.name : '')) } });
 let reqExpr = best.node.left.object;
 while (reqExpr && reqExpr.type === 'MemberExpression') reqExpr = reqExpr.object;
 let request = reqExpr && reqExpr.type === 'Identifier' ? reqExpr.name : reqExpr && reqExpr.type === 'ThisExpression' ? 'this' : '';

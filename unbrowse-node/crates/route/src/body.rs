@@ -280,6 +280,8 @@ pub enum Source {
     Clock,
     /// A digest over the request.
     Digest,
+    /// A program of the site's own code, cut from the script that sent the call (`learn.isolate`).
+    Function,
     /// An item picked from a list an earlier reply gave.
     Pick,
     /// The browser's own shape.

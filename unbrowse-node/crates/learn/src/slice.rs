@@ -579,6 +579,81 @@ function sign(ctx) {{
     )))
 }
 
+/// A program that reproduces a request header a page's own sending function set, when the function sets it inside the
+/// request it sends (a `fetch(url, { headers })` option, not a `req.headers[k] = …` assignment the write-site
+/// [`assemble`] reads): the sending function and what it calls are defined from `slice`, its network is captured, and
+/// the function is run with the caller's word in parameter `arg`, the rest left as no-ops; the header it set on the
+/// request it sent is the answer.
+///
+/// The sending function is reached two ways, so its own helpers are in hand whether the script exports it or keeps it
+/// private: a function the script newly put on `window` when it ran (an IIFE's `window.searchSigned = …`, where the
+/// helper it calls is a closure of the same scope), and failing that the function the slice cut whole (a top-level
+/// definition, whose helpers are top-level too). Each is tried until one sets the header.
+///
+/// `word` is JavaScript that reads the caller's value from `ctx` (the call as it stands), so the function is run with
+/// the word this call carries, and a call for another word is signed for that word. `header` is the value's own name,
+/// lowercased to match. None when the slice has no sending function to run.
+///
+/// Nothing here is a model or a site's name: the page's own function is lifted ([`of`]) and run; the verifier (or a
+/// call) decides whether what it makes is the value the site accepts.
+pub fn assemble_sender(slice: &Slice, header: &str, word: &str, arg: usize) -> Option<String> {
+    let site = slice.pieces.first()?;
+    let src = site.src.trim();
+    // The sending function the slice cut whole: the frame piece is the function expression (`function (q, done) {…}`),
+    // or a named declaration, either bound to `__unbrowse_fallback`. A statement that is no function is no sender.
+    let is_fn = src.starts_with("function") || src.starts_with("async function") || (src.contains("=>") && !src.starts_with('{'));
+    if !is_fn {
+        return None;
+    }
+    let fallback = format!("var __unbrowse_fallback = {src};");
+    // What it calls (the hash, the mixer) and the script that defines it, in discovery order reversed so a definition
+    // that calls another comes after it, as [`assemble`] does. The script may be the whole IIFE that also sets the
+    // sender on `window`; running it is how a private helper comes into the sender's closure.
+    let defs: String = slice.pieces.iter().skip(1).rev().map(|p| format!("{}\n", p.src)).collect();
+    let header_j = serde_json::to_string(&header.to_ascii_lowercase()).ok()?;
+    Some(alias_primitives(&format!(
+        r#"var __unbrowse_before = (typeof window !== 'undefined') ? Object.keys(window).slice() : [];
+{defs}
+{fallback}
+function sign(ctx) {{
+  var __unbrowse_captured = {{}};
+  var __unbrowse_grab = function (opts) {{
+    if (!opts || !opts.headers) return;
+    var h = opts.headers;
+    if (typeof h.forEach === 'function') {{ h.forEach(function (v, k) {{ __unbrowse_captured[String(k).toLowerCase()] = String(v); }}); }}
+    else {{ for (var __k in h) __unbrowse_captured[String(__k).toLowerCase()] = String(h[__k]); }}
+  }};
+  var __unbrowse_stub = {{ then: function () {{ return __unbrowse_stub; }}, catch: function () {{ return __unbrowse_stub; }}, finally: function () {{ return __unbrowse_stub; }}, json: function () {{ return __unbrowse_stub; }}, text: function () {{ return __unbrowse_stub; }} }};
+  var __unbrowse_fetch = function (u, o) {{ __unbrowse_grab(o); return __unbrowse_stub; }};
+  fetch = __unbrowse_fetch;
+  if (typeof globalThis !== 'undefined') globalThis.fetch = __unbrowse_fetch;
+  var __unbrowse_word = (function () {{ try {{ return {word}; }} catch (e) {{ return undefined; }} }})();
+  var __unbrowse_args = [];
+  __unbrowse_args[{arg}] = __unbrowse_word;
+  for (var __i = 0; __i < __unbrowse_args.length; __i++) {{ if (__unbrowse_args[__i] === undefined) __unbrowse_args[__i] = function () {{}}; }}
+  // The functions the script newly set on `window` (keeping their own helpers in scope), then the one cut whole.
+  var __unbrowse_fns = [];
+  if (typeof window !== 'undefined') {{
+    var __unbrowse_now = Object.keys(window);
+    for (var __j = 0; __j < __unbrowse_now.length; __j++) {{
+      var __unbrowse_k = __unbrowse_now[__j];
+      if (__unbrowse_before.indexOf(__unbrowse_k) < 0 && typeof window[__unbrowse_k] === 'function') __unbrowse_fns.push(window[__unbrowse_k]);
+    }}
+  }}
+  __unbrowse_fns.push(__unbrowse_fallback);
+  for (var __f = 0; __f < __unbrowse_fns.length; __f++) {{
+    __unbrowse_captured = {{}};
+    try {{ __unbrowse_fns[__f].apply(null, __unbrowse_args); }} catch (e) {{}}
+    if (__unbrowse_captured[{header_j}] !== undefined) break;
+  }}
+  var __unbrowse_v = __unbrowse_captured[{header_j}];
+  if (__unbrowse_v === undefined) throw new Error('the sending function set no ' + {header_j});
+  return String(__unbrowse_v);
+}}
+"#,
+    )))
+}
+
 /// A bundler hands the hash primitives out as module exports — `(0, n.md5)(body)`, `o.sha256(x)` — where the program's
 /// runtime has them by name. The call is the same function; the module graph is not what the producer needs. Rewrite
 /// the call and let the verifier decide: a name that was not the primitive fails to reproduce the walk's value.
