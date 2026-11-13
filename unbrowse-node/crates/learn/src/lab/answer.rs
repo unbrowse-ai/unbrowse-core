@@ -161,16 +161,54 @@ pub fn speaks_against(first: &Trace, i: usize, asked: &[String], second: &Trace,
 /// a body (a page often posts what it showed to a call that records it). None when no candidate both hears and says
 /// its value back on two lines of its own or more: then two walks settled nothing.
 pub fn answer_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Option<usize> {
-    let heard: Vec<(usize, bool, usize)> = candidates
-        .iter()
-        .filter(|(i, _)| told(first, *i, asked, second, other) == Told::Hears)
-        .map(|(i, page)| (*i, *page, own_lines_back(first, *i, asked, second, other)))
-        .filter(|(_, _, lines)| *lines >= 2)
-        .collect();
-    let most = heard.iter().map(|(_, _, lines)| *lines).max()?;
+    settle_of_two(first, candidates, asked, second, other).ok()
+}
+
+/// Why two walks settle no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsettled {
+    /// Fewer than two walks: one cannot tell a call that answers the caller from one that carries the page's query.
+    OneWalk,
+    /// The two walks were asked the same: nothing differed for a reply to change with.
+    AskedAlike,
+    /// No call of the first walk's reply changed with the value: `deaf` answered the same on both walks, and the
+    /// second walk never made the rest, or their replies say too little to tell apart.
+    NoneHeard { deaf: usize },
+    /// `heard` calls' replies changed with the value, and none says it back on two lines of its own: the most any
+    /// said was `most`.
+    NoneSaysItBack { heard: usize, most: usize },
+}
+
+impl std::fmt::Display for Unsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unsettled::OneWalk => write!(f, "one walk cannot say which call answers the caller"),
+            Unsettled::AskedAlike => write!(f, "the two walks were asked the same, so no reply could change with the value"),
+            Unsettled::NoneHeard { deaf } => write!(f, "no reply changed with the value ({deaf} answered the same on both walks; the second walk never made the rest, or they say too little)"),
+            Unsettled::NoneSaysItBack { heard, most } => write!(f, "{heard} replies changed with the value, and none says it back on two lines of its own (the most was {most})"),
+        }
+    }
+}
+
+/// [`answer_of_two`], saying why when the two walks settle nothing.
+pub fn settle_of_two(first: &Trace, candidates: &[(usize, bool)], asked: &[String], second: &Trace, other: &[String]) -> Result<usize, Unsettled> {
+    if asked.is_empty() {
+        return Err(Unsettled::AskedAlike);
+    }
+    let told: Vec<(usize, bool, Told)> = candidates.iter().map(|(i, page)| (*i, *page, told(first, *i, asked, second, other))).collect();
+    let deaf = told.iter().filter(|(_, _, t)| *t == Told::Deaf).count();
+    let lines: Vec<(usize, bool, usize)> = told.iter().filter(|(_, _, t)| *t == Told::Hears).map(|(i, page, _)| (*i, *page, own_lines_back(first, *i, asked, second, other))).collect();
+    if lines.is_empty() {
+        return Err(Unsettled::NoneHeard { deaf });
+    }
+    let heard: Vec<(usize, bool, usize)> = lines.iter().copied().filter(|(_, _, lines)| *lines >= 2).collect();
+    let Some(most) = heard.iter().map(|(_, _, lines)| *lines).max() else {
+        return Err(Unsettled::NoneSaysItBack { heard: lines.len(), most: lines.iter().map(|(_, _, n)| *n).max().unwrap_or(0) });
+    };
     let reads = |i: usize| first.exchanges[i].method.eq_ignore_ascii_case("GET");
     let call = heard.iter().filter(|(_, page, lines)| !page && lines * 2 >= most).max_by_key(|(i, _, lines)| (reads(*i), *lines));
-    call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).map(|(i, _, _)| *i)
+    let (i, _, _) = call.or_else(|| heard.iter().max_by_key(|(_, _, lines)| *lines)).expect("a call heard and said it back");
+    Ok(*i)
 }
 
 /// Every call of a walk that may be its answer, each with whether it is the page itself: whatever answered, the
@@ -182,9 +220,14 @@ pub fn candidates(trace: &Trace) -> Vec<(usize, bool)> {
 /// Which call of the first walk is the answer, with the second as the experiment: [`answer_of_two`] over every call
 /// of the first ([`candidates`]). None with fewer than two walks, or when the two settle nothing.
 pub fn answer(walks: &[Walk]) -> Option<usize> {
-    let [first, second, ..] = walks else { return None };
+    settle(walks).ok()
+}
+
+/// [`answer`], saying why when the walks settle nothing.
+pub fn settle(walks: &[Walk]) -> Result<usize, Unsettled> {
+    let [first, second, ..] = walks else { return Err(Unsettled::OneWalk) };
     let (asked, other) = apart(first, second);
-    answer_of_two(first.trace, &candidates(first.trace), &asked, second.trace, &other)
+    settle_of_two(first.trace, &candidates(first.trace), &asked, second.trace, &other)
 }
 
 #[cfg(test)]
@@ -332,6 +375,20 @@ mod tests {
         // The menu alone settles nothing: no reply says the word on lines of its own.
         let alone = |word: &str, season: &str| trace(vec![get(&format!("https://shop.example/api/menu?q={word}"), &menu(season))]);
         assert_eq!(answer(&[walk(&alone("brass", "summer"), &[("q", "brass")]), walk(&alone("glass", "winter"), &[("q", "glass")])]), None);
+    }
+
+    /// Where two walks settle nothing they say why: one walk, two walks asked alike, no reply that changed, or
+    /// replies that changed and say the value on no line of their own.
+    #[test]
+    fn two_walks_that_settle_nothing_say_why() {
+        let walked = |word: &str, reply: &str| trace(vec![get(&format!("https://shop.example/api/strip?q={word}"), reply)]);
+        let (first, second) = (walked("brass", STRIP), walked("glass", STRIP));
+        assert_eq!(settle(&[walk(&first, &[("q", "brass")])]), Err(Unsettled::OneWalk));
+        assert_eq!(settle(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "brass")])]), Err(Unsettled::AskedAlike));
+        assert_eq!(settle(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")])]), Err(Unsettled::NoneHeard { deaf: 1 }));
+        let changed = |n: usize| format!(r#"{{"items":["garden chair {n}","desk fan {n}","wall clock {n}","door mat {n}","coat rack {n}"]}}"#);
+        let (first, second) = (walked("brass", &changed(1)), walked("glass", &changed(2)));
+        assert_eq!(settle(&[walk(&first, &[("q", "brass")]), walk(&second, &[("q", "glass")])]), Err(Unsettled::NoneSaysItBack { heard: 1, most: 0 }));
     }
 
     /// What two walks were asked apart is what differs between them under one name; what both were asked is not.
