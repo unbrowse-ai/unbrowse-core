@@ -20,6 +20,8 @@ pub mod kept;
 pub mod sighting;
 pub mod site;
 pub mod synth;
+pub mod shrink;
+pub mod verify;
 
 #[cfg(test)]
 mod corpus;

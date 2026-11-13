@@ -499,3 +499,63 @@ fn a_learned_body_runs_as_the_graph_it_says_runs() {
     println!("how the walks run alike end: {ends:?}");
     assert!(differing.is_empty(), "a body runs otherwise than the graph it says: {differing:?}");
 }
+
+/// The site's four tests (`lab::verify`), asked of each learned body over the first walk's recording: the walk's own
+/// value, the second walk's as the second value, and a nonsense value. A recording holds the walk's own ask and
+/// almost no other, so most second and nonsense asks come back unheard, and the test counts how many bodies the
+/// recording can judge at all beside the verdicts it reaches. It judges nothing: both walks are what the body was
+/// learned from, so this is the recording answering what it holds. Prints.
+///
+/// `UNBROWSE_CORPUS=<folder> cargo test -p unbrowse-node-app ... ` is the node's; here it is the learn crate's own.
+#[test]
+fn the_sites_tests_over_each_walks_recording() {
+    use crate::lab::verify::{verify, Outcome, Test};
+
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
+    let sites = by_site(&corpus);
+    let (mut learned, mut judged) = (0usize, 0usize);
+    let mut tally: BTreeMap<(Test, &'static str), usize> = BTreeMap::new();
+    let mut exceptions: Vec<String> = Vec::new();
+    let word = |o: &Outcome| match o {
+        Outcome::Held(_) => "held",
+        Outcome::FillsForAny(_) => "fills in for any word",
+        Outcome::CouldNotAsk(_) => "could not ask",
+        Outcome::Failed(_) => "failed",
+    };
+    crate::fresh::HELD.with(|held| held.set(Some(1_794_398_400_000)));
+    for (site, cases) in &sites {
+        let [first, second, ..] = cases.as_slice() else { continue };
+        let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
+        let Ok(body) = crate::lab::compile::learn(&walks, site) else { continue };
+        learned += 1;
+        let at = crate::body::exchange_of(&body.answer.step).expect("a learned answer names a call of the first walk");
+        let lab = Lab::new(&walks);
+        let Some(sighting) = lab.sightings(at)[0] else { continue };
+        let walked: std::collections::HashMap<String, String> = walks[0].asked.iter().cloned().collect();
+        let second_value: std::collections::HashMap<String, String> = walks[1].asked.iter().cloned().collect();
+        let jar = crate::lab::sighting::jar_of(&walks[0], sighting);
+        let verdict = verify(&body, &walked, Some(&second_value), &jar, 1_794_398_400_000, &mut crate::lab::site::Recorded { walk: &walks[0] });
+        if verdict.checks.iter().any(|(t, o)| *t == Test::WalksOwnValue && o.held()) {
+            judged += 1;
+        }
+        for (test, outcome) in &verdict.checks {
+            *tally.entry((*test, word(outcome))).or_default() += 1;
+            if *test == Test::WalksOwnValue {
+                if let Outcome::Failed(why) | Outcome::CouldNotAsk(why) = outcome {
+                    exceptions.push(format!("{site}: {} ({why})", word(outcome)));
+                }
+            }
+        }
+    }
+    crate::fresh::HELD.with(|held| held.set(None));
+    println!("\n{learned} bodies learned; the recording answers the walk's own value for {judged} of them. The verdicts the recording can reach, by test:");
+    for test in [Test::WalksOwnValue, Test::SecondValue, Test::NonsenseValue, Test::NoWriteTwice] {
+        let by: Vec<String> = tally.iter().filter(|((t, _), _)| *t == test).map(|((_, w), n)| format!("{n} {w}")).collect();
+        println!("    {}: {}", test.name(), by.join(", "));
+    }
+    println!("where the walk's own value did not simply hold: {exceptions:?}");
+    // The recording can judge the walk's own value for most bodies learned from it; where it cannot, it is said, not
+    // a silent pass. The second and nonsense values are another walk's or a made-up one, which the recording does not
+    // hold: this test is read, not a live judgement.
+    assert!(judged * 2 >= learned, "the recording judges the walk's own value for most bodies: {judged} of {learned}");
+}
