@@ -4402,10 +4402,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // candidate while another call passes. When no other does, the pick is made among them all and stands marked deaf.
     // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
     // before anything is probed with them, so no probe replaces a word of the address.
-    let callers_path = {
+    let read_path = || {
         let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
         read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
     };
+    let mut callers_path = read_path();
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
     let mut stands_deaf = false;
     // The page walked for a second word, and the answer the two walks agree on: what a learn with a node is judged
@@ -4416,6 +4417,23 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         (Some((in_path, _)), Some(_)) if experiment => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
         _ => None,
     };
+    // What the second walk showed of the page's address is the site's word (`note_address`): the path is read
+    // again without those pieces, so no route takes one for a value. And the value the word went in place of is
+    // called what a proposer said, where it was only named for its place.
+    if let Some(second) = &second {
+        if !second.address.is_empty() {
+            note_address(url, &second.address);
+            callers_path = read_path();
+        }
+        if let (Some((value, name)), Some((in_path, _))) = (&second.called, callers_path.as_mut()) {
+            if !in_path.iter().any(|(n, _)| n == name) && !walk_inputs(url, &[]).iter().any(|i| i.name == *name) {
+                for (n, v) in in_path.iter_mut().filter(|(n, v)| v == value && n.starts_with("part") && n[4..].chars().all(|c| c.is_ascii_digit())) {
+                    eprintln!("   [trial] \"{v}\" is called {name}, as the proposer says, where it was named {n} for its place");
+                    *n = name.clone();
+                }
+            }
+        }
+    }
     let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
     // And the call a proposer names from the two walks laid out as one graph, when one is configured: which of the
     // calls that answer is the one a person came for is not in the traffic. It is held to the same tests as any pick.
