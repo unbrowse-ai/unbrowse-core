@@ -160,7 +160,7 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
 /// One plain ask of the site with `values`, reading only: what a learn-time probe makes (`learn::hears`).
-fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<String, String>) -> Option<serde_json::Value> {
+pub(crate) fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<String, String>) -> Option<serde_json::Value> {
     let mut client = RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
     client.call_with_ledger(values).0.ok()
 }
