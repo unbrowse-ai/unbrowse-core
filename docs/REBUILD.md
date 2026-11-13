@@ -225,6 +225,16 @@ Not blocking; the work goes on with the default named.
    address the site accepts could make the call and hand back the answer. It needs a node in the graph first, and
    it lends an owner's address to strangers. Not built, not designed further here.
 
+4. **The first ask.** The learner by example writes nothing from one walk. Default, and what the switch does
+   today: the first ask is answered by one walk's reading, as now, and the route written by example takes over
+   where a second walk of the page is in hand.
+5. **A door that refuses the second walk.** Then there is one sighting and no route by example. Default: the
+   classifier's route stands for that site until a recording keeps the learner's own asks as sightings (phase 4).
+6. **Two readers of "the same call on another walk".** `lab::sighting::same_operation` tells two calls apart by a
+   value that reads as a name; PR 554's `graph::align` pairs each call with its best match on the other walk, and
+   has a test the name rule fails (`a_value_the_second_walk_sent_otherwise_is_never_a_constant`). Default: the lab
+   takes PR 554's reader once that line is merged here, with that test as its gate, so there is one.
+
 ## 11. What would prove this wrong
 
 - `from_graph` cannot say what a kept route does without a case per site. Then the body is missing an operation,
@@ -255,6 +265,9 @@ Not blocking; the work goes on with the default named.
 | 13 November | 4 | What a second walk was asked, under the first walk's names (`lab::sighting::asked_again`): a name the second address asks by itself (`trace::asked_pairs`) takes the value it asks there; a value that is a piece of the first address's path (`slots::piece_holds`: as it is, written the way a form writes it, or inside the marks a site puts around it, `/search/chicken-`) takes the piece at the same place in the second, read the same way; anything else was asked the same. 4 tests. Nothing in the lab calls it yet; the node's switch does |
 | 13 November | 4 | The node learns by example behind a switch, off by default (`UNBROWSE_LEARN_BY_EXAMPLE`, read once by `learns_by_example`; `route_of` passes it down to `route_of_by` as a bool). With it on, where `route_of` holds another walk of the page that made the target call, the same two walks `build` is given are read by `lab::compile::graph_by_example`: each walk's door set aside as `build` sets it aside (`graph::without_its_door`, made `pub(crate)`), the first asked what its inputs say (never a secret), the second what its own page's address asks under those names (`asked_again`, from its first main-frame document against `root`); the call is the node's choice, compiled where it sits (`compile::route`), said as a graph (`body::to_graph`). A graph so written takes the place of `build`'s; else `build`'s stands and one `[route]` line says why; when used, one line says both sizes (`learned by example: 1 step, 1 input (the classifier's reading of the same walks: 2 steps, 1 input)`). Carried: `sets_cookie`, read off the walk's own call as `build` reads it, since `build`'s step numbers count its own cut of the walk and cannot be matched by number; nothing after `build` in `route_of` reads a step's number against the walk. Not carried, and why: `on_load` is set after; `response_shape` and `reads_page` are `to_graph`'s, by the same readers `build` uses; `needs_browser`, `page_signed` and `page_producers` stay false, since a body says how each value is made, and an open value is sent as walked as an unconfirmed one is; the graph-level page, scripts, door and page origin are set after by `route_of` itself. The diff in `app/src/learn.rs` is `route_of` and two tests: by example, a value two walks send the same that one walk ties to an advert's reply is the call's own text and the route one plain step (the classifier's reading has two steps), and with the switch off the route is the one every caller gets; a call the lab cannot say as a graph (a body leaf read from an earlier reply) keeps the classifier's route, the same as with the switch off |
 | 13 November | 4 | Built and tested, offline. `cargo build -p unbrowse-node-app --bin unbrowse-node` under `agentgrid heavy`: built, `unbrowse-node/target/debug/unbrowse-node` at 21:10:49. The app's learn tests (`-- learn:: --skip corpus:: --skip the_graph_of_a_site`): 158 pass, 4 ignored, the two above among them. `cargo clippy -p unbrowse-node-app --all-targets -- -D warnings`: clean; and for `unbrowse-route` and `unbrowse-learn`. 20 in `unbrowse-route`, 565 in the learn crate's lib (6 ignored). No live site and no node was run: one site by hand on a scratch node is next |
+| 13 November | live | The node itself, the switch on, one site by hand on a scratch node (`SECOND_WALK=1 LEARN_BY_EXAMPLE=1`): a support search, typed as the goal and the page only. First ask: learned in 32 s, answered in 0.5 s, no browser, the route written by example (`[route] learned by example: 1 step, 1 input`). Second ask, another word: the right articles, but learned again. Behind the first answer the node's second look had walked the page for a second word of two words; the page reads the word off its own address as the address writes it and encodes that again, no single way of writing made both walks' values, the place was sent as walked, and a route with no input took the place of the one that worked |
+| 13 November | 3 | Fixed as properties (`e95ac956`): a caller's value is tried written one way after another; a place nothing explains that the first walk alone reads as the caller's keeps that reading and stays open; a value every walk was asked alike is read as one walk reads it; the node gives the learner every walk of the page it holds. Same site, a fresh node: first ask learned, 0.5 s; a second word `called` on the same route, 0.6 s, that word's articles; a nonsense word `called`, no results; no browser on any call. The second look's own reading (the word written twice) cannot be said as a graph, so the node kept the classifier's route and said so: those calls ran that route. Corpus after: 923 fixed, 69 the caller's, 22 open of 1,598; 37 routes of 60, 31 reaching both walks' answers |
+| 13 November | 1 | The swap rule, in both callers (`877612dc`). The corpus gate caught it once the fix above was in: a learned body said as a graph filled one step otherwise than the body. A caller's word inside a longer value was not swapped in when the value already held that word, a guard meant for a value read from a fresh reply. The walk's own text was caught by it too: asked for `query`, a call whose walked value was `{"query":"gaza"}` searched for gaza again. The guard is now only for a value the call read from a reply; replay holds it by the field's class, the filler by whether the swapped value reads a step. 21 route tests, 570 learn tests, 266 of the app's learn, api, run and recipe tests; the 275 kept routes still fill as replay builds them; the corpus gate is at 0 steps |
 
 **Next, in order.**
 
@@ -262,7 +275,15 @@ Not blocking; the work goes on with the default named.
 2. ~~Whether a step writes, asked of the one rule the ledger has (`ledger::writes`) and not of the method: until
    then the learner sends no POST, though most POSTs it meets are searches.~~ Done (the table's last rows).
 3. ~~Which call is the answer, from the two walks, so nothing leans on a kept `learned.json`.~~ Done (the table's last rows); `compile::learn` asks it.
-4. The rest of phase 4, then the caller (phase 5), which is where the node first runs a body.
+4. One reader for "the same call on another walk", with PR 554 (see "For Lewis", 6).
+5. The caller (phase 5), which is where the node first runs a body. Until then the node runs a learned body only
+   where a graph can say it: not a value written twice over, and not a page answered by the state it embeds.
+6. What the body's own design names and the body does not hold yet, as the other session's read of this branch
+   lists them (the canvas note's "Vetting the engine against the design"): the route's tests and plan, a slot's
+   kind, the answer's fields as expressions, picking an item of a list and the other list operations, a step's
+   lifetime (the field is there and is never set). Then enumeration that tries them: a value read from another
+   place on each walk comes out open today.
+7. The rest of phase 4: shrinking, the site's four tests, a recording that keeps the learner's own asks.
 
 **Found on the way, and not yet acted on.**
 
@@ -288,5 +309,7 @@ Not blocking; the work goes on with the default named.
 - `Recorded` answers a request the walk made twice with the first copy. On four walks the first copy is empty or a
   page that runs code, and the walk's own sighting later holds the answer. The lab's caller now refuses such a
   reply, as `replay` does; which copy a recording should answer with is not settled.
+- A graph cannot say a value written one way after another (`Written` of `Written`): `to_graph` refuses it, and
+  the node keeps the classifier's route. Found live, on the first site driven through the node.
 - A body does not keep what the walk's answer set (`sets_cookie`): `to_graph` writes false, which no rule of
   `replay` or the ledger reads of a step the page did not send by itself, but the node's sign-in ordering does.
