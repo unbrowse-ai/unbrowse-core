@@ -1225,6 +1225,83 @@ fn the_least_chain(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbr
     Some(least)
 }
 
+/// `graph` without the pages it reads: every step before the target that the walk shows was a page the browser
+/// opened is left out, and what later steps read off it is sent as the walk sent it. A site may wall its pages and
+/// leave its calls open, and a route that reads a query's text or an app's version off a walled page can never run
+/// plain, though those are the same on every visit. A header a page filled is not sent, a cookie is the jar's, and
+/// a call's authorization is never dropped this way. None when the route reads no page, or a walked value is not found.
+fn without_its_pages(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbrowse_learn::Graph> {
+    use unbrowse_learn::graph::Class;
+    use unbrowse_learn::slots::Loc;
+    let target = graph.steps.last()?.exchange;
+    // A page is told by the walk's own sighting of the step, by the step reading a page, or by its address being the
+    // route's own page: a templated address does not always find its sighting again.
+    let path_of = |address: &str| address.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/').to_string();
+    let own_page = graph.page.as_deref().map(path_of);
+    let is_page = |s: &unbrowse_learn::Step| {
+        s.reads_page || links::sighting(walked, s).is_some_and(|e| e.is_main_document()) || (s.method.eq_ignore_ascii_case("GET") && s.body.is_none() && own_page.as_deref() == Some(path_of(&s.url).as_str()))
+    };
+    let pages: Vec<usize> = graph.steps.iter().filter(|s| s.exchange != target && is_page(s)).map(|s| s.exchange).collect();
+    let mut bare = graph.clone();
+    bare.steps.retain(|s| !pages.contains(&s.exchange));
+    // What a step read from anything no longer in the chain is sent as walked: a page left out here, or one the
+    // builder had already set aside while keeping the values read from it.
+    let left: Vec<usize> = bare.steps.iter().map(|s| s.exchange).collect();
+    let mut changed = !pages.is_empty();
+    for step in bare.steps.iter_mut() {
+        let own = step.clone();
+        let mut fields = Vec::new();
+        for mut f in std::mem::take(&mut step.fields) {
+            if let Class::Derived { origin } = &f.class {
+                if !left.contains(&origin.exchange) {
+                    changed = true;
+                    match f.loc.clone() {
+                        loc if authorizes(&loc) => return None,
+                        Loc::Header(_) => continue,
+                        Loc::Cookie(name) => f.class = Class::Minted { name },
+                        loc => f.class = Class::Unconfirmed { value: links::walked_at(walked, &own, &loc)? },
+                    }
+                }
+            }
+            fields.push(f);
+        }
+        step.fields = fields;
+    }
+    // Nothing left out and nothing rewritten is the chain as it stood, which was already tried.
+    changed.then_some(bare)
+}
+
+/// `graph`'s last step by itself, with everything it took from the steps before it sent as the walk sent it: the
+/// widest of the shorter chains, tried last. A walk ties a call to whatever answered before it with a value the call
+/// also sends, an app's name or a query's text among them, and those are often the same on every visit. A header an
+/// earlier step filled is not sent, a cookie is the jar's, and a call's authorization is never dropped this way.
+/// None for a route of one step, or where a walked value is not found.
+fn the_call_as_walked(graph: &unbrowse_learn::Graph, walked: &Trace) -> Option<unbrowse_learn::Graph> {
+    use unbrowse_learn::graph::Class;
+    use unbrowse_learn::slots::Loc;
+    if graph.steps.len() < 2 {
+        return None;
+    }
+    let mut target = graph.steps.last()?.clone();
+    let own = target.clone();
+    let mut fields = Vec::new();
+    for mut f in std::mem::take(&mut target.fields) {
+        if matches!(f.class, Class::Derived { .. }) {
+            match f.loc.clone() {
+                loc if authorizes(&loc) => return None,
+                Loc::Header(_) => continue,
+                Loc::Cookie(name) => f.class = Class::Minted { name },
+                loc => f.class = Class::Unconfirmed { value: links::walked_at(walked, &own, &loc)? },
+            }
+        }
+        fields.push(f);
+    }
+    target.fields = fields;
+    let mut alone = graph.clone();
+    alone.steps = vec![target];
+    Some(alone)
+}
+
 /// The trial itself, with the site's answer as a parameter: a test decides it without a site.
 #[cfg(test)]
 fn mint_trial(route: Route, walked: &Trace, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> bool) -> Route {
@@ -1353,11 +1430,52 @@ fn mint_trial_as_walked(
     // advert service), and a route that carries those fails when any of them does. Tried on a moved input: the
     // site's answer says whether the call needed them.
     if !route.write {
-        if let Some(least) = the_least_chain(&plain, walked) {
+        let least = the_least_chain(&plain, walked);
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [route] the least chain of {} steps, tried after the plain chain was refused: {}", plain.steps.len(), least.as_ref().map_or("none shorter, or a walked value was not found".to_string(), |l| format!("{} step(s)", l.steps.len())));
+        }
+        if let Some(least) = least {
             if answers(&least, &inputs) && as_walked(&least) {
                 eprintln!("   [route] the call answers with {} of its {} steps: the rest are dropped", least.steps.len(), plain.steps.len());
                 route.steps = least.steps.len();
                 route.graph = least;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
+    }
+    // Or the chain without its pages: what it read off them sent as the walk sent it. A site that walls its pages
+    // and answers its calls is answered this way, and the site says whether the call needed the page.
+    if !route.write {
+        if let Some(bare) = without_its_pages(&plain, walked) {
+            let answered = answers(&bare, &inputs) && as_walked(&bare);
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [route] without its pages, {} of {} steps: {}", bare.steps.len(), plain.steps.len(), if answered { "the site answers" } else { "the site does not answer" });
+            }
+            if answered {
+                eprintln!("   [route] the call answers without the pages it read: what it took from them is sent as the walk sent it");
+                route.steps = bare.steps.len();
+                route.graph = bare;
+                route.graph.provisional = true;
+                route.browser_assisted = false;
+                route.plain_trial = Some(true);
+                return route;
+            }
+        }
+    }
+    // Or the call by itself, as the walk sent it: the last and widest of the shorter chains.
+    if !route.write {
+        if let Some(alone) = the_call_as_walked(&plain, walked) {
+            let answered = answers(&alone, &inputs) && as_walked(&alone);
+            if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                eprintln!("   [route] the call by itself, as the walk sent it: {}", if answered { "the site answers" } else { "the site does not answer" });
+            }
+            if answered {
+                eprintln!("   [route] the call answers by itself with what the walk sent: the {} step(s) before it are dropped", plain.steps.len() - 1);
+                route.steps = 1;
+                route.graph = alone;
+                route.graph.provisional = true;
                 route.browser_assisted = false;
                 route.plain_trial = Some(true);
                 return route;
@@ -2144,9 +2262,22 @@ fn moved_input(route: &Route, defaults: &HashMap<String, String>) -> Option<(Str
             bytes[i] = if bytes[i] == b'9' { b'8' } else { bytes[i] + 1 };
             String::from_utf8_lossy(&bytes).into_owned()
         }
-        None => format!("{}x", pick.1),
+        // A word is moved by the case of its first letter: other bytes for anything that signs the request, and
+        // the same word to a site that searches for it. A letter added on makes a word nobody uses, and a site that
+        // honestly finds nothing for it (a place that does not exist) reads as a site that refused the call.
+        None => match recased(pick.1) {
+            Some(word) => word,
+            None => format!("{}x", pick.1),
+        },
     };
     Some((pick.0.clone(), moved))
+}
+
+/// `word` with the case of its first letter changed, where it has a letter that has another case.
+fn recased(word: &str) -> Option<String> {
+    let (at, first) = word.char_indices().find(|(_, c)| c.is_alphabetic())?;
+    let other: String = if first.is_lowercase() { first.to_uppercase().collect() } else { first.to_lowercase().collect() };
+    (other != first.to_string()).then(|| format!("{}{}{}", &word[..at], other, &word[at + first.len_utf8()..]))
 }
 
 /// The browser the page's own code saw, as this machine's walk recorded it: the fingerprint sample and the two
@@ -6193,6 +6324,63 @@ mod tests {
         assert!(!fails_goal(&page, "search the web", "https://www.find.example/web?query=weather", &asked, "", &trace).is_some_and(|why| why.contains("asks for a person")));
     }
 
+    /// The walk that exposed it: a hotel site whose search call sends a query's text and an app's version that its
+    /// page spells out. The route read them off the page on every call, and the site answers a plain request for
+    /// that page with a wall, so no variant of the route could run plain. Tried without the page, what it took from
+    /// it sent as the walk sent it: a site that answers needed the call, not the page.
+    #[test]
+    fn a_chain_is_tried_without_the_pages_it_reads() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://stay.example/en/search/?query={query}",
+            "scripts": [{ "url": "https://stay.example/app.js", "body": "headers['trace']=id()" }],
+            "steps": [
+                { "exchange": 0, "method": "GET", "status": 200, "url": "https://stay.example/en/search/?query={query}", "needs_browser": false,
+                  "fields": [{ "loc": { "in": "query", "key": "query" }, "class": "input", "name": "query", "secret": false, "default": "paris" }] },
+                { "exchange": 1, "method": "GET", "status": 200, "url": "https://stay.example/graphql?app={app}&q={q}", "needs_browser": true, "page_signed": true,
+                  "page_producers": [{ "loc": { "in": "header", "key": "trace" }, "producer": { "script": "https://stay.example/app.js", "at": 1 } }],
+                  "fields": [
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "query", "secret": false, "default": "paris" },
+                    { "loc": { "in": "query", "key": "app" }, "class": "derived", "origin": { "exchange": 0, "url": "https://stay.example/en/search/", "at": { "from": "text", "before": "appVersion\":\"", "after": "\"", "nth": 0 } } }
+                  ] }
+            ]
+        }))
+        .unwrap();
+        let route = || {
+            let mut r = Route::from_graph("r".into(), "search hotels".into(), "https://stay.example/en/search/?query=paris".into(), graph.clone()).unwrap();
+            r.browser_assisted = true;
+            r
+        };
+        let page = walked("GET", "https://stay.example/en/search/?query=paris", r#"<html><script>{"appVersion":"dx-shop:1154713"}</script></html>"#, true);
+        let call = walked("GET", "https://stay.example/graphql?app=dx-shop:1154713&q=paris", r#"{"data":{"hotels":[{"name":"a"},{"name":"b"}]}}"#, false);
+        let trace = Trace { exchanges: vec![page, call], inputs: vec![] };
+        // The site walls the page and answers the call.
+        let mut site = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.len() == 1;
+        let out = mint_trial(route(), &trace, &mut site);
+        assert_eq!(out.graph.steps.len(), 1, "the page is left out");
+        assert!(!out.browser_assisted);
+        assert!(out.graph.steps[0].fields.iter().any(|f| f.loc == unbrowse_learn::Loc::Query("app".into()) && matches!(&f.class, unbrowse_learn::graph::Class::Unconfirmed { value } if value == "dx-shop:1154713")));
+        // The call by itself, where a step between still fails: what it took from that step is sent as walked too.
+        let mut only_alone = |g: &unbrowse_learn::Graph, _: &HashMap<String, String>| g.steps.len() == 1 && g.steps[0].url.contains("/graphql");
+        assert_eq!(the_call_as_walked(&route().graph, &trace).map(|g| g.steps.len()), Some(1));
+        assert_eq!(mint_trial(route(), &trace, &mut only_alone).graph.steps.len(), 1);
+        // A site that refuses the bare call too keeps the route as it was.
+        let mut walls_all = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| false;
+        assert_eq!(mint_trial(route(), &trace, &mut walls_all).graph.steps.len(), 2);
+    }
+
+    /// The walk that exposed it: a hotel search whose trial asked for "parisx". The site's place lookup answered
+    /// "Not Found", which is true, and the trial took it for a refusal. A word is moved by its case: other bytes, the
+    /// same search. A value with no case to change still gets a letter.
+    #[test]
+    fn a_word_is_moved_by_its_case() {
+        assert_eq!(recased("paris").as_deref(), Some("Paris"));
+        assert_eq!(recased("New York").as_deref(), Some("new York"));
+        assert_eq!(recased("5g phones").as_deref(), Some("5G phones"));
+        assert_eq!(recased("天気"), None);
+        assert_eq!(recased("2027"), None);
+    }
+
     /// A call whose authorization an earlier step earned is not tried without that step: the site can only refuse
     /// it, and a site that counts its asks has one fewer left for the call that matters.
     #[test]
@@ -9519,7 +9707,8 @@ mod mint_trial_tests {
         let numeric = route_sending(&["page"]);
         assert_eq!(moved_input(&numeric, &HashMap::from([("page".into(), "2".into())])), Some(("page".into(), "3".into())));
         let word = route_sending(&["q"]);
-        assert_eq!(moved_input(&word, &HashMap::from([("q".into(), "rust".into())])), Some(("q".into(), "rustx".into())));
+        assert_eq!(moved_input(&word, &HashMap::from([("q".into(), "rust".into())])), Some(("q".into(), "Rust".into())), "a word moves by its case");
+        assert_eq!(moved_input(&word, &HashMap::from([("q".into(), "天気".into())])), Some(("q".into(), "天気x".into())), "one with no case gets a letter");
         // An input the request never sends is not moved.
         assert_eq!(moved_input(&word, &HashMap::from([("other".into(), "1".into())])), None);
     }

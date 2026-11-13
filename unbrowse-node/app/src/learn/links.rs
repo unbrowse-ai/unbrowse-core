@@ -46,10 +46,20 @@ pub(super) fn sighting<'t>(walked: &'t Trace, step: &Step) -> Option<&'t Exchang
         .filter(|e| (200..300).contains(&e.status) && same_call(step, &e.method, &e.url, e.request_body.as_deref()))
         .map(|e| {
             let sent = unbrowse_learn::slots::slots(e);
-            (fixed.iter().filter(|(loc, value)| sent.iter().any(|s| s.loc == **loc && s.value == **value)).count(), e)
+            let agree = fixed.iter().filter(|(loc, value)| sent.iter().any(|s| s.loc == **loc && s.value == **value)).count();
+            // Where what the step fixes does not tell two operations apart (its name and text are read from
+            // elsewhere), the shape of what it sends does: the places in its body, against the places in theirs.
+            // Each place of the step's the request also has counts for it, each place of either's the other lacks
+            // against, so a request with other variables is never taken for this step's.
+            let in_body = |loc: &Loc| matches!(loc, Loc::Json(_) | Loc::Form(_));
+            let ours: Vec<&Loc> = step.fields.iter().map(|f| &f.loc).filter(|l| in_body(l)).collect();
+            let theirs: Vec<&Loc> = sent.iter().map(|s| &s.loc).filter(|l| in_body(l)).collect();
+            let shared = ours.iter().filter(|l| theirs.contains(l)).count() as i64;
+            let apart = (ours.len() as i64 - shared) + (theirs.len() as i64 - shared);
+            ((agree, shared - apart), e)
         })
         // The first of those that agree most: a later repeat of the call is its next page.
-        .fold(None, |best: Option<(usize, &Exchange)>, (n, e)| if best.is_none_or(|(most, _)| n > most) { Some((n, e)) } else { best })
+        .fold(None, |best: Option<((usize, i64), &Exchange)>, (n, e)| if best.is_none_or(|(most, _)| n > most) { Some((n, e)) } else { best })
         .map(|(_, e)| e)
 }
 
