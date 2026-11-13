@@ -368,8 +368,6 @@ mod tests {
         port
     }
 
-    /// A pinned site leaves through its upstream, with the address this proxy resolved: the browser and the calls
-    /// share one public address, so a credential the browser earned is spent by the call that sends it.
     /// An upstream's URL carries the exit's user and password. The log names the exit by its host and nothing else,
     /// whatever the URL's scheme, and an upstream that isn't a URL is not repeated at all.
     #[test]
@@ -383,6 +381,8 @@ mod tests {
         }
     }
 
+    /// A pinned site leaves through its upstream, with the address this proxy resolved: the browser and the calls
+    /// share one public address, so a credential the browser earned is spent by the call that sends it.
     #[test]
     fn a_pinned_site_leaves_through_its_upstream() {
         let _setting = setting();

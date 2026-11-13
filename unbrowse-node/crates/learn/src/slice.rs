@@ -916,4 +916,28 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         let slice = of(&scripts, &producer("https://cdn.example/app.js", 0));
         assert!(slice.bytes <= CAP, "{}", slice.bytes);
     }
+
+    /// RED-4 (variant of the run-folder race the PR 542 fix closed in `sandbox::scratch_dir`). The parser helper's
+    /// folder is `$TMPDIR/unbrowse-slice-<pid>-<n>`: guessable, made with `create_dir_all` (an existing one is taken as
+    /// is) and written into. On a machine whose temporary folder is shared (Linux `/tmp`), another user makes it first
+    /// (here: a link to a folder they choose) and the node writes its helper there and then runs it, uncontained and
+    /// with the node's whole environment.
+    #[cfg(unix)]
+    #[test]
+    fn red_the_slice_helpers_folder_is_not_one_someone_else_made_first() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let theirs = std::env::temp_dir().join(format!("red-slice-theirs-{}", std::process::id()));
+        std::fs::create_dir_all(&theirs).unwrap();
+        let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
+        let body = "var t=function(){return 1};fetch('/x',{headers:{'x-sig':t()}});";
+        let _ = parsed(&[("https://cdn.example/app.js", body)], &producer("https://cdn.example/app.js", body.find("x-sig").unwrap()));
+        let wrote = theirs.join("helper.js").exists();
+        for p in &planted {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&theirs);
+        assert!(!wrote, "the node wrote its helper into a folder another user made first");
+    }
 }

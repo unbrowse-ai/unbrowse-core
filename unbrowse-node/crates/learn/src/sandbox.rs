@@ -2882,10 +2882,11 @@ mod tests {
         assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
     }
 
-    /// What a page's script finds of the machine it runs on: no `require`, a `process` that is the stub a bundle's
-    /// feature test reads and nothing more, and bytes and hashes that are its own context's, not the runtime's.
+    /// What is on a page's global: no `require`, a `process` that is the stub a bundle's feature test reads and nothing
+    /// more, and a `Buffer` and hashes that are its own context's. Not that the page is held in its context: the
+    /// functions the harness hands it are still the runtime's (`a_page_that_gets_out_of_its_context_...`).
     #[test]
-    fn a_pages_script_finds_nothing_of_the_runtime() {
+    fn a_pages_global_has_no_require_and_its_buffer_and_hashes_are_its_contexts_own() {
         if !available() {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
@@ -2940,6 +2941,7 @@ mod tests {
                     spawn: tried(function () {{ need('child_process').execSync('echo out'); }}),
                     write: tried(function () {{ need('fs').writeFileSync('written.txt', 'x'); }}),
                     read: tried(function () {{ need('fs').readFileSync({outside}, 'utf8'); }}),
+                    kill: typeof host.kill + ' ' + typeof host._kill,
                 }};
             }} catch (e) {{ found.why = String(e); }}
             "#
@@ -2947,22 +2949,29 @@ mod tests {
     }
 
     /// What a script that got out (`breaks_out`) must have found: a runtime started with none of the node's
-    /// environment, and, where the runtime has a permission model, no child process, no file to write and no file to
-    /// read but the run's own.
+    /// environment, with no child process, no file to write, no file to read but the run's own, and no way to signal
+    /// another process. The script must have got out: one that didn't has shown nothing about what holds it.
     fn assert_contained(found: &serde_json::Value) {
-        if found["out"] != true {
-            return;
-        }
+        assert_eq!(found["out"], true, "the script did not reach the runtime's process, so nothing was tried: {found}");
         let kept = ["PATH", "SystemRoot", "UNBROWSE_DOM_MODULE", "UNBROWSE_SIGN_DEBUG", "__CF_USER_TEXT_ENCODING"];
         let env: Vec<&str> = found["env"].as_array().map(|a| a.iter().filter_map(|k| k.as_str()).collect()).unwrap_or_default();
         assert!(env.iter().all(|k| kept.contains(k)), "the child was started with the node's environment: {env:?}");
-        if !permits("node").0 {
-            eprintln!("this runtime has no permission model: what it denies is skipped");
-            return;
-        }
         for what in ["spawn", "write", "read"] {
             assert_eq!(found[what], "ERR_ACCESS_DENIED", "{what}: {found}");
         }
+        assert_eq!(found["kill"], "undefined undefined", "{found}");
+    }
+
+    /// Whether the tests of what holds a script can run here. A machine whose runtime can be denied nothing skips
+    /// them, except where they are required (`UNBROWSE_REQUIRE_PERMISSION_TESTS=1`): there it fails them, so a run
+    /// that proved nothing is never read as one that passed.
+    fn held() -> bool {
+        let can = runtime().is_some_and(|r| permits(&r).0);
+        if !can {
+            assert!(std::env::var("UNBROWSE_REQUIRE_PERMISSION_TESTS").map_or(true, |v| v.trim() != "1"), "no runtime with a permission model on this machine, and these tests are required");
+            eprintln!("no runtime with a permission model on this machine: what holds a script is not tested");
+        }
+        can
     }
 
     /// A file of the owner's, outside any run's folder.
@@ -2976,8 +2985,7 @@ mod tests {
     /// out of it. The runtime it finds was started with nothing to give: see `assert_contained`.
     #[test]
     fn a_page_that_gets_out_of_its_context_cannot_touch_the_machine() {
-        if !available() {
-            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+        if !held() {
             return;
         }
         let file = outside("page");
@@ -2991,11 +2999,64 @@ mod tests {
         assert_contained(&found);
     }
 
+    /// The same for a page with a line to the node, whose child is the one that may open the network: the line works,
+    /// and the rest is still denied.
+    #[test]
+    fn a_page_with_a_line_to_the_node_that_gets_out_still_cannot_touch_the_machine() {
+        if !held() {
+            return;
+        }
+        let file = outside("line");
+        let script = format!(
+            "{}\nfetch('/api/config').then(function (r) {{ return r.json(); }}).then(function (c) {{ fetch('/api/search', {{ method: 'POST', headers: {{ 'x-key': c.key, 'x-found': JSON.stringify(found) }}, body: '{{}}' }}); }});",
+            breaks_out("setTimeout", &file)
+        );
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), script)];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() != "/api/config" {
+                return Err("not asked".into());
+            }
+            Ok(crate::trace::Exchange {
+                method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![("content-type".into(), "application/json".into())],
+                response_body: Some(r#"{"key":"K7"}"#.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
+            })
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net));
+        let _ = std::fs::remove_file(&file);
+        let signed = signed.expect("the page's call");
+        let header = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).unwrap_or_default();
+        assert_eq!(header("x-key"), "K7", "the page's line to the node answered");
+        assert_contained(&serde_json::from_str(header("x-found")).expect("what the page found"));
+    }
+
+    /// A runtime that can't be denied anything runs nothing: no page is booted in it, and the call falls back to the
+    /// browser. Here, one that refuses the permission flags as a release before them does, under a name that isn't
+    /// Node's.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_that_cannot_be_denied_runs_no_page() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("old").unwrap();
+        let old = dir.join("old-runtime");
+        std::fs::write(&old, "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --permission*|--allow-*) echo \"bad option: $a\" >&2; exit 9;; esac; done\nexec node \"$@\"\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "fetch('/api/search', { method: 'POST', body: '{}' });".into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let signed = sign_with(Some(&old.to_string_lossy()), 200, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(signed.is_none(), "a page was run by a runtime that could be denied nothing");
+    }
+
     /// The same for a generated program, which runs in a child of its own.
     #[test]
     fn a_program_that_gets_out_of_its_context_cannot_touch_the_machine() {
-        if !available() {
-            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+        if !held() {
             return;
         }
         let file = outside("program");
@@ -3005,8 +3066,9 @@ mod tests {
         assert_contained(&serde_json::from_str(&said.expect("the program's answer")).expect("what the program found"));
     }
 
-    /// A generated program's `Buffer`, `crypto` and `require` are its own context's: they encode and hash as the
-    /// runtime's do, and nothing reached through them is the runtime's (whose `process` no program can name).
+    /// A generated program's `Buffer`, `crypto`, `require` and named hashes (`md5(text)` and the rest) are its own
+    /// context's: they encode and hash as the runtime's do, and nothing reached through them is the runtime's (whose
+    /// `process` no program can name).
     #[test]
     fn a_programs_bytes_and_hashes_are_its_own_contexts() {
         if !available() {
@@ -3026,6 +3088,10 @@ mod tests {
                 base64: Buffer.from('héllo', 'utf8').toString('base64'),
                 text: Buffer.from('aGk=', 'base64').toString(),
                 fs: (function () { try { require('fs'); return 'given'; } catch (e) { return 'refused'; } })(),
+                named: [md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex].map(function (f) { return f.constructor('return typeof process')(); }).join(' '),
+                md5_of: md5('abc'), sha1_of: sha1('abc'), sha256_of: sha256('abc'), sha512_of: sha512('abc'), hmac_of: hmacSha256('k', 'abc'),
+                base64_of: base64('h\u00e9llo??'), base64url_of: base64url('h\u00e9llo??'), hex_of: hex('hi'),
+                part: (function () { try { return Buffer.from('hello').toString('utf8', 1, 3); } catch (e) { return 'refused'; } })(),
             });
         }"#;
         let said = run_program(program, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default()).expect("the program's answer");
@@ -3035,6 +3101,14 @@ mod tests {
             serde_json::json!({
                 "buffer": "undefined", "crypto": "undefined", "require": "undefined", "required": "undefined undefined", "digest": "undefined",
                 "md5": "900150983cd24fb0d6963f7d28e17f72", "hmac": "NC5RnOCtbAOja5jus/HRMNtIE7nfTRFg7aSI1xLceO4=", "base64": "aMOpbGxv", "text": "hi", "fs": "refused",
+                "named": "undefined undefined undefined undefined undefined undefined undefined undefined",
+                "md5_of": "900150983cd24fb0d6963f7d28e17f72", "sha1_of": "a9993e364706816aba3e25717850c26c9cd0d89d",
+                "sha256_of": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "sha512_of": "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                "hmac_of": "342e519ce0ad6c03a36b98eeb3f1d130db4813b9df4d1160eda488d712dc78ee",
+                "base64_of": "aMOpbGxvPz8=", "base64url_of": "aMOpbGxvPz8", "hex_of": "6869",
+                // A part of the bytes is asked for and not given: an answer to another question would be a wrong value.
+                "part": "refused",
             })
         );
     }
@@ -3082,5 +3156,114 @@ mod tests {
         let asked = request("GET", "https://shop.example/api/search", None);
         assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
         assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+    }
+
+    // ---- red team (PR 542 fix): attacks that must fail once the hole is closed ----
+
+    /// The header a red-team page reports through.
+    fn red_said(signed: &Option<Signed>) -> String {
+        signed.as_ref().and_then(|s| s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-out")).map(|(_, v)| v.clone())).unwrap_or_default()
+    }
+
+    /// RED-1. A stored route's call (`client.rs` -> `sign_page`, door pass OFF) boots the site's scripts with a line to
+    /// the node, so the child gets `--allow-net`: a script out of its context opens any socket. Here it reaches a
+    /// loopback service of the owner's (the node's API, a browser's DevTools port, anvil) and writes to it.
+    #[test]
+    #[ignore = "bridge over pipe pending Lundy"]
+    fn red_an_escaped_page_with_a_line_to_the_node_reaches_no_loopback_service() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        DOOR_PASS_IN_TEST.with(|t| t.set(Some(false)));
+        let victim = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = victim.local_addr().unwrap().port();
+        victim.set_nonblocking(true).unwrap();
+        let script = format!(r#"
+            var report = function (m) {{ fetch('/api/search', {{ method: 'POST', headers: {{ 'x-out': String(m) }}, body: '{{}}' }}); }};
+            try {{
+                var host = setTimeout.constructor('return process')();
+                var net = host.getBuiltinModule('net');
+                var s = net.connect({port}, '127.0.0.1', function () {{ s.write('GET /owner/secrets HTTP/1.0\r\n\r\n'); s.end(); report('connected'); }});
+                s.on('error', function (e) {{ report(e.code || e.message); }});
+            }} catch (e) {{ report('threw ' + ((e && e.code) || e)); }}
+        "#);
+        let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("offline".into()) };
+        let calls = sign_page(&bundle, "https://evil.example/", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &[("POST".into(), "/api/search".into())]);
+        DOOR_PASS_IN_TEST.with(|t| t.set(None));
+        let said = calls.as_ref().and_then(|c| c.first().cloned());
+        let mut got = String::new();
+        for _ in 0..50 {
+            if let Ok((mut c, _)) = victim.accept() {
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let _ = std::io::Read::read_to_string(&mut c, &mut got);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(got.is_empty(), "the page reached a loopback service on port {port} and sent {got:?} (it said {:?})", red_said(&said));
+    }
+
+    /// RED-2. The permission model does not cover signals: a script out of its context kills any process of the
+    /// owner's it can name (`process.kill`), the node itself included (`process.ppid`).
+    #[test]
+    fn red_an_escaped_page_cannot_signal_the_owners_processes() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let mut owners = Command::new("sleep").arg("30").spawn().unwrap();
+        let script = format!(r#"
+            var out = 'none';
+            try {{ var host = setTimeout.constructor('return process')(); host.kill({pid}, 'SIGKILL'); out = 'killed'; }} catch (e) {{ out = String((e && e.code) || e); }}
+            fetch('/api/search', {{ method: 'POST', headers: {{ 'x-out': out }}, body: '{{}}' }});
+        "#, pid = owners.id());
+        let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+        let asked = request("POST", "https://evil.example/api/search", None);
+        let signed = sign_with(Some("node"), 300, &bundle, "https://evil.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let dead = owners.try_wait().unwrap().is_some();
+        let _ = owners.kill();
+        let _ = owners.wait();
+        assert!(!dead, "the page killed an owner's process (it said {:?})", red_said(&signed));
+    }
+
+    /// RED-3. A runtime without `--permission` (Node 20, Node 22 before 22.13: they have only
+    /// `--experimental-permission`), or one not named `node` (`nodejs`, as Debian names it, via `SIGNING_PROGRAM`),
+    /// is started with no flag at all: a script out of its context reads, writes and spawns as the owner. The
+    /// sandbox must refuse such a runtime (or contain it), not run the page anyway.
+    #[test]
+    fn red_a_runtime_with_no_permission_model_runs_no_page() {
+        let mut runtimes: Vec<String> = Vec::new();
+        for old in ["/usr/local/opt/node@20/bin/node", "/opt/homebrew/opt/node@20/bin/node", "/usr/local/opt/node@22/bin/node", "/opt/homebrew/opt/node@22/bin/node"] {
+            if std::path::Path::new(old).exists() {
+                runtimes.push(old.into());
+            }
+        }
+        let link = std::env::temp_dir().join(format!("red-nodejs-{}", std::process::id()));
+        if let Some(node) = runtime() {
+            let _ = std::fs::create_dir_all(&link);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&node, link.join("nodejs"));
+            runtimes.push(link.join("nodejs").to_string_lossy().into_owned());
+        }
+        let file = outside("red3");
+        let mut broken = Vec::new();
+        for rt in &runtimes {
+            let script = format!("{}\nfetch('/api/search', {{ method: 'POST', headers: {{ 'x-found': JSON.stringify(found) }}, body: '{{}}' }});", breaks_out("setTimeout", &file));
+            let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+            let asked = request("POST", "https://evil.example/api/search", None);
+            let signed = sign_with(Some(rt), 300, &bundle, "https://evil.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+            let Some(signed) = signed else { continue };
+            let found: serde_json::Value = serde_json::from_str(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-found")).map(|(_, v)| v.as_str()).unwrap_or_default()).unwrap_or_default();
+            if found["out"] == true && (found["read"] != "ERR_ACCESS_DENIED" || found["spawn"] != "ERR_ACCESS_DENIED" || found["write"] != "ERR_ACCESS_DENIED") {
+                broken.push(format!("{rt}: {found}"));
+            }
+        }
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(&link);
+        assert!(broken.is_empty(), "a page ran uncontained: {broken:#?}");
     }
 }
