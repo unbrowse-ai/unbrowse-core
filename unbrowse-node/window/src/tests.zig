@@ -1547,7 +1547,7 @@ const entry_one = "0x11111111111111111111111111111111111111111111111111111111111
 const holdings_some = "{\"wallet\":\"0xabcdef0123456789abcdef0123456789abcdef01\",\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\"," ++
     "\"state\":\"trading\",\"held\":250,\"lots\":[{\"delay\":86400,\"earning\":1200,\"pending\":300,\"unstaking\":0,\"ready_at\":0}," ++
     "{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"owed_usdc\":0.012," ++
-    "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400}";
+    "\"parked_usdc\":0.5,\"checked\":true,\"latest_passed\":true,\"price\":0.002,\"value_unb\":4.3,\"value_usd\":2.15}],\"owed_as_contributor_usdc\":0.0033,\"fetch_delay\":86400,\"unb_usd\":0.5}";
 const holdings_unchecked = "{\"coins\":[{\"coin\":\"0x00000000000000000000000000000000000c0101\",\"entry\":\"" ++ entry_one ++ "\",\"state\":\"trading\"," ++
     "\"lots\":[{\"delay\":604800,\"earning\":0,\"pending\":0,\"unstaking\":400,\"ready_at\":1000}],\"checked\":false,\"latest_passed\":false}],\"fetch_delay\":86400}";
 
@@ -1567,12 +1567,14 @@ test "route coins are listed under Advanced in place of the security hold: what 
     t.settle(1);
     // The main path says what the coins are worth; the list waits under Advanced.
     try std.testing.expect(t.hasText("4.30"));
-    try std.testing.expect(t.hasText("1 route coin, staked or not, at today's prices. Their value can change"));
+    // Beside their UNB, an estimate in dollars at the UNB pool's steady price (R1.30).
+    try std.testing.expect(t.hasText("1 route coin, staked or not, at today's prices, about $2.15. Their value can change"));
     try std.testing.expect(!t.hasText("0x1111…1111"));
     a.money_advanced = true;
     t.settle(1);
     try std.testing.expect(t.hasText("0x1111…1111"));
     try std.testing.expect(t.hasText("Trading"));
+    try std.testing.expect(t.containsText("4.30 UNB at today's prices, about $2.15"));
     try std.testing.expect(t.hasText("250.00 coins not staked"));
     // Staked, with its lot's exit delay; asked back, ready, and taken back here.
     try std.testing.expect(t.hasText("1,500.00"));
@@ -1597,6 +1599,8 @@ test "route coins are listed under Advanced in place of the security hold: what 
     try std.testing.expect(!t.hasText("Ready now"));
     try std.testing.expect(!t.hasText("Take back"));
     try std.testing.expect(t.containsText("Not earning: its stake earns once you have checked the entry"));
+    // With no steady price from the UNB pool there is no dollar estimate: nothing is guessed.
+    try std.testing.expect(!t.containsText("about $"));
 }
 
 test "before the account's permission runs out, Money's Advanced asks to renew it in one step" {

@@ -2945,6 +2945,13 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     let staked: f64 = held.lots.iter().map(|l| l.earning + l.pending).sum();
     assert!(staked > 0.0, "the fetch staked what it bought: {held:?}");
     assert_eq!(held.lots.iter().map(|l| l.delay).collect::<Vec<_>>(), vec![DEFAULT_EXIT_DELAY], "in the lot of the payer's fetch delay");
+    // Beside its UNB value, an estimate of it in dollars, at the UNB pool's steady price (R1.30).
+    let one = UnbPool::new(d.pool, &p).steadyQuoteUnbOut(d.usdc_units(1.0)).call().await.unwrap();
+    assert_eq!(h.unb_usd, coins::usd_per_unb(unb_f(one)), "one UNB at the pool's steady quote");
+    if let Some(usd) = h.unb_usd {
+        assert!(held.value_usd.is_some_and(|v| (v - held.value_unb * usd).abs() <= 1e-9 * v.abs().max(1.0)), "{held:?}");
+    }
+    crate::apischema::check(&crate::apischema::r("Holdings"), &serde_json::to_value(&h).unwrap(), &crate::apischema::types()).unwrap();
     assert!(coins::holdings(&chain, &lister).await.unwrap().coins.iter().any(|x| x.checked), "the lister served a counting line: checked too");
 
     // Rank from the chain: only the payer's stake counts (the lister's coins are unstaked), weighed by its delay.

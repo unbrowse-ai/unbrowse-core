@@ -312,10 +312,12 @@ pub const Holding = struct {
     latest_passed: bool = false,
     price: f64 = 0,
     value_unb: f64 = 0,
+    /// That value in dollars, estimated at the UNB pool's steady price (R1.30); none while the pool says nothing.
+    value_usd: ?f64 = null,
 };
 /// The owner's route coins (`coin_holdings`), what the fetch owes it as a contributor, and the exit delay, in seconds,
 /// the coins its paid fetches buy are staked with.
-pub const Holdings = struct { wallet: []const u8 = "", coins: []const Holding = &.{}, owed_as_contributor_usdc: f64 = 0, fetch_delay: f64 = 0 };
+pub const Holdings = struct { wallet: []const u8 = "", coins: []const Holding = &.{}, owed_as_contributor_usdc: f64 = 0, fetch_delay: f64 = 0, unb_usd: ?f64 = null };
 /// One key the owner's wallet granted, on this node or another.
 pub const WalletKey = struct { agent: []const u8 = "", cap_usdc: f64 = 0, expiry: f64 = 0, revoked: bool = false, spent_usdc: f64 = 0, this_node: bool = false, name: ?[]const u8 = null };
 /// The owner's wallet, its deposit, every key it granted, and when its grant to this node's keys runs out, once that

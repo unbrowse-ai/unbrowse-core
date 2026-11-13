@@ -112,13 +112,13 @@ pub fn types() -> Map<String, Value> {
         ),
         ("RouteFailure", json!({ "anyOf": [all(json!({ "route_id": s(), "error": s_null() })), all(json!({ "entry_id": s(), "error": s_null() }))] })),
         ("PaymentRefused", all(json!({ "entry_id": s(), "error": s(), "why": s() }))),
-        ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "why": s() }))),
+        ("NetworkSkipped", all(json!({ "entries": list(all(json!({ "entry_id": s(), "fee_usdc": num() }))), "max_fetch_usdc": num(), "budget_usdc": num_null(), "why": s() }))),
         // The site's listings in other words than the goal's, for the agent to judge and call by entry id (R3.2).
         ("NetworkOffers", all(json!({ "entries": list(all(json!({ "entry_id": s(), "what": s(), "fee_usdc": num() }))), "next": s() }))),
         // An entry's standing among its route's entries (R3.36), as this node computes it from the chain.
         (
             "Reputation",
-            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int() })),
+            all(json!({ "default": yes(), "unverified": yes(), "counted_uses": int(), "pass_rate": num(), "unavailable": yes(), "version": int(), "rank_version": int() })),
         ),
         ("NetworkEntry", all(json!({ "id": s(), "contributor": s(), "fee": num(), "listed_as": all(json!({ "site": s(), "what": s() })), "reputation": r("Reputation") }))),
         (
@@ -318,9 +318,9 @@ pub fn types() -> Map<String, Value> {
         (
             "Holding",
             all(json!({ "coin": s(), "entry": s(), "state": one_of(&["trading", "not launched"]), "held": num(), "lots": list(r("CoinLot")),
-                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num() })),
+                "owed_usdc": num(), "parked_usdc": num(), "checked": yes(), "latest_passed": yes(), "price": num(), "value_unb": num(), "value_usd": num_null() })),
         ),
-        ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int() }))),
+        ("Holdings", all(json!({ "wallet": s(), "coins": list(r("Holding")), "owed_as_contributor_usdc": num(), "fetch_delay": int(), "unb_usd": num_null() }))),
         (
             "DomainStatus",
             all(json!({ "domain": s(), "wallet": s_null(), "release_at": int_null(), "escrow_usdc": num(), "note": s_null() })),

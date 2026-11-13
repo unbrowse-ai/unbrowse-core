@@ -10,7 +10,7 @@
 //!   and count for nothing from the moment they are asked. Each lot counts by its exit delay (`exit_delay_weight`).
 //! - **Collateral** `Q`: the counted coins valued at the lower of the coin's time-weighted price over
 //!   `RANK_PRICE_WINDOW` and what selling them would return as the last out, after every unstaked coin outside the
-//!   curve and the pool was sold first (`collateral`).
+//!   curve was sold first (`collateral`).
 //! - **Market cap** `M`: the coin's fixed supply at the same time-weighted price.
 //! - **Rank** `S = √(Q·M)` (`score`). An entry with no coin, or no counted stake, has no rank.
 //! - **The pick** (`order`): entries in proportion to their rank, keeping `EXPLORATION_SHARE` of a read's picks for an
@@ -22,6 +22,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use alloy::primitives::{Address, B256, U256};
 
 pub use super::reputation::EXPLORATION_SHARE;
+
+/// The version of `rank.score` and its pick, `order` (R5.20): two clients on the same version, reading the same chain,
+/// score and pick alike. Raised with any change to how an entry is scored or drawn here. Reported beside the pass
+/// rate's own (`rank::reputation::VERSION`) wherever an entry's standing is shown (`api::reputation_json`).
+pub const VERSION: u32 = 1;
 
 /// `rank.price_window`: the window of the time-weighted price that values stake and the market cap, in seconds (24
 /// hours, `protocol/params.toml [rank] price_window`, proposed; `open.rank-window`).
@@ -149,7 +154,7 @@ pub struct Market {
     /// Its time-weighted price over `RANK_PRICE_WINDOW` (or since launch, for a younger coin), UNB a coin.
     pub twap: f64,
     /// What `counted` coins sell for as the last out, before the trade fee: `quoteSell(u + counted) − quoteSell(u)`,
-    /// `u` the unstaked coins outside the curve and the pool (`rank.last-out`).
+    /// `u` the unstaked coins outside the curve (`rank.last-out`).
     pub last_out: f64,
 }
 
