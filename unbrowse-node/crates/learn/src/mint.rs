@@ -507,6 +507,7 @@ impl BrowserMint {
                         body: r.get("postData").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
                         modules: Vec::new(),
                         values: Vec::new(),
+                        by: crate::rung::Rung::Page,
                     },
                 ))
             })
