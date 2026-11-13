@@ -339,8 +339,14 @@ pub fn stamped(form: &str, now_ms: u64, digits: &mut dyn FnMut(usize) -> String)
 pub trait World {
     /// What the caller wrote in the slot `name`.
     fn slot(&self, name: &str) -> Option<String>;
-    /// A value of the session by cookie name. With `host`, only a cookie that host would be sent.
-    fn cookie(&self, name: &str, host: Option<&str>) -> Option<String>;
+    /// A value of the session, by cookie name.
+    fn cookie(&self, name: &str) -> Option<String>;
+    /// A cookie by name, only where a browser would send it to `host`: the step's own host, which is None when its
+    /// address builds the host for each call, and no jar's cookie goes there.
+    fn cookie_for(&self, name: &str, host: Option<&str>) -> Option<String> {
+        host?;
+        self.cookie(name)
+    }
     /// A value the page keeps in its storage.
     fn stored(&self, _area: Area, _key: &str) -> Option<String> {
         None
@@ -525,7 +531,7 @@ impl Expr {
                 None => return Err(Why::Slot(name.clone())),
             },
             Expr::Given { name } => Is(cx.world.slot(name).ok_or_else(|| Why::Slot(name.clone()))?),
-            Expr::Cookie { name, here } => match cx.world.cookie(name, if *here { cx.host } else { None }) {
+            Expr::Cookie { name, here } => match if *here { cx.world.cookie_for(name, cx.host) } else { cx.world.cookie(name) } {
                 Some(v) => Is(v),
                 None => Absent,
             },

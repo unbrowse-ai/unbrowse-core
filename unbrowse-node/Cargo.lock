@@ -7702,6 +7702,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unbrowse-files",
+ "unbrowse-route",
  "url",
  "webpki-root-certs",
  "webpki-roots 1.0.11",

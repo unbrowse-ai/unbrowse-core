@@ -34,7 +34,7 @@ impl World for Hand {
     fn slot(&self, name: &str) -> Option<String> {
         self.slots.get(name).cloned()
     }
-    fn cookie(&self, name: &str, _host: Option<&str>) -> Option<String> {
+    fn cookie(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }
     fn read(&self, step: &str, at: &At) -> Option<String> {
