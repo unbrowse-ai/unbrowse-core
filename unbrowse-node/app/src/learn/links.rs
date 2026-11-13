@@ -104,6 +104,9 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
         }
         if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v }
     };
+    // The name the page keeps a value under is the page's to choose, so it is read by the same rule as a value: a
+    // name that is itself what the session holds, what the page stores, or written as a key, is not shown.
+    let named = |key: String| if super::sitegraph::of_the_session(&key, &held) || of_the_store(stored, &key) || super::sitegraph::reads_as_a_key(&key) { "{session}".to_string() } else { key };
     let steps: Vec<serde_json::Value> = graph
         .steps
         .iter()
@@ -126,12 +129,12 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
                 // The session's own value is named by its shape whatever the walk can trace of it.
                 let value = if now == "session" { value.as_deref().map(shape_of) } else { value.map(cut) };
-                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value, "from_step": from, "page_keeps_it_as": kept }));
+                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value, "from_step": from, "page_keeps_it_as": kept.map(named) }));
             }
             for p in step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)) {
                 let value = walked_at(walked, step, &p.loc);
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
-                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept }));
+                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept.map(named) }));
             }
             rows.truncate(80);
             // The call's address is read by the same rule as its values: a piece of it the session holds, or the
@@ -562,6 +565,17 @@ mod tests {
         let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
         assert!(!shown.contains(token) && !shown.contains(kept), "{shown}");
         assert!(shown.contains("/query/{session}/{session}"), "{shown}");
+
+        // The name the page keeps it under is told only when it is a name: a token kept under itself is not.
+        let mut under_itself = unbrowse_learn::sandbox::Storage::default();
+        under_itself.local.insert(kept.into(), kept.into());
+        under_itself.session.insert("visitor".into(), "v-55aa66bb77cc".into());
+        let mut sends = chain();
+        let n2 = sends.steps.len() - 1;
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-auth".into()), class: Class::Unconfirmed { value: kept.into() } });
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-visit".into()), class: Class::Unconfirmed { value: "v-55aa66bb77cc".into() } });
+        let shown = chain_of(&sends, &walked, &under_itself, "search stays").to_string();
+        assert!(!shown.contains(kept) && shown.contains(r#""page_keeps_it_as":"{session}""#) && shown.contains(r#""page_keeps_it_as":"visitor""#), "{shown}");
 
         // Carried inside a longer piece, or written over twice, it is the session's still.
         literal.steps[n].url = format!("https://www.stay.example/query/v2.{kept}.sig/{}", token.replace('9', "%2539"));
