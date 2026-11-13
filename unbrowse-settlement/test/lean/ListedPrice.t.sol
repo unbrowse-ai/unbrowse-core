@@ -230,7 +230,7 @@ contract ListedPriceTest is LeanClaims {
     /// Settlement takes a price only from `Listings`.
     function test_only_listings_prices_an_entry() public {
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.repriceEntry(entryA, 1);
+        s.repriceEntry(entryA, 1, false);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
         s.creditEntry(entryA, lister, bytes32(0), 1);
     }

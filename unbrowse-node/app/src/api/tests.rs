@@ -1623,6 +1623,18 @@ fn a_fixed_redirect_route_cannot_replay_a_new_search_value() {
     assert!(route_can_reuse_for_url(&bound, url));
 }
 
+/// Audit K1: a price at the chain's most, `uint96.max` units (a squatter's, or a contributor's own), is what
+/// `listing::price` quotes, and the payer refuses it on the owner's per-fetch maximum and on the task's budget, the two
+/// checks `call_entry` makes before it reserves anything of the key's epoch cap: it is never paid up to that cap.
+#[test]
+fn a_price_at_the_chains_most_is_refused_before_anything_is_reserved() {
+    let d = chain::Deployment { usdc_decimals: 6, ..Default::default() };
+    let most = d.usdc_f(alloy::primitives::U256::from(u128::MAX >> 32));
+    assert!(most.is_finite() && most > 7.9e22, "{most}");
+    assert!(over_max(most, 1_000.0).is_some(), "over any maximum an owner sets");
+    assert!(over_budget(most, Some(1_000_000.0)).is_some(), "and over any budget a task names");
+}
+
 /// An entry whose fee is over the owner's per-fetch maximum is never paid for, and the reason names both numbers;
 /// one at or under it is paid. At 0 only a free entry is.
 #[test]

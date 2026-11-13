@@ -681,9 +681,11 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         for the site that listing names, in place of whoever held it: `listings` judges which listing is
     ///         earliest. Moving an entry to another contributor makes it live under that contributor. The contributor
     ///         already holding it keeps its entry as it was, live or delisted, so showing one of its listings never undoes
-    ///         its own delisting. `price` is what the credited listing's signed terms list: the entry's price from now on
-    ///         when it is first credited, and from the next epoch when the credit moves to another contributor, so a line
-    ///         already signed is judged by the price it was signed at (`priceAt`).
+    ///         its own delisting. `price` is what the credited listing's signed terms list. At the first credit it is the
+    ///         entry's price for every epoch. When the credit moves to another contributor it holds from the next epoch,
+    ///         and this epoch and the last, the ones a voucher can still be claimed in, are judged at the lower of the
+    ///         price they held and this one (audit K1 F1): whoever held the credit before, a squatter among them, never
+    ///         raises the bar on the new contributor's lines, even ones signed before its price existed.
     function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, uint256 price)
         external
         nonReentrant
@@ -700,32 +702,40 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
                 (e.price, e.prior, e.oldest, e.priceFrom, e.priorFrom) = (p, p, p, 0, 0);
                 emit EntryPriced(entryId, p, 0);
             } else {
-                _reprice(entryId, e, price);
+                _reprice(entryId, e, price, true);
             }
         }
     }
 
-    /// @notice Only `listings`, when the entry's contributor lists it anew at another price (`Listings.relist`): the
-    ///         entry's price becomes `price` from the next epoch on. Vouchers of this epoch and the last keep the price
-    ///         they were signed at.
-    function repriceEntry(bytes32 entryId, uint256 price) external nonReentrant {
+    /// @notice Only `listings`, when the entry's contributor lists it anew at another price: the entry's price becomes
+    ///         `price` from the next epoch on. Listed anew by `Listings.relist`, vouchers of this epoch and the last keep
+    ///         the price they had (`lower` false). Shown in place of an older version of its own listing
+    ///         (`Listings.show`, `showAndClaim`), those two epochs are judged at the lower of their price and this one
+    ///         (`lower`), both the contributor's own signed prices, so whoever showed the older one first doesn't choose
+    ///         the bar (audit K1 F1).
+    function repriceEntry(bytes32 entryId, uint256 price, bool lower) external nonReentrant {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
         if (e.contributor == address(0)) revert UnknownEntry();
-        _reprice(entryId, e, price);
+        _reprice(entryId, e, price, lower);
     }
 
-    /// @dev Sets `e`'s price from the next epoch, keeping this epoch's and the last one's as they were.
-    function _reprice(bytes32 entryId, Entry storage e, uint256 price) private {
+    /// @dev Sets `e`'s price from the next epoch. This epoch's and the last one's stay as they were, or with `lower`
+    ///      take the lower of that and the new price. Only those two can still be claimed (`CLAIM_WINDOW`).
+    function _reprice(bytes32 entryId, Entry storage e, uint256 price, bool lower) private {
         uint96 p = _price96(price);
         uint64 now_ = epoch();
-        uint64 next = now_ + 1;
-        if (e.priceFrom != next) {
-            (e.oldest, e.prior, e.priorFrom) = (_priceAt(e, now_ == 0 ? 0 : now_ - 1), _priceAt(e, now_), now_);
-            e.priceFrom = next;
+        uint96 last = _priceAt(e, now_ == 0 ? 0 : now_ - 1);
+        uint96 held = _priceAt(e, now_);
+        if (lower) {
+            if (p < last) last = p;
+            if (p < held) {
+                held = p;
+                emit EntryPriced(entryId, p, now_);
+            }
         }
-        e.price = p;
-        emit EntryPriced(entryId, p, next);
+        (e.oldest, e.prior, e.priorFrom, e.price, e.priceFrom) = (last, held, now_, p, now_ + 1);
+        emit EntryPriced(entryId, p, now_ + 1);
     }
 
     /// @dev A listed price beyond `uint96` (more than any deposit could hold) is kept as the most `uint96` holds.
@@ -741,6 +751,11 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
 
     /// @notice The price `entryId` holds a voucher of epoch `ep` to: a passed line counts only when it pays at least
     ///         this, and at least one unit (R4.33).
+    /// @dev    Known limit (audit K1 F2): a voucher's epoch is its payer's word. A voucher may be claimed in its own
+    ///         epoch or the next (`CLAIM_WINDOW`), and nothing binds its epoch to when it was signed, so a payer's key can
+    ///         label a voucher signed in epoch N+1 with epoch N. A raise listed for N+1 therefore binds a payer acting
+    ///         against it only from N+2, the epoch after next. That leniency is what keeps an honest line signed in N
+    ///         and claimed in N+1 at the price it was signed at; it can't be closed on chain without losing that.
     function priceAt(bytes32 entryId, uint64 ep) external view returns (uint256) {
         return _priceAt(_entries[entryId], ep);
     }

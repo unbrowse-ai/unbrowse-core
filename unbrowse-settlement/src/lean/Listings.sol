@@ -148,7 +148,8 @@ contract Listings {
 
     /// @notice Shows listings to the chain, and credits each listing's content to it when it is the earliest shown so
     ///         far (R2.18). A listing no earlier than the credited one changes nothing and is not checked, so a claim
-    ///         that carries a listing someone already showed costs little and never fails for it. `terms` has one entry
+    ///         that carries a listing someone already showed costs little and never fails for it, unless it is a newer
+    ///         version of the credited contributor's own, which prices the entry anew (`_newer`). `terms` has one entry
     ///         per listing: the canonical bytes its `terms` hash commits to, whose price the entry takes when it is
     ///         credited (`LeanSettlement.creditEntry`).
     function show(Shown[] calldata shown, bytes[] calldata terms) external {
@@ -187,7 +188,7 @@ contract Listings {
         if (_site(l.site) != domainHash) revert NotThisEntry();
         uint256 price = _terms(l, terms);
         p.version = l.version;
-        settlement.repriceEntry(id, price);
+        settlement.repriceEntry(id, price, false);
         emit Relisted(id, wallet, l.version, price);
     }
 
@@ -244,6 +245,10 @@ contract Listings {
                 && (now_.since == 0 || e < now_.since + CREDIT_FINAL_EPOCHS));
         if (!earlier) {
             if (correcting) revert NotEarlier();
+            // A newer version of the credited contributor's own listing prices the entry anew (audit K1 F1), so an
+            // older, dearer one somebody showed first doesn't keep the bar. Any other later listing changes nothing and
+            // is not checked.
+            if (l.version > now_.version) _newer(x, t, id);
             return;
         }
         (address previous,,,) = settlement.entry(id);
@@ -253,11 +258,39 @@ contract Listings {
         uint64 since = now_.since;
         if (since == 0 && now_.rootBlock != 0) since = e + 1;
         // The contributor already holding the entry keeps its price, and the latest version it was priced from: an
-        // earlier listing of its own never takes it back to an older price. Another contributor's listing brings its own.
-        uint64 version = previous == wallet && now_.version > l.version ? now_.version : l.version;
-        _place[id] = Place(at, leaf, since, version);
-        settlement.creditEntry(id, wallet, _site(l.site), _terms(l, t));
+        // earlier listing of its own at an older version never takes it back to an older price, and one at a newer
+        // version prices it as `_newer` does. Another contributor's listing brings its own (`creditEntry`).
+        bool newer = l.version > now_.version;
+        _place[id] = Place(at, leaf, since, previous == wallet && !newer ? now_.version : l.version);
+        uint256 price = _terms(l, t);
+        settlement.creditEntry(id, wallet, _site(l.site), price);
+        if (previous == wallet && newer) settlement.repriceEntry(id, price, true);
         emit Credited(id, wallet, x.root, at, leaf, previous);
+    }
+
+    /// @dev `x`, a later listing of `id` than the credited one at a newer version than it was priced from, prices the
+    ///      entry anew when it is its contributor's own, of its site, under its root, signed and on its own terms
+    ///      (`LeanSettlement.repriceEntry`, `lower`): the new price from the next epoch, and the lower of the two for
+    ///      this epoch and the last. A listing that is none of these, a copier's say, changes nothing and reverts
+    ///      nothing, as a later listing never did.
+    function _newer(Shown calldata x, bytes calldata t, bytes32 id) private {
+        Listing calldata l = x.listing;
+        if (keccak256(t) != l.terms || bytes(l.site).length == 0) return;
+        bytes32 d = digest(l);
+        if (rootOf(leafOf(d), x.index, x.proof) != x.root) return;
+        (address c, bytes32 domainHash,,) = settlement.entry(id);
+        address wallet;
+        try this.walletOf(l.agentId) returns (address w) {
+            wallet = w;
+        } catch {
+            return;
+        }
+        if (wallet != c || _site(l.site) != domainHash || !ListingTerms.signedFor(wallet, d, x.sig)) return;
+        if (wallet.code.length != 0) _pin(wallet, d, x.sig);
+        (, uint256 price) = ListingTerms.price(t);
+        _place[id].version = l.version;
+        settlement.repriceEntry(id, price, true);
+        emit Relisted(id, wallet, l.version, price);
     }
 
     /// @dev The wallet whose listing `x` is, once it is found to name a site, to sit in its root where it says and to be
