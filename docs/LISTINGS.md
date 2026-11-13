@@ -172,6 +172,8 @@ Not built: the reserve's repayment in UNB (R9.14), so the poster pays its own ga
 Repricing (K1, 13 Nov 2026): a new fee is listed anew, each live route at a new version of the same body whose terms
 list the new price (`listing::reprice`), and the chain prices each credited entry from it from the next epoch
 (`Listings.relist`: a newer version of the contributor's own listing, under a posted root; an older one is refused).
+The same newer version carried in a claim or shown reprices it as well, and when a credit moves to another
+contributor the two claimable epochs are judged at the lower of the two prices (audit K1 F1).
 
 ## 5. Gas, before and after
 

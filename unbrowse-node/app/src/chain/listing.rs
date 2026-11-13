@@ -35,7 +35,8 @@ pub async fn entry_price(chain: &Chain, entry: FixedBytes<32>) -> Result<U256, S
 /// Prices a credited entry anew from `proven`, a newer version of its contributor's listing of it (`Listings.relist`,
 /// R3.30): the price it lists holds from the next epoch, and lines already signed keep theirs. Anyone may send it; the
 /// node sends it for its own listings. `None`, with nothing sent, when the chain wouldn't take it: the entry isn't
-/// credited to the listing's wallet, or was priced from this version or a later one already.
+/// credited to the listing's wallet, or was priced from this version or a later one already, by this node or by
+/// whoever sent it first.
 pub async fn relist_price(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<Option<String>, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
@@ -43,11 +44,21 @@ pub async fn relist_price(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &
     if at.versionOf(proven.listing.entry()).call().await.map_err(|e| e.to_string())? >= proven.listing.version {
         return Ok(None);
     }
+    let entry = proven.listing.entry();
     let call = at.relist(proven.shown()?, proven.listing.terms_bytes().into());
     if call.call().await.is_err() {
         return Ok(None);
     }
-    let tx = send!(call, "listing the route's new price on the chain");
+    let sent = async { Ok::<String, String>(send!(call, "listing the route's new price on the chain")) }.await;
+    let tx = match sent {
+        Ok(tx) => tx,
+        // Anyone may send it (audit K1 F3): when someone sent this very version first, ours reverts `NotNewer`, and the
+        // chain prices the entry from it all the same. Nothing is left to send.
+        Err(e) => {
+            let priced_from = at.versionOf(entry).call().await.map_err(|e| e.to_string())?;
+            return if priced_from >= proven.listing.version { Ok(None) } else { Err(e) };
+        }
+    };
     let price = proven.listing.terms.price.units().map(|u| d.usdc_f(u)).unwrap_or(0.0);
     log(&format!("Priced {} at {price} USDC a fetch from the next epoch", proven.listing.route_id), "list", None, &tx, None);
     Ok(Some(tx))

@@ -732,6 +732,14 @@ Found while measuring.
   (`Listings.relist`, a newer version of its own listing), from the next epoch. Settlement keeps the price for this
   epoch and the last (`LeanSettlement.priceAt`), the only epochs a voucher can still be claimed in, so a line signed
   before a change counts as it was signed. A contributor's lines no longer move with a per-wallet fee: there is none.
+  When the credit moves to another contributor, or a newer version of the contributor's own listing is shown, this
+  epoch and the last are judged at the lower of the two prices (audit K1 F1, 13 Nov 2026): whoever showed a listing
+  first, a squatter included, never raises the bar on the rightful contributor's lines. What that lets count is only a
+  stranger's line at or above the lower of the two prices; the 1-unit floor and the own-party rule still hold.
+- **A raise binds a payer acting against it from the epoch after next** (audit K1 F2, accepted). A voucher's epoch is
+  its payer's word and a voucher is claimable in its epoch and the next, so a payer's key can label a voucher signed in
+  epoch N+1 as epoch N and pay N's price. Closing it on chain would make honest lines signed just before a raise stop
+  counting.
 - **A wallet the chain can't link to an entry's contributor is another party** (accepted). The contracts tell one party
   from another only by the agent keys that signed for a payer (`LeanSettlement.controllerOf`). A line its contributor's
   own party paid is paid but counts for nothing. A contributor that pays its own entry through a wallet the chain can't
