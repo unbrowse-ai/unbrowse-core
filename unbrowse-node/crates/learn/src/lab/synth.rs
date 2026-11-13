@@ -497,9 +497,15 @@ impl<'a> Lab<'a> {
     }
 
     /// The value is a piece of what the page was asked: the same piece on every sighting.
+    ///
+    /// A piece cut from a value that moved is held to two values, and stands on that. One cut from a value every
+    /// sighting was asked alike is held to nothing but sitting inside it, and a plain word sits inside many values:
+    /// a page's code sends the words it uses (`post` in an address, beside a page asked for `all_posts`), and an
+    /// asked value that happens to hold the same letters is not where the word came from (`provenance::a_plain_word`,
+    /// the bar a value is held to before it is traced anywhere). A date or a time is no word, and is still cut.
     fn piece(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
         let len = values[0].chars().count();
-        if len < 4 {
+        if len < 4 || (!moved && a_plain_word(values[0])) {
             return Vec::new();
         }
         self.askable(seen, loc, moved)
@@ -1006,6 +1012,22 @@ pub(crate) mod tests {
         let (first, second) = (blind("lamp", r#"{"sessions":[{"id":"s-9f2a"},{"id":"s-4c1d"}]}"#, "s-4c1d"), blind("desk", r#"{"sessions":[{"id":"s-77b0"},{"id":"s-2e95"}]}"#, "s-77b0"));
         let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
         assert_eq!(at(&Lab::new(&walks).holes(1), &query("session")).kind, Kind::Open);
+    }
+
+    /// A word of the call's own address is not a piece of what the page was asked because an asked value, the same
+    /// on both walks, happens to hold its letters. A date inside an asked date and time, the same on both walks, is
+    /// still the caller's: nothing moved to show either, and a date is no word a page's code would send by itself.
+    #[test]
+    fn a_plain_word_is_no_piece_of_a_value_every_walk_was_asked_alike() {
+        let walked = |word: &str| trace(vec![call("GET", &format!("https://letters.example/api/v1/post/search?query={word}&day=2027-03-09"), &[], None, "{}")]);
+        let (first, second) = (walked("climate"), walked("startups"));
+        let asked = |word: &'static str| [("word", word), ("searching", "all_posts"), ("when", "2027-03-09T20:30:00")];
+        let walks = [walk(&first, &asked("climate")), walk(&second, &asked("startups"))];
+        let holes = Lab::new(&walks).holes(0);
+        let piece = at(&holes, &Loc::Path(2));
+        assert_eq!((piece.kind, the_way(piece)), (Kind::Fixed, &Expr::text("post")), "the address's own word");
+        assert_eq!(the_way(at(&holes, &query("day"))), &Expr::Slice { of: Box::new(Expr::Given { name: "when".into() }), from: 0, len: 10 });
+        assert_eq!(the_way(at(&holes, &query("query"))), &Expr::Slot { name: "word".into(), or: Some("climate".into()), optional: false });
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.
