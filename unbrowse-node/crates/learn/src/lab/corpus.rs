@@ -13,6 +13,38 @@ use crate::lab::kept::{asked, by_site, kept_call};
 use crate::lab::sighting::Walk;
 use crate::lab::synth::{Kind, Lab};
 
+/// A transport that answers from a walk's recording, as the learner's own site does (`Recorded`): an ask it does not
+/// hold is a failure that names the places it differs at. It keeps every request it is asked for, whole.
+struct Answering<'a> {
+    walk: &'a Walk<'a>,
+    body: &'a unbrowse_route::Route,
+    jar: &'a std::collections::HashMap<String, String>,
+    heard: Vec<(String, Option<usize>)>,
+    sent: Vec<String>,
+}
+
+impl crate::replay::Fetch for Answering<'_> {
+    fn fetch(&mut self, req: &crate::replay::Request) -> Result<crate::trace::Exchange, crate::replay::ReplayError> {
+        use crate::lab::site::{Recorded, Said, Site};
+        use crate::replay::ReplayError;
+        self.sent.push(format!("{} {} {:?} {:?}", req.method, req.url, req.headers, req.text()));
+        let id = crate::body::step_id(req.exchange);
+        let step = self.body.step(&id).ok_or_else(|| ReplayError::Transport(format!("no step {id} in the body")))?;
+        let built = unbrowse_route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new() };
+        match (Recorded { walk: self.walk }).ask(step, &built) {
+            Said::Reply { at, reply } => {
+                self.heard.push((id, at));
+                Ok(reply)
+            }
+            Said::Unheard { differs, .. } => Err(ReplayError::Transport(format!("the recording holds no such ask: it differs at {differs:?}"))),
+            Said::Refused(why) => Err(ReplayError::Transport(why)),
+        }
+    }
+    fn minted(&self, name: &str) -> Option<String> {
+        self.jar.get(name).cloned()
+    }
+}
+
 #[test]
 fn what_two_walks_say_of_each_place_of_each_kept_call() {
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
@@ -271,39 +303,10 @@ fn which_call_two_walks_say_is_the_answer_beside_the_kept_call() {
 #[test]
 fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners() {
     use crate::body::tests::{differs, Hand};
-    use crate::body::{step_id, to_graph};
+    use crate::body::to_graph;
     use crate::lab::call::call;
     use crate::lab::compile;
-    use crate::lab::site::{Recorded, Said, Site};
-    use crate::replay::{Fetch, ReplayError, Request};
-    use unbrowse_route as route;
-
-    /// A transport that answers from a walk's recording, as the learner's own site does (`Recorded`): an ask it does
-    /// not hold is a failure that names the places it differs at.
-    struct Answering<'a> {
-        walk: &'a Walk<'a>,
-        body: &'a route::Route,
-        jar: &'a std::collections::HashMap<String, String>,
-        heard: Vec<(String, Option<usize>)>,
-    }
-    impl Fetch for Answering<'_> {
-        fn fetch(&mut self, req: &Request) -> Result<crate::trace::Exchange, ReplayError> {
-            let id = step_id(req.exchange);
-            let step = self.body.step(&id).ok_or_else(|| ReplayError::Transport(format!("no step {id} in the body")))?;
-            let built = route::Built { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.text().map(String::from), made: Vec::new() };
-            match (Recorded { walk: self.walk }).ask(step, &built) {
-                Said::Reply { at, reply } => {
-                    self.heard.push((id, at));
-                    Ok(reply)
-                }
-                Said::Unheard { differs, .. } => Err(ReplayError::Transport(format!("the recording holds no such ask: it differs at {differs:?}"))),
-                Said::Refused(why) => Err(ReplayError::Transport(why)),
-            }
-        }
-        fn minted(&self, name: &str) -> Option<String> {
-            self.jar.get(name).cloned()
-        }
-    }
+    use crate::lab::site::Recorded;
 
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
     let sites = by_site(&corpus);
@@ -348,7 +351,7 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
                 unfilled.push(format!("{site} walk {}: {d}", k + 1));
             }
             // Gate B: the node's own caller, over the recording.
-            let mut transport = Answering { walk, body: &body, jar: &jar, heard: Vec::new() };
+            let mut transport = Answering { walk, body: &body, jar: &jar, heard: Vec::new(), sent: Vec::new() };
             let theirs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::replay::replay(&graph, &slots, &mut transport).map(|_| ()).map_err(|e| e.to_string())));
             let theirs = match theirs {
                 Ok(outcome) => outcome,
@@ -399,3 +402,70 @@ fn a_learned_body_said_as_a_graph_is_run_by_the_nodes_caller_as_by_the_learners(
     assert!(unfilled.is_empty() && shadowed.is_empty(), "the graph fills otherwise than the body: {unfilled:?}; replay and the filler differ: {shadowed:?}");
 }
 
+/// The node's caller runs each body the learner writes as a body (`replay_body`), and where a graph says the body, as
+/// it runs that graph (`replay`): over each walk's recording, with the walk's values and the jar its answer was asked
+/// with, the clock held, the same requests go out and the call comes to the same end, on every walk. Prints the
+/// counts; a difference fails the test.
+#[test]
+fn a_learned_body_runs_as_the_graph_it_says_runs() {
+    use crate::body::to_graph;
+    use crate::lab::compile;
+    use crate::replay::{replay, replay_body, HttpReplay, ReplayError};
+
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
+    let sites = by_site(&corpus);
+    let (mut learned, mut accepted, mut walks_run, mut requests, mut answered, mut refused) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut differing: Vec<String> = Vec::new();
+    crate::fresh::HELD.with(|held| held.set(Some(1_794_398_400_000)));
+    for (site, cases) in &sites {
+        let [first, second, ..] = cases.as_slice() else { continue };
+        let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
+        let Ok(body) = compile::learn(&walks, site) else { continue };
+        learned += 1;
+        let Ok(graph) = to_graph(&body) else { continue };
+        accepted += 1;
+        let at = crate::body::exchange_of(&body.answer.step).expect("a learned answer names a call of the first walk");
+        let found = Lab::new(&walks).sightings(at);
+        for (k, walk) in walks.iter().enumerate() {
+            let Some(sighting) = found[k] else { continue };
+            let slots: std::collections::HashMap<String, String> = walk.asked.iter().cloned().collect();
+            let jar: std::collections::HashMap<String, String> = walk.trace.exchanges[sighting].cookies().into_iter().collect();
+            let end = |r: Result<HttpReplay, ReplayError>| match r {
+                Ok(called) => Ok(format!("{:?} {:?} {}", called.steps, called.rungs, called.target.status)),
+                Err(e) => Err(e.to_string()),
+            };
+            let mut by_body = Answering { walk, body: &body, jar: &jar, heard: Vec::new(), sent: Vec::new() };
+            let mut by_graph = Answering { walk, body: &body, jar: &jar, heard: Vec::new(), sent: Vec::new() };
+            let ours = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(replay_body(&body, &slots, &mut by_body))));
+            let theirs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(replay(&graph, &slots, &mut by_graph))));
+            walks_run += 1;
+            let (Ok(ours), Ok(theirs)) = (ours, theirs) else {
+                differing.push(format!("{site} walk {}: a run panicked", k + 1));
+                continue;
+            };
+            if by_body.sent != by_graph.sent {
+                let n = by_body.sent.iter().zip(&by_graph.sent).position(|(a, b)| a != b).unwrap_or(by_body.sent.len().min(by_graph.sent.len()));
+                differing.push(format!("{site} walk {}: request {} differs ({} against {} sent)", k + 1, n + 1, by_body.sent.len(), by_graph.sent.len()));
+            } else if ours != theirs {
+                differing.push(format!("{site} walk {}: the same {} requests, and the body ends {ours:?}, the graph {theirs:?}", k + 1, by_body.sent.len()));
+            } else {
+                requests += by_body.sent.len();
+                answered += usize::from(ours.is_ok());
+                refused += usize::from(ours.is_err());
+                let kind = match &ours {
+                    Ok(_) => "answered".to_string(),
+                    Err(e) => e.split([':', '(']).next().unwrap_or_default().trim().chars().take(60).collect(),
+                };
+                *ends.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    crate::fresh::HELD.with(|held| held.set(None));
+    println!(
+        "\n{learned} bodies learned, {accepted} said as a graph; {walks_run} walks run both ways: {requests} requests compared, {answered} answered alike, {refused} refused alike; {} differ {differing:?}",
+        differing.len()
+    );
+    println!("how the walks run alike end: {ends:?}");
+    assert!(differing.is_empty(), "a body runs otherwise than the graph it says: {differing:?}");
+}

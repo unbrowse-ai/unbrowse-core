@@ -237,6 +237,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         page: step.is_page_signed(),
         writes: crate::ledger::writes(step),
         on_load: step.on_load,
+        sets_cookie: step.sets_cookie,
         lifetime: None,
         shape: step.response_shape.clone(),
     }
@@ -649,7 +650,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
             _ => None,
         })
         .collect();
-    let url = if query.is_empty() { step.url.clone() } else { format!("{}?{}", step.url, query.join("&")) };
+    let url = address_of(step, &query);
     let is_answer = step.id == body.answer.step;
     let graph_step = Step {
         exchange,
@@ -662,15 +663,24 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
         needs_browser: false,
         page_signed: false,
         page_producers: Vec::new(),
-        // What the walk's answer set is not in a body. The ledger's rule reads it of a step the page sent as it loaded:
-        // where that would make the rule say otherwise than the body, the graph is refused below, never mis-said.
-        sets_cookie: false,
+        sets_cookie: step.sets_cookie,
         on_load: step.on_load,
         foreign: false,
         held,
         reads_page: is_answer && body.answer.page,
     };
     Ok((graph_step, by_its_ways))
+}
+
+/// A body's step's address as a graph holds it: the address the body holds, with the query a graph writes from the
+/// step's holes (`query`, each `key=value` or `key={key}`). A body said from a graph keeps the graph's address, its
+/// query in it (the filler reads only the path of it), and that is the address as a graph holds it already.
+fn address_of(step: &route::Step, query: &[String]) -> String {
+    if query.is_empty() || step.url.contains('?') {
+        step.url.clone()
+    } else {
+        format!("{}?{}", step.url, query.join("&"))
+    }
 }
 
 /// The page a script's call goes out from: the one it names, or its own origin.
@@ -754,6 +764,153 @@ pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
     Ok(graph)
 }
 
+/// The graph the node's caller runs a body by, where the body builds every request itself (`replay::replay_body`):
+/// what the caller's loop reads of a step besides its request, and nothing more. It never refuses: a body a graph
+/// cannot say (a value written one way after another, a value picked from a list) has a skeleton all the same.
+///
+/// Per step: the exchange its id names (a step named otherwise takes the next free one), its method, its address with
+/// the query's fixed values written in as `graph::build` writes them (each other value a hole of its key), the status
+/// it was learned with, the shape of its reply, whether the page sent it as it loaded and whether its answer set a
+/// cookie, whether the page's own code makes it, whether it is a page the browser went to or the answer read as a
+/// page, its body's template, and whether it writes, as the body says. Per hole, fields at its place saying what the
+/// loop reads off a field: each earlier step a way reads, and where; each caller's value it takes, by name, whether
+/// secret, and what the walk sent; a file's fact; a fresh id; the text the step sends as its own, which the ledger's
+/// rule reads. Anything else is a constant with no value in it.
+pub fn skeleton(body: &route::Route) -> Graph {
+    // Each step's exchange: the one its id names, or the next free one.
+    let mut next = body.steps.iter().filter_map(|s| exchange_of(&s.id)).max().map_or(0, |m| m + 1);
+    let mut number: HashMap<&str, usize> = HashMap::new();
+    for s in &body.steps {
+        let n = exchange_of(&s.id).unwrap_or_else(|| {
+            next += 1;
+            next - 1
+        });
+        number.insert(s.id.as_str(), n);
+    }
+    let secret = |name: &str| body.slots.iter().any(|s| s.name == name && s.secret);
+    let mut graph = Graph::default();
+    for step in &body.steps {
+        let mut fields: Vec<Field> = Vec::new();
+        for hole in &step.holes {
+            let loc = loc_of(&hole.at);
+            let mut field = |class: Class| {
+                let f = Field { loc: loc.clone(), class };
+                if !fields.iter().any(|g| g.loc == f.loc && serde_json::to_value(&g.class).ok() == serde_json::to_value(&f.class).ok()) {
+                    fields.push(f);
+                }
+            };
+            let mut said = false;
+            for expr in hole.ways.iter().flat_map(|w| w.expr.all()) {
+                let origin = |read: &str, at: crate::provenance::At| number.get(read).map(|&exchange| crate::provenance::Origin { exchange, url: body.step(read).map(|s| s.url.clone()).unwrap_or_default(), at, wrap: None });
+                let class = match expr {
+                    Expr::Read { step: read, at } => origin(read, at_back(at)).map(|origin| Class::Derived { origin }),
+                    Expr::Pick { step: read, list, .. } => origin(read, crate::provenance::At::Json { pointer: list.clone() }).map(|origin| Class::Derived { origin }),
+                    Expr::Slot { name, or, optional } => Some(Class::Input { name: name.clone(), secret: secret(name), default: or.clone(), optional: *optional }),
+                    Expr::Given { name } => Some(Class::Input { name: name.clone(), secret: secret(name), default: None, optional: false }),
+                    Expr::File { slot, fact } => Some(Class::File {
+                        name: slot.clone(),
+                        of: match fact {
+                            route::FileFact::Size => crate::upload::FileFact::Size,
+                            route::FileFact::Name => crate::upload::FileFact::Name,
+                        },
+                    }),
+                    Expr::Fresh { id, clock } => Some(Class::Fresh {
+                        value: id.clone(),
+                        id: id.clone(),
+                        clock: match clock {
+                            route::Clock::Millis => crate::fresh::Clock::Millis,
+                            route::Clock::Seconds => crate::fresh::Clock::Seconds,
+                        },
+                    }),
+                    _ => None,
+                };
+                if let Some(class) = class {
+                    said = true;
+                    field(class);
+                }
+            }
+            // The text the step sends as its own: a fixed text, or the walk's value around the caller's words. The
+            // caller's value itself, however written or cut, is the caller's, not the step's.
+            fn the_callers(e: &Expr) -> bool {
+                match e {
+                    Expr::Slot { .. } | Expr::Given { .. } => true,
+                    Expr::Written { of, .. } | Expr::Slice { of, .. } | Expr::Piece { of, .. } => the_callers(of),
+                    _ => false,
+                }
+            }
+            let first = hole.ways.first().map(|w| &w.expr);
+            let own = first
+                .filter(|e| !the_callers(e) && !e.reads_the_request() && e.reads().is_empty() && !e.all().iter().any(|x| matches!(x, Expr::Stamp { .. } | Expr::Fresh { .. } | Expr::Cookie { .. } | Expr::Stored { .. } | Expr::File { .. })))
+                .and_then(|e| walked_value(e, false));
+            match own {
+                Some(value) if hole.open && matches!(first, Some(Expr::Text { .. })) => field(Class::Unconfirmed { value }),
+                Some(value) => field(Class::Constant { value, origin: None }),
+                None if !said => field(Class::Constant { value: String::new(), origin: None }),
+                None => {}
+            }
+        }
+        let held_text = |loc: &Loc| fields.iter().find_map(|f| match &f.class {
+            Class::Constant { value, .. } | Class::Unconfirmed { value } if f.loc == *loc && !value.is_empty() => Some(value.clone()),
+            _ => None,
+        });
+        fn enc(s: &str) -> String {
+            url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+        }
+        let query: Vec<String> = step
+            .holes
+            .iter()
+            .filter_map(|h| match &h.at {
+                Place::Query(k) => Some(match held_text(&Loc::Query(k.clone())) {
+                    Some(v) if !fields.iter().any(|f| f.loc == Loc::Query(k.clone()) && !matches!(f.class, Class::Constant { .. } | Class::Unconfirmed { .. })) => format!("{}={}", enc(k), enc(&v)),
+                    _ => format!("{}={{{k}}}", enc(k)),
+                }),
+                _ => None,
+            })
+            .collect();
+        let url = address_of(step, &query);
+        let form = step.body.as_ref().map(|form| match form {
+            route::Form::Json { template, types, .. } => Body::Json { template: template.clone(), types: types.clone() },
+            route::Form::Fields { fields } => Body::Form { fields: fields.clone() },
+            route::Form::Multipart { boundary, parts } => Body::Multipart {
+                boundary: boundary.clone(),
+                parts: parts.iter().map(|p| crate::graph::PartTemplate { name: p.name.clone(), filename: p.filename.clone(), content_type: p.content_type.clone(), text: p.text.clone(), json: p.json.clone(), types: p.types.clone() }).collect(),
+            },
+            route::Form::Upload { slot, protocol, content_type } => match serde_json::from_value(protocol.clone()) {
+                Ok(protocol) => Body::Upload { input: slot.clone(), protocol, content_type: content_type.clone() },
+                Err(_) => Body::Other,
+            },
+            route::Form::Other => Body::Other,
+        });
+        let mut skeleton = Step {
+            exchange: number[step.id.as_str()],
+            method: step.method.clone(),
+            status: step.expect,
+            url,
+            fields,
+            body: form,
+            response_shape: step.shape.clone(),
+            needs_browser: false,
+            page_signed: step.page,
+            page_producers: Vec::new(),
+            sets_cookie: step.sets_cookie,
+            on_load: step.on_load,
+            foreign: false,
+            held: Vec::new(),
+            reads_page: step.id == body.answer.step && body.answer.page,
+        };
+        // Whether it writes, as the body says. A step the body says writes, which the ledger's rule would read as one
+        // that only asks, is held to its method, as the rule holds a step that is someone else's.
+        if step.writes && !crate::ledger::writes(&skeleton) {
+            skeleton.foreign = true;
+        }
+        graph.steps.push(skeleton);
+    }
+    graph.provisional = body.steps.iter().flat_map(|s| &s.holes).any(|h| h.open);
+    graph.page_origin = body.steps.iter().find_map(|s| s.script.as_ref().and_then(|c| c.origin.clone()));
+    graph.visited = body.steps.iter().filter(|s| s.script.is_none() && s.shape.is_some() && !(s.id == body.answer.step && body.answer.page)).map(|s| number[s.id.as_str()]).collect();
+    graph
+}
+
 /// The clock and the chance one step of a call is made with: read once, and handed to every maker of that step's
 /// values, the body's filler and the graph's own loops alike, so a digest over a reading of the clock or a run of
 /// random digits is the same digest whichever made it.
@@ -770,6 +927,12 @@ static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 impl Reading {
     /// A reading of the clock now, and a seed of chance no other reading shares.
     pub fn take() -> Reading {
+        // A clock a test holds gives the same reading and the same chance each time, so two calls it holds to each
+        // other draw alike.
+        #[cfg(test)]
+        if let Some(now) = crate::fresh::HELD.with(|held| held.get()) {
+            return Reading { now: now as u64, seed: now as u64 };
+        }
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
         Reading { now: crate::fresh::now_millis() as u64, seed: nanos ^ (std::process::id() as u64) << 32 ^ DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
@@ -878,9 +1041,22 @@ pub(crate) fn filled<F: Fetch + ?Sized>(
     fresh: &HashMap<String, String>,
     reading: Reading,
 ) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
-    let body = step_of(graph, step);
+    filled_from(&step_of(graph, step), graph, inputs, fetch, responses, fresh, reading)
+}
+
+/// [`filled`], for a body's own step: the request that step builds on this call, with `graph` the one the call
+/// is run by (a body's [`skeleton`], or the graph the step was said from).
+pub(crate) fn filled_from<F: Fetch + ?Sized>(
+    body: &route::Step,
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &F,
+    responses: &HashMap<usize, Exchange>,
+    fresh: &HashMap<String, String>,
+    reading: Reading,
+) -> Result<route::Built, (route::Stuck, Option<route::Built>)> {
     let mut world = Replaying { graph, inputs, fetch, responses, fresh, reading, chance: Box::new(reading.chance()) };
-    let draft = route::start(&body, &mut world).map_err(|stuck| (stuck, None))?;
+    let draft = route::start(body, &mut world).map_err(|stuck| (stuck, None))?;
     draft.finish_keeping(&mut world).map_err(|(stuck, built)| (stuck, Some(built)))
 }
 
@@ -1126,6 +1302,122 @@ pub(crate) mod tests {
         crate::graph::build(&[crate::trace::Trace { exchanges: vec![search], inputs: vec![crate::trace::Input::new("q", "lamp")] }], |_| true).unwrap()
     }
 
+    /// A transport that answers a request at a path it holds a reply for with that reply, and any other as [`Empty`]
+    /// does, and keeps every request it is asked for, whole.
+    #[derive(Default)]
+    pub(crate) struct Kept {
+        pub replies: HashMap<String, String>,
+        pub jar: bool,
+        pub sent: Vec<String>,
+    }
+    impl Fetch for Kept {
+        fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+            self.sent.push(format!("{} {} {:?} {:?}", req.method, req.url, req.headers, req.text()));
+            let mut reply = Empty { jar: self.jar }.fetch(req)?;
+            if let Some(body) = self.replies.get(req.url.path()) {
+                reply.response_body = Some(body.clone());
+            }
+            Ok(reply)
+        }
+        fn minted(&self, name: &str) -> Option<String> {
+            self.jar.then(|| format!("held-{name}"))
+        }
+    }
+
+    /// A script's GET at `path` of shop.example, answering as `answer` is shaped, with these holes.
+    fn script_step(id: &str, path: &str, holes: Vec<route::Hole>, answer: &serde_json::Value) -> route::Step {
+        route::Step { id: id.into(), method: "GET".into(), url: format!("https://shop.example{path}"), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: Some(crate::graph::shape(answer)) }
+    }
+
+    fn a_hole(at: Place, expr: Expr) -> route::Hole {
+        route::Hole { at, ways: vec![Way { rung: 0, expr }], over: false, open: false }
+    }
+
+    /// A body of these steps whose answer is the last, with the slot `q`.
+    fn body_of(steps: Vec<route::Step>) -> route::Route {
+        let slot = route::Slot { name: "q".into(), secret: false, example: None, choices: Vec::new() };
+        route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps }
+    }
+
+    fn asked(q: &str) -> HashMap<String, String> {
+        HashMap::from([("q".to_string(), q.to_string())])
+    }
+
+    /// A word the page writes one way and then another (a plus for each space, then the whole percent-encoded, as a
+    /// search box hands its word to an address that encodes it again) is sent written so. No graph says such a
+    /// value, and the body runs all the same.
+    #[test]
+    fn a_body_sends_a_value_written_one_way_after_another_as_written() {
+        let items = serde_json::json!({"items": [{"name": "red lamp"}]});
+        let twice = Expr::Written { of: Box::new(Expr::Written { of: Box::new(Expr::Slot { name: "q".into(), or: None, optional: false }), how: route::How::Plus }), how: route::How::Percent };
+        let body = body_of(vec![script_step("x0", "/api/search", vec![a_hole(Place::Query("q".into()), twice)], &items)]);
+        assert!(to_graph(&body).is_err(), "a graph says no value written twice over");
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), ..Kept::default() };
+        let called = crate::replay::replay_body(&body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        let sent: url::Url = called.steps[0].0.parse().unwrap();
+        assert_eq!(sent.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).as_deref(), Some("red%2Blamp"));
+        assert_eq!(called.rungs, vec![crate::rung::Rung::Walk]);
+    }
+
+    /// A value picked from an earlier answer's list is the value of the item that fits the caller's word: asked for
+    /// another word, another item's.
+    #[test]
+    fn a_body_sends_the_value_of_the_item_its_pick_finds() {
+        let list = serde_json::json!({"items": [{"name": "desk", "id": "d1"}, {"name": "lamp", "id": "l2"}]});
+        let item = serde_json::json!({"item": {"id": "l2"}});
+        let pick = Expr::Pick { step: "x0".into(), list: "/items".into(), fits: route::Fits::Equals { at: "/name".into(), is: Box::new(Expr::Slot { name: "q".into(), or: None, optional: false }) }, take: "/id".into() };
+        let body = body_of(vec![script_step("x0", "/api/list", vec![], &list), script_step("x1", "/api/item", vec![a_hole(Place::Query("id".into()), pick)], &item)]);
+        assert!(to_graph(&body).is_err(), "a graph says no pick");
+        for (word, id) in [("lamp", "l2"), ("desk", "d1")] {
+            let mut site = Kept { replies: HashMap::from([("/api/list".to_string(), list.to_string()), ("/api/item".to_string(), item.to_string())]), ..Kept::default() };
+            let called = crate::replay::replay_body(&body, &asked(word), &mut site).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(called.steps.len(), 2);
+            assert!(called.steps[1].0.ends_with(&format!("/api/item?id={id}")), "{word}: {}", called.steps[1].0);
+        }
+        // A word no item fits finds nothing to send, and says so as replay says a value an answer did not hold.
+        let mut site = Kept { replies: HashMap::from([("/api/list".to_string(), list.to_string())]), ..Kept::default() };
+        assert!(matches!(crate::replay::replay_body(&body, &asked("chair"), &mut site), Err(ReplayError::SourceMissing { step: 2, .. })));
+    }
+
+    /// A step nothing after it reads is stepped past by a body as by the graph it says: one the page sent by itself as
+    /// it loaded, and one whose value an earlier answer did not hand over. The same requests go out either way.
+    #[test]
+    fn a_step_nothing_reads_is_stepped_past_by_a_body_as_by_its_graph() {
+        let items = serde_json::json!({"items": [{"name": "lamp"}]});
+        let mut banner = script_step("x0", "/api/banner", vec![], &serde_json::json!({"text": "sale"}));
+        banner.on_load = true;
+        let token = script_step("x1", "/api/session", vec![], &serde_json::json!({"token": "t"}));
+        let reads = a_hole(Place::Header("x-token".into()), Expr::Read { step: "x1".into(), at: route::At::Json { pointer: "/token".into() } });
+        let unread = script_step("x2", "/api/track", vec![reads], &serde_json::json!({"ok": true}));
+        let search = script_step("x3", "/api/search", vec![a_hole(Place::Query("q".into()), Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false })], &items);
+        let body = body_of(vec![banner, token, unread, search]);
+        let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        // The session's answer holds no token: the track step has nothing to send, and nothing after reads it.
+        let replies = HashMap::from([("/api/session".to_string(), "{}".to_string()), ("/api/search".to_string(), items.to_string())]);
+        let mut by_body = Kept { replies: replies.clone(), ..Kept::default() };
+        let mut by_graph = Kept { replies, ..Kept::default() };
+        let called = crate::replay::replay_body(&body, &asked("desk"), &mut by_body).unwrap_or_else(|e| panic!("{e}"));
+        crate::replay::replay(&graph, &asked("desk"), &mut by_graph).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(by_body.sent, by_graph.sent);
+        let paths: Vec<String> = called.steps.iter().map(|(u, _)| url::Url::parse(u).unwrap().path().to_string()).collect();
+        assert_eq!(paths, ["/api/session", "/api/search"]);
+    }
+
+    /// A value an earlier answer was to hand over and did not stops the call where replay stops it, with replay's
+    /// own error: the step, its address, the place.
+    #[test]
+    fn a_reply_value_a_body_does_not_find_fails_as_replay_fails() {
+        let token = script_step("x0", "/api/session", vec![], &serde_json::json!({"token": "t"}));
+        let reads = a_hole(Place::Header("x-token".into()), Expr::Read { step: "x0".into(), at: route::At::Json { pointer: "/token".into() } });
+        let search = script_step("x1", "/api/search", vec![reads, a_hole(Place::Query("q".into()), Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false })], &serde_json::json!({"items": []}));
+        let body = body_of(vec![token, search]);
+        let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        let ours = crate::replay::replay_body(&body, &asked("desk"), &mut Kept::default()).map(|_| ()).unwrap_err();
+        let theirs = crate::replay::replay(&graph, &asked("desk"), &mut Kept::default()).map(|_| ()).unwrap_err();
+        assert!(matches!(&ours, ReplayError::SourceMissing { step: 2, loc: Loc::Header(name), .. } if name == "x-token"), "{ours}");
+        assert_eq!(ours.to_string(), theirs.to_string());
+    }
+
     /// A transport that keeps the address of every request it is asked for.
     #[derive(Default)]
     struct Asked(Vec<url::Url>);
@@ -1356,6 +1648,7 @@ pub(crate) mod tests {
             page: false,
             writes: false,
             on_load: false,
+            sets_cookie: false,
             lifetime: None,
             shape: Some(serde_json::json!({ "results": [{ "name": "string" }] })),
         };
@@ -1371,8 +1664,8 @@ pub(crate) mod tests {
     }
 
     /// A step the page sent by itself as it loaded only asks, though its address says nothing of asking: the body
-    /// keeps that it was, and the graph said back from the body is read by the ledger's rule as the first was. The
-    /// walk's answer setting a cookie is not in a body: a step that did both is refused, and not said as a read.
+    /// keeps that it was, and whether its answer set a cookie, and the graph said back from the body is read by the
+    /// ledger's rule as the first was.
     #[test]
     fn a_step_the_page_sent_as_it_loaded_reads_the_same_to_the_ledger_both_ways() {
         let graph = |sets_cookie: bool| -> Graph {
@@ -1384,9 +1677,11 @@ pub(crate) mod tests {
         assert_eq!((body.steps[0].on_load, body.steps[0].writes), (true, false));
         let back = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
         assert!(back.steps[0].on_load && !crate::ledger::writes(&back.steps[0]), "read by the ledger as the first graph was");
+        // One whose answer set a cookie may write, and its body keeps that it did: said back, it is still one.
         let cookie = graph(true);
-        assert!(crate::ledger::writes(&cookie.steps[0]), "one whose answer set a cookie may write");
-        assert_eq!(to_graph(&from_graph(&cookie, "shop.example")).unwrap_err().why, "the ledger's rule says of the graph's step another thing than the body says of its own");
+        assert!(crate::ledger::writes(&cookie.steps[0]));
+        let back = to_graph(&from_graph(&cookie, "shop.example")).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        assert!(back.steps[0].sets_cookie && crate::ledger::writes(&back.steps[0]));
     }
 
     /// A classifier's graph marks no page as gone to: its steps are asked as they always were, and the graph it
@@ -1407,7 +1702,7 @@ pub(crate) mod tests {
     fn a_body_a_graph_cannot_say_is_refused_with_the_place_and_why() {
         let slot = |or: &str| Expr::Slot { name: "q".into(), or: Some(or.into()), optional: false };
         let hole = |at: Place, ways: Vec<Expr>| route::Hole { at, ways: ways.into_iter().map(|expr| Way { rung: 0, expr }).collect(), over: false, open: false };
-        let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
+        let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
         let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
         let why = |b: route::Route| to_graph(&b).map(|_| ()).unwrap_err();
         let at = |e: Unsaid| (e.at, e.why);
@@ -1489,6 +1784,102 @@ pub(crate) mod tests {
             differing.len()
         );
         assert!(differing.is_empty(), "the filler differs from replay on {} of {read} routes: {differing:?}", differing.len());
+    }
+
+    /// Every route a node holds, said as a body and run as one (`replay_body`) beside its graph run by replay, against
+    /// a transport that answers everything with an empty reply, with nothing given and with every slot written anew,
+    /// with a jar and without, the clock held: the same requests go out, and the call comes to the same end.
+    ///
+    /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-learn the_routes_a_node_holds -- --nocapture`.
+    #[test]
+    fn the_routes_a_node_holds_run_as_bodies_as_their_graphs_run() {
+        let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        files.sort();
+        let (mut read, mut runs, mut requests, mut refusals, mut answered, mut readings) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut differing: Vec<String> = Vec::new();
+        // Where a graph's address leaves out a key its own fields send: the skeleton's names it, in an error's text.
+        let mut addressed: Vec<String> = Vec::new();
+        crate::fresh::HELD.with(|held| held.set(Some(1_794_398_400_000)));
+        for file in &files {
+            let graph = std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).and_then(|v| serde_json::from_value::<Graph>(v.get("graph")?.clone()).ok());
+            let Some(graph) = graph.filter(|g| !g.steps.is_empty()) else { continue };
+            read += 1;
+            let body = from_graph(&graph, "site.example");
+            let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let anew: HashMap<String, String> = body.asked().into_iter().map(|name| (name.to_string(), format!("another {name}"))).collect();
+            let mut said: Option<String> = None;
+            // What the loop reads off each step besides its request, read off the skeleton as off the graph.
+            let skeleton = skeleton(&body);
+            let reading = |g: &Graph, n: usize| {
+                let s = &g.steps[n];
+                let judged = crate::answer::Judged::of(s);
+                let fresh: Vec<String> = s.fields.iter().filter_map(|f| if let Class::Fresh { id, .. } = &f.class { Some(id.clone()) } else { None }).collect();
+                let reads: Vec<(String, usize)> = s.fields.iter().filter_map(|f| if let Class::Derived { origin } = &f.class { Some((f.loc.to_string(), origin.exchange)) } else { None }).collect();
+                // A caller's value the walk sent, which a read keyed by it follows (`rekeyed`).
+                let defaults: Vec<(String, String)> = s.fields.iter().filter_map(|f| if let Class::Input { name, default: Some(was), .. } = &f.class { Some((name.clone(), was.clone())) } else { None }).collect();
+                // The address as the loop reads it: its path (where the request goes, and the ledger's rule). Its
+                // query is read into nothing but the text of an error, and is compared on its own below.
+                let path = s.url.split('?').next().unwrap_or_default();
+                format!(
+                    "{} {} {} {path} {:?} on_load {} sets_cookie {} reads_page {} signed {} writes {} judged {:?} feeds_later {} fresh {fresh:?} reads {reads:?} defaults {defaults:?}",
+                    s.exchange, s.method, s.status, s.response_shape, s.on_load, s.sets_cookie, s.reads_page, s.is_page_signed(), crate::ledger::writes(s), (judged.status, judged.writes, judged.sends_a_secret), g.feeds_later(n)
+                )
+            };
+            readings += graph.steps.len();
+            if let Some(n) = (0..graph.steps.len().min(skeleton.steps.len())).find(|&n| graph.steps[n].url != skeleton.steps[n].url) {
+                addressed.push(format!("{name}: step {} {} written {}", n + 1, graph.steps[n].url.split('?').next().unwrap_or_default(), skeleton.steps[n].url.split_once('?').map_or("", |(_, q)| q)));
+            }
+            if skeleton.steps.len() != graph.steps.len() {
+                said = Some(format!("the skeleton has {} steps, the graph {}", skeleton.steps.len(), graph.steps.len()));
+            } else if let Some(n) = (0..graph.steps.len()).find(|&n| reading(&graph, n) != reading(&skeleton, n)) {
+                let (a, b) = (reading(&graph, n), reading(&skeleton, n));
+                let from = a.char_indices().zip(b.chars()).find(|((_, x), y)| x != y).map_or(a.len().min(b.len()), |((i, _), _)| i);
+                let from = a[..from].rfind(' ').map_or(0, |i| i + 1);
+                said = Some(format!("step {} reads otherwise, from: the graph {:?}, the skeleton {:?}", n + 1, a[from..].chars().take(300).collect::<String>(), b[from..].chars().take(300).collect::<String>()));
+            }
+            for (given, inputs) in [("nothing given", HashMap::new()), ("every slot anew", anew)] {
+                for jar in [false, true] {
+                    let end = |r: Result<crate::replay::HttpReplay, ReplayError>| match r {
+                        Ok(called) => Ok(format!("{:?} {:?} {}", called.steps, called.rungs, called.target.status)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let (mut theirs, mut ours) = (Kept { jar, ..Kept::default() }, Kept { jar, ..Kept::default() });
+                    let by_graph = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(crate::replay::replay(&graph, &inputs, &mut theirs))));
+                    let by_body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(crate::replay::replay_body(&body, &inputs, &mut ours))));
+                    runs += 1;
+                    let how = format!("{given}, {}", if jar { "a jar" } else { "no jar" });
+                    let (Ok(by_graph), Ok(by_body)) = (by_graph, by_body) else {
+                        said.get_or_insert(format!("{how}: a run panicked"));
+                        continue;
+                    };
+                    if theirs.sent != ours.sent {
+                        let at = theirs.sent.iter().zip(&ours.sent).position(|(a, b)| a != b).unwrap_or(theirs.sent.len().min(ours.sent.len()));
+                        said.get_or_insert(format!("{how}: request {} differs: replay {:?}, the body {:?}", at + 1, theirs.sent.get(at), ours.sent.get(at)));
+                    } else if by_graph != by_body {
+                        said.get_or_insert(format!("{how}: the same {} requests, and replay ends {by_graph:?}, the body {by_body:?}", ours.sent.len()));
+                    } else {
+                        requests += ours.sent.len();
+                        refusals += usize::from(by_body.is_err());
+                        answered += usize::from(by_body.is_ok());
+                    }
+                }
+            }
+            if let Some(said) = said {
+                differing.push(format!("{name}: {said}"));
+            }
+        }
+        crate::fresh::HELD.with(|held| held.set(None));
+        eprintln!("{read} routes read, {readings} steps' readings compared, {runs} runs; where the two agree, {requests} requests compared, {refusals} runs refused alike and {answered} answered alike; {} routes differ", differing.len());
+        for d in &differing {
+            eprintln!("  {}", d.chars().take(700).collect::<String>());
+        }
+        eprintln!("{} routes' graphs write an address with fewer keys than their fields send, which the skeleton writes in:", addressed.len());
+        for a in &addressed {
+            let keys: Vec<&str> = a.rsplit_once(" written ").map_or("", |(_, q)| q).split('&').filter_map(|kv| kv.split('=').next()).collect();
+            eprintln!("  {} keys {keys:?}", a.split(" written ").next().unwrap_or_default());
+        }
+        assert!(differing.is_empty(), "a body runs otherwise than its graph on {} of {read} routes", differing.len());
     }
 }
 

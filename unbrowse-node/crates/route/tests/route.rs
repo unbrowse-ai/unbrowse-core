@@ -86,7 +86,7 @@ fn slot(name: &str) -> Expr {
 }
 
 fn step(method: &str, url: &str, holes: Vec<Hole>) -> Step {
-    Step { id: "search".into(), method: method.into(), url: url.into(), holes, body: None, expect: 200, script: None, page: false, writes: false, on_load: false, lifetime: None, shape: None }
+    Step { id: "search".into(), method: method.into(), url: url.into(), holes, body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None }
 }
 
 fn built(step: &Step, world: &mut Hand) -> Built {
