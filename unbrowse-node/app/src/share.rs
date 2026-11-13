@@ -43,6 +43,9 @@ pub struct Share {
     dark: Mutex<Dark>,
     /// The bodies refused for what this network did, not for what they say (`rest`).
     resting: Mutex<HashMap<String, (String, Instant)>>,
+    /// The routes of bodies fetched for a goal they couldn't answer and never run, by entry (`note_unrun`): a body that
+    /// wasn't run isn't kept, so this is how the next goal it can't answer is told so before it is fetched again.
+    unrun: Mutex<HashMap<FixedBytes<32>, (store::Route, Instant)>>,
     /// The signed listings this node read and checked, by entry: what a call that names an entry fetches its body by.
     /// Listings of one body are one entry (R2.4) and only accumulate (R2.16), so an entry keeps each contributor's
     /// listing of each route, the newest version of it, and the last one read last.
@@ -71,6 +74,9 @@ pub const DEMOTED_FILE: &str = "demoted.json";
 
 /// How long a body refused for what this network did rests (`Share::rest`).
 const RESTS_FOR: Duration = Duration::from_secs(600);
+
+/// The most fetched routes that weren't run the node remembers (`Share::note_unrun`): the oldest goes first past it.
+const UNRUN_KEPT: usize = 256;
 
 /// The file signed withdrawals are kept in, under the node's home.
 pub const WITHDRAWN_FILE: &str = "withdrawn.json";
@@ -216,6 +222,25 @@ impl Share {
     /// Why the body `content_id` names rests, while it does.
     pub fn resting(&self, content_id: &str) -> Option<String> {
         self.resting.locked().get(content_id).filter(|(_, at)| at.elapsed() < RESTS_FOR).map(|(why, _)| why.clone())
+    }
+
+    /// Remembers what the body of `entry` does, fetched for a goal it couldn't answer and never run: it writes and the
+    /// goal only reads, or it does another page. The body itself isn't kept (one kept is never paid for again, R3.12),
+    /// only the route made from it, in memory, so a later goal it can't answer doesn't fetch it again; a goal it can
+    /// answer fetches it afresh, and pays for it then. At most `UNRUN_KEPT`, the oldest dropped first.
+    pub fn note_unrun(&self, entry: FixedBytes<32>, route: &store::Route) {
+        let mut all = self.unrun.locked();
+        if !all.contains_key(&entry) && all.len() >= UNRUN_KEPT {
+            if let Some(oldest) = all.iter().min_by_key(|(_, (_, at))| *at).map(|(e, _)| *e) {
+                all.remove(&oldest);
+            }
+        }
+        all.insert(entry, (route.clone(), Instant::now()));
+    }
+
+    /// The route of `entry`'s body, when it was fetched and not run (`note_unrun`).
+    pub fn unrun(&self, entry: FixedBytes<32>) -> Option<store::Route> {
+        self.unrun.locked().get(&entry).map(|(r, _)| r.clone())
     }
 
     fn forget_live(&self, entry: FixedBytes<32>) {

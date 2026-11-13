@@ -419,6 +419,8 @@ class DoArgs(_DoArgsRequired, total=False):
     """Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100."""
     browser: Literal["auto", "if_present", "never"]
     """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."""
+    budget_usdc: float
+    """The most this task pays to fetch one route another contributor lists, in USDC, e.g. 0.01. A route whose fee is over it is passed over, as one over the owner's per-fetch maximum is, and network_skipped says so. It only lowers the owner's maximum: leave it out to pay up to that."""
 
 
 class _DoArgsPagesItemRequired(TypedDict):
@@ -667,6 +669,7 @@ class Holding(TypedDict):
     latest_passed: bool
     price: float
     value_unb: float
+    value_usd: Optional[float]
 
 
 class Holdings(TypedDict):
@@ -674,6 +677,7 @@ class Holdings(TypedDict):
     coins: List[Holding]
     owed_as_contributor_usdc: float
     fetch_delay: int
+    unb_usd: Optional[float]
 
 
 class Identity(TypedDict):
@@ -927,6 +931,7 @@ class NetworkOffersEntriesItem(TypedDict):
 class NetworkSkipped(TypedDict):
     entries: List[NetworkSkippedEntriesItem]
     max_fetch_usdc: float
+    budget_usdc: Optional[float]
     why: str
 
 
@@ -1157,6 +1162,7 @@ class Reputation(TypedDict):
     pass_rate: float
     unavailable: bool
     version: int
+    rank_version: int
 
 
 class RestartResult(TypedDict):
@@ -1656,7 +1662,7 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingUnsp
 # Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
-    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},

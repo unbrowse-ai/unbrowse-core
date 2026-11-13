@@ -154,7 +154,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                 }
             };
             let Some((e, bounty)) = due else { return finish(node, entry, free(inputs, fields).await) };
-            match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", false, fields.clone()).await {
+            match call_entry(node, a, &format!("{e:#x}"), inputs.clone(), "", ForGoal::default(), fields.clone()).await {
                 // A paid try that couldn't start (the fee over the owner's maximum or the key's cap, no node serving the
                 // body, the chain unread) sent nothing: the call runs free, as it would have.
                 Err((StatusCode::PAYMENT_REQUIRED | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE, _)) => free(inputs, fields).await,
@@ -178,7 +178,7 @@ pub(crate) async fn do_call_as_seen(node: &Arc<Node>, a: &Agent, id: String, inp
                 }
             }
         }
-        None => call_entry(node, a, &id, inputs, "", false, fields).await,
+        None => call_entry(node, a, &id, inputs, "", ForGoal::default(), fields).await,
     };
     finish(node, entry, called)
 }
@@ -207,19 +207,60 @@ fn bounty_line(node: &Node, a: &Agent, entry: Option<alloy::primitives::FixedByt
     crate::autobounty::line_due(e, me, a.pays_from().unwrap_or(me)).map(|b| (e, b))
 }
 
-/// What a refusal says when the entry's body was served and billed, and nothing ran: it writes and the goal only reads,
-/// or it does another page. The body is kept, paid for; the site heard nothing.
-pub(super) const PAID_FOR_NOTHING: &str = "the body was fetched and paid for";
-
-/// The words of a refusal billed with nothing run: what was paid, and what the kept body is for.
-pub(super) fn paid_and_kept(fee: f64, kept_for: &str) -> String {
-    format!("{PAID_FOR_NOTHING} ({fee} USDC) and is kept {kept_for}")
+/// What a goal holds a call of another contributor's entry to: whether the goal only reads, so a route that writes
+/// doesn't answer it (`reads_only`), and the most the task pays to fetch one listing (`budget`, R3.3), beside the owner's
+/// per-fetch maximum. An agent's call that names an entry (`unbrowse_call`) is held to neither.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ForGoal {
+    pub reads_only: bool,
+    pub budget: Option<f64>,
 }
 
-/// Whether `f` is a refusal billed with nothing run ([`PAID_FOR_NOTHING`]): a goal pays for at most one of those
-/// (`goal::network_goal`), so a contributor who lists many bodies a goal can't use is paid once, not once for each.
-pub(super) fn paid_for_nothing(f: &Fail) -> bool {
-    f.0 == StatusCode::CONFLICT && f.1.contains(PAID_FOR_NOTHING)
+/// Why a route made from another contributor's body can't answer this goal, so it isn't run: it writes and the goal
+/// only reads (`reads_only`, #25), or it does another page than `page` (`fits`). The signed listing says neither, so
+/// each is known only from the body (or from a body this node knows already).
+pub(super) fn cannot_answer(route: &store::Route, reads_only: bool, page: &str) -> Option<String> {
+    if reads_only && route.write {
+        return Some("the entry's route writes, and the goal only reads".into());
+    }
+    (!page.is_empty() && !fits(route, page)).then(|| format!("the entry's route does another page ({}), not this one", listed_text(&route.root, 200)))
+}
+
+/// What a body fetched and not run makes ([`cannot_answer`]). Nothing ran, so the use didn't pass (R3.17): its line is
+/// failed (R3.19), free to the payer (`decide.failed-fetch-always-free`), written and sent as every failed line is
+/// (`bill`). A failed line is never claimed, by this node or by the server, so nothing is charged, no coin is bought for
+/// the payer and nobody is checked. The body isn't kept (a kept body is never paid for again, R3.12, and this one wasn't
+/// paid for): what its route does is remembered instead (`Share::note_unrun`), so the next goal it can't answer doesn't
+/// fetch it again. The route didn't fail either: nothing is demoted, counted or reported as a failed use. The answer is a
+/// refusal the goal steps past to its next entry (R3.19).
+async fn refuse_unrun(node: &Arc<Node>, a: &Agent, u: &mut Use, route: &store::Route, why: &str) -> Fail {
+    let entry = format!("{:#x}", u.entry);
+    let billed = bill(node, a, u, false).await;
+    sut_always!(
+        billed.as_ref().is_ok_and(|(line, _)| !line.passed && line.entry == Some(u.entry)) || billed.is_err(),
+        "a fetched body that wasn't run is never a passed line",
+        &serde_json::json!({ "entry": entry })
+    );
+    sut_reachable!("a fetched body that couldn't answer its goal made a failed line and didn't run", &serde_json::json!({ "entry": entry }));
+    node.share.note_unrun(u.entry, route);
+    let note = match &billed {
+        Ok((_, said)) => said.clone(),
+        Err((_, e)) => Some(format!("Its failed line wasn't written ({e}).")),
+    };
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: route.site.clone(),
+        what: format!("Fetched another contributor's route (entry {:.10}…), which can't answer this goal, so it didn't run", entry.trim_start_matches("0x")),
+        kind: "network".into(),
+        result: "failed".into(),
+        ms: None,
+        unb: Some(0.0),
+        tx: None,
+        note: Some(format!("{why}: nothing was paid, and the body isn't kept{}", note.as_ref().map(|n| format!(". {n}")).unwrap_or_default())),
+    });
+    node.events.emit("activity", ());
+    (StatusCode::CONFLICT, format!("{why}: nothing ran, and nothing was paid (its fetch is a failed line, free){}", note.map(|n| format!(". {n}")).unwrap_or_default()))
 }
 
 /// Whether a use that came back ran and failed: neither passed, nor possibly committed.
@@ -282,9 +323,20 @@ pub(super) async fn bill(node: &Arc<Node>, a: &Agent, u: &mut Use, passed: bool)
 /// run here as a route of this node's, under this node's own session (`run_route`). The site never hears from the
 /// node that served the body, and nothing the call sends or gets back passes through it. A try no node serves a body
 /// for is a failed use of the entry: its line pays nothing and the entry is set aside (R7.11). `page` is the page the
-/// agent named, whose query fills the route's inputs; `reads_only` keeps a route that writes from answering.
-pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, reads_only: bool, fields: Vec<String>) -> Result<Value, Fail> {
+/// agent named, whose query fills the route's inputs; `goal` is what the goal holds the call to ([`ForGoal`]).
+pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, given: HashMap<String, String>, page: &str, goal: ForGoal, fields: Vec<String>) -> Result<Value, Fail> {
+    let reads_only = goal.reads_only;
     let entry: alloy::primitives::FixedBytes<32> = entry_hex.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad entry id".into()))?;
+    // A body whose route this node knows answers no goal it can't (`cannot_answer`), said before the chain is read or
+    // anything is fetched or paid: a kept body (never paid for again, R3.12), or one fetched before for a goal it
+    // couldn't answer and not kept (`Share::unrun`). A route learned on another page holds that page's item, and one
+    // that writes answers no read.
+    let known = share::cached(entry_hex).map(|r| (r, "its body is kept here, for a goal it answers")).or_else(|| node.share.unrun(entry).map(|r| (r, "its body was fetched before, and isn't kept")));
+    if let Some((r, had)) = known {
+        if let Some(why) = cannot_answer(&r, reads_only, page) {
+            return Err((StatusCode::CONFLICT, format!("{why}: nothing ran, and nothing was fetched or paid ({had})")));
+        }
+    }
     // The chain holds the entry once a claim has shown a listing of its body (R2.18); until then it holds nothing, and
     // the signed listing alone says whose it is (`share::listing_of`, below). A credited entry must be live.
     if let Some((_, ev)) = chain::entry_by_hash(&node.chain, entry).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))? {
@@ -299,15 +351,6 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     // A body kept from this fetch runs from the copy for a while on this answer (`share::still_listed`).
     node.share.saw_live(entry, std::time::Instant::now());
     let epoch = chain::current_epoch(&node.chain).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-    // A body kept from an earlier fetch is never paid for again (R3.12): one that writes doesn't answer a read.
-    if reads_only && share::cached(entry_hex).is_some_and(|r| r.write) {
-        return Err((StatusCode::CONFLICT, "the entry's route writes, and the goal only reads: nothing ran (its body is already kept here, for a goal that asks for a change)".into()));
-    }
-    // A route learned on another page holds that page's item, and never answers this one (`fits`): a kept copy says
-    // so before anything is paid.
-    if !page.is_empty() && share::cached(entry_hex).is_some_and(|r| !fits(&r, page)) {
-        return Err((StatusCode::CONFLICT, "the entry's route does another page than this one: nothing ran (its body is already kept here, for the page it does)".into()));
-    }
     if let Some(back) = node.share.off_until(entry, epoch) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, format!("no node served this entry's body lately, so it is off the ranking until epoch {back}: use another route for the site, or learn one with unbrowse_do")));
     }
@@ -321,6 +364,10 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     // paid past the owner's per-fetch maximum (R3.3).
     if let Some(why) = over_max(listed.fee, store::load_settings().max_fetch()) {
         return Err((StatusCode::PAYMENT_REQUIRED, format!("this node won't fetch that route: {why}. Use another route for the site, or learn one from its page with unbrowse_do; the owner can raise the maximum (Settings, or unbrowse-node max-fetch <usdc>)")));
+    }
+    // Nor past the task's own budget for one fetch (R3.3), the agent's word, which only lowers the owner's maximum.
+    if let Some(why) = over_budget(listed.fee, goal.budget) {
+        return Err((StatusCode::CONFLICT, format!("this node won't fetch that route for this task: {why}. Use another route for the site, or give the task a larger budget, up to the owner's maximum")));
     }
     // The site's own policy (R4.17): a delisted site's routes aren't called, nor an entry under its floor.
     let _ = crate::sitepolicy::refresh(&node.chain, &listed.proven.listing.site).await;
@@ -404,44 +451,9 @@ pub(crate) async fn call_entry(node: &Arc<Node>, a: &Agent, entry_hex: &str, giv
     share::tried(node, entry, epoch, true);
     let inputs = inputs_for(&got.route, page, given);
     let mut paying = Use { entry, contributor, server: got.server, server_peer: got.server_peer, epoch, held: Some(held), body: got.body };
-    // A read is never answered by a route that writes (#25). The signed listing doesn't say whether a route writes, so
-    // that is known only from the body: it was served, the server did its work, and the fetch is billed as a passed
-    // line. The body is kept, paid for, for a goal that asks for a change; nothing ran.
-    if reads_only && got.route.write {
-        let (line, note) = bill(node, a, &mut paying, true).await?;
-        sut_reachable!("a fetched route that writes was refused for a read goal, billed and kept unrun", &serde_json::json!({ "entry": entry_hex }));
-        sut_always!(
-            line.passed && line.entry == Some(paying.entry),
-            "a fetched route that writes is kept for a read goal only with a passed line for its fetch",
-            &serde_json::json!({ "entry": entry_hex, "passed": line.passed, "index": line.index })
-        );
-        share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        store::log_activity(&store::Activity {
-            at: store::now(),
-            who: a.name.clone(),
-            site: got.route.site.clone(),
-            what: format!("Fetched another contributor's route (entry {:.10}…), which writes; the goal only reads, so nothing ran", entry_hex.trim_start_matches("0x")),
-            kind: "network".into(),
-            result: "kept".into(),
-            ms: None,
-            unb: Some(line.amount),
-            tx: None,
-            note: Some("The server released the body, so the fetch is paid; the body is kept for a goal that asks for a change".into()),
-        });
-        node.events.emit("activity", ());
-        let paid = paid_and_kept(listed.fee, "for a goal that asks for a change");
-        return Err((StatusCode::CONFLICT, format!("the entry's route writes, and the goal only reads: nothing ran; {paid}{}", note.map(|n| format!(". {n}")).unwrap_or_default())));
-    }
-    // Nor does a route that does another page answer this one: the listing doesn't say which page a route does, so
-    // that too is known only from the body. It was served, so the fetch is paid, and it is kept for the page it does.
-    if !page.is_empty() && !fits(&got.route, page) {
-        let (_, note) = bill(node, a, &mut paying, true).await?;
-        share::keep(node, &got.route, &paying.body).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let paid = paid_and_kept(listed.fee, "for the page it does");
-        return Err((
-            StatusCode::CONFLICT,
-            format!("the entry's route does another page ({}), not this one: nothing ran; {paid}{}", listed_text(&got.route.root, 200), note.map(|n| format!(". {n}")).unwrap_or_default()),
-        ));
+    // A route that can't answer this goal isn't run, and its fetch is a failed line, free (`refuse_unrun`).
+    if let Some(why) = cannot_answer(&got.route, reads_only, page) {
+        return Err(refuse_unrun(node, a, &mut paying, &got.route, &why).await);
     }
     // The paid network write gate: a route that writes runs paid only for a goal that asks for a change.
     sut_always_or_unreachable!(
@@ -861,6 +873,70 @@ mod tests {
         let r = rt.block_on(run_route(&node, &agent, fine, HashMap::new(), None, Vec::new())).expect("the call ran");
         assert_eq!(r["ok"], true, "{r}");
         assert!(counted("failed-use-fine").is_empty(), "a passed use isn't counted");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A read goal that meets a route that writes, fetched from another node, pays nothing, buys nothing and checks
+    /// nobody (R3.17, R3.19): nothing ran, so the use didn't pass, and its line is failed. A claim carries passed lines
+    /// only (`chain::claim`; a server claims only the passed lines it keeps), so with none the payer's stream sends
+    /// nothing: no fetch leg buys a coin for the payer and no line notes a check. The place under the cap is given back,
+    /// the body isn't kept, the entry isn't demoted or reported failed, and the next read goal meeting it is told so
+    /// before the chain is read or anything fetched; a goal that asks for a change is not stopped by it. A body that does
+    /// another page is the same class: it can't answer the goal either.
+    #[test]
+    fn a_read_goal_that_meets_a_write_body_pays_nothing_buys_nothing_and_checks_nobody() {
+        let home = store::scratch_home("unrun-write");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+        store::use_home(&home);
+        let node = crate::testchain::node("unrun-write");
+        let (agent, _) = crate::agents::create(node.keys.as_ref(), "agent", 100.0, 30, 0).unwrap();
+        // Places under the cap are the process's: an epoch no other test reserves in.
+        const OWN_EPOCH: u64 = 913_801;
+        let entry = chain::test_entry("unrun-write");
+        let mut writes: store::Route = serde_json::from_value(json!({
+            "id": "unrun-write", "site": "shop.example", "what": "order a lamp", "method": "POST", "path": "/api/order",
+            "root": "https://shop.example/lamps", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true, "read_by": crate::store::ReadBy::current(), "write": true, "provisional": false, "learned_at": 1,
+            "graph": { "provisional": false, "steps": [{ "exchange": 0, "method": "POST", "status": 200, "url": "https://shop.example/api/order", "needs_browser": false, "fields": [] }] }
+        }))
+        .unwrap();
+        writes.fetched = Some(store::Fetched { entry_id: format!("{entry:#x}"), route_id: writes.id.clone(), agent_id: "0x0c".into(), content_id: chain::test_content("unrun-write"), listed_as: "order a lamp".into(), fetched_at: 1 });
+        assert!(cannot_answer(&writes, false, "").is_none(), "a goal that asks for a change runs it");
+        let why = cannot_answer(&writes, true, "").expect("a route that writes answers no read");
+        let held = chain::reserve(agent.index, OWN_EPOCH, 0.25, 0.0, 0.25, 100.0).unwrap();
+        let mut paying = Use {
+            entry,
+            contributor: alloy::primitives::Address::repeat_byte(0xc0),
+            server: Some(alloy::primitives::Address::repeat_byte(0x5e)),
+            server_peer: None,
+            epoch: OWN_EPOCH,
+            held: Some(held),
+            body: b"{}".to_vec(),
+        };
+        let (status, said) = rt.block_on(refuse_unrun(&node, &agent, &mut paying, &writes, &why));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(said.contains("writes, and the goal only reads: nothing ran, and nothing was paid"), "{said}");
+        // One line, failed: nothing a claim carries, so nothing is charged, no coin bought and nobody checked.
+        let lines = chain::receipts(agent.index, OWN_EPOCH).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].passed && lines[0].entry == Some(entry), "{:?}", lines[0]);
+        assert_eq!(chain::signed_unclaimed(OWN_EPOCH), 0.0, "nothing signed for the payer to pay");
+        chain::reserve(agent.index, OWN_EPOCH, 0.25, 0.0, 0.25, 100.0).expect("the whole cap is free again: the place was given back");
+        assert!(share::cached(&format!("{entry:#x}")).is_none(), "the body isn't kept");
+        assert!(!node.share.demoted(entry), "not a failure of the entry");
+        assert!(crate::report::FAILED_USES.locked().iter().all(|(r, ..)| r != "unrun-write"), "not counted or reported as a failed use");
+        // The next read goal meeting the entry is refused before anything is fetched or paid; a change isn't.
+        let (status, again) = rt.block_on(call_entry(&node, &agent, &format!("{entry:#x}"), HashMap::new(), "", ForGoal { reads_only: true, budget: None }, Vec::new())).expect_err("refused");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(again.contains("nothing was fetched or paid (its body was fetched before, and isn't kept)"), "{again}");
+        assert_eq!(chain::receipts(agent.index, OWN_EPOCH).unwrap().len(), 1, "no new line");
+        let change = rt.block_on(call_entry(&node, &agent, &format!("{entry:#x}"), HashMap::new(), "", ForGoal::default(), Vec::new()));
+        assert!(change.as_ref().err().is_none_or(|e| e.0 != StatusCode::CONFLICT), "a goal that asks for a change goes on: {change:?}");
+        // A route that does another page can't answer a goal for this one, whether or not it writes.
+        let mut other = writes.clone();
+        other.write = false;
+        assert!(cannot_answer(&other, true, "https://shop.example/chairs").is_some_and(|w| w.contains("does another page")));
+        assert!(cannot_answer(&other, true, "https://shop.example/lamps").is_none(), "its own page");
         let _ = std::fs::remove_dir_all(&home);
     }
 

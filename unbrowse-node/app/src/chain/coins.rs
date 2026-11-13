@@ -10,10 +10,14 @@
 //!   the owner turned `coin_complete_others` on, and samples a coin's price for the fetch's drift bound when one is due
 //!   (`poke_due`), as it does for UNB's pool. A route share Settlement held because its call failed is sent on for the
 //!   owner's own payers (`LeanSettlement.sendHeld`).
-//! - **Everything else is the owner's word.** A launch (`launch`, or the listing default `coin_dev_buy_unb`, OFF until
-//!   `open.coin-dev-buy-default` is answered), a buy or a sale, a stake, an unstake request, a withdrawal, a claim of
-//!   earnings and the exit delay a fetch stakes with (`set_fetch_delay`) are sent only when the owner asks (`coin.stake`:
-//!   "a node buys, stakes or sells a coin only when its owner asks").
+//! - **The listing's first buy is on by default** (`decide.dev-buy-default-on`). Once an entry of the wallet's is first
+//!   credited on chain (its first claim, R2.18: the contract launches no uncredited entry), the node launches its coin
+//!   with `coin_dev_buy_bps` of the UNB the wallet holds then, 1% by default, and stakes what that buys for the owner
+//!   (`launch_listed`). A wallet with no UNB launches nothing, and the route still lists. The owner changes the share or
+//!   turns it off (`coin_dev_buy`); raising it past the default asks them.
+//! - **Everything else is the owner's word.** A launch of another size (`launch`), a buy or a sale, a stake, an unstake
+//!   request, a withdrawal, a claim of earnings and the exit delay a fetch stakes with (`set_fetch_delay`) are sent only
+//!   when the owner asks (`coin.stake`: "a node buys, stakes or sells a coin only when its owner asks").
 //! - **No write goes twice.** A launch, a buy, a sale, a stake and an unstake request are signed and kept before they
 //!   go (`inflight`), each under its own key, and nothing of that key is sent while one may still land.
 //! - **Allowances only to verified contracts, for the exact amount.** UNB goes only to the deployment's `RouteCoins`
@@ -996,6 +1000,9 @@ pub struct Holding {
     /// The coin's price now, UNB a coin, and what its staked and unstaked coins are worth at it.
     pub price: f64,
     pub value_unb: f64,
+    /// That value in US dollars, estimated at the UNB pool's steady price (R1.30, `Holdings::unb_usd`): none while the
+    /// pool has no steady price to say.
+    pub value_usd: Option<f64>,
 }
 
 /// What the owner's wallets hold in route coins, per coin, and the USDC `coin.split`'s fallback owes the owner as a
@@ -1007,6 +1014,26 @@ pub struct Holdings {
     pub owed_as_contributor_usdc: f64,
     /// The exit delay this wallet's fetches stake with, in seconds.
     pub fetch_delay: u64,
+    /// What one UNB is worth in US dollars, estimated (`unb_usd`): what each coin's `value_usd` is reckoned at. None while
+    /// the UNB pool has no steady price.
+    pub unb_usd: Option<f64>,
+}
+
+/// What one UNB is worth in USDC, the network's dollar, estimated at the UNB pool's steady price: the UNB one USDC
+/// buys there (`IUnbPool.steadyQuoteUnbOut`, its fee included, so what a buyer pays), inverted. An estimate, not a sale:
+/// what the owner would get selling depends on the pool when they do. None with no pool, or while the pool has no
+/// steady price (its quote is zero then).
+pub async fn unb_usd(p: &impl Provider, d: &Deployment) -> Option<f64> {
+    if d.pool == Address::ZERO {
+        return None;
+    }
+    let out = UnbPool::new(d.pool, p).steadyQuoteUnbOut(d.usdc_units(1.0)).call().await.ok()?;
+    usd_per_unb(unb_f(out))
+}
+
+/// The dollars one UNB is worth when one dollar buys `unb_per_usd` of it: none for a quote of nothing.
+pub fn usd_per_unb(unb_per_usd: f64) -> Option<f64> {
+    (unb_per_usd.is_finite() && unb_per_usd > 0.0).then(|| 1.0 / unb_per_usd)
 }
 
 fn state_name(s: u8) -> &'static str {
@@ -1029,6 +1056,7 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
         wallet: format!("{who:#x}"),
         owed_as_contributor_usdc: d.usdc_f(f.owedOf(who).call().await.map_err(e)?),
         fetch_delay: st.fetchDelayOf(who).call().await.map_err(e)?,
+        unb_usd: unb_usd(&p, &d).await,
         ..Holdings::default()
     };
     for coin in coins_held(chain, who).await? {
@@ -1051,6 +1079,7 @@ pub async fn holdings_of(chain: &Chain, who: Address) -> Result<Holdings, String
             latest_passed: latest.passed,
             price,
             value_unb: unb_f(held + staked) * price,
+            value_usd: out.unb_usd.map(|usd| unb_f(held + staked) * price * usd),
         });
     }
     Ok(out)
@@ -1313,6 +1342,17 @@ pub(crate) async fn forget_ranks() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route coin's value is shown in UNB and, beside it, in dollars (R1.30): one UNB is worth the inverse of what one
+    /// dollar buys at the UNB pool's steady price; a pool that quotes nothing gives no estimate, never a zero.
+    #[test]
+    fn a_coins_dollars_are_its_unb_at_the_pools_steady_price() {
+        assert_eq!(usd_per_unb(2.0), Some(0.5), "a dollar buys 2 UNB: a UNB is half a dollar");
+        assert_eq!(usd_per_unb(0.0), None, "no steady price, no estimate");
+        assert_eq!(usd_per_unb(f64::NAN), None);
+        let value_unb = 1_000.0;
+        assert_eq!(usd_per_unb(4.0).map(|usd| value_unb * usd), Some(250.0));
+    }
 
     /// The clone check is OpenZeppelin's own layout: 77 bytes of runtime, its argument the entry id, and the address
     /// CREATE2 gives that creation code; anything else at the address is no coin.

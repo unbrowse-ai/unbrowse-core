@@ -29,6 +29,20 @@ fn cents(a: std.mem.Allocator, n: f64) []const u8 {
     return fmt.usdcd(a, n, if (n > 0 and n < 0.01) 4 else 2);
 }
 
+/// What `coins` are worth in dollars, estimated at the UNB pool's steady price (R1.30): none when a coin has no estimate.
+fn coinsUsd(coins: []const types.Holding) ?f64 {
+    var usd: f64 = 0;
+    for (coins) |h| usd += h.value_usd orelse return null;
+    return usd;
+}
+
+/// ", about $X" for `coins`' dollar estimate, said beside their value in UNB; nothing when there is none to say.
+fn aboutUsd(c: *ui.Context, coins: []const types.Holding) []const u8 {
+    if (coins.len == 0) return "";
+    const usd = coinsUsd(coins) orelse return "";
+    return c.print(", about {s}", .{dollars(c, cents(c.alloc(), usd))});
+}
+
 /// Money: one balance in dollars with Add funds and "Add $X to start", each agent's daily limit, earnings
 /// with Cash out, and an Advanced fold for everything that withdraws or puts money at risk. No control on the main
 /// path withdraws the balance.
@@ -145,7 +159,7 @@ fn earningsSummary(a: *App, c: *ui.Context, w: types.Wallet) void {
         const r = ui.div(c).row().wFull().gap(20).itemsStart();
         defer r.end();
         look.stat(c, "Ready to take", dollars(c, cents(fa, ready)), "", "What your route coins earned and what you are owed as a contributor, paid whole: nothing is on hold", false);
-        look.stat(c, "Route coins", fmt.unb(fa, worth), "UNB", c.print("{s}, staked or not, at today's prices. Their value can change", .{fmt.plural(fa, @floatFromInt(coins.len), "route coin")}), false);
+        look.stat(c, "Route coins", fmt.unb(fa, worth), "UNB", c.print("{s}, staked or not, at today's prices{s}. Their value can change", .{ fmt.plural(fa, @floatFromInt(coins.len), "route coin"), aboutUsd(c, coins) }), false);
     }
     const r = ui.div(c).row().gap(12).itemsCenter();
     defer r.end();
@@ -243,7 +257,7 @@ fn routeCoins(a: *App, c: *ui.Context) void {
     const h = a.store.get(.coin_holdings) orelse types.Holdings{};
     var worth: f64 = 0;
     for (h.coins) |x| worth += x.value_unb;
-    const t = look.tableHead(c, "Route coins", if (h.coins.len > 0) c.print("{s} UNB at today's prices", .{fmt.unb(fa, worth)}) else "", &coin_cols);
+    const t = look.tableHead(c, "Route coins", if (h.coins.len > 0) c.print("{s} UNB at today's prices{s}", .{ fmt.unb(fa, worth), aboutUsd(c, h.coins) }) else "", &coin_cols);
     defer t.end();
     if (a.store.err(.coin_holdings)) |e| if (!a.store.loaded(.coin_holdings)) {
         look.rule(c);

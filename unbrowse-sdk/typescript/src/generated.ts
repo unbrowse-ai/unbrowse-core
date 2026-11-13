@@ -328,8 +328,15 @@ export type Holding = {
   latest_passed: boolean;
   price: number;
   value_unb: number;
+  value_usd: number | null;
 };
-export type Holdings = { wallet: string; coins: Holding[]; owed_as_contributor_usdc: number; fetch_delay: number };
+export type Holdings = {
+  wallet: string;
+  coins: Holding[];
+  owed_as_contributor_usdc: number;
+  fetch_delay: number;
+  unb_usd: number | null;
+};
 export type Identity = { address: string; created: boolean };
 export type JudgeResult = { route: Route; judged: Judged; next: string };
 export type Judged = { wrong_pages: WrongPage[]; named: boolean; fields: string[]; writes: boolean };
@@ -428,7 +435,12 @@ export type NetworkEntry = {
   reputation: Reputation;
 };
 export type NetworkOffers = { entries: { entry_id: string; what: string; fee_usdc: number }[]; next: string };
-export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
+export type NetworkSkipped = {
+  entries: { entry_id: string; fee_usdc: number }[];
+  max_fetch_usdc: number;
+  budget_usdc: number | null;
+  why: string;
+};
 export type NewAgent = { agent: Agent; setup: string; token: string };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
 export type OwnerCallResult = {
@@ -520,6 +532,7 @@ export type Reputation = {
   pass_rate: number;
   unavailable: boolean;
   version: number;
+  rank_version: number;
 };
 export type Restored = { address: string; previous: string | null };
 export type Retry = "as_is" | "check_first" | "never";
@@ -716,6 +729,8 @@ export interface AgentPrimitives {
       pages?: { url: string; goal?: string; inputs?: Record<string, string> }[];
       /** Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it. */
       browser?: "auto" | "if_present" | "never";
+      /** The most this task pays to fetch one route another contributor lists, in USDC, e.g. 0.01. A route whose fee is over it is passed over, as one over the owner's per-fetch maximum is, and network_skipped says so. It only lowers the owner's maximum: leave it out to pay up to that. */
+      budget_usdc?: number;
     };
     result: DoResult;
   };
@@ -918,7 +933,7 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "budget_usdc", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },

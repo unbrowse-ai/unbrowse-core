@@ -1183,6 +1183,9 @@ fn a_routes_entries_reach_an_agent_default_first_and_tagged() {
     assert_eq!(got[1]["reputation"]["unverified"], true, "an entry under the floor is tagged unverified");
     assert_eq!(got[2]["reputation"]["unavailable"], true, "an entry off the ranking is shown as unavailable");
     assert_eq!(got[0]["reputation"]["version"], rank::reputation::VERSION);
+    // The version of `rank.score`, which a pick follows, beside the pass rate's (R5.20).
+    assert_eq!(got[0]["reputation"]["rank_version"], rank::coin::VERSION);
+    assert!(got.iter().all(|r| r["reputation"]["rank_version"] == rank::coin::VERSION), "on every network route");
     // An entry the chain doesn't show yet is unverified, never the default.
     let unknown = network_route_json(&entry(id(9), 0.01), &ranking);
     assert_eq!((unknown["reputation"]["default"].as_bool(), unknown["reputation"]["unverified"].as_bool()), (Some(false), Some(true)));
@@ -1331,7 +1334,7 @@ fn a_read_goal_that_finds_a_judged_write_leaves_the_verdict() {
         net: std::sync::OnceLock::new(),
         share: crate::share::Share::default(),
     });
-    let body = DoBody { goal: "read the waiting list".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let body = DoBody { goal: "read the waiting list".into(), url, inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "browse", "a read is never answered by a write: {r}");
     let kept = store::load_route(&learned.id).expect("the record stands");
@@ -1635,6 +1638,37 @@ fn an_entry_over_the_owners_maximum_is_never_paid() {
     let why = said["why"].as_str().unwrap();
     assert!(why.contains("2 routes") && why.contains("cheapest costs $0.50") && why.contains("maximum of $0.05"), "{why}");
     assert_eq!((said["max_fetch_usdc"].as_f64(), said["entries"][1]["entry_id"].as_str()), (Some(0.05), Some("0xa")));
+}
+
+/// A listing over the task's own budget for one fetch is passed over (R3.3), as one over the owner's per-fetch maximum
+/// is. The budget only lowers the maximum, never raises it; below zero it is zero, and one that isn't a number is none.
+/// The agent is told which limit the cheapest was over and who can raise it.
+#[test]
+fn a_listing_over_the_tasks_budget_is_skipped() {
+    let why = over_budget(0.02, Some(0.01)).expect("over the budget");
+    assert!(why.contains("costs $0.02") && why.contains("budget of $0.01"), "{why}");
+    assert_eq!(over_budget(0.01, Some(0.01)), None, "at the budget it is paid");
+    assert_eq!(over_budget(9.0, None), None, "no budget, no filter but the owner's maximum");
+    assert!(over_budget(0.000001, Some(-1.0)).is_some() && over_budget(0.0, Some(-1.0)).is_none(), "below zero is zero: a free entry only");
+    assert_eq!(over_budget(9.0, Some(f64::NAN)), None, "not a number is no budget");
+    let s = Skipped { max: 0.05, budget: Some(0.01), ..Default::default() };
+    assert!(s.over(0.02).is_some() && s.over(0.01).is_none(), "the lower of the two holds");
+    let s = Skipped { max: 0.05, budget: Some(1.0), ..Default::default() };
+    assert!(s.over(0.06).is_some_and(|w| w.contains("owner's maximum")), "a budget never raises the maximum");
+    let s = Skipped { max: 0.05, budget: Some(0.01), entries: vec![("0xa".into(), 0.02)], ..Default::default() };
+    let said = s.said().unwrap();
+    let why = said["why"].as_str().unwrap();
+    assert!(why.contains("over this task's budget of $0.01") && why.contains("larger budget"), "{why}");
+    assert_eq!((said["budget_usdc"].as_f64(), said["max_fetch_usdc"].as_f64()), (Some(0.01), Some(0.05)));
+    crate::apischema::check(&crate::apischema::r("NetworkSkipped"), &said, &crate::apischema::types()).unwrap();
+    let without = Skipped { max: 0.05, entries: vec![("0xa".into(), 0.5)], ..Default::default() }.said().unwrap();
+    assert!(without["why"].as_str().unwrap().contains("owner's maximum") && without["budget_usdc"].is_null());
+    crate::apischema::check(&crate::apischema::r("NetworkSkipped"), &without, &crate::apischema::types()).unwrap();
+    // The budget comes in the goal's body; an older body has none.
+    let body: DoBody = serde_json::from_value(json!({ "goal": "search items", "budget_usdc": 0.01 })).unwrap();
+    assert_eq!(body.budget_usdc, Some(0.01));
+    let older: DoBody = serde_json::from_value(json!({ "goal": "search items" })).unwrap();
+    assert_eq!(older.budget_usdc, None);
 }
 
 /// An older agent's word on what a call pays is read past: its request still parses, and no tool asks for it.
@@ -2290,21 +2324,6 @@ fn listings_in_other_words_are_offered_to_the_agent() {
     assert!(o["next"].as_str().unwrap().contains("unbrowse_call"), "{o}");
 }
 
-/// A body served, billed and never run ends the goal's turn on the network: a contributor listing many bodies that
-/// write, or that do another page, under a read goal's words is paid once on that goal, not once for each. Refusals that
-/// cost nothing (a kept copy that writes, a fee over the maximum, a body set aside) let the goal try the next entry.
-#[test]
-fn a_goal_pays_for_at_most_one_body_it_never_ran() {
-    let writes = format!("the entry's route writes, and the goal only reads: nothing ran; {}", paid_and_kept(0.01, "for a goal that asks for a change"));
-    let other_page = format!("the entry's route does another page (https://shop.example/a), not this one: nothing ran; {}", paid_and_kept(0.01, "for the page it does"));
-    assert!(paid_for_nothing(&(StatusCode::CONFLICT, writes)), "a write billed for a read goal");
-    assert!(paid_for_nothing(&(StatusCode::CONFLICT, other_page)), "another page's body, billed");
-    let unpaid = "the entry's route writes, and the goal only reads: nothing ran (its body is already kept here, for a goal that asks for a change)";
-    assert!(!paid_for_nothing(&(StatusCode::CONFLICT, unpaid.into())), "a kept copy costs nothing: the next entry is tried");
-    assert!(!paid_for_nothing(&(StatusCode::FORBIDDEN, "this entry's body is set aside, so nothing was paid".into())));
-    assert!(!paid_for_nothing(&(StatusCode::PAYMENT_REQUIRED, "over the maximum".into())));
-}
-
 /// Another node's words reach an agent in the order they are stored and with nothing hidden in them: a bidirectional
 /// override, an isolate, a zero-width mark or a tag character is taken out of a listing's site and description, in a
 /// search's answer and in a goal's offers alike. Words in any script stay as they are.
@@ -2315,12 +2334,29 @@ fn a_listers_words_reach_an_agent_with_nothing_hidden_or_reordered() {
     assert!(said.contains("größe") && said.starts_with("Price of an item"), "{said:?}");
 }
 
-/// A pick explores an unverified entry only for a goal that reads (R3.4): a failed exploration costs the payer nothing,
-/// and a write is never explored, since it may have landed.
+/// A pick explores an unverified entry only for a public read (R3.4): a failed exploration costs the payer nothing, a
+/// write is never explored, since it may have landed, and a signed-in read never is, since an unverified stranger's
+/// route would run in the owner's name. A read is signed in when the node keeps a session for any host of the goal's
+/// site, or an input signs in from the vault; a jar for another site, or an empty one, doesn't make it so.
 #[test]
-fn only_a_read_explores() {
-    assert!(goal::explores(false), "a read");
-    assert!(!goal::explores(true), "a write");
+fn a_signed_in_read_goal_never_explores() {
+    assert!(goal::explores(false, false), "a public read");
+    assert!(!goal::explores(true, false), "a write");
+    assert!(!goal::explores(false, true), "a signed-in read");
+    let home = store::scratch_home("signed-in-explore");
+    std::fs::create_dir_all(store::jars_dir()).unwrap();
+    let none = HashMap::new();
+    assert!(!goal::signed_in("https://www.shop.example/search?q=lamp", &none), "no session kept");
+    store::write_json(&store::jar_path("api.other.example"), &unbrowse_files::JAR, &HashMap::from([("sid".to_string(), "abc123".to_string())])).unwrap();
+    store::write_json(&store::jar_path("www.shop.example"), &unbrowse_files::JAR, &HashMap::<String, String>::new()).unwrap();
+    assert!(!goal::signed_in("https://www.shop.example/search?q=lamp", &none), "another site's session, and an empty jar");
+    store::write_json(&store::jar_path("api.shop.example"), &unbrowse_files::JAR, &HashMap::from([("sid".to_string(), "abc123".to_string())])).unwrap();
+    assert!(goal::signed_in("https://www.shop.example/search?q=lamp", &none), "a session for a host of the site");
+    assert!(!goal::explores(unbrowse_learn::goal::asks_a_change("search lamps"), goal::signed_in("https://www.shop.example/search", &none)));
+    let login = HashMap::from([("user".to_string(), "vault:quiet.example:me".to_string())]);
+    assert!(goal::signed_in("https://quiet.example/account", &login), "an input that signs in from the vault");
+    assert!(!goal::signed_in("not a page", &none));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// An agent's call of a route that pays with a card from the vault always waits for the owner because the route graph
@@ -2448,6 +2484,7 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
         browser: String::new(),
         fields: Vec::new(),
         many: true,
+        budget_usdc: None,
     };
     let run = {
         let walked = walked.clone();
@@ -2484,7 +2521,7 @@ async fn a_page_that_finishes_after_the_reply_answers_the_next_ask() {
 #[tokio::test]
 async fn a_panic_in_a_walk_leaves_no_page_pending_for_good() {
     let walks: &'static std::sync::Mutex<Walks> = Box::leak(Box::default());
-    let page = |url: &str| DoBody { goal: "get it".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true };
+    let page = |url: &str| DoBody { goal: "get it".into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: String::new(), fields: Vec::new(), many: true, budget_usdc: None };
     let site = vec![(0, page("https://a.example/1")), (1, page("https://a.example/2"))];
     let done = pages_run(vec![site], std::time::Duration::from_millis(200), walks, |_| async move {
         if true {
@@ -2512,6 +2549,7 @@ fn a_late_answer_goes_only_to_an_ask_with_the_same_values() {
         browser: String::new(),
         fields: Vec::new(),
         many: true,
+        budget_usdc: None,
     };
     assert_eq!(in_flight(&ask(&[("a", "1"), ("b", "2")], "")), in_flight(&ask(&[("b", "2"), ("a", "1")], "")), "the order they came in is no difference");
     assert_ne!(in_flight(&ask(&[("q", "lamp")], "")), in_flight(&ask(&[("q", "chair")], "")));
@@ -2552,7 +2590,7 @@ fn a_route_that_needs_a_value_the_ask_lacks_gives_way_to_the_page() {
     });
     let ask = |url: &str| {
         let (n, a) = (node.clone(), a.clone());
-        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+        let body = DoBody { goal: "sign in".into(), url: url.to_string(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
         rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&n, &a, body)).await.expect("answered") })
     };
     // Past the route, on to the page: which here stops at the browser this call said it may not use.
@@ -2612,7 +2650,7 @@ fn node_and_site(name: &str, answers: Vec<(u16, &'static str)>) -> (std::path::P
 #[test]
 fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
     let (home, rt, node, a, port) = node_and_site("learned-is-checked", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#), (500, r#"{"error":"the shelf is down"}"#)]);
-    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let body = DoBody { goal: "list the items".into(), url: format!("http://127.0.0.1:{port}/api/items"), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") }).unwrap();
     assert_eq!(r["how"], "browse", "{r}");
     assert!(r["why"].as_str().unwrap().contains("doesn't answer"), "{r}");
@@ -2629,7 +2667,7 @@ fn a_read_that_errors_goes_on_wherever_it_stood_in_the_order() {
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
     assert!(!route.write && route.inputs.iter().any(|i| i.name == "q"), "{:?}", route.inputs);
     let inputs = HashMap::from([("q".to_string(), "vault:shop.example:me".to_string())]);
-    let body = DoBody { goal: "search the items".into(), url, inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let body = DoBody { goal: "search the items".into(), url, inputs, session: String::new(), browser: "never".into(), fields: Vec::new(), many: true, budget_usdc: None };
     let r = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal(&node, &a, body)).await.expect("answered") });
     let r = r.expect("the goal went on past the route");
     assert_eq!(r["route_failed"]["route_id"], json!(route.id), "{r}");

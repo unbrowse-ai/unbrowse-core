@@ -129,6 +129,7 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
             browser: body.browser.clone(),
             fields: body.fields.clone(),
             many: true,
+            budget_usdc: body.budget_usdc,
         })
         .collect();
     let mut bodies: Vec<Option<DoBody>> = bodies.into_iter().map(Some).collect();
@@ -221,7 +222,8 @@ pub(super) static PAGES: std::sync::LazyLock<std::sync::Mutex<Walks>> = std::syn
 /// the same fields. A late answer goes to the next ask of this key, so an ask with other inputs is another page's.
 pub(super) fn in_flight(page: &DoBody) -> String {
     let inputs: std::collections::BTreeMap<&String, &String> = page.inputs.iter().collect();
-    format!("{}\n{}\n{inputs:?}\n{}\n{:?}", page.goal.trim().to_lowercase(), page.url.trim(), page.session, page.fields)
+    // The task's budget too: an answer a route over it gave is no answer for a task that can't pay for it.
+    format!("{}\n{}\n{inputs:?}\n{}\n{:?}\n{:?}", page.goal.trim().to_lowercase(), page.url.trim(), page.session, page.fields, page.budget_usdc)
 }
 
 /// The pages of one site's task. A panic in one ends the task with the rest not run: left marked as walking, each would
