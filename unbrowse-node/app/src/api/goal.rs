@@ -122,7 +122,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                     let told = tokio::task::spawn_blocking(move || nothing_for_this_value(&held, &given, &reply, &mut crate::run::asked_plainly)).await.ok().flatten();
                     match told {
                         Some(said) => return Ok(json!({ "how": "called", "route": route_json(&route), "result": said })),
-                        None => fail(why),
+                        None => {
+                            // Said where the owner can read it: a called route's answer that is not taken is the
+                            // reason the page is walked again, and nothing else records why.
+                            eprintln!("   [goal] {} {} was called and its answer not taken: {}", route.method, route.site, why.as_str().unwrap_or("it did not answer").chars().take(200).collect::<String>());
+                            fail(why)
+                        }
                     }
                 }
             },
