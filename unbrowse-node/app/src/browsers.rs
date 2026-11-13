@@ -77,8 +77,35 @@ pub fn chosen() -> Option<String> {
     c.path.filter(|p| Path::new(p).is_file()).filter(|p| system_browsers() || downloaded.as_deref() == Some(Path::new(p)))
 }
 
-/// The browser the node uses now, if it has one.
+/// The browser the node uses now, if it has one. In a test, only the one the test named (`for_this_test`): a test
+/// never launches the browser of the machine it happens to run on, whatever path it takes there (a call's heal, a
+/// walled step, a sign-in, the agent's hands).
 pub fn current() -> Option<String> {
+    #[cfg(test)]
+    {
+        NAMED.with(|named| named.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        on_this_machine()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The browser this test thread asked for by name, if it asked.
+    static NAMED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Gives this test thread `browser` as the node's browser, or none: a test that needs a browser names it, as
+/// `for_this_test(on_this_machine())` does.
+#[cfg(test)]
+pub fn for_this_test(browser: Option<String>) {
+    NAMED.with(|named| *named.borrow_mut() = browser);
+}
+
+/// The browser this machine gives the node: the owner's choice, the engine's own, or one installed here.
+pub fn on_this_machine() -> Option<String> {
     if !system_browsers() {
         return chosen().or_else(|| unbrowse_learn::mint::downloaded_chromium().map(|p| p.display().to_string()));
     }
@@ -820,6 +847,20 @@ mod addon_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test is given no browser unless it names one: whatever is installed on the machine it runs on, a call's heal,
+    /// a walled step, a sign-in or the agent's hands find none to launch.
+    #[test]
+    fn a_test_is_given_no_browser_unless_it_names_one() {
+        assert_eq!(current(), None);
+        for_this_test(Some("/named/by/the/test/chrome".into()));
+        assert_eq!(current().as_deref(), Some("/named/by/the/test/chrome"));
+        for_this_test(None);
+        assert_eq!(current(), None);
+        // Another thread of the same test run is given none either.
+        for_this_test(Some("/named/by/the/test/chrome".into()));
+        assert_eq!(std::thread::spawn(current).join().unwrap(), None);
+    }
 
     /// The variable wins in both directions, and a word it doesn't know leaves the setting to decide.
     #[test]

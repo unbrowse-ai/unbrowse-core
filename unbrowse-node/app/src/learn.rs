@@ -7903,6 +7903,7 @@ mod tests {
         let before = searches(&asked);
         let by_graph = crate::run::calling_the_body(false, || crate::run::call(&route.id, &chair, "You")).unwrap();
         assert!(!by_graph.ok && by_graph.error.as_deref().is_some_and(|e| e.contains("needs a browser")), "{:?}", by_graph.error);
+        assert!(!by_graph.browser, "a test opens no browser for a heal: it named none");
         assert_eq!(searches(&asked), before, "the graph sent no search of its own");
     }
 
