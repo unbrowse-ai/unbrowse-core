@@ -58,7 +58,8 @@ pub struct Hole {
     /// What each walk's sighting sent here. None for a walk that never made the call, or made it without this place.
     pub sent: Vec<Option<String>>,
     pub kind: Kind,
-    /// The ways that rebuild the value on every sighting, cheapest first. None for an open hole.
+    /// The ways that rebuild the value on every sighting, cheapest first. An open hole has none, or the one way the
+    /// first walk alone reads it as the caller's, which the other walks do not bear out.
     pub ways: Vec<Way>,
     /// For a value the sightings sent the same: the earlier reply one walk shows holding it. One walk would tie the
     /// value to that reply; the walks that agree on it cannot say the tie is real.
@@ -69,6 +70,30 @@ pub struct Hole {
 
 /// How a caller's value may be written where it sits, plainest first.
 const HOWS: [How; 7] = [How::Plain, How::Percent, How::Plus, How::Lower, How::Upper, How::Dashed, How::Json];
+
+/// The ways a caller's value may be written where it sits, the plainest first: as it is, each one way of writing,
+/// then one way after another (a page that reads a word off its own address as the address writes it, and encodes
+/// that again, sends it written twice). Which one a place uses is never assumed: each is a candidate, and stands
+/// only if it makes what every sighting sent.
+fn writings() -> Vec<Vec<How>> {
+    let mut out: Vec<Vec<How>> = HOWS.iter().map(|how| if *how == How::Plain { Vec::new() } else { vec![*how] }).collect();
+    for outer in HOWS.iter().filter(|h| **h != How::Plain) {
+        for inner in HOWS.iter().filter(|h| **h != How::Plain && *h != outer) {
+            out.push(vec![*inner, *outer]);
+        }
+    }
+    out
+}
+
+/// `value` written each of `hows` in turn.
+fn written(value: &str, hows: &[How]) -> String {
+    hows.iter().fold(value.to_string(), |v, how| how.write(&v))
+}
+
+/// `expr` written each of `hows` in turn.
+fn written_as(expr: Expr, hows: &[How]) -> Expr {
+    hows.iter().fold(expr, |of, how| Expr::Written { of: Box::new(of), how: *how })
+}
 
 /// How far a clock's reading in a request may be from the date its reply carries: the page's clock and the
 /// server's differ by a little, and a page reads its clock a while before it sends.
@@ -278,15 +303,21 @@ impl<'a> Lab<'a> {
         Some((name.as_str(), theirs?))
     }
 
-    /// The asked values a place may be made from: those that moved between the sightings. With one sighting nothing
-    /// has moved, and a value counts when it says enough to be told by itself, or sits under its own name.
-    fn askable(&self, seen: &[Seen<'a>], loc: &Loc) -> Vec<(usize, &'a str, Vec<&'a str>)> {
+    /// The asked values a place may be made from. `moved`: those that differed between the sightings, which a value
+    /// that moved with them may be made from. Not `moved`: those every sighting was asked alike, which is all of
+    /// them where there is one sighting. Nothing moved to say whose a value equal to one of those is, so it is read
+    /// as one walk reads it: the caller's where the asked value says enough to be told by itself, or the place sits
+    /// under its own name.
+    fn askable(&self, seen: &[Seen<'a>], loc: &Loc, moved: bool) -> Vec<(usize, &'a str, Vec<&'a str>)> {
         let first = &self.walks[seen[0].walk].asked;
         (0..first.len())
             .filter_map(|j| self.asked_at(seen, j).map(|(name, theirs)| (j, name, theirs)))
-            .filter(|(_, name, theirs)| match seen.len() {
-                1 => !bound_by_key(theirs[0]) || key_of(loc) == Some(*name),
-                _ => theirs.iter().any(|v| *v != theirs[0]),
+            .filter(|(_, name, theirs)| {
+                let differed = theirs.iter().any(|v| *v != theirs[0]);
+                match moved {
+                    true => differed,
+                    false => !differed && (!bound_by_key(theirs[0]) || key_of(loc) == Some(*name)),
+                }
             })
             .collect()
     }
@@ -298,35 +329,41 @@ impl<'a> Lab<'a> {
     }
 
     /// The value is what the page was asked, written some way.
-    fn callers(&self, seen: &[Seen<'a>], loc: &Loc) -> Vec<Expr> {
+    fn callers(&self, seen: &[Seen<'a>], loc: &Loc, moved: bool) -> Vec<Expr> {
         let mut out = Vec::new();
-        for (_, name, theirs) in self.askable(seen, loc) {
-            for how in HOWS {
-                let slot = Self::slot(name, theirs[0]);
-                out.push(if how == How::Plain { slot } else { Expr::Written { of: Box::new(slot), how } });
+        for (_, name, theirs) in self.askable(seen, loc, moved) {
+            for hows in writings() {
+                out.push(written_as(Self::slot(name, theirs[0]), &hows));
             }
         }
         out
     }
 
     /// The value holds what the page was asked inside a longer text that is otherwise the same on every sighting.
-    fn holding(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+    fn holding(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Option<Expr> {
         let mark = |m: usize| format!("\u{e000}{m}\u{e001}");
-        let mut asked: Vec<(&str, Vec<&str>)> = self.askable(seen, loc).into_iter().map(|(_, name, theirs)| (name, theirs)).collect();
+        // A word that moved with the walks is known by its moving. One every sighting was asked alike is known only
+        // by standing in the value, and is held to the bar the classifier holds a word inside a longer value to
+        // (`graph::held_in_text`): three characters, a letter among them, and no flag.
+        let says_enough = |v: &str| moved || (v.chars().count() >= 3 && v.chars().any(char::is_alphabetic) && !crate::slots::is_flag(v));
+        let mut asked: Vec<(&str, Vec<&str>)> = self.askable(seen, loc, moved).into_iter().map(|(_, name, theirs)| (name, theirs)).filter(|(_, theirs)| says_enough(theirs[0])).collect();
         // The longest first: a word inside another asked value is not struck out of it.
         asked.sort_by_key(|(_, theirs)| std::cmp::Reverse(theirs[0].chars().count()));
+        // A word asked alike on every sighting is looked for written one way only: with nothing moved to hold a
+        // reading to, a second writing is a second guess.
+        let forms: Vec<Vec<How>> = writings().into_iter().filter(|hows| moved || hows.len() <= 1).collect();
         let mut text = values[0].to_string();
-        let mut used: Vec<(&str, &[&str], How)> = Vec::new();
+        let mut used: Vec<(&str, &[&str], Vec<How>)> = Vec::new();
         for (name, theirs) in &asked {
-            for how in HOWS {
-                let form = how.write(theirs[0]);
+            for hows in &forms {
+                let form = written(theirs[0], hows);
                 if form.chars().count() < 2 {
                     continue;
                 }
                 let struck = route::expr::swapped(&text, &form, &mark(used.len()));
                 if struck != text {
                     text = struck;
-                    used.push((name, theirs, how));
+                    used.push((name, theirs, hows.clone()));
                 }
             }
         }
@@ -335,8 +372,8 @@ impl<'a> Lab<'a> {
         }
         for (k, value) in values.iter().enumerate().skip(1) {
             let mut theirs_text = value.to_string();
-            for (m, (_, theirs, how)) in used.iter().enumerate() {
-                theirs_text = route::expr::swapped(&theirs_text, &how.write(theirs[k]), &mark(m));
+            for (m, (_, theirs, hows)) in used.iter().enumerate() {
+                theirs_text = route::expr::swapped(&theirs_text, &written(theirs[k], hows), &mark(m));
             }
             if theirs_text != text {
                 return None;
@@ -349,9 +386,8 @@ impl<'a> Lab<'a> {
                 parts.push(Expr::text(&rest[..start]));
             }
             let end = start + rest[start..].find('\u{e001}')?;
-            let (name, theirs, how) = used.get(rest[start + '\u{e000}'.len_utf8()..end].parse::<usize>().ok()?)?;
-            let slot = Self::slot(name, theirs[0]);
-            parts.push(if *how == How::Plain { slot } else { Expr::Written { of: Box::new(slot), how: *how } });
+            let (name, theirs, hows) = used.get(rest[start + '\u{e000}'.len_utf8()..end].parse::<usize>().ok()?)?;
+            parts.push(written_as(Self::slot(name, theirs[0]), hows));
             rest = &rest[end + '\u{e001}'.len_utf8()..];
         }
         if !rest.is_empty() {
@@ -361,11 +397,11 @@ impl<'a> Lab<'a> {
     }
 
     /// The value is a text encoded again, and the text holds what the page was asked.
-    fn holding_inside(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+    fn holding_inside(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Option<Expr> {
         let (wrap, _) = Wrap::of(values[0])?;
         let texts: Vec<String> = values.iter().map(|v| Wrap::of(v).filter(|(w, _)| *w == wrap).map(|(_, text)| text)).collect::<Option<_>>()?;
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let inner = self.holding(seen, loc, &texts)?;
+        let inner = self.holding(seen, loc, &texts, moved)?;
         let how = match wrap {
             Wrap::Base64 => route::Wrap::Base64,
             Wrap::Base64NoPad => route::Wrap::Base64NoPad,
@@ -376,12 +412,12 @@ impl<'a> Lab<'a> {
     }
 
     /// The value is a piece of what the page was asked: the same piece on every sighting.
-    fn piece(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Vec<Expr> {
+    fn piece(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
         let len = values[0].chars().count();
         if len < 4 {
             return Vec::new();
         }
-        self.askable(seen, loc)
+        self.askable(seen, loc, moved)
             .into_iter()
             .filter_map(|(_, name, theirs)| {
                 let from = theirs[0].find(values[0]).filter(|_| theirs[0].matches(values[0]).count() == 1).map(|at| theirs[0][..at].chars().count())?;
@@ -473,26 +509,25 @@ impl<'a> Lab<'a> {
             };
             let kept = |candidates: Vec<Expr>| candidates.into_iter().find(|e| self.rebuilds(e, &seen, &values, &slot.loc));
             let same = values.iter().all(|v| *v == values[0]);
-            if same && seen.len() > 1 {
-                // The same on walks that differed: not what moved between them. Asked the same thing under its own
-                // name on every walk, it is still the caller's to set.
-                let own = self.walks[first.walk].asked.iter().find(|(name, v)| key_of(&slot.loc) == Some(name.as_str()) && v == values[0]);
-                if let Some((name, v)) = own {
-                    out.push(hole(Kind::Callers, vec![way(Self::slot(name, v))], None));
-                } else if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
+            // The caller's: what the page was asked, written some way, whole or inside a longer value, or a piece of
+            // it. A value that differs between the sightings may be made from an asked value that differed; one that
+            // is the same on all of them, from one they were all asked alike.
+            let of_the_caller = |moved: bool| {
+                kept(self.callers(&seen, &slot.loc, moved))
+                    .or_else(|| kept(self.holding(&seen, &slot.loc, &values, moved).into_iter().collect()))
+                    .or_else(|| kept(self.holding_inside(&seen, &slot.loc, &values, moved).into_iter().collect()))
+                    .or_else(|| kept(self.piece(&seen, &slot.loc, &values, moved)))
+            };
+            if let Some(expr) = of_the_caller(!same) {
+                out.push(hole(Kind::Callers, vec![way(expr)], None));
+            } else if same && seen.len() > 1 {
+                // The same on walks that differed, and nothing they were asked: not what moved between them.
+                if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
                     out.push(hole(Kind::Session, vec![way(cookie)], None));
                 } else {
                     let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1], &slot.loc)) };
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
                 }
-                continue;
-            }
-            if let Some(expr) = kept(self.callers(&seen, &slot.loc))
-                .or_else(|| kept(self.holding(&seen, &slot.loc, &values).into_iter().collect()))
-                .or_else(|| kept(self.holding_inside(&seen, &slot.loc, &values).into_iter().collect()))
-                .or_else(|| kept(self.piece(&seen, &slot.loc, &values)))
-            {
-                out.push(hole(Kind::Callers, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.of_the_session(&seen, &values)) {
                 out.push(hole(Kind::Session, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.read(&seen, &values).into_iter().collect()) {
@@ -508,7 +543,12 @@ impl<'a> Lab<'a> {
                 // An expression of standard operations over the request: rung 1 (`learn.rung`).
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
             } else {
-                out.push(hole(Kind::Open, Vec::new(), None));
+                // Nothing makes what every sighting sent. Where the first walk alone reads the place as the caller's,
+                // that reading is kept as its way: sent as walked, the place would send the first walk's word to
+                // every caller. It stays open, since the other walks do not bear the reading out.
+                let alone = &seen[..1];
+                let first_reading = self.callers(alone, &slot.loc, false).into_iter().chain(self.holding(alone, &slot.loc, &values[..1], false)).find(|e| self.rebuilds(e, alone, &values[..1], &slot.loc));
+                out.push(hole(Kind::Open, first_reading.into_iter().map(way).collect(), None));
             }
         }
         out
@@ -763,6 +803,81 @@ pub(crate) mod tests {
         // The page hashed a reading a millisecond off what its request sent: near is not the same digest.
         let off = walked("desk", "1794398401877", "1794398401878");
         assert!(!check(&first, &off, &candidate(":")));
+    }
+
+    /// Two walks of a page for the same word are two sightings in which what was asked did not move. A value equal
+    /// to it is the same on both, and that says nothing of whose it is: it is read as one walk reads it, the
+    /// caller's, under whatever key the call sends it and inside the longer value that holds it. A route learned
+    /// from such a pair must still take the word.
+    #[test]
+    fn a_value_both_walks_were_asked_alike_is_still_the_callers() {
+        let walked = |stamp: &str| {
+            trace(vec![call(
+                "GET",
+                &format!("https://help.example/api/search?query=domain&size=10&_={stamp}"),
+                &[("referer", "https://help.example/support/?s=domain"), ("x-lang", "en")],
+                None,
+                "{}",
+            )])
+        };
+        let (first, second) = (walked("1794398399120"), walked("1794398401877"));
+        let walks = [walk(&first, &[("s", "domain"), ("n", "1")]), walk(&second, &[("s", "domain"), ("n", "1")])];
+        let holes = Lab::new(&walks).holes(0);
+        let slot = || Expr::Slot { name: "s".into(), or: Some("domain".into()), optional: false };
+        let word = at(&holes, &query("query"));
+        assert_eq!((word.kind, the_way(word)), (Kind::Callers, &slot()), "the word, though the call sends it under another key than the page was asked it");
+        assert_eq!(word.axes, Axes::default(), "and it says nothing moved to show it");
+        assert_eq!(the_way(at(&holes, &Loc::Header("referer".into()))), &Expr::Join { parts: vec![Expr::text("https://help.example/support/?s="), slot()], with: String::new() });
+        // What was not asked stays the call's own text, and a value too short to tell is the caller's only under its own name.
+        assert_eq!(at(&holes, &query("size")).kind, Kind::Fixed);
+        assert_eq!(at(&holes, &Loc::Header("x-lang".into())).kind, Kind::Fixed);
+        assert_eq!(at(&holes, &query("_")).kind, Kind::Clock);
+    }
+
+    /// Where the word did move, a value the walks sent the same is not the word's, whatever else they were asked
+    /// alike: the two readings do not mix.
+    #[test]
+    fn a_word_that_moved_and_one_asked_alike_are_each_read_by_what_is_known_of_them() {
+        let walked = |word: &str| trace(vec![call("GET", &format!("https://help.example/api/search?query={word}&locale=en-GB&echo=lamp"), &[], None, "{}")]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("s", "lamp"), ("lang", "en-GB")]), walk(&second, &[("s", "desk"), ("lang", "en-GB")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(the_way(at(&holes, &query("query"))), &Expr::Slot { name: "s".into(), or: Some("lamp".into()), optional: false });
+        assert_eq!(the_way(at(&holes, &query("locale"))), &Expr::Slot { name: "lang".into(), or: Some("en-GB".into()), optional: false }, "asked alike on both walks: the caller's, as one walk reads it");
+        assert_eq!(at(&holes, &query("echo")).kind, Kind::Fixed, "the first walk's word, sent the same on a walk for another: not the word");
+    }
+
+    /// A page may read a word off its own address as the address writes it (a plus for a space) and encode that
+    /// again before it sends it. One word shows nothing of this; two words do. The word is found written twice
+    /// over, as the page writes it, and not left as a value nothing explains.
+    #[test]
+    fn a_word_the_page_writes_twice_over_is_found_as_the_page_writes_it() {
+        let walked = |sent: &str| trace(vec![call("GET", &format!("https://help.example/api/search?query={sent}&size=10"), &[], None, "{}")]);
+        // The call's `query` is the text `domain%2Bconnect`: the address's own `domain+connect`, percent-encoded.
+        let (first, second) = (walked("domain"), walked("domain%252Bconnect"));
+        let walks = [walk(&first, &[("s", "domain")]), walk(&second, &[("s", "domain connect")])];
+        let holes = Lab::new(&walks).holes(0);
+        let word = at(&holes, &query("query"));
+        assert_eq!(word.sent, [Some("domain".to_string()), Some("domain%2Bconnect".to_string())]);
+        let slot = Expr::Slot { name: "s".into(), or: Some("domain".into()), optional: false };
+        let twice = Expr::Written { of: Box::new(Expr::Written { of: Box::new(slot), how: How::Plus }), how: How::Percent };
+        assert_eq!((word.kind, the_way(word)), (Kind::Callers, &twice));
+    }
+
+    /// Where no expression makes what every walk sent in a place the first walk reads as the caller's, the place
+    /// is open, and it still takes the caller's word as the first walk read it. Sent as walked it would send one
+    /// walk's word to every caller, and a route that takes no word answers no one.
+    #[test]
+    fn an_open_place_one_walk_reads_as_the_callers_still_takes_the_callers_word() {
+        let walked = |sent: &str| trace(vec![call("GET", &format!("https://help.example/api/search?query={sent}&id=7f3a9c21e5b84d06"), &[], None, "{}")]);
+        let (first, second) = (walked("lamp"), walked("x9-k2-q7"));
+        let walks = [walk(&first, &[("s", "lamp")]), walk(&second, &[("s", "sofa")])];
+        let holes = Lab::new(&walks).holes(0);
+        let word = at(&holes, &query("query"));
+        assert_eq!((word.kind, the_way(word)), (Kind::Open, &Expr::Slot { name: "s".into(), or: Some("lamp".into()), optional: false }));
+        let body = crate::lab::compile::step(&Lab::new(&walks), 0).unwrap();
+        let place = body.holes.iter().find(|h| h.at == route::Place::Query("query".into())).unwrap();
+        assert!(place.open && place.ways[0].expr.slots() == ["s"], "the step's hole is open and still asks the caller: {place:?}");
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.

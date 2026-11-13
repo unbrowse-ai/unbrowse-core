@@ -16,11 +16,13 @@ use crate::lab::synth::{Hole, Kind, Lab};
 use crate::slots::{body_kind, BodyKind, Loc};
 use crate::trace::Exchange;
 
-/// What a hole sends when the walks found no way to make it: what the first walk sent, marked open.
+/// What a hole sends when the walks found no way to make it: what the first walk sent, marked open. An open hole
+/// that kept the first walk's own reading sends that, and is open still.
 fn ways_of(hole: &Hole) -> (Vec<Way>, bool) {
+    let open = hole.kind == Kind::Open;
     match (&hole.ways[..], hole.sent.first().and_then(|v| v.as_deref())) {
         ([], Some(walked)) => (vec![Way { rung: 0, expr: Expr::text(walked) }], true),
-        (ways, _) => (ways.to_vec(), false),
+        (ways, _) => (ways.to_vec(), open),
     }
 }
 
@@ -217,22 +219,38 @@ pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
 }
 
 /// The graph the node's caller runs for the call a learn has chosen (the last call of `first` that `is_target`
-/// says is it), learned by example from the two walks of its page the node has in hand, as `graph::build` is given
-/// them: `first` asked what its inputs say (never a secret), `second` another walk of the page, asked what its own
-/// address asks under those names (`sighting::asked_again`, against `page`, the address `first` walked). Each walk's
-/// door is set aside as `build` sets it aside, so no step is a door's. The call is the node's choice, not the lab's
-/// pick; the route is that call and the steps its reads need (`route`), said as a graph (`body::to_graph`).
+/// says is it), learned by example from every walk of its page the node has in hand: `first`, asked what its inputs
+/// say (never a secret), and each of `others`, another walk of the page, asked what its own address asks under those
+/// names (`sighting::asked_again`, against `page`, the address `first` walked). Each walk's door is set aside as
+/// `build` sets it aside, so no step is a door's. The call is the node's choice, not the lab's pick; the route is
+/// that call and the steps its reads need (`route`), said as a graph (`body::to_graph`).
+///
+/// Every walk in hand is a sighting, and not only the newest: a walk for the same word says what does not move
+/// with the time, and one for another word says what moves with the word, and a learn that has both should not
+/// read as if it had one.
 ///
 /// What a body does not keep and a graph's step holds is read off the walk as `build` reads it: whether the call's
 /// answer set a cookie. Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
-pub fn graph_by_example(first: &Trace, page: &str, second: &Trace, is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
-    let (first, second) = (crate::graph::without_its_door(first, &is_target), crate::graph::without_its_door(second, &is_target));
+pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
+    let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
-    let other = second.exchanges.iter().find(|e| e.is_main_document()).map(|e| e.url.clone()).ok_or("the second walk has no page of its own")?;
     let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
-    let again = crate::lab::sighting::asked_again(&walked, &asked, &other);
-    let walks = [Walk { trace: &first, asked, session: 1 }, Walk { trace: &second, asked: again, session: 1 }];
+    // A walk with no page of its own was asked nothing that can be read, and is no sighting.
+    let again: Vec<(Trace, Vec<(String, String)>)> = others
+        .iter()
+        .map(|other| crate::graph::without_its_door(other, &is_target))
+        .filter_map(|other| {
+            let page = other.exchanges.iter().find(|e| e.is_main_document())?.url.clone();
+            let asked = crate::lab::sighting::asked_again(&walked, &asked, &page);
+            Some((other, asked))
+        })
+        .collect();
+    if again.is_empty() {
+        return Err("no other walk of the page has a page of its own".into());
+    }
+    let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
+    walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
     let body = route(&Lab::new(&walks), at, &site).ok_or("the lab wrote no step for the call")?;
     let mut graph = crate::body::to_graph(&body).map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))?;
