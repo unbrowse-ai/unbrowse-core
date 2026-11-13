@@ -1281,6 +1281,13 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         out["route"] = route_json(&route);
+        // A call an agent picked is held to the site as one the node picked is, behind the reply: its ties laid
+        // out for a proposer, and a call that does not hear its caller tried as the page's own (`learn::links`).
+        if !cfg!(test) {
+            let (n, walk, id, url, goal) = (node.clone(), view.walk.clone(), route.id.clone(), url.clone(), if goal.trim().is_empty() { route.what.clone() } else { goal.clone() });
+            learn::verification_begins(&url);
+            std::thread::spawn(move || learn::hold_picked(&n.walks, &walk, &id, &url, &goal));
+        }
     }
     Ok(out)
 }
