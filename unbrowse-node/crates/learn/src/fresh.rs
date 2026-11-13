@@ -33,8 +33,19 @@ const DAY_SECS: i64 = 86_400;
 /// the file is picked, and the server's clock and the page's may differ by a little.
 const MADE_WITHIN_SECS: i64 = 120;
 
+#[cfg(test)]
+thread_local! {
+    /// The time a test holds this thread's clock at, where it holds it: two calls a test holds to each other read the
+    /// same clock, as one call's makers do.
+    pub(crate) static HELD: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Milliseconds since the epoch, now.
 pub fn now_millis() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = HELD.with(|held| held.get()) {
+        return now;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 

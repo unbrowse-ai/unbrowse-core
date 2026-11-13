@@ -76,6 +76,11 @@ pub struct Step {
     /// only asks, and one that nothing after it reads need not be sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_load: bool,
+    /// The step's answer set a cookie when it was learned: the site's session bookkeeping, or its state kept in a
+    /// cookie. What the node's caller reads of a step beside its address: a call the page sent as it loaded that set
+    /// one may still change what the site holds, and a step that sets one is asked live, not read from a page kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sets_cookie: bool,
     /// Seconds the step's reply stays good for the same values (`learn.lifetime`). None: asked on every call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u64>,

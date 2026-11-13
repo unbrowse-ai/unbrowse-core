@@ -54,10 +54,10 @@ fn own_texts(hole: &route::Hole) -> Vec<&str> {
 }
 
 /// Whether the step may change what the site holds, asked of the one rule the ledger has ([`ledger::Call::writes`]):
-/// the step as written, what its walk's call answered, and the route's own text in its body and address. Whether the
-/// page sent the call by itself as it loaded is not read from a walk here, so the rule's exception for such a call is
-/// never taken: a POST is a read only where its address or its own text says it asks.
-pub fn writes(step: &route::Step, e: &Exchange) -> bool {
+/// the step as written (with what its walk's call answered: whether it set a cookie), and the route's own text in its
+/// body and address. Whether the page sent the call by itself as it loaded is not read from a walk here, so the rule's
+/// exception for such a call is never taken: a POST is a read only where its address or its own text says it asks.
+pub fn writes(step: &route::Step) -> bool {
     use std::borrow::Cow;
     let mut body: Vec<(Loc, Cow<'_, str>)> = Vec::new();
     match &step.body {
@@ -86,7 +86,7 @@ pub fn writes(step: &route::Step, e: &Exchange) -> bool {
             _ => {}
         }
     }
-    ledger::Call { method: &step.method, address: &step.url, status: step.expect, foreign: false, on_load: false, sets_cookie: !e.set_cookies().is_empty(), body, query }.writes()
+    ledger::Call { method: &step.method, address: &step.url, status: step.expect, foreign: false, on_load: step.on_load, sets_cookie: step.sets_cookie, body, query }.writes()
 }
 
 /// The call the first walk made at `at`, as a step: each place the walks say is made for the call is a hole with
@@ -157,11 +157,12 @@ pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
         writes: true,
         // Whether the page sent it by itself as it loaded is not read from a walk here yet.
         on_load: false,
+        sets_cookie: !e.set_cookies().is_empty(),
         lifetime: None,
         // The shape of its reply, as a graph's step keeps it (`graph::build`): one reader for both.
         shape: crate::graph::answer_shape(e, &inputs_of(&lab.walks[0])),
     };
-    step.writes = writes(&step, e);
+    step.writes = writes(&step);
     Some(step)
 }
 
@@ -231,8 +232,7 @@ pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
 /// with the time, and one for another word says what moves with the word, and a learn that has both should not
 /// read as if it had one.
 ///
-/// What a body does not keep and a graph's step holds is read off the walk as `build` reads it: whether the call's
-/// answer set a cookie. Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
+/// Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
 pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
@@ -255,11 +255,7 @@ pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target:
     walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
     let body = route(&Lab::new(&walks), at, &site).ok_or("the lab wrote no step for the call")?;
-    let mut graph = crate::body::to_graph(&body).map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))?;
-    for step in &mut graph.steps {
-        step.sets_cookie = first.exchanges.get(step.exchange).is_some_and(|e| !e.set_cookies().is_empty());
-    }
-    Ok(graph)
+    crate::body::to_graph(&body).map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))
 }
 
 /// A graph's size, as a person reads it beside another's: its steps, and the inputs it asks a caller for.

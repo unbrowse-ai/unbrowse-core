@@ -581,6 +581,50 @@ pub fn replay_ledgered_by(
     ledger: &mut crate::ledger::Ledger,
     fill_body: bool,
 ) -> Result<HttpReplay, ReplayError> {
+    run(graph, inputs, fetch, ledger, Requests::Graph { fill_body })
+}
+
+/// Runs a body step by step over `fetch`, as [`replay`] runs a graph: each step's request is the one the body's own
+/// step builds (`route::start`, then `finish`), and everything else the call does (what is skipped, carried, judged,
+/// counted as sent) is read off the body's [`skeleton`](crate::body::skeleton). A body a graph cannot say runs all the
+/// same. A step's rung is the one its request was built at (`Built::rung`).
+pub fn replay_body(body: &unbrowse_route::Route, inputs: &HashMap<String, String>, fetch: &mut impl Fetch) -> Result<HttpReplay, ReplayError> {
+    let skeleton = crate::body::skeleton(body);
+    let mut ledger = crate::ledger::Ledger::of(&skeleton);
+    replay_body_ledgered(body, &skeleton, inputs, fetch, &mut ledger)
+}
+
+/// [`replay_body`], with the caller holding the ledger, made from the body's `skeleton` (`Ledger::of`): a run that
+/// fails leaves it filled, as [`replay_ledgered`] does.
+pub fn replay_body_ledgered(
+    body: &unbrowse_route::Route,
+    skeleton: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    ledger: &mut crate::ledger::Ledger,
+) -> Result<HttpReplay, ReplayError> {
+    run(skeleton, inputs, fetch, ledger, Requests::Body(body))
+}
+
+/// Where the one replay loop takes each step's request from.
+#[derive(Clone, Copy)]
+enum Requests<'a> {
+    /// The graph's own builders, or with `fill_body` the body its step says (`body::filled`), the other beside it
+    /// where a replay is held to the filler.
+    Graph { fill_body: bool },
+    /// A body's own steps, in the graph's order, through the filler. The graph is the body's skeleton, which says
+    /// nothing of what a step sends, so nothing is built beside it.
+    Body(&'a unbrowse_route::Route),
+}
+
+/// The one replay loop, with each step's request built as `requests` says and everything else read off `graph`.
+fn run(
+    graph: &Graph,
+    inputs: &HashMap<String, String>,
+    fetch: &mut impl Fetch,
+    ledger: &mut crate::ledger::Ledger,
+    requests: Requests<'_>,
+) -> Result<HttpReplay, ReplayError> {
     let mut responses: HashMap<usize, Exchange> = HashMap::new();
     let mut steps = Vec::new();
     let mut rungs = Vec::new();
@@ -620,32 +664,43 @@ pub fn replay_ledgered_by(
         // The step's clock and chance, read once: whichever builder sends, and the one beside it, draw the same.
         let reading = crate::body::Reading::take();
         let uploads = matches!(step.body, Some(Body::Upload { .. }));
-        let filler_sends = fill_body && !uploads;
-        let fields = (!filler_sends || crate::body::shadowing()).then(|| by_fields(graph, n, step, inputs, &*fetch, &responses, &fresh, bridged, reading));
-        let filled = (filler_sends || crate::body::shadowing()).then(|| crate::body::filled(graph, step, inputs, &*fetch, &responses, &fresh, reading));
-        if let (Some(fields), Some(filled)) = (&fields, &filled) {
-            let fields = match fields {
-                Ok(Made::Sent(req, rung)) => Ok((req, *rung)),
-                Ok(Made::Upload(req)) => Ok((req, Rung::Walk)),
-                Err((refusal, _)) => Err(refusal),
-            };
-            crate::body::held_alike(step, filled, fields);
-        }
-        let made = match (filler_sends, fields, filled) {
-            (true, _, Some(filled)) => {
-                if !crate::body::shadowing() {
-                    said_by_name(n, step);
+        // The filler's request, as replay sends it: around a file's bytes for an upload, which the upload sends.
+        let sent = |filled: Result<unbrowse_route::Built, (unbrowse_route::Stuck, Option<unbrowse_route::Built>)>| match filled {
+            Ok(built) => {
+                let rung = crate::body::rung_of(&built);
+                let req = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(String::into_bytes) };
+                Ok(if uploads { Made::Upload(req) } else { Made::Sent(req, rung) })
+            }
+            Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
+        };
+        let made = match requests {
+            Requests::Body(body) => {
+                said_by_name(n, step);
+                sent(crate::body::filled_from(&body.steps[n - 1], graph, inputs, &*fetch, &responses, &fresh, reading))
+            }
+            Requests::Graph { fill_body } => {
+                let filler_sends = fill_body && !uploads;
+                let fields = (!filler_sends || crate::body::shadowing()).then(|| by_fields(graph, n, step, inputs, &*fetch, &responses, &fresh, bridged, reading));
+                let filled = (filler_sends || crate::body::shadowing()).then(|| crate::body::filled(graph, step, inputs, &*fetch, &responses, &fresh, reading));
+                if let (Some(fields), Some(filled)) = (&fields, &filled) {
+                    let fields = match fields {
+                        Ok(Made::Sent(req, rung)) => Ok((req, *rung)),
+                        Ok(Made::Upload(req)) => Ok((req, Rung::Walk)),
+                        Err((refusal, _)) => Err(refusal),
+                    };
+                    crate::body::held_alike(step, filled, fields);
                 }
-                match filled {
-                    Ok(built) => {
-                        let rung = crate::body::rung_of(&built);
-                        Ok(Made::Sent(Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(String::into_bytes) }, rung))
+                match (filler_sends, fields, filled) {
+                    (true, _, Some(filled)) => {
+                        if !crate::body::shadowing() {
+                            said_by_name(n, step);
+                        }
+                        sent(filled)
                     }
-                    Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
+                    (_, Some(fields), _) => fields,
+                    _ => unreachable!("one builder always builds what is sent"),
                 }
             }
-            (_, Some(fields), _) => fields,
-            _ => unreachable!("one builder always builds what is sent"),
         };
         let (mut req, mut rung) = match made {
             Ok(Made::Sent(req, rung)) => (req, rung),
