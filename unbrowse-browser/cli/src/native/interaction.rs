@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{
-    parse_ref, resolve_element_center, resolve_element_object_id, session_viewport_offset, RefMap,
+    active_frame, frame_owner_in, parse_ref, resolve_element_center, resolve_element_object_id, session_viewport_offset,
+    RefMap,
 };
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -141,7 +142,7 @@ pub async fn fill(
     iframe_sessions: &HashMap<String, String>,
     on_site: Option<&str>,
     kind: Option<SecretField>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let (object_id, effective_session_id) = resolve_element_object_id(
         client,
         session_id,
@@ -152,22 +153,45 @@ pub async fn fill(
     .await?;
 
     if let Some(site) = on_site {
-        let frame_id = parse_ref(selector_or_ref).and_then(|r| ref_map.get(&r)).and_then(|e| e.frame_id.clone());
+        // The frame the field was found in: a ref's own, else the frame `frame <sel>` selected for a selector.
+        let frame_id = match parse_ref(selector_or_ref) {
+            Some(r) => ref_map.get(&r).and_then(|e| e.frame_id.clone()),
+            None => active_frame(),
+        };
         let facts = element_facts(client, &effective_session_id, &object_id, frame_id.as_deref())
             .await
             .unwrap_or_default();
         let origin = facts.origin.as_str();
+        // A card's field may sit in a frame of another site's that the checkout page put there itself: a payment
+        // provider's hosted field. The owner pays on the page they approved; the value goes only into that frame.
+        let mut hosted_by = None;
         if !origin_on_site(origin, site) {
-            return Err(format!(
-                "the field is in a document from {origin}, not on {site}: nothing was filled"
-            ));
+            let embedder = match (kind, frame_id.as_deref()) {
+                (Some(SecretField::Card), Some(frame)) => {
+                    frame_owner_in(client, session_id, &effective_session_id, frame, iframe_sessions).await.ok()
+                }
+                _ => None,
+            };
+            let embedder_origin = match &embedder {
+                Some((owner_session, owner_object)) => {
+                    element_facts(client, owner_session, owner_object, None).await.map(|f| f.origin).unwrap_or_default()
+                }
+                None => String::new(),
+            };
+            if let Err(why) = hosted_card_field(kind, &facts, &embedder_origin, site) {
+                return Err(format!(
+                    "the field is in a document from {origin}, not on {site}{why}: nothing was filled"
+                ));
+            }
+            hosted_by = Some(origin.to_string());
         }
         if let Some(kind) = kind {
             if let Err(why) = kind.takes(&facts) {
                 return Err(format!("{why}: nothing was filled"));
             }
         }
-        return write_into_element(client, &effective_session_id, &object_id, value).await;
+        write_into_element(client, &effective_session_id, &object_id, value).await?;
+        return Ok(hosted_by);
     }
 
     // Focus the element
@@ -191,7 +215,7 @@ pub async fn fill(
     clear_by_keys(client, session_id, &effective_session_id, &object_id).await?;
     type_text_into_active_context(client, session_id, value, None).await?;
 
-    Ok(())
+    Ok(None)
 }
 
 /// Writes `value` into the element `object_id` names, through its own value setter, then tells the page with the
@@ -1513,7 +1537,7 @@ async fn element_facts(client: &CdpClient, session: &str, object_id: &str, frame
             "Runtime.callFunctionOn",
             Some(json!({
                 "objectId": isolated,
-                "functionDeclaration": "function() { return { origin: this.ownerDocument.defaultView.origin, tag: (this.localName || '').toLowerCase(), type: String(this.type || '').toLowerCase(), autocomplete: String(this.getAttribute('autocomplete') || '').toLowerCase(), editable: !!this.isContentEditable, max_length: typeof this.maxLength === 'number' ? this.maxLength : -1 }; }",
+                "functionDeclaration": "function() { return { origin: this.ownerDocument.defaultView.origin, tag: (this.localName || '').toLowerCase(), type: String(this.type || '').toLowerCase(), autocomplete: String(this.getAttribute('autocomplete') || '').toLowerCase(), editable: !!this.isContentEditable, max_length: typeof this.maxLength === 'number' ? this.maxLength : -1, secure: !!this.ownerDocument.defaultView.isSecureContext }; }",
                 "returnByValue": true,
             })),
             Some(session),
@@ -1531,11 +1555,13 @@ async fn element_facts(client: &CdpClient, session: &str, object_id: &str, frame
         autocomplete: text("autocomplete"),
         editable: v["editable"].as_bool().unwrap_or(true),
         max_length: v["max_length"].as_i64().unwrap_or(-1),
+        secure: v["secure"].as_bool().unwrap_or(false),
     })
 }
 
 /// What a field is, read in the isolated world beside its origin: its element, its `type`, its `autocomplete`
-/// tokens, whether it is free-form editable content, and its `maxLength` (-1 for none).
+/// tokens, whether it is free-form editable content, its `maxLength` (-1 for none), and whether its document is a
+/// secure context (served over https, or from this machine, and so are all the frames around it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FieldFacts {
     pub origin: String,
@@ -1544,6 +1570,36 @@ pub struct FieldFacts {
     pub autocomplete: String,
     pub editable: bool,
     pub max_length: i64,
+    pub secure: bool,
+}
+
+/// Whether a card's value may go into a field whose document is on another site than the checkout's (`site`): a
+/// payment provider's hosted field, which a checkout page holds in a frame of the provider's. It may when all of
+/// these hold, read from the field and the frame themselves, never from what the page says of them:
+///
+/// - the value is a card's (a login or a code never leaves its own site's documents);
+/// - the element holding the field's frame sits in a document on the checkout's site, so the checkout page put the
+///   frame there itself (`embedder_origin`; a frame inside another site's frame, an ad's, gets nothing);
+/// - the field is marked for a card (an `autocomplete` token `cc-…`): in another site's frame a short box is not
+///   enough to say it is one;
+/// - its document is a secure context, so what it is can't be swapped on the way.
+///
+/// Err says, after a comma, why this field is not such a field; nothing for a value that is not a card's.
+pub fn hosted_card_field(kind: Option<SecretField>, field: &FieldFacts, embedder_origin: &str, site: &str) -> Result<(), String> {
+    if kind != Some(SecretField::Card) {
+        return Err(String::new());
+    }
+    if !origin_on_site(embedder_origin, site) {
+        let by = if embedder_origin.is_empty() { "a document the node couldn't read" } else { embedder_origin };
+        return Err(format!(", and its frame was put there by {by}, not by the checkout page"));
+    }
+    if !field.autocomplete.split_whitespace().any(|t| t.starts_with("cc-")) {
+        return Err(", and in another site's frame a card goes only into a field marked for a card (autocomplete cc-…)".into());
+    }
+    if !field.secure {
+        return Err(", and its frame didn't come over https".into());
+    }
+    Ok(())
 }
 
 /// The kind of secret a site-bound fill carries, which decides the fields it may go into. A secret goes only into a
@@ -1628,10 +1684,10 @@ pub fn origin_on_site(origin: &str, site: &str) -> bool {
 
 #[cfg(test)]
 mod origin_tests {
-    use super::{origin_on_site, FieldFacts, SecretField};
+    use super::{hosted_card_field, origin_on_site, FieldFacts, SecretField};
 
     fn field(tag: &str, kind: &str, autocomplete: &str, editable: bool, max_length: i64) -> FieldFacts {
-        FieldFacts { origin: "https://github.com".into(), tag: tag.into(), kind: kind.into(), autocomplete: autocomplete.into(), editable, max_length }
+        FieldFacts { origin: "https://github.com".into(), tag: tag.into(), kind: kind.into(), autocomplete: autocomplete.into(), editable, max_length, secure: true }
     }
 
     /// A vault password goes only into a password field: a comment box, a search input or editable content on the
@@ -1680,6 +1736,31 @@ mod origin_tests {
             assert!(SecretField::Card.takes(&field("input", kind, autocomplete, false, max)).is_ok(), "{kind} {autocomplete:?} {max}: a card's field");
         }
         assert!(SecretField::Card.takes(&field("input", "search", "cc-number", false, 19)).is_err());
+    }
+
+    /// UNB-119. A card goes into another site's frame only as a hosted field: the checkout page holds the frame, the
+    /// field is marked for a card, and the frame came over https. A login or a code never does; nor does a frame
+    /// another site's frame holds (an ad's), an unmarked box, or a frame served in the clear.
+    #[test]
+    fn a_card_goes_into_another_sites_frame_only_as_a_hosted_field() {
+        let hosted = FieldFacts { origin: "https://js.pay.example".into(), ..field("input", "text", "cc-number", false, -1) };
+        let card = Some(SecretField::Card);
+        assert!(hosted_card_field(card, &hosted, "https://shop.example", "shop.example").is_ok());
+        assert!(hosted_card_field(card, &hosted, "https://checkout.shop.example", "shop.example").is_ok(), "a page under the site");
+        for (what, kind, facts, embedder) in [
+            ("a login", Some(SecretField::Password), hosted.clone(), "https://shop.example"),
+            ("a code", Some(SecretField::Code), hosted.clone(), "https://shop.example"),
+            ("no kind", None, hosted.clone(), "https://shop.example"),
+            ("held by another site's frame", card, hosted.clone(), "https://ads.example"),
+            ("held by nothing the node read", card, hosted.clone(), ""),
+            ("an unmarked box", card, FieldFacts { autocomplete: String::new(), max_length: 19, ..hosted.clone() }, "https://shop.example"),
+            ("a frame in the clear", card, FieldFacts { secure: false, ..hosted.clone() }, "https://shop.example"),
+        ] {
+            assert!(hosted_card_field(kind, &facts, embedder, "shop.example").is_err(), "{what}");
+        }
+        let why = hosted_card_field(card, &hosted, "https://ads.example", "shop.example").unwrap_err();
+        assert!(why.contains("https://ads.example"), "{why}");
+        assert_eq!(hosted_card_field(None, &hosted, "", "shop.example").unwrap_err(), "", "a login's refusal says nothing more");
     }
 
     #[test]
