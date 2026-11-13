@@ -330,7 +330,15 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
     let answer = match answer {
-        Ok(v) if !route.fields.is_empty() && unbrowse_learn::fields::frame_without_records(&v, &route.fields) => {
+        // Held against the answer as its fields were chosen from it: with the markup it carries read, since a
+        // route's fields may be that markup's links.
+        Ok(v) if !route.fields.is_empty() && {
+            let read = match url::Url::parse(&route.root) {
+                Ok(base) => unbrowse_learn::fields::with_markup_read(v.clone(), &base),
+                Err(_) => v.clone(),
+            };
+            unbrowse_learn::fields::frame_without_records(&read, &route.fields)
+        } => {
             let told = "the site answered with the frame of its answer and none of the records this route returns: its list is not there at all".to_string();
             Err((told.clone(), told))
         }
