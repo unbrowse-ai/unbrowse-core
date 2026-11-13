@@ -379,7 +379,11 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
         !s.held.is_empty()
             || s.fields.iter().any(|f| matches!(&f.class, unbrowse_learn::graph::Class::Input { .. } | unbrowse_learn::graph::Class::File { .. }))
     });
-    if ok && page && !sends && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
+    // A page read whole is held to it even where the route sends the value: a page for a search says the search
+    // somewhere, in its title, its heading or its results, and one that says no word of it is another page the site
+    // put in the way (a country to choose, a notice), read back as if it were the results.
+    let a_page_read = data.get("text").is_some() && data.get("title").is_some();
+    if ok && page && (!sends || a_page_read) && !learn::wants_one(ask.goal) && says_none_asked(data, ask.given, ask.url, &route.path) {
         return Some(json!("its answer never says a word of what this page asks for"));
     }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
@@ -846,7 +850,13 @@ pub(super) fn says_none_asked(data: &Value, given: &HashMap<String, String>, url
     let wholes: Vec<String> = given.values().cloned().chain(page_values(url)).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).collect();
     let mut said = Vec::new();
     strings(data, false, &mut said);
-    !said.into_iter().map(|(s, counted)| (s.trim().to_lowercase(), counted)).filter(|(s, counted)| *counted || !wholes.contains(s) || records_saying(data, s) >= 3).any(|(s, _)| {
+    // Nor is the page's own address, as its links back to itself carry it (`…?st=headphones#top`): that is where the
+    // ask was put, not something the page said of it.
+    let asked_at = url::Url::parse(url).ok();
+    let own_address = |s: &str| {
+        s.starts_with("http") && url::Url::parse(s).ok().zip(asked_at.as_ref()).is_some_and(|(link, page)| link.host_str() == page.host_str() && link.path().eq_ignore_ascii_case(page.path()))
+    };
+    !said.into_iter().map(|(s, counted)| (s.trim().to_lowercase(), counted)).filter(|(s, _)| !own_address(s)).filter(|(s, counted)| *counted || !wholes.contains(s) || records_saying(data, s) >= 3).any(|(s, _)| {
         let tokens: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).collect();
         words.iter().any(|ws| 2 * ws.iter().filter(|w| tokens.iter().any(|t| t.starts_with(w.as_str()))).count() > ws.len())
     })
