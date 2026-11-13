@@ -392,7 +392,7 @@ impl Page for CdpPage {
         // generic words the test bank labels a challenge by, never a vendor's name; the agent's look settles it.
         let lower = text.to_lowercase();
         let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        let cue = says(&["captcha", "验证码", "verify you are human", "verify you're a human", "verify you’re a human", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check"]);
+        let cue = says(&["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check"]);
         // The site's own word that the check was passed, on the page itself: a code challenge whose page stays put.
         let passed = says(&["验证成功", "verification successful", "captcha is passed", "challenge success"]);
         let asks = !answered && !passed && (at.as_ref().is_some_and(|at| page_act::asks_a_person(&html, at)) || cue);

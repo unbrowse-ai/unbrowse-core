@@ -1459,6 +1459,9 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
                 (Loc::Path(n), Class::Input { name, secret: false, default: Some(word), .. }) => Some((*n, name.clone(), word.clone())),
                 _ => None,
             }) else {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [route] two words: no piece of the address is the caller's: {:?}", target.fields.iter().filter(|f| matches!(f.loc, Loc::Path(_))).map(|f| serde_json::to_string(&f.class).unwrap_or_default().chars().take(60).collect::<String>()).collect::<Vec<_>>());
+                }
                 return route;
             };
             let Some(f) = target.fields.iter_mut().find(|f| f.loc == Loc::Path(n)) else { return route };
@@ -1494,6 +1497,9 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
         if found.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&found, &nothing) && best.is_none_or(|(most, _)| own > most) {
             best = Some((own, written));
         }
+    }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() && best.is_none() {
+        eprintln!("   [route] two words: the site answered no writing of a made-up pair; its page is {} bytes, {} links under the piece's address", walked.len(), route.graph.steps[step].url.find("{path[").map_or(0, |hole| walked.matches(route.graph.steps[step].url[..hole].rsplit_once("://").map_or("", |(_, a)| a.find('/').map_or("", |p| &a[p..]))).count()));
     }
     match best.filter(|(_, w)| *w != was) {
         Some((_, written)) => {
@@ -1785,6 +1791,21 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
         // Sent by the page as it loaded, answering with data of the server's own: every visit sends it again.
         // So do the calls before it in the chain: the page sent them too, with nothing done on it.
         step.on_load = on_load && (200..300).contains(&target.status) && target.response_body.as_deref().is_some_and(|b| !b.trim().is_empty()) && !target.echoes_its_request();
+    }
+    // A cookie that came back on one sighting of a call and not on another was not the call's doing: the site's edge
+    // hands one out on whichever answer it likes. Only a call that sets one every time it is made establishes
+    // something by being made.
+    if let Some(step) = graph.steps.last_mut().filter(|s| s.sets_cookie) {
+        let again = trace.exchanges.iter().filter(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
+        // Nor is one on the answer to a call that asked: it sends what the caller asked for, and its answer lists
+        // records that say it back. A search answers a question, whatever its edge sets beside the answer.
+        let asked: Vec<&str> = trace.inputs.iter().filter(|i| !i.secret && i.value.chars().count() >= 3).map(|i| i.value.as_str()).collect();
+        let sends = |v: &str| unbrowse_learn::trace::carries_whole(target.url.as_str(), v) || target.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_whole(b, v));
+        let says_back = |v: &str| target.own_json().is_some_and(|json| longest_list(&json) >= 2 && said_lines(&json, &[]).iter().filter(|line| line.contains(&v.to_lowercase())).count() >= 2);
+        let asks = on_load && asked.iter().any(|v| sends(v) && says_back(v));
+        if asks || (again.clone().count() >= 2 && again.clone().any(|e| e.set_cookies().is_empty())) {
+            step.sets_cookie = false;
+        }
     }
     if on_load {
         let before = graph.steps.len().saturating_sub(1);
@@ -3667,10 +3688,11 @@ fn plain_data(json: Option<&serde_json::Value>, text: bool, body: &str) -> bool 
     }
 }
 
-/// What a walk's own site answered with, as text: where the page's links are read from.
+/// What a walk's own site answered with, and the scripts its page ran wherever they are served from, as text: where
+/// the addresses the page links to, and the ones its own code writes, are read from.
 fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
     walks.0.locked().get(walk).map(|w| {
-        w.trace.exchanges.iter().filter(|e| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))).filter_map(|e| e.response_body.as_deref()).filter(|b| b.len() < 2_000_000).collect::<Vec<_>>().join("\n")
+        w.trace.exchanges.iter().filter(|e| e.resource_type.as_deref() == Some("Script") || e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))).filter_map(|e| e.response_body.as_deref()).filter(|b| b.len() < 2_000_000).collect::<Vec<_>>().join("\n")
     }).unwrap_or_default()
 }
 
@@ -4323,7 +4345,11 @@ fn learn_with(site: &str, browsing: &str, until: Option<f64>, who: &str, eye: Si
     });
     eprintln!("   [learn] {site} until={until:?}: {}", match &outcome { Ok(Outcome::Route { by, .. }) => format!("route by {by}"), Ok(Outcome::Unsent(w)) => format!("unsent: {w}"), Ok(Outcome::Nothing(w)) => format!("nothing: {w}"), Err(e) => format!("err: {e}") });
     let learned = match outcome {
-        Ok(Outcome::Route { route, .. }) if goal.as_deref().is_some_and(unbrowse_learn::goal::opens_with_a_read) && route.write => None,
+        Ok(Outcome::Route { route, .. }) if goal.as_deref().is_some_and(unbrowse_learn::goal::opens_with_a_read) && route.write => {
+            let last = route.graph.steps.last();
+            eprintln!("   [learn] {site}: the call found ({} {}{}) may change something and the goal only reads, so it is not kept (sent on load: {}, sets a cookie: {})", route.method, route.site, route.path.chars().take(60).collect::<String>(), last.is_some_and(|s| s.on_load), last.is_some_and(|s| s.sets_cookie));
+            None
+        }
         // A page only read is kept when what answered it is plain: the call that carries the page's own inputs, or
         // the one the agent's stated goal for the page picks.
         Ok(Outcome::Route { route, by, at, carries_page, notes, secrets }) if by == "what was typed" || (until.is_some() && (carries_page || goal.is_some())) => {
@@ -4994,7 +5020,10 @@ fn learn_from_session(
         .and_then(|a| a.value.clone())
         .or_else(|| known_page.map(String::from))
         .unwrap_or_else(|| format!("https://{site}/"));
-    let door = trace.door(site);
+    // The site the browsing is on now: a step may have taken the page to another site's own page (a search a company
+    // runs on its parent's domain), which is a page there, not a waiting room (`walked_site`). Its calls are the
+    // flow's, and only what stands between the two is a door.
+    let door = trace.door(&walked_site(&trace.exchanges, site));
     let in_flow = |i: usize| within(session.time_of(i));
     let typed: Vec<&unbrowse_learn::Action> = session
         .actions
@@ -5041,7 +5070,13 @@ fn learn_from_session(
     // served that says nothing of the word (a chat's empty frame, a shell its script fills) carried the word in its
     // address and nothing else, and the call that answers comes after it.
     let reads = goal.filter(|g| unbrowse_learn::goal::only_reads(g));
-    let an_empty_landing = |e: &Exchange, value: &String| reads.is_some_and(|g| e.is_main_document() && fails_goal(e, g, &page, std::slice::from_ref(value), &landed(trace), trace).is_some());
+    // A page as served that never says the word it was sent is a frame its script fills: the word is in its address
+    // and nowhere in it.
+    let an_empty_landing = |e: &Exchange, value: &String| {
+        reads.is_some_and(|g| {
+            e.is_main_document() && (!unbrowse_learn::trace::carries_whole(e.response_body.as_deref().unwrap_or_default(), value) || fails_goal(e, g, &page, std::slice::from_ref(value), &landed(trace), trace).is_some())
+        })
+    };
     let send_of = |a: &unbrowse_learn::Action| -> Option<Sent> {
         let value = a.value.clone().unwrap_or_default();
         let call = (0..trace.exchanges.len()).find(|&i| {
@@ -8840,6 +8875,33 @@ $(document).ready(function() {
         // The answer itself is kept.
         let ok = walked("GET", "https://api.example.com/items?q=lamps", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#, false);
         assert!(route_of(&Trace { exchanges: vec![ok], inputs: Vec::new() }, 0, "search items", "https://api.example.com/items?q=lamps", true, &[], &[], None).is_ok());
+    }
+
+    /// The walk that exposed it: a documentation search posted by its page as it loads, twice; the site's edge handed
+    /// a cookie back on the second answer only. A call that sets a cookie is held to the write rules, and the search
+    /// was dropped under a goal that reads. A cookie on one sighting and not another is not the call's doing.
+    #[test]
+    fn a_cookie_on_one_sighting_of_a_call_and_not_another_is_not_the_calls_doing() {
+        let root = "https://docs.example/search?q=index";
+        let page = walked("GET", root, "<html><body>Search</body></html>", true);
+        let call = |cookie: bool| {
+            let mut e = walked("POST", "https://api.docs.example/api/latest/qfind", r#"{"hits":[{"title":"index types"},{"title":"index hints"}]}"#, false);
+            e.request_body = Some(r#"{"q":"index","size":10}"#.into());
+            if cookie {
+                e.response_headers = vec![("set-cookie".into(), "edge=abc123; Path=/".into())];
+            }
+            e
+        };
+        let both = Trace { exchanges: vec![page.clone(), call(false), call(true)], inputs: walk_inputs(root, &[], &[]) };
+        assert!(!route_of(&both, 2, "search the docs", root, true, &[], &[], None).unwrap().write);
+        let every = Trace { exchanges: vec![page, call(true), call(true)], inputs: walk_inputs(root, &[], &[]) };
+        // Set every time, and the answer lists records that say the asked word back: it asked, and is a read.
+        assert!(!route_of(&every, 2, "search the docs", root, true, &[], &[], None).unwrap().write);
+        // Set every time on an answer that says nothing of what was asked: the call's own doing.
+        let mut opens = call(true);
+        opens.response_body = Some(r#"{"session":"s_91","ok":true}"#.into());
+        let session = Trace { exchanges: vec![walked("GET", root, "<html><body>Search</body></html>", true), opens.clone(), opens], inputs: walk_inputs(root, &[], &[]) };
+        assert!(route_of(&session, 2, "search the docs", root, true, &[], &[], None).unwrap().write);
     }
 
     /// A search the page sends as a POST by itself while it loads, nothing done on it, answering with data, is kept
