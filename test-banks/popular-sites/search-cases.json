@@ -44,7 +44,7 @@
   {
    "site": "vivo.com.cn",
    "goal": "search vivo products",
-   "url": "https://www.vivo.com.cn/search?q={q}",
+   "url": "https://www.vivo.com.cn/search/result?keyword={q}&searchResultFrom=0",
    "values": [
     "手机",
     "耳机",
@@ -241,7 +241,7 @@
   {
    "site": "service.gov.uk",
    "goal": "search GOV.UK services",
-   "url": "https://www.service.gov.uk/search?q={q}",
+   "url": "https://www.gov.uk/search/all?keywords={q}",
    "values": [
     "passport",
     "visa",
