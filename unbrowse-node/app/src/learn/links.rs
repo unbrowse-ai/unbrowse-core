@@ -812,7 +812,34 @@ pub(super) fn fields_named(first: &serde_json::Value, second: Option<&serde_json
         }
     }
     let hears = second.is_none_or(|s| held_all(first, &named) != held_all(s, &named));
-    if hears { named } else { Vec::new() }
+    // An answer that lists things was asked for those things: a naming that takes nothing from any list of them (its
+    // count, the caller's own word said back) is not its result, however much those differ between two words.
+    let listed = lists_of_things(first);
+    let lists = listed.is_empty() || named.iter().any(|n| listed.iter().any(|l| n.starts_with(l.as_str())));
+    if hears && lists { named } else { Vec::new() }
+}
+
+/// The paths of the lists an answer holds two or more things in, as `fields::paths` writes them (`result.items[]`).
+/// A list of one (the caller's own query said back, a single banner) is not a list of things found.
+fn lists_of_things(answer: &serde_json::Value) -> Vec<String> {
+    fn walk(v: &serde_json::Value, at: String, depth: usize, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Array(a) => {
+                let here = format!("{at}[]");
+                if a.iter().filter(|x| x.is_object()).count() >= 2 && !out.contains(&here) {
+                    out.push(here.clone());
+                }
+                if depth < 6 {
+                    a.iter().take(3).for_each(|x| walk(x, here.clone(), depth + 1, out));
+                }
+            }
+            serde_json::Value::Object(o) if depth < 6 => o.iter().for_each(|(k, x)| walk(x, if at.is_empty() { k.clone() } else { format!("{at}.{k}") }, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(answer, String::new(), 0, &mut out);
+    out
 }
 
 /// What `answer` holds at `paths`, together.
@@ -1089,6 +1116,25 @@ mod tests {
     /// chosen by their names were the filters and a caller got no pictures. Which fields are the result is a
     /// proposer's to say, from both words' answers side by side; what it names stands only where the answer has
     /// those fields for both words and they hold something else for each.
+    #[test]
+    fn fields_that_name_nothing_of_what_the_answer_lists_are_not_its_result() {
+        // The walk that exposed it: a site search whose answer holds a count, the caller's word said back, and the
+        // list of pages found. A proposer named the count and the word. Both differ between two words, so they stood,
+        // and every call came back `ok` with a count of results and none of them.
+        let answer = |word: &str, n: usize| serde_json::json!({"result": {"total": n * 100, "asked": [{"q": word}], "found": (0..n).map(|i| serde_json::json!({"title": format!("{word} page {i}"), "path": format!("/{word}/{i}")})).collect::<Vec<_>>()}});
+        let (first, second) = (answer("mortgage", 5), answer("savings", 4));
+        assert_eq!(lists_of_things(&first), ["result.found[]"], "the word said back is a list of one");
+        let mut count_and_word = |_: &serde_json::Value| Some(r#"{"fields":["result.total","result.asked[].q"]}"#.to_string());
+        assert!(fields_named(&first, Some(&second), "search the site", &mut count_and_word).is_empty(), "the rule's defaults stay");
+        let mut with_the_list = |_: &serde_json::Value| Some(r#"{"fields":["result.found[].title","result.found[].path","result.total"]}"#.to_string());
+        assert_eq!(fields_named(&first, Some(&second), "search the site", &mut with_the_list), ["result.found[].title", "result.found[].path", "result.total"]);
+        // An answer that lists nothing has no list to be held to.
+        let one = |name: &str| serde_json::json!({"name": name, "price": "12.00"});
+        assert!(lists_of_things(&one("lamp")).is_empty());
+        let mut named = |_: &serde_json::Value| Some(r#"{"fields":["name","price"]}"#.to_string());
+        assert_eq!(fields_named(&one("lamp"), Some(&one("chair")), "look up a thing", &mut named), ["name", "price"]);
+    }
+
     #[test]
     fn the_fields_a_proposer_names_stand_only_where_they_differ_between_two_words() {
         let answer = |word: &str| serde_json::json!({ "bar": [{ "title": "Filters" }, { "title": "All" }], "results": (0..3).map(|n| serde_json::json!({ "id": format!("{word}-{n}"), "image": format!("https://img.example/{word}/{n}.jpg") })).collect::<Vec<_>>(), "only_here": "x" });
