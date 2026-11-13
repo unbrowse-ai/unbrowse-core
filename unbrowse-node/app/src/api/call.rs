@@ -30,7 +30,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
             .fields
             .iter()
             .map(|f| {
-                let mut v = json!({ "loc": f.loc, "class": class(&f.class) });
+                let mut v = json!({ "loc": f.loc, "at": learn::place_of(&f.loc), "class": class(&f.class) });
                 match &f.class {
                     Class::Input { name, secret, optional, .. } => v["input"] = json!({ "name": name, "secret": secret, "optional": optional }),
                     Class::Minted { name } => v["name"] = json!(name),
@@ -47,7 +47,7 @@ pub(super) fn do_inspect(route_id: String) -> Result<Value, Fail> {
                 v
             })
             .collect();
-        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "producer": p.producer })).collect::<Vec<_>>() }));
+        steps.push(json!({ "step": n + 1, "method": s.method, "url": s.url, "needs_browser": s.needs_browser, "page_signed": s.is_page_signed(), "fields": fields, "page_producers": s.page_producers.iter().map(|p| json!({ "loc": p.loc, "at": learn::place_of(&p.loc), "producer": p.producer })).collect::<Vec<_>>() }));
     }
     Ok(json!({
         "route": {
