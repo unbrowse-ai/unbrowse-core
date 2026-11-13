@@ -1,0 +1,103 @@
+<!doctype html>
+<html><head><title>A page that checks itself</title>
+<script>
+// The page's own account of whether anything was put on it (learn.record, leaf 1.2.4). It runs first, before any
+// other script of its own, so whatever it finds came from outside: a script added on each new document, a wrapped
+// native, a global, or a debugger that pauses it. It looks twice, now and once the page has loaded, and posts both.
+(function () {
+  const realm = () => {
+    const frame = document.createElement('iframe');
+    frame.style.display = 'none';
+    (document.body || document.documentElement).appendChild(frame);
+    const w = frame.contentWindow;
+    return { w, done: () => frame.remove() };
+  };
+  // The natives a page's code (or a tap on it) would reach for.
+  const natives = () => ({
+    fetch: window.fetch,
+    'XMLHttpRequest.open': XMLHttpRequest.prototype.open,
+    'XMLHttpRequest.send': XMLHttpRequest.prototype.send,
+    'XMLHttpRequest.setRequestHeader': XMLHttpRequest.prototype.setRequestHeader,
+    WebSocket: window.WebSocket,
+    'WebSocket.send': WebSocket.prototype.send,
+    Worker: window.Worker,
+    'navigator.sendBeacon': Navigator.prototype.sendBeacon,
+    setTimeout: window.setTimeout,
+    setInterval: window.setInterval,
+    'Date.now': Date.now,
+    Date: window.Date,
+    'Math.random': Math.random,
+    'crypto.getRandomValues': Crypto.prototype.getRandomValues,
+    'crypto.subtle.digest': SubtleCrypto.prototype.digest,
+    'crypto.subtle.sign': SubtleCrypto.prototype.sign,
+    'Function.toString': Function.prototype.toString,
+    Function: window.Function,
+    eval: window.eval,
+    'EventTarget.addEventListener': EventTarget.prototype.addEventListener,
+    'Document.createElement': Document.prototype.createElement,
+    'Storage.getItem': Storage.prototype.getItem,
+    'Storage.setItem': Storage.prototype.setItem,
+    'document.cookie': Object.getOwnPropertyDescriptor(Document.prototype, 'cookie').set,
+    'Object.defineProperty': Object.defineProperty,
+    'JSON.stringify': JSON.stringify,
+    'JSON.parse': JSON.parse,
+    atob: window.atob,
+    btoa: window.btoa,
+    'console.log': console.log,
+    'console.debug': console.debug,
+    'WebAssembly.instantiate': WebAssembly.instantiate,
+    'WebAssembly.Module': WebAssembly.Module,
+    postMessage: window.postMessage,
+    'Error.captureStackTrace': Error.captureStackTrace,
+  });
+  // What a pristine realm of this browser has on its window: anything more on this page's window was put there.
+  const look = (when) => {
+    const touched = [];
+    const r = realm();
+    const pristineText = r.w.Function.prototype.toString;
+    for (const [name, f] of Object.entries(natives())) {
+      if (typeof f !== 'function') { touched.push('missing:' + name); continue; }
+      let text = '';
+      try { text = pristineText.call(f); } catch (e) { text = 'threw'; }
+      if (!/\{\s*\[native code\]\s*\}\s*$/.test(text)) touched.push('native:' + name);
+    }
+    // Function.prototype.toString itself, as this realm sees it, must agree with the pristine one.
+    if (Function.prototype.toString.call(window.fetch) !== pristineText.call(window.fetch)) touched.push('native:Function.toString lies');
+    const pristine = new Set(Object.getOwnPropertyNames(r.w));
+    const own = new Set(['__selfCheck']);
+    const globals = Object.getOwnPropertyNames(window)
+      .filter((k) => !/^\d+$/.test(k) && !pristine.has(k) && !own.has(k))
+      .sort();
+    for (const g of globals) touched.push('global:' + g);
+    // A script on every new document puts its globals on the pristine realm too, so that realm can't say they are
+    // new. What the browser itself puts on a window as a value is a native function, or is on the pristine realm as
+    // well; a function that isn't native code was written by a script.
+    for (const k of Object.keys(window)) {
+      const d = Object.getOwnPropertyDescriptor(window, k);
+      if (!d || !('value' in d) || /^\d+$/.test(k) || own.has(k) || touched.includes('global:' + k)) continue;
+      const native = typeof d.value === 'function' && /\{\s*\[native code\]\s*\}\s*$/.test(pristineText.call(d.value));
+      if (native || (typeof d.value !== 'function' && pristine.has(k))) continue;
+      touched.push('global:' + k);
+    }
+    r.done();
+    // A debugger that pauses the page: a `debugger` statement takes no time unless something stops at it.
+    const t0 = performance.now();
+    debugger;
+    const paused = performance.now() - t0 > 200;
+    if (paused) touched.push('paused');
+    return { when, touched, natives: Object.keys(natives()).length, globals: Object.getOwnPropertyNames(window).length };
+  };
+  // The report goes out with the fetch the page found when it started.
+  const ownFetch = window.fetch;
+  window.__selfCheck = { first: look('first'), load: null };
+  window.addEventListener('load', () => setTimeout(() => {
+    window.__selfCheck.load = look('load');
+    ownFetch.call(window, '/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(window.__selfCheck) });
+  }, 300));
+})();
+</script>
+<script>
+// The page's own work after the check: a data call, as any page makes.
+fetch('/api/items').then((r) => r.json()).then((d) => { document.getElementById('items').textContent = d.items.join(', '); });
+</script>
+</head><body><h1>Items</h1><p id="items"></p></body></html>
