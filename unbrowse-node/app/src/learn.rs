@@ -4010,6 +4010,19 @@ pub fn verification_begins(url: &str) {
 /// Holds `first`, just learned from walk `id` of `url` and already answering, to the experiment: the page is walked
 /// for a second word and the pick is made again with both walks in hand (`pick_and_keep`). The first ask was
 /// answered after one walk; this runs behind it. A route that comes out another call takes `first`'s place.
+/// The site's word on whether a route hears its caller, after a second look at the same call. A route the site
+/// answered differently for two words hears: that was shown, and a later probe answered alike for every word does
+/// not unshow it. It says the site answered that probe with something other than the route's answer: a site asked a
+/// good deal by then gives every word the same page. Deaf stands where the first look never showed otherwise, and a
+/// second look that asked is otherwise the later word.
+fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
+    match (first.probed && first.deaf.is_empty(), second.deaf.is_empty()) {
+        (true, false) => first.clone(),
+        _ if second.probed => second.clone(),
+        _ => first.clone(),
+    }
+}
+
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
     // A second look walks the page again and asks the site several times more. On a site that has said it has few
     // asks left, those are the caller's: the route stands as first learned, already held to the site once.
@@ -4062,7 +4075,17 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let _ = store::save_route(&kept);
             eprintln!("   [verify] {} {} stands as first learned: plain, where the second look's trial was refused", first.method, first.site);
         }
-        Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
+        Ok((route, _)) => {
+            // The same call, looked at twice: what the site showed of its hearing the first time is not unshown.
+            let heard = heard_after(&first.heard, &route.heard);
+            if heard != route.heard {
+                let mut kept = route.clone();
+                kept.heard = heard;
+                let _ = store::save_route(&kept);
+                eprintln!("   [verify] {} {} hears its caller, as the site showed when it was first learned: the second look's probe was answered alike for every word", first.method, first.site);
+            }
+            eprintln!("   [verify] {} {} stands", first.method, first.site)
+        }
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
     }
     // The route that stands, where it is a chain or needs the page, is laid out for a proposer: which of its ties
@@ -6167,6 +6190,27 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// The walk that exposed it: a shop's search was learned and the site answered two words differently, so the
+    /// route heard its caller. The second look, minutes and many asks later, probed it again and got one short page
+    /// for both words. The route was marked deaf, no later word was sent to it, and each walked the page into the
+    /// site's check. What the site showed once is not unshown by a probe it answered alike.
+    #[test]
+    fn a_route_the_site_showed_hears_is_not_made_deaf_by_a_later_probe() {
+        let heard = store::Heard { probed: true, ..Default::default() };
+        let said_back = store::Heard { probed: true, said_back: Some("lamps".into()), ..Default::default() };
+        let deaf = store::Heard { probed: true, deaf: vec!["q".into()], ..Default::default() };
+        let unasked = store::Heard::default();
+        assert_eq!(heard_after(&heard, &deaf), heard);
+        assert_eq!(heard_after(&said_back, &deaf), said_back);
+        // Never shown to hear, and the second look finds it deaf: deaf.
+        assert_eq!(heard_after(&unasked, &deaf), deaf);
+        assert_eq!(heard_after(&deaf, &deaf), deaf);
+        // Deaf at first and heard on the second look: the later word, which is evidence of hearing.
+        assert_eq!(heard_after(&deaf, &said_back), said_back);
+        // A second look that did not ask leaves the first's word.
+        assert_eq!(heard_after(&said_back, &unasked), said_back);
     }
 
     /// The walk that exposed it: a shop whose page asks its own address for the results, and the site answered that
