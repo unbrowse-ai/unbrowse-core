@@ -7271,7 +7271,7 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
 
-    interaction::fill(
+    let hosted_by = interaction::fill(
         &mgr.client,
         &session_id,
         &state.ref_map,
@@ -7282,8 +7282,13 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         kind,
     )
     .await?;
-    // Said back so a node that asked for the field's check knows this browser made it.
-    Ok(json!({ "filled": selector, "field_checked": kind.is_some() }))
+    // Said back so a node that asked for the field's check knows this browser made it, and, for a card that went
+    // into a payment provider's frame the checkout page holds, which origin that frame is.
+    let mut said = json!({ "filled": selector, "field_checked": kind.is_some() });
+    if let Some(origin) = hosted_by {
+        said["frame_origin"] = json!(origin);
+    }
+    Ok(said)
 }
 
 async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
@@ -11114,91 +11119,50 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 
     let frame_tree = &tree_result["frameTree"];
 
-    // If selector is a ref (@e1), resolve the iframe element from the ref map
+    // The frame's owner element: a ref's node, or the element the selector finds in the top document. Either is found
+    // through the DOM, never by a script in the page, which could answer anything; and a frame another site serves
+    // (one with a process of its own, which the top document's frame tree may not name) is found by its owner too.
     if let Some(sel) = selector {
-        if let Some(ref_id) = super::element::parse_ref(sel) {
+        let ref_id = super::element::parse_ref(sel);
+        let mut owner = if let Some(ref_id) = ref_id.as_deref() {
             let entry = state
                 .per_browser.ref_map
-                .get(&ref_id)
+                .get(ref_id)
                 .ok_or_else(|| format!("Unknown ref: {}", ref_id))?;
-            super::element::ref_still_in_its_document(&mgr.client, &session_id, &ref_id, entry, &state.per_browser.iframe_sessions).await?;
+            super::element::ref_still_in_its_document(&mgr.client, &session_id, ref_id, entry, &state.per_browser.iframe_sessions).await?;
             let backend_node_id = entry
                 .backend_node_id
                 .ok_or_else(|| format!("Ref {} has no backend node id", ref_id))?;
-
-            // Use DOM.describeNode to resolve the child frame ID directly.
-            // This works reliably for all iframes, including those without
-            // name, id, or src attributes.
-            let describe: Value = mgr
+            json!({ "backendNodeId": backend_node_id })
+        } else {
+            let doc = mgr.client.send_command("DOM.getDocument", Some(json!({ "depth": 0 })), Some(&session_id)).await?;
+            let root = doc["root"]["nodeId"].as_i64().ok_or("the page has no document")?;
+            let found = mgr
                 .client
-                .send_command(
-                    "DOM.describeNode",
-                    Some(json!({ "backendNodeId": backend_node_id, "depth": 1 })),
-                    Some(&session_id),
-                )
+                .send_command("DOM.querySelector", Some(json!({ "nodeId": root, "selector": sel })), Some(&session_id))
                 .await?;
-
-            // Verify this is an iframe/frame element
-            let node_name = describe
-                .get("node")
-                .and_then(|n| n.get("nodeName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if node_name != "IFRAME" && node_name != "FRAME" {
-                return Err("Ref does not point to an iframe element".to_string());
-            }
-
-            // Try contentDocument.frameId first (standard for iframes)
-            let frame_id = describe
-                .get("node")
-                .and_then(|n| n.get("contentDocument"))
-                .and_then(|cd| cd.get("frameId"))
-                .and_then(|v| v.as_str())
-                // Fallback: the node itself may carry a frameId
-                .or_else(|| {
-                    describe
-                        .get("node")
-                        .and_then(|n| n.get("frameId"))
-                        .and_then(|v| v.as_str())
-                })
-                .ok_or("Could not resolve frame ID for iframe element")?;
-
-            let label = describe
-                .get("node")
-                .and_then(|n| n.get("attributes"))
-                .and_then(|a| a.as_array())
-                .and_then(|attrs| {
-                    attrs
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.as_str() == Some("name"))
-                        .and_then(|(i, _)| attrs.get(i + 1))
-                        .and_then(|v| v.as_str())
-                })
-                .unwrap_or(&ref_id);
-
-            state.active_frame_id = Some(frame_id.to_string());
-            return Ok(json!({ "frame": label }));
-        }
-
-        // CSS selector path
-        let js = format!(
-            r#"(() => {{
-                const el = document.querySelector({});
-                if (!el) return null;
-                if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {{
-                    return el.name || el.id || el.src || null;
-                }}
-                return null;
-            }})()"#,
-            serde_json::to_string(sel).unwrap_or_default()
-        );
-        let result = mgr.evaluate(&js, None).await?;
-        let frame_name = result.as_str().ok_or("Could not find frame for selector")?;
-        if let Some(frame_id) = find_frame(frame_tree, Some(frame_name), None) {
-            state.active_frame_id = Some(frame_id);
-            return Ok(json!({ "frame": frame_name }));
-        }
+            let node_id = found["nodeId"].as_i64().filter(|n| *n != 0).ok_or_else(|| format!("No frame found by selector {sel}"))?;
+            json!({ "nodeId": node_id })
+        };
+        owner["depth"] = json!(1);
+        let describe: Value = mgr.client.send_command("DOM.describeNode", Some(owner), Some(&session_id)).await?;
+        let frame_id = frame_of_owner(&describe)?;
+        let label = describe
+            .get("node")
+            .and_then(|n| n.get("attributes"))
+            .and_then(|a| a.as_array())
+            .and_then(|attrs| {
+                attrs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| v.as_str() == Some("name"))
+                    .and_then(|(i, _)| attrs.get(i + 1))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or(ref_id.as_deref().unwrap_or(sel))
+            .to_string();
+        state.active_frame_id = Some(frame_id);
+        return Ok(json!({ "frame": label }));
     }
 
     if let Some(frame_id) = find_frame(frame_tree, name, url) {
@@ -11213,6 +11177,22 @@ async fn handle_frame(cmd: &Value, state: &mut DaemonState) -> Result<Value, Str
 async fn handle_mainframe(state: &mut DaemonState) -> Result<Value, String> {
     state.active_frame_id = None;
     Ok(json!({ "frame": "main" }))
+}
+
+/// The frame an `<iframe>` or `<frame>` element holds, from `DOM.describeNode` of it at depth 1: its content
+/// document's frame, or for a frame another process holds, the frame the node itself names.
+fn frame_of_owner(describe: &Value) -> Result<String, String> {
+    let node = describe.get("node").ok_or("Could not resolve the frame's element")?;
+    let node_name = node.get("nodeName").and_then(|v| v.as_str()).unwrap_or("");
+    if node_name != "IFRAME" && node_name != "FRAME" {
+        return Err("That element is not an iframe: frame takes an iframe's ref or selector".to_string());
+    }
+    node.get("contentDocument")
+        .and_then(|cd| cd.get("frameId"))
+        .and_then(|v| v.as_str())
+        .or_else(|| node.get("frameId").and_then(|v| v.as_str()))
+        .map(String::from)
+        .ok_or_else(|| "Could not resolve frame ID for iframe element".to_string())
 }
 
 // ---------------------------------------------------------------------------
