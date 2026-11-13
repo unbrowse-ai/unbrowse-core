@@ -72,7 +72,7 @@ fn seen_before(trace: &Trace, before: usize, value: &str) -> Vec<(usize, String)
 fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
     let Ok(mut u) = url::Url::parse(url) else { return String::new() };
     let is_asked = |v: &str| asked.iter().any(|a| a.eq_ignore_ascii_case(v));
-    let of_the_session = |v: &str| held.iter().any(|h| v.contains(h.as_str()));
+    let of_the_session = |v: &str| of_the_session(v, held);
     let query: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), if is_asked(&v) { v.into_owned() } else { "{value}".to_string() })).collect();
     let path: Vec<String> = u
         .path_segments()
@@ -91,6 +91,37 @@ fn address_shown(url: &str, asked: &[String], held: &[String]) -> String {
         u.query_pairs_mut().clear().extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
     u.to_string()
+}
+
+/// Whether `text` carries something the session holds, however many times the address wrote it over: read as
+/// written, then decoded until decoding changes nothing.
+pub(super) fn of_the_session(text: &str, held: &[String]) -> bool {
+    let mut said = text.to_string();
+    for _ in 0..DECODED_MOST {
+        if held.iter().any(|h| !h.is_empty() && said.contains(h.as_str())) {
+            return true;
+        }
+        let once = percent_encoding::percent_decode_str(&said).decode_utf8_lossy().into_owned();
+        if once == said {
+            return false;
+        }
+        said = once;
+    }
+    // Still changing after that many readings: nothing a page wrote to be read, so it is not shown.
+    true
+}
+
+/// How many times a piece of an address is decoded before it is taken as written to hide something.
+const DECODED_MOST: usize = 4;
+
+/// A path as a proposer reads it: each piece `hidden` says is the session's is named, never shown.
+pub(super) fn path_shown(path: &str, hidden: impl Fn(&str) -> bool) -> String {
+    path.split('/').map(|piece| if !piece.is_empty() && hidden(piece) { "{session}" } else { piece }).collect::<Vec<_>>().join("/")
+}
+
+/// A call's place as a proposer reads it.
+fn place_shown(e: &Exchange, held: &[String]) -> String {
+    format!("{} {}{}", e.method, e.url.host_str().unwrap_or_default(), path_shown(e.url.path(), |p| of_the_session(p, held)))
 }
 
 fn place_of(e: &Exchange) -> String {
@@ -129,7 +160,7 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
                     } else {
                         ""
                     };
-                    let of_the_session = relation.is_empty() && held.iter().any(|h| v.contains(h.as_str()));
+                    let of_the_session = relation.is_empty() && of_the_session(&v, &held);
                     let mut part = json!({ "at": at, "value": if of_the_session { "{session}".to_string() } else { shown(&v) } });
                     if !relation.is_empty() {
                         part["is"] = json!(relation);
@@ -139,7 +170,7 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
                 .collect();
             json!({
                 "id": format!("{tag}:{}", c.index),
-                "call": place_of(e),
+                "call": place_shown(e, &held),
                 "is_the_page": c.page,
                 "sends": sends,
                 "answer": { "status": e.status, "bytes": c.bytes, "shape": c.shape, "fields": fields, "lines_saying_the_asked_value": answer.as_ref().map(says).unwrap_or(0) },
@@ -155,7 +186,7 @@ fn walk_layer(tag: &str, url: &str, trace: &Trace, asked: &[String], other: &Tra
         .take(40)
         .map(|(name, value)| {
             let set_by = trace.exchanges.iter().find(|e| e.response_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with(&format!("{name}="))));
-            json!({ "cookie": name, "set_by": set_by.map(place_of).unwrap_or_else(|| "before the walk, or by the page's code".into()), "differs_on_the_other_walk": theirs.get(name).is_some_and(|v| v != value) })
+            json!({ "cookie": name, "set_by": set_by.map(|e| place_shown(e, &held)).unwrap_or_else(|| "before the walk, or by the page's code".into()), "differs_on_the_other_walk": theirs.get(name).is_some_and(|v| v != value) })
         })
         .collect();
     json!({
@@ -192,9 +223,9 @@ pub(super) fn of_two_walks(goal: &str, first: (&str, &Trace), second: (&str, &Tr
             let from = seen_before(first.1, i, va).into_iter().find_map(|(n, pointer)| {
                 let there = place_of(&first.1.exchanges[n]);
                 let on_other = second.1.exchanges[..j].iter().rev().filter(|e| place_of(e) == there).filter_map(data_of).any(|v| v.pointer(&pointer).is_some_and(|leaf| is_value(leaf.to_string().trim_matches('"'), vb)));
-                on_other.then(|| json!({ "call": there, "pointer": pointer }))
+                on_other.then(|| json!({ "call": place_shown(&first.1.exchanges[n], &held.0), "pointer": pointer }))
             });
-            let seen = |v: &str, held: &[String]| if held.iter().any(|h| v.contains(h.as_str())) { "{session}".to_string() } else { shown(v) };
+            let seen = |v: &str, held: &[String]| if of_the_session(v, held) { "{session}".to_string() } else { shown(v) };
             settled.push(json!({ "at": key, "on_a": seen(va, &held.0), "on_b": seen(vb, &held.1), "comes_from": from }));
         }
     }
@@ -413,6 +444,13 @@ mod tests {
         assert!(!graph.contains("tok9f3aQ77zLm21xP") && !graph.contains("tok5c8dR02yKn64wS"), "{graph}");
         assert!(graph.contains("{session}") && graph.contains("brass") && graph.contains("glass"), "{graph}");
         // The address itself: what was asked is shown, any other value of its query is named by its key alone.
+        // A call's own place is read by the same rule, however the address wrote the value over.
+        let held = vec!["Zx81kQ0pLm".to_string()];
+        let call = |path: &str| place_shown(&Exchange { url: url::Url::parse(&format!("https://shop.example{path}")).unwrap(), ..a.exchanges[0].clone() }, &held);
+        assert_eq!(call("/api/u/Zx81kQ0pLm/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/v2.Zx81kQ0pLm.sig/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/u/Zx81kQ%2530pLm/items"), "GET shop.example/api/u/{session}/items");
+        assert_eq!(call("/api/search"), "GET shop.example/api/search");
         let shown = address_shown("https://shop.example/s?q=brass&reset=Zx81kQ0pLm#frag", &["brass".to_string()], &[]);
         assert!(shown.contains("q=brass") && shown.contains("reset=") && !shown.contains("Zx81kQ0pLm") && !shown.contains("frag"), "{shown}");
         // And the drafted call's parts that differ between the walks: a token each walk was given is named.
