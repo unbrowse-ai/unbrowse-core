@@ -1588,6 +1588,18 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
     route
 }
 
+/// The asks a question about paging costs, the asks a second look costs (its walk's own, the trials behind it), and
+/// how many are left to the caller whatever is asked: a route learned on a site's last asks answers nobody.
+const PAGING_ASKS: u64 = 2;
+const SECOND_LOOK_ASKS: u64 = 8;
+const CALLERS_SHARE: u64 = 8;
+
+/// Whether the host a route's call goes to can spare `asks` more for a question the route can do without
+/// (`budget::spares`): one that has said nothing of its count can.
+fn spares(route: &Route, asks: u64) -> bool {
+    route.graph.steps.last().and_then(|s| unbrowse_learn::replay::step_host(&s.url)).is_none_or(|host| unbrowse_learn::budget::spares(&host, asks, CALLERS_SHARE))
+}
+
 /// How a route is read on, where its walk never turned the page: the call sends a small counting value as it stands
 /// (`page=1`, `pageNum: 1`, `offset=0`), which one sighting cannot tell from any other setting. Each such value is
 /// proposed as the count, and the site decides: asked with the next value (the next number, or for a zero the
@@ -1595,6 +1607,11 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
 /// records of its own. Only where the call sends exactly one such value: beside a second, the site's answer cannot
 /// say which is the count. Learn time only.
 pub(crate) fn read_on_by_trial(route: Route) -> Route {
+    // Whether it reads on is a question the route can do without, on a site that has said it has few asks left.
+    if !spares(&route, PAGING_ASKS) {
+        eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
+        return route;
+    }
     let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
         let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
         client.call_with_ledger(i).0.ok()
@@ -3579,6 +3596,15 @@ pub fn verification_begins(url: &str) {
 /// for a second word and the pick is made again with both walks in hand (`pick_and_keep`). The first ask was
 /// answered after one walk; this runs behind it. A route that comes out another call takes `first`'s place.
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
+    // A second look walks the page again and asks the site several times more. On a site that has said it has few
+    // asks left, those are the caller's: the route stands as first learned, already held to the site once.
+    if !spares(first, SECOND_LOOK_ASKS) {
+        eprintln!("   [verify] {} {} stands as first learned: the site says it has few asks left, and a second look would spend them", first.method, first.site);
+        if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
+            VERIFYING.locked().remove(&site);
+        }
+        return;
+    }
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
     let standing: String = match &verdict {
         Ok((route, _)) if route.id != first.id && !(needs_the_page(route) && !needs_the_page(first)) => route.id.clone(),
@@ -3924,6 +3950,10 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                 crate::setups::took(&site);
             }
         }
+    }
+    // What the site's answers on this walk say of how many asks it has left (`budget`).
+    if let Some(w) = walks.0.locked().get(&view.walk) {
+        w.trace.exchanges.iter().for_each(unbrowse_learn::budget::note);
     }
     // The site refused the page's own ask on this walk: nothing else the page fetched is that answer.
     let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site));

@@ -61,7 +61,18 @@ fn a_query_document(text: &str) -> bool {
 /// Whether the step posts a GraphQL request, by the request's own shape and whatever its address: a JSON body whose
 /// `query` member is a document that asks. A site may serve GraphQL at any path (`/v1`).
 fn posts_a_graphql_document(step: &Step) -> bool {
-    matches!(&step.body, Some(crate::graph::Body::Json { template, .. }) if template.get("query").and_then(|q| q.as_str()).is_some_and(a_query_document))
+    let in_template = matches!(&step.body, Some(crate::graph::Body::Json { template, .. }) if template.get("query").and_then(|q| q.as_str()).is_some_and(a_query_document));
+    in_template || sent_as_walked(step).any(|(loc, text)| matches!(loc, crate::slots::Loc::Json(at) if at == "/query") && a_query_document(text))
+}
+
+/// The values a step sends as its walk sent them, each with its place: the route's own text, whether it sits in the
+/// body's template or in a field beside it (a route rebuilt from a fresh sighting keeps a long text there). A slot
+/// the caller or an earlier answer fills is not among them.
+fn sent_as_walked(step: &Step) -> impl Iterator<Item = (&crate::slots::Loc, &str)> {
+    step.fields.iter().filter_map(|f| match &f.class {
+        crate::graph::Class::Constant { value, .. } | crate::graph::Class::Unconfirmed { value } => Some((&f.loc, value.as_str())),
+        _ => None,
+    })
 }
 
 /// Whether the step's own recorded request proves it is a GraphQL query: the route keeps the operation's text (a
@@ -87,6 +98,7 @@ fn proves_a_query(step: &Step) -> bool {
         Some(Body::Form { fields }) => texts.extend(fields.iter().filter_map(|(_, v)| v.clone())),
         Some(Body::Other) | Some(Body::Upload { .. }) | None => {}
     }
+    texts.extend(sent_as_walked(step).filter(|(loc, _)| matches!(loc, crate::slots::Loc::Json(_) | crate::slots::Loc::Form(_))).map(|(_, text)| text.to_string()));
     if let Some((_, query)) = step.url.split_once('?') {
         texts.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
     }
@@ -554,6 +566,13 @@ mod tests {
         assert!(!writes(&elsewhere(fragments_first)));
         assert!(writes(&elsewhere(serde_json::json!({ "query": "fragment A on B { id }\nmutation Buy { buy { ...A } }" }))));
         assert!(writes(&elsewhere(serde_json::json!({ "query": "lamp" }))), "a search box's word is no document");
+        // The text kept in a field beside a template that blanks it is the route's own text all the same.
+        let mut beside = elsewhere(serde_json::json!({ "operationName": null, "variables": { "query": null }, "query": null }));
+        beside.fields.push(crate::graph::Field { loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "fragment A on B { id }\nquery SEARCH { search { ...A } }".into() } });
+        assert!(!writes(&beside));
+        let mut buys = elsewhere(serde_json::json!({ "query": null }));
+        buys.fields.push(crate::graph::Field { loc: crate::slots::Loc::Json("/query".into()), class: crate::graph::Class::Unconfirmed { value: "mutation Buy { buy { id } }".into() } });
+        assert!(writes(&buys));
         assert!(writes(&step(0, "POST", "https://shop.example/graphql", false)), "no body proves nothing");
         assert!(!writes(&with(serde_json::json!({ "query": "{ items { id } }" }))), "the query shorthand");
         assert!(writes(&step(0, "POST", "https://shop.example/api/orders", false)));
