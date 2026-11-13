@@ -58,21 +58,72 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
 
 /// What a proposer is asked for a second word: a search a person would plainly make on this site that has nothing to
 /// do with the first, so the page it leads to is the site's ordinary one and not a view made for the first word.
-const SECOND_WORD: &str = "A page of a website was asked for one value (asked), for the goal given. Propose one other value a person would plainly put in the same place on this same site, and that this site certainly has many results for: for a place, another well-known place; for a product, a common product of an unrelated category; for a topic, another common topic. It must not be a variant, a model or a sibling of the first, so the site's ordinary answer is seen and not a view special to the first. Answer with JSON only: {\"second_word\": \"...\"}. One to three plain words, in the language of the first.";
+const SECOND_WORD: &str = "A page of a website was asked for one value (asked), for the goal given. Propose one other value a person would plainly put in the same place on this same site, and that this site certainly has many results for: for a place, another well-known place; for a product, a common product of an unrelated category; for a topic, another common topic. It must not be a variant, a model or a sibling of the first, so the site's ordinary answer is seen and not a view special to the first. Where the page was asked more than one value, also say which one of them is what a person searched for, the value your word goes in place of (in_place_of, exactly as given in asked): a page's address also holds words that only name the page (search, results, a section, a language), and those stay. Answer with JSON only: {\"second_word\": \"...\", \"in_place_of\": \"...\"}. One to three plain words, in the language of the first.";
 
 /// A second word from the proposer the owner configured (`UNBROWSE_PROPOSE_PROGRAM`: a command that reads the ask as
 /// JSON on stdin and answers JSON), when there is one. It is told the goal, the page, what the page was asked and
 /// the words the site itself offers; it is told nothing the session holds. Generation proposes: the word is only
 /// ever used to ask the site, and what the site answers decides.
 pub(super) fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<String> {
+    proposed_word_and_place(url, goal, asked, offered).map(|(word, _)| word)
+}
+
+/// `proposed_word`, and with it the one asked value the proposer says a person searched for, when it names one of
+/// those the page was asked: a judgement about meaning, which the walk for that word then bears out or does not
+/// (`asked_the_same_page`).
+pub(super) fn proposed_word_and_place(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<(String, Option<String>)> {
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
     let page = url::Url::parse(url).ok().map(|u| format!("{}{}", u.host_str().unwrap_or_default(), u.path()))?;
     let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered });
     let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
     let word = word_in(&said)?;
     let fits = (2..=40).contains(&word.chars().count()) && word.chars().any(char::is_alphabetic) && !asked.iter().any(|a| a.eq_ignore_ascii_case(&word));
-    eprintln!("   [trial] the proposer offers \"{word}\"{}", if fits { "" } else { ": not a word to ask" });
-    fits.then_some(word)
+    let place = place_in(&said, asked);
+    eprintln!("   [trial] the proposer offers \"{word}\"{}{}", place.as_ref().map(|p| format!(" in place of \"{p}\"")).unwrap_or_default(), if fits { "" } else { ": not a word to ask" });
+    fits.then_some((word, place))
+}
+
+/// The asked value a proposer's answer names as the searched one (`in_place_of`), when it is one of `asked`.
+fn place_in(said: &str, asked: &[String]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(said.get(said.find('{')?..=said.rfind('}')?)?).ok()?;
+    let named = v.get("in_place_of").and_then(|w| w.as_str())?.trim();
+    asked.iter().find(|a| a.eq_ignore_ascii_case(named)).cloned()
+}
+
+/// The asked values to move for a second word, in the order to try them. First the one a proposer named, when it
+/// named one. Then, where the address was asked words both in its query and in its path, the query's alone: a
+/// query's value is asked of a page, and a path's pieces may only name it. Last, all of them, as one walk reads
+/// them. Each is a proposal; the walk decides (`asked_the_same_page`).
+pub(super) fn places_to_move(url: &str, asked: &[String], named: Option<&String>) -> Vec<Vec<String>> {
+    let in_query: Vec<String> = url::Url::parse(url).map(|u| unbrowse_learn::trace::asked_pairs(&u).into_iter().map(|(_, v)| v).filter(|v| asked.contains(v)).collect()).unwrap_or_default();
+    let mut tries: Vec<Vec<String>> = Vec::new();
+    for values in [named.map(|n| vec![n.clone()]).unwrap_or_default(), if in_query.len() < asked.len() { in_query } else { Vec::new() }, asked.to_vec()] {
+        if !values.is_empty() && !tries.contains(&values) {
+            tries.push(values);
+        }
+    }
+    tries
+}
+
+/// Whether a walk for `word` asked the same page as `first`, which was asked `moved` where `word` now sits: it made
+/// one of the calls of the first that carried what was moved, at the same address, the word where the first's was.
+/// A walk that made none of them landed somewhere else (a word written over a piece that names the page), and what
+/// it sent says nothing of the first. Where no call of the first carried the moved values there is nothing to hold
+/// it to, and it stands.
+pub(super) fn asked_the_same_page(first: &Trace, second: &Trace, moved: &[String], word: &str) -> bool {
+    let text = |e: &Exchange| {
+        let address = percent_encoding::percent_decode_str(e.url.as_str()).decode_utf8_lossy().replace('+', " ").to_lowercase();
+        format!("{address} {}", e.request_body.as_deref().unwrap_or_default().to_lowercase())
+    };
+    let call = |e: &Exchange, words: &[String]| {
+        let path = percent_encoding::percent_decode_str(e.url.path()).decode_utf8_lossy().to_lowercase();
+        let path = words.iter().filter(|w| !w.is_empty()).fold(path, |p, w| p.replace(&w.to_lowercase(), "{}"));
+        (e.method.to_ascii_uppercase(), e.url.host_str().unwrap_or_default().to_string(), path)
+    };
+    let a_call = |e: &&Exchange| !e.is_main_document() && (200..300).contains(&e.status);
+    let carried: Vec<_> = first.exchanges.iter().filter(a_call).filter(|e| moved.iter().any(|m| m.chars().count() >= 2 && text(e).contains(&m.to_lowercase()))).map(|e| call(e, moved)).collect();
+    let now = [word.to_string()];
+    carried.is_empty() || second.exchanges.iter().filter(a_call).any(|e| carried.contains(&call(e, &now)))
 }
 
 /// The word in a proposer's answer: `{"second_word": "..."}`, wherever it sits in what it wrote.
@@ -178,16 +229,33 @@ pub(super) struct Second {
 /// when there is no word to ask or the walk fails: then one walk is all there is.
 pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Option<Second> {
     let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
-    let offered: Vec<String> = another_word(&walks.0.locked().get(first)?.trace, url, &asked).into_iter().collect();
-    let word = proposed_word(url, goal, &asked, &offered).or_else(|| offered.first().cloned())?;
-    let other = experiment::for_another_word(url, &asked, &word)?;
-    match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
-        Ok(view) => Some(Second { word, url: other, view }),
-        Err(why) => {
-            eprintln!("   [trial] the page was not walked for \"{word}\": {why}");
-            None
+    let walked = walks.0.locked().get(first)?.trace.clone();
+    let offered: Vec<String> = another_word(&walked, url, &asked).into_iter().collect();
+    let (word, named) = proposed_word_and_place(url, goal, &asked, &offered).or_else(|| offered.first().cloned().map(|w| (w, None)))?;
+    // Which of the asked values is the word is not in one walk: each reading is walked, at most two, and kept only
+    // where the page it led to made a call of the first's.
+    let mut tried: Vec<String> = Vec::new();
+    for moved in places_to_move(url, &asked, named.as_ref()) {
+        let Some(other) = experiment::for_another_word(url, &moved, &word) else { continue };
+        if tried.contains(&other) || tried.len() == 2 {
+            continue;
+        }
+        tried.push(other.clone());
+        match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
+            Ok(view) => {
+                let same = walks.0.locked().get(&view.walk).is_some_and(|w| asked_the_same_page(&walked, &w.trace, &moved, &word));
+                if same {
+                    return Some(Second { word, url: other, view });
+                }
+                eprintln!("   [trial] walked for \"{word}\" in place of {moved:?}: the page made none of the calls that carried them, so it is another page");
+            }
+            Err(why) => {
+                eprintln!("   [trial] the page was not walked for \"{word}\": {why}");
+                return None;
+            }
         }
     }
+    None
 }
 
 /// The answer the two walks agree on, as a candidate of the first (`experiment::answer_of_two`), among those that may
@@ -365,6 +433,34 @@ mod tests {
             resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
             main_frame: Some(true),
         }
+    }
+
+    /// The walk that exposed it: a page at `/search/pins/?q=garden`, whose path pieces one walk also took for words,
+    /// so the second walk went to `/tattoo/tattoo/?q=tattoo`, another page, which never made the search call. A walk
+    /// for another word is the same page only where it makes a call of the first's that carried what was moved. The
+    /// word's place is tried as a proposer names it, then the query's alone, then every asked value.
+    #[test]
+    fn a_second_walk_that_makes_none_of_the_firsts_calls_asked_another_page() {
+        let url = "https://pics.example/search/pins/?q=garden";
+        let asked = vec!["garden".to_string(), "search".to_string(), "pins".to_string()];
+        let first = Trace { exchanges: vec![seen("GET", url, "<html>", true), seen("GET", "https://pics.example/resource/Search/get/?data=%7B%22query%22%3A%22garden%22%2C%22scope%22%3A%22pins%22%7D", "{}", false)], inputs: Vec::new() };
+        let same = Trace { exchanges: vec![seen("GET", "https://pics.example/search/pins/?q=tattoo", "<html>", true), seen("GET", "https://pics.example/resource/Search/get/?data=%7B%22query%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
+        let elsewhere = Trace { exchanges: vec![seen("GET", "https://pics.example/tattoo/tattoo/?q=tattoo", "<html>", true), seen("GET", "https://pics.example/resource/Topic/get/?data=%7B%22name%22%3A%22tattoo%22%7D", "{}", false)], inputs: Vec::new() };
+        assert!(asked_the_same_page(&first, &same, &["garden".to_string()], "tattoo"));
+        assert!(!asked_the_same_page(&first, &elsewhere, &asked, "tattoo"));
+        // A word that sits in the call's own path is the same call for another word.
+        let by_path = |w: &str| Trace { exchanges: vec![seen("GET", &format!("https://food.example/api/search/{w}-/results"), "{}", false)], inputs: Vec::new() };
+        assert!(asked_the_same_page(&by_path("chicken"), &by_path("salmon"), &["chicken".to_string()], "salmon"));
+        // No call of the first carried the word (the page itself is the answer): nothing to hold the second to.
+        let page_only = Trace { exchanges: vec![seen("GET", url, "<html>", true)], inputs: Vec::new() };
+        assert!(asked_the_same_page(&page_only, &elsewhere, &asked, "tattoo"));
+
+        assert_eq!(places_to_move(url, &asked, None), [vec!["garden".to_string()], asked.clone()], "the query's value alone, then all");
+        assert_eq!(places_to_move(url, &asked, Some(&"pins".to_string())), [vec!["pins".to_string()], vec!["garden".to_string()], asked.clone()], "a proposer's reading first");
+        let in_path = vec!["chicken".to_string()];
+        assert_eq!(places_to_move("https://food.example/search/chicken-", &in_path, None), std::slice::from_ref(&in_path), "an address asked only in its path");
+        assert_eq!(place_in(r#"ok {"second_word":"tattoo","in_place_of":"Garden"}"#, &asked).as_deref(), Some("garden"));
+        assert_eq!(place_in(r#"{"second_word":"tattoo","in_place_of":"flowers"}"#, &asked), None, "only a value the page was asked");
     }
 
     /// The second word is the page's own: a link to itself with another value where the asked one sits, the one it
