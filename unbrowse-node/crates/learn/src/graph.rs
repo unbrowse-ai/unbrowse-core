@@ -1732,9 +1732,25 @@ mod session_header_tests {
 /// number of path segments, most segments equal, at least one. Each `b` exchange
 /// pairs at most once, so requests that arrive in a different order still pair.
 fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
+    let asked: Vec<&str> = a.inputs.iter().map(|i| i.value.as_str()).collect();
+    align_by(a, b, &asked, |_| true)
+}
+
+/// [`align`], with what `a`'s walk was asked given, and which calls were answered with something (`answered`): the one
+/// reader of "the same call on another walk", for the classifier (`build`, which cuts its walk to its chain first and
+/// counts every call of it answered, from the walk's inputs) and the learner by example (`lab::sighting`, over whole
+/// walks, from what each walk was asked) alike.
+///
+/// A walk often asks one call twice and is answered the second time (a page held back, then served): the two copies
+/// send the same, and the copy that answered nothing would take the other walk's one copy from the copy that answered.
+/// So a call that was answered is paired before one that was not, and of equal candidates a copy that was answered is
+/// taken before one that was not. Nothing is left out: a copy that answered nothing still pairs with what is left.
+pub(crate) fn align_by(a: &Trace, b: &Trace, asked: &[&str], answered: impl Fn(&Exchange) -> bool) -> HashMap<usize, usize> {
     let mut pairs = HashMap::new();
     let mut used = vec![false; b.exchanges.len()];
-    for (i, ea) in a.exchanges.iter().enumerate() {
+    let order: Vec<usize> = (0..a.exchanges.len()).filter(|&i| answered(&a.exchanges[i])).chain((0..a.exchanges.len()).filter(|&i| !answered(&a.exchanges[i]))).collect();
+    for i in order {
+        let ea = &a.exchanges[i];
         let sa: Vec<&str> = ea.url.path_segments().map(|s| s.collect()).unwrap_or_default();
         let best = b.exchanges.iter().enumerate().filter(|(j, _)| !used[*j]).filter_map(|(j, eb)| {
             let sb: Vec<&str> = eb.url.path_segments().map(|s| s.collect()).unwrap_or_default();
@@ -1751,7 +1767,7 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
             // another call, and held against this one would make every value of it look as if it had moved.
             let asked = |piece: &str| {
                 let said = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().to_lowercase();
-                a.inputs.iter().any(|i| i.value.chars().count() >= 2 && said.contains(&i.value.to_lowercase()))
+                asked.iter().any(|v| v.chars().count() >= 2 && said.contains(&v.to_lowercase()))
             };
             if sa.iter().zip(&sb).any(|(x, y)| x != y && !asked(x)) {
                 return None;
@@ -1760,7 +1776,7 @@ fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
             // sends most of the same values in the same places, an operation's name or a query's text among them.
             let (va, vb) = (slots(ea), slots(eb));
             let sent_alike = va.iter().filter(|x| !matches!(x.loc, Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_))).filter(|x| vb.iter().any(|y| y.loc == x.loc && y.value == x.value)).count();
-            Some((score * 10_000 + sent_alike.min(9_999), j))
+            Some(((score * 10_000 + sent_alike.min(9_999)) * 2 + usize::from(answered(eb)), j))
         });
         // Highest score, and the earliest unused among equals.
         if let Some((_, j)) = best.fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
