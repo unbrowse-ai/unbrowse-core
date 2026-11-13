@@ -106,6 +106,7 @@ fn test_of(at: usize, holes: &[Hole], step: &route::Step) -> route::Test {
         Kind::Read => route::Source::Read,
         Kind::Clock => route::Source::Clock,
         Kind::Digest => route::Source::Digest,
+        Kind::Function => route::Source::Function,
         Kind::Pick => route::Source::Pick,
         Kind::Browsers => route::Source::Browser,
         Kind::Open => route::Source::Open,
@@ -213,9 +214,11 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         // A reply is read only from a call made before the one that reads it: anything else is no source.
         wanted.extend(step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.reads()).filter_map(exchange_of).filter(|&source| source < next));
         let mut test = test_of(next, &holes, &step);
-        // Where this step hashed a constant of the script that sent it, the script's hash is kept on its test, so a
-        // deploy that changes the script (and may change the constant) is seen when the body is checked again.
-        if hashes_a_constant(&step) {
+        // Where this step hashed a constant of the script that sent it, or ran that script's own function as a
+        // program, the script's hash is kept on its test, so a deploy that changes the script (and may change the
+        // constant or the function) is seen when the body is checked again.
+        let runs_its_script = hashes_a_constant(&step) || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
+        if runs_its_script {
             test.over_scripts = lab.sender_sha_for(next).map(|sha| vec![sha.to_string()]).unwrap_or_default();
         }
         tests.insert(next, test);
@@ -464,19 +467,35 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
     let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
     walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
-    // The script that sent the target call, as the recording names it, and its string literals: constants a digest
-    // of that call may be hashed over. The target is matched by what it sent, not by index: the lab's trace has its
-    // doors struck out, so its indices are not the recording's.
+    // What the recording says of the target call, matched by what it sent (the lab's trace has its doors struck out,
+    // so its indices are not the recording's): the script that sent it and its string literals (constants a digest
+    // of the call may be hashed over), the frame that sent it (`sender`, whose function a program may be cut from),
+    // and the scripts the walk fetched (what that function calls).
+    let target = first.exchanges.get(at);
     let (literals, sha) = recording
-        .and_then(|rec| {
-            let target = first.exchanges.get(at)?;
+        .zip(target)
+        .and_then(|(rec, target)| {
             let (script, _) = rec.sent_by_value(&target.method, target.url.as_str())?;
             let sha = script.sha256.clone()?;
             let body = rec.body(&sha)?;
             Some((crate::slice::literals(&String::from_utf8_lossy(body)), sha))
         })
         .map_or((Vec::new(), None), |(lits, sha)| (lits, Some(sha)));
-    let lab = Lab::new(&walks).reading(at, literals, sha);
+    let sender = recording.zip(target).and_then(|(rec, target)| {
+        let (script, frame) = rec.sent_by_value(&target.method, target.url.as_str())?;
+        let body = rec.body(script.sha256.as_deref()?)?;
+        Some(crate::signing::Producer { script: frame.url.clone(), at: crate::slice::offset_at(&String::from_utf8_lossy(body), frame.line as u32, frame.column as u32)?, frame: true })
+    });
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    if let Some(rec) = recording {
+        for s in &rec.scripts {
+            let Some(body) = s.sha256.as_deref().and_then(|sha| rec.body(sha)) else { continue };
+            if !s.url.is_empty() && !scripts.iter().any(|(u, _)| *u == s.url) {
+                scripts.push((s.url.clone(), String::from_utf8_lossy(body).into_owned()));
+            }
+        }
+    }
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     let graph = crate::body::to_graph(&body);
     Ok(ByExample { body, graph })

@@ -44,6 +44,9 @@ pub enum Kind {
     /// A digest of parts of its own request and of the session, made anew for every call once the rest of the
     /// request is built.
     Digest,
+    /// A program of the site's own code, cut from the script that sent the call and run in the sandbox
+    /// (`learn.isolate`): what no standard operation and no digest search reproduces.
+    Function,
     /// Picked from a list an earlier reply gave: the place inside the item of the list that fits, on every walk.
     Pick,
     /// A header the browser writes by itself (its hints, its fetch metadata), which moved between the walks as the
@@ -125,6 +128,11 @@ pub struct Lab<'a> {
     /// The index, in the first walk, of the call the literals are the sender script's of: a digest of another call
     /// is not offered them.
     target_at: Option<usize>,
+    /// The frame the recording says sent the target call ([`recording::Recording::sent_by_value`]), and the scripts
+    /// the walk fetched, by url: a header no expression and no digest makes, that this frame's own function set, is
+    /// cut from these and run ([`Lab::program`]). None when the walk kept no recording.
+    sender: Option<crate::signing::Producer>,
+    scripts: Vec<(String, String)>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -271,16 +279,20 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new() }
     }
 
-    /// The lab reading the sender script's constants for the call at `at`: `literals` are the script's string
-    /// literals (`slice::literals`), `sha` its SHA-256. A digest of that call may be made over one of them; a digest
-    /// of any other call is not offered them (a constant belongs to the script that sent its own call).
-    pub fn reading(mut self, at: usize, literals: Vec<String>, sha: Option<String>) -> Self {
+    /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
+    /// literals (`slice::literals`) and `sha` its SHA-256, candidate constants a digest of that call may be made
+    /// over; `sender` the frame that sent the call and `scripts` the walk's fetched code, from which a header the
+    /// sending function set is cut and run ([`Lab::program`]). A digest or a program of any other call is not offered
+    /// them (a constant and a sender belong to the script that sent their own call).
+    pub fn reading(mut self, at: usize, literals: Vec<String>, sha: Option<String>, sender: Option<crate::signing::Producer>, scripts: Vec<(String, String)>) -> Self {
         self.literals = literals;
         self.sender_sha = sha;
         self.target_at = Some(at);
+        self.sender = sender;
+        self.scripts = scripts;
         self
     }
 
@@ -593,6 +605,81 @@ impl<'a> Lab<'a> {
         fit_by_search_with(&sightings, own, constants).map(|recipe| crate::body::recipe_expr(&recipe))
     }
 
+    /// The value is a header the page's own sending function set, which no standard operation and no digest search
+    /// reproduces: the function is cut from the script the recording names as the call's sender (`Lab::reading`), run
+    /// in the sandbox with the caller's word in the request it carries, and the header it sets on the request it
+    /// sends is read off its captured network ([`slice::assemble_sender`]). Kept only where the program reproduces
+    /// what every sighting sent, held to each by [`generated::verify`] exactly as a call runs it — so a program that
+    /// reads a value the call does not carry (a cookie, the DOM) makes another value and is refused. A program of
+    /// another call than the one the recording's sender sent is not offered (`target_at`); two sightings at least,
+    /// as a program that answers one could be a constant.
+    ///
+    /// The word the function is run with is read from the request the same way at learn time and at call time (the
+    /// caller's value, off the query key it rides), so a call for another word is signed for that word. Which of the
+    /// function's parameters the word goes in is not assumed: each is tried, and the one that reproduces is kept.
+    fn program(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+        let Loc::Header(header) = loc else { return None };
+        let producer = self.sender.as_ref().filter(|_| self.target_at == Some(seen[0].at))?;
+        if seen.len() < 2 {
+            return None;
+        }
+        // The word the sending function reads, off the request it carries: the query key whose value is a caller's.
+        // Read the same at learn time (the sighting's own request) and at call time (`ctx`), so a program verified on
+        // the walk's words signs a new one.
+        let mut words: Vec<String> = Vec::new();
+        for (_, val) in &self.walks[seen[0].walk].asked {
+            if let Some((key, _)) = seen[0].exchange.url.query_pairs().find(|(_, v)| v == val) {
+                let key = serde_json::to_string(key.as_ref()).ok()?;
+                let word = format!("new URLSearchParams(String((ctx && ctx.search) || '')).get({key})");
+                if !words.contains(&word) {
+                    words.push(word);
+                }
+            }
+        }
+        if words.is_empty() {
+            return None;
+        }
+        // The samples the program is held to: each sighting's request, and the value it sent here, without the
+        // header being made or the cookie header (a program reads the real cookies at call time from `ctx`).
+        let samples: Vec<crate::generated::Sample> = seen
+            .iter()
+            .zip(values)
+            .map(|(s, &value)| crate::generated::Sample {
+                method: s.exchange.method.clone(),
+                url: s.exchange.url.to_string(),
+                body: s.exchange.request_body.clone(),
+                cookies: s.exchange.cookies(),
+                headers: s.exchange.request_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case(header)).cloned().collect(),
+                expected: value.to_string(),
+                pre: None,
+            })
+            .collect();
+        // The sending function and what it calls, cut once (the slicer spawns a runtime); each word and parameter is
+        // then a cheap string, tried in turn.
+        let scripts: Vec<(&str, &str)> = self.scripts.iter().map(|(u, b)| (u.as_str(), b.as_str())).collect();
+        let slice = crate::slice::of(&scripts, producer);
+        let params = slice.call.as_ref().map(|c| c.params.len()).unwrap_or(3).clamp(1, 4);
+        let env = crate::generated::Environment::default();
+        for word in &words {
+            for arg in 0..params {
+                let Some(program) = crate::slice::assemble_sender(&slice, header, word, arg) else { continue };
+                if crate::generated::verify(&program, &samples, &env) == crate::generated::Verdict::Passed {
+                    let evidence = crate::generated::Evidence {
+                        header: header.clone(),
+                        sightings: samples.len(),
+                        producer: Some(producer.clone()),
+                        proposed_by: "the sending script".into(),
+                        evidence_hash: crate::generated::evidence_hash(header, &samples),
+                        exact: true,
+                        scripts: Vec::new(),
+                    };
+                    return Some(Expr::Program { source: program, evidence: serde_json::to_value(evidence).ok() });
+                }
+            }
+        }
+        None
+    }
+
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
     fn seen(&self, at: usize) -> Vec<Seen<'a>> {
         self.sightings(at)
@@ -672,6 +759,11 @@ impl<'a> Lab<'a> {
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
             } else if let Some(expr) = kept(self.pick(&seen, &slot.loc, &values)) {
                 out.push(hole(Kind::Pick, vec![way(expr)], None));
+            } else if let Some(expr) = self.program(&seen, &slot.loc, &values) {
+                // The site's own function, cut from the script that sent the call and run in the sandbox: rung 2
+                // (`learn.rung`). Held to every sighting by `generated::verify`, not the evaluator, since the pure
+                // evaluator runs no program.
+                out.push(hole(Kind::Function, vec![Way { rung: 2, expr }], None));
             } else {
                 // Nothing makes what every sighting sent. Where the first walk alone reads the place as the caller's,
                 // that reading is kept as its way: sent as walked, the place would send the first walk's word to
@@ -1086,6 +1178,80 @@ pub(crate) mod tests {
         assert_eq!((piece.kind, the_way(piece)), (Kind::Fixed, &Expr::text("post")), "the address's own word");
         assert_eq!(the_way(at(&holes, &query("day"))), &Expr::Slice { of: Box::new(Expr::Given { name: "when".into() }), from: 0, len: 10 });
         assert_eq!(the_way(at(&holes, &query("query"))), &Expr::Slot { name: "word".into(), or: Some("climate".into()), optional: false });
+    }
+
+    /// The FNV-shaped mixer `/s/signed-own.js` ships, in Rust, so a fixture's header is the one the script makes.
+    /// `charCodeAt` reads UTF-16 units, as `encode_utf16` does.
+    fn mix(s: &str) -> String {
+        let mut h: u32 = 0x811c_9dc5;
+        for c in s.encode_utf16() {
+            h ^= u32::from(c);
+            h = h.wrapping_mul(0x0100_0193);
+            h ^= h >> 13;
+        }
+        format!("{h:08x}")
+    }
+
+    /// A header a page's own function makes by a mixer no standard operation is: cut from the script the recording
+    /// names as the call's sender, run in the sandbox, verified on every sighting, and rebuilt for a word neither
+    /// walk sent. The site is a fixture here; the engine names none.
+    #[test]
+    fn a_header_a_function_of_the_sending_script_makes_is_cut_and_run() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the sender-program test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q) + mix(q + '|' + ts) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str| {
+            let sig = format!("{}{}", mix(&format!("{ts}|{q}")), mix(&format!("{q}|{ts}")));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig)], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120"), walked("desk", "1794398401877"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let line = SCRIPT.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = SCRIPT.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        let producer = crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(SCRIPT, line, col).expect("the frame sits in its script"), frame: true };
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(producer), scripts);
+        let holes = lab.holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways[0].rung), (Kind::Function, 2));
+        let source = match the_way(sig) {
+            Expr::Program { source, .. } => source.clone(),
+            other => panic!("the cut header is not a program: {other:?}"),
+        };
+        // Rebuilt for a word neither walk sent: the program signs a new request, reading its word off the address and
+        // its clock off `x-ts`, as a call does.
+        let ts = "1794398500000";
+        let url = url::Url::parse("https://sign.example/api/search?q=teapot").unwrap();
+        let req = crate::replay::Request { method: "GET".into(), url, exchange: 0, headers: vec![("x-ts".into(), ts.into())], body: None };
+        let made = crate::generated::compute(&source, &req, &[], &crate::generated::Environment::default()).expect("the program runs for a new word");
+        assert_eq!(made, format!("{}{}", mix(&format!("{ts}|teapot")), mix(&format!("teapot|{ts}"))));
+    }
+
+    /// A function that reads a value the call does not carry (a seed the page kept in storage, which the request
+    /// never sends) makes a value the sandbox cannot reproduce: the program is refused, and the place stays open.
+    #[test]
+    fn a_function_that_reads_a_value_the_call_does_not_carry_is_refused() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the refusal test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    var seed = localStorage.getItem('seed') || '';\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + seed) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        // The browser that walked had a seed; the request never carried it, so the sandbox reads none.
+        let walked = |q: &str, ts: &str| {
+            let sig = mix(&format!("{ts}|{q}|dev-7f3a9c21"));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig)], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120"), walked("desk", "1794398401877"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let line = SCRIPT.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = SCRIPT.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        let producer = crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(SCRIPT, line, col).expect("the frame sits in its script"), frame: true };
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let holes = Lab::new(&walks).reading(0, Vec::new(), None, Some(producer), scripts).holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways.len()), (Kind::Open, 0), "a program that reads what the call does not carry is refused");
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.
