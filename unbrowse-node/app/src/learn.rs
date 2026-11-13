@@ -3663,7 +3663,20 @@ fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<Str
         .filter(|w| w.chars().count() >= 3 && w.chars().any(char::is_alphabetic))
         .collect();
     words.dedup();
-    let ours = |e: &Exchange| !e.is_main_document() && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site));
+    // The page's own ask may be made of another host the page itself brings in: a search widget whose loader the
+    // page's markup names. A host the walked page spells out, or its site declares, is the page's as its own is; an
+    // advert service the page never names is not. The page's markup or the site's own code may do the naming.
+    let own_host = |e: &Exchange| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site));
+    let named: Vec<&str> = trace
+        .exchanges
+        .iter()
+        .filter(|e| own_host(e) && ((e.is_main_document() && e.url.path() == page.path()) || e.is_static_code()))
+        .filter_map(|e| e.response_body.as_deref())
+        .collect();
+    let ours = |e: &Exchange| {
+        !e.is_main_document()
+            && e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site) || crate::sitepolicy::declares(site, &e.url) || named.iter().any(|html| html.contains(h)))
+    };
     let said = |e: &Exchange| -> Option<String> {
         if e.status == 429 {
             return Some("it was asked too often (429)".into());
@@ -6112,6 +6125,21 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+        // The walk that exposed it: a docs site whose search is another host's widget, its loader named in the page.
+        // The widget's call was told "unusual traffic", inside a callback, and the caller heard only that the page
+        // needs typing. A host the page itself names is the page's.
+        let doc = walked("GET", "https://docs.example/search/?q=ingress", r#"<html><body><script src="https://widget.example/loader.js?cx=1"></script><div id="results"></div></body></html>"#, true);
+        let mut widget = walked("GET", "https://widget.example/element/v1?q=ingress&callback=api123", r#"/*O_o*/ api123({"error":{"code":429,"message":"Our systems have detected unusual traffic from your network."}});"#, false);
+        widget.resource_type = Some("Script".into());
+        let told = the_pages_ask_was_refused(&Trace { exchanges: vec![doc, widget], inputs: vec![] }, "https://docs.example/search/?q=ingress", "docs.example");
+        assert!(told.is_some_and(|w| w.contains("ingress") && w.contains("unusual traffic")));
+        // The site's own script may be what names the widget's host, the page's markup holding only its tag.
+        let bare = walked("GET", "https://docs.example/search/?q=ingress", "<html><body><widget:results></widget:results></body></html>", true);
+        let mut code = walked("GET", "https://docs.example/js/main.js", r#"load("https://widget.example/loader.js?cx=1")"#, false);
+        code.resource_type = Some("Script".into());
+        let mut again = walked("GET", "https://widget.example/element/v1?q=ingress&callback=api123", r#"api123({"error":{"code":429,"message":"unusual traffic"}});"#, false);
+        again.resource_type = Some("Script".into());
+        assert!(the_pages_ask_was_refused(&Trace { exchanges: vec![bare, code, again], inputs: vec![] }, "https://docs.example/search/?q=ingress", "docs.example").is_some());
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
