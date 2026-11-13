@@ -4235,6 +4235,24 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             links::with_proposed_links(route, &walked, url, goal);
         }
     }
+    // With the switch on, the route that stands is put to the site: its four tests, then the smallest request it
+    // accepts (`checked`). Written onto the record as it is on disk now: a route changed while the check ran keeps
+    // the change, and only what the site said is added.
+    if learns_by_example() {
+        if let Some(route) = store::load_route(&standing) {
+            let agent = walks.0.locked().get(id).and_then(|w| w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)));
+            let checking = checked::checked_by_the_site(&route, agent.as_deref());
+            eprintln!("   {}", checking.said);
+            let graph_before = serde_json::to_value(&route.graph).ok();
+            let _ = store::update_route(&route.id, |now| {
+                if serde_json::to_value(&now.graph).ok() == graph_before {
+                    now.steps = checking.route.steps;
+                    now.graph = checking.route.graph.clone();
+                }
+                now.checked = checking.route.checked.clone();
+            });
+        }
+    }
     // The first route's id was handed to whoever asked. Where it is gone and another stands, the id leads there.
     if standing != first.id && store::load_route(&first.id).is_none() && store::load_route(&standing).is_some() {
         store::succeeded(&first.id, &standing);
@@ -5590,6 +5608,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         judged: Default::default(),
         heard: Default::default(),
         body: None,
+        checked: None,
         graph: unbrowse_learn::Graph { steps: Vec::new(), provisional: true, page_origin: None, ..unbrowse_learn::Graph::default() },
     })
 }
@@ -5950,6 +5969,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
     rank::Doc::new(&format!("{} {} {}", r.what, r.site, r.path), fields)
 }
 
+mod checked;
 mod experiment;
 mod trial;
 

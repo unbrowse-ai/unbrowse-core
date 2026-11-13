@@ -64,7 +64,8 @@ impl Outcome {
     pub fn held(&self) -> bool {
         matches!(self, Outcome::Held(_))
     }
-    fn word(&self) -> &'static str {
+    /// How it came out, in a word or three.
+    pub fn word(&self) -> &'static str {
         match self {
             Outcome::Held(_) => "held",
             Outcome::FillsForAny(_) => "the site fills in for any word",

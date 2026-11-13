@@ -559,3 +559,29 @@ fn the_sites_tests_over_each_walks_recording() {
     // hold: this test is read, not a live judgement.
     assert!(judged * 2 >= learned, "the recording judges the walk's own value for most bodies: {judged} of {learned}");
 }
+
+/// What shrinking would try of each body the learner writes from a site's two walks (`lab::shrink::candidates`), with
+/// no site asked: the candidate list alone, by kind, and beside it the parts a door reads that are never tried. Prints.
+#[test]
+fn what_shrinking_would_try_of_each_learned_body() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(PathBuf::from) else { return };
+    let sites = by_site(&corpus);
+    let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let (mut learned, mut headers, mut cookies) = (0usize, 0usize, 0usize);
+    for (site, cases) in &sites {
+        let [first, second, ..] = cases.as_slice() else { continue };
+        let walks = [Walk { trace: &first.trace, asked: asked(first), session: 1 }, Walk { trace: &second.trace, asked: asked(second), session: 1 }];
+        let Ok(body) = crate::lab::compile::learn(&walks, site) else { continue };
+        learned += 1;
+        let parts = crate::lab::shrink::candidates(&body);
+        for part in &parts {
+            *by_kind.entry(part.kind()).or_default() += 1;
+        }
+        let holes = body.steps.iter().flat_map(|s| &s.holes);
+        headers += holes.clone().filter(|h| matches!(h.at, route::Place::Header(_))).count();
+        cookies += holes.filter(|h| matches!(h.at, route::Place::Cookie(_))).count();
+        println!("{site}: {} to try: {}", parts.len(), parts.iter().map(|p| p.say()).collect::<Vec<_>>().join("; "));
+    }
+    let tried: usize = by_kind.values().sum();
+    println!("\n{learned} bodies learned; {tried} parts shrinking would try, by kind: {by_kind:?}; of their {headers} headers and {cookies} cookies, the browser's own, the body's framing and every cookie are never tried");
+}
