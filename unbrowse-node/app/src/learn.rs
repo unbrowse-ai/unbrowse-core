@@ -1467,7 +1467,7 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
             };
             let Some(f) = target.fields.iter_mut().find(|f| f.loc == Loc::Path(n)) else { return route };
             f.class = Class::Constant { value: word.clone(), origin: None };
-            target.held.push(Held { loc: Loc::Path(n), input: name, sits: word, written: Written::Plain });
+            target.held.push(Held { loc: Loc::Path(n), input: name, sits: word, written: Written::Plain, inside: None });
             target.held.len() - 1
         }
     };
@@ -1561,7 +1561,7 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
             words
                 .iter()
                 .filter(|(name, d)| value != d && value.matches(d.as_str()).count() == 1 && !target.held.iter().any(|h| h.loc == *loc && h.input == *name))
-                .map(|(name, d)| Held { loc: loc.clone(), input: name.clone(), sits: d.clone(), written: Written::Plain })
+                .map(|(name, d)| Held { loc: loc.clone(), input: name.clone(), sits: d.clone(), written: Written::Plain, inside: None })
                 .collect::<Vec<_>>()
         })
         .collect();
