@@ -198,6 +198,27 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
 
+## Testing against sites: one at a time, driven by the agent
+
+Lewis, 13 November 2026: test "one by one not all at one shot", and "you must always drive it as claude not with some
+weird deterministic code".
+
+- **One site at a time.** Take one site, learn it, ask it a second and a third value, read what came back, and say
+  what you found before the next. No batch over a list of sites, no bank run started to see what falls out, no two
+  nodes working through sites side by side.
+- **The agent is the caller.** Call the node's own tools (`unbrowse_do`, `unbrowse_call`, `unbrowse_walk`,
+  `unbrowse_browse`, `unbrowse_observe`, `unbrowse_challenge`, `unbrowse_inspect`) one call at a time, as a calling
+  agent would, and decide the next call from the last answer. A script that loops over sites and scores answers by
+  counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
+- **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
+  verdict. Say what you read.
+- **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
+  node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
+  difference is checked again by hand before it is called a regression: a site's door moves between two asks.
+- **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
+  sites is not.
+
 ## Branching rules (mandatory)
 
 - Never push directly to main, staging, or release/*. Always open a PR.
@@ -239,3 +260,5 @@ The papers repo's `AGENTS.md` says the same.
   smaller copy of it (see "One question, one reader").
 - Letting a fallback answer without saying it was one.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
+- Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
+  reading what it answers.
