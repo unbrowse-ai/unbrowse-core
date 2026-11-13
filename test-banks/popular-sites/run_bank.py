@@ -61,7 +61,7 @@ LONG_PAGE_LINES = 20
 MIN_RECORDS = 3  # one record is a config object, not a list
 MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
 FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
-FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless")  # per site, from the Eden report
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless", "reads_on")  # per site, from the Eden report; reads_on is scenarios.json's public.pagination
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -1102,6 +1102,32 @@ def browserless_finding(warm_checks):
     return {"outcome": "pass", "why": None}
 
 
+def reads_on_finding(offered, asked, ok, first_lines, next_lines, browser=None):
+    """Whether a search reads on to its next page (`public.pagination` in scenarios.json): the route's answer offered
+    a way on, the call for it answered, and what it lists is not the first page again.
+
+    A route that offers no way on is not run: a search may fit on one page, and the bank's words don't say which do.
+    A next page that is the first one over again is the repeated-page loop the scenario names, and fails; so does one
+    that lists nothing, or that only the node's browser could fetch. The first page again is told by how few lines
+    of its own the next one has, not by how much the two share."""
+    if not offered:
+        return {"outcome": "not_run", "why": "the_route_offered_no_next_page"}
+    if not asked:
+        return {"outcome": "not_run", "why": "the_site_stopped_before_it_was_asked"}
+    if not ok:
+        return {"outcome": "fail", "why": "the_call_for_the_next_page_failed"}
+    if not next_lines:
+        return {"outcome": "fail", "why": "the_next_page_lists_nothing"}
+    # A page's frame is the same on every page of it (a results page may carry hundreds of lines of filters), so how
+    # much the two share says little. A next page has lines of its own; the first page over again has almost none.
+    own = set(next_lines) - set(first_lines)
+    if first_lines and len(own) < max(3, len(set(next_lines)) // 50):
+        return {"outcome": "fail", "why": "the_next_page_is_the_first_again"}
+    if browser is True:
+        return {"outcome": "fail", "why": "the_browser_ran_the_next_page"}
+    return {"outcome": "pass", "why": None}
+
+
 def record_step(step, value, status, reply, route, kept):
     """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
     result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
@@ -1246,6 +1272,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     }
     route = None
     stop = None
+    offered_next = None
     for step, value in (("first", values[0]), ("replay", values[1])):
         status, reply, got, check = do(step, value)
         route = got or route
@@ -1296,6 +1323,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             check = record_step(step, value, status, reply, route, kept)
             check["ms"] = int((time.monotonic() - started) * 1000)
             errors[step] = str(reply.get("error") or "")
+            if step == "call_unrelated" and isinstance(reply.get("more"), dict) and reply.get("ok") is True:
+                offered_next = dict(reply["more"])  # the way on this answer offers: public.pagination follows it
             said = files.node_log_lines()[log_before:]
             check["healed"] = any("[heal]" in l for l in said)
             checks.append(check)
@@ -1314,6 +1343,21 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
                 stop = "blocked"  # nothing is retried past a block
                 break
             time.sleep(gap)
+
+    # public.pagination: the next page of the last real search, by the way on its own answer offered. One call, kept
+    # apart from the search's own checks: a search is right or wrong whether or not it reads on.
+    next_page = {"offered": offered_next, "asked": False}
+    if route and not stop and input_name and offered_next and calls[0] < MAX_CALLS_PER_SITE:
+        time.sleep(gap)
+        started = time.monotonic()
+        status, reply = node.call(route["id"], {input_name: as_sent(case, values[2]), **offered_next})
+        calls[0] += 1
+        beside = {}
+        record_step("next_page", values[2], status, reply, route, beside)
+        next_page.update({"asked": True, "ok": reply.get("ok") is True, "ms": int((time.monotonic() - started) * 1000), "browser": reply.get("browser"),
+                          "lines": beside["next_page"][1]["lines"], "error": shorten_error(str(reply.get("error") or "")) or None})
+    reads_on = reads_on_finding(next_page["offered"], next_page["asked"], next_page.get("ok"), kept["call_unrelated"][1]["lines"] if "call_unrelated" in kept else [], next_page.get("lines") or [], next_page.get("browser"))
+    site_result["next_page"] = {k: v for k, v in next_page.items() if k != "lines"} | {"listed": len(next_page.get("lines") or [])}
 
     answers = {s: kept[s] for s in kept if s != "recheck"}
     compared = compare(answers, aliases)
@@ -1451,6 +1495,7 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             "short_values": short_values_finding(route, url_for(case, values[0])),
             "inputs": inputs_finding(route, input_name, added),
             "browserless": browserless_finding(warm_checks),
+            "reads_on": reads_on,
         }
     site_result["findings"] = findings
     site_result["model"] = {
