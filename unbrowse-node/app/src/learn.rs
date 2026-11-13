@@ -4042,9 +4042,12 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
     // The route that stands, where it is a chain or needs the page, is laid out for a proposer: which of its ties
     // are real is not in one walk, and the site verifies what is proposed (`links`).
     let walked = walks.0.locked().get(id).map(|w| w.trace.clone());
+    // The same page walked for another word, where the learn made that walk: what the two sent is measured.
+    let again = walks.0.locked().get(&format!("{id}c")).map(|w| w.trace.clone());
     if let (Some(route), Some(walked)) = (store::load_route(&standing), walked) {
         if !route.write {
-            links::with_proposed_links(route, &walked, url, goal);
+            let route = links::with_proposed_links(route, &walked, again.as_ref(), url, goal);
+            links::with_proposed_fields(route, &walked, again.as_ref(), goal);
         }
     }
     // The first route's id was handed to whoever asked. Where it is gone and another stands, the id leads there.
@@ -4119,7 +4122,7 @@ pub fn hold_picked(walks: &Walks, walk: &str, id: &str, url: &str, goal: &str) {
     let walked = walks.0.locked().get(walk).map(|w| w.trace.clone());
     if let (Some(route), Some(walked)) = (store::load_route(id), walked) {
         if !route.write {
-            links::with_proposed_links(route, &walked, url, goal);
+            links::with_proposed_links(route, &walked, None, url, goal);
         }
     }
     if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
@@ -4236,6 +4239,23 @@ fn same_call(step: &unbrowse_learn::Step, method: &str, u: &url::Url, body: Opti
         && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g)
         && at.query_pairs().all(|(k, v)| filled(&v) || u.query_pairs().find(|(gk, _)| *gk == k).is_none_or(|(_, gv)| gv == v))
         && names_the_same_operation(step, u, body)
+}
+
+/// Whether a request is at `step`'s address and names its operation, whatever else it sends: the call as a walk of
+/// the same page for another word makes it. `same_call` holds a request to every value the step fixes in its query,
+/// and on that other walk some of those are the other word's (the word inside a longer value, the page's address
+/// sent along).
+fn same_address(step: &unbrowse_learn::Step, method: &str, u: &url::Url, body: Option<&str>) -> bool {
+    let Ok(at) = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")) else { return false };
+    if !step.method.eq_ignore_ascii_case(method) || at.host_str() != u.host_str() {
+        return false;
+    }
+    let pieces = |x: &url::Url| -> Vec<String> {
+        x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default()
+    };
+    let filled = |v: &str| v.starts_with('{') && v.ends_with('}');
+    let (want, got) = (pieces(&at), pieces(u));
+    want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| filled(w) || w == g) && names_the_same_operation(step, u, body)
 }
 
 /// The walk's candidates without the rejected calls.
