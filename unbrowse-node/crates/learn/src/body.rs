@@ -236,6 +236,7 @@ pub fn step_of(graph: &Graph, step: &Step) -> route::Step {
         script: (!graph.asks_as_a_page(step)).then(|| route::Caller { origin: graph.page_origin.clone() }),
         page: step.is_page_signed(),
         writes: crate::ledger::writes(step),
+        on_load: step.on_load,
         lifetime: None,
         shape: step.response_shape.clone(),
     }
@@ -661,10 +662,10 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
         needs_browser: false,
         page_signed: false,
         page_producers: Vec::new(),
-        // What the walk's answer set is not in a body: no rule a call of this graph runs reads it of a step that was
-        // not sent by itself as the page loaded.
+        // What the walk's answer set is not in a body. The ledger's rule reads it of a step the page sent as it loaded:
+        // where that would make the rule say otherwise than the body, the graph is refused below, never mis-said.
         sets_cookie: false,
-        on_load: false,
+        on_load: step.on_load,
         foreign: false,
         held,
         reads_page: is_answer && body.answer.page,
@@ -1354,6 +1355,7 @@ pub(crate) mod tests {
             script: None,
             page: false,
             writes: false,
+            on_load: false,
             lifetime: None,
             shape: Some(serde_json::json!({ "results": [{ "name": "string" }] })),
         };
@@ -1366,6 +1368,25 @@ pub(crate) mod tests {
         fills_alike(&body, &mut [world("Lisbon"), world("Porto")]);
         let unmarked = Graph { visited: Vec::new(), ..graph };
         assert!(!unmarked.asks_as_a_page(&unmarked.steps[0]), "unmarked, a step whose reply holds JSON is a script's call");
+    }
+
+    /// A step the page sent by itself as it loaded only asks, though its address says nothing of asking: the body
+    /// keeps that it was, and the graph said back from the body is read by the ledger's rule as the first was. The
+    /// walk's answer setting a cookie is not in a body: a step that did both is refused, and not said as a read.
+    #[test]
+    fn a_step_the_page_sent_as_it_loaded_reads_the_same_to_the_ledger_both_ways() {
+        let graph = |sets_cookie: bool| -> Graph {
+            serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [{ "exchange": 13, "method": "POST", "status": 200, "url": "https://shop.example/sch/ajax/images", "needs_browser": false, "response_shape": { "items": "array" }, "on_load": true, "sets_cookie": sets_cookie, "body": { "kind": "json", "template": { "size": 20 }, "types": {} }, "fields": [] }] })).unwrap()
+        };
+        let first = graph(false);
+        assert!(!crate::ledger::writes(&first.steps[0]), "sent as the page loaded, it only asks");
+        let body = from_graph(&first, "shop.example");
+        assert_eq!((body.steps[0].on_load, body.steps[0].writes), (true, false));
+        let back = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
+        assert!(back.steps[0].on_load && !crate::ledger::writes(&back.steps[0]), "read by the ledger as the first graph was");
+        let cookie = graph(true);
+        assert!(crate::ledger::writes(&cookie.steps[0]), "one whose answer set a cookie may write");
+        assert_eq!(to_graph(&from_graph(&cookie, "shop.example")).unwrap_err().why, "the ledger's rule says of the graph's step another thing than the body says of its own");
     }
 
     /// A classifier's graph marks no page as gone to: its steps are asked as they always were, and the graph it
@@ -1386,7 +1407,7 @@ pub(crate) mod tests {
     fn a_body_a_graph_cannot_say_is_refused_with_the_place_and_why() {
         let slot = |or: &str| Expr::Slot { name: "q".into(), or: Some(or.into()), optional: false };
         let hole = |at: Place, ways: Vec<Expr>| route::Hole { at, ways: ways.into_iter().map(|expr| Way { rung: 0, expr }).collect(), over: false, open: false };
-        let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
+        let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
         let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
         let why = |b: route::Route| to_graph(&b).map(|_| ()).unwrap_err();
         let at = |e: Unsaid| (e.at, e.why);
@@ -1470,3 +1491,4 @@ pub(crate) mod tests {
         assert!(differing.is_empty(), "the filler differs from replay on {} of {read} routes: {differing:?}", differing.len());
     }
 }
+
