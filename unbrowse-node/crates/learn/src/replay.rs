@@ -327,12 +327,12 @@ pub fn replay_reseeded(
 /// that checks the request's shape refuses a navigation-shaped POST, and an API another host serves for the page
 /// (`search.site.example` for `www.site.example`) answers a call that says it comes from itself with nothing.
 /// Headers the route itself sets win.
-fn script_shape(step: &Step, url: &url::Url, page: Option<&str>, headers: &mut Vec<(String, String)>) {
-    // A page is asked for as a page. The learner keeps a page's shape too (to tell it from a wall put in its place),
-    // and a page taken for a script's fetch goes out saying it wants JSON as a cross-origin call — which is what a
-    // search page's own wall answers, in place of the results (aljazeera.com's `/search/<word>`, 2026-11-11: the
-    // same GET from the same transport answered the real page when it asked for one).
-    if step.reads_page || step.response_shape.is_none() {
+fn script_shape(step: &Step, as_a_page: bool, url: &url::Url, page: Option<&str>, headers: &mut Vec<(String, String)>) {
+    // A page is asked for as a page (`Graph::asks_as_a_page`). The learner keeps a page's shape too (to tell it from a
+    // wall put in its place), and a page taken for a script's fetch goes out saying it wants JSON as a cross-origin
+    // call — which is what a search page's own wall answers, in place of the results (aljazeera.com's
+    // `/search/<word>`, 2026-11-11: the same GET from the same transport answered the real page when it asked for one).
+    if as_a_page {
         return;
     }
     let own = url.origin().ascii_serialization();
@@ -520,7 +520,7 @@ pub fn replay_ledgered(
         if !cookies.is_empty() {
             headers.push(("cookie".into(), cookies.join("; ")));
         }
-        script_shape(step, &url, graph.page_origin.as_deref(), &mut headers);
+        script_shape(step, graph.asks_as_a_page(step), &url, graph.page_origin.as_deref(), &mut headers);
         if let Some(Body::Upload { input, protocol, .. }) = &step.body {
             let raw = inputs.get(input).ok_or_else(|| ReplayError::MissingInput(input.clone()))?;
             let base = Request { method: step.method.clone(), url, exchange: step.exchange, headers, body: None };
@@ -2168,13 +2168,13 @@ mod rekey_tests {
         let step: Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "POST", "status": 200, "url": "https://search.video.example/v1", "needs_browser": false, "response_shape": {}, "fields": [] })).unwrap();
         let url = url::Url::parse("https://search.video.example/v1").unwrap();
         let mut h = Vec::new();
-        script_shape(&step, &url, Some("https://www.video.example"), &mut h);
+        script_shape(&step, Graph::default().asks_as_a_page(&step), &url, Some("https://www.video.example"), &mut h);
         let get = |k: &str| h.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
         assert_eq!(get("origin"), Some("https://www.video.example"));
         assert_eq!(get("referer"), Some("https://www.video.example/"));
         assert_eq!(get("sec-fetch-site"), Some("same-site"));
         let mut own = Vec::new();
-        script_shape(&step, &url, None, &mut own);
+        script_shape(&step, Graph::default().asks_as_a_page(&step), &url, None, &mut own);
         assert!(own.iter().any(|(a, v)| a == "origin" && v == "https://search.video.example"));
         assert!(own.iter().any(|(a, v)| a == "sec-fetch-site" && v == "same-origin"));
     }
@@ -2186,8 +2186,25 @@ mod rekey_tests {
         let step: Step = serde_json::from_value(serde_json::json!({ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.news.example/search/{word}", "needs_browser": false, "response_shape": {}, "reads_page": true, "fields": [] })).unwrap();
         let url = url::Url::parse("https://www.news.example/search/gaza").unwrap();
         let mut h = Vec::new();
-        script_shape(&step, &url, Some("https://www.news.example"), &mut h);
+        script_shape(&step, Graph::default().asks_as_a_page(&step), &url, Some("https://www.news.example"), &mut h);
         assert!(h.is_empty(), "a page carries none of a script's shape: {h:?}");
+    }
+
+    /// A page the browser went to is asked for as a page, though its reply holds JSON (the state it embeds): a graph
+    /// that marks it `visited` sends none of a script's shape. A classifier's step with the same reply, unmarked, is
+    /// asked as it always was, as a script's call.
+    #[test]
+    fn a_page_the_browser_went_to_is_asked_for_as_a_page_though_its_reply_holds_json() {
+        let step: Step = serde_json::from_value(serde_json::json!({ "exchange": 3, "method": "GET", "status": 200, "url": "https://www.stays.example/searchresults.html", "needs_browser": false, "response_shape": { "results": [{ "name": "string" }] }, "fields": [] })).unwrap();
+        let url = url::Url::parse("https://www.stays.example/searchresults.html?ss=Lisbon").unwrap();
+        let visited = Graph { steps: vec![step.clone()], visited: vec![3], ..Graph::default() };
+        let mut h = Vec::new();
+        script_shape(&step, visited.asks_as_a_page(&step), &url, Some("https://www.stays.example"), &mut h);
+        assert!(h.is_empty(), "a page carries none of a script's shape: {h:?}");
+        let classifiers = Graph { steps: vec![step.clone()], ..Graph::default() };
+        let mut h = Vec::new();
+        script_shape(&step, classifiers.asks_as_a_page(&step), &url, Some("https://www.stays.example"), &mut h);
+        assert!(h.iter().any(|(k, v)| k == "sec-fetch-mode" && v == "cors"), "a classifier's step is asked as it was: {h:?}");
     }
 
     /// A date and a time the call sends are pieces of the date-time the caller gave: replay writes the same piece of
