@@ -34,7 +34,7 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
             }
         }
     }
-    if let Some((word, _)) = linked.iter().max_by_key(|(_, n)| *n) {
+    if let Some((word, _)) = linked.iter().filter(|(w, _)| told_to_a_proposer(trace, w)).max_by_key(|(_, n)| *n) {
         return Some(word.clone());
     }
     // A wording an answer offers beside the asked one: a longer one (`lamp shade` beside `lamp`), or one that opens
@@ -54,6 +54,14 @@ pub(super) fn another_word(trace: &Trace, url: &str, asked: &[String]) -> Option
         .filter_map(|e| e.own_json())
         .flat_map(|v| unbrowse_learn::slots::json_leaves(&v).into_iter().map(|(_, leaf)| leaf).collect::<Vec<_>>())
         .find(|leaf| a_word(leaf) && longer(leaf))
+        .filter(|word| told_to_a_proposer(trace, word))
+}
+
+/// Whether a word the site offers may be told to a proposer: not when it carries what the session holds, or is
+/// written as a key. A site's answer is its own to write, and what it writes there is not thereby a word.
+fn told_to_a_proposer(trace: &Trace, word: &str) -> bool {
+    let held = unbrowse_learn::provenance::session_values(trace);
+    !sitegraph::of_the_session(word, &held) && !word.split_whitespace().any(sitegraph::reads_as_a_key)
 }
 
 /// What a proposer is asked for a second word: a search a person would plainly make on this site that has nothing to
@@ -64,15 +72,23 @@ const SECOND_WORD: &str = "A page of a website was asked for one value (asked), 
 /// JSON on stdin and answers JSON), when there is one. It is told the goal, the page, what the page was asked and
 /// the words the site itself offers; it is told nothing the session holds. Generation proposes: the word is only
 /// ever used to ask the site, and what the site answers decides.
-pub(super) fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<String> {
+pub(super) fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String], held: &[String]) -> Option<String> {
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
-    let page = url::Url::parse(url).ok().map(|u| format!("{}{}", u.host_str().unwrap_or_default(), u.path()))?;
+    let page = page_told(url, asked, held)?;
     let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered });
     let said = unbrowse_learn::generated::run_agent(&command, &ask.to_string())?;
     let word = word_in(&said)?;
     let fits = (2..=40).contains(&word.chars().count()) && word.chars().any(char::is_alphabetic) && !asked.iter().any(|a| a.eq_ignore_ascii_case(&word));
     eprintln!("   [trial] the proposer offers \"{word}\"{}", if fits { "" } else { ": not a word to ask" });
     fits.then_some(word)
+}
+
+/// The page as a proposer is told it: its site and path, each piece of the path the session holds, or written as a
+/// key, named and not shown. What the page was asked is the caller's and is shown.
+fn page_told(url: &str, asked: &[String], held: &[String]) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let is_asked = |piece: &str| asked.iter().any(|a| a.eq_ignore_ascii_case(&percent_encoding::percent_decode_str(piece).decode_utf8_lossy()));
+    Some(format!("{}{}", u.host_str().unwrap_or_default(), sitegraph::path_shown(u.path(), |p| !is_asked(p) && (sitegraph::of_the_session(p, held) || sitegraph::reads_as_a_key(p)))))
 }
 
 /// The word in a proposer's answer: `{"second_word": "..."}`, wherever it sits in what it wrote.
@@ -178,8 +194,12 @@ pub(super) struct Second {
 /// when there is no word to ask or the walk fails: then one walk is all there is.
 pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Option<Second> {
     let asked: Vec<String> = walk_inputs(url, in_path, &[]).into_iter().map(|i| i.value).collect();
-    let offered: Vec<String> = another_word(&walks.0.locked().get(first)?.trace, url, &asked).into_iter().collect();
-    let word = proposed_word(url, goal, &asked, &offered).or_else(|| offered.first().cloned())?;
+    let (offered, held): (Vec<String>, Vec<String>) = {
+        let guard = walks.0.locked();
+        let trace = &guard.get(first)?.trace;
+        (another_word(trace, url, &asked).into_iter().collect(), unbrowse_learn::provenance::session_values(trace))
+    };
+    let word = proposed_word(url, goal, &asked, &offered, &held).or_else(|| offered.first().cloned())?;
     let other = experiment::for_another_word(url, &asked, &word)?;
     match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
         Ok(view) => Some(Second { word, url: other, view }),
@@ -390,6 +410,16 @@ mod tests {
         let page = "https://shop.example/s?q=iphone+15";
         let trace = Trace { exchanges: vec![seen("GET", page, "<html></html>", true), siblings], inputs: Vec::new() };
         assert_eq!(another_word(&trace, page, &["iphone 15".to_string()]).as_deref(), Some("iphone 16"), "a wording that opens the same and goes on otherwise");
+        // A wording that carries a key is no word to tell a proposer, and neither is the page's own path where it
+        // holds one; what the page was asked is the caller's and is told.
+        let keyed = seen("GET", "https://shop.example/api/complete?q=lamp", r#"{"suggestions":["lamp k7Qm2xP9aL4tZ8"]}"#, false);
+        let trace = Trace { exchanges: vec![seen("GET", url, "<html></html>", true), keyed], inputs: Vec::new() };
+        assert_eq!(another_word(&trace, url, &["lamp".to_string()]), None);
+        let over = seen("GET", "https://shop.example/api/complete?q=lamp", r#"{"suggestions":["lamp %256B%2537%2551%256D%2532%2578%2550%2539"]}"#, false);
+        let trace = Trace { exchanges: vec![seen("GET", url, "<html></html>", true), over], inputs: Vec::new() };
+        assert_eq!(another_word(&trace, url, &["lamp".to_string()]), None, "a key written over is a key");
+        let held = vec!["Zx81kQ0pLm".to_string()];
+        assert_eq!(page_told("https://shop.example/u/Zx81kQ0pLm/k7Qm2xP9aL4tZ8/search/lamp?t=1", &["lamp".to_string()], &held).as_deref(), Some("shop.example/u/{session}/{session}/search/lamp"));
         let bare = Trace { exchanges: vec![seen("GET", url, "<html></html>", true)], inputs: Vec::new() };
         assert_eq!(another_word(&bare, url, &["lamp".to_string()]), None);
     }

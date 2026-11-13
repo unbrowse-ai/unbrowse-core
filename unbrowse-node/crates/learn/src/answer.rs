@@ -259,6 +259,12 @@ pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, Str
 
 pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> Option<String> {
     if crate::ledger::writes(step) {
+        // A step that sends a secret and is answered with a page that asks for one again was refused: a site that
+        // turns a wrong password away serves its sign-in form once more, and says 200 doing it.
+        let sends_a_secret = step.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Input { secret: true, .. }));
+        if sends_a_secret && asks_for_a_password(got) {
+            return Some("the site answered with a page that asks for the password again: it did not sign in".into());
+        }
         return None;
     }
     if (200..300).contains(&step.status) && (200..300).contains(&got.status) && got.status != step.status {
@@ -288,9 +294,14 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
 
 /// Whether a read landed on another page than the one asked, and that page asks for a password: a site that answers a
 /// lost session with its sign-in page says 200, and only where it landed tells that from the page asked for.
-fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
+pub fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
     let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
-    moved && got.response_body.as_deref().is_some_and(|b| {
+    moved && asks_for_a_password(got)
+}
+
+/// Whether an answer is a page with a field for a password on it.
+fn asks_for_a_password(got: &Exchange) -> bool {
+    got.response_body.as_deref().is_some_and(|b| {
         let password = scraper::Selector::parse("input[type=password i]").expect("static selector");
         crate::page::is_html(b) && scraper::Html::parse_document(b).select(&password).next().is_some()
     })
@@ -300,6 +311,25 @@ fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The walk that exposed it: a sign-in called with a wrong password. The site served its sign-in form again, 200,
+    /// and the call was reported as done. A step that sends a secret and gets a page asking for one was refused; the
+    /// same step answered with the page behind the sign-in was not.
+    #[test]
+    fn a_sign_in_answered_with_the_sign_in_form_again_did_not_sign_in() {
+        let step: Step = serde_json::from_value(json!({
+            "exchange": 0, "method": "POST", "status": 303, "url": "https://club.example/authenticate", "needs_browser": false,
+            "fields": [{ "loc": { "in": "form", "key": "password" }, "class": "input", "name": "password", "secret": true, "default": null }]
+        }))
+        .unwrap();
+        let asked: url::Url = "https://club.example/authenticate".parse().unwrap();
+        let mut form = ex("POST", "https://club.example/login", 200, "<html><body><form><input name=\"username\"><input type=\"password\" name=\"password\"></form></body></html>");
+        form.response_mime = "text/html".into();
+        assert!(replayed_not_an_answer(&step, &asked, &form).is_some_and(|w| w.contains("did not sign in")));
+        let mut inside = ex("POST", "https://club.example/secure", 200, "<html><body><h2>Secure Area</h2><a href=\"/logout\">Logout</a></body></html>");
+        inside.response_mime = "text/html".into();
+        assert_eq!(replayed_not_an_answer(&step, &asked, &inside), None);
+    }
 
     /// A GraphQL answer with errors and no data failed, however much its extensions say; one with data answered, errors
     /// beside it or not.
