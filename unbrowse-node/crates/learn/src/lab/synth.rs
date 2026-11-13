@@ -24,7 +24,7 @@ use crate::graph::Wrap;
 use crate::lab::sighting::{axes, pairs, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
-use crate::signing::{fit_by_search, Sighting};
+use crate::signing::{fit_by_search_with, Sighting};
 use crate::slots::{bound_by_key, slots, Loc, Slot};
 use crate::trace::Exchange;
 
@@ -118,6 +118,13 @@ pub struct Lab<'a> {
     paired: RefCell<HashMap<usize, HashMap<usize, usize>>>,
     /// Each reply's JSON (`Exchange::own_json`), by walk and place, read once.
     json: RefCell<HashMap<(usize, usize), Option<std::rc::Rc<serde_json::Value>>>>,
+    /// The string literals of the script that sent the call being compiled, with that script's SHA-256: candidate
+    /// constants for a digest of that one call (`reading`). Empty unless the caller read the walk's recording.
+    literals: Vec<String>,
+    sender_sha: Option<String>,
+    /// The index, in the first walk, of the call the literals are the sender script's of: a digest of another call
+    /// is not offered them.
+    target_at: Option<usize>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -264,7 +271,23 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()) }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None }
+    }
+
+    /// The lab reading the sender script's constants for the call at `at`: `literals` are the script's string
+    /// literals (`slice::literals`), `sha` its SHA-256. A digest of that call may be made over one of them; a digest
+    /// of any other call is not offered them (a constant belongs to the script that sent its own call).
+    pub fn reading(mut self, at: usize, literals: Vec<String>, sha: Option<String>) -> Self {
+        self.literals = literals;
+        self.sender_sha = sha;
+        self.target_at = Some(at);
+        self
+    }
+
+    /// The SHA-256 of the script a digest of the call at `at` was offered constants of, when one was and the step
+    /// kept a digest over a constant (`compile::route` notes it on the step's test).
+    pub fn sender_sha_for(&self, at: usize) -> Option<&str> {
+        (self.target_at == Some(at)).then_some(self.sender_sha.as_deref()).flatten()
     }
 
     /// The JSON walk `walk`'s call at `at` answered with (`Exchange::own_json`), read once.
@@ -564,7 +587,10 @@ impl<'a> Lab<'a> {
         let cookies: Vec<Vec<(String, String)>> = built.iter().map(route::Built::cookies).collect();
         let sightings: Vec<Sighting<'_>> = values.iter().zip(&requests).zip(&cookies).zip(&built).map(|(((value, request), cookies), b)| Sighting { value, request, body: b.body.as_deref(), cookies }).collect();
         let own = if let Loc::Query(key) = loc { key.as_str() } else { "" };
-        fit_by_search(&sightings, own).map(|recipe| crate::body::recipe_expr(&recipe))
+        // The constants of the script that sent this one call, when the lab read the recording and this is that
+        // call: a value the site ships to everyone is a part its signature may be hashed over.
+        let constants: &[String] = if self.target_at == Some(seen[0].at) { &self.literals } else { &[] };
+        fit_by_search_with(&sightings, own, constants).map(|recipe| crate::body::recipe_expr(&recipe))
     }
 
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.

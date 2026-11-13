@@ -241,6 +241,11 @@ pub struct Test {
     pub step: String,
     /// Each sighting of the step: one walk's call.
     pub sightings: Vec<Sighting>,
+    /// The SHA-256 of each script a digest of this step was made over a constant of: the site ships that constant to
+    /// everyone, so it is kept as fixed text in the body, and the script's hash is noted here, so a deploy that
+    /// changes the script (and may change the constant) is seen when the body is checked again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over_scripts: Vec<String>,
 }
 
 /// One sighting of a step: each place the call sent, by where it came from and its shape.

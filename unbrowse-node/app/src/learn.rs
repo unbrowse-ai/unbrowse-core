@@ -27,6 +27,9 @@ pub struct Walk {
     pub trace: Trace,
     /// What the page's own code built when it signed, if the walk probed it: a recipe is fitted from it.
     pub probes: Vec<unbrowse_learn::trace::Probe>,
+    /// The walk as the recording reads it: the scripts by hash and what sent each call, so a learn by example can
+    /// read the sender script's constants (`body_by_example`). None when the capture could not be read as one.
+    pub recording: Option<unbrowse_learn::recording::Recording>,
     /// When it was walked: the oldest go first (`keep_walk`).
     pub at: std::time::Instant,
 }
@@ -362,6 +365,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let probes = unbrowse_learn::walk::probes_from_walk(&capture_dir, &session);
+    let recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
     let site = walked_site(&trace.exchanges, &host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {
@@ -376,7 +380,7 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
         tx: None,
         note: Some(format!("{} of the site's calls seen", view.candidates.len())),
     });
-    keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, at: std::time::Instant::now() });
+    keep_walk(&mut walks.0.locked(), id.clone(), Walk { url: url.to_string(), trace, probes, recording, at: std::time::Instant::now() });
     Ok(view)
 }
 
@@ -1046,7 +1050,9 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     trace.inputs = walk_inputs(&w.url, extra);
     // A walk only loads the page: every call in it the page sent by itself.
     let history = history_of(&guard, walk, &w.url);
-    let mut route = route_of(&trace, index, what, &w.url, true, &w.probes, &history)?;
+    // A learn by example reads the sender script's constants from this walk's recording (`the_sender_script`): set
+    // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
+    let mut route = with_the_recording(w.recording.clone(), || route_of(&trace, index, what, &w.url, true, &w.probes, &history))?;
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
     mint_walked_cookies(&mut route, &trace);
@@ -2314,6 +2320,20 @@ fn route_of(trace: &Trace, index: usize, what: &str, root: &str, on_load: bool, 
     route_of_by(trace, index, what, root, on_load, probes, history, learns_by_example())
 }
 
+thread_local! {
+    /// The recording of the walk the route being built is of, set by `keep_as` around the build: `body_by_example`
+    /// reads the sender script's constants from it. None for every other build.
+    static THE_RECORDING: std::cell::RefCell<Option<unbrowse_learn::recording::Recording>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, with `recording` the walk's for the build it runs (`THE_RECORDING`), restored after.
+fn with_the_recording<T>(recording: Option<unbrowse_learn::recording::Recording>, f: impl FnOnce() -> T) -> T {
+    let was = THE_RECORDING.with(|r| r.replace(recording));
+    let out = f();
+    THE_RECORDING.with(|r| *r.borrow_mut() = was);
+    out
+}
+
 /// [`route_of`], with the learner chosen: `by_example`, the graph is learned by example from the two walks where
 /// there are two, in place of the classifier's.
 #[allow(clippy::too_many_arguments)]
@@ -2391,7 +2411,8 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         // Every walk of the page in hand that made the call, not the newest alone.
         let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
         let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
-        match body_by_example(trace, root, &others, is_target) {
+        let learned = THE_RECORDING.with(|rec| body_by_example(trace, root, &others, is_target, rec.borrow().as_ref()));
+        match learned {
             Ok(learned) => {
                 // Where a graph says the body, the graph is the body, and every later pass edits it. The body is kept
                 // beside the graph all the same, for what only it holds: its tests and its plan, what it was learned
@@ -7010,7 +7031,7 @@ mod tests {
         let mut walks = HashMap::new();
         for n in 0..(WALKS_KEPT + 5) {
             let trace = Trace { exchanges: Vec::new(), inputs: Vec::new() };
-            keep_walk(&mut walks, format!("w{n}"), Walk { url: String::new(), trace, probes: Vec::new(), at: std::time::Instant::now() + std::time::Duration::from_secs(n as u64) });
+            keep_walk(&mut walks, format!("w{n}"), Walk { url: String::new(), trace, probes: Vec::new(), recording: None, at: std::time::Instant::now() + std::time::Duration::from_secs(n as u64) });
         }
         assert_eq!(walks.len(), WALKS_KEPT);
         assert!(!walks.contains_key("w0") && walks.contains_key(&format!("w{}", WALKS_KEPT + 4)));

@@ -121,7 +121,7 @@ fn test_of(at: usize, holes: &[Hole], step: &route::Step) -> route::Test {
         })
         .filter(|s| !s.seen.is_empty())
         .collect();
-    route::Test { step: step_id(at), sightings }
+    route::Test { step: step_id(at), sightings, over_scripts: Vec::new() }
 }
 
 fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
@@ -212,7 +212,13 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         let step = step_of_holes(lab, next, &holes)?;
         // A reply is read only from a call made before the one that reads it: anything else is no source.
         wanted.extend(step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.reads()).filter_map(exchange_of).filter(|&source| source < next));
-        tests.insert(next, test_of(next, &holes, &step));
+        let mut test = test_of(next, &holes, &step);
+        // Where this step hashed a constant of the script that sent it, the script's hash is kept on its test, so a
+        // deploy that changes the script (and may change the constant) is seen when the body is checked again.
+        if hashes_a_constant(&step) {
+            test.over_scripts = lab.sender_sha_for(next).map(|sha| vec![sha.to_string()]).unwrap_or_default();
+        }
+        tests.insert(next, test);
         steps.insert(next, step);
     }
     let steps: Vec<route::Step> = steps.into_values().collect();
@@ -421,7 +427,7 @@ pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
 ///
 /// Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
 pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
-    let learned = body_by_example(first, page, others, is_target)?;
+    let learned = body_by_example(first, page, others, is_target, None)?;
     learned.graph.map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))
 }
 
@@ -434,8 +440,10 @@ pub struct ByExample {
 }
 
 /// [`graph_by_example`], handing back the body as well as what a graph makes of it, so the node keeps the body beside
-/// whichever graph stands. Err: why no body was written.
-pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<ByExample, String> {
+/// whichever graph stands. `recording`, when the walk kept one, names the script that sent the call and holds its
+/// body, whose string literals the digest search may hash a signature over (`slice::literals`). Err: why no body was
+/// written.
+pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool, recording: Option<&crate::recording::Recording>) -> Result<ByExample, String> {
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
@@ -456,7 +464,20 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
     let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
     walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
-    let body = route(&Lab::new(&walks), at, &site).ok_or("the lab wrote no step for the call")?;
+    // The script that sent the target call, as the recording names it, and its string literals: constants a digest
+    // of that call may be hashed over. The target is matched by what it sent, not by index: the lab's trace has its
+    // doors struck out, so its indices are not the recording's.
+    let (literals, sha) = recording
+        .and_then(|rec| {
+            let target = first.exchanges.get(at)?;
+            let (script, _) = rec.sent_by_value(&target.method, target.url.as_str())?;
+            let sha = script.sha256.clone()?;
+            let body = rec.body(&sha)?;
+            Some((crate::slice::literals(&String::from_utf8_lossy(body)), sha))
+        })
+        .map_or((Vec::new(), None), |(lits, sha)| (lits, Some(sha)));
+    let lab = Lab::new(&walks).reading(at, literals, sha);
+    let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     let graph = crate::body::to_graph(&body);
     Ok(ByExample { body, graph })
 }
@@ -474,6 +495,15 @@ pub fn counted(graph: &Graph) -> String {
     inputs.dedup();
     let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     format!("{}, {}", plural(graph.steps.len(), "step"), plural(inputs.len(), "input"))
+}
+
+/// Whether a step hashes a constant of its sending script: a way of its is a hash over a join that holds a fixed
+/// text. The text is the script's constant (`fit_by_search_with` keeps a page constant as `Expr::Text`), so the
+/// script's hash is worth noting on the step's test.
+fn hashes_a_constant(step: &route::Step) -> bool {
+    step.holes.iter().flat_map(|h| &h.ways).any(|w| {
+        matches!(&w.expr, Expr::Hash { of, .. } if matches!(of.as_ref(), Expr::Join { parts, .. } if parts.iter().any(|p| matches!(p, Expr::Text { .. }))))
+    })
 }
 
 /// What a walk was asked, as the engine's readers of a reply take it.
