@@ -3645,9 +3645,34 @@ fn asks_for_itself(e: &Exchange, values: &[String]) -> Option<bool> {
     found
 }
 
+/// What a call's answer was, where it is no answer but the way to the site's check: its JSON holds the address of a
+/// page of the site, the walk then went to that address, and what it met there is the check (a page that only waits
+/// on its own code, or one that asks for a person: `fails_goal` reads both). The site answered the call by sending
+/// it to be checked, in whatever words and under whatever key it names the address. None for any other answer.
+fn sent_to_a_check(e: &Exchange, trace: &Trace, page: &str, site: &str) -> Option<String> {
+    fn addresses(v: &serde_json::Value, out: &mut Vec<url::Url>) {
+        match v {
+            serde_json::Value::String(s) if s.starts_with("http") => out.extend(url::Url::parse(s).ok()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| addresses(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| addresses(x, out)),
+            _ => {}
+        }
+    }
+    let mut handed = Vec::new();
+    addresses(&e.own_json()?, &mut handed);
+    let at = trace.exchanges.iter().position(|x| std::ptr::eq(x, e))?;
+    let a_check = |d: &Exchange| fails_goal(d, "", page, &[], "", trace).is_some_and(|why| why.starts_with("the page asks for a person") || why.contains("a check in the call's way"));
+    handed
+        .iter()
+        .filter(|to| to.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)))
+        .any(|to| trace.exchanges[at + 1..].iter().any(|d| d.url.host_str() == to.host_str() && d.url.path() == to.path() && a_check(d)))
+        .then(|| "it answered with the address of the site's check for a person, and the walk was sent there".to_string())
+}
+
 /// What the site said when it refused the page's own ask: a call on the page's site that sent a word of the page's
 /// address as a value of its own (`variables: {query: "surfing"}` for `/search/surfing/videos`) and was answered
-/// with a failure in the site's own words, or told it asked too often, while no call that sent that word was
+/// with a failure in the site's own words, or told it asked too often, or handed the address of a page of the site
+/// where the walk then met the site's check (`sent_to_a_check`), while no call that sent that word was
 /// answered. The page drew nothing for the word, so whatever else it fetched (a strip of featured items, its own
 /// title) is not the answer, and a route made of it would be a wrong answer kept. None when nothing was refused.
 fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<String> {
@@ -3667,7 +3692,7 @@ fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<Str
             return Some("it was asked too often (429)".into());
         }
         // The answer's JSON in whatever the site wrapped it in: a widget's call is answered inside a callback.
-        e.own_json().as_ref().and_then(unbrowse_learn::answer::said_failure)
+        e.own_json().as_ref().and_then(unbrowse_learn::answer::said_failure).or_else(|| sent_to_a_check(e, trace, url, site))
     };
     for word in &words {
         let asked: Vec<&Exchange> = trace.exchanges.iter().filter(|e| ours(e) && sends_as_its_own(e, word)).collect();
@@ -6142,6 +6167,28 @@ mod tests {
         let mut theirs = limited.clone();
         theirs.url = url::Url::parse("https://ads.example/v1").unwrap();
         assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![theirs, featured], inputs: vec![] }, page, "video.example"), None);
+    }
+
+    /// The walk that exposed it: a shop whose page asks its own address for the results, and the site answered that
+    /// call with nothing but the address of its check, where the walk was then sent. The page drew its header and
+    /// footer, that shell was kept as the search, and every later search was handed it with `ok`. A call answered
+    /// with the way to the site's check was refused, in whatever words: the learn says the check stood in the way.
+    #[test]
+    fn a_page_whose_own_ask_was_sent_to_the_sites_check_teaches_nothing() {
+        let page = "https://www.shop.example/find/lamps/?q=lamps";
+        let ask = |body: &str| walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", body, false);
+        let sent = ask(r#"{"state":["HELD"],"data":{"go":"https://www.shop.example:443/find/lamps/hold/on?t=abc"}}"#);
+        let door = r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#;
+        let check = walked("GET", "https://www.shop.example/find/lamps/hold/on?t=abc", door, false);
+        let refused = the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone(), check.clone()], inputs: vec![] }, page, "shop.example");
+        assert!(refused.is_some_and(|w| w.contains("lamps") && w.contains("check")));
+        // The same answer where the walk never went there, or went to a page of the site that is no check, refused nothing.
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone()], inputs: vec![] }, page, "shop.example"), None);
+        let plain = walked("GET", "https://www.shop.example/find/lamps/hold/on?t=abc", r#"<html><body><a href="/find/lamps/">Lamps</a><p>Forty lamps, sorted by price.</p></body></html>"#, false);
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone(), plain], inputs: vec![] }, page, "shop.example"), None);
+        // Asked again and answered with results, the page was answered.
+        let answered = ask(r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#);
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent, check, answered], inputs: vec![] }, page, "shop.example"), None);
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
