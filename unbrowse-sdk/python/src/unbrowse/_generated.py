@@ -1068,6 +1068,7 @@ class PaymentRefused(TypedDict):
 
 
 class Pricing(TypedDict):
+    fee: float
     auto: bool
     floor: float
     ceiling: float

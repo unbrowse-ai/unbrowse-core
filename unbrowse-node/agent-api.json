@@ -3212,6 +3212,9 @@
       "title": "Pricing",
       "type": "object",
       "properties": {
+        "fee": {
+          "type": "number"
+        },
         "auto": {
           "type": "boolean"
         },
@@ -3232,6 +3235,7 @@
         }
       },
       "required": [
+        "fee",
         "auto",
         "floor",
         "ceiling",

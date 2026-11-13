@@ -88,7 +88,7 @@ pub async fn listed_entries(chain: &Chain) -> Result<Vec<ListedEntry>, String> {
             contributor: e.contributor,
             domain: l.listing.site.to_ascii_lowercase(),
             description: l.listing.terms.description.clone(),
-            fee: d.usdc_f(e.fee.max(listed)),
+            fee: d.usdc_f(e.price.max(listed)),
             live: e.live,
         });
     }
@@ -100,7 +100,7 @@ pub async fn entry_by_hash(chain: &Chain, id: FixedBytes<32>) -> Result<Option<(
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
     let e = LeanSettlement::new(d.settlement, &p).entry(id).call().await.map_err(|e| e.to_string())?;
-    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: d.usdc_f(e.fee), domain_hash: e.domainHash })))
+    Ok((e.contributor != Address::ZERO).then(|| (e.contributor, EntryView { live: e.live, fee: d.usdc_f(e.price), domain_hash: e.domainHash })))
 }
 
 /// The EIP-712 domain the Settlement contract signs under: its name and version, this chain and its own address. A

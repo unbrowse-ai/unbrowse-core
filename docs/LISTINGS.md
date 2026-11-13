@@ -145,8 +145,8 @@ once: a new Settlement is a new network that nodes move to together, so no node 
    `Listings.rootOf` does, and `Proven` carries its leaf's `index`.
 3. **Reading a listing** (`listing::verify`). The signature must be the identity's key and the root posted. No chain
    entry means a listing no claim has shown yet, and it is good; an entry credited to another contributor means this
-   listing is a later copy, and it is refused. The price is the contributor's `feeOf`, never under the listed price in
-   the terms (`listing::price`), so a wallet that sends no `setFee` prices by its listing.
+   listing is a later copy, and it is refused. The price is the entry's on the chain (`LeanSettlement.entry`, what its
+   credited listing lists), never under the price in the listing's own terms (`listing::price`).
 4. **Serving and receipts.** A server releases a body against a listing it holds that `verify` takes
    (`share::release`), and keeps a line for one of its own listings whether or not a claim has credited it
    (`network::accept_receipt`).
@@ -167,8 +167,11 @@ once: a new Settlement is a new network that nodes move to together, so no node 
    no claim has credited is withdrawn by no longer serving or spreading it; signed withdrawals (step 6 of the plan)
    aren't built.
 
-Not built: the reserve's repayment in UNB (R9.14), so the poster pays its own gas; repricing a wallet that never sets a
-fee (its auto-pricing still sends `setFee`, and a new price would need a new version of the listing).
+Not built: the reserve's repayment in UNB (R9.14), so the poster pays its own gas.
+
+Repricing (K1, 13 Nov 2026): a new fee is listed anew, each live route at a new version of the same body whose terms
+list the new price (`listing::reprice`), and the chain prices each credited entry from it from the next epoch
+(`Listings.relist`: a newer version of the contributor's own listing, under a posted root; an older one is refused).
 
 ## 5. Gas, before and after
 

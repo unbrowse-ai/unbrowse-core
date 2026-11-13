@@ -638,7 +638,7 @@ mod tests {
         a.on(|n| async move {
             let keys = n.keys.as_ref();
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-            chain::set_fee(&n.chain, keys, 0.25, None).await.unwrap();
+            chain::set_test_fee(0.25);
             chain::list_entry(&n.chain, keys, "route-news", "news.example", "Search news").await.unwrap();
         });
         c.on(|n| async move { chain::faucet(&n.chain, n.keys.as_ref(), 1_000.0).await.unwrap() });

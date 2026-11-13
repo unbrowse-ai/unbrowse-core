@@ -93,9 +93,7 @@ A value already on chain isn't written again. A devnet that forks nothing has no
 | A body's first claim, showing its listing | `Listings.showAndClaim` | not re-measured on the route-coin contracts; about 130,000 more than a plain claim before them | | Whoever claims the body's first line: its payee, or the payer's backstop (R3.22). The first credits the entry and joins its contributor |
 | Delist a credited entry | `delistEntry` | 34,618 | 0.0009 | Owner (`delist_route`); a listing no claim has shown is withdrawn between nodes, at no cost |
 | Relist after delisting | `relistEntry` | 58,379 | 0.0015 | Owner (`list_route` of a delisted body) |
-| Set the starting fee (optional) | `setFee(0.01)` | 45,424 | 0.0011 | Only a wallet that wants an on-chain fee; a listing lists its own price |
-| Auto-reprice | `setFee(next)` | 28,292 | 0.0007 | Node, at most once an epoch, when auto pricing is on (the default) and a route is listed (`main.rs` `reprice`) |
-| Set the fee by hand | `setFee` | 28,292–45,380 | ≤ 0.0011 | Owner (`set_pricing`) |
+| Price an entry anew | `Listings.relist`, one per credited entry, after the new version's root is posted | not measured yet | | Node, when the owner sets a fee (`set_pricing`) or auto pricing moves it, at most once an epoch (`main.rs` `reprice`, `listing::relist_on_chain`). There is no fee on the chain: each listing lists its price, which its entry takes when first credited |
 
 Listing posts nothing up front and there is no bond: the body's first claim credits the entry to its contributor.
 Holding another node's route (`hold_routes`) writes nothing to the chain.
@@ -728,14 +726,12 @@ Found while measuring.
   - *Left open:* a server sees a stream only as far as the latest voucher it holds. Lines the payer signs after it,
     on that key or on another, can still be claimed first, so a server can lose the lines it holds, bounded by what it
     served since the vouchers it checked. Issue #181 stays open for that.
-- **A fee raised between signing and claiming makes a paid line count for nothing.** A line counts (R4.33) only when
-  it pays at least its contributor's fee, and the chain reads that fee when the line is claimed, not when it was signed
-  (`feeOf` in `LeanSettlement._claim`). A line signed at the old fee and claimed after a raise is still paid and still
-  buys its coin, but it is no use of the route: it checks the entry for nobody, so the payer's stake there doesn't start
-  earning from it; it lets no bounty be confirmed and adds nothing to a bounty's release by use; and it credits no
-  listing (`Listings.creditPaid`). Fixing it needs the fee as it stood at the voucher's epoch. So a contributor should
-  raise its fee only with notice, and a poster about to confirm a bounty should claim its call before a raise lands.
-  Auto pricing raises the fee by up to a tenth an epoch with no notice (`main.rs` `reprice`).
+- **A price is judged at the voucher's epoch** (fixed 13 Nov 2026, K1). A line counts (R4.33) only when it pays at
+  least its entry's listed price and at least one unit. The price is the one the credited listing's signed terms list,
+  recorded when the entry is first credited, and it changes only when the contributor lists the entry anew
+  (`Listings.relist`, a newer version of its own listing), from the next epoch. Settlement keeps the price for this
+  epoch and the last (`LeanSettlement.priceAt`), the only epochs a voucher can still be claimed in, so a line signed
+  before a change counts as it was signed. A contributor's lines no longer move with a per-wallet fee: there is none.
 - **A wallet the chain can't link to an entry's contributor is another party** (accepted). The contracts tell one party
   from another only by the agent keys that signed for a payer (`LeanSettlement.controllerOf`). A line its contributor's
   own party paid is paid but counts for nothing. A contributor that pays its own entry through a wallet the chain can't

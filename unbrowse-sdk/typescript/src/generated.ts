@@ -491,7 +491,15 @@ export type Passkey = {
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
-export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
+export type Pricing = {
+  fee: number;
+  auto: boolean;
+  floor: number;
+  ceiling: number;
+  epoch: number;
+  block: number;
+  lines: number;
+};
 export type ReportContents = {
   kind: "wrong_data" | "false_success" | "failed" | "slow" | "confusing" | "other";
   summary?: string;

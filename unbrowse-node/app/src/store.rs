@@ -1585,12 +1585,20 @@ impl Default for Settings {
     }
 }
 
-/// The node's price: one detail fee for every route it lists, set on the chain, and whether the node moves it once an
-/// epoch with its own demand and what other contributors charge for the same sites, between the owner's floor and
-/// ceiling. It moves by default: the protocol sets no price (R3.30), so contributors compete it down.
+/// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
+/// The protocol sets no price (R3.30); auto pricing moves it from here.
+pub const STARTING_FEE: f64 = 0.01;
+
+/// The node's price: one detail fee for every route it lists, which each of its listings lists in its signed terms
+/// (`listing::publish`), and whether the node moves it once an epoch with its own demand and what other contributors
+/// charge for the same sites, between the owner's floor and ceiling. It moves by default: the protocol sets no price
+/// (R3.30), so contributors compete it down. A new fee is listed anew, each live route at a new version, and the chain
+/// takes it from a newer listing (`chain::relist_price`); there is no fee on the chain to set.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pricing {
+    /// The fee in USDC each listing of this node's lists: `STARTING_FEE` until the owner or auto pricing moves it.
+    pub fee: f64,
     pub auto: bool,
     pub floor: f64,
     pub ceiling: f64,
@@ -1602,7 +1610,7 @@ pub struct Pricing {
 
 impl Default for Pricing {
     fn default() -> Self {
-        Self { auto: true, floor: 0.0001, ceiling: 1.0, epoch: 0, block: 0, lines: 0 }
+        Self { fee: STARTING_FEE, auto: true, floor: 0.0001, ceiling: 1.0, epoch: 0, block: 0, lines: 0 }
     }
 }
 
@@ -1632,8 +1640,8 @@ impl Pricing {
     }
 
     /// This epoch's look: records it (the epoch, the block it ended on and the paid fetches it counted) and gives the
-    /// fee to set, if it moves. The record is saved before the fee is sent, so the look happens once an epoch however
-    /// the send ends: a send that landed but answered an error is never followed by a second step from the fee it set.
+    /// fee to list, if it moves. The record, the new fee with it, is saved before any listing is signed anew, so the
+    /// look happens once an epoch however the listing ends: a fee is never stepped twice in an epoch.
     pub fn look(&mut self, epoch: u64, block: u64, lines: u64, fee: f64, market: Option<f64>, listed: bool) -> Option<f64> {
         let next = self.next_fee(fee, lines, market);
         self.epoch = epoch;
@@ -1643,12 +1651,11 @@ impl Pricing {
     }
 }
 
-/// Whether moving the fee on the chain from `fee` to `next` changes what a use of any listing costs. A use pays the fee
-/// or the listing's own price, whichever is more (`listing::price`, R6.29), so a fee moving wholly under every listed
-/// price changes nothing, and the write would be gas spent each epoch for that. `listed` holds each live listing's
-/// price, 0 for one that lists none.
-pub fn moves_a_price(fee: f64, next: f64, listed: &[f64]) -> bool {
-    listed.iter().any(|p| (p.max(fee) - p.max(next)).abs() > 1e-9)
+/// The live routes whose listing doesn't list `fee`, of `listed` (each live route and the price its latest listing
+/// lists, 0 for one that lists none): the ones to list anew at it. A use pays what the listing lists (`listing::price`,
+/// R6.29), so a listing at another price is the old fee still charged.
+pub fn priced_otherwise(fee: f64, listed: &[(String, f64)]) -> Vec<String> {
+    listed.iter().filter(|(_, p)| (p - fee).abs() > 1e-9).map(|(id, _)| id.clone()).collect()
 }
 
 pub fn load_pricing() -> Pricing {
@@ -1987,16 +1994,25 @@ mod max_fetch_tests {
 
 #[cfg(test)]
 mod pricing_tests {
-    use super::{moves_a_price, Pricing};
+    use super::{priced_otherwise, Pricing, STARTING_FEE};
 
-    /// A fee under every listed price is no price at all: only a move that reaches one is worth a write.
+    /// A listing at any price but the fee is listed anew at it; one already at it, or none, is left alone.
     #[test]
-    fn a_fee_moving_under_every_listed_price_moves_nothing() {
-        assert!(!moves_a_price(0.05, 0.04, &[0.1, 0.2]), "both under both prices");
-        assert!(moves_a_price(0.15, 0.12, &[0.1, 0.2]), "above the cheaper listing");
-        assert!(moves_a_price(0.05, 0.15, &[0.1]), "rising past a price");
-        assert!(moves_a_price(0.05, 0.04, &[0.0]), "a listing that lists no price follows the fee");
-        assert!(!moves_a_price(0.05, 0.04, &[]), "no live listing");
+    fn only_a_listing_at_another_price_is_listed_anew() {
+        let listed = |ps: &[f64]| ps.iter().enumerate().map(|(i, p)| (format!("r{i}"), *p)).collect::<Vec<_>>();
+        assert_eq!(priced_otherwise(0.05, &listed(&[0.05, 0.1])), vec!["r1"], "the one at another price");
+        assert_eq!(priced_otherwise(0.05, &listed(&[0.0])), vec!["r0"], "a listing that lists no price takes the fee");
+        assert!(priced_otherwise(0.05, &listed(&[0.05])).is_empty(), "already at it");
+        assert!(priced_otherwise(0.05, &[]).is_empty(), "no live listing");
+    }
+
+    /// A node starts at the suggested fee, and a file from before the fee was kept here reads as that.
+    #[test]
+    fn a_node_starts_at_the_suggested_fee() {
+        assert_eq!(Pricing::default().fee, 0.01);
+        assert_eq!(STARTING_FEE, 0.01);
+        let old: Pricing = serde_json::from_str(r#"{"auto":true,"floor":0.0001,"ceiling":1.0,"epoch":3,"block":9,"lines":2}"#).unwrap();
+        assert_eq!((old.fee, old.epoch), (0.01, 3));
     }
 
     fn after(lines_before: u64) -> Pricing {
@@ -2024,15 +2040,15 @@ mod pricing_tests {
         assert_eq!(after(4).next_fee(0.1, 4, Some(0.02)), 0.1, "steady demand holds it");
     }
 
-    /// A look moves the fee one step and is recorded before the fee is sent: a `setFee` that landed but answered an
-    /// error, retried a minute later, finds the epoch already looked at, so the fee never compounds within an epoch.
+    /// A look moves the fee one step and is recorded before any listing is signed anew: a pass that listed and then
+    /// failed, retried a minute later, finds the epoch already looked at, so the fee never compounds within an epoch.
     #[test]
     fn auto_pricing_moves_the_fee_once_per_epoch() {
         let mut p = after(3);
         assert!(p.due(7));
         assert_eq!(p.look(7, 100, 5, 0.1, None, true), Some(0.11), "more demand: up a tenth");
-        // The send landed (the chain's fee is 0.11 now) and errored. The next pass, same epoch, same demand:
-        assert!(!p.due(7), "the epoch is recorded before the send");
+        // The listings went out at 0.11 and the pass errored. The next pass, same epoch, same demand:
+        assert!(!p.due(7), "the epoch is recorded before the listings");
         // Had it looked again it would have moved from the new fee once more, to 0.121.
         assert_eq!(p.next_fee(0.11, 5, None), 0.11, "and against this epoch's record, the same demand holds the fee");
         assert!(p.due(8), "the next epoch looks again");

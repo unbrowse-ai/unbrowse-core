@@ -337,18 +337,16 @@ pub async fn own_identity(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), na
 /// (`to_sign`, `sign_waiting`), as the wallet sends its own grants (`owner_nodes`).
 pub struct Lister {
     pub agent_id: String,
-    /// The wallet the identity's entries are credited to.
-    pub wallet: Address,
     /// The wallet's own key, when this node holds it: `None` when the owner's wallet signs each listing itself.
     pub key: Option<PrivateKeySigner>,
 }
 
 pub async fn lister(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str) -> Result<Lister, String> {
     let key = chain::owner_signer(keys)?;
-    if let Some((wallet, agent_id)) = wallet_identity(chain, keys, key.address()).await? {
-        return Ok(Lister { agent_id, wallet, key: None });
+    if let Some((_, agent_id)) = wallet_identity(chain, keys, key.address()).await? {
+        return Ok(Lister { agent_id, key: None });
     }
-    Ok(Lister { agent_id: own_identity(chain, keys, name).await?, wallet: key.address(), key: Some(key) })
+    Ok(Lister { agent_id: own_identity(chain, keys, name).await?, key: Some(key) })
 }
 
 /// The wallet whose identity a node lists under, when it isn't the node's own (R1.12): the one the owner confirmed for
@@ -510,7 +508,7 @@ async fn judge(chain: &chain::Chain, p: &Proven) -> Result<Verified, Refused> {
     if !credited {
         sut_reachable!("a listing no claim has shown yet was read and kept", &serde_json::json!({ "content": p.listing.content_id }));
     }
-    let (fee, fee_units) = price(chain, contributor, &p.listing).await.map_err(Refused::Unread)?;
+    let (fee, fee_units) = price(chain, &p.listing).await.map_err(Refused::Unread)?;
     Ok(Verified { proven: p.clone(), contributor, fee, fee_units, root_block, credited })
 }
 
@@ -678,13 +676,14 @@ where
     out
 }
 
-/// What a use of `listing` by `contributor` pays: the contributor's fee on the chain (`feeOf`), never under the price
-/// the listing lists (R6.29). A wallet that lists with no gas never set a fee, so its listed price is the price; one
-/// that lowers its fee below the listed price still lists that price, and a use at it is a check.
-pub async fn price(chain: &chain::Chain, contributor: Address, listing: &SignedListing) -> Result<(f64, alloy::primitives::U256), String> {
+/// What a use of `listing` pays: the price its entry holds this epoch's vouchers to on the chain (`chain::entry_price`:
+/// what the credited listing lists, or a newer listing of its contributor's), never under the price `listing` lists
+/// (R6.29). A line under the entry's price is paid but counts for nothing (R4.33), so a use is never priced under it.
+/// An entry no claim has credited holds no price yet, so the listing's own price is the price.
+pub async fn price(chain: &chain::Chain, listing: &SignedListing) -> Result<(f64, alloy::primitives::U256), String> {
     let d = chain.deployed()?;
-    let fee = chain::fee_of_wallet(chain, contributor).await?;
-    let units = fee.max(listing.terms.price.units().unwrap_or_default());
+    let on_chain = chain::entry_price(chain, listing.entry()).await?;
+    let units = on_chain.max(listing.terms.price.units().unwrap_or_default());
     Ok((d.usdc_f(units), units))
 }
 
@@ -1146,10 +1145,8 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     }
     let who = lister(chain, keys, name).await?;
     let agent_id = who.agent_id.clone();
-    // The listed price: the least a use pays and what a check is held to (R6.29). The fee on the chain when the wallet
-    // set one, else `fee`: a wallet that sends no transaction prices its routes in its listings alone.
-    let on_chain = d.usdc_f(chain::fee_of_wallet(chain, who.wallet).await?);
-    let fee = if on_chain > 0.0 { on_chain } else { fee };
+    // The listed price, the node's fee: the least a use pays, and the price the entry takes on the chain when a claim
+    // first credits it, which a line must pay to count (R4.33, R6.29). There is no fee on the chain to read.
     let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
     let terms = Terms { description: description.into(), response: bounded_shape(recipe.response.clone()), price };
     let first = first_version(chain::owner_address(keys)?, who.key.is_none());
@@ -1180,6 +1177,64 @@ async fn publish_as(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &s
     store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
     let latest = book.latest(route_id).ok_or("the listing wasn't kept")?;
     Ok(book.proven(latest))
+}
+
+/// Lists each of `route_ids` anew at `fee` (R3.30): its latest listing under this node's identity, the same body, at a
+/// new version whose terms list the new price, superseding the one before, signed and put under a root as `publish`
+/// does. A route with no listing under the identity, or one already at `fee`, is left as it is. Then has the chain take
+/// the new price for each entry credited to one of this node's listings (`relist_on_chain`). Returns how many it listed
+/// anew. A listing under the owner's wallet waits for its signature, and the chain for it, as a new listing does.
+pub async fn reprice(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), name: &str, route_ids: &[String], fee: f64) -> Result<u32, String> {
+    let d = chain.deployed()?;
+    let domain = chain::domain(&d);
+    let who = lister(chain, keys, name).await?;
+    let price = if fee > 0.0 { Price::listed(d.fee_units(fee)) } else { Price::default() };
+    let mut n = 0;
+    {
+        let _held = BOOK.lock().await;
+        let mut book: Book = store::read_json_strict(&book_path(&d), &unbrowse_files::LISTINGS)?;
+        for id in route_ids {
+            let Some(k) = book.latest_as(id, &who.agent_id) else { continue };
+            if k.listing.terms.price == price {
+                continue;
+            }
+            let mut listing = k.listing.clone();
+            listing.version += 1;
+            listing.supersedes = Some(k.listing.content_id.clone());
+            listing.terms.price = price.clone();
+            listing.sig = String::new();
+            let listing = match &who.key {
+                Some(key) => listing.signed(key, &domain)?,
+                None => listing,
+            };
+            let leaf = listing.leaf(&domain);
+            book.listings.push(Kept { listing, leaf, root: None });
+            n += 1;
+        }
+        if n > 0 {
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+            post_pending(chain, keys, &mut book).await?;
+            store::write_json(&book_path(&d), &unbrowse_files::LISTINGS, &book)?;
+        }
+    }
+    relist_on_chain(chain, keys).await?;
+    Ok(n)
+}
+
+/// Has the chain price anew each entry credited to one of this node's own listings whose newest version, under a
+/// posted root, it hasn't priced the entry from yet (`chain::relist_price`, `Listings.relist`): the new price holds from
+/// the next epoch. A version waiting for the owner's signature or the reserve's root is taken once it is posted. How many
+/// entries it priced anew.
+pub async fn relist_on_chain(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> Result<u32, String> {
+    let mut sent = 0;
+    for p in load_book(chain).current() {
+        let (by, _, _) = chain::place_of(chain, p.listing.entry()).await?;
+        if by == Address::ZERO || by != identity_key(chain, &p.listing.agent_id).await? {
+            continue;
+        }
+        sent += u32::from(chain::relist_price(chain, keys, &p).await?.is_some());
+    }
+    Ok(sent)
 }
 
 /// Puts every listing not yet under a posted root under one: sends their leaves to the reserve's poster when this node

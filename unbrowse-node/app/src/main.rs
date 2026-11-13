@@ -1216,11 +1216,8 @@ async fn advance_day(node: St<'_>) -> Result<(), String> {
     chain::advance_day(&node.chain).await
 }
 
-/// The fee a node starts at when its owner hasn't set one: the client's suggested detail fee (`fees.suggested_detail`).
-/// The protocol sets no price (R3.30); auto pricing moves it from here.
-const STARTING_FEE: f64 = 0.01;
-
-/// Lists the route at the node's fee. The price belongs to the node: one that has none yet starts at the suggested fee.
+/// Lists the route at the node's fee (`store::Pricing::fee`). The price belongs to the node: one that has none yet
+/// starts at the suggested fee (`store::STARTING_FEE`).
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let route = store::load_route(&id).ok_or("no such route")?;
     // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
@@ -1253,16 +1250,17 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     } else {
         recipe::of_route(&route)?
     };
-    // Signed and kept, with nothing written to the chain for it (R2.15): no `listEntry`, and no `setFee` (the listing
-    // lists its price, `STARTING_FEE` while the wallet has set none). Under a posted root before the network hears of
+    // Signed and kept, with nothing written to the chain for it (R2.15): no `listEntry`, and no fee on the chain (the
+    // listing lists its price, the node's fee, which its entry takes when a claim credits it). Under a posted root before the network hears of
     // it (R2.19): this node's, or the reserve's next one (R2.20), until which it waits unspread. The chain learns of it
     // at its first claim, which credits its body's entry (`Listings.showAndClaim`, R2.18).
     // A route delisted before takes a new version even of the same body, or a node that heard its withdrawal never
     // reads it as back (R2.16).
     let again = route.listing.as_ref().is_some_and(|l| !l.live);
+    let fee = store::load_pricing().fee;
     let listed = match again {
-        true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
-        false => listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, STARTING_FEE).await?,
+        true => listing::republish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, fee).await?,
+        false => listing::publish(&node.chain, node.key()?, &node.info.name, &id, &route.what, &body, fee).await?,
     };
     let content = listing::load_book(&node.chain).latest(&id).map(|k| k.listing.content_id.clone()).ok_or("the listing wasn't kept")?;
     // A body credited on the chain to this wallet and delisted before is put back in the live set (R2.16). One the chain
@@ -1299,7 +1297,8 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
 }
 
 /// The owner sets the node's fee, and whether it follows demand between a floor and a ceiling. Turning the auto
-/// mode on starts its count afresh from this block.
+/// mode on starts its count afresh from this block. A new fee is listed anew on every live route (`list_at`), and the
+/// chain takes it for each credited entry from the next epoch; there is no fee on the chain to set.
 async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f64) -> Result<store::Pricing, String> {
     if fee <= 0.0 || (auto && (floor <= 0.0 || ceiling < floor)) {
         return Err(if fee <= 0.0 { "set a fee above zero" } else { "set a floor above zero and a ceiling at or above it" }.into());
@@ -1317,27 +1316,41 @@ async fn set_pricing(node: St<'_>, fee: f64, auto: bool, floor: f64, ceiling: f6
         p.floor = floor;
         p.ceiling = ceiling;
     }
-    if (chain::fee_of(&node.chain, node.key()?).await? - fee).abs() > 1e-9 {
-        done(node, chain::set_fee(&node.chain, node.key()?, fee, None).await).await?;
+    p.fee = fee;
+    store::save_pricing(&p)?;
+    if list_at(node, fee, None).await? > 0 {
         share::announce_reprice(node);
     }
-    store::save_pricing(&p)?;
     node.events.emit("activity", ());
     Ok(p)
 }
 
-/// The price each of this node's live routes lists, in whole USDC: 0 for one with no listing kept or no price in it.
-fn live_prices(node: &Node) -> Result<Vec<f64>, String> {
+/// Each of this node's live routes, with the price its latest listing lists, in whole USDC: 0 for one with no listing
+/// kept or no price in it.
+fn live_prices(node: &Node) -> Result<Vec<(String, f64)>, String> {
     let d = node.chain.deployed()?;
     let book = listing::load_book(&node.chain);
     let price = |id: &str| book.latest(id).and_then(|k| k.listing.terms.price.units()).map(|u| d.usdc_f(u)).unwrap_or(0.0);
-    Ok(store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| price(&r.id)).collect())
+    Ok(store::load_routes().iter().filter(|r| r.listing.as_ref().is_some_and(|l| l.live)).map(|r| (r.id.clone(), price(&r.id))).collect())
 }
 
-/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look. The
-/// epoch is recorded before the fee is sent: a `setFee` that lands but answers an error, or a restart before the record,
-/// then never moves the fee a second time in the epoch from the fee it already moved (one step at most an epoch). A
-/// send that truly failed leaves the fee where it was until the next epoch's look.
+/// Lists anew at `fee` every live route whose listing lists another price (`listing::reprice`), and has the chain take
+/// the new price for each credited entry, from the next epoch. Says so in the activity log, with `why` when auto pricing
+/// moved it. How many routes it listed anew.
+async fn list_at(node: &Node, fee: f64, why: Option<String>) -> Result<u32, String> {
+    let ids = store::priced_otherwise(fee, &live_prices(node)?);
+    let n = listing::reprice(&node.chain, node.key()?, &node.info.name, &ids, fee).await?;
+    if n > 0 {
+        let what = format!("Listed your routes at {fee} USDC a fetch");
+        store::log_activity(&store::Activity { at: store::now(), who: "This node".into(), site: String::new(), what, kind: "list".into(), result: "done".into(), ms: None, unb: None, tx: None, note: why });
+    }
+    Ok(n)
+}
+
+/// Once an epoch, an auto-priced node moves its fee with the paid fetches its routes drew since the last look, and lists
+/// its live routes anew at it. The epoch and the new fee are recorded before any listing is signed: a pass that fails
+/// after, or a restart, never moves the fee a second time in the epoch (one step at most an epoch), and the next look
+/// lists at the recorded fee whatever was left at another price.
 async fn reprice(node: &Node) -> Result<(), String> {
     let mut p = store::load_pricing();
     if !p.auto {
@@ -1349,16 +1362,19 @@ async fn reprice(node: &Node) -> Result<(), String> {
     }
     let (lines, block) = chain::paid_since(&node.chain, node.key()?, p.block).await?;
     let listed = store::load_routes().iter().any(|r| r.listing.as_ref().is_some_and(|l| l.live));
-    let fee = chain::fee_of(&node.chain, node.key()?).await?;
+    let fee = p.fee;
     let market = peers::market_fee(node).await;
     let before = p.lines;
-    let send = p.look(epoch, block, lines, fee, market, listed);
+    let moved = p.look(epoch, block, lines, fee, market, listed);
+    if let Some(next) = moved {
+        p.fee = next;
+    }
     store::save_pricing(&p)?;
-    let prices = live_prices(node)?;
-    if let Some(next) = send.filter(|next| store::moves_a_price(fee, *next, &prices)) {
+    let why = moved.map(|_| {
         let others = market.map(|m| format!("; others charge {m} USDC for the same sites")).unwrap_or_default();
-        let why = format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" });
-        chain::set_fee(&node.chain, node.key()?, next, Some(why)).await?;
+        format!("{lines} paid fetch{} last epoch, {before} the one before{others}", if lines == 1 { "" } else { "es" })
+    });
+    if list_at(node, p.fee, why).await? > 0 {
         share::announce_reprice(node);
         node.events.emit("activity", ());
     }
@@ -4045,6 +4061,11 @@ fn main() {
                             if let Ok(keys) = n.key() {
                                 if let Err(e) = listing::contest(&n.chain, keys).await {
                                     eprintln!("listing: contesting a credit: {e}");
+                                }
+                                // A listing at a new price the reserve posted since, or the owner's wallet signed,
+                                // prices its entry on the chain once it is under a root.
+                                if let Err(e) = listing::relist_on_chain(&n.chain, keys).await {
+                                    eprintln!("listing: pricing an entry anew: {e}");
                                 }
                             }
                             tokio::select! {

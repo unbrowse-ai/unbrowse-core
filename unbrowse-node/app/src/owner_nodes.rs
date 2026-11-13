@@ -471,7 +471,7 @@ mod tests {
         let now = chain::current_epoch(&n.chain).await.unwrap();
         assert_eq!(chain::payer_of(n.keys.as_ref(), key.index, now).unwrap(), owner.address(), "the key pays from the wallet's deposit");
         let who = crate::listing::lister(&n.chain, n.keys.as_ref(), "a").await.unwrap();
-        assert_eq!((who.wallet, who.agent_id.as_str(), who.key.is_none()), (owner.address(), format!("{:#x}", owner.address()).as_str(), true), "the wallet's identity, and no key of the node's signs for it");
+        assert_eq!((who.agent_id.as_str(), who.key.is_none()), (format!("{:#x}", owner.address()).as_str(), true), "the wallet's identity, and no key of the node's signs for it");
         assert_eq!(crate::listing::lister_wallet(&n.chain, n.keys.as_ref()).await.unwrap(), owner.address());
 
         // The node lists a route: kept, unsigned, under no root, and asked of the owner.
