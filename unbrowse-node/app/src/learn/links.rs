@@ -637,7 +637,8 @@ fn held_all(answer: &serde_json::Value, paths: &[String]) -> serde_json::Value {
 /// `route` with the default fields the configured proposer names for its answer (`fields_named`), read from the
 /// answers the two walks got: no site is asked. A call's answer is its JSON; a page's is what the page holds, read
 /// as a call of the route reads it (`page::answer`). The route as it was when no proposer is configured, when an
-/// agent already said which fields are the answer, or when the walk's answer is neither.
+/// agent already said which fields are the answer, when the walk's answer is neither, or when there is no second
+/// walk's answer to hold the naming to.
 pub(super) fn with_proposed_fields(mut route: Route, walked: &Trace, again: Option<&Trace>, goal: &str) -> Route {
     let Some(command) = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty()) else { return route };
     if route.judged.fields || route.write {
@@ -646,14 +647,15 @@ pub(super) fn with_proposed_fields(mut route: Route, walked: &Trace, again: Opti
     let Some(last) = route.graph.steps.last() else { return route };
     let answer_of = |e: &Exchange| e.own_json().or_else(|| e.response_body.as_deref().filter(|_| e.is_main_document()).map(|body| unbrowse_learn::page::answer(body, &e.url).0).filter(|v| !v.is_null()));
     let Some(first) = sighting(walked, last).and_then(answer_of) else { return route };
-    let second = again.and_then(|t| sighting_again(t, last)).and_then(answer_of);
+    // One answer cannot bear a naming out: without the second word's answer nothing is asked and the rule's stay.
+    let Some(second) = again.and_then(|t| sighting_again(t, last)).and_then(answer_of) else { return route };
     let mut propose = |ask: &serde_json::Value| unbrowse_learn::generated::run_agent(&command, &ask.to_string());
-    let named = fields_named(&first, second.as_ref(), goal, &mut propose);
+    let named = fields_named(&first, Some(&second), goal, &mut propose);
     if named.is_empty() {
         eprintln!("   [fields] the proposer named no fields that stand: the rule's defaults stay");
         return route;
     }
-    eprintln!("   [fields] the proposer names {} field(s) as the answer{}: {}", named.len(), if second.is_some() { ", and they differ between the two words' answers" } else { "" }, named.join(", "));
+    eprintln!("   [fields] the proposer names {} field(s) as the answer, and they differ between the two words' answers: {}", named.len(), named.join(", "));
     route.fields = named;
     route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
     let _ = store::save_route(&route);
