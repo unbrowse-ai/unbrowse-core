@@ -294,7 +294,7 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
 
 /// Whether a read landed on another page than the one asked, and that page asks for a password: a site that answers a
 /// lost session with its sign-in page says 200, and only where it landed tells that from the page asked for.
-fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
+pub fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
     let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
     moved && asks_for_a_password(got)
 }

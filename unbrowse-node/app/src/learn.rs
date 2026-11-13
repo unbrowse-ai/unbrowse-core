@@ -3187,7 +3187,11 @@ fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
     let asked = url::Url::parse(url).ok()?;
     let pages = main_pages(trace);
     let last = pages.last()?;
-    unbrowse_learn::answer::detour(&asked, &last.url).then(|| format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()))
+    if unbrowse_learn::answer::detour(&asked, &last.url) {
+        return Some(format!("the site sent the page to {} instead, naming it to come back to (a sign-in or a wall), so no route was kept", last.url.path()));
+    }
+    // Or to another page that asks for a password, naming nothing: the page is for someone signed in.
+    unbrowse_learn::answer::sent_to_sign_in(&asked, last).then(|| format!("the site sent the page to {} instead, which asks for a password: the page is for someone signed in. Sign in first (drive that page, or call the route that signs in), then ask again", last.url.path()))
 }
 
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
@@ -7339,6 +7343,18 @@ mod tests {
         assert_eq!(next_page_linked(&page(r#"<a href="/-/en/s?k=flask&amp;page=2&amp;qid=17">Next</a>"#)).as_deref(), Some("page"), "under the site's language prefix");
         assert_eq!(next_page_linked(&page(r#"<a href="/search/?k=flask&#038;search_page=2">Go to next page</a>"#)).as_deref(), Some("search_page"), "from the site's search page, carrying the ask");
         assert_eq!(next_page_linked(&page(r#"<a href="/s?k=flask&amp;page=2">Next</a><a href="/s?k=flask&amp;size=2">Size 2</a>"#)), None, "two keys say 2: nothing to choose by");
+    }
+
+    /// The walk that exposed it: a page for members, asked as a guest. The site sent the browser to its sign-in page,
+    /// and the agent was told the page "needs clicks or typing". It is told the page is for someone signed in.
+    #[test]
+    fn a_page_for_someone_signed_in_says_so_to_a_guest() {
+        let url = "https://club.example/secure";
+        let form = walked("GET", "https://club.example/login", "<html><body><form><input name=\"username\"><input type=\"password\" name=\"password\"></form></body></html>", true);
+        let why = page_detoured(&Trace { exchanges: vec![form], inputs: Vec::new() }, url);
+        assert!(why.is_some_and(|w| w.contains("asks for a password") && w.contains("Sign in first")));
+        let page = walked("GET", "https://club.example/about", "<html><body><p>About the club</p></body></html>", true);
+        assert_eq!(page_detoured(&Trace { exchanges: vec![page], inputs: Vec::new() }, url), None);
     }
 
     /// The rule's pick for `goal` from a walk of `url` that saw `exchanges`, as `pick_and_keep` makes it.
