@@ -415,6 +415,9 @@ mod tests {
         let keyed = seen("GET", "https://shop.example/api/complete?q=lamp", r#"{"suggestions":["lamp k7Qm2xP9aL4tZ8"]}"#, false);
         let trace = Trace { exchanges: vec![seen("GET", url, "<html></html>", true), keyed], inputs: Vec::new() };
         assert_eq!(another_word(&trace, url, &["lamp".to_string()]), None);
+        let over = seen("GET", "https://shop.example/api/complete?q=lamp", r#"{"suggestions":["lamp %256B%2537%2551%256D%2532%2578%2550%2539"]}"#, false);
+        let trace = Trace { exchanges: vec![seen("GET", url, "<html></html>", true), over], inputs: Vec::new() };
+        assert_eq!(another_word(&trace, url, &["lamp".to_string()]), None, "a key written over is a key");
         let held = vec!["Zx81kQ0pLm".to_string()];
         assert_eq!(page_told("https://shop.example/u/Zx81kQ0pLm/k7Qm2xP9aL4tZ8/search/lamp?t=1", &["lamp".to_string()], &held).as_deref(), Some("shop.example/u/{session}/{session}/search/lamp"));
         let bare = Trace { exchanges: vec![seen("GET", url, "<html></html>", true)], inputs: Vec::new() };
