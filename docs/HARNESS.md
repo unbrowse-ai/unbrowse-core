@@ -8,11 +8,11 @@ Decisions: `decide.site-harness`, `decide.coverage-kpi` (Lewis, 12 November 2026
 
 | Behaviour | Node | Built in | State on this branch |
 |---|---|---|---|
-| recording | `learn.record` | `unbrowse-browser/core/src/session.rs` (the walk's capture) | The walk records requests, answers and sockets. Script sources by hash and storage snapshots are not here yet. |
+| recording | `learn.record` | `unbrowse-browser/core/src/session.rs`, `unbrowse-node/crates/learn/src/recording.rs`, `blobs.rs` | Built: the stack behind each request, every script the page or a worker parsed by hash, each origin's storage at settle and at the end, the sockets. The walk's own probes go by the walk's name and are left out of the script list. |
 | lab | `learn.lab` | not built | |
 | derivation | `learn.derivation` | `unbrowse-node/crates/learn/src/signing.rs` (`Recipe`), `generated.rs`, `slice.rs` | A digest over parts of the request is fitted and proved on the walk; a program is proposed and proved against every sighting. |
 | rung | `learn.rung` | `unbrowse-node/crates/learn/src/rung.rs`, `replay.rs`, `client.rs`, `unbrowse-node/app/src/run.rs` (`made.jsonl`) | Built. |
-| reference | `learn.reference` | `unbrowse-node/crates/learn/src/signing.rs` | A route carries the scripts it needs; by hash is not built. |
+| reference | `learn.reference` | `unbrowse-node/crates/learn/src/blobs.rs`, `signing.rs` | Script bodies are kept once under their hash. A route still carries the scripts it needs by address; carrying them by hash is not built. |
 | isolate | `learn.isolate` | `unbrowse-node/crates/learn/src/sandbox.rs` | The page's scripts run in a runtime with a DOM. The seal (no files, network or processes) is on the security line, not on this branch. |
 | lifetime | `learn.lifetime` | not built | |
 | proposer | `learn.proposer` | `unbrowse-node/crates/learn/src/generated.rs` | At learn time only; a call asks no model, and `made.jsonl` counts it. |
