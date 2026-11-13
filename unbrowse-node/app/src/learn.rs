@@ -2393,14 +2393,18 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
         match body_by_example(trace, root, &others, is_target) {
             Ok(learned) => {
+                // Where a graph says the body, the graph is the body, and every later pass edits it; only a body a graph
+                // cannot say is kept beside the graph, for what the graph cannot say (`body::overlay`).
                 match learned.graph {
                     Ok(said) => {
                         eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&said), counted(&graph));
                         graph = said;
                     }
-                    Err(unsaid) => eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&learned.body)),
+                    Err(unsaid) => {
+                        eprintln!("   [route] learned by example: {}, which a graph cannot say ({unsaid}); the classifier's graph is kept beside it", counted_body(&learned.body));
+                        body = Some(learned.body);
+                    }
                 }
-                body = Some(learned.body);
             }
             Err(why) => eprintln!("   [route] not learned by example, so the classifier's graph stands: {why}"),
         }
@@ -2489,6 +2493,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     }
     let mut route = Route::from_graph(id, what, root.to_string(), graph).ok_or_else(|| "the route has no target step".to_string())?;
     route.body = body;
+    route.offer_the_bodys_slots();
     route.paging = offered.paging.or_else(|| linked.filter(|key| route.inputs.iter().any(|i| i.name == *key && i.optional)).map(|input| unbrowse_learn::paging::Paging::Count { input, step: 1 }));
     // A header the page's own code writes is a value with a producer the walk recorded, not one only a browser can
     // make: the walk's scripts name it, and replay asks the transport to run it (`Class::Script`).
@@ -4910,6 +4915,7 @@ fn what_the_page_took(route: &mut Route, trace: &Trace) {
         return;
     };
     route.inputs = fresh.inputs;
+    route.offer_the_bodys_slots();
     for i in &mut route.inputs {
         let had = kept.iter().find(|k| k.name == i.name);
         i.options = had.map(|k| k.options.clone()).unwrap_or_default();
@@ -7839,32 +7845,22 @@ mod tests {
         asked.locked().iter().rev().find(|t| t.starts_with("/api/search")).cloned().unwrap_or_default()
     }
 
-    /// By example, a route whose body a graph can say keeps both: the graph that says it, and the body beside it. With
-    /// the switch on a call sends what the body says (a fixed text changed in the stored body alone is what goes out);
-    /// with it off, what the graph says.
+    /// By example, a route whose body a graph can say keeps no body: the graph is the body, and every pass after the
+    /// learn edits the graph. A call with the switch on sends what the graph says.
     #[test]
-    fn by_example_a_route_keeps_its_body_beside_the_graph_that_says_it_and_a_call_sends_the_bodys_request() {
-        store::scratch_home("by-example-both");
+    fn by_example_a_body_a_graph_says_is_the_graph_and_no_body_is_kept() {
+        store::scratch_home("by-example-said");
         let (base, asked) = a_shop_on_this_machine();
         let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}&placement=8842190117", word.replace(' ', "+")));
         let root = format!("{base}/search?q=red+lamp");
         let route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
-        let body = route.body.clone().expect("the body is kept");
-        assert_eq!(unbrowse_learn::body::to_graph(&body).map(|g| g.steps.len()), Ok(1), "a graph says it");
-        assert_eq!(route.graph.steps.len(), 1);
-        // The placement the body sends, changed in the body alone.
-        let mut route = route;
-        let hole = route.body.as_mut().unwrap().steps[0].holes.iter_mut().find(|h| h.at == unbrowse_learn::route::Place::Query("placement".into())).expect("the placement's hole");
-        hole.ways = vec![unbrowse_learn::route::Way { rung: 0, expr: unbrowse_learn::route::Expr::text("1111111111") }];
+        assert!(route.body.is_none(), "a body a graph says is not kept beside it");
+        assert_eq!(route.graph.steps.len(), 1, "the graph the body is said as");
         store::save_route(&route).unwrap();
         let chair = HashMap::from([("q".to_string(), "chair".to_string())]);
         let on = crate::run::calling_the_body(true, || crate::run::call(&route.id, &chair, "You")).unwrap();
         assert!(on.ok, "{:?}", on.error);
-        assert!(last_search(&asked).contains("placement=1111111111") && last_search(&asked).contains("q=chair"), "the body's request: {}", last_search(&asked));
-        let off = crate::run::calling_the_body(false, || crate::run::call(&route.id, &chair, "You")).unwrap();
-        assert!(off.ok, "{:?}", off.error);
-        assert!(last_search(&asked).contains("placement=8842190117"), "the graph's request: {}", last_search(&asked));
-        assert!(store::load_route(&route.id).unwrap().body.is_some(), "a call keeps the body");
+        assert!(last_search(&asked).contains("placement=8842190117") && last_search(&asked).contains("q=chair"), "{}", last_search(&asked));
     }
 
     /// The first site driven live through the node: a search box hands its word to the address with a plus for each
@@ -7884,7 +7880,20 @@ mod tests {
         let unsaid = unbrowse_learn::body::to_graph(&body).expect_err("no graph says a value written twice over");
         let off = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, false).unwrap();
         assert!(off.body.is_none(), "with the switch off a learn keeps no body");
-        assert_eq!(serde_json::to_string(&route.clone().shown()).unwrap(), serde_json::to_string(&off).unwrap(), "the classifier's graph stands ({unsaid})");
+        // The route offers what its body asks and its graph takes no input for: the word, optional, as walked.
+        assert!(off.inputs.is_empty(), "the classifier's graph takes no input: {:?}", off.inputs);
+        assert_eq!(route.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref(), i.optional)).collect::<Vec<_>>(), [("q", Some("red lamp"), true)]);
+        let mut graphs = route.clone().shown();
+        graphs.inputs = off.inputs.clone();
+        // The page a signing bridge boots is written with the caller's value where the route takes one: now it does.
+        assert_eq!(route.graph.page.as_deref(), Some(format!("{base}/search?q={{q}}").as_str()));
+        graphs.graph.page = off.graph.page.clone();
+        let (ours, theirs) = (serde_json::to_value(&graphs).unwrap(), serde_json::to_value(&off).unwrap());
+        let parted: Vec<String> = ours.as_object().unwrap().iter().filter(|(k, v)| theirs.get(k.as_str()) != Some(*v)).flat_map(|(k, v)| match v.as_object() {
+            Some(inner) => inner.iter().filter(|(j, w)| theirs[k.as_str()].get(j.as_str()) != Some(*w)).map(|(j, w)| format!("{k}.{j} = {w} against {}", theirs[k.as_str()][j.as_str()])).collect::<Vec<_>>(),
+            None => vec![k.clone()],
+        }).collect();
+        assert!(parted.is_empty(), "the classifier's graph stands ({unsaid}); the routes part at {parted:?}");
         store::save_route(&route).unwrap();
         let chair = HashMap::from([("q".to_string(), "green chair".to_string())]);
         let on = crate::run::calling_the_body(true, || crate::run::call(&route.id, &chair, "You")).unwrap();
@@ -7895,6 +7904,33 @@ mod tests {
         let by_graph = crate::run::calling_the_body(false, || crate::run::call(&route.id, &chair, "You")).unwrap();
         assert!(!by_graph.ok && by_graph.error.as_deref().is_some_and(|e| e.contains("needs a browser")), "{:?}", by_graph.error);
         assert_eq!(searches(&asked), before, "the graph sent no search of its own");
+    }
+
+    /// The live run that exposed it: a pass after the learn (reading on to the next page) opened an input on the graph
+    /// that the body, written before it, knows nothing of. What runs is the graph with the body's own hole laid over
+    /// it, so a call for the next page sends the page's handle, and the word as the page writes it; the body's word
+    /// stays one of the route's inputs through the pass's rewriting of them.
+    #[test]
+    fn by_example_a_call_for_the_next_page_sends_what_a_later_pass_opened_through_the_body() {
+        store::scratch_home("by-example-next-page");
+        let (base, asked) = a_shop_on_this_machine();
+        let twice = |word: &str| url::form_urlencoded::byte_serialize(word.replace(' ', "+").as_bytes()).collect::<String>().replace('%', "%25");
+        let (first, history) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}", twice(word)));
+        let root = format!("{base}/search?q=red+lamp");
+        let mut route = route_of_by(&first, 1, "search the shop", &root, true, &[], &history, true).unwrap();
+        assert!(route.body.is_some());
+        // The paging pass, as it writes the graph and the route's inputs again (`what_the_page_took`).
+        let step = route.graph.steps.last_mut().unwrap();
+        unbrowse_learn::paging::place_optional(step, &unbrowse_learn::Loc::Query("page_handle".into()), "page_handle", None);
+        route.inputs = Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap().inputs;
+        route.offer_the_bodys_slots();
+        assert_eq!(route.inputs.iter().map(|i| i.name.as_str()).collect::<std::collections::BTreeSet<_>>(), ["page_handle", "q"].into_iter().collect());
+        store::save_route(&route).unwrap();
+        let next = HashMap::from([("q".to_string(), "green chair".to_string()), ("page_handle".to_string(), "after-6".to_string())]);
+        let called = crate::run::calling_the_body(true, || crate::run::call(&route.id, &next, "You")).unwrap();
+        assert!(called.ok, "{:?}", called.error);
+        let sent = last_search(&asked);
+        assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
     }
 
     /// The walk that exposed it: a hotel search whose page the site first held back (202, a check's script in it) and

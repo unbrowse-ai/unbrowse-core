@@ -799,6 +799,135 @@ pub fn to_graph(body: &route::Route) -> Result<Graph, Unsaid> {
     Ok(graph)
 }
 
+/// Whether a graph says `hole` of `step` as the body does, read as [`to_graph`] reads a hole: a class of a graph's
+/// field means its first way, and the graph's own reading of that field (`step_of`) gives the hole's ways back, or,
+/// for a word held in a longer value or a reading of the clock, fills it in one way by what that way comes to. Only
+/// the hole is asked: whether its step is a page's, or keeps its reply a while, is the step's.
+pub fn a_graph_says(body: &route::Route, step: &route::Step, hole: &route::Hole) -> bool {
+    let mut alone = step.clone();
+    alone.holes = vec![hole.clone()];
+    alone.page = false;
+    alone.lifetime = None;
+    let Ok((said, by_its_ways)) = graph_step(body, &alone) else { return false };
+    let graph = Graph { steps: vec![said], ..Graph::default() };
+    let back = step_of(&graph, &graph.steps[0]);
+    let Some(theirs) = back.holes.iter().find(|h| h.at == hole.at) else { return false };
+    match by_its_ways.first() {
+        Some(true) => hole.ways == theirs.ways && hole.open == theirs.open && hole.over == theirs.over,
+        Some(false) => hole.ways.len() == 1,
+        None => false,
+    }
+}
+
+/// Each slot `body` asks, whether it is secret, and the value the walk gave it where a way says it (a slot's
+/// fallback): what a route that keeps the body offers its callers.
+pub fn asked_as_walked(body: &route::Route) -> Vec<(String, bool, Option<String>)> {
+    let ways: Vec<&Expr> = body.steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()).collect();
+    body.asked()
+        .into_iter()
+        .map(|name| {
+            let secret = body.slots.iter().any(|s| s.name == name && s.secret);
+            let walked = ways.iter().find_map(|e| match e {
+                Expr::Slot { name: n, or: Some(was), .. } if n == name => Some(was.clone()),
+                _ => None,
+            });
+            (name.to_string(), secret, walked)
+        })
+        .collect()
+}
+
+/// What runs where a route keeps the body it was learned as beside its graph: the graph, said as a body, with the
+/// stored body's holes a graph cannot say laid over it ([`overlay`]).
+#[derive(Clone, Debug)]
+pub struct Overlaid {
+    pub body: route::Route,
+    /// The holes laid over the graph's, by step and place.
+    pub laid: Vec<(String, Place)>,
+    /// The stored body's holes a graph cannot say that had nowhere to go, and why.
+    pub dropped: Vec<String>,
+}
+
+/// Whether two steps are the same call: the same method, and the same address, piece for piece, but where either makes
+/// a piece for each call.
+fn the_same_call(a: &route::Step, b: &route::Step) -> bool {
+    let pieces = |url: &str| url.split('?').next().unwrap_or_default().split('/').map(String::from).collect::<Vec<_>>();
+    let made = |piece: &str| piece.starts_with("{path[");
+    let (ours, theirs) = (pieces(&a.url), pieces(&b.url));
+    a.method.eq_ignore_ascii_case(&b.method) && ours.len() == theirs.len() && ours.iter().zip(&theirs).all(|(p, q)| p == q || made(p) || made(q))
+}
+
+/// The body a call runs, from the route's graph as it stands and the body it was learned as (`stored`).
+///
+/// The graph carries every pass the node makes after a learn (a page input for reading on, a shorter chain, a header
+/// moved to the jar, a word the site hears inside a longer value), and other passes are added all the time; a body
+/// written before them knows none of them. So the graph is what runs, said as a body ([`from_graph`]), and the stored
+/// body says only what a graph cannot: each of its holes that a graph does not say ([`a_graph_says`]) takes the place
+/// of the graph's hole at the same place of the same step, the step that is the same call (the learners number a
+/// walk's calls each its own way), reading what it reads from the graph's steps. Every other hole, every step, the slots and the answer are
+/// the graph's. A hole whose step the graph no longer has, whose place the graph's step no longer sends, or that reads
+/// a step the graph no longer has, is dropped and said. A step the graph reads as the page's to make only for values
+/// it could not say, all of which the body says, is the body's to make. With no stored body, or none of its holes
+/// laid, the body is the graph's own, which runs as the graph does.
+pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
+    let mut body = from_graph(graph, stored.map_or("", |b| b.site.as_str()));
+    let (mut laid, mut dropped) = (Vec::new(), Vec::new());
+    let Some(stored) = stored else { return Overlaid { body, laid, dropped } };
+    // Each stored step is the graph's step that is the same call: the two learners number one walk's calls otherwise
+    // (the classifier counts only the calls it keeps), so a step is known by what it asks, in the walk's order.
+    let mut taken: Vec<usize> = Vec::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    for step in &stored.steps {
+        if let Some(n) = (0..body.steps.len()).find(|n| !taken.contains(n) && the_same_call(step, &body.steps[*n])) {
+            taken.push(n);
+            names.insert(step.id.clone(), body.steps[n].id.clone());
+        }
+    }
+    for step in &stored.steps {
+        for hole in step.holes.iter().filter(|h| !a_graph_says(stored, step, h)) {
+            let Some(id) = names.get(&step.id) else {
+                dropped.push(format!("step {}, {}: the graph has no such call", step.id, hole.at));
+                continue;
+            };
+            if let Some(gone) = hole.ways.iter().flat_map(|w| w.expr.reads()).find(|read| !names.contains_key(*read)) {
+                dropped.push(format!("step {}, {}: it reads step {gone}, which the graph has no longer", step.id, hole.at));
+                continue;
+            }
+            let renamed = route::Hole { ways: hole.ways.iter().map(|w| Way { rung: w.rung, expr: w.expr.with_steps_renamed(&|read| names[read].clone()) }).collect(), ..hole.clone() };
+            let theirs = body.steps.iter_mut().find(|s| s.id == *id).expect("a named step is the graph's");
+            match theirs.holes.iter_mut().find(|h| h.at == hole.at) {
+                Some(at) => {
+                    *at = renamed;
+                    laid.push((id.clone(), hole.at.clone()));
+                }
+                None => dropped.push(format!("step {}, {}: the graph's step sends nothing there", step.id, hole.at)),
+            }
+        }
+    }
+    // A step the graph says the page makes only for values the body now says is not the page's to make: the graph read
+    // those values as made by the page's code because it could not say them, and the body does. One the walk saw the
+    // page make whole, or that needs the browser for anything else, still is.
+    for step in &graph.steps {
+        let id = step_id(step.exchange);
+        let laid_here = |loc: &Loc| laid.iter().any(|(at, place)| *at == id && *place == place_of(loc));
+        if !laid.iter().any(|(at, _)| *at == id) {
+            continue;
+        }
+        let made: Vec<&Loc> = step.fields.iter().filter(|f| matches!(f.class, Class::Script { .. } | Class::Computed)).map(|f| &f.loc).chain(step.page_producers.iter().map(|p| &p.loc)).collect();
+        let still = step.page_signed || (made.is_empty() && step.needs_browser) || made.iter().any(|loc| !laid_here(loc));
+        if let Some(ours) = body.steps.iter_mut().find(|s| s.id == id) {
+            ours.page = still;
+        }
+    }
+    // A slot a laid hole asks that the graph does not, as the stored body has it.
+    let asked: Vec<String> = laid.iter().filter_map(|(id, at)| body.step(id).and_then(|s| s.holes.iter().find(|h| h.at == *at))).flat_map(|h| h.ways.iter().flat_map(|w| w.expr.slots())).map(String::from).collect();
+    for name in asked {
+        if !body.slots.iter().any(|s| s.name == name) {
+            body.slots.push(stored.slots.iter().find(|s| s.name == name).cloned().unwrap_or(route::Slot { name, secret: false, example: None, choices: Vec::new() }));
+        }
+    }
+    Overlaid { body, laid, dropped }
+}
+
 /// The graph the node's caller runs a body by, where the body builds every request itself (`replay::replay_body`):
 /// what the caller's loop reads of a step besides its request, and nothing more. It never refuses: a body a graph
 /// cannot say (a value written one way after another, a value picked from a list) has a skeleton all the same.
@@ -1396,6 +1525,143 @@ pub(crate) mod tests {
 
     fn asked(q: &str) -> HashMap<String, String> {
         HashMap::from([("q".to_string(), q.to_string())])
+    }
+
+    /// The word written with a plus for each space, then percent-encoded: a way no graph says.
+    fn written_twice() -> Expr {
+        Expr::Written { of: Box::new(Expr::Written { of: Box::new(Expr::Slot { name: "q".into(), or: Some("red lamp".into()), optional: false }), how: route::How::Plus }), how: route::How::Percent }
+    }
+
+    /// A graph's script step at `path` of shop.example, as exchange `n`, with these fields (JSON as a route file holds
+    /// them).
+    fn graph_step_at(n: usize, path: &str, fields: serde_json::Value, answer: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "exchange": n, "method": "GET", "status": 200, "url": format!("https://shop.example{path}"), "fields": fields, "needs_browser": false, "response_shape": crate::graph::shape(answer) })
+    }
+
+    fn the_graph(steps: Vec<serde_json::Value>) -> Graph {
+        serde_json::from_value(serde_json::json!({ "provisional": false, "steps": steps })).unwrap()
+    }
+
+    fn query_input(key: &str, name: &str, default: &str) -> serde_json::Value {
+        serde_json::json!({ "loc": { "in": "query", "key": key }, "class": "input", "name": name, "secret": false, "default": default })
+    }
+
+    fn sent_query(sent: &str, key: &str) -> Option<String> {
+        let url: url::Url = sent.split(' ').nth(1)?.parse().ok()?;
+        url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+    }
+
+    /// A pass that opened an optional input on the graph after the body was written (the next page's handle) is in
+    /// what runs: the overlay is the graph with the body's own hole laid over it, so a call for the next page sends the
+    /// handle, and the word as the body writes it.
+    #[test]
+    fn a_slot_a_later_pass_opened_on_the_graph_is_sent_through_the_body() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let stored = body_of(vec![script_step("x0", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice())], &items)]);
+        let mut graph = the_graph(vec![graph_step_at(0, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "red lamp")]), &items)]);
+        crate::paging::place_optional(&mut graph.steps[0], &Loc::Query("page_handle".into()), "page_handle", None);
+        let laid = overlay(&graph, Some(&stored));
+        assert_eq!(laid.laid, vec![("x0".to_string(), Place::Query("q".into()))]);
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), ..Kept::default() };
+        let next = HashMap::from([("q".to_string(), "red lamp".to_string()), ("page_handle".to_string(), "after-6".to_string())]);
+        crate::replay::replay_body(&laid.body, &next, &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sent_query(&site.sent[0], "page_handle").as_deref(), Some("after-6"), "{}", site.sent[0]);
+        assert_eq!(sent_query(&site.sent[0], "q").as_deref(), Some("red%2Blamp"));
+        // The first page, asked without the handle, sends none.
+        crate::replay::replay_body(&laid.body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sent_query(&site.sent[1], "page_handle"), None, "{}", site.sent[1]);
+    }
+
+    /// A hole a graph cannot say is the stored body's in what runs; one a graph says is the graph's, whatever the
+    /// body wrote there.
+    #[test]
+    fn a_hole_a_graph_cannot_say_survives_the_overlay() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let own = a_hole(Place::Query("lang".into()), Expr::text("de"));
+        let stored = body_of(vec![script_step("x0", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice()), own.clone()], &items)]);
+        assert!(!a_graph_says(&stored, &stored.steps[0], &stored.steps[0].holes[0]) && a_graph_says(&stored, &stored.steps[0], &own));
+        let graph = the_graph(vec![graph_step_at(0, "/api/search?q={q}&lang=en", serde_json::json!([query_input("q", "q", "red lamp"), { "loc": { "in": "query", "key": "lang" }, "class": "constant", "value": "en", "origin": null }]), &items)]);
+        let laid = overlay(&graph, Some(&stored));
+        let hole = |at: &str| laid.body.steps[0].holes.iter().find(|h| h.at == Place::Query(at.into())).cloned().unwrap();
+        assert_eq!(hole("q"), stored.steps[0].holes[0], "the body's own way");
+        assert_eq!(hole("lang").ways[0].expr, Expr::text("en"), "the graph's, as it stands");
+        // A body whose every hole a graph says lays nothing: what runs is the graph's own.
+        assert!(overlay(&graph, Some(&body_of(vec![script_step("x0", "/api/search", vec![own], &items)]))).laid.is_empty());
+    }
+
+    /// A step the graph reads as the page's to make only because it could not say one value (it reads that value as
+    /// computed by the page's code) is the body's to make once the body says the value: plain, no browser. One the walk
+    /// saw the page make whole is still the page's.
+    #[test]
+    fn a_step_the_page_made_only_for_a_value_the_body_says_is_the_bodys() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let stored = body_of(vec![script_step("x0", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice())], &items)]);
+        let computed = serde_json::json!([{ "loc": { "in": "query", "key": "q" }, "class": "computed" }]);
+        let graph = the_graph(vec![graph_step_at(0, "/api/search?q={q}", computed.clone(), &items)]);
+        assert!(graph.steps[0].is_page_signed() && from_graph(&graph, "shop.example").steps[0].page);
+        let laid = overlay(&graph, Some(&stored));
+        assert!(!laid.body.steps[0].page, "the body says the value the page was to make");
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), ..Kept::default() };
+        crate::replay::replay_body(&laid.body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sent_query(&site.sent[0], "q").as_deref(), Some("red%2Blamp"));
+        let mut whole = graph.clone();
+        whole.steps[0].page_signed = true;
+        assert!(overlay(&whole, Some(&stored)).body.steps[0].page, "a step the page makes whole stays the page's");
+    }
+
+    /// The two learners number a walk's calls each its own way (the classifier counts only the calls it keeps; the
+    /// lab, every call of the walk): a stored step is the graph's step that makes the same call, whatever either names
+    /// it, and what a laid hole reads is read from the graph's step that is the same call.
+    #[test]
+    fn a_step_is_known_by_the_call_it_makes_not_by_its_number() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let reads = Expr::Written { of: Box::new(Expr::Written { of: Box::new(Expr::Read { step: "x14".into(), at: route::At::Json { pointer: "/token".into() } }), how: route::How::Plus }), how: route::How::Percent };
+        let token = script_step("x14", "/api/token", vec![], &serde_json::json!({ "token": "a b" }));
+        let search = script_step("x15", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice()), a_hole(Place::Header("x-token".into()), reads)], &items);
+        let stored = body_of(vec![token, search]);
+        let header = serde_json::json!({ "loc": { "in": "header", "key": "x-token" }, "class": "constant", "value": "a b", "origin": null });
+        let graph = the_graph(vec![graph_step_at(0, "/api/token", serde_json::json!([]), &serde_json::json!({ "token": "a b" })), graph_step_at(1, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "red lamp"), header]), &items)]);
+        let laid = overlay(&graph, Some(&stored));
+        assert_eq!(laid.laid, vec![("x1".to_string(), Place::Query("q".into())), ("x1".to_string(), Place::Header("x-token".into()))], "{:?}", laid.dropped);
+        let mut site = Kept { replies: HashMap::from([("/api/token".to_string(), r#"{"token":"a b"}"#.to_string()), ("/api/search".to_string(), items.to_string())]), ..Kept::default() };
+        crate::replay::replay_body(&laid.body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert!(site.sent[1].contains(r#""x-token", "a%2Bb""#), "read from the graph's step that is the same call: {}", site.sent[1]);
+    }
+
+    /// A step a shorter chain cut from the graph is not run, whatever the body said of it, and a hole of the body
+    /// that read it has nothing to read and is dropped, said; the call's own hole a graph cannot say still runs.
+    #[test]
+    fn a_step_a_shorter_chain_cut_is_not_run() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let token = script_step("x0", "/api/token", vec![a_hole(Place::Query("q".into()), written_twice())], &serde_json::json!({ "token": "t" }));
+        let reads = Expr::Written { of: Box::new(Expr::Written { of: Box::new(Expr::Read { step: "x0".into(), at: route::At::Json { pointer: "/token".into() } }), how: route::How::Plus }), how: route::How::Percent };
+        let search = script_step("x1", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice()), a_hole(Place::Header("x-token".into()), reads)], &items);
+        let stored = body_of(vec![token, search]);
+        let graph = the_graph(vec![graph_step_at(1, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "red lamp"), { "loc": { "in": "header", "key": "x-token" }, "class": "constant", "value": "t", "origin": null }]), &items)]);
+        let laid = overlay(&graph, Some(&stored));
+        assert_eq!(laid.body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x1"]);
+        assert_eq!(laid.laid, vec![("x1".to_string(), Place::Query("q".into()))]);
+        assert_eq!(laid.dropped.len(), 2, "{:?}", laid.dropped);
+        assert!(laid.dropped.iter().any(|d| d.contains("no such call")) && laid.dropped.iter().any(|d| d.contains("reads step x0")), "{:?}", laid.dropped);
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), ..Kept::default() };
+        crate::replay::replay_body(&laid.body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(site.sent.len(), 1);
+        assert!(site.sent[0].contains("/api/search") && site.sent[0].contains(r#""x-token", "t""#), "{}", site.sent[0]);
+    }
+
+    /// A header a pass moved to the jar after the body was written (the page's token, which the graph names and the
+    /// jar keeps) is read from the jar in what runs, where the body had kept the walk's value as its own text.
+    #[test]
+    fn a_header_moved_to_the_jar_is_read_from_the_jar() {
+        let items = serde_json::json!({ "items": [{ "name": "red lamp" }] });
+        let walked = a_hole(Place::Header("authorization".into()), Expr::text("Bearer tok_5f4e3d2c1b0a"));
+        let stored = body_of(vec![script_step("x0", "/api/search", vec![a_hole(Place::Query("q".into()), written_twice()), walked], &items)]);
+        let graph = the_graph(vec![graph_step_at(0, "/api/search?q={q}", serde_json::json!([query_input("q", "q", "red lamp"), { "loc": { "in": "header", "key": "authorization" }, "class": "minted", "name": "authorization" }]), &items)]);
+        let laid = overlay(&graph, Some(&stored));
+        let mut site = Kept { replies: HashMap::from([("/api/search".to_string(), items.to_string())]), jar: true, ..Kept::default() };
+        crate::replay::replay_body(&laid.body, &asked("red lamp"), &mut site).unwrap_or_else(|e| panic!("{e}"));
+        assert!(site.sent[0].contains(r#""authorization", "held-authorization""#) && !site.sent[0].contains("tok_5f4e3d2c1b0a"), "{}", site.sent[0]);
+        assert_eq!(sent_query(&site.sent[0], "q").as_deref(), Some("red%2Blamp"));
     }
 
     /// A word the page writes one way and then another (a plus for each space, then the whole percent-encoded, as a

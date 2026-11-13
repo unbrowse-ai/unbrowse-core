@@ -1522,27 +1522,48 @@ pub fn walked_cookies(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)>
 /// A value shorter than this is found in some answer by chance, and says nothing of where it came from.
 const MIN_ISSUED: usize = 16;
 
+/// A value a call handed the page during this very visit (a challenge's answer, in the response that issued it): it
+/// was made for the visit, not kept from before it, and sent again later it is refused. It is the page's to make, so
+/// the step needs the page, and the jar never holds it.
+fn issued_this_visit(trace: &Trace, value: &str) -> bool {
+    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)))
+}
+
+/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
+/// repeated a value (session state: a token the session keeps, rotated now and then). One different on every request
+/// is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
+    let (mut sent, mut values) = (0usize, std::collections::HashSet::new());
+    for s in trace.exchanges.iter().flat_map(slots) {
+        if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
+            sent += 1;
+            values.insert(s.value);
+        }
+    }
+    (sent == 1 || values.len() < sent) && values.contains(value)
+}
+
+/// Whether the header `name`, which the call at `i` of `trace` sends as `value`, is the session's: the jar keeps it,
+/// and a route only names it. As [`session_headers`] decides it of a graph's field: a value one sighting cannot source
+/// (no earlier answer, no script of the page, no piece of what the caller sent, not a word or a value too short to
+/// trace), or the session's own anti-forgery header; that no answer handed the page during this visit; and that the
+/// walk sent once or kept across its requests. A header the browser writes by itself is the browser's.
+pub(crate) fn a_session_header(trace: &Trace, i: usize, name: &str, value: &str, host: Option<&str>) -> bool {
+    if crate::slots::is_browser_header(name) {
+        return false;
+    }
+    match classify_single(trace, i, value, host) {
+        Class::Minted { name: minted } => minted.eq_ignore_ascii_case(name),
+        Class::Unconfirmed { .. } => !issued_this_visit(trace, value) && held_across(trace, name, value),
+        _ => false,
+    }
+}
+
 pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
     // What the walk sent for each header, across every request it made: a name whose value held is the session's (a
     // bearer token, an API key it kept); one whose value changed per call is the page's to compute — a signature —
     // and stays in the graph for a producer or a recipe to be fitted to.
-    // How many times the walk sent each header, and how many different values it had: a value some request repeated
-    // is session state (a token the session keeps, rotated now and then); one that is different on every request is
-    // the page's to compute, per call (a signature).
-    let mut in_walk: HashMap<String, (usize, std::collections::HashSet<String>)> = HashMap::new();
-    for ex in &trace.exchanges {
-        for s in slots(ex) {
-            if let Loc::Header(name) = s.loc {
-                let held = in_walk.entry(name.to_ascii_lowercase()).or_default();
-                held.0 += 1;
-                held.1.insert(s.value.clone());
-            }
-        }
-    }
-    // A value a call handed the page during this very visit (a challenge's answer, in the response that issued it)
-    // was made for the visit, not kept from before it: sent again later it is refused. It is the page's to make, so
-    // the step needs the page, and the jar never holds it.
-    let issued = |value: &str| value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)));
+    let issued = |value: &str| issued_this_visit(trace, value);
     for step in graph.steps.iter_mut() {
         let mut made = false;
         for f in step.fields.iter_mut() {
@@ -1570,7 +1591,7 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
             let v = v?;
             // One request only, or a value the walk repeated: the session's. Every request a different value: the
             // page's, kept for a producer or a recipe.
-            in_walk.get(&k).is_some_and(|(n, vals)| (*n == 1 || vals.len() < *n) && vals.contains(&v)).then_some((k, v))
+            held_across(trace, &k, &v).then_some((k, v))
         })
         .collect();
     for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {

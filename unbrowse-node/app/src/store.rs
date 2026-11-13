@@ -574,6 +574,19 @@ impl Route {
         self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
     }
 
+    /// The slots the route's body asks that its graph takes no input for, offered as the route's own: optional, with
+    /// the walk's value as the default, so a caller's value for one reaches the body (`inputs_for` hands on only what
+    /// a route takes). A secret keeps no value here, as a graph's secret input keeps none but a vault login's name.
+    pub fn offer_the_bodys_slots(&mut self) {
+        let Some(body) = &self.body else { return };
+        for (name, secret, walked) in unbrowse_learn::body::asked_as_walked(body) {
+            if !self.inputs.iter().any(|i| i.name == name) {
+                let default = walked.filter(|v| !secret || crate::vault::is_ref(v));
+                self.inputs.push(RouteInput { name, secret, default, file: false, optional: true, options: Vec::new() });
+            }
+        }
+    }
+
     /// The route as it is shown off the node's own records (the owner's window and SDKs): without the body it was
     /// learned as, which holds the walk's own values and never leaves the node.
     pub fn shown(mut self) -> Self {

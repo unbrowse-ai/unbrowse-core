@@ -113,16 +113,30 @@ impl RouteClient {
         Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None }
     }
 
-    /// Runs `body` in the graph's place: each step's request is the one the body's own step builds
-    /// (`replay::replay_body_ledgered`), and the run reads everything else off the body's skeleton with the graph's
-    /// page context on it (`body::skeleton_beside`). The session store, a heal, the door, a sign-in and the browser
-    /// read the graph as they do without a body. A body this build will not run (one it refuses, or one whose answer
-    /// is not its last step, which a run reads as its target) is left out, and the graph runs, saying why.
-    pub fn with_body(mut self, body: unbrowse_route::Route) -> Self {
-        let unrun = body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)));
+    /// Runs the body the route was learned as (`stored`) where it says what the graph cannot: the graph as it stands,
+    /// said as a body, with the stored body's holes a graph cannot say laid over it (`body::overlay`), so every pass
+    /// the node made on the graph after the learn is in what runs. Each step's request is that body's
+    /// (`replay::replay_body_ledgered`), and the run reads everything else off its skeleton with the graph's page
+    /// context on it (`body::skeleton_beside`). The session store, a heal, the door, a sign-in and the browser read
+    /// the graph as they do without a body. One `[call]` line says what of the stored body had nowhere to go; where
+    /// nothing of it is left that the graph cannot say, or the body is one this build will not run, the graph runs.
+    pub fn with_body(mut self, stored: unbrowse_route::Route) -> Self {
+        let laid = crate::body::overlay(&self.graph, Some(&stored));
+        let body = laid.body;
+        let unrun = if laid.laid.is_empty() {
+            Some("nothing is left of it that the graph cannot say".to_string())
+        } else {
+            body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)))
+        };
+        let dropped = if laid.dropped.is_empty() { String::new() } else { format!("; dropped from it: {}", laid.dropped.join("; ")) };
         match unrun {
-            Some(why) => eprintln!("   [call] the route's body is not run, so its graph is: {why}"),
-            None => self.body = Some(body),
+            Some(why) => eprintln!("   [call] the route's body is not run, so its graph is: {why}{dropped}"),
+            None => {
+                if !dropped.is_empty() {
+                    eprintln!("   [call] the route's body runs with {} of its holes laid over the graph{dropped}", laid.laid.len());
+                }
+                self.body = Some(body);
+            }
         }
         self
     }

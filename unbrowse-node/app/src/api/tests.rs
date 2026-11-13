@@ -1,5 +1,34 @@
 use super::*;
 
+/// A route learned by example whose body asks a word its graph takes no input for (the classifier read the word as
+/// made by the page's code) offers it as an input of its own, optional, with the walk's word as its default: the
+/// route answers the page for another word (`fits`), and an agent's word for it is handed on (`inputs_for`). A node
+/// with the switch off runs the graph, and says the word is ignored (`ignored_inputs`, by `unreached`); one with it
+/// on runs the body, which sends it.
+#[test]
+fn a_route_learned_by_example_offers_what_its_body_asks() {
+    let graph: unbrowse_learn::Graph = serde_json::from_value(json!({ "provisional": false, "steps": [{ "exchange": 0, "method": "GET", "status": 200,
+        "url": "https://shop.example/api/search?q={q}", "needs_browser": true, "response_shape": { "items": "array" },
+        "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "computed" }] }] }))
+    .unwrap();
+    let mut route = store::Route::from_graph("found".into(), "search the shop".into(), "https://shop.example/search?q=red+lamp".into(), graph.clone()).unwrap();
+    assert!(route.inputs.is_empty(), "the graph takes no input");
+    let mut body = unbrowse_learn::body::from_graph(&graph, "shop.example");
+    let word = unbrowse_learn::route::Expr::Slot { name: "q".into(), or: Some("red lamp".into()), optional: false };
+    let twice = unbrowse_learn::route::Expr::Written { of: Box::new(unbrowse_learn::route::Expr::Written { of: Box::new(word), how: unbrowse_learn::route::How::Plus }), how: unbrowse_learn::route::How::Percent };
+    body.steps[0].holes[0].ways = vec![unbrowse_learn::route::Way { rung: 0, expr: twice }];
+    let page = "https://shop.example/search?q=green+chair";
+    assert!(!goal::fits(&route, page), "a route that takes no word does not answer another word's page");
+    route.body = Some(body);
+    route.offer_the_bodys_slots();
+    assert_eq!(route.inputs.iter().map(|i| (i.name.as_str(), i.default.as_deref(), i.optional)).collect::<Vec<_>>(), [("q", Some("red lamp"), true)]);
+    assert!(goal::fits(&route, page));
+    assert_eq!(goal::inputs_for(&route, page, HashMap::new()).get("q").map(String::as_str), Some("green chair"));
+    let given = HashMap::from([("q".to_string(), "green chair".to_string())]);
+    assert_eq!(crate::run::calling_the_body(false, || goal::unreached(&route, &given)), ["q"], "a node running the graph says it ignores the word");
+    assert!(crate::run::calling_the_body(true, || goal::unreached(&route, &given)).is_empty(), "a node running the body sends it");
+}
+
 /// What an agent is shown of a route (a search's, an open's, a `do`'s reply) says nothing of the body it was learned
 /// as: the body holds the walk's own values.
 #[test]
