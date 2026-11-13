@@ -373,11 +373,14 @@ owner's own account.
   names of its answer's fields and what it sent, each value cut to 80 characters (`learn/sitegraph.rs`,
   `learn/trial.rs`). What the site gave the session to hand back (a cookie's value, a token an answer delivered:
   `provenance::session_values`) is named `{session}` there, a value of the address's query that was not asked is
-  named by its key alone, and no header or cookie is included. What still reaches it: the caller's own values, the
-  address's path, and values a call sent that the walk cannot trace to the session (shorter than six characters, a
-  plain word, or made by the page's code). Words the page offers are the page's text, so a page can write to that
-  program's input; its answer is used only as a word to ask the site or as the number of a call the walk already
-  holds. The program runs as the owner and sends what it is given wherever the owner pointed it.
+  named by its key alone, and no header or cookie is included. A piece of an address (the page's, or a call's)
+  is named the same way when it carries what the session holds, however many times the address wrote it over, or
+  when it is written as a key and not as a word: a long run of hex, or a long unbroken run of letters and digits
+  together. A word the page offers that carries either is not passed on. What still reaches it: the caller's own
+  values, the words of the address's path, and values a call sent that the walk cannot trace to the session and that
+  do not read as a key (shorter than six characters, a plain word, or a short value the page's code made or kept in
+  its storage). Words the page offers are the page's text, so a page can write to that program's input; its answer
+  is used only as a word to ask the site or as the number of a call the walk already holds. The program runs as the owner and sends what it is given wherever the owner pointed it.
   It is also shown a kept route's chain of calls (`learn/links.rs`): each step's address, and the values it sends
   that are not plainly fixed, cut to 60 characters. There too a value the session holds is told by its shape alone
   (`{session}`, its length, what it is written in). What it says of the chain (keep a value, fix it as the walk

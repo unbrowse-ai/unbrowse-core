@@ -83,6 +83,13 @@ fn stored_as(stored: &unbrowse_learn::sandbox::Storage, value: &str) -> Option<S
     stored.local.iter().chain(stored.session.iter()).find(|(_, kept)| kept.as_str() == value || kept.trim_matches('"') == value).map(|(key, _)| key.clone())
 }
 
+/// Whether `text` is, carries, or is a piece of something the page keeps in its storage: kept whole inside a longer
+/// value a request sends, or sent as one part of what is kept.
+fn of_the_store(stored: &unbrowse_learn::sandbox::Storage, text: &str) -> bool {
+    let kept: Vec<String> = stored.local.values().chain(stored.session.values()).map(|k| k.trim_matches('"').to_string()).filter(|k| k.chars().count() >= 8).collect();
+    super::sitegraph::of_the_session(text, &kept) || (text.chars().count() >= 8 && kept.iter().any(|k| k.contains(text)))
+}
+
 pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sandbox::Storage, goal: &str) -> serde_json::Value {
     let home = graph.steps.last().and_then(|s| unbrowse_learn::replay::step_host(&s.url)).unwrap_or_default();
     let step_of = |exchange: usize| graph.steps.iter().position(|s| s.exchange == exchange);
@@ -92,11 +99,14 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
     let held = unbrowse_learn::provenance::session_values(walked);
     let cut = |v: String| {
         // What the page keeps in its storage is the session's too, as an agent's script is shown it.
-        if held.iter().any(|h| v.contains(h.as_str())) || stored_as(stored, &v).is_some() {
+        if super::sitegraph::of_the_session(&v, &held) || of_the_store(stored, &v) || super::sitegraph::reads_as_a_key(&v) {
             return shape_of(&v);
         }
         if v.chars().count() > 60 { format!("{}…", v.chars().take(60).collect::<String>()) } else { v }
     };
+    // The name the page keeps a value under is the page's to choose, so it is read by the same rule as a value: a
+    // name that is itself what the session holds, what the page stores, or written as a key, is not shown.
+    let named = |key: String| if super::sitegraph::of_the_session(&key, &held) || of_the_store(stored, &key) || super::sitegraph::reads_as_a_key(&key) { "{session}".to_string() } else { key };
     let steps: Vec<serde_json::Value> = graph
         .steps
         .iter()
@@ -119,15 +129,17 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::s
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
                 // The session's own value is named by its shape whatever the walk can trace of it.
                 let value = if now == "session" { value.as_deref().map(shape_of) } else { value.map(cut) };
-                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value, "from_step": from, "page_keeps_it_as": kept }));
+                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value, "from_step": from, "page_keeps_it_as": kept.map(named) }));
             }
             for p in step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)) {
                 let value = walked_at(walked, step, &p.loc);
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
-                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept }));
+                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "from_step": null, "page_keeps_it_as": kept.map(named) }));
             }
             rows.truncate(80);
-            let call = step.url.split('?').next().unwrap_or_default().to_string();
+            // The call's address is read by the same rule as its values: a piece of it the session holds, or the
+            // page keeps in its storage, is named and never shown, whatever put it there.
+            let call = super::sitegraph::path_shown(step.url.split('?').next().unwrap_or_default(), |piece| super::sitegraph::of_the_session(piece, &held) || of_the_store(stored, piece));
             serde_json::json!({ "step": n, "call": format!("{} {call}", step.method), "site": if own { "the page's own" } else { "another site" }, "values": rows })
         })
         .collect();
@@ -429,7 +441,7 @@ pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String
 pub(super) fn with_proposed_links(route: Route, walked: &Trace, url: &str, goal: &str) -> Route {
     let Some(command) = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty()) else { return route };
     let asked = asked_values(url, &path_inputs(url, goal, walked).0);
-    let Some(word) = route.heard.said_back.clone().or_else(|| trial::proposed_word(url, goal, &asked, &[])) else { return route };
+    let Some(word) = route.heard.said_back.clone().or_else(|| trial::proposed_word(url, goal, &asked, &[], &unbrowse_learn::provenance::session_values(walked))) else { return route };
     let mut propose = |ask: &serde_json::Value| unbrowse_learn::generated::run_agent(&command, &ask.to_string());
     // The site, asked as a call asks it: plain where the chain is plain, through the node's browser where a step is
     // still the page's. Under a name of its own, so nothing a trial does is kept against the route.
@@ -539,6 +551,36 @@ mod tests {
         assert!(shown.contains("{session} (17 characters, letters and digits)"), "{shown}");
         assert!(shown.contains(r#""value":"50""#), "a value the session does not hold is shown: {shown}");
         assert_eq!(shape_of("0123456789"), "{session} (10 characters, digits)");
+
+        // A piece of the call's own address the page's script wrote there is no template hole: it is the session's
+        // all the same, and so is one the page keeps in its storage.
+        let kept = "st0red-Key-77aQ9zLm";
+        let mut literal = chain();
+        let last_of = |g: &mut Graph| g.steps.len() - 1;
+        let n = last_of(&mut literal);
+        literal.steps[n].url = format!("https://www.stay.example/query/{token}/{kept}?dest=paris");
+        literal.steps[n].fields.retain(|f| !matches!(f.loc, Loc::Path(_)));
+        let mut stored = unbrowse_learn::sandbox::Storage::default();
+        stored.local.insert("auth".into(), format!("\"{kept}\""));
+        let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
+        assert!(!shown.contains(token) && !shown.contains(kept), "{shown}");
+        assert!(shown.contains("/query/{session}/{session}"), "{shown}");
+
+        // The name the page keeps it under is told only when it is a name: a token kept under itself is not.
+        let mut under_itself = unbrowse_learn::sandbox::Storage::default();
+        under_itself.local.insert(kept.into(), kept.into());
+        under_itself.session.insert("visitor".into(), "v-55aa66bb77cc".into());
+        let mut sends = chain();
+        let n2 = sends.steps.len() - 1;
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-auth".into()), class: Class::Unconfirmed { value: kept.into() } });
+        sends.steps[n2].fields.push(unbrowse_learn::graph::Field { loc: Loc::Header("x-visit".into()), class: Class::Unconfirmed { value: "v-55aa66bb77cc".into() } });
+        let shown = chain_of(&sends, &walked, &under_itself, "search stays").to_string();
+        assert!(!shown.contains(kept) && shown.contains(r#""page_keeps_it_as":"{session}""#) && shown.contains(r#""page_keeps_it_as":"visitor""#), "{shown}");
+
+        // Carried inside a longer piece, or written over twice, it is the session's still.
+        literal.steps[n].url = format!("https://www.stay.example/query/v2.{kept}.sig/{}", token.replace('9', "%2539"));
+        let shown = chain_of(&literal, &walked, &stored, "search stays").to_string();
+        assert!(!shown.contains(kept) && !shown.contains("%2539") && shown.contains("/query/{session}/{session}"), "{shown}");
     }
 
     /// The walk that exposed it: a hotel search tied by one walk to an advert service that answered with a number the
