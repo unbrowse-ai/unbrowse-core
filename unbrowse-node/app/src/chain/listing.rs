@@ -1,4 +1,4 @@
-//! Entries on chain: listing and delisting routes, the node's fee, roots and domains.
+//! Entries on chain: listing and delisting routes, their prices, roots and domains.
 
 use super::*;
 
@@ -23,12 +23,50 @@ pub async fn listings_of(p: &impl Provider, d: &Deployment) -> Result<Address, S
     Ok(a)
 }
 
-/// A wallet's detail fee on the chain (`feeOf`): zero for one that never set it, as a wallet that lists with no gas
-/// doesn't (its listing's terms carry its price).
-pub async fn fee_of_wallet(chain: &Chain, who: Address) -> Result<U256, String> {
+/// The price `entry` holds a voucher of this epoch to (`LeanSettlement.entry`, R4.33): what its credited listing's
+/// signed terms list, or a newer listing of its contributor's (`Listings.relist`). Zero for an entry no claim has
+/// credited, whose listing's own price is then the price.
+pub async fn entry_price(chain: &Chain, entry: FixedBytes<32>) -> Result<U256, String> {
     let d = chain.deployed()?;
     let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).feeOf(who).call().await.map_err(|e| e.to_string())
+    Ok(LeanSettlement::new(d.settlement, &p).entry(entry).call().await.map_err(|e| e.to_string())?.price)
+}
+
+/// Prices a credited entry anew from `proven`, a newer version of its contributor's listing of it (`Listings.relist`,
+/// R3.30): the price it lists holds from the next epoch, and lines already signed keep theirs. Anyone may send it; the
+/// node sends it for its own listings. `None`, with nothing sent, when the chain wouldn't take it: the entry isn't
+/// credited to the listing's wallet, or was priced from this version or a later one already.
+pub async fn relist_price(chain: &Chain, keys: &(dyn KeyStore + Sync), proven: &crate::listing::Proven) -> Result<Option<String>, String> {
+    let d = chain.deployed()?;
+    let p = as_signer(owner_signer(keys)?).await?;
+    let at = ListingsDigest::new(listings_of(&p, &d).await?, &p);
+    if at.versionOf(proven.listing.entry()).call().await.map_err(|e| e.to_string())? >= proven.listing.version {
+        return Ok(None);
+    }
+    let call = at.relist(proven.shown()?, proven.listing.terms_bytes().into());
+    if call.call().await.is_err() {
+        return Ok(None);
+    }
+    let tx = send!(call, "listing the route's new price on the chain");
+    let price = proven.listing.terms.price.units().map(|u| d.usdc_f(u)).unwrap_or(0.0);
+    log(&format!("Priced {} at {price} USDC a fetch from the next epoch", proven.listing.route_id), "list", None, &tx, None);
+    Ok(Some(tx))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the fee `list_entry` lists this thread's routes at, as an owner's pricing sets it
+    /// (`store::Pricing::fee`). None lists no price, as a node's listing from before prices were listed.
+    static TEST_FEE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: lists this thread's next routes (`list_entry`) at `fee`, and keeps it as the node's fee.
+#[cfg(test)]
+pub fn set_test_fee(fee: f64) {
+    TEST_FEE.with(|f| f.set(Some(fee)));
+    let mut p = crate::store::load_pricing();
+    p.fee = fee;
+    let _ = crate::store::save_pricing(&p);
 }
 
 /// The stand-in body tests list a route by (`list_entry`, tests only): a content id named for the route.
@@ -52,7 +90,7 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
     let d = chain.deployed()?;
     let key = owner_signer(keys)?;
     let p = as_signer(key.clone()).await?;
-    let fee = LeanSettlement::new(d.settlement, &p).feeOf(key.address()).call().await.map_err(|e| e.to_string())?;
+    let fee = TEST_FEE.with(|f| f.get()).map(|f| d.fee_units(f)).unwrap_or_default();
     let listing = SignedListing {
         route_id: route_id.into(),
         site: site.into(),
@@ -73,7 +111,8 @@ pub async fn list_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), route_id: &
     book.roots.push(crate::listing::Posted { root: leaf, leaves: vec![leaf], block: root_block(chain, leaf).await?, tx: String::new() });
     crate::listing::keep_book(chain, &book);
     let ls = ListingsDigest::new(listings_of(&p, &d).await?, &p);
-    Ok(send!(ls.show(vec![proven.shown()?]), "showing the listing"))
+    let terms = vec![alloy::primitives::Bytes::from(proven.listing.terms_bytes())];
+    Ok(send!(ls.show(vec![proven.shown()?], terms), "showing the listing"))
 }
 
 /// A route listed with `list_entry`'s entry on the chain (tests only).
@@ -89,23 +128,6 @@ pub async fn relist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: Fi
     let tx = send!(LeanSettlement::new(d.settlement, &p).relistEntry(entry), "relisting the entry");
     log(&format!("Relisted {what}"), "list", None, &tx, None);
     Ok(tx)
-}
-
-/// Sets the node's detail fee: one write reprices every route it lists.
-pub async fn set_fee(chain: &Chain, keys: &(dyn KeyStore + Sync), fee: f64, why: Option<String>) -> Result<String, String> {
-    let d = chain.deployed()?;
-    let p = as_signer(owner_signer(keys)?).await?;
-    let tx = send!(LeanSettlement::new(d.settlement, &p).setFee(d.fee_units(fee)), "setting the fee");
-    log(&format!("Priced your routes at {fee} USDC a fetch"), "list", None, &tx, why);
-    Ok(tx)
-}
-
-/// The node's detail fee on the chain.
-pub async fn fee_of(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<f64, String> {
-    let d = chain.deployed()?;
-    let me = owner_signer(keys)?.address();
-    let p = ProviderBuilder::new().connect_http(url());
-    LeanSettlement::new(d.settlement, &p).feeOf(me).call().await.map(|f| d.usdc_f(f)).map_err(|e| e.to_string())
 }
 
 pub async fn latest_block(chain: &Chain) -> Result<u64, String> {
@@ -165,6 +187,7 @@ pub async fn delist_entry(chain: &Chain, keys: &(dyn KeyStore + Sync), entry: Fi
 #[derive(Serialize)]
 pub struct EntryView {
     pub live: bool,
+    /// The price it holds this epoch's vouchers to, from its listing (`entry_price`).
     pub fee: f64,
     /// The hash of the entry's domain in its canonical form (`domain_hash`).
     #[serde(skip)]
@@ -215,7 +238,7 @@ pub async fn correct_credit(chain: &Chain, keys: &(dyn KeyStore + Sync), proven:
     let p = as_signer(owner_signer(keys)?).await?;
     let ls = LeanSettlement::new(d.settlement, &p).listings().call().await.map_err(|e| e.to_string())?;
     let at = ListingsDigest::new(ls, &p);
-    let call = at.correctCredit(proven.shown()?);
+    let call = at.correctCredit(proven.shown()?, proven.listing.terms_bytes().into());
     if call.call().await.is_err() {
         return Ok(None);
     }

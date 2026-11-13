@@ -401,7 +401,9 @@ background pass) and those whose entries it is about to pick (`network_goal`, a 
 
 ## 6. Fees and pricing
 
-A node has one detail fee for every route it lists, set on Settlement (`setFee`). It starts at 0.01 USDC and, with auto
+A node has one detail fee for every route it lists, which each of its listings lists in its signed terms and each
+entry takes on the chain when a claim first credits it (`store::Pricing::fee`; a new fee is listed anew and priced on
+the chain from the next epoch, `listing::reprice`, `Listings.relist`). It starts at 0.01 USDC and, with auto
 pricing on (the default), moves at most once an epoch with its paid fetches and the median fee other contributors list
 for the same sites, between the owner's floor and ceiling (`main.rs` `reprice`, `peers::market_fee`). Each fee splits
 55 / 30 / 5 / 5 / 5 between the contributor, the site's escrow, the platform, the server the line names and the burn.

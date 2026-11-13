@@ -120,11 +120,22 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     /// @notice A listed entry, live while `live` holds. `domainHash` is the site its listing names, whose escrow takes
     ///         the site share; `used` says a claim has paid a use of it by another payer, which opens its credit's
     ///         window (`Listings.creditPaid`).
+    ///
+    ///         Its price is the one its credited listing's signed terms list (`Listings`), recorded when the entry is
+    ///         first credited and changed only by a newer listing of it (`repriceEntry`). A change takes effect from the
+    ///         next epoch, and the epochs a voucher can still be claimed for keep the price they had (`priceAt`):
+    ///         `price` from `priceFrom` on, `prior` from `priorFrom` up to it, `oldest` before. With a claim window of one
+    ///         epoch (`CLAIM_WINDOW`) these three cover every epoch a line can be claimed for.
     struct Entry {
         address contributor;
         bool live;
         bool used;
+        uint64 priceFrom;
         bytes32 domainHash;
+        uint96 price;
+        uint96 prior;
+        uint64 priorFrom;
+        uint96 oldest;
     }
 
     /// @dev What one `claimBatch` call owes the coin contracts, gathered over its lines and sent at the end: per entry
@@ -261,8 +272,6 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     mapping(bytes32 => bool) public spentLine;
 
     mapping(bytes32 => Entry) private _entries;
-    /// @notice Each node's detail fee in USDC: one price for every entry it contributes.
-    mapping(address => uint256) public feeOf;
 
     mapping(bytes32 => uint256) public escrow;
 
@@ -288,7 +297,9 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         uint256 reimbursed,
         uint256 left
     );
-    event FeeSet(address indexed contributor, uint256 fee);
+    /// @notice `entryId`'s price is `price` for vouchers of epoch `from` on: recorded at its first credit, or listed
+    ///         anew by its contributor (`repriceEntry`).
+    event EntryPriced(bytes32 indexed entryId, uint256 price, uint64 from);
     event EntryDelisted(bytes32 indexed entryId, address indexed contributor, uint64 releaseAt);
     /// @notice `entryId` came back into the live set (`relistEntry`): the event that undoes an `EntryDelisted` for
     ///         readers of the record, who otherwise read the entry as ended for good.
@@ -645,22 +656,68 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     ///         for the site that listing names, in place of whoever held it: `listings` judges which listing is
     ///         earliest. Moving an entry to another contributor makes it live under that contributor. The contributor
     ///         already holding it keeps its entry as it was, live or delisted, so showing one of its listings never undoes
-    ///         its own delisting.
-    function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash) external nonReentrant {
+    ///         its own delisting. `price` is what the credited listing's signed terms list: the entry's price from now on
+    ///         when it is first credited, and from the next epoch when the credit moves to another contributor, so a line
+    ///         already signed is judged by the price it was signed at (`priceAt`).
+    function creditEntry(bytes32 entryId, address contributor, bytes32 domainHash, uint256 price)
+        external
+        nonReentrant
+    {
         if (msg.sender != address(listings)) revert NotAuthorized();
         Entry storage e = _entries[entryId];
-        if (e.contributor != contributor) {
+        address previous = e.contributor;
+        if (previous != contributor) {
             e.contributor = contributor;
             e.live = true;
             e.domainHash = domainHash;
+            if (previous == address(0)) {
+                uint96 p = _price96(price);
+                (e.price, e.prior, e.oldest, e.priceFrom, e.priorFrom) = (p, p, p, 0, 0);
+                emit EntryPriced(entryId, p, 0);
+            } else {
+                _reprice(entryId, e, price);
+            }
         }
     }
 
-    /// @notice Sets the caller's detail fee in USDC, for every entry it contributes at once.
-    ///         Vouchers carry their own amounts; this is the published price clients charge at.
-    function setFee(uint256 fee) external nonReentrant {
-        feeOf[msg.sender] = fee;
-        emit FeeSet(msg.sender, fee);
+    /// @notice Only `listings`, when the entry's contributor lists it anew at another price (`Listings.relist`): the
+    ///         entry's price becomes `price` from the next epoch on. Vouchers of this epoch and the last keep the price
+    ///         they were signed at.
+    function repriceEntry(bytes32 entryId, uint256 price) external nonReentrant {
+        if (msg.sender != address(listings)) revert NotAuthorized();
+        Entry storage e = _entries[entryId];
+        if (e.contributor == address(0)) revert UnknownEntry();
+        _reprice(entryId, e, price);
+    }
+
+    /// @dev Sets `e`'s price from the next epoch, keeping this epoch's and the last one's as they were.
+    function _reprice(bytes32 entryId, Entry storage e, uint256 price) private {
+        uint96 p = _price96(price);
+        uint64 now_ = epoch();
+        uint64 next = now_ + 1;
+        if (e.priceFrom != next) {
+            (e.oldest, e.prior, e.priorFrom) = (_priceAt(e, now_ == 0 ? 0 : now_ - 1), _priceAt(e, now_), now_);
+            e.priceFrom = next;
+        }
+        e.price = p;
+        emit EntryPriced(entryId, p, next);
+    }
+
+    /// @dev A listed price beyond `uint96` (more than any deposit could hold) is kept as the most `uint96` holds.
+    function _price96(uint256 price) private pure returns (uint96) {
+        return price > type(uint96).max ? type(uint96).max : uint96(price);
+    }
+
+    function _priceAt(Entry storage e, uint64 ep) private view returns (uint96) {
+        if (ep >= e.priceFrom) return e.price;
+        if (ep >= e.priorFrom) return e.prior;
+        return e.oldest;
+    }
+
+    /// @notice The price `entryId` holds a voucher of epoch `ep` to: a passed line counts only when it pays at least
+    ///         this, and at least one unit (R4.33).
+    function priceAt(bytes32 entryId, uint64 ep) external view returns (uint256) {
+        return _priceAt(_entries[entryId], ep);
     }
 
     /// @notice Puts the caller's own entry back in the live set after it delisted it (R2.16: republishing restores a
@@ -684,15 +741,15 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
     }
 
     /// @notice An entry as a client reads it, and as the coin contracts read it (`ICoinSettlement.entry`): its credited
-    ///         contributor, the site its listing names, the contributor's fee, and whether it is in the live set.
+    ///         contributor, the site its listing names, its price for a voucher of this epoch (`priceAt`), and whether
+    ///         it is in the live set.
     function entry(bytes32 entryId)
         external
         view
-        returns (address contributor, bytes32 domainHash, uint256 fee, bool live)
+        returns (address contributor, bytes32 domainHash, uint256 price, bool live)
     {
         Entry storage e = _entries[entryId];
-        contributor = e.contributor;
-        return (contributor, e.domainHash, feeOf[contributor], e.live);
+        return (e.contributor, e.domainHash, _priceAt(e, epoch()), e.live);
     }
 
     // ─────────────────────────────────────────────────────────────── listing roots
@@ -833,12 +890,13 @@ contract LeanSettlement is EIP712, ReentrancyGuardTransient {
         Entry storage e = _entries[line.entryId];
         address contributor = e.contributor;
         if (contributor == address(0)) revert UnknownEntry();
-        // A line that pays nothing, or less than the contributor's fee, is no use of the entry: it checks nothing, counts
-        // for no bounty (R4.33). The fee is read now, at the claim: a line
-        // signed before a raise doesn't count (docs/MONEY.md §7, a known gap; raise fees with notice).
+        // A line that pays less than the entry's listed price, or less than one unit, is no use of the entry: it checks
+        // nothing, counts for no bounty and sets no flag (R4.33). The price is the one in force for the voucher's epoch
+        // (`priceAt`), so a price listed anew after the line was signed never changes whether it counts.
         // A line its contributor's own party paid (`controllerOf`) moves money between one party's pockets: it is paid,
         // but counts for nothing either: no check, no flag, no bounty use, no credit window (R6.38).
-        bool counts = line.passed && amount != 0 && amount >= feeOf[contributor]
+        uint256 least = _priceAt(e, v.epoch);
+        bool counts = line.passed && amount >= (least == 0 ? 1 : least)
             && controllerOf(v.payer) != controllerOf(contributor);
         // A failed line is free, whatever share of its payer's lines fail (`decide.failed-fetch-always-free`): it pays
         // nobody and takes nothing from the deposit or the key's cap. It is still noted (a failed line clears its

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {Test} from "forge-std/Test.sol";
 import {LeanStack} from "../utils/LeanStack.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
@@ -132,8 +133,6 @@ contract SettlementHandler is Test {
     function open() external {
         for (uint256 i; i < 3; ++i) {
             ids[i] = keccak256(bytes(string.concat("unbrowse/content/", routeIds[i])));
-            vm.prank(wallets[i]);
-            s.setFee(ONE);
             _show(i);
         }
         usdc.faucet(verifier, 10_000 * ONE);
@@ -490,9 +489,9 @@ contract SettlementHandler is Test {
         return abi.encodePacked(sr, ss, sv);
     }
 
-    /// The listing's terms in full, listing one unit.
-    function _terms() private pure returns (bytes memory) {
-        return '{"description":"a route","price":{"amount":"1","currency":"USDC","kind":"detail_fee"},"response":null}';
+    /// The listing's terms in full, listing one USDC: each entry's price.
+    function _terms() private view returns (bytes memory) {
+        return PricedTerms.at(ONE);
     }
 
     /// Contributor `i`'s signed listing of its route's body, `routeIds[i]`, for its site.
@@ -511,7 +510,7 @@ contract SettlementHandler is Test {
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(l, sig, leaf, 0, new bytes32[](0));
-        L.show(shown);
+        L.show(shown, PricedTerms.each(shown, _terms()));
     }
 
     /// Anyone runs the burn batch, at a base fee up to five times Arc's floor: at most once an epoch, at most 0.5% of the

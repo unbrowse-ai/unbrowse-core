@@ -10,6 +10,7 @@ import {UNB} from "../../src/lean/UNB.sol";
 import {USDC} from "../../src/lean/USDC.sol";
 import {UnbPool} from "../../src/lean/Pool.sol";
 import {TestZone} from "../lean/fixtures/TestZone.sol";
+import {PricedTerms} from "./PricedTerms.sol";
 
 /// @notice A claim harness over the whole set (`LeanStack`): test tokens, a seeded stand-in UNB pool, listings shown
 ///         as the node shows them, deposits, agent keys, and signed receipt lines claimed in one batch.
@@ -61,21 +62,20 @@ abstract contract LeanClaims is LeanStack {
         vm.label(w, name);
     }
 
-    /// @notice `who` signs a listing of `content` for `domain`, a root holding it is posted, and it is shown, which
-    ///         credits its entry to `who`; `who`'s fee becomes `fee`. Returns the entry's id.
-    function _list(address who, string memory content, string memory domain, uint256 fee) internal returns (bytes32) {
-        vm.prank(who);
-        s.setFee(fee);
+    /// @notice `who` signs a listing of `content` for `domain` at `price`, a root holding it is posted, and it is shown,
+    ///         which credits its entry to `who` at that price (`LeanSettlement.priceAt`). Returns the entry's id.
+    function _list(address who, string memory content, string memory domain, uint256 price) internal returns (bytes32) {
         Listings L = s.listings();
+        bytes memory t = PricedTerms.at(price);
         Listings.Listing memory l =
-            Listings.Listing(content, domain, content, vm.toLowercase(vm.toString(who)), 1, "", keccak256("terms"));
+            Listings.Listing(content, domain, content, vm.toLowercase(vm.toString(who)), 1, "", keccak256(t));
         bytes32 d = L.digest(l);
         (uint8 v, bytes32 r, bytes32 ss) = vm.sign(ownerKey[who], d);
         bytes32 leaf = L.leafOf(d);
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
-        L.show(shown);
+        L.show(shown, PricedTerms.each(shown, t));
         return L.entryIdOf(content);
     }
 

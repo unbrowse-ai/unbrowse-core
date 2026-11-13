@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {Test} from "forge-std/Test.sol";
 import {LeanStack} from "../utils/LeanStack.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
@@ -63,14 +64,15 @@ contract DomainsHandler is Test {
     /// `pk`'s wallet lists `route` for `site`, as every entry is listed: a signed listing under a posted root, shown.
     function _list(uint256 pk, string memory route, string memory site) private returns (bytes32 id) {
         Listings L = s.listings();
+        bytes memory t = PricedTerms.at(1e6);
         Listings.Listing memory l =
-            Listings.Listing(route, site, route, vm.toLowercase(vm.toString(vm.addr(pk))), 1, "", keccak256("terms"));
+            Listings.Listing(route, site, route, vm.toLowercase(vm.toString(vm.addr(pk))), 1, "", keccak256(t));
         bytes32 d = L.digest(l);
         bytes32 leaf = L.leafOf(d);
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(l, _signed(pk, d), leaf, 0, new bytes32[](0));
-        L.show(shown);
+        L.show(shown, PricedTerms.each(shown, t));
         id = L.entryIdOf(route);
     }
 
@@ -85,8 +87,6 @@ contract DomainsHandler is Test {
         for (uint256 i; i < 2; ++i) {
             entries[i] = _list(CONTRIB_PK, string.concat("dom-route-", vm.toString(i)), names[i]);
         }
-        vm.prank(contributor);
-        s.setFee(1e6);
     }
 
     // ─────────────────────────────────────────── actions

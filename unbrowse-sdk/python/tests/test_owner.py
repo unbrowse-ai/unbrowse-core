@@ -48,7 +48,7 @@ COMMANDS = {
     "hands_input": lambda a: {"site": a["site"], "url": "https://www.linkedin.com/login", "walk": f"hands:{a['site']}", "width": 1280, "height": 720, "held": True},
     "hands_give_back": lambda a: {"site": a["site"], "answered": 1},
     "passkey_never": lambda a: a["site"],
-    "set_pricing": lambda a: {"auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
+    "set_pricing": lambda a: {"fee": a["fee"], "auto": a["auto"], "floor": a["floor"], "ceiling": a["ceiling"], "epoch": 3, "block": 120, "lines": 0},
     "money": lambda a: {"balance": "12.50", "available_to_spend": "11.75", "needed_to_start": "0.00", "add_funds_url": "https://unbrowse.ai/fund/#node=0xabc&chain=5042002&min=0.00&nonce=n1", "payments": "open", "parts": {"at_address": "0.75", "kept_for_fees": "0.25", "deposit": "11.75", "account_deposit": None, "signed": "0.00"}, "agents": [{"index": 0, "name": "Your agents", "daily_limit": "5.00", "spent_today": "0.03", "pays_from": "node"}], "earnings": {"available": "1.10"}},
     "wallet": lambda a: (_ for _ in ()).throw(Refused(400, "the chain isn't up")),
     # Bounties, as the node answers them (a BountyDone, a BountyView): no chain behind them.

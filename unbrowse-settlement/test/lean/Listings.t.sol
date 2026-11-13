@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {Test} from "forge-std/Test.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {LeanStack} from "../utils/LeanStack.sol";
@@ -225,7 +226,8 @@ abstract contract ListingsBase is LeanStack {
         (one[0].routeId, one[0].site) = (routeId, site);
         uint256[] memory pks = new uint256[](1);
         pks[0] = pk;
-        ls.show(_post(one, pks));
+        Listings.Shown[] memory posted = _post(one, pks);
+        ls.show(posted, _t(posted));
         return _id(content);
     }
 
@@ -236,6 +238,11 @@ abstract contract ListingsBase is LeanStack {
 
     function _none() internal pure returns (Listings.Shown[] memory a) {
         a = new Listings.Shown[](0);
+    }
+
+    /// `TERMS` for each listing shown, as `Listings.show` takes them.
+    function _t(Listings.Shown[] memory a) internal pure returns (bytes[] memory) {
+        return PricedTerms.each(a, TERMS);
     }
 
     // ── claims
@@ -352,7 +359,8 @@ contract ListingsTest is ListingsBase {
         ls.showAndClaim(_none(), new bytes[](0), b.vs, b.sigs, b.lines, b.proofs);
     }
 
-    /// `showAndClaim` still takes one terms entry per listing shown, as the node sends them, though it reads none.
+    /// `showAndClaim` takes one terms entry per listing shown, as the node sends them: the listing's own terms in full,
+    /// whose price the entry takes as it is credited. Terms that aren't the ones signed are refused.
     function test_showAndClaim_takesOneTermsPerListing() public {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         Batch memory b = _batch(_id(CONTENT), 10 ether);
@@ -360,8 +368,11 @@ contract ListingsTest is ListingsBase {
         ls.showAndClaim(_one(a), new bytes[](0), b.vs, b.sigs, b.lines, b.proofs);
         vm.expectRevert(Listings.LengthMismatch.selector);
         ls.showAndClaim(_none(), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        vm.expectRevert(Listings.BadTerms.selector);
         ls.showAndClaim(_one(a), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
-        assertEq(earned(alice), 6.5 ether, "terms of any bytes: none is read");
+        ls.showAndClaim(_one(a), _t(_one(a)), b.vs, b.sigs, b.lines, b.proofs);
+        assertEq(earned(alice), 6.5 ether, "credited at its own terms, and paid");
+        assertEq(s.priceAt(_id(CONTENT), s.epoch()), 1, "the price those terms list");
     }
 
     // ─────────────────────────────────────────── earliest root wins
@@ -379,7 +390,7 @@ contract ListingsTest is ListingsBase {
         vm.expectEmit(address(ls));
         emit Listings.Credited(id, alice, original.root, s.rootBlock(original.root), 1, copier);
         vm.prank(makeAddr("anyone"));
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
 
         (address c,,,) = s.entry(id);
         assertEq(c, alice);
@@ -389,10 +400,10 @@ contract ListingsTest is ListingsBase {
 
         // The copy can't take it back: its root is later.
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(copy);
+        ls.correctCredit(copy, TERMS);
         // Nor does the original's own listing move it again.
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
     }
 
     /// A first claim that carries the original while a copy holds the credit corrects it in the same call; one that
@@ -428,14 +439,14 @@ contract ListingsTest is ListingsBase {
         l[2] = _listing(copier, CONTENT);
         (pks[0], pks[1], pks[2]) = (ALICE_PK, ALICE_PK, COPIER_PK);
         Listings.Shown[] memory shown = _post(l, pks);
-        ls.show(_one(shown[2]));
+        ls.show(_one(shown[2]), _t(_one(shown[2])));
         (address c,,) = ls.placeOf(_id(CONTENT));
         assertEq(c, copier);
-        ls.correctCredit(shown[0]);
+        ls.correctCredit(shown[0], TERMS);
         (c,,) = ls.placeOf(_id(CONTENT));
         assertEq(c, alice);
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(shown[2]);
+        ls.correctCredit(shown[2], TERMS);
     }
 
     /// A root posted again keeps its first block, so re-posting can't make a copy earlier.
@@ -450,7 +461,7 @@ contract ListingsTest is ListingsBase {
     function test_correctCredit_needsACredit() public {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         vm.expectRevert(Listings.NotCredited.selector);
-        ls.correctCredit(a);
+        ls.correctCredit(a, TERMS);
     }
 
     // ─────────────────────────────────────────── forgeries and bad proofs
@@ -461,19 +472,19 @@ contract ListingsTest is ListingsBase {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         a.sig = _sig(MALLORY_PK, ls.digest(a.listing));
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
 
         // Signed by Alice, over another listing's digest.
         Listings.Listing memory other = _listing(alice, CONTENT);
         other.routeId = "elsewhere";
         a.sig = _sig(ALICE_PK, ls.digest(other));
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
 
         // A signature that doesn't parse.
         a.sig = hex"1234";
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
     }
 
     /// Alice's own signature in its malleable twin form (`s` replaced by `n - s`, `v` flipped) recovers to her through
@@ -487,9 +498,9 @@ contract ListingsTest is ListingsBase {
         assertEq(ecrecover(d, flipped, r, high), alice, "the twin is Alice's to the precompile");
         a.sig = abi.encodePacked(r, high, flipped);
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
         a.sig = abi.encodePacked(r, low, v);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
         (address c,,,) = s.entry(_id(CONTENT));
         assertEq(c, alice, "the one low-s form is taken");
     }
@@ -506,7 +517,7 @@ contract ListingsTest is ListingsBase {
         Listings.Shown memory m = _post(l, pks)[0];
         m.listing.agentId = _agentId(alice);
         vm.expectRevert(Listings.BadProof.selector);
-        ls.show(_one(m));
+        ls.show(_one(m), _t(_one(m)));
     }
 
     function test_aWrongProof_isRejected() public {
@@ -515,29 +526,29 @@ contract ListingsTest is ListingsBase {
 
         w.index = 0; // the right siblings, the wrong place
         vm.expectRevert(Listings.BadProof.selector);
-        ls.show(_one(w));
+        ls.show(_one(w), _t(_one(w)));
 
         w = _postOne(ALICE_PK, CONTENT);
         w.proof[0] = keccak256("not the sibling");
         vm.expectRevert(Listings.BadProof.selector);
-        ls.show(_one(w));
+        ls.show(_one(w), _t(_one(w)));
 
         w = _postOne(ALICE_PK, CONTENT);
         w.index = 1 + (1 << w.proof.length); // past the tree's depth, aliasing leaf 1
         vm.expectRevert(Listings.BadProof.selector);
-        ls.show(_one(w));
+        ls.show(_one(w), _t(_one(w)));
 
         w = _postOne(ALICE_PK, CONTENT);
         w.root = keccak256("never posted");
         vm.expectRevert(Listings.NotPosted.selector);
-        ls.show(_one(w));
+        ls.show(_one(w), _t(_one(w)));
 
         // The listing changed after it was proven: its leaf is no longer under the root.
         w = _postOne(ALICE_PK, CONTENT);
         w.listing.site = "evil.example";
         w.sig = _sig(ALICE_PK, ls.digest(w.listing));
         vm.expectRevert(Listings.BadProof.selector);
-        ls.show(_one(w));
+        ls.show(_one(w), _t(_one(w)));
     }
 
     function test_aMalformedIdentity_isRejected() public {
@@ -548,7 +559,7 @@ contract ListingsTest is ListingsBase {
         pks[0] = ALICE_PK;
         Listings.Shown memory a = _post(l, pks)[0];
         vm.expectRevert(Listings.BadIdentity.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
         assertEq(ls.walletOf(vm.toString(alice)), alice, "checksummed hex reads too");
         vm.expectRevert(Listings.BadIdentity.selector);
         ls.walletOf("0x00000000000000000000000000000000000000zz");
@@ -562,7 +573,7 @@ contract ListingsTest is ListingsBase {
         pks[0] = ALICE_PK;
         Listings.Shown memory a = _post(l, pks)[0];
         vm.expectRevert(FixedDNSSEC.BadDomain.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
     }
 
     /// Every listing names the site its route calls (`skills.none`): one that names none is refused (`NoSite`), shown
@@ -575,7 +586,7 @@ contract ListingsTest is ListingsBase {
         pks[0] = ALICE_PK;
         Listings.Shown memory a = _post(l, pks)[0];
         vm.expectRevert(Listings.NoSite.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
         Batch memory b = _batch(_id(CONTENT), 10 ether);
         bytes[] memory terms = new bytes[](1);
         terms[0] = TERMS;
@@ -668,7 +679,7 @@ contract ListingsTest is ListingsBase {
         vm.expectRevert(Listings.BadSignature.selector);
         ls.pin(address(w), d, x.sig);
         // Showing it again changes nothing and isn't checked; the account keeps its entry and is paid for it.
-        ls.show(_one(x));
+        ls.show(_one(x), _t(_one(x)));
         _claimN(_id(content), 1, 10 ether);
         (c,,,) = s.entry(_id(content));
         assertEq(c, address(w));
@@ -703,7 +714,7 @@ contract ListingsTest is ListingsBase {
         assertTrue(coinStakes.checked(id, copier), "the credited contributor's serving checks it");
         assertTrue(coinStakes.checked(id, payer), "and the payer");
 
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
         assertFalse(coinStakes.checked(id, alice));
         uint256 before = earned(alice);
         uint256 copierBefore = earned(copier);
@@ -718,7 +729,7 @@ contract ListingsTest is ListingsBase {
     function test_creditEntry_isListingsAlone() public {
         vm.prank(mallory);
         vm.expectRevert(LeanSettlement.NotAuthorized.selector);
-        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"));
+        s.creditEntry(_id(CONTENT), mallory, keccak256("shop.example"), 1);
     }
 
     // ─────────────────────────────────────────── gas
@@ -743,13 +754,13 @@ contract ListingsTest is ListingsBase {
         emit log_named_uint("claimBatch, one line on a known entry", plain);
 
         b = _batch(_id(CONTENT), 10 ether);
-        ls.showAndClaim(_one(a), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        ls.showAndClaim(_one(a), _t(_one(a)), b.vs, b.sigs, b.lines, b.proofs);
         uint256 first = vm.lastCallGas().gasTotalUsed;
         emit log_named_uint("showAndClaim, first claim carrying the listing", first);
         emit log_named_uint("  of which the listing", first - plain);
 
         b = _batch(_id("sha256:another"), 10 ether);
-        ls.showAndClaim(_one(c), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        ls.showAndClaim(_one(c), _t(_one(c)), b.vs, b.sigs, b.lines, b.proofs);
         emit log_named_uint("showAndClaim, first claim carrying another listing", vm.lastCallGas().gasTotalUsed);
 
         b = _batch(_id(CONTENT), 10 ether);
@@ -757,11 +768,11 @@ contract ListingsTest is ListingsBase {
         emit log_named_uint("claimBatch, a later line on the credited content", vm.lastCallGas().gasTotalUsed);
 
         b = _batch(_id(CONTENT), 10 ether);
-        ls.showAndClaim(_one(a), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
+        ls.showAndClaim(_one(a), _t(_one(a)), b.vs, b.sigs, b.lines, b.proofs);
         emit log_named_uint("showAndClaim, carrying a listing already credited", vm.lastCallGas().gasTotalUsed);
 
         Listings.Shown memory o = _postOne(ALICE_PK, "sha256:third");
-        ls.show(_one(o));
+        ls.show(_one(o), _t(_one(o)));
         emit log_named_uint("show alone", vm.lastCallGas().gasTotalUsed);
         emit log_named_uint("calldata bytes of one listing shown", abi.encode(_one(a)).length);
     }
@@ -800,9 +811,9 @@ contract ListingsTest is ListingsBase {
         // Show them in a shuffled order, each by show (which never fails for a later one).
         for (uint256 k; k < n; ++k) {
             uint256 i = (k * 7 + seed % n) % n;
-            ls.show(_one(shown[i]));
+            ls.show(_one(shown[i]), _t(_one(shown[i])));
             for (uint256 j; j < n; ++j) {
-                ls.show(_one(shown[(i + j) % n]));
+                ls.show(_one(shown[(i + j) % n]), _t(_one(shown[(i + j) % n])));
             }
         }
         (address c, uint64 blk, uint24 leaf) = ls.placeOf(_id(CONTENT));
@@ -835,8 +846,8 @@ contract ListingsTest is ListingsBase {
         _claimWith(_one(real), id, 10 ether);
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
-        ls.show(_one(squat));
+        ls.correctCredit(squat, TERMS);
+        ls.show(_one(squat), _t(_one(squat)));
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the builder keeps its entry");
     }
@@ -877,7 +888,7 @@ contract ListingsTest is ListingsBase {
         (address c,,,) = s.entry(id);
         assertEq(c, copier, "the copy is credited for now");
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
         (c,,,) = s.entry(id);
         assertEq(c, alice, "no clock started: the original takes its content back");
     }
@@ -890,11 +901,11 @@ contract ListingsTest is ListingsBase {
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory real = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
-        ls.show(_one(real));
+        ls.show(_one(real), _t(_one(real)));
         _claimWith(_none(), id, 10 ether); // a plain claim: no listing carried
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
+        ls.correctCredit(squat, TERMS);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the builder keeps its entry");
     }
@@ -905,15 +916,15 @@ contract ListingsTest is ListingsBase {
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
         bytes32 id = _id(CONTENT);
-        ls.show(_one(copy));
+        ls.show(_one(copy), _t(_one(copy)));
         _claimWith(_none(), id, 0);
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "no clock started: the original takes its content back");
     }
 
-    /// Argus M21: a copier that sets its own fee to one unit and pays one line of it from a second wallet, one the chain
+    /// Argus M21: a copier that lists its copy at one unit and pays one line of it from a second wallet, one the chain
     /// can't link to it, starts no clock: the window opens only once others' paid use reaches the protocol's
     /// `CREDIT_OPEN_USDC`, a sum the copier doesn't set. Long after a window would have closed, the original's earlier
     /// listing still takes its content back; and once paid use reaches the sum, the credit goes final as before.
@@ -922,8 +933,6 @@ contract ListingsTest is ListingsBase {
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT);
         bytes32 id = _id(CONTENT);
-        vm.prank(copier);
-        s.setFee(1); // the copier's own fee floor: one unit
         // `payer` is a wallet the chain can't link to the copier: its second wallet, paying the floor.
         _claimWith(_one(copy), id, 1);
         uint256 open = ls.CREDIT_OPEN_USDC() * 10 ** usdc.decimals();
@@ -931,7 +940,7 @@ contract ListingsTest is ListingsBase {
         _claimWith(_none(), id, open - 2); // still one unit short
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         uint256 snap = vm.snapshotState();
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "no clock started: the original takes its content back");
         // Paid use reaching the protocol's sum opens the window, and seven epochs on the credit is final.
@@ -940,7 +949,7 @@ contract ListingsTest is ListingsBase {
         assertEq(ls.paidUse(id), open);
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
     }
 
     /// `creditPaid` is Settlement's: nobody else starts a content's clock.
@@ -962,13 +971,13 @@ contract ListingsTest is ListingsBase {
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory route = _postOne(ALICE_PK, CONTENT);
         bytes32 id = _id(CONTENT);
-        ls.show(_one(route));
+        ls.show(_one(route), _t(_one(route)));
         (, bytes32 before,,) = s.entry(id);
         assertTrue(before != 0, "a route's entry");
         vm.expectRevert(Listings.NoSite.selector);
-        ls.correctCredit(skill);
+        ls.correctCredit(skill, TERMS);
         vm.expectRevert(Listings.NoSite.selector);
-        ls.show(_one(skill));
+        ls.show(_one(skill), _t(_one(skill)));
         (, bytes32 dh,,) = s.entry(id);
         assertEq(dh, before, "still the route's, for its site");
     }
@@ -984,12 +993,12 @@ contract ListingsTest is ListingsBase {
         vm.roll(vm.getBlockNumber() + 5); // block.number is cached under via-IR
         Listings.Shown memory copy = _postOne(COPIER_PK, CONTENT); // learned from the original's gossip
         bytes32 id = _id(CONTENT);
-        ls.show(_one(copy)); // free, and nothing paid
+        ls.show(_one(copy), _t(_one(copy))); // free, and nothing paid
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 3) * EPOCH);
         _claimWith(_none(), id, 10 ether); // the first paid use, for the copier, with no listing carried: the clock starts
         assertEq(earned(copier), 6.5 ether);
 
-        ls.correctCredit(original);
+        ls.correctCredit(original, TERMS);
         (address c,,,) = s.entry(id);
         assertEq(c, alice, "the original takes its content back");
         _claimWith(_none(), id, 10 ether);
@@ -997,7 +1006,7 @@ contract ListingsTest is ListingsBase {
 
         vm.roll(vm.getBlockNumber() + uint256(ls.CREDIT_FINAL_EPOCHS() + 1) * EPOCH);
         vm.expectRevert(Listings.NotEarlier.selector);
-        ls.correctCredit(squat);
+        ls.correctCredit(squat, TERMS);
         (c,,,) = s.entry(id);
         assertEq(c, alice, "a contested credit is final after the window");
     }
@@ -1037,7 +1046,7 @@ contract ListingsErc8004Test is ListingsBase {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         a.sig = _sig(MALLORY_PK, ls.digest(a.listing));
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
     }
 
     /// The signer is checked against the identity's owner at the time it is shown: a moved identity's old key no longer
@@ -1046,7 +1055,7 @@ contract ListingsErc8004Test is ListingsBase {
         Listings.Shown memory a = _postOne(ALICE_PK, CONTENT);
         reg.mint(42, mallory);
         vm.expectRevert(Listings.BadSignature.selector);
-        ls.show(_one(a));
+        ls.show(_one(a), _t(_one(a)));
     }
 
     function test_anUnknownOrMiswrittenIdentity_isRejected() public {
@@ -1087,7 +1096,7 @@ contract ListingsPriceTest is ListingsBase {
         own = _post(l, pks)[0];
         hers = l[0];
         id = _id("sha256:dusty-body");
-        ls.show(_one(own));
+        ls.show(_one(own), PricedTerms.each(_one(own), REAL));
         Listings.Listing[] memory c = new Listings.Listing[](1);
         c[0] = _listing(copier, "sha256:dusty-body");
         c[0].routeId = "dusty";
@@ -1096,13 +1105,11 @@ contract ListingsPriceTest is ListingsBase {
         cp = _post(c, pks)[0];
     }
 
-    /// The price a check is held to is no longer read from a listing on chain: a line counts, and checks, when it pays at
-    /// least its contributor's fee (R4.33). A dust line on Alice's entry, carrying a dust-priced copy and its terms, is
-    /// claimed and paid but checks nobody; a line at her fee, served by her, checks the payer and her.
+    /// A line counts, and checks, when it pays at least the price the entry's credited listing lists (R4.33), never a
+    /// copy's: a dust line on Alice's entry, carrying a dust-priced copy and its terms, is claimed and paid but checks
+    /// nobody; a line at her listed price, served by her, checks the payer and her.
     function test_check_aLineUnderTheContributorsFeeIsNoCheck() public {
         (bytes32 id,,, Listings.Shown memory cp) = _dusty();
-        vm.prank(alice);
-        s.setFee(1 ether);
         (uint256 deposit,,) = s.account(payer);
         Batch memory b = _batchServed(id, 1, alice);
         bytes[] memory terms = new bytes[](1);
@@ -1115,9 +1122,9 @@ contract ListingsPriceTest is ListingsBase {
         assertFalse(coinStakes.checked(id, payer), "not a check");
         assertFalse(coinStakes.checked(id, alice));
         _claimServed(id, 0.5 ether, alice);
-        assertFalse(coinStakes.checked(id, payer), "under the fee: not a check");
+        assertFalse(coinStakes.checked(id, payer), "under her listed price: not a check");
         _claimServed(id, 1 ether, alice);
-        assertTrue(coinStakes.checked(id, payer), "at the fee: a check");
+        assertTrue(coinStakes.checked(id, payer), "at her listed price: a check");
         assertTrue(coinStakes.checked(id, alice), "and the contributor that served it");
     }
 

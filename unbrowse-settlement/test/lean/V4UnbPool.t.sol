@@ -485,8 +485,6 @@ abstract contract SettlementOnV4 is V4Pool {
     }
 
     function _list(uint256 pk) internal {
-        vm.prank(earner);
-        s.setFee(1e6);
         Listings L = s.listings();
         Listings.Listing memory l = Listings.Listing(
             CONTENT, "shop.example", CONTENT, vm.toLowercase(vm.toString(earner)), 1, "", keccak256(_terms(1e6))
@@ -496,7 +494,9 @@ abstract contract SettlementOnV4 is V4Pool {
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
-        L.show(shown);
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = _terms(1e6);
+        L.show(shown, terms);
     }
 
     function _terms(uint256 price) internal pure returns (bytes memory) {

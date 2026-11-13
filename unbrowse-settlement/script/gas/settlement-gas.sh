@@ -69,7 +69,6 @@ digest_of() { cast call --rpc-url $RPC $LISTINGS "digest($L_T)(bytes32)" "$1"; }
 leaf_of() { cast call --rpc-url $RPC $LISTINGS "leafOf(bytes32)(bytes32)" $(digest_of "$1"); }
 sig_of() { cast wallet sign --no-hash --private-key $2 $(digest_of "$1"); }
 LR1=$(listing_of r1 shop.example.com $OWNER); LR2=$(listing_of r2 news.example.org $OWNER)
-send "setFee 0.01" $K1 $SET "setFee(uint256)" $CENT
 send "postRoot (a contributor's own root)" $K1 $SET "postRoot(bytes32)" $(leaf_of "$LR1")
 send "postRoot (another's root, R2.20)" $K6 $SET "postRoot(bytes32)" $(leaf_of "$LR2")
 

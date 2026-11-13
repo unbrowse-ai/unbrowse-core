@@ -105,7 +105,7 @@ pub async fn wallet(chain: &Chain, keys: &(dyn KeyStore + Sync)) -> Result<Walle
         withdraw_epoch: acct.availableAt,
         earned: earned(&p, &d, me).await.unwrap_or_default(),
         to_claim: earnings.as_ref().map_or(0.0, |e| e.to_claim),
-        fee: d.usdc_f(s.feeOf(me).call().await.map_err(|e| e.to_string())?),
+        fee: store::load_pricing().fee,
         pricing: store::load_pricing(),
         split: SPLIT,
     })

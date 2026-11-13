@@ -580,8 +580,7 @@ pub async fn accept_receipt(chain: &chain::Chain, keys: &(dyn KeyStore + Sync), 
         None => {}
         _ => return Err("the line pays no live entry of this node".into()),
     }
-    let by = crate::listing::identity_key(chain, &own.listing.agent_id).await?;
-    let (fee, units) = crate::listing::price(chain, by, &own.listing).await?;
+    let (fee, units) = crate::listing::price(chain, &own.listing).await?;
     if l.amount < units {
         return Err(format!("the line pays {} USDC, under the fee of {fee}", d.usdc_f(l.amount)));
     }

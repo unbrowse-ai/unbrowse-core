@@ -25,11 +25,11 @@ enum CoinState {
 /// @title What the coin contracts read of Settlement (`LeanSettlement`'s existing views, called, never copied)
 interface ICoinSettlement {
     /// @notice An entry by its id (`keccak256("unbrowse/content/", contentId)`, `Listings.entryIdOf`): its credited
-    ///         contributor (R2.18), its site, the contributor's fee, and whether it is live.
+    ///         contributor (R2.18), its site, its listed price for a voucher of this epoch, and whether it is live.
     function entry(bytes32 entryId)
         external
         view
-        returns (address contributor, bytes32 domainHash, uint256 fee, bool live);
+        returns (address contributor, bytes32 domainHash, uint256 price, bool live);
 
     /// @notice The one controller behind `who`: wallets joined by agent keys share it. Every "another identity" test in
     ///         the coin contracts compares `controllerOf(a) != controllerOf(b)` (`coin.check`, `coin.bounty-by-use`).

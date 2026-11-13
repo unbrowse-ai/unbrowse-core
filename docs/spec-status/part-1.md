@@ -125,7 +125,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R3.25 | Claims bump payer and entry counters on chain | partly | `CoinStakes.noteLine` notes every line per entry and payer, `Listings.creditPaid` sums paid use. No per-payer line counters (`FailureCap` is deleted), distinct domains, first active epoch, or entry served and unanswered tallies |
 | R3.28 | Payees claim within 2 epochs of signing | differs | `LeanSettlement.CLAIM_WINDOW = 1`: the contract refuses a voucher after epoch e+1 |
 | R3.29 | Prices and claims in USDC with no oracle | built | `LeanSettlement._claim` debits USDC, `poolBuy` guards by quotes not a feed |
-| R3.30 | Contributor sets its entry's price freely, floor one unit | differs | `LeanSettlement.setFee` sets one fee for all of a contributor's entries. `listing.rs` `price` uses the higher of that fee and the listed price |
+| R3.30 | Contributor sets its entry's price freely, floor one unit | built | Each listing lists its price; the entry takes it at its first credit and from a newer listing of the contributor's own (`Listings.relist`), from the next epoch. A line under one unit never counts. The node lists every route at one fee (`store::Pricing::fee`) |
 | R3.31 | Price schedule may vary by caller age and failure rate | not built | `ListingTerms.price` reads one amount, no schedule |
 | R3.32 | Domain owners set a minimum fee floor via setSitePolicy | built | `Domains.setSitePolicy`, `sitepolicy.rs` `refuses` |
 | R3.33 | Software suggests no default route price | built | `listing.rs` lists no price when the owner set no fee. Node also offers an auto fee that follows demand (`store.rs` `next_fee`), not in the spec |
@@ -165,7 +165,7 @@ The spec text in `papers/` carries the same change (unbrowse-papers PR 111): §4
 | R4.26 | Estimate false-failure rate by Dawid-Skene EM | not built | no Dawid-Skene or false-fail estimate found (grep) |
 | R4.27 | Servers may decline payers above 10% false-failure rate | not built | no false-failure gate in `network.rs` `verify_body_voucher` |
 | R4.29 | On chain only the deterministic rho cap applies | built | No failure rule on chain at all: the ρ cap went with `decide.failed-fetch-always-free` |
-| R4.33 | A passed line counts only if it paid at least the listed price | differs | `LeanSettlement._claim` compares with the contributor's on-chain fee at claim time, not the listing's price, and also refuses lines paid by the contributor's own party (`controllerOf`) |
+| R4.33 | A passed line counts only if it paid at least the listed price | built | `LeanSettlement._claim` compares with the entry's listed price in force at the voucher's epoch (`priceAt`), at least one unit, and also refuses lines paid by the contributor's own party (`controllerOf`) |
 
 ## 5. Ranking, selection and diagnostic reports
 

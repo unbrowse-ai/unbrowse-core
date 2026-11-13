@@ -20,7 +20,7 @@ async fn the_chain_shows_each_use_key_and_send_reputation_reads() {
     };
     let (contributor, honest, sybil) = (wallet(), wallet(), wallet());
     faucet(&chain, &contributor, 1_000.0).await.unwrap();
-    set_fee(&chain, &contributor, 0.25, None).await.unwrap();
+    set_test_fee(0.25);
     list_entry(&chain, &contributor, "route-rep", "www.shop.example", "Search items").await.unwrap();
     let c_addr = owner_address(&contributor).unwrap();
     // The contributor funds one payer with its own USDC: an edge from it to that payer.
@@ -1029,7 +1029,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     faucet(&chain, &keys, 300_000.0).await.unwrap();
     assert_eq!(usdc.balanceOf(owner).call().await.unwrap(), usdc_units(9_000.0, 6), "the faucet minted UNB alone");
     deposit(&chain, &keys, 1_000.0).await.unwrap();
-    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    set_test_fee(0.5);
     // A listing is signed under the owner's ERC-8004 identity (spec §76.1), registered the first time: the stand-in
     // registry goes where Arc testnet's is, as on Arc, and the owner pays its gas.
     let registry: Bytes = include_str!("../../tests/fixtures/erc8004/Erc8004StandIn.runtime.hex").trim().parse().unwrap();
@@ -1039,7 +1039,7 @@ async fn a_live_network_runs_on_the_contracts_its_file_records() {
     assert_eq!((w.chain_id, w.deposit, w.held), (net.chain_id, 1_000.0, 8_000.0));
     let s = LeanSettlement::new(d.settlement, &probe);
     assert_eq!(s.account(owner).call().await.unwrap().balance, U256::from(1_000_000_000u64), "a thousand USDC, in 6 decimals");
-    assert_eq!(s.feeOf(owner).call().await.unwrap(), U256::from(500_000u64));
+    assert_eq!(s.entry(test_entry("route-a")).call().await.unwrap().price, U256::from(500_000u64), "the price its listing lists, in 6 decimals");
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5);
     assert!(advance_day(&chain).await.unwrap_err().contains("keeps real time"));
 
@@ -1644,7 +1644,7 @@ async fn pays_and_claims(decimals: u8) {
     // USDC for the deposit.
     faucet(&chain, &keys, 300_000.0).await.unwrap();
     deposit(&chain, &keys, 20_000.0).await.unwrap();
-    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    set_test_fee(0.5);
     list_entry(&chain, &keys, "route-a", "hn.algolia.com", "Search stories").await.unwrap();
     assert_eq!(entry(&chain, "route-a").await.unwrap().unwrap().fee, 0.5, "the entry is priced at the node's fee");
     let w = wallet(&chain, &keys).await.unwrap();
@@ -1721,7 +1721,7 @@ async fn pays_and_claims(decimals: u8) {
     unbrowse_core::load_or_create(&server).unwrap();
     let s_addr = owner_address(&server).unwrap();
     faucet(&chain, &server, 300_000.0).await.unwrap();
-    set_fee(&chain, &server, 0.25, None).await.unwrap();
+    set_test_fee(0.25);
     list_entry(&chain, &server, "route-r", "news.example", "Search news").await.unwrap();
     let s_held = wallet(&chain, &server).await.unwrap().held;
     let deposit_before = wallet(&chain, &keys).await.unwrap().deposit;
@@ -1815,12 +1815,40 @@ async fn payer_on_a_devnet(name: &str, fee: f64, agents: u32) -> (PathBuf, crate
     chain.start().await.expect("chain").expect("the devnet's contracts");
     faucet(&chain, &keys, 10_000.0).await.unwrap();
     deposit(&chain, &keys, 1_000.0).await.unwrap();
-    set_fee(&chain, &keys, fee, None).await.unwrap();
+    set_test_fee(fee);
     list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
     for a in 0..agents {
         authorize(&chain, &keys, a, 100.0, 0).await.unwrap();
     }
     (home, env, chain, keys)
+}
+
+/// A new fee is listed anew (`listing::reprice`): the route's listing at a new version on the same body, its terms at
+/// the new price, and the chain prices the credited entry from it from the next epoch (`Listings.relist`), keeping this
+/// epoch's price for lines already signed. Listing again at the price it already lists sends nothing.
+/// `cargo test -p unbrowse-node-app a_new_fee_prices_the_entry_from_the_next_epoch -- --ignored`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_new_fee_prices_the_entry_from_the_next_epoch() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, keys) = payer_on_a_devnet("relist-price", 0.5, 0).await;
+    let entry = test_entry("route-a");
+    let units = |f: f64| chain.deployed().unwrap().fee_units(f);
+    assert_eq!(entry_price(&chain, entry).await.unwrap(), units(0.5), "credited at the price its listing lists");
+    let before = crate::listing::load_book(&chain).latest("route-a").unwrap().listing.clone();
+
+    assert_eq!(crate::listing::reprice(&chain, &keys, "test", &["route-a".to_string()], 0.8).await.unwrap(), 1);
+    let after = crate::listing::load_book(&chain).latest("route-a").unwrap().listing.clone();
+    assert_eq!((after.version, after.content_id.as_str(), after.supersedes.as_deref()), (before.version + 1, before.content_id.as_str(), Some(before.content_id.as_str())), "the same body, a version on");
+    assert_eq!(after.terms.price.units(), Some(units(0.8)));
+    assert_eq!(entry_price(&chain, entry).await.unwrap(), units(0.5), "this epoch keeps its price");
+    advance_day(&chain).await.unwrap();
+    assert_eq!(entry_price(&chain, entry).await.unwrap(), units(0.8), "the next epoch takes the new one");
+
+    assert_eq!(crate::listing::reprice(&chain, &keys, "test", &["route-a".to_string()], 0.8).await.unwrap(), 0, "already at it");
+    assert_eq!(crate::listing::relist_on_chain(&chain, &keys).await.unwrap(), 0, "and the chain already priced from it");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A write of the node's on a chain is proven against its block: its header rehashes here, its bytes are among the
@@ -1965,7 +1993,7 @@ async fn a_server_of(chain: &Chain, route: &str) -> (unbrowse_core::MemoryStore,
     let server = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&server).unwrap();
     faucet(chain, &server, 300_000.0).await.unwrap();
-    set_fee(chain, &server, 0.25, None).await.unwrap();
+    set_test_fee(0.25);
     list_entry(chain, &server, route, "news.example", "Search news").await.unwrap();
     let addr = owner_address(&server).unwrap();
     (server, addr)
@@ -2062,7 +2090,7 @@ async fn a_poster_pays_once_to_confirm_on_a_local_chain() {
     unbrowse_core::load_or_create(&lister).unwrap();
     let b_addr = owner_address(&lister).unwrap();
     faucet(&chain, &lister, 1_000.0).await.unwrap();
-    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
     let entry = test_entry("route-b");
     let site = format!("{:#x}", domain_hash("news.example"));
@@ -2342,7 +2370,7 @@ async fn a_claim_a_reorg_dropped_is_claimed_again_and_a_final_one_never_again() 
     let d = chain.start().await.expect("chain").expect("the devnet's contracts");
     faucet(&chain, &keys, 10_000.0).await.unwrap();
     deposit(&chain, &keys, 1_000.0).await.unwrap();
-    set_fee(&chain, &keys, 0.5, None).await.unwrap();
+    set_test_fee(0.5);
     list_entry(&chain, &keys, "route-a", "news.example", "Search news").await.unwrap();
     authorize(&chain, &keys, 0, 100.0, 0).await.unwrap();
     authorize(&chain, &keys, 1, 100.0, 0).await.unwrap();
@@ -2463,7 +2491,7 @@ async fn claim_gas_is_a_call_plus_its_lines() {
         let c = unbrowse_core::MemoryStore::default();
         unbrowse_core::load_or_create(&c).unwrap();
         faucet(&chain, &c, 10_000.0).await.unwrap();
-        set_fee(&chain, &c, 0.01, None).await.unwrap();
+        set_test_fee(0.01);
         list_entry(&chain, &c, &format!("route-c{i}"), &format!("site{i}.example"), "Search").await.unwrap();
         entries.push(test_entry(&format!("route-c{i}")));
         contributors.push(c);
@@ -2782,7 +2810,7 @@ async fn credited_lister(chain: &Chain, payer: &(dyn KeyStore + Sync), route: &s
     if unb > 0.0 {
         faucet(chain, &lister, unb).await.unwrap();
     }
-    set_fee(chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     list_entry(chain, &lister, route, "shop.example", "Search items").await.unwrap();
     let e = test_entry(route);
     let epoch = current_epoch(chain).await.unwrap();
@@ -2916,7 +2944,7 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
     unbrowse_core::load_or_create(&lister).unwrap();
     let c_addr = owner_address(&lister).unwrap();
     faucet(&chain, &lister, 10_000.0).await.unwrap();
-    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     list_entry(&chain, &lister, "route-c", "shop.example", "Search items").await.unwrap();
     let entry = test_entry("route-c");
     // A paid line the lister served, claimed: it credits the entry (R2.18). No coin yet, so the route share is owed.
@@ -3024,7 +3052,7 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     unbrowse_core::load_or_create(&lister).unwrap();
     let b_addr = owner_address(&lister).unwrap();
     faucet(&chain, &lister, 1_000.0).await.unwrap();
-    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    set_test_fee(0.01);
     let posted = bounty_post(&chain, &poster, "https://www.news.example/", 500.0, None, 2 * 86_400).await.expect("posted");
     assert_eq!(posted.id, 0);
     let b = bounty_show(&chain, &poster, 0).await.unwrap();

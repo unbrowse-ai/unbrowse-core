@@ -78,7 +78,8 @@ contract GrantedKeysTest is ListingsBase {
         pks[0] = NODE_PK;
         _refused(_post(one, pks)[0]);
         pks[0] = ALICE_PK;
-        ls.show(_post(one, pks));
+        Listings.Shown[] memory posted = _post(one, pks);
+        ls.show(posted, _t(posted));
         (address c,,,) = s.entry(_id("sha256:the-accounts-body"));
         assertEq(c, address(w));
     }
@@ -93,11 +94,12 @@ contract GrantedKeysTest is ListingsBase {
         vm.expectRevert(Listings.NoSite.selector);
         ls.showAndClaim(_one(x), new bytes[](1), b.vs, b.sigs, b.lines, b.proofs);
         vm.expectRevert(Listings.NoSite.selector);
-        ls.show(_one(x));
+        ls.show(_one(x), _t(_one(x)));
         (address c,,,) = s.entry(_id("sha256:a-skill"));
         assertEq(c, address(0), "nothing is credited");
         // Naming its site, the same body lists.
-        ls.show(_one(_postBy(ALICE_PK, "sha256:a-skill", SITE)));
+        Listings.Shown[] memory named = _one(_postBy(ALICE_PK, "sha256:a-skill", SITE));
+        ls.show(named, _t(named));
         (c,,,) = s.entry(_id("sha256:a-skill"));
         assertEq(c, alice);
     }

@@ -104,7 +104,7 @@ This is a rule-by-rule status of [the protocol specification](../../papers/proto
 | R10.9 | Rewards reserve never matches earnings and pays no bounties. | not built | No reserve contract exists to hold this. Nothing in code pays from a reserve |
 | R10.11 | Fee shares, delays, escrow wait, failure cap and margin are immutable. | built | `LeanSettlement` constants `ROUTE_PCT`, `SITE_PCT`, `WITHDRAW_DELAY`, `BATCH_MARGIN_BPS`, `Domains.escrowWait` constructor immutable |
 | R10.12 | Launch and proposed parameters may be tuned in the pilot. | n/a | Governance |
-| R10.13 | Prices and exit delays are chosen freely by participants. | built | `LeanSettlement.setFee` and `CoinStakes.setFetchDelay` take any value. The fee is one per contributor, not per entry |
+| R10.13 | Prices and exit delays are chosen freely by participants. | built | A listing lists any price (`Listings.relist` takes a newer one) and `CoinStakes.setFetchDelay` takes any value. The node lists every route at its one fee |
 | R10.14 | Rules change only by new deployments, no council, no voting. | n/a | Governance. No voting code exists |
 | R10.15 | Node and contracts are open source and forkable. | n/a | Governance |
 | deploy.new | Route coins ship as a fresh deployment nodes opt into by config. | partly | Both network files have `deployment: null`. This build runs only on a route-coin deployment, so the switch is by build, not by config (`networks/arc-testnet.json`) |

@@ -246,29 +246,42 @@ contract LeanSettlementTest is LeanStack {
         );
     }
 
-    /// Lists the content of entry `id` for `who`, as every entry is listed: `who` signs a listing of it for `domain`, a
-    /// root holding it is posted, and the listing is shown (`Listings.show`), which credits it. Sets `who`'s fee too.
-    function _list(address who, bytes32 id, string memory domain, uint256 fee) internal {
-        vm.prank(who);
-        s.setFee(fee);
-        _show(who, id, domain);
+    /// Lists the content of entry `id` for `who`, as every entry is listed: `who` signs a listing of it for `domain` at
+    /// `price`, a root holding it is posted, and the listing is shown (`Listings.show`), which credits it at that price.
+    function _list(address who, bytes32 id, string memory domain, uint256 price) internal {
+        _showAt(who, id, domain, price, 1);
     }
 
     function _show(address who, bytes32 id, string memory domain) internal {
+        _showAt(who, id, domain, _listedPrice(), 1);
+    }
+
+    /// The listing `_show` shows, signed as `version` at `price`, with its root posted; not shown.
+    function _signed(address who, bytes32 id, string memory domain, uint256 price, uint64 version)
+        internal
+        returns (Listings.Shown memory x, bytes memory t)
+    {
         string memory c = _contentOf[id];
         require(bytes(c).length != 0, "list a content made by _id");
         Listings L = s.listings();
-        Listings.Listing memory l =
-            Listings.Listing(c, domain, c, vm.toLowercase(vm.toString(who)), 1, "", keccak256(_terms(_listedPrice())));
+        t = _terms(price);
+        Listings.Listing memory l = Listings.Listing(c, domain, c, vm.toLowercase(vm.toString(who)), version, "", keccak256(t));
         bytes32 d = L.digest(l);
         uint256 pk = _ownerPk(who);
         require(pk != 0, "a lister needs an owner key");
         (uint8 v, bytes32 r, bytes32 ss) = vm.sign(pk, d);
         bytes32 leaf = L.leafOf(d);
         s.postRoot(leaf);
+        x = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
+    }
+
+    function _showAt(address who, bytes32 id, string memory domain, uint256 price, uint64 version) internal {
+        (Listings.Shown memory x, bytes memory t) = _signed(who, id, domain, price, version);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
-        shown[0] = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
-        L.show(shown);
+        shown[0] = x;
+        bytes[] memory terms = new bytes[](1);
+        terms[0] = t;
+        s.listings().show(shown, terms);
     }
 
     function _authorize(address p, address a, uint256 cap, uint64 expiry) internal {
@@ -1608,13 +1621,12 @@ contract LeanSettlementTest is LeanStack {
 
     function test_listing_creditsTheContentOnFirstShowing() public {
         bytes32 id = _id("c");
-        vm.prank(contributor);
-        s.setFee(usd(2 ether));
-        _show(contributor, id, DOMAIN);
-        (address c, bytes32 dh, uint256 fee, bool live) = s.entry(id);
+        _list(contributor, id, DOMAIN, usd(2 ether));
+        (address c, bytes32 dh, uint256 price, bool live) = s.entry(id);
         assertEq(c, contributor);
         assertEq(dh, keccak256(bytes(DOMAIN)));
-        assertEq(fee, usd(2 ether));
+        assertEq(price, usd(2 ether), "the price its signed listing lists");
+        assertEq(s.priceAt(id, s.epoch() - 1), usd(2 ether), "and for a voucher signed before it was shown");
         assertTrue(live);
     }
 
@@ -1633,35 +1645,28 @@ contract LeanSettlementTest is LeanStack {
         vm.expectRevert(LeanSettlement.NotContributor.selector);
         s.relistEntry(ENTRY_A);
 
-        // Only the first lister can relist it.
+        // Only the first lister can relist it, and putting it back in the live set changes no price.
         vm.startPrank(contributor);
-        s.setFee(usd(3 ether));
         s.relistEntry(ENTRY_A);
         vm.expectRevert(LeanSettlement.EntryNotLive.selector);
         s.relistEntry(ENTRY_A);
         vm.stopPrank();
-        (,, uint256 fee, bool live) = s.entry(ENTRY_A);
-        assertEq(fee, usd(3 ether));
+        (,, uint256 price, bool live) = s.entry(ENTRY_A);
+        assertEq(price, usd(1 ether));
         assertTrue(live);
     }
 
-    function test_setFee_pricesEveryEntryOfTheNode() public {
+    /// Each entry holds the price its own listing lists: a node's entries are priced one by one, and one node's price
+    /// is never another's.
+    function test_price_isEachEntrysOwnListing() public {
         bytes32 second = _id("c");
-        _list(contributor, second, DOMAIN, usd(1 ether));
-
-        vm.expectEmit(true, false, false, true, address(s));
-        emit LeanSettlement.FeeSet(contributor, usd(9 ether));
-        vm.prank(contributor);
-        s.setFee(usd(9 ether));
+        _list(contributor, second, DOMAIN, usd(9 ether));
         (,, uint256 a,) = s.entry(ENTRY_A);
         (,, uint256 b,) = s.entry(second);
-        assertEq(a, usd(9 ether));
+        (,, uint256 other,) = s.entry(ENTRY_B);
+        assertEq(a, usd(1 ether));
         assertEq(b, usd(9 ether));
-        assertEq(s.feeOf(contributor), usd(9 ether));
-
-        // Another node's price is its own.
-        (,, uint256 otherFee,) = s.entry(ENTRY_B);
-        assertEq(otherFee, usd(1 ether));
+        assertEq(other, usd(1 ether));
     }
 
     /// Delisting takes the entry out of the live set, and only that: the contributor's other entries stay live.

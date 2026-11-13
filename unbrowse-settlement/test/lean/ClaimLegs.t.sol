@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
 import {HostileCoins} from "../utils/HostileCoins.sol";
@@ -234,7 +235,7 @@ contract ClaimLegsTest is LeanClaims {
         calls_[0] = abi.encodeCall(LeanSettlement.claimBatch, (other.vs, other.sigs, other.ls, other.ps));
         calls_[1] = abi.encodeCall(LeanSettlement.requestWithdraw, (1e6));
         calls_[2] = abi.encodeCall(LeanSettlement.deposit, (1));
-        calls_[3] = abi.encodeCall(LeanSettlement.setFee, (5));
+        calls_[3] = abi.encodeCall(LeanSettlement.relistEntry, (entryA));
         calls_[4] = abi.encodeCall(LeanSettlement.postRoot, (keccak256("a root")));
         calls_[5] = abi.encodeCall(LeanSettlement.authorizeAgent, (stranger, 1, 0));
         calls_[6] = abi.encodeCall(LeanSettlement.sendHeld, (entryA, payer));
@@ -265,7 +266,7 @@ contract ClaimLegsTest is LeanClaims {
         vm.prank(address(h));
         s.requestWithdraw(1e6);
         vm.prank(address(h));
-        s.setFee(5);
+        s.postRoot(keccak256("another root"));
         vm.prank(submitter);
         s.claimBatch(other.vs, other.sigs, other.ls, other.ps);
     }
@@ -282,15 +283,17 @@ contract ClaimLegsTest is LeanClaims {
     function _showCall() internal returns (bytes memory) {
         address rival = _wallet("rival");
         Listings L = s.listings();
-        Listings.Listing memory fresh =
-            Listings.Listing("entry-z", "shop.example", "entry-z", vm.toLowercase(vm.toString(rival)), 1, "", 0);
+        bytes memory t = PricedTerms.at(1);
+        Listings.Listing memory fresh = Listings.Listing(
+            "entry-z", "shop.example", "entry-z", vm.toLowercase(vm.toString(rival)), 1, "", keccak256(t)
+        );
         bytes32 d = L.digest(fresh);
         (uint8 v, bytes32 r, bytes32 ss) = vm.sign(ownerKey[rival], d);
         bytes32 leaf = L.leafOf(d);
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(fresh, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
-        return abi.encodeCall(Listings.show, (shown));
+        return abi.encodeCall(Listings.show, (shown, PricedTerms.each(shown, t)));
     }
 
     /// `test/coins/audit3/NoteLineGas.t.sol` measures the dearest note against this number (audit round 3 L-1).

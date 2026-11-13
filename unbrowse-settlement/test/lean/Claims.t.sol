@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {LeanClaims} from "../utils/LeanClaims.sol";
@@ -357,18 +358,17 @@ contract ClaimsModelTest is LeanStack {
     }
 
     function _listAs(address who, string memory content, string memory domain) internal returns (bytes32) {
-        vm.prank(who);
-        s.setFee(100);
         Listings Lst = s.listings();
+        bytes memory t = PricedTerms.at(100);
         Listings.Listing memory l =
-            Listings.Listing(content, domain, content, vm.toLowercase(vm.toString(who)), 1, "", keccak256("terms"));
+            Listings.Listing(content, domain, content, vm.toLowercase(vm.toString(who)), 1, "", keccak256(t));
         bytes32 d = Lst.digest(l);
         (uint8 v, bytes32 r, bytes32 ss) = vm.sign(keyOf[who], d);
         bytes32 leaf = Lst.leafOf(d);
         s.postRoot(leaf);
         Listings.Shown[] memory shown = new Listings.Shown[](1);
         shown[0] = Listings.Shown(l, abi.encodePacked(r, ss, v), leaf, 0, new bytes32[](0));
-        Lst.show(shown);
+        Lst.show(shown, PricedTerms.each(shown, t));
         return Lst.entryIdOf(content);
     }
 

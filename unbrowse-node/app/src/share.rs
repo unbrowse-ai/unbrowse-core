@@ -2028,7 +2028,7 @@ mod tests {
         let n = crate::testchain::node(name);
         n.chain.start().await.expect("the devnet");
         let keys = n.keys.as_ref();
-        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        chain::set_test_fee(0.01);
         for id in route_ids {
             chain::list_entry(&n.chain, keys, id, "shop.example", "Search items").await.unwrap();
         }
@@ -2121,7 +2121,7 @@ mod tests {
         let keys = n.keys.as_ref();
         chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
         chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
-        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        chain::set_test_fee(0.01);
         let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
         chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
         let proven = listing::publish(&n.chain, keys, &n.info.name, "route-items", "Search items", &recipe::of_route(&search_route(1)).unwrap(), 0.01).await.unwrap().unwrap();
@@ -2328,7 +2328,7 @@ mod tests {
         let keys = n.keys.as_ref();
         chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
         chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
-        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        chain::set_test_fee(0.01);
         let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
         chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
         let body = recipe::of_route(&search_route(1)).unwrap();
@@ -2402,7 +2402,7 @@ mod tests {
         let keys = n.keys.as_ref();
         chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
         chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
-        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        chain::set_test_fee(0.01);
         let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
         chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 300 * 86_400).await.unwrap();
         let body = recipe::of_route(&search_route(1)).unwrap();
@@ -2463,7 +2463,7 @@ mod tests {
         let keys = n.keys.as_ref();
         chain::faucet(&n.chain, keys, 5_000.0).await.unwrap();
         chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
-        chain::set_fee(&n.chain, keys, 0.01, None).await.unwrap();
+        chain::set_test_fee(0.01);
         let (agent, _) = crate::agents::create(keys, "agent", 100.0, 30, 0).unwrap();
         chain::authorize(&n.chain, keys, agent.index, 100.0, store::now() + 30 * 86_400).await.unwrap();
 
@@ -2851,7 +2851,7 @@ mod tests {
             let keys = n.keys.as_ref();
             // The faucet's USDC and UNB; there is no bond to post.
             chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
-            chain::set_fee(&n.chain, keys, 0.5, None).await.unwrap();
+            chain::set_test_fee(0.5);
             // Learned after its owner signed in, and the owner shown what it shares.
             // The owner's wallet is the node's own key here, so the node lists and is paid under its own identity and
             // signs its listing itself (a wallet apart from the node signs each listing: `owner_nodes` tests that).

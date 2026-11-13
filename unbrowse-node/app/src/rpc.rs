@@ -1773,10 +1773,11 @@ pub(crate) mod tests {
         let (home, n) = devnet("nonce").await;
         let keys = n.keys.as_ref();
         for round in 0..10u8 {
+            let root = |k: u8| alloy::primitives::FixedBytes::<32>::from(alloy::primitives::U256::from(u32::from(round) * 3 + u32::from(k)));
             let (a, b, c) = futures_util::future::join3(
-                chain::set_fee(&n.chain, keys, 0.1 + f64::from(round), None),
-                chain::set_fee(&n.chain, keys, 0.2 + f64::from(round), None),
-                chain::post_root(&n.chain, keys, alloy::primitives::FixedBytes::<32>::from(alloy::primitives::U256::from(round + 1))),
+                chain::post_root(&n.chain, keys, root(1)),
+                chain::post_root(&n.chain, keys, root(2)),
+                chain::post_root(&n.chain, keys, root(3)),
             )
             .await;
             assert!(a.is_ok() && b.is_ok() && c.is_ok(), "round {round}: {a:?} {b:?} {c:?}");
@@ -1795,13 +1796,14 @@ pub(crate) mod tests {
         let p = ProviderBuilder::new().connect_http(chain::url());
         let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (false,)).await.unwrap();
         let t = std::time::Instant::now();
-        let stuck = tokio::time::timeout(RECEIPT_TIMEOUT * 2, chain::set_fee(&n.chain, n.keys.as_ref(), 0.3, None)).await;
+        let root = |k: u64| alloy::primitives::FixedBytes::<32>::from(alloy::primitives::U256::from(k));
+        let stuck = tokio::time::timeout(RECEIPT_TIMEOUT * 2, chain::post_root(&n.chain, n.keys.as_ref(), root(30))).await;
         assert!(matches!(stuck, Ok(Err(_))), "the write ends in an error of its own: {stuck:?}");
         assert!(t.elapsed() < RECEIPT_TIMEOUT + Duration::from_secs(10), "{:?}", t.elapsed());
         let _: serde_json::Value = p.raw_request("evm_setAutomine".into(), (true,)).await.unwrap();
         let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
-        chain::set_fee(&n.chain, n.keys.as_ref(), 0.4, None).await.expect("the next write, once the chain mines");
-        assert_eq!(chain::fee_of(&n.chain, n.keys.as_ref()).await.unwrap(), 0.4);
+        let (_, block) = chain::post_root(&n.chain, n.keys.as_ref(), root(40)).await.expect("the next write, once the chain mines");
+        assert!(block > 0 && chain::root_block(&n.chain, root(40)).await.unwrap() == block, "and it landed");
         drop(n);
         let _ = std::fs::remove_dir_all(&home);
     }

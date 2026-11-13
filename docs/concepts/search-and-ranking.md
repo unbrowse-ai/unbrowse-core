@@ -68,7 +68,7 @@ every call to prove its answer.
 
 - **Matching a listing is by its words.** A listing is a candidate when its description's words are the goal's words, in
   any order (`goal_words`); there is no recall by meaning.
-- **One price per contributor**, set on chain with `setFee` for all its entries, and moved by auto pricing at most once
+- **One price per node**, listed in each of its listings and taken by each entry at its credit, and moved by auto pricing at most once
   an epoch ([SHARING.md §6](../SHARING.md#6-fees-and-pricing)). The spec has a price schedule per entry that may depend on
   the payer's record (R3.30, R3.31).
 - **Dark state is each node's own and in memory**; a restart starts it afresh. The spec leaves who reports a dark entry

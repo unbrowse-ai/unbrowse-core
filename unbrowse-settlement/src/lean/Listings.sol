@@ -81,6 +81,9 @@ contract Listings {
         // The epoch, plus one, the content's window opened: at the first claim paying a use of its entry, or at the first
         // move of its credit to an earlier listing. Zero while neither has happened.
         uint64 since;
+        // The version of the contributor's listing the entry's price was last read from: the credited listing's, or a
+        // newer one's (`relist`). Only a later version prices the entry again, so an older listing is never replayed.
+        uint64 version;
     }
 
     /// @notice Epochs after a content's window opens during which an earlier listing of it may still take the credit
@@ -120,6 +123,8 @@ contract Listings {
     );
     /// @notice `sig` over `digest` was found valid for `wallet` and pinned.
     event Pinned(address indexed wallet, bytes32 indexed digest);
+    /// @notice The contributor of `entryId` listed it anew, as `version`, at `price` (`relist`).
+    event Relisted(bytes32 indexed entryId, address indexed contributor, uint64 version, uint256 price);
 
     error BadSignature();
     error BadProof();
@@ -131,6 +136,8 @@ contract Listings {
     error NoSite();
     error NotThisEntry();
     error BadTerms();
+    error NotContributor();
+    error NotNewer();
 
     constructor(LeanSettlement settlement_, IIdentityRegistry identity_) {
         settlement = settlement_;
@@ -141,28 +148,55 @@ contract Listings {
 
     /// @notice Shows listings to the chain, and credits each listing's content to it when it is the earliest shown so
     ///         far (R2.18). A listing no earlier than the credited one changes nothing and is not checked, so a claim
-    ///         that carries a listing someone already showed costs little and never fails for it.
-    function show(Shown[] calldata shown) external {
+    ///         that carries a listing someone already showed costs little and never fails for it. `terms` has one entry
+    ///         per listing: the canonical bytes its `terms` hash commits to, whose price the entry takes when it is
+    ///         credited (`LeanSettlement.creditEntry`).
+    function show(Shown[] calldata shown, bytes[] calldata terms) external {
+        if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i], terms[i], false);
         }
     }
 
     /// @notice Moves a content's credit to an earlier listing of it (R2.18): one in a root posted at a lower block, or
     ///         at a lower index in the same block, within `CREDIT_FINAL_EPOCHS` of the content's window opening. Later
     ///         claims pay its contributor; claims already made stay paid. Anyone may call it. Reverts unless the content
-    ///         is credited, the listing shown is earlier and the credit isn't final yet.
-    function correctCredit(Shown calldata shown) external {
-        _offer(shown, true);
+    ///         is credited, the listing shown is earlier and the credit isn't final yet. `terms` are the listing's own
+    ///         (`show`); a move to another contributor prices the entry at them from the next epoch.
+    function correctCredit(Shown calldata shown, bytes calldata terms) external {
+        _offer(shown, terms, true);
     }
 
-    /// @notice Only Settlement, at a claim of a counting line that uses entry `id` (R4.33): passed, paying at least its
-    ///         contributor's fee and more than nothing, and paid by a payer not of the contributor's party
-    ///         (`LeanSettlement.controllerOf`). A line of nothing, or one a contributor pays itself, starts no clock
-    ///         (external security review round 3, 2026-11-04). Such lines add up their `amount`, and the content's window
-    ///         opens, if nothing has opened it, once they reach `CREDIT_OPEN_USDC` whole USDC: a sum the copier doesn't
-    ///         set. Returns whether it is open now, so Settlement stops asking. The fee is the one at the claim, so a
-    ///         line signed before a raise counts nothing (docs/MONEY.md §7, a known gap).
+    /// @notice Prices a credited entry anew from a newer listing of it by its contributor (R2.16: the contributor lists
+    ///         again on new terms): the listing's price holds from the next epoch, and lines of this epoch and the last
+    ///         keep the price they were signed at (`LeanSettlement.repriceEntry`). Anyone may show it; the listing must be
+    ///         of the entry's content and site, signed by the entry's contributor, under a posted root, and of a later
+    ///         version than the one the entry was last priced from, so an older listing is never replayed. Delisting and
+    ///         listing again are `LeanSettlement`'s and change no price.
+    function relist(Shown calldata x, bytes calldata terms) external {
+        Listing calldata l = x.listing;
+        bytes32 id = entryIdOf(l.contentId);
+        Place storage p = _place[id];
+        if (p.rootBlock == 0) revert NotCredited();
+        if (l.version <= p.version) revert NotNewer();
+        if (settlement.rootBlock(x.root) == 0) revert NotPosted();
+        if (x.proof.length > MAX_DEPTH || x.index >> x.proof.length != 0) revert BadProof();
+        (address c, bytes32 domainHash,,) = settlement.entry(id);
+        address wallet = _signer(x);
+        if (wallet != c) revert NotContributor();
+        if (_site(l.site) != domainHash) revert NotThisEntry();
+        uint256 price = _terms(l, terms);
+        p.version = l.version;
+        settlement.repriceEntry(id, price);
+        emit Relisted(id, wallet, l.version, price);
+    }
+
+    /// @notice Only Settlement, at a claim of a counting line that uses entry `id` (R4.33): passed, paying at least the
+    ///         entry's listed price for the voucher's epoch and at least one unit, and paid by a payer not of the
+    ///         contributor's party (`LeanSettlement.controllerOf`). A line of nothing, or one a contributor pays itself,
+    ///         starts no clock (external security review round 3, 2026-11-04). Such lines add up their `amount`, and the
+    ///         content's window opens, if nothing has opened it, once they reach `CREDIT_OPEN_USDC` whole USDC: a sum the
+    ///         copier doesn't set. Returns whether it is open now, so Settlement stops asking.
     function creditPaid(bytes32 id, uint256 amount) external returns (bool) {
         if (msg.sender != address(settlement)) revert NotCredited();
         Place storage p = _place[id];
@@ -177,8 +211,7 @@ contract Listings {
 
     /// @notice A first claim: credits the listings shown, then claims the lines (`LeanSettlement.claimBatch`), in one
     ///         transaction. Lines on contents already credited need no listing. `terms` has one entry per listing shown,
-    ///         as the node sends it; it is no longer read here: the claim's counting lines are noted for checks by
-    ///         `CoinStakes.noteLine`, and a listing's price is read with `listedPrice`.
+    ///         its own terms (`show`), whose price a newly credited entry takes.
     function showAndClaim(
         Shown[] calldata shown,
         bytes[] calldata terms,
@@ -189,13 +222,14 @@ contract Listings {
     ) external {
         if (terms.length != shown.length) revert LengthMismatch();
         for (uint256 i; i < shown.length; ++i) {
-            _offer(shown[i], false);
+            _offer(shown[i], terms[i], false);
         }
         settlement.claimBatch(vs, agentSigs, lines, proofs);
     }
 
-    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final.
-    function _offer(Shown calldata x, bool correcting) private {
+    /// @dev Credits `x`'s content to it if it is the earliest shown and the credit isn't final, at the price its terms
+    ///      `t` list.
+    function _offer(Shown calldata x, bytes calldata t, bool correcting) private {
         Listing calldata l = x.listing;
         bytes32 id = entryIdOf(l.contentId);
         uint64 at = settlement.rootBlock(x.root);
@@ -214,22 +248,36 @@ contract Listings {
         }
         (address previous,,,) = settlement.entry(id);
         if (correcting && previous == address(0)) revert NotCredited();
+        address wallet = _signer(x);
+        // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
+        uint64 since = now_.since;
+        if (since == 0 && now_.rootBlock != 0) since = e + 1;
+        // The contributor already holding the entry keeps its price, and the latest version it was priced from: an
+        // earlier listing of its own never takes it back to an older price. Another contributor's listing brings its own.
+        uint64 version = previous == wallet && now_.version > l.version ? now_.version : l.version;
+        _place[id] = Place(at, leaf, since, version);
+        settlement.creditEntry(id, wallet, _site(l.site), _terms(l, t));
+        emit Credited(id, wallet, x.root, at, leaf, previous);
+    }
+
+    /// @dev The wallet whose listing `x` is, once it is found to name a site, to sit in its root where it says and to be
+    ///      signed by that wallet itself.
+    function _signer(Shown calldata x) private returns (address wallet) {
+        Listing calldata l = x.listing;
         // Every listing names the site its route calls (`skills.none`), whose escrow takes the site share.
         if (bytes(l.site).length == 0) revert NoSite();
         bytes32 d = digest(l);
         if (rootOf(leafOf(d), x.index, x.proof) != x.root) revert BadProof();
-        address wallet = walletOf(l.agentId);
+        wallet = walletOf(l.agentId);
         // The wallet's own signature, never a key it granted (R2.14, issue #184, `ListingTerms.signedFor`).
         if (!ListingTerms.signedFor(wallet, d, x.sig)) revert BadSignature();
         // A smart account's signature is pinned as it is credited, so a later key rotation can't void it.
         if (wallet.code.length != 0) _pin(wallet, d, x.sig);
-        // The window opens once, at a paying claim or the first move; a chain of corrections never renews it.
-        uint64 since = now_.since;
-        if (since == 0 && now_.rootBlock != 0) since = e + 1;
-        _place[id] = Place(at, leaf, since);
-        bytes32 domainHash = keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(l.site));
-        settlement.creditEntry(id, wallet, domainHash);
-        emit Credited(id, wallet, x.root, at, leaf, previous);
+    }
+
+    /// @dev The escrow key of the site a listing names: its canonical domain, hashed.
+    function _site(string calldata site) private view returns (bytes32) {
+        return keccak256(FixedDNSSEC(settlement.dnssec()).canonicalDomain(site));
     }
 
     /// @notice Where the listing an entry is credited to sits, and whose it is (Settlement's entry). A `rootBlock` of
@@ -361,6 +409,18 @@ contract Listings {
             revert BadSignature();
         }
         return priceOf(terms);
+    }
+
+    /// @dev The price `l`'s terms `t` list: they must be the ones it signed. Terms that name no amount list none: the
+    ///      entry's lines are then held to one unit (`LeanSettlement.priceAt`).
+    function _terms(Listing calldata l, bytes calldata t) private pure returns (uint256 p) {
+        if (keccak256(t) != l.terms) revert BadTerms();
+        (, p) = ListingTerms.price(t);
+    }
+
+    /// @notice The version of its contributor's listing an entry's price was last read from (`relist`).
+    function versionOf(bytes32 entryId) external view returns (uint64) {
+        return _place[entryId].version;
     }
 
     /// @notice The price a listing's terms list, in USDC's smallest unit (`ListingTerms.price`); terms that name no

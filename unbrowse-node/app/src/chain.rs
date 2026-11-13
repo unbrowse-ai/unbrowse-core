@@ -126,8 +126,10 @@ sol! {
             uint256 bounty;
         }
         function digest(Listing calldata l) external view returns (bytes32);
-        function show(Shown[] calldata shown) external;
-        function correctCredit(Shown calldata shown) external;
+        function show(Shown[] calldata shown, bytes[] calldata terms) external;
+        function correctCredit(Shown calldata shown, bytes calldata terms) external;
+        function relist(Shown calldata x, bytes calldata terms) external;
+        function versionOf(bytes32 entryId) external view returns (uint64);
         function showAndClaim(
             Shown[] calldata shown, bytes[] calldata terms, Voucher[] calldata vs, bytes[] calldata agentSigs,
             Line[] calldata lines, bytes32[][] calldata proofs

@@ -420,7 +420,7 @@ pub fn types() -> Map<String, Value> {
                 "to_claim": num(), "fee": num(), "pricing": r("Pricing"), "split": r("Split") })),
         ),
         ("Split", all(json!({ "contributor": int(), "site": int(), "platform": int(), "serving": int(), "burn": int() }))),
-        ("Pricing", all(json!({ "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
+        ("Pricing", all(json!({ "fee": num(), "auto": yes(), "floor": num(), "ceiling": num(), "epoch": int(), "block": int(), "lines": int() }))),
         (
             "BountyView",
             obj(

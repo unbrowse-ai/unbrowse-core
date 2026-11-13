@@ -165,7 +165,7 @@ impl ServedListings {
                 _ => {}
             }
             let Ok(by) = listing::identity_key(&self.0.chain, &p.listing.agent_id).await else { continue };
-            let Ok((fee, _)) = listing::price(&self.0.chain, by, &p.listing).await else { continue };
+            let Ok((fee, _)) = listing::price(&self.0.chain, &p.listing).await else { continue };
             let Some(signed) = serde_json::to_value(&p).ok().filter(|v| v.to_string().len() <= MAX_SIGNED_BYTES) else { continue };
             let Some(site) = unbrowse_net::site_of(&p.listing.site) else { continue };
             out.push(Listing {
@@ -941,7 +941,7 @@ mod tests {
         let keys = a.keys.as_ref();
         chain::faucet(&a.chain, keys, 50_000.0).await.unwrap();
         chain::deposit(&a.chain, keys, 20_000.0).await.unwrap();
-        chain::set_fee(&a.chain, keys, 0.5, None).await.unwrap();
+        chain::set_test_fee(0.5);
         // a lists a route of its own the way its owner does: its body made, signed, and under a posted root.
         let route: store::Route = serde_json::from_value(serde_json::json!({
             "id": "route-flights", "site": "www.example.com", "what": "Search flights", "method": "GET", "path": "/api/flights",

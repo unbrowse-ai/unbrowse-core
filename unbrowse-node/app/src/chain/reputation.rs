@@ -17,7 +17,8 @@ pub(super) struct UseRecord {
     /// Each entry's delistings and relistings, by block.
     delisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
     relisted: std::collections::HashMap<FixedBytes<32>, Vec<Mark>>,
-    fees: std::collections::HashMap<Address, U256>,
+    /// Each entry's latest price (`EntryPriced`): the one its listing lists, recorded at its credit or listed anew.
+    prices: std::collections::HashMap<FixedBytes<32>, U256>,
     uses: Vec<crate::rank::reputation::Use>,
     /// Claimed lines whose event marks them failed: no pass of the entry. Settlement emits `Claimed` only for passed
     /// lines, as a failed line pays nobody, so on it this stays empty.
@@ -245,7 +246,7 @@ pub async fn reputation_history(d: &Deployment) -> Result<crate::rank::reputatio
             contributor,
             site: unbrowse_learn::identity::site_of(&domain),
             what: description,
-            fee: d.usdc_f(r.fees.get(&contributor).copied().unwrap_or_default()),
+            fee: d.usdc_f(r.prices.get(&id).copied().unwrap_or_default()),
             listed_at: at,
             listed_epoch,
             ended_epoch,
@@ -279,7 +280,7 @@ async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) 
     let wanted = vec![
         LeanSettlement::EntryDelisted::SIGNATURE_HASH,
         LeanSettlement::EntryRelisted::SIGNATURE_HASH,
-        LeanSettlement::FeeSet::SIGNATURE_HASH,
+        LeanSettlement::EntryPriced::SIGNATURE_HASH,
         LeanSettlement::Claimed::SIGNATURE_HASH,
         LeanSettlement::AgentAuthorized::SIGNATURE_HASH,
     ];
@@ -292,8 +293,8 @@ async fn read_on(r: &mut UseRecord, p: &impl Provider, d: &Deployment, to: u64) 
             r.delisted.entry(ev.entryId).or_default().push(mark);
         } else if let Ok(ev) = LeanSettlement::EntryRelisted::decode_log(&l.inner) {
             r.relisted.entry(ev.entryId).or_default().push(mark);
-        } else if let Ok(ev) = LeanSettlement::FeeSet::decode_log(&l.inner) {
-            r.fees.insert(ev.contributor, ev.fee);
+        } else if let Ok(ev) = LeanSettlement::EntryPriced::decode_log(&l.inner) {
+            r.prices.insert(ev.entryId, ev.price);
         } else if let Ok(ev) = LeanSettlement::Claimed::decode_log(&l.inner) {
             record_claim(r, &ev, d.usdc_f(ev.amount), block / d.blocks_per_epoch());
         } else if let Ok(ev) = LeanSettlement::AgentAuthorized::decode_log(&l.inner) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {PricedTerms} from "../utils/PricedTerms.sol";
 import {Test} from "forge-std/Test.sol";
 import {LeanSettlement} from "../../src/lean/LeanSettlement.sol";
 import {Listings} from "../../src/lean/Listings.sol";
@@ -85,7 +86,7 @@ contract ListingsHandler is Test {
                 agentId: vm.toLowercase(vm.toString(vm.addr(pk))),
                 version: 1,
                 supersedes: "",
-                terms: keccak256("terms")
+                terms: keccak256(PricedTerms.at(1))
             });
             leaves[j] = ls.leafOf(ls.digest(l[j]));
         }
@@ -104,7 +105,7 @@ contract ListingsHandler is Test {
         Listings.Shown memory x = _posted[i % _posted.length];
         Listings.Shown[] memory one = new Listings.Shown[](1);
         one[0] = x;
-        ls.show(one);
+        ls.show(one, PricedTerms.each(one, PricedTerms.at(1)));
         _saw(x);
     }
 
@@ -114,7 +115,7 @@ contract ListingsHandler is Test {
         uint256 c = _contentOf(x);
         (address holder,,,) = s.entry(_id(c));
         bool earlier = _earlier(x, c);
-        try ls.correctCredit(x) {
+        try ls.correctCredit(x, PricedTerms.at(1)) {
             if (holder == address(0) || !earlier) breach = "a correction that should have been refused";
             _saw(x);
             corrections += 1;
@@ -146,7 +147,7 @@ contract ListingsHandler is Test {
         sigs[0] = _sig(AGENT_PK, s.voucherDigest(vs[0]));
         bytes32[][] memory proofs = new bytes32[][](1);
         proofs[0] = Merkle.proof(leaves, 0);
-        try ls.showAndClaim(shown, new bytes[](shown.length), vs, sigs, lines, proofs) {
+        try ls.showAndClaim(shown, PricedTerms.each(shown, PricedTerms.at(1)), vs, sigs, lines, proofs) {
             nextIndex += 1;
             if (shown.length == 1) _saw(shown[0]);
             (address paid,,,) = s.entry(_id(c));
