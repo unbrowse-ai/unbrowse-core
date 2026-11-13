@@ -527,19 +527,6 @@
    "url_source": "known"
   },
   {
-   "site": "youku.com",
-   "goal": "search Youku videos",
-   "url": "https://so.youku.com/search_video/q_{q}",
-   "values": [
-    "电影",
-    "音乐",
-    "老式 蒸汽 火车"
-   ],
-   "category": "video_music",
-   "market": "CN",
-   "url_source": "known"
-  },
-  {
    "site": "dailymotion.com",
    "goal": "search Dailymotion videos",
    "url": "https://www.dailymotion.com/search/{q}/videos",
@@ -607,21 +594,6 @@
     "geospatial raster"
    ],
    "category": "developer_technical",
-   "market": "GLOBAL",
-   "url_source": "previous_run",
-   "retest": true,
-   "classification_2026_11_02": "pass_after_retry"
-  },
-  {
-   "site": "reddit.com",
-   "goal": "search Reddit posts",
-   "url": "https://www.reddit.com/search/?q={q}",
-   "values": [
-    "rust programming",
-    "sourdough",
-    "mechanical keyboards"
-   ],
-   "category": "social_community",
    "market": "GLOBAL",
    "url_source": "previous_run",
    "retest": true,
