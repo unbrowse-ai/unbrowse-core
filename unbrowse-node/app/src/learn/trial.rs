@@ -64,7 +64,7 @@ const SECOND_WORD: &str = "A page of a website was asked for one value (asked), 
 /// JSON on stdin and answers JSON), when there is one. It is told the goal, the page, what the page was asked and
 /// the words the site itself offers; it is told nothing the session holds. Generation proposes: the word is only
 /// ever used to ask the site, and what the site answers decides.
-fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<String> {
+pub(super) fn proposed_word(url: &str, goal: &str, asked: &[String], offered: &[String]) -> Option<String> {
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty())?;
     let page = url::Url::parse(url).ok().map(|u| format!("{}{}", u.host_str().unwrap_or_default(), u.path()))?;
     let ask = serde_json::json!({ "ask": "second_word", "instruction": SECOND_WORD, "goal": goal, "page": page, "asked": asked, "the_site_offers": offered });
@@ -162,7 +162,7 @@ pub(super) fn says_back(route: &Route, asked: &[String], word: &str, answers: &m
 }
 
 /// The site's answer to a route, over plain HTTP with the session the walk left.
-fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>) -> Option<serde_json::Value> {
+pub(super) fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>) -> Option<serde_json::Value> {
     let mut client = unbrowse_learn::RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
     client.call_with_ledger(inputs).0.ok()
 }
