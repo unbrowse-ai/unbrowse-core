@@ -1459,6 +1459,9 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
                 (Loc::Path(n), Class::Input { name, secret: false, default: Some(word), .. }) => Some((*n, name.clone(), word.clone())),
                 _ => None,
             }) else {
+                if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+                    eprintln!("   [route] two words: no piece of the address is the caller's: {:?}", target.fields.iter().filter(|f| matches!(f.loc, Loc::Path(_))).map(|f| serde_json::to_string(&f.class).unwrap_or_default().chars().take(60).collect::<String>()).collect::<Vec<_>>());
+                }
                 return route;
             };
             let Some(f) = target.fields.iter_mut().find(|f| f.loc == Loc::Path(n)) else { return route };
@@ -1494,6 +1497,9 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
         if found.len() >= TOO_LITTLE_TO_TELL && !nothing_of_its_own(&found, &nothing) && best.is_none_or(|(most, _)| own > most) {
             best = Some((own, written));
         }
+    }
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() && best.is_none() {
+        eprintln!("   [route] two words: the site answered no writing of a made-up pair; its page is {} bytes, {} links under the piece's address", walked.len(), route.graph.steps[step].url.find("{path[").map_or(0, |hole| walked.matches(route.graph.steps[step].url[..hole].rsplit_once("://").map_or("", |(_, a)| a.find('/').map_or("", |p| &a[p..]))).count()));
     }
     match best.filter(|(_, w)| *w != was) {
         Some((_, written)) => {
@@ -3667,10 +3673,11 @@ fn plain_data(json: Option<&serde_json::Value>, text: bool, body: &str) -> bool 
     }
 }
 
-/// What a walk's own site answered with, as text: where the page's links are read from.
+/// What a walk's own site answered with, and the scripts its page ran wherever they are served from, as text: where
+/// the addresses the page links to, and the ones its own code writes, are read from.
 fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
     walks.0.locked().get(walk).map(|w| {
-        w.trace.exchanges.iter().filter(|e| e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))).filter_map(|e| e.response_body.as_deref()).filter(|b| b.len() < 2_000_000).collect::<Vec<_>>().join("\n")
+        w.trace.exchanges.iter().filter(|e| e.resource_type.as_deref() == Some("Script") || e.url.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))).filter_map(|e| e.response_body.as_deref()).filter(|b| b.len() < 2_000_000).collect::<Vec<_>>().join("\n")
     }).unwrap_or_default()
 }
 
