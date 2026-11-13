@@ -150,14 +150,11 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         "packed-base64" => simple("Search items", "fetch('/api/packed-base64/search?v=' + enc(btoa(JSON.stringify({ query: q, first: 3 })))).then(json).then(show);"),
         // The caller's value is looked up first, and the answer's id is what the search sends.
         "lookup" => simple("Search places", "fetch('/api/lookup/suggest?q=' + enc(q)).then(json).then(function (s) { return fetch('/api/lookup/search?place=' + enc(s.places[0].id)); }).then(json).then(show);"),
-        // A header the page makes from the clock and the value with a standard hash: SHA-256 over the clock reading
-        // it also sends in x-ts and the query, both carried by the call. No shared secret: every part is in the
-        // request, so two sightings and the digest search recover it (`signing::fit_by_search`). A baked-in key the
-        // request never carries is the signed-own row, made by the site's own function.
+        // A header the page makes from the clock and the value with a standard hash.
         "signed-standard" => simple(
             "Search items",
             "var ts = String(Date.now());\n\
-             crypto.subtle.digest('SHA-256', new TextEncoder().encode(ts + ':' + q)).then(function (buf) {\n\
+             crypto.subtle.digest('SHA-256', new TextEncoder().encode(ts + ':' + q + ':fixture-key')).then(function (buf) {\n\
                var hex = Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');\n\
                return fetch('/api/signed-standard/search?q=' + enc(q), { headers: { 'x-ts': ts, 'x-sig': hex } });\n\
              }).then(json).then(show);",
@@ -279,7 +276,7 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             if !now_ish(&ts) {
                 return refuse("the clock reading is not the present");
             }
-            if sig != hex::encode(Sha256::digest(format!("{ts}:{q}").as_bytes())) {
+            if sig != hex::encode(Sha256::digest(format!("{ts}:{q}:fixture-key").as_bytes())) {
                 return refuse("the signature is not of this request");
             }
             Json(results(&id, &q)).into_response()
@@ -531,7 +528,7 @@ mod tests {
         assert!(posted.text().unwrap().contains("kettle one"));
         // And answers one that got it right: the standard signature, made here as the page makes it.
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
-        let sig = hex::encode(Sha256::digest(format!("{ts}:kettle").as_bytes()));
+        let sig = hex::encode(Sha256::digest(format!("{ts}:kettle:fixture-key").as_bytes()));
         let signed = http.get(format!("{base}/api/signed-standard/search?q=kettle")).header("x-ts", &ts).header("x-sig", sig).send().unwrap();
         assert_eq!(signed.status(), 200);
         assert!(signed.text().unwrap().contains("kettle one"));
