@@ -218,6 +218,36 @@ mod tests {
         assert_eq!(types.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("/term", "string")]);
         let open: Vec<String> = step.holes.iter().filter(|h| h.open).map(|h| h.at.to_string()).collect();
         assert_eq!(open, ["header x-trace-id"]);
-        assert!(step.writes, "a call that is not a plain read is taken to write until something says it reads");
+        assert!(step.writes, "a POST whose address and own text say nothing of asking may change what the site holds");
+    }
+
+    /// Whether a step writes is asked of the ledger's one rule, not of its method: a POST to a search, or a GraphQL
+    /// query (its document the route's own text, whether the caller's word sits in its variables or in the document),
+    /// only asks, and is no write. A POST the rule cannot say that of is one: a mutation, a cart, a persisted query
+    /// that sends only a hash.
+    #[test]
+    fn a_post_the_rule_of_writes_says_only_asks_is_no_write_and_one_it_cannot_is() {
+        let writes = |url: &str, body: &dyn Fn(&str) -> String| {
+            let walked = |word: &str| trace(vec![seen("POST", url, &[("content-type", "application/json")], Some(&body(word)), r#"{"data":{}}"#)]);
+            let (first, second) = (walked("lamp"), walked("sofa"));
+            let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+            compile::step(&Lab::new(&walks), 0).unwrap().writes
+        };
+        let asks: [(&str, &dyn Fn(&str) -> String); 3] = [
+            ("https://shop.example/api/v2/search", &|w| format!(r#"{{"term":"{w}","page":1}}"#)),
+            ("https://shop.example/graphql", &|w| format!(r#"{{"query":"query Find($q: String!) {{ find(q: $q) {{ id }} }}","variables":{{"q":"{w}"}}}}"#)),
+            ("https://shop.example/api/v1", &|w| format!(r#"{{"query":"{{ find(q: \"{w}\") {{ id name }} }}"}}"#)),
+        ];
+        for (url, body) in asks {
+            assert!(!writes(url, body), "{url} {}", body("lamp"));
+        }
+        let changes: [(&str, &dyn Fn(&str) -> String); 3] = [
+            ("https://shop.example/graphql", &|w| format!(r#"{{"query":"mutation Add($q: String!) {{ add(q: $q) {{ ok }} }}","variables":{{"q":"{w}"}}}}"#)),
+            ("https://shop.example/api/cart/items", &|w| format!(r#"{{"sku":"{w}","count":1}}"#)),
+            ("https://shop.example/graphql", &|w| format!(r#"{{"extensions":{{"persistedQuery":{{"sha256Hash":"9f8e7d6c5b4a39281706f5e4d3c2b1a0"}}}},"variables":{{"q":"{w}"}}}}"#)),
+        ];
+        for (url, body) in changes {
+            assert!(writes(url, body), "{url} {}", body("lamp"));
+        }
     }
 }

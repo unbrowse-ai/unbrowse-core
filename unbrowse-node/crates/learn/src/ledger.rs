@@ -24,7 +24,7 @@ use crate::graph::{Graph, Step};
 /// a search or query endpoint, a GraphQL request that is a query rather than a mutation, or a call the page sent by
 /// itself as it loaded, before anything was done on it, that answered 2xx with data and set no cookie: every visit
 /// to the page sends that call again, so calling it does nothing a visit doesn't. Those read, and are not commits.
-/// One rule, used by the ledger and by the store's labelling.
+/// One rule, used by the ledger and by the store's labelling, and by the learner by example through [`Call`].
 pub fn writes(step: &Step) -> bool {
     writes_as(step, step.foreign)
 }
@@ -33,21 +33,94 @@ pub fn writes(step: &Step) -> bool {
 /// fetched route is held to the foreign rule even before its steps carry the mark, and a body is published as its
 /// own walk read it, whichever node marked it.
 pub fn writes_as(step: &Step, foreign: bool) -> bool {
-    if matches!(step.method.as_str(), "GET" | "HEAD") {
-        return false;
+    Call::of(step, foreign).writes()
+}
+
+/// A step as the rule of writes reads it: what a graph's step holds and a step learned by example holds too, so
+/// both are asked of one rule ([`Call::writes`]).
+#[derive(Clone, Debug)]
+pub struct Call<'a> {
+    pub method: &'a str,
+    /// The address as the route holds it; a query on it is read as [`Call::query`] would be.
+    pub address: &'a str,
+    /// The status the site answered with when the step was learned.
+    pub status: u16,
+    /// The step is someone else's: its request is the body's word, and none of the read exceptions apply.
+    pub foreign: bool,
+    /// The page sent this call by itself as it loaded, before anything was done on it, and it answered with data.
+    pub on_load: bool,
+    /// Its recorded answer set a cookie.
+    pub sets_cookie: bool,
+    /// The texts the step's body sends as its walk sent them, each at its place: the route's own text (a leaf its
+    /// template keeps, a part's text, a fixed field, a value sent as walked beside the template), never a value the
+    /// caller or an earlier answer fills.
+    pub body: Vec<(crate::slots::Loc, std::borrow::Cow<'a, str>)>,
+    /// The values the step's address sends as the route holds them, where they are not in `address` itself.
+    pub query: Vec<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> Call<'a> {
+    /// A graph's step, read as the rule reads it.
+    pub fn of(step: &'a Step, foreign: bool) -> Call<'a> {
+        use crate::graph::Body;
+        use crate::slots::Loc;
+        use std::borrow::Cow;
+        let mut body: Vec<(Loc, Cow<'a, str>)> = Vec::new();
+        let leaves = |v: &serde_json::Value, at: &dyn Fn(String) -> Loc| crate::slots::json_leaves(v).into_iter().map(|(pointer, leaf)| (at(pointer), Cow::Owned(leaf))).collect::<Vec<_>>();
+        match &step.body {
+            Some(Body::Json { template, .. }) => body.extend(leaves(template, &Loc::Json)),
+            Some(Body::Multipart { parts, .. }) => {
+                for p in parts {
+                    if let Some(j) = &p.json {
+                        body.extend(leaves(j, &|pointer| Loc::Part(p.name.clone(), pointer)));
+                    }
+                    if let Some(t) = &p.text {
+                        body.push((Loc::Part(p.name.clone(), String::new()), Cow::Borrowed(t.as_str())));
+                    }
+                }
+            }
+            Some(Body::Form { fields }) => body.extend(fields.iter().filter_map(|(name, v)| Some((Loc::Form(name.clone()), Cow::Borrowed(v.as_deref()?))))),
+            Some(Body::Other) | Some(Body::Upload { .. }) | None => {}
+        }
+        body.extend(sent_as_walked(step).filter(|(loc, _)| matches!(loc, Loc::Json(_) | Loc::Form(_))).map(|(loc, text)| (loc.clone(), Cow::Borrowed(text))));
+        Call { method: &step.method, address: &step.url, status: step.status, foreign, on_load: step.on_load, sets_cookie: step.sets_cookie, body, query: Vec::new() }
     }
-    // A step of someone else's body says its own path and body: a decoy `search` path or `query` value proves nothing.
-    if step.method != "POST" || foreign {
-        return true;
+
+    /// Whether the step changes state on the site: the rule [`writes`] says.
+    pub fn writes(&self) -> bool {
+        if matches!(self.method, "GET" | "HEAD") {
+            return false;
+        }
+        // A step of someone else's body says its own path and body: a decoy `search` path or `query` value proves nothing.
+        if self.method != "POST" || self.foreign {
+            return true;
+        }
+        if self.on_load && (200..300).contains(&self.status) && !self.sets_cookie {
+            return false;
+        }
+        let path = self.address.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
+        let graphql_query = (path.contains("graphql") || self.posts_a_graphql_document()) && self.proves_a_query();
+        !(asks || graphql_query)
     }
-    if step.on_load && (200..300).contains(&step.status) && !step.sets_cookie {
-        return false;
+
+    /// Whether the step posts a GraphQL request, by the request's own shape and whatever its address: a JSON body whose
+    /// `query` member is a document that asks. A site may serve GraphQL at any path (`/v1`).
+    fn posts_a_graphql_document(&self) -> bool {
+        self.body.iter().any(|(loc, text)| matches!(loc, crate::slots::Loc::Json(at) if at == "/query") && a_query_document(text))
     }
-    let path = step.url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    let asks = matches!(last, "query" | "queries" | "search" | "_search" | "msearch" | "_msearch" | "autocomplete" | "suggest");
-    let graphql_query = (path.contains("graphql") || posts_a_graphql_document(step)) && proves_a_query(step);
-    !(asks || graphql_query)
+
+    /// Whether the step's own recorded request proves it is a GraphQL query: the route keeps the operation's text (a
+    /// constant the template holds, not a blanked slot), and it is a query document, with no mutation in anything the
+    /// request carries. A template whose operation was blanked, or a persisted query that sends only a hash, proves
+    /// nothing, and a call that may write is held to the write rules.
+    fn proves_a_query(&self) -> bool {
+        let mut texts: Vec<&str> = self.body.iter().map(|(_, text)| text.as_ref()).collect();
+        let in_address: Vec<String> = self.address.split_once('?').map(|(_, query)| url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).collect()).unwrap_or_default();
+        texts.extend(in_address.iter().map(String::as_str).chain(self.query.iter().map(|v| v.as_ref())).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
+        texts.iter().any(|t| a_query_document(t)) && !texts.iter().any(|t| t.contains("mutation"))
+    }
 }
 
 /// Whether a text is a GraphQL document that asks: it opens with `query`, or with a selection (`{`, and is no JSON),
@@ -58,13 +131,6 @@ fn a_query_document(text: &str) -> bool {
     opens(t) || (t.starts_with("fragment ") && t.lines().any(|l| l.starts_with("query") && l[5..].starts_with([' ', '(', '{'])))
 }
 
-/// Whether the step posts a GraphQL request, by the request's own shape and whatever its address: a JSON body whose
-/// `query` member is a document that asks. A site may serve GraphQL at any path (`/v1`).
-fn posts_a_graphql_document(step: &Step) -> bool {
-    let in_template = matches!(&step.body, Some(crate::graph::Body::Json { template, .. }) if template.get("query").and_then(|q| q.as_str()).is_some_and(a_query_document));
-    in_template || sent_as_walked(step).any(|(loc, text)| matches!(loc, crate::slots::Loc::Json(at) if at == "/query") && a_query_document(text))
-}
-
 /// The values a step sends as its walk sent them, each with its place: the route's own text, whether it sits in the
 /// body's template or in a field beside it (a route rebuilt from a fresh sighting keeps a long text there). A slot
 /// the caller or an earlier answer fills is not among them.
@@ -73,36 +139,6 @@ fn sent_as_walked(step: &Step) -> impl Iterator<Item = (&crate::slots::Loc, &str
         crate::graph::Class::Constant { value, .. } | crate::graph::Class::Unconfirmed { value } => Some((&f.loc, value.as_str())),
         _ => None,
     })
-}
-
-/// Whether the step's own recorded request proves it is a GraphQL query: the route keeps the operation's text (a
-/// constant the template holds, not a blanked slot), and it is a query document, with no mutation in anything the
-/// request carries. A template whose operation was blanked, or a persisted query that sends only a hash, proves
-/// nothing, and a call that may write is held to the write rules.
-fn proves_a_query(step: &Step) -> bool {
-    use crate::graph::Body;
-    let mut texts: Vec<String> = Vec::new();
-    let leaves = |v: &serde_json::Value| crate::slots::json_leaves(v).into_iter().map(|(_, leaf)| leaf);
-    match &step.body {
-        Some(Body::Json { template, .. }) => texts.extend(leaves(template)),
-        Some(Body::Multipart { parts, .. }) => {
-            for p in parts {
-                if let Some(j) = &p.json {
-                    texts.extend(leaves(j));
-                }
-                if let Some(t) = &p.text {
-                    texts.push(t.clone());
-                }
-            }
-        }
-        Some(Body::Form { fields }) => texts.extend(fields.iter().filter_map(|(_, v)| v.clone())),
-        Some(Body::Other) | Some(Body::Upload { .. }) | None => {}
-    }
-    texts.extend(sent_as_walked(step).filter(|(loc, _)| matches!(loc, crate::slots::Loc::Json(_) | crate::slots::Loc::Form(_))).map(|(_, text)| text.to_string()));
-    if let Some((_, query)) = step.url.split_once('?') {
-        texts.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, v)| v.into_owned()).filter(|v| !v.starts_with('{') || !v.ends_with('}') || v.contains(' ')));
-    }
-    texts.iter().any(|t| a_query_document(t)) && !texts.iter().any(|t| t.contains("mutation"))
 }
 
 /// How far one commit got.
