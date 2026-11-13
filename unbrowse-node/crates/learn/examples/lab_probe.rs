@@ -1,12 +1,12 @@
 //! One site of a kept corpus, learned by example from its two walks, and called once for a word of your own.
 //!
-//!     cargo run -p unbrowse-learn --example lab_probe -- <corpus> <site> [word]
+//!     cargo run -p unbrowse-learn --example lab_probe -- <corpus> <site> [word [file]]
 //!
 //! Without a word it prints the body the two walks bear out for the site's kept call: its steps, what a caller may
 //! write, and the places nothing explains. With a word it then sends that one call to the site for the word, over
 //! the Chrome-shaped transport under the walk's own user agent, with no session, and prints what came back for a
-//! person to read. A step that may write is never sent. One site, one word, one command: this is for driving a
-//! site by hand, and it judges nothing.
+//! person to read: its first screen, and all of it in `file` when one is named. A step that may write is never
+//! sent. One site, one word, one command: this is for driving a site by hand, and it judges nothing.
 
 use std::collections::HashMap;
 
@@ -21,7 +21,7 @@ use unbrowse_learn::lab::compile;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (Some(corpus), Some(site)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: lab_probe <corpus> <site> [word]");
+        eprintln!("usage: lab_probe <corpus> <site> [word [file]]");
         std::process::exit(2);
     };
     let sites = by_site(std::path::Path::new(corpus));
@@ -68,6 +68,12 @@ fn main() {
                 None => text.to_string(),
             };
             println!("{}", shown.chars().take(1800).collect::<String>());
+            if let Some(file) = args.get(3) {
+                match std::fs::write(file, &shown) {
+                    Ok(()) => println!("\nthe whole reply is in {file}"),
+                    Err(e) => eprintln!("{file}: {e}"),
+                }
+            }
         }
     }
 }
