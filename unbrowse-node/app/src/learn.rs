@@ -2023,9 +2023,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     let mut graph = unbrowse_learn::build(&sightings, is_target).map_err(|e| format!("couldn't build the route: {e}"))?;
     // By example: the same two walks, read by the learner by example, write the graph in the classifier's place. Where
     // it writes none, the classifier's stands, and says why.
-    if let Some(again) = again.filter(|_| by_example) {
+    if again.is_some() && by_example {
         use unbrowse_learn::lab::compile::{counted, graph_by_example};
-        match graph_by_example(trace, root, again, is_target) {
+        // Every walk of the page in hand that made the call, not the newest alone.
+        let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
+        let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
+        match graph_by_example(trace, root, &others, is_target) {
             Ok(learned) => {
                 eprintln!("   [route] learned by example: {} (the classifier's reading of the same walks: {})", counted(&learned), counted(&graph));
                 graph = learned;
