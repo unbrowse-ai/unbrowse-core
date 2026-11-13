@@ -3167,6 +3167,18 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
 /// page names for a goal for one thing, or every name a goal for a list spells in capitals. A call that fails is never
 /// kept for the goal, or every later call for it would answer something else.
 fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &str, trace: &Trace) -> Option<String> {
+    // A page that says it wants a person is the site's check, wherever the walk's browser was sent to meet it: never
+    // the page that was asked for, and never a route. Only a short page: a long one that mentions the word among its
+    // results is a page about it. The same reading a call's answer is held to (`challenge::wants_a_person`).
+    if e.is_main_document() {
+        let asks = e.response_body.as_deref().filter(|b| unbrowse_learn::page::is_markup(&e.response_mime, b)).is_some_and(|b| {
+            let read = unbrowse_learn::page::read(b, &e.url);
+            read["text"].as_str().is_some_and(|t| t.chars().count() < 4000 && crate::challenge::wants_a_person(t))
+        });
+        if asks {
+            return Some("the page asks for a person: it is the site's check, not the page that was asked for".into());
+        }
+    }
     // A page that links nowhere and says nothing of what was asked is a check or a wall: read back, it fails the call
     // (`page::a_check_not_the_page`), so it is never kept as the route that answers. A page as served that says none of
     // it anywhere, for all it links to, is a shell whose script draws the answer: it answers every value the same.
@@ -4320,6 +4332,18 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // What the site's answers on this walk say of how many asks it has left (`budget`).
     if let Some(w) = walks.0.locked().get(&view.walk) {
         w.trace.exchanges.iter().for_each(unbrowse_learn::budget::note);
+    }
+    // The walk's browser ended on a page that asks for a person: that is what stood between the walk and an answer,
+    // and the caller is told so, not that the page needs typing.
+    let checked = walks.0.locked().get(&view.walk).is_some_and(|w| {
+        w.trace.exchanges.iter().rev().find(|e| e.is_main_document() && e.main_frame != Some(false) && e.response_body.is_some()).is_some_and(|e| {
+            fails_goal(e, goal, url, &[], "", &w.trace).is_some_and(|why| why.starts_with("the page asks for a person"))
+        })
+    });
+    if checked {
+        let why = "the site sent the page to its check for a person, so the walk read no answer: someone on the page may pass it".to_string();
+        eprintln!("   [learn] {why}");
+        return Err(Unlearned::Hands(why));
     }
     // The site refused the page's own ask on this walk: nothing else the page fetched is that answer.
     let refused = walks.0.locked().get(&view.walk).and_then(|w| the_pages_ask_was_refused(&w.trace, url, &site));
@@ -6093,6 +6117,21 @@ mod tests {
         };
         assert_eq!(mint_trial(route(), &none, &mut answers_whole).graph.steps.len(), 2);
         assert_eq!(asks, 1);
+    }
+
+    /// The walk that exposed it: a search engine sent the walk's browser to its captcha page, nothing on that page
+    /// took the search word, and the page itself was kept as the route for the search. A page that asks for a person
+    /// is the site's check and is never picked; a results page that happens to say the word is not one.
+    #[test]
+    fn a_page_that_asks_for_a_person_is_never_the_answer() {
+        let asked = vec!["weather".to_string()];
+        let check = walked("GET", "https://www.find.example/captcha/?from=%2Fweb%3Fquery%3Dweather", "<html><head><title>Verify</title></head><body><p>Please enter the captcha to continue.</p><form><input name=code><a href='/help'>Help with this check</a></form></body></html>", true);
+        let trace = Trace { exchanges: vec![check.clone()], inputs: vec![] };
+        assert!(fails_goal(&check, "search the web", "https://www.find.example/web?query=weather", &asked, "", &trace).is_some_and(|why| why.contains("asks for a person")));
+        let results: String = (0..40).map(|i| format!("<li><a href='/r/{i}'>Weather report number {i} for the week ahead in the city</a></li>")).collect();
+        let page = walked("GET", "https://www.find.example/web?query=weather", &format!("<html><head><title>weather - Find</title></head><body><ul>{results}</ul></body></html>"), true);
+        let trace = Trace { exchanges: vec![page.clone()], inputs: vec![] };
+        assert!(!fails_goal(&page, "search the web", "https://www.find.example/web?query=weather", &asked, "", &trace).is_some_and(|why| why.contains("asks for a person")));
     }
 
     /// A call whose authorization an earlier step earned is not tried without that step: the site can only refuse
