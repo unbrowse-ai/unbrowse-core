@@ -2159,9 +2159,14 @@ fn no_answer_for_another_value_from_a_route_that_hears_is_told_at_once() {
     let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
     let refused = serde_json::json!({"ok": false, "error": "step 1 answered 404"});
     let mut answers = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "lamps").then(|| serde_json::json!({"items": [{"name": "Lamp"}]}));
+    let mut never_asked = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
     let told = super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut answers).expect("told at once");
     assert_eq!(told["ok"], false);
     assert!(told["error"].as_str().unwrap().contains("404") && told["data"].is_null());
+    // Any other failure may be the site walling new asks: it is healed and learned as before.
+    for other in ["the target answered, but not in the recorded shape", "step 1 (https://www.shop.example/find?q=zqxv) answered 403: Forbidden", "step 1 met the site's door: answered 200"] {
+        assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &serde_json::json!({"ok": false, "error": other}), &mut never_asked).is_none(), "{other}");
+    }
     // A reply that holds an answer is not this: whether it is the right one is another reader's to say.
     let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
     assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &serde_json::json!({"ok": true, "data": {"items": [{"name": "x"}]}}), &mut never).is_none());
