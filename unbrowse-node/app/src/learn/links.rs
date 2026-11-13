@@ -219,6 +219,19 @@ pub(super) fn applied(graph: &Graph, walked: &Trace, stored: &unbrowse_learn::sa
                     None => step.fields.push(Field { loc, class: Class::Unconfirmed { value } }),
                 }
             }
+            // A reading of the clock the call makes for itself: the walked value, read anew on each call where the
+            // walk's own reading stood. Which digits those are is `fresh`'s to say, from the walk.
+            "clock" => {
+                let Some(value) = walked_at(walked, step, &loc) else { continue };
+                let Some(i) = sighting(walked, step).and_then(|e| walked.exchanges.iter().position(|x| std::ptr::eq(x, e))) else { continue };
+                let Some((id, clock)) = unbrowse_learn::fresh::reading_of(walked, i, &value) else { continue };
+                step.page_producers.retain(|p| p.loc != loc);
+                let class = Class::Fresh { value, id, clock };
+                match step.fields.iter_mut().find(|f| f.loc == loc) {
+                    Some(f) => f.class = class,
+                    None => step.fields.push(Field { loc, class }),
+                }
+            }
             // The session's: only a header, and only where the page's own storage holds exactly what the walk sent.
             // It is then sent from the jar by the header's name, as a cookie is.
             "session" => {
@@ -356,6 +369,10 @@ pub(super) fn measured(graph: &Graph, walked: &Trace, again: &Trace, stored: &un
         let (Some(first), Some(second)) = (sighting(walked, step), sighting_again(walked, again, step, asked)) else { continue };
         let (sent, resent) = (unbrowse_learn::slots::slots(first), unbrowse_learn::slots::slots(second));
         let at = |all: &[unbrowse_learn::slots::Slot], loc: &Loc| all.iter().find(|s| s.loc == *loc).map(|s| s.value.clone());
+        let read_anew = |first: &Exchange, a: &str, second: &Exchange, b: &str| {
+            let (i, j) = (walked.exchanges.iter().position(|e| std::ptr::eq(e, first)), again.exchanges.iter().position(|e| std::ptr::eq(e, second)));
+            i.zip(j).is_some_and(|(i, j)| unbrowse_learn::fresh::read_anew(walked, i, a, again, j, b).is_some())
+        };
         let fields = step.fields.iter().filter(|f| !matches!(f.loc, Loc::Cookie(_))).map(|f| (&f.loc, Some(&f.class)));
         let made = step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)).map(|p| (&p.loc, None));
         for (loc, class) in fields.chain(made) {
@@ -377,6 +394,9 @@ pub(super) fn measured(graph: &Graph, walked: &Trace, again: &Trace, stored: &un
                 "fixed"
             } else if header && !seen_before(again, second, &b) && (tied || !seen_before(walked, first, &a)) && stored_as(stored, &a).is_none() {
                 "drop"
+            } else if !tied && read_anew(first, &a, second, &b) {
+                // Each walk sent its own reading of the clock here, as near to its own request (`fresh::read_anew`).
+                "clock"
             } else {
                 continue;
             };
@@ -944,6 +964,41 @@ mod tests {
         let mut silent = |_: &serde_json::Value| None;
         assert_eq!(proposed(route(), &walk(), None, &Default::default(), "search stays", &asked, "tokyo", &mut silent, &mut hears).graph.steps.len(), 3, "no proposer, no change");
     }
+
+    /// A search that sends the time it was made, read from the clock by the page's own code. One walk saw the number
+    /// once and could say nothing of it, so it was sent as walked and grew older on every call. The page walked
+    /// again four minutes on sent another number there, as near to its own request: two sightings say the call reads
+    /// the clock for itself, and the route reads it anew on every call. A number both walks sent the same stays as
+    /// it is, and so does one that moved to nowhere near the second walk's time.
+    #[test]
+    fn a_value_each_walk_read_from_the_clock_is_read_anew_on_every_call() {
+        // 1_793_383_794 is Fri, 30 Oct 2026 18:09:54 GMT.
+        let at = |body: &str, date: &str| {
+            let mut w = walk();
+            w.exchanges[0].request_body = Some(body.into());
+            w.exchanges[0].response_headers.push(("date".into(), date.into()));
+            w
+        };
+        let walked = at(r#"{"distance":50,"dest":"paris","now":1793383794120}"#, "Fri, 30 Oct 2026 18:09:54 GMT");
+        let again = at(r#"{"distance":50,"dest":"tokyo","now":1793384034733}"#, "Fri, 30 Oct 2026 18:13:54 GMT");
+        let mut graph = chain();
+        graph.steps[2].fields.push(Field { loc: Loc::Json("/now".into()), class: Class::Unconfirmed { value: "1793383794120".into() } });
+        let asked = vec!["paris".to_string()];
+        let said = measured(&graph, &walked, &again, &Default::default(), &asked, "tokyo");
+        assert!(said.iter().any(|s| s.step == 2 && s.at == "json:/now" && s.is == "clock"), "{:?}", said.iter().map(|s| format!("{} {} {}", s.step, s.at, s.is)).collect::<Vec<_>>());
+        let g = applied(&graph, &walked, &Default::default(), &said);
+        let now = g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Json("/now".into())).map(|f| f.class.clone());
+        assert!(matches!(&now, Some(Class::Fresh { value, id, clock: unbrowse_learn::fresh::Clock::Millis }) if value == "1793383794120" && id == "1793383794120"), "{now:?}");
+
+        let same = at(r#"{"distance":50,"dest":"tokyo","now":1793383794120}"#, "Fri, 30 Oct 2026 18:13:54 GMT");
+        assert!(!measured(&graph, &walked, &same, &Default::default(), &asked, "tokyo").iter().any(|s| s.at == "json:/now"), "the same on both walks: seen once, as it was");
+        let far = at(r#"{"distance":50,"dest":"tokyo","now":1793000000000}"#, "Fri, 30 Oct 2026 18:13:54 GMT");
+        assert!(!measured(&graph, &walked, &far, &Default::default(), &asked, "tokyo").iter().any(|s| s.is == "clock"), "nowhere near the second walk's request");
+        // Said of a value that holds no reading of the walk's clock, it changes nothing.
+        let named = applied(&graph, &walked, &Default::default(), &[Said { step: 2, at: "json:/distance".into(), is: "clock".into() }]);
+        assert!(!named.steps.last().unwrap().fields.iter().any(|f| matches!(f.class, Class::Fresh { .. })));
+    }
+
     /// The walk that exposed it: a hotel search one walk tied to an advert service's number and to a tracing header
     /// the page writes, so the route was three steps and needed the page. The page walked again for another city, in
     /// the same session, sent the same number, the same signature and another tracing header. With no proposer, the
