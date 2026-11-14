@@ -902,6 +902,36 @@ fn fragment(url: &str) -> String {
         .to_string()
 }
 
+/// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
+/// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
+/// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
+/// the site and nothing is recorded of the route: the browser answered, not the route.
+pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
+    let all = unbrowse_learn::fields::paths(&v);
+    let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
+    let defaults = if held {
+        route.fields.clone()
+    } else {
+        let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| values.get(&i.name).cloned()).collect();
+        let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
+        unbrowse_learn::fields::page_defaults(&v, d, &asked)
+    };
+    let (v, shown) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+    let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
+    let (v, cut) = fit_reply(v, REPLY_BUDGET);
+    let truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
+        let whole = keep_whole(&route.id, &all);
+        let note = format!(
+            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{}",
+            total_bytes / 1024,
+            REPLY_BUDGET / 1024,
+            whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
+        );
+        Truncated { kept_bytes, total_bytes, cuts, whole, note }
+    });
+    serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+}
+
 /// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
 /// cut answer, its size, the whole answer's size, the cuts, and the whole answer, when it was cut.
 #[allow(clippy::type_complexity)]
