@@ -3047,9 +3047,23 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
     let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
     let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    let amount = coins::CoinBounties::new(d.coins.coin_bounties, &p).bountyOf(U256::ZERO).call().await.unwrap().amount;
     let done = bounty_confirm(&chain, &poster, 0, entry).await.expect("confirmed");
     assert_eq!(done.id, 0);
     assert_eq!(rc.coinOf(entry).call().await.unwrap(), coin, "the confirmation bought the lister's coin");
+    // What the node sent as the most it pays a coin: the curve's quote for the whole bounty, read the block before the
+    // confirmation, with the trade slippage (`max_cost`; red L-2).
+    {
+        use alloy::consensus::Transaction as _;
+        use alloy::sol_types::SolCall;
+        let h: alloy::primitives::B256 = done.tx.parse().unwrap();
+        let sent = p.get_transaction_by_hash(h).await.unwrap().expect("the confirmation");
+        let call = coins::CoinBounties::confirmCall::abi_decode(sent.input()).unwrap();
+        let at = p.get_transaction_receipt(h).await.unwrap().expect("mined").block_number.unwrap() - 1;
+        let quoted = rc.quoteBuy(coin, amount).block(alloy::eips::BlockId::number(at)).call().await.unwrap().coinsOut;
+        assert!(quoted > U256::ZERO);
+        assert_eq!(call.maxCost, max_cost(amount, quoted), "the quote with the trade slippage");
+    }
     for (who, keys) in [("poster", &poster), ("lister", &lister)] {
         let h = coins::holdings(&chain, keys).await.unwrap();
         let x = h.coins.iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap_or_else(|| panic!("the {who} holds the coin"));

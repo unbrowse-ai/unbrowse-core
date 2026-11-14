@@ -24,6 +24,19 @@ use super::*;
 use super::coins::CoinBounties;
 use crate::inflight;
 
+/// The most a confirmation of `budget` UNB pays a coin (`CoinBounties.confirm`'s `maxCost`, scaled by 1e18 as a limit
+/// is): the price per coin of the curve's quote for the whole budget, `quoted` coins, with `TRADE_SLIPPAGE_BPS` fewer
+/// (`coins::at_least`), rounded up. A price pushed ahead of the confirmation in its block makes it revert
+/// (`CostAboveMax`) instead of filling (red L-2). With nothing quoted there is nothing to bound: the contract refuses
+/// that confirmation on its own (`NoCoin`, `NothingFills`).
+pub fn max_cost(budget: U256, quoted: U256) -> U256 {
+    let least = super::coins::at_least(quoted);
+    if least.is_zero() {
+        return U256::MAX;
+    }
+    (budget * U256::from(1_000_000_000_000_000_000u128)).div_ceil(least)
+}
+
 /// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
 pub const BOUNTY_OPEN: u64 = 30 * 86_400;
 
@@ -230,7 +243,8 @@ pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -
 }
 
 /// The owner's confirmation of its bounty `id` for `entry` (`coin.bounty-confirm`): it buys the entry's coin at once
-/// within the bounty's limit, half the coins staked for the entry's contributor and half for the owner. Only once the
+/// within the bounty's limit and at most the curve's quote with the trade slippage (`max_cost`), half the coins staked
+/// for the entry's contributor and half for the owner. Only once the
 /// owner's own paid call on the entry counted (claimed as a counting line since the bounty was posted), and only for an
 /// entry whose coin is launched (a bounty never launches one, `NoCoin`): the contract refuses it otherwise, and the
 /// node asks it first, so a refusal costs nothing. Never twice (`inflight`).
@@ -255,7 +269,11 @@ pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
         }
     }
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE));
+    // The most it pays a coin: the curve's quote for the whole bounty now, with the trade slippage (`max_cost`).
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    let quoted = if coin.is_zero() { U256::ZERO } else { rc.quoteBuy(coin, x.amount).call().await.map_err(|e| e.to_string())?.coinsOut };
+    let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE), max_cost(x.amount, quoted));
     call.call().await.map_err(|e| format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched and past its snipe window, and a fill within its limit): {e}"))?;
     crate::rpc::once_allowed()?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
@@ -450,6 +468,19 @@ mod tests {
             assert_eq!(ids.get(sig).and_then(|v| v.as_str()), Some(hex::encode(sel).as_str()), "{sig}");
         }
         assert_eq!(CoinBounties::postCall::SIGNATURE, "post(bytes32,uint256,uint256,uint64)");
-        assert_eq!(CoinBounties::confirmCall::SIGNATURE, "confirm(uint256,bytes32,uint256)");
+        assert_eq!(CoinBounties::confirmCall::SIGNATURE, "confirm(uint256,bytes32,uint256,uint256)");
+    }
+
+    /// A confirmation's max cost is its quote's price per coin with the trade slippage's fewer coins, rounded up; with
+    /// nothing quoted it bounds nothing.
+    #[test]
+    fn a_confirmations_max_cost_is_its_quote_with_the_trade_slippage() {
+        let e18 = U256::from(1_000_000_000_000_000_000u128);
+        // 10,000 UNB quoted 10,000 coins: 9,900 with the slippage, so at most 10,000/9,900 UNB a coin, rounded up.
+        let unb = U256::from(10_000u64) * e18;
+        let want = (unb * e18).div_ceil(U256::from(9_900u64) * e18);
+        assert_eq!(max_cost(unb, U256::from(10_000u64) * e18), want);
+        assert!(want > e18 && want < e18 + e18 / U256::from(50u8), "a hundredth or so above the quote's price");
+        assert_eq!(max_cost(unb, U256::ZERO), U256::MAX);
     }
 }
