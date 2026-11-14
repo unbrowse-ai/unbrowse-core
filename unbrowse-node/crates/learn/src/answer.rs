@@ -285,6 +285,18 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
     text.then(|| serde_json::json!({ "content_type": if ct.is_empty() { "text/plain".to_string() } else { ct.clone() }, "text": body }))
 }
 
+/// A reply that is no page, as a route's call hands it back: its own JSON however the site wrapped it, read in the
+/// shape the route recorded (`like`, [`Exchange::json_body_like`]), else the text a site serves as data
+/// ([`text_answer`]). The call reads its live target here, and a reader that holds a walk's record of the same call
+/// reads the record here too, so the two are compared by what each said, never by two readings of it. None for a
+/// reply that reads as neither.
+pub fn data_of(e: &Exchange, like: Option<&Value>) -> Option<Value> {
+    if let Some(v) = e.json_body_like(like) {
+        return Some(v);
+    }
+    text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default())
+}
+
 /// Why the target's answer to a replayed read isn't the answer, read against what the walk recorded for it: a
 /// refusal or an error the site said in its own words, a challenge, a 2xx of another kind than the walk saw (the
 /// site took the request and held the answer back), nothing where the walk saw an answer, or a detour to another
