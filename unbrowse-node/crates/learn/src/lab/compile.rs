@@ -496,7 +496,12 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
         }
     }
     let saw_sender = sender.is_some();
-    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
+    let mut lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
+    // What the first walk's page kept in its storage, as its recording holds it for the page's own origin: a value
+    // the call sends that the page held there is the storage's.
+    if let Some(storage) = recording.and_then(|rec| page_storage(rec, &walked)) {
+        lab = lab.storing(0, storage);
+    }
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
     // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.
@@ -509,6 +514,14 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
     }
     let graph = crate::body::to_graph(&body);
     Ok(ByExample { body, graph })
+}
+
+/// What the page at `page` kept in its storage as its walk's recording holds it: the snapshot of the page's own
+/// origin taken last (at the walk's end, else when it settled). None when the recording kept none.
+pub fn page_storage(recording: &crate::recording::Recording, page: &url::Url) -> Option<crate::sandbox::Storage> {
+    let origin = page.origin().ascii_serialization();
+    let snapshot = recording.storage_at("end", &origin).or_else(|| recording.storage_at("settle", &origin))?;
+    Some(crate::sandbox::Storage { local: snapshot.local.clone().into_iter().collect(), session: snapshot.session.clone().into_iter().collect() })
 }
 
 /// The line a learn says when it has no JavaScript runtime and so searched the sending script neither for the

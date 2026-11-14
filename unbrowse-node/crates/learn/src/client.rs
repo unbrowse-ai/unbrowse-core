@@ -1521,6 +1521,14 @@ impl Fetch for Runner {
         self.jar.get(name).cloned()
     }
 
+    fn stored(&self, area: unbrowse_route::expr::Area, key: &str) -> Option<String> {
+        let kept = match area {
+            unbrowse_route::expr::Area::Local => &self.storage.local,
+            unbrowse_route::expr::Area::Session => &self.storage.session,
+        };
+        kept.get(key).cloned()
+    }
+
     /// A cookie from the jar goes to the jar's own host, and down its site wherever the cookie's recorded `Domain`
     /// reaches, as [`Runner::with_session_cookies`] sends them: a step that names the clearance finds it on the
     /// subdomain it sits on, so it never has to be walked. A step to any other host — another site, or a host
@@ -1727,7 +1735,12 @@ pub fn as_its_client(graph: &Graph, store: &std::path::Path, egress: crate::egre
     let host = jar_name(graph);
     let proxy = host.as_deref().and_then(crate::proxy::pinned).and(crate::proxy::local_url());
     let fingerprint: serde_json::Value = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
-    let jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
+    let mut jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
+    // What the page kept in its storage is the session's too: the lab's caller reads it from the same map, each value
+    // under its store's name for it (`Area::held_as`), which no cookie's or header's name can be.
+    let storage: crate::sandbox::Storage = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&storage_path(store, h)).ok().flatten()).unwrap_or_default();
+    jar.extend(storage.local.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Local.held_as(&k), v)));
+    jar.extend(storage.session.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Session.held_as(&k), v)));
     let named = fingerprint.get("ua").and_then(|u| u.as_str()).is_some_and(|u| !u.trim().is_empty());
     let transport = crate::http::ChromeFetch::held_to_proxy(egress, proxy.as_deref())?;
     let transport = match walked.filter(|_| !named) {
