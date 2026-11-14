@@ -66,6 +66,11 @@ WHY = {
     'no-page': dict(seam=['learn.rs::route_of'], tree=None, rebuild=[], gap='A body keeps no page to learn it again from.'),
     'never-called': dict(seam=[], tree='', rebuild=[]),
     'long-chain': dict(seam=['learn.rs::the_least_chain'], tree='the steps the answer\'s reads need, and no other', rebuild=['lab/compile.rs::route']),
+    # A cookie in the step as text: the readers that make a cookie the jar's (a value the walk's browser held, a value a
+    # call set) did not claim it, and nothing between them and the store refuses a cookie kept as a constant.
+    'fixed-cookie': dict(wrote='hole', missed=[('Class', 'Minted'), ('Class', 'Derived')],
+                         seam=['graph.rs::held_under', 'graph.rs::minted_or_computed', 'graph.rs::walked_cookies', 'client.rs::with_session_cookies'], tree='cookie(name)',
+                         rebuild=[('Kind', 'Session')]),
     'walked-header': dict(wrote='hole', seam=['graph.rs::held_in_text'], tree='swap, or text where the site does not read it', rebuild=['lab/synth.rs::holding']),
     # What the node's log of the learn says (xray_log).
     'picked-without-fields': dict(seam=['learn.rs::pick_and_keep', 'learn.rs::verify_learned'], tree='answer.step, settled by two walks or not written', rebuild=['lab/answer.rs::settle_of_two', 'lab/answer.rs::own_lines_back'],
