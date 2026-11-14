@@ -2184,3 +2184,49 @@ fn no_answer_for_another_value_from_a_route_that_hears_is_told_at_once() {
     assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut never).is_none());
 }
 
+/// A search that found nothing has no price to show. An answer for another value that lacks what the goal asks of
+/// each result is the site's answer to that value where the route, asked again for the value it was learned on,
+/// still holds it: the answer is taken, and the page is not walked again to learn from a page with nothing on it
+/// (a walk that once kept the site's sponsored strip as the route and retired the one that answered).
+#[test]
+fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() {
+    use std::collections::HashMap;
+    let goal = "search products with names and prices";
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://www.shop.example/s?k={k}",
+        "fields": [{"loc": {"in": "query", "key": "k"}, "class": "input", "name": "k", "default": "lamps", "secret": false}]
+    }], "provisional": false}))
+    .unwrap();
+    let mut route = crate::store::Route::from_graph("r".into(), goal.into(), "https://www.shop.example/s?k=lamps".into(), graph).unwrap();
+    route.write = false;
+    route.heard = crate::store::Heard { probed: true, ..Default::default() };
+    let said = |k: &str| HashMap::from([("k".to_string(), k.to_string())]);
+    let results = serde_json::json!({"title": "Shop : lamps", "state": null, "text": "1-48 of 341 results for \"lamps\"\nBrass lamp\n$41.00\nDesk lamp\n$18.50\nFloor lamp\n$62.00\nReading lamp\n$12.99\nClip lamp\n$9.00\n", "links": []});
+    let empty = serde_json::json!({"title": "Shop : zqxv", "state": null, "text": "No results for zqxv. Try checking your spelling or use more general terms", "links": []});
+    assert!(super::goal::holds_goal(&results, goal) && !super::goal::holds_goal(&empty, goal), "the fixture: one page holds prices, the other none");
+    // The reason the answer was set aside is the one this reads.
+    let given = said("zqxv");
+    let ask = super::goal::Asked { url: "https://www.shop.example/s?k=zqxv", goal, subject: &[], reworded: false, sibling: false, given: &given };
+    assert_eq!(super::goal::unanswered(&serde_json::json!({"ok": true, "data": empty}), &route, &ask), Some(serde_json::json!(super::goal::LACKS_THE_GOAL)));
+    // Asked again for its own value the site still shows prices: nothing was found for this one.
+    let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["k"] == "lamps").then(|| results.clone());
+    assert!(super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut lists));
+    // The route's own answer has lost its prices too: the route is at fault, and the page is learned again.
+    let mut bare = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(empty.clone());
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut bare));
+    // The site does not answer the route's own value either.
+    let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut silent));
+    // The route's own value, a route the site never showed hears, a deaf one and a write: the site is not asked.
+    let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("lamps"), goal, &mut never));
+    let mut unheard = route.clone();
+    unheard.heard = Default::default();
+    assert!(!super::goal::found_nothing_of_the_goal(&unheard, &said("zqxv"), goal, &mut never));
+    let mut deaf = route.clone();
+    deaf.heard = crate::store::Heard { probed: true, deaf: vec!["k".into()], ..Default::default() };
+    assert!(!super::goal::found_nothing_of_the_goal(&deaf, &said("zqxv"), goal, &mut never));
+    route.write = true;
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never));
+}
+

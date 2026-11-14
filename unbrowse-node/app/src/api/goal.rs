@@ -116,6 +116,17 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             Ok(r) => match unanswered(&r, &route, &Asked { url: &url, goal: &goal, subject: &subject, reworded, sibling, given: &asked }) {
                 None => return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })),
                 Some(why) => {
+                    // An answer that lacks only what the goal asks of each result, for another value than the route's
+                    // own, from a route that still gives it for its own: a search that found nothing. It is the
+                    // site's answer to this value, and the page is not walked again to learn from its empty page.
+                    if !reworded && why.as_str() == Some(LACKS_THE_GOAL) {
+                        let (held, given, wanted) = (route.clone(), asked.clone(), goal.clone());
+                        let nothing = tokio::task::spawn_blocking(move || found_nothing_of_the_goal(&held, &given, &wanted, &mut crate::run::asked_plainly)).await.unwrap_or(false);
+                        if nothing {
+                            eprintln!("   [goal] {} {} found nothing for this value: its answer lacks only what the goal asks of each result, and the site still gives that for the value the route was learned on", route.method, route.site);
+                            return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
+                        }
+                    }
                     // No answer for this value from a route that hears its caller and still answers its own: the
                     // caller is told now, and the page is not walked again to learn the call it already has.
                     let (held, given, reply) = (route.clone(), asked.clone(), r.clone());
@@ -379,20 +390,11 @@ pub(super) fn nothing_for_this_value(
     reply: &Value,
     asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<Value>,
 ) -> Option<Value> {
-    if route.write || route.socket.is_some() || route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
-        return None;
-    }
-    if !route.heard.probed || !route.heard.deaf.is_empty() {
-        return None;
-    }
+    let walked = its_own_value(route, given)?;
     // Only the site's plain "not found" for this value (`ReplayError::Failed`, as it is written): an answer in another
     // shape, a door or a refusal may be the site walling new asks, and is healed and learned as before.
     let said = reply["error"].as_str().unwrap_or_default();
     if reply["ok"].as_bool() == Some(true) || !(said.contains(" answered 404") || said.contains(" answered 410")) {
-        return None;
-    }
-    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
-    if !walked.iter().any(|(name, was)| given.get(name).is_some_and(|now| now != was)) {
         return None;
     }
     let own = asks(&route.graph, &walked)?;
@@ -407,6 +409,39 @@ pub(super) fn nothing_for_this_value(
     }))
 }
 
+/// The value a route was learned on, where the site itself can be asked what an answer for another value means: the
+/// route only reads and runs as plain calls; the site has shown it hears its caller (two values, two answers), so it
+/// is not a route that answers its walked request alone; and the caller asked another value than that one. None
+/// otherwise: there is nothing to hold the answer against.
+pub(super) fn its_own_value(route: &store::Route, given: &HashMap<String, String>) -> Option<HashMap<String, String>> {
+    if route.write || route.socket.is_some() || route.browser_assisted || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return None;
+    }
+    if !route.heard.probed || !route.heard.deaf.is_empty() {
+        return None;
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+    walked.iter().any(|(name, was)| given.get(name).is_some_and(|now| now != was)).then_some(walked)
+}
+
+/// Whether an answer that lacks what the goal asks of each result (a price, a link) is the site finding nothing for
+/// the caller's value: a search that found nothing has no price to show. It is, where the route may be held to its
+/// own value (`its_own_value`) and, asked once more for that value, the site's answer holds what the goal asks
+/// (`asks`). A route whose own answer has lost it too is the one at fault, and the failure stands. As
+/// `run::found_nothing` reads an answer that left its list out. One plain ask, made only for such an answer.
+pub(super) fn found_nothing_of_the_goal(
+    route: &store::Route,
+    given: &HashMap<String, String>,
+    goal: &str,
+    asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<Value>,
+) -> bool {
+    let Some(walked) = its_own_value(route, given) else { return false };
+    asks(&route.graph, &walked).is_some_and(|own| holds_goal(&own, goal))
+}
+
+/// What `unanswered` says of an answer without what the goal asks for.
+pub(super) const LACKS_THE_GOAL: &str = "its answer doesn't hold what this goal asks for";
+
 /// Why a route's result doesn't answer `ask`, or None when it does and the goal ends with it. A write's answer stands
 /// however it went: it may have landed. With no page to go on to, so does any answer.
 pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option<Value> {
@@ -420,7 +455,7 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     }
     // A route found by its page, not its words, answers only when its answer holds what this goal asks for.
     if ok && ask.reworded && (!holds_goal(data, ask.goal) || (ask.sibling && !learn::data_names(data, ask.subject))) {
-        return Some(json!("its answer doesn't hold what this goal asks for"));
+        return Some(json!(LACKS_THE_GOAL));
     }
     // A page for one thing answered with a list of others (a ranking that holds this coin on one page and not on the
     // next) is not this page's answer.
@@ -454,7 +489,7 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     }
     // Held to what a learn is held to: an answer without what the goal asks for (a price, a link) is no answer.
     if ok && page && !route.judged.fields && !holds_goal(data, ask.goal) {
-        return Some(json!("its answer doesn't hold what this goal asks for"));
+        return Some(json!(LACKS_THE_GOAL));
     }
     // A read whose answer has no value at all (every field it hands back missing on this page) didn't answer it.
     if ok && !route.judged.fields && page && !has_value(data) {
