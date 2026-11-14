@@ -482,6 +482,9 @@ pub(super) fn by_the_site_alone(route: Route, walked: &Trace, stored: &unbrowse_
     if route.write || route.socket.is_some() || (route.graph.steps.len() < 2 && !route.graph.steps.iter().any(|s| s.is_page_signed())) {
         return route;
     }
+    if own_asks::held_at(own_asks::Ask::Shrink, "learn::links::by_the_site_alone") {
+        return route;
+    }
     let Some((n, last)) = route.graph.steps.iter().enumerate().next_back() else { return route };
     let mut said = Vec::new();
     for f in last.fields.iter().filter(|f| !matches!(f.loc, Loc::Cookie(_)) && !authorizes(&f.loc)) {
@@ -740,6 +743,10 @@ pub(super) fn made_by_the_page(mut route: Route, walked: &Trace, asked: &[String
 /// last call alone as the site settles it (`by_the_site_alone`), then what the configured proposer says of the rest
 /// (`proposed`), each put to the site. The route as it was when there is no second word to ask the site with.
 pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&Trace>, url: &str, goal: &str) -> Route {
+    // Held, the chain stands as walked: no tie is left out on the site's word, nor on a proposer's put to the site.
+    if own_asks::held_at(own_asks::Ask::Shrink, "learn::links::with_proposed_links") {
+        return route;
+    }
     let command = std::env::var("UNBROWSE_PROPOSE_PROGRAM").ok().filter(|c| !c.trim().is_empty());
     // A second walk that never reached the page's calls measures nothing.
     if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
@@ -1233,6 +1240,25 @@ mod tests {
     /// that settles it. Now the site is asked: the last call alone, what it read from other steps sent as walked,
     /// the headers the page writes left out. Kept where the site answers two words; a header the site checks is put
     /// back; a site that does not hear leaves the route as it was.
+    /// Shrinking held, the chain stands as the walk made it and the site is asked nothing.
+    #[test]
+    fn a_held_shrink_keeps_the_chain_as_walked() {
+        let mut route = Route::from_graph("r".into(), "search stays".into(), "https://www.stay.example/search?dest=paris".into(), chain()).unwrap();
+        route.write = false;
+        route.inputs = vec![store::RouteInput { name: "dest".into(), secret: false, default: Some("paris".into()), file: false, optional: false, options: Vec::new() }];
+        let mut asked = 0;
+        let (kept, said) = super::own_asks::holding(super::own_asks::Ask::Shrink, || {
+            let mut answers = |_: &Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                Some(serde_json::json!({ "hotels": ["one"] }))
+            };
+            by_the_site_alone(route.clone(), &walk(), &Default::default(), &["paris".to_string()], "tokyo", &mut answers)
+        });
+        assert_eq!(asked, 0);
+        assert_eq!(kept.graph.steps.len(), route.graph.steps.len(), "every step the walk made is kept");
+        assert_eq!(said, vec!["   [own-ask] held: shrink at learn::links::by_the_site_alone".to_string()]);
+    }
+
     #[test]
     fn a_chain_is_asked_of_the_site_as_its_last_call_alone_without_what_the_page_writes() {
         let route = || {

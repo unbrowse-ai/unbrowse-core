@@ -72,6 +72,10 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
     if route.inputs.iter().any(|i| i.secret) {
         return unchanged("[verify] by example: not checked, the route sends a secret".into());
     }
+    // Held, the route stands as walked and the site is asked nothing: the four tests are asked only to shrink by.
+    if super::own_asks::held_at(super::own_asks::Ask::Shrink, "learn::checked::checked_with") {
+        return unchanged("[verify] by example: not checked, shrinking is held (UNBROWSE_NO_SHRINK)".into());
+    }
     // What the site says of its asks comes first: one that has few left is asked nothing.
     if !spares(route, CHECK_ASKS as u64) {
         return unchanged("[verify] by example: not checked, the site says it has few asks left".into());
