@@ -15,15 +15,20 @@ pub enum Confirmed {
     Differed { why: String },
     /// The route's call failed: the route of the two walks stands, unconfirmed.
     Failed { why: String },
+    /// The route answered what the browser got, but the walks so far cannot tell two writings of the caller's value
+    /// apart, and the two write the new value alike: its answer says nothing of a value they part on. The route of
+    /// the two walks stands unconfirmed, not wrong, and the next new value that parts the writings settles it.
+    CannotTell { why: String },
 }
 
 impl Confirmed {
-    /// The verdict's word: `agreed`, `differed` or `failed`.
+    /// The verdict's word: `agreed`, `differed`, `failed` or `cannot-tell`.
     pub fn word(&self) -> &'static str {
         match self {
             Confirmed::Agreed => "agreed",
             Confirmed::Differed { .. } => "differed",
             Confirmed::Failed { .. } => "failed",
+            Confirmed::CannotTell { .. } => "cannot-tell",
         }
     }
 
@@ -31,11 +36,11 @@ impl Confirmed {
     pub fn why(&self) -> Option<&str> {
         match self {
             Confirmed::Agreed => None,
-            Confirmed::Differed { why } | Confirmed::Failed { why } => Some(why),
+            Confirmed::Differed { why } | Confirmed::Failed { why } | Confirmed::CannotTell { why } => Some(why),
         }
     }
 
-    /// The verdict as the node's log says it: `agreed`, `differed: <why>`, `failed: <why>`.
+    /// The verdict as the node's log says it: `agreed`, `differed: <why>`, `failed: <why>`, `cannot-tell: <why>`.
     pub fn said(&self) -> String {
         match self.why() {
             None => self.word().to_string(),
@@ -129,6 +134,8 @@ fn asked_of(route: &Route, given: &HashMap<String, String>) -> Vec<String> {
 ///   (`as_the_route_reads`);
 /// - the route's answer and the walk's answer to that call each hold no record the other lacks, a line or two by a
 ///   clock or an id aside (`nothing_of_its_own`, both ways). Where the call is the page, the page is read as shown;
+/// - the walks' two calls do not leave two writings of the caller's value standing that write the new value alike
+///   (`two_writings_fit`): where they do, the answer cannot tell, and the verdict says so (`CannotTell`);
 /// - the route's answer says the new value back on two lines or more, and is not the first walk's answer;
 /// - the two walks do not show the call deaf (`experiment::told`).
 pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json::Value, &str>, second: &Trace, given: &HashMap<String, String>) -> Confirmed {
@@ -163,6 +170,13 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     if !(nothing_of_its_own(&ours, &theirs) && nothing_of_its_own(&theirs, &ours)) {
         return differed("the route's answer and the browser's hold different records");
     }
+    // Two writings of the caller's value fit both walks and write the new one alike: the route sent what the browser's
+    // page sent, whichever writing it holds, and its answer settles nothing about a value they part on.
+    if let Some((a, i)) = there {
+        if let Some(why) = two_writings_fit(&a.exchanges[i], &second.exchanges[j], &moved) {
+            return Confirmed::CannotTell { why };
+        }
+    }
     // Said back: the lines of the route's answer that name a new value, for the value said most.
     let said_back = now.iter().map(|v| v.to_lowercase()).map(|v| ours.iter().filter(|l| l.contains(&v)).count()).max().unwrap_or(0);
     if said_back < 2 {
@@ -179,6 +193,23 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// Where the first walk's call of the route (`was_call`) and the browser's walk's (`now_call`) send a moved value
+/// (`moved`, each input's name, the value it was learned on and the new one) at the same place, and more than one
+/// writing of it rebuilds both (`lab::forms::writings_left`): why the walks cannot tell those writings apart, by the
+/// input's name and the place, never a value. A writing both walks bear out alone says nothing here.
+fn two_writings_fit(was_call: &Exchange, now_call: &Exchange, moved: &[(&str, &str, &str)]) -> Option<String> {
+    let there = unbrowse_learn::slots::slots(now_call);
+    for slot in unbrowse_learn::slots::slots(was_call) {
+        let Some(again) = there.iter().find(|s| s.loc == slot.loc) else { continue };
+        for &(name, was, now) in moved {
+            if unbrowse_learn::lab::forms::writings_left(name, &[(was, slot.value.as_str()), (now, again.value.as_str())]).is_some() {
+                return Some(format!("two writings of {name} fit both walks at {}, and they write the new value alike: a value they part on settles it", slot.loc));
+            }
+        }
+    }
+    None
 }
 
 /// The first walk of `url`'s page in hand that made `route`'s call: the newest other walk of the page
@@ -446,5 +477,52 @@ mod tests {
         assert!(gives_way(&Confirmed::Failed { why: "403".into() }, &once, &twice));
         assert!(store::load_route("once").is_none(), "the route of one sighting is no longer kept");
         assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
+    }
+
+    /// A walk of the shop's slots page for the day `iso`, whose call sends it day first (`sent`), answered with that
+    /// day's slots: other things on another day, not the same names with the day swapped.
+    fn dated_walk(iso: &str, sent: &str) -> (Trace, serde_json::Value) {
+        let kinds = match iso {
+            "2026-03-04" => ["morning yoga", "pottery class", "wine tasting", "city walk"],
+            "2026-11-07" => ["evening choir", "bread baking", "chess club", "film night"],
+            _ => ["harbour cruise", "life drawing", "salsa lesson", "book swap"],
+        };
+        let answer = serde_json::json!({ "day": iso, "slots": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("{iso} {} number {n}", kinds[n % 4]) })).collect::<Vec<_>>() });
+        let address = format!("https://shop.example/api/slots?d={}", sent.replace('/', "%2F"));
+        (Trace { exchanges: vec![call(&address, &answer.to_string())], inputs: Vec::new() }, answer)
+    }
+
+    /// The slots route learned on one walk for the fourth of March, sent day first.
+    fn dated_route() -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "slots", "site": "shop.example", "what": "find slots", "method": "GET", "path": "/api/slots?d={d}",
+            "root": "https://shop.example/slots?d=2026-03-04", "steps": 1, "browser_assisted": false, "write": false, "provisional": true, "learned_at": 1,
+            "inputs": [{ "name": "d", "secret": false, "default": "2026-03-04" }],
+            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/slots?d={d}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "d" }, "class": "input", "name": "d", "secret": false, "default": "2026-03-04" }] }], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    /// Asked the seventh of November after the fourth of March, both days of twelve or less, the walks cannot tell a
+    /// day written first from a month written first: both writings send the new day alike, so the route's answer,
+    /// though it is what the browser got, settles nothing about a day they part on. The verdict says it cannot tell,
+    /// and is no agreement and no difference. The twenty-first of June parts them, and the same comparison agrees.
+    #[test]
+    fn a_value_two_writings_fit_leaves_the_route_unconfirmed_not_wrong() {
+        let (first, _) = dated_walk("2026-03-04", "04/03/2026");
+        let asked = |d: &str| HashMap::from([("d".to_string(), d.to_string())]);
+        let (second, answered) = dated_walk("2026-11-07", "07/11/2026");
+        let verdict = compared(Some(&first), &dated_route(), Ok(&answered), &second, &asked("2026-11-07"));
+        assert!(matches!(verdict, Confirmed::CannotTell { .. }), "{verdict:?}");
+        assert_eq!(verdict.word(), "cannot-tell");
+        assert!(!verdict.said().contains("2026"), "the reason names the input and its place, never a value: {}", verdict.said());
+        // Its call failing is still a failure, and an answer of other records still a difference.
+        assert!(matches!(compared(Some(&first), &dated_route(), Err("403"), &second, &asked("2026-11-07")), Confirmed::Failed { .. }));
+        let (_, other) = dated_walk("2026-06-21", "21/06/2026");
+        assert!(matches!(compared(Some(&first), &dated_route(), Ok(&other), &second, &asked("2026-11-07")), Confirmed::Differed { .. }));
+        // A day above twelve leaves one writing standing: the route is confirmed by the answer as any route is.
+        let (parts, answered) = dated_walk("2026-06-21", "21/06/2026");
+        assert_eq!(compared(Some(&first), &dated_route(), Ok(&answered), &parts, &asked("2026-06-21")), Confirmed::Agreed);
     }
 }
