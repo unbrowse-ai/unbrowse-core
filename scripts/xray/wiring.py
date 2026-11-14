@@ -35,6 +35,7 @@ TOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import xray_log as G  # noqa: E402
 import xray_why as Y  # noqa: E402
+import xray_wire as XW  # noqa: E402
 
 
 def _load(name, file):
@@ -93,7 +94,7 @@ FLAGS = [
     ('fell', 'fell to the browser', 'it answered without a browser before (made.jsonl), and the last call ran one'),
     ('under', 'rung under-reported', "the last call's rung is below the least the body can be filled at: the highest, over its holes, of each hole's cheapest way"),
     ('unknown', 'unknown op', 'an op (or a class) this page does not know is drawn in its own colour, never dropped'),
-]
+] + XW.FLAGS  # route to transport: what the last call put on the wire against the walk's browser (xray_wire.py)
 
 
 def snake(name):
@@ -154,6 +155,9 @@ def shape(s):
     return '%d chars' % n
 
 
+XW.tokenish, XW.shape = tokenish, shape
+
+
 # The caller's words of the route being read (its slots' examples and choices, its inputs' walked values): a value of
 # the route, so written `‹word›` wherever it shows, as route-xray.py and xray_log.py write it.
 HUSH = set()
@@ -174,6 +178,9 @@ def hush(s):
     for w in sorted(HUSH, key=len, reverse=True):
         if w and w.lower() in s.lower(): s = re.sub(re.escape(w), '‹word›', s, flags=re.I)
     return s
+
+
+XW.hush = lambda s: hush(s)
 
 
 def fixed(s):
@@ -784,6 +791,9 @@ class Capture:
 
     def __init__(self, files):
         self.requests, self.replies, self.storage, self.contexts, self.said_context, self.page = [], {}, [], {}, False, None
+        # What Chrome's network stack put on the wire for a request (`request_extra`: cookies, client hints, pseudo-
+        # headers), and each reply's status, by (walk, request id): read by xray_wire for the transport's columns.
+        self.extra, self.status = {}, {}
         for f in files:
             try:
                 with open(f, encoding='utf-8', errors='replace') as fh: lines = fh.readlines()
@@ -815,7 +825,11 @@ class Capture:
                           'internal': any(browsers_page(u) for u in initiator_urls(e.get('initiator'))),
                           'headers': {str(k).lower(): str(v) for k, v in (e.get('headers') or {}).items()}}
                     self.requests.append(rq)
-                elif t == 'response' and isinstance(e.get('body'), str):
+                elif t == 'request_extra' and isinstance(e.get('headers'), dict):
+                    self.extra[(walk, e.get('requestId'))] = {str(k): str(v) for k, v in e['headers'].items()}
+                if t == 'response' and isinstance(e.get('status'), int):
+                    self.status[(walk, e.get('requestId'))] = e['status']
+                if t == 'response' and isinstance(e.get('body'), str):
                     self.replies[(walk, e.get('requestId'))] = (e.get('t') or 0, json_leaves(e['body']))
                 elif t in ('origin_storage', 'storage'):
                     for area in ('local', 'session'):
@@ -960,6 +974,16 @@ class Engine:
     def tips(self):
         return {k: v.get('tip') for k, v in self.emap().items()}
 
+    def wire(self, kind):
+        """The functions of the running engine that build the part of a request a transport difference is about
+        (`xray_wire.KINDS`), resolved against the source as it stands: a name it no longer has is shown as gone."""
+        running = self.emap().get('running')
+        out = []
+        for sel in XW.KINDS.get(kind, ('', []))[1]:
+            for f in Y.resolve(running, sel):
+                out.append({'gone': f['gone']} if 'gone' in f else {'file': f['file'], 'line': f['line'], 'name': f['name'], 'lines': f['lines'], 'callers': f.get('callers')})
+        return out
+
 
 # ------------------------------------------------------------------------------------------------ homes
 MATRIX_HOME = re.compile(r'^unbrowse-test-matrix-(.+)-(\d+)-(\d+)$')
@@ -1086,6 +1110,7 @@ class Reader:
         self.cache, self.rcache, self.built, self.lock = {}, {}, 0, threading.RLock()
         self.rows = matrix_rows() if matrix else {}
         self.log_cache, self.cap_cache, self.made_cache = (None, None), {}, {}
+        self.calls_cache, self.sent_cache, self.wire_engine = (None, ({}, [])), {}, None
 
     def groups(self):
         gs = []
@@ -1113,7 +1138,29 @@ class Reader:
         return out
 
     def home_paths(self, h):
-        return route_files(h['routes']) + [os.path.join(h['home'], 'made.jsonl')]
+        return route_files(h['routes']) + [os.path.join(h['home'], 'made.jsonl'), os.path.join(h['home'], 'sent.jsonl')]
+
+    def calls(self):
+        """Each route's last call in the node's log (its start to its end), read once per change: xray_wire's blocks."""
+        if not self.log: return {}, []
+        st = stamp_of([self.log])
+        if self.calls_cache[0] != st: self.calls_cache = (st, XW.calls_in_log(self.log))
+        return self.calls_cache[1]
+
+    def sent(self, home):
+        """`sent.jsonl` beside made.jsonl (the engine addition): one line per request sent, names and shapes only."""
+        p = os.path.join(home, 'sent.jsonl')
+        st = stamp_of([p])[0]
+        hit = self.sent_cache.get(p)
+        if not hit or hit[0] != st: self.sent_cache[p] = hit = (st, XW.read_sent(p))
+        return hit[1]
+
+    def wire_of_engine(self):
+        """The engine's refusal statuses and its transport's build, read from its source once."""
+        if self.wire_engine is None:
+            root = self.engine.root if self.engine else TOP
+            self.wire_engine = (XW.refused_statuses(root), XW.transport_build(root))
+        return self.wire_engine
 
     def version(self, group):
         paths = self.side_paths()
@@ -1179,6 +1226,17 @@ class Reader:
             ran = m['steps']
             for k, s_ in enumerate(reversed(model['steps'])):
                 if k < len(ran): s_['ran'] = ran[len(ran) - 1 - k]
+        # Route to transport: the last call's request against the walk's browser, step by step (xray_wire).
+        blocks, tls = self.calls()
+        refused, build = self.wire_of_engine()
+        jar_host = host_path(r.get('root'))[0] or (model['steps'][-1]['host'] if model['steps'] else '')
+        jar, fp = XW.read_jar(home['home'], jar_host)
+        if jar is None and model['steps']: jar, fp = XW.read_jar(home['home'], model['steps'][-1]['host'])
+        model['wire'] = XW.transport(model, cap, m, blocks.get(r.get('id')), self.sent(home['home']), jar, fp, refused, build, tls)
+        for f in model['wire']['flags']: model['route_flags'].append(dict(f))
+        for s_ in model['steps']:
+            for h in s_['holes']: merge_flags(h)
+        recount(model)
         model.update({'key': path, 'file': os.path.basename(path), 'home': home['label'], 'row': home.get('row'), 'id': r.get('id'), 'site': r.get('site'), 'what': r.get('what'),
                       'mtime': st[1] / 1e9, 'made': m, 'calls': calls, 'ceiling': ceiling, 'floor': floor_of(model), 'graph': graph if body else None,
                       'walk': learn['walk'] if learn else None, 'capture': bool(cap)})
@@ -1203,6 +1261,7 @@ class Reader:
                 # Each route is rebuilt only when what it is read from moved: its file, its calls, its learn and walk,
                 # its row's ceiling, and (with a log) the log and which routes are on the node.
                 logst = (sig(stamp_of([self.log])), sig(files)) if log else None
+                sentst = sig(stamp_of([os.path.join(h['home'], 'sent.jsonl')] + sorted(glob.glob(os.path.join(h['home'], 'jars', '*.json*')))))
                 models, built = [], []
                 for p in files:
                     st_p = stamp_of([p])[0]
@@ -1210,7 +1269,7 @@ class Reader:
                     rid = hit['rid'] if hit and hit['st'] == st_p else None
                     learn = learned.get(rid) if rid else None
                     cap = capture_files(self.captures, learn['walk']) if learn else []
-                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst])
+                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst, sentst])
                     if hit and hit['st'] == st_p and hit['key'] == key:
                         models.append((hit['model'], None))
                         continue
@@ -1218,7 +1277,7 @@ class Reader:
                     rid = model.get('id')
                     learn = learned.get(rid)
                     cap = capture_files(self.captures, learn['walk']) if learn else []
-                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst])
+                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst, sentst])
                     model['sig'] = key
                     self.rcache[p] = {'st': st_p, 'rid': rid, 'key': key, 'model': model}
                     self.built += 1
@@ -1294,7 +1353,10 @@ class Reader:
         if self.log and with_pick:
             for l in self.pick() or []:
                 for f in l['findings']: why.setdefault('%s|' % f['id'], (f['id'], []))
-        return {'tips': self.engine.tips(), 'kinds': {k: self.engine.kind(k) for k in sorted(kinds)}, 'why': {k: self.engine.why(*v) for k, v in why.items()}}
+        wire = {d['kind'] for r in routes for st in (r.get('wire') or {}).get('steps') or [] for d in st['diffs']}
+        wire |= {'reply'} if any((r.get('wire') or {}).get('flags') for r in routes) else set()
+        return {'tips': self.engine.tips(), 'kinds': {k: self.engine.kind(k) for k in sorted(kinds)}, 'why': {k: self.engine.why(*v) for k, v in why.items()},
+                'wire': {k: self.engine.wire(k) for k in sorted(wire)}}
 
     def overview(self, group_key=None):
         """What the page needs to open: one summary a route, the group's totals, the pick and the legend. Every hole
@@ -1314,7 +1376,7 @@ class Reader:
         for x in sums:
             for k, v in list((x.get('counts') or {}).items()) + list((x.get('found') or {}).items()): totals[k] = totals.get(k, 0) + v
         return {'now': time.time(), 'layers': LAYERS, 'rungs': RUNGS, 'flags': FLAGS, 'levels': list(X.LEVELS), 'rule': BROWSER_RULE, 'known_ops': sorted(known_ops()),
-                'groups': [{k: v for k, v in x.items() if k != 'homes'} | {'homes': len(x['homes']), 'version': self.version(x)} for x in gs], 'group': g['key'] if g else None,
+                'wire_kinds': {k: v[0] for k, v in XW.KINDS.items()}, 'groups': [{k: v for k, v in x.items() if k != 'homes'} | {'homes': len(x['homes']), 'version': self.version(x)} for x in gs], 'group': g['key'] if g else None,
                 'summaries': {g['key']: sums} if g else {}, 'totals': {g['key']: totals} if g else {}, 'pick': pick, 'with_source': False, 'log': self.log,
                 'captures': self.captures if self.captures and os.path.isdir(self.captures) else None, 'engine': eng, 'legend': legend_sources(rs)}
 
@@ -1329,7 +1391,7 @@ class Reader:
         gs = self.groups()
         chosen = gs if all_groups else [g for g in gs if g['key'] == group_key][:1] or gs[:1]
         out = {'now': time.time(), 'layers': LAYERS, 'rungs': RUNGS, 'flags': FLAGS, 'levels': list(X.LEVELS), 'rule': BROWSER_RULE, 'known_ops': sorted(known_ops()),
-               'groups': [{k: v for k, v in g.items() if k != 'homes'} | {'homes': len(g['homes']), 'version': self.version(g)} for g in gs], 'routes': {}, 'pick': self.pick(), 'with_source': with_source,
+               'wire_kinds': {k: v[0] for k, v in XW.KINDS.items()}, 'groups': [{k: v for k, v in g.items() if k != 'homes'} | {'homes': len(g['homes']), 'version': self.version(g)} for g in gs], 'routes': {}, 'pick': self.pick(), 'with_source': with_source,
                'log': self.log, 'captures': self.captures if self.captures and os.path.isdir(self.captures) else None}
         drawn = []
         for g in chosen:
@@ -1512,7 +1574,11 @@ def repo_of(path):
 
 # ------------------------------------------------------------------------------------------------ over time
 def snapshot(home, log=None):
-    """One home as the diff reads it: {route key: {title, holes {place key: reading}, flags, findings}}."""
+    """One home as the diff reads it: {route key: {title, holes {place key: reading}, flags, findings, wire}}. A scratch
+    node's folder (UB_DIR) is read with its log and walks, so the diff sees what each call sent against its browser."""
+    if os.path.isdir(os.path.join(home, 'home', 'node')):
+        log = log or (os.path.join(home, 'node.log') if os.path.isfile(os.path.join(home, 'node.log')) else None)
+        home = os.path.join(home, 'home', 'node')
     rd = Reader([home], log=log)
     g = rd.groups()[0]
     out = {}
@@ -1533,7 +1599,8 @@ def snapshot(home, log=None):
         for s in r['steps']:
             fs |= {(f['id'], f['level'], f['where']) for f in s.get('findings') or []}
             for h in s['holes']: fs |= {(f['id'], f['level'], f['where']) for f in h.get('findings') or []}
-        out[r.get('id') or r['file']] = {'title': '%s  %s' % (r.get('site') or '', r.get('what') or ''), 'site': r.get('site'), 'what': r.get('what'), 'holes': holes, 'steps': steps, 'flags': fl, 'findings': fs}
+        out[r.get('id') or r['file']] = {'title': '%s  %s' % (r.get('site') or '', r.get('what') or ''), 'site': r.get('site'), 'what': r.get('what'), 'holes': holes, 'steps': steps, 'flags': fl, 'findings': fs,
+                                         'wire': XW.summary_of(r.get('wire'))}
     return out
 
 
@@ -1586,6 +1653,10 @@ def diff(home_a, home_b, log_a=None, log_b=None):
             if kb not in seen_b: out.append('  + hole step %d %s %s · %s (%s, r%s: %s)' % (kb[0], kb[1], kb[2], kb[3], y['src'], y['rung'], y['expr']))
         for f in sorted(b['flags'] - a['flags']): out.append('  + flag %s (%s)' % f)
         for f in sorted(a['flags'] - b['flags']): out.append('  - flag %s (%s)' % f)
+        # Route to transport: a call that newly differs from its browser, and one that no longer does.
+        words = {k: v[0] for k, v in XW.KINDS.items()}
+        for n, kind, name in sorted(b.get('wire', set()) - a.get('wire', set())): out.append('  + differs step %d: %s%s' % (n, words.get(kind, kind), ' (%s)' % name if name else ''))
+        for n, kind, name in sorted(a.get('wire', set()) - b.get('wire', set())): out.append('  - differs step %d: %s%s' % (n, words.get(kind, kind), ' (%s)' % name if name else ''))
         fa = {(i, w) for i, _, w in a['findings']}
         for f in sorted(b['findings'], key=lambda f: (X.LEVELS.index(f[1]), f[0])):
             if (f[0], f[2]) not in fa:
