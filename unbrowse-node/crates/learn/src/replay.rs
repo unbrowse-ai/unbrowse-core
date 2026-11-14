@@ -813,7 +813,10 @@ fn run(
             // no vendor's mark is the site's own (its scripts, its rule), and stays a plain failure for the values to
             // diagnose.
             let known = graph.door.as_ref().filter(|d| d.statuses.contains(&ex.status)).cloned();
-            let met = known.or_else(|| crate::graph::Door::answered(&ex));
+            // A vendor marks every answer it serves, a page not found among them: its cookie on a 404 says who served
+            // the 404, not that a wall stood. Only a refusal, or a page that is the vendor's check, is its door.
+            let walled = crate::trace::REFUSED.contains(&ex.status) || crate::page::a_door(ex.status, ex.response_body.as_deref().unwrap_or_default(), &req.url);
+            let met = known.or_else(|| crate::graph::Door::answered(&ex).filter(|_| walled));
             if let Some(door) = met {
                 return Err(ReplayError::Door { step: n, url: req.url.to_string(), status: ex.status, door });
             }
@@ -2521,6 +2524,31 @@ mod rekey_tests {
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":0}"#, "unopened, the walk's copy");
         crate::paging::open_slot(&mut step, &Loc::Json("/offset".into()));
         assert_eq!(request_body(0, &step, &given).unwrap().unwrap(), r#"{"q":"backup","size":10,"offset":10}"#);
+    }
+
+    /// The walk that exposed it: a hotel search asked for a place that does not exist. The site's place lookup
+    /// answered 404, with the cookie its bot vendor sets on every answer, and the caller was told the vendor's wall
+    /// stood. A vendor's mark on a page not found is who served it; only a refusal or the vendor's check is a door.
+    #[test]
+    fn a_page_not_found_with_a_vendors_cookie_is_not_its_wall() {
+        let graph: Graph = serde_json::from_value(serde_json::json!({
+            "steps": [{"exchange": 0, "method": "GET", "status": 200, "url": "https://stay.example/api/places?q={q}", "needs_browser": false,
+                "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "secret": false, "default": "paris"}]}],
+            "provisional": false
+        }))
+        .unwrap();
+        struct Answers(u16);
+        impl Fetch for Answers {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: self.0,
+                    response_headers: vec![("set-cookie".into(), "_abck=x; Path=/; Max-Age=3600".into())], response_body: Some("{\"error\":\"Not Found\"}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let asked = HashMap::from([("q".to_string(), "zzqxjvkw".to_string())]);
+        let not_found = replay(&graph, &asked, &mut Answers(404)).expect_err("a 404 is no answer");
+        assert!(!matches!(not_found, ReplayError::Door { .. }), "{not_found:?}");
+        let refused = replay(&graph, &asked, &mut Answers(403)).expect_err("a 403 is no answer");
+        assert!(matches!(refused, ReplayError::Door { .. }), "{refused:?}");
     }
 
     #[test]
