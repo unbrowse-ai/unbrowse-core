@@ -622,6 +622,10 @@ class Whoami:
     browser was optional."""
     browser_fetch: Optional[bool] = None
     """Whether the node fetches its browser itself the first time a goal needs it. None from an older node."""
+    owner: Optional[str] = None
+    """Whether the owner can be asked on a page (browse's ``ask_owner``): ``watching`` (a window of theirs is open),
+    ``can_open`` (none is, and the node opens one at the ask) or ``off`` (the owner keeps windows off this node, and
+    an ask is refused at once). None from an older node."""
 
 
 @dataclass
