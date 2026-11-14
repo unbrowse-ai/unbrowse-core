@@ -44,6 +44,8 @@ CATALOGUE = {
                          "An id made at the walk from the clock, or one the site minted then. It is the session's, or made fresh for each call (`Class::Fresh`; `Expr::Fresh`), and here it is neither."),
     'dangling': ('break', 'A value is read from a step the route does not have',
                  "A step was dropped and what read from it was not rewired. The value cannot be filled."),
+    'bad-origin': ('break', 'A value is read from an origin that cannot be read',
+                   "The origin of a derived value is not a step and a place: the route cannot fill it, and a node reading it fails where this reader reports it."),
     'backwards': ('break', 'A value is read from a step that runs at or after its own',
                   "The order of steps does not follow what feeds what."),
     'deaf': ('break', 'The site was shown deaf to an input',
@@ -171,6 +173,23 @@ def leaves(o, p=''):
     elif isinstance(o, str): yield p, o
 
 
+def well_formed(origin):
+    """Whether a derived value's origin is one the reader can follow: a record whose step is a number and whose place,
+    if given, is a record too. Absent pieces are read as missing (a step the route lacks), not as malformed."""
+    if origin is None: return True
+    if not isinstance(origin, dict): return False
+    ex = origin.get('exchange')
+    if ex is not None and (isinstance(ex, bool) or not isinstance(ex, int)): return False
+    return origin.get('at') is None or isinstance(origin.get('at'), dict)
+
+
+def origin_shape(origin):
+    """What is wrong with an origin, by its shape and never its value."""
+    if not isinstance(origin, dict): return 'the origin is %s, not a record' % type(origin).__name__
+    if origin.get('at') is not None and not isinstance(origin.get('at'), dict): return 'its place is %s, not a record' % type(origin['at']).__name__
+    return 'its step is %s, not a number' % type(origin.get('exchange')).__name__
+
+
 def written_ways(word):
     w = word.lower()
     return {w, U.quote(w), U.quote_plus(w), w.replace(' ', '-'), w.replace(' ', '+'), w.replace(' ', '%20')}
@@ -218,6 +237,11 @@ def xray(route):
                 if re.fullmatch(r'part\d+', f.get('name') or ''): flag('place-name', f.get('name'))
             elif cls == 'piece':
                 hole['src'], hole['comp'] = ('caller', f.get('input')), 'a piece of it'
+            elif cls == 'derived' and not well_formed(f.get('origin')):
+                # An origin the reader cannot read (not a record, or a place that is not one) says no step to fill it
+                # from: a finding, never a traceback that stops every other route being read.
+                hole['src'] = ('step', None, None, '')
+                flag('bad-origin', origin_shape(f.get('origin')))
             elif cls == 'derived':
                 o = f.get('origin') or {}
                 j = index_of.get(o.get('exchange'))

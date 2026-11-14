@@ -122,6 +122,8 @@ ROUTE_SEEDS = {
     'looks-minted': lambda r: add(r, 'key', 'constant', '9f36aeafbe60771e321a7cc95a78140772ab3e96'),
     'dangling': lambda r: add(r, 'tok', 'derived', origin=read_of(9)),
     'backwards': lambda r: add(r, 'tok', 'derived', origin=read_of(4)),
+    # The origin's place written as a bare pointer, not a record: the reader once stopped here with a traceback.
+    'bad-origin': lambda r: add(r, 'tok', 'derived', origin={'exchange': 4, 'at': '/token'}),
     'far-tie': _far_tie,
     'off-site-step': _off_site,
     'dead-step': lambda r: before(r, 7, 'https://www.shop.example/warm'),
@@ -308,6 +310,38 @@ class EachFaultRaisesItsFindingAlone(Seeded):
             with self.subTest(finding=name):
                 got = run_xray('--walks', self.file(name + '.jsonl', [line()]))['walks']
                 self.assertEqual([ids(x) for x in got], [self.wanted(name)])
+
+
+class AMalformedOriginIsAFindingNotACrash(Seeded):
+    MALFORMED = {
+        'its place a bare pointer': {'exchange': 4, 'at': '/token'},
+        'the origin a string': '/token',
+        'the origin a list': [4, '/token'],
+        'its step a string': {'exchange': 'x4', 'at': {'from': 'json', 'pointer': '/token'}},
+    }
+
+    def test_each_malformed_origin_is_read_as_bad_origin_beside_the_routes_around_it(self):
+        rs = [clean(rid='before')]
+        for n, (why, origin) in enumerate(self.MALFORMED.items()):
+            rs.append(add(clean(rid='bad%d' % n), 'tok', 'derived', origin=origin))
+        rs.append(clean(rid='after'))
+        got = {x['id']: ids(x) for x in run_xray(self.routes(*rs))['routes']}
+        self.assertEqual(got.pop('before'), set())
+        self.assertEqual(got.pop('after'), set(), 'the routes after a malformed one are still read')
+        for n, why in enumerate(self.MALFORMED):
+            with self.subTest(origin=why):
+                self.assertEqual(got['bad%d' % n], {'bad-origin'})
+
+    def test_the_text_and_the_pages_read_it_too(self):
+        d = self.routes(seeded('bad-origin'))
+        out = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'route-xray.py'), d, '--text'], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(X.CATALOGUE['bad-origin'][1], out.stdout)
+        pages = tempfile.mkdtemp(dir=self.dir)
+        out = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'route-xray.py'), d, '--out', pages], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(os.path.join(pages, 'seed-bad-origin.html')) as f:
+            self.assertNotIn('/token', f.read(), 'the origin is said by its shape')
 
 
 class EveryFindingHasASeed(unittest.TestCase):
