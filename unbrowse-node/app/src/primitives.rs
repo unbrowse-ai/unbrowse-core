@@ -40,6 +40,10 @@ pub struct Row {
     pub walked: Option<String>,
     #[serde(default)]
     pub called: Option<String>,
+    /// The value of the same kind the row's route is called for third, after the confirming browse of `called` (arm B
+    /// of the A/B of the node's own asks): `saucepan` otherwise.
+    #[serde(default)]
+    pub third: Option<String>,
 }
 
 impl Row {
@@ -51,6 +55,11 @@ impl Row {
     /// The value the row's route is called for.
     pub fn called(&self) -> &str {
         self.called.as_deref().unwrap_or(CALLED)
+    }
+
+    /// The value the row's route is called for third, its first warm call after the confirming browse.
+    pub fn third(&self) -> &str {
+        self.third.as_deref().unwrap_or(THIRD)
     }
 }
 
@@ -681,6 +690,7 @@ impl Ran {
 /// The value a row is walked with, and the one it is then called for.
 const WALKED: &str = "kettle";
 const CALLED: &str = "teapot";
+const THIRD: &str = "saucepan";
 
 /// Has the node learn `row` from one walk of its page asked for `first`, then call the route it kept for `second`.
 /// The home is the test's own scratch home, with the browser kept headless.
@@ -729,6 +739,59 @@ pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, no
     let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
     let route = store::load_route(&route.id).unwrap_or(route);
     Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() }, route))
+}
+
+/// What arm B of the A/B of the node's own asks made of a row (`learn_then_confirm`).
+#[derive(Debug)]
+pub struct ArmB {
+    /// What the confirming browse of the row's called value said of the route of one sighting.
+    pub confirm: learn::confirm::Confirmed,
+    /// The first warm call, for the row's third value, of the route that stood after the confirming browse.
+    pub third: Ran,
+    /// The route that stood.
+    pub route: store::Route,
+    /// The walks the node made: the learn's and the confirming browse's, and nothing else.
+    pub walks: usize,
+    /// The calls `made.jsonl` holds after the learn that are not the harness's own two (the route called beside the
+    /// confirming browse, and the third value's call), each by its route id: the node calling a site on its own.
+    pub own: Vec<String>,
+}
+
+/// Arm B of the A/B of the node's own asks, for `row`: the route is learned from one walk of the row's page asked its
+/// walked value, with no second look; the row's called value is then served by the browser with the route called
+/// beside it (`learn::confirm::confirm_by_use`), whose walk is the learner's second; and the route that stands is
+/// called for the row's third value, its first warm call. The node asks the site nothing between: the two walks and
+/// the harness's two calls are all that is made.
+pub fn learn_then_confirm(base: &str, row: &Row) -> Result<ArmB, String> {
+    let home = store::home();
+    let mut settings = store::load_settings();
+    settings.headless_only = true;
+    store::save_settings(&settings)?;
+    a_rows_browser();
+    let walks = learn::Walks::default();
+    let goal = "search items";
+    let page = |value: &str| format!("{base}{}?q={}", row.page, value.replace(' ', "+"));
+    let (route, _, _) = learn::learn_goal_walked(&walks, &page(row.walked()), goal, "You", &|_| {}, None).map_err(|e| format!("not learned: {e}"))?;
+    let before = run::made_log_in(&home).len();
+    let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(row.walked())).map(|i| i.name.clone());
+    let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
+    let given = HashMap::from([(input.clone(), row.called().to_string())]);
+    let confirmation = learn::confirm::confirm_by_use(&walks, &page(row.called()), goal, "You", &route, &given, None).map_err(|e| format!("the confirming browse learned nothing: {e}"))?;
+    let standing = confirmation.standing;
+    // The route that stood was learned on the called value: its input for it, else the first route's by name.
+    let third_input = standing.inputs.iter().find(|i| i.default.as_deref() == Some(row.called())).or_else(|| standing.inputs.iter().find(|i| i.name == input)).map(|i| i.name.clone());
+    let third_input = third_input.ok_or_else(|| format!("the route that stood takes no input for the value: {:?}", standing.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
+    let called = run::call(&standing.id, &HashMap::from([(third_input, row.third().to_string())]), "You")?;
+    let lines = run::made_log_in(&home);
+    let after = lines.get(before..).unwrap_or_default();
+    let line = after.last().filter(|l| l.route == standing.id).ok_or("the third value's call left no line in made.jsonl")?;
+    let ours = [route.id.as_str(), standing.id.as_str()];
+    // The harness made two calls: any line past two, or of another route, the node made on its own.
+    let own: Vec<String> = after.iter().enumerate().filter(|(n, l)| *n + 2 < after.len() || !ours.contains(&l.route.as_str())).map(|(_, l)| l.route.clone()).collect();
+    let walked = walks.0.lock().map(|w| w.len()).unwrap_or_default();
+    let third = Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() };
+    let route = store::load_route(&standing.id).unwrap_or(standing);
+    Ok(ArmB { confirm: confirmation.verdict, third, route, walks: walked, own })
 }
 
 /// Runs one row in a scratch home of its own and says whether it passed, and why not.
@@ -826,6 +889,26 @@ mod tests {
         let http = reqwest::blocking::Client::new();
         assert_eq!(http.get(format!("{base}/api/place-code/search?place=Oslo")).send().unwrap().status(), 403);
         assert!(http.get(format!("{base}/api/place-code/search?place=OSL")).send().unwrap().text().unwrap().contains("Oslo two"));
+    }
+
+    /// Each row's third value is of the kind its other two are, and the site answers it as it answers them: every
+    /// row's page serves it, a word is searched as any word is, a date written day first, a place by its table's code.
+    #[test]
+    fn the_site_answers_each_rows_third_value() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        for r in matrix().iter().filter(|r| !r.person) {
+            assert_ne!(r.third(), r.walked(), "row {}", r.id);
+            assert_ne!(r.third(), r.called(), "row {}", r.id);
+            assert_eq!(http.get(format!("{base}{}?q={}", r.page, r.third())).send().unwrap().status(), 200, "row {}'s page for its third value", r.id);
+        }
+        let said = |path: &str| http.get(format!("{base}{path}")).send().unwrap().text().unwrap();
+        assert!(said(&format!("/api/plain/search?q={}", row("plain").third())).contains(&format!("{} two", row("plain").third())));
+        assert_eq!(row("date-format").third(), "2026-06-21");
+        assert!(said("/api/date-format/search?d=21%2F06%2F2026").contains("2026-06-21 two"));
+        let place = row("place-code");
+        let code = place_table().into_iter().find(|p| p["name"] == place.third()).map(|p| p["code"].as_str().unwrap_or_default().to_string()).expect("the third place is in the page's table");
+        assert!(said(&format!("/api/place-code/search?place={code}")).contains(&format!("{} two", place.third())));
     }
 
     /// The binary rows' site reads a posted message only as the page writes it, and answers MessagePack.
@@ -944,7 +1027,7 @@ mod tests {
     fn a_row_whose_page_lies_fails_the_matrix() {
         store::scratch_home("matrix-lies");
         let base = site();
-        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None };
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None, third: None };
         let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
         assert!(ran.ok, "the lying page's call answers: {ran:?}");
         let verdict = ran.passes(&lies, CALLED);
@@ -1025,18 +1108,28 @@ mod one_row {
     /// own: with the switch off as the matrix has always run, one walk and a call; with it on, or `MATRIX_SECOND_LOOK`
     /// set, as an ask of the node learns, with the node and its second look, which is where a learn by example gets
     /// its second walk. Each row's verdict, the rung its call reached and what was kept are written, a line each, to
-    /// `MATRIX_TABLE`; what the engine's readers said of the row goes to the log after a `== row` line.
+    /// `MATRIX_TABLE`; what the engine's readers said of the row goes to the log after a `== row` line. With
+    /// `MATRIX_ARM=b`, each row runs as arm B of the A/B of the node's own asks (`arm_b_line`); unset, as it always has.
     #[test]
     #[ignore = "walks every row's page in a real browser; writes its table to MATRIX_TABLE"]
     fn the_matrix_through_the_learner_the_switch_names() {
         let Some(table) = std::env::var_os("MATRIX_TABLE") else { return };
-        let second_look = learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some();
+        // `MATRIX_ARM=b`: each row as arm B of the A/B of the node's own asks runs it (`arm_b_line`).
+        let arm_b = std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("b"));
+        let second_look = !arm_b && (learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some());
         let base = site();
         let mut lines = Vec::new();
         for r in matrix().into_iter().filter(|r| std::env::var("MATRIX_ROWS").map_or(true, |only| only.split(',').any(|id| id == r.id))) {
             eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
             let line = if r.person {
-                json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
+                let mut line = json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } });
+                if arm_b {
+                    line["arm"] = json!("b");
+                }
+                line
+            } else if arm_b {
+                store::scratch_home(&format!("matrix-{}", r.id));
+                arm_b_line(&base, &r)
             } else {
                 store::scratch_home(&format!("matrix-{}", r.id));
                 let node = second_look.then(|| crate::testchain::node("matrix"));
@@ -1058,6 +1151,52 @@ mod one_row {
             lines.push(line.to_string());
         }
         std::fs::write(&table, lines.join("\n") + "\n").expect("the table is written");
+    }
+
+    /// A row's line of the table as arm B runs it (`learn_then_confirm`): the confirming browse's verdict, the third
+    /// value's warm call, the walks made and any call the node made on its own, beside the fields every line has.
+    /// It passes only where the browse agreed, the third call passed, two walks were made and nothing else was called.
+    fn arm_b_line(base: &str, r: &Row) -> Value {
+        use learn::own_asks::{held, Ask};
+        let held: Vec<&str> = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try].into_iter().filter(|&a| held(a)).map(Ask::family).collect();
+        let mut line = json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "arm": "b", "held": held });
+        let ran = match learn_then_confirm(base, r) {
+            Ok(ran) => ran,
+            Err(why) => {
+                line["verdict"] = json!(format!("fail: {why}"));
+                return line;
+            }
+        };
+        let third = ran.third.passes(r, r.third());
+        let quiet = match (ran.walks, ran.own.is_empty()) {
+            (2, true) => Ok(()),
+            (2, false) => Err(format!("the node called the site on its own: {}", ran.own.join(", "))),
+            (n, _) => Err(format!("{n} walks were made, not the learn's and the confirming browse's two")),
+        };
+        line["verdict"] = json!(match (&ran.confirm, &third, &quiet) {
+            (learn::confirm::Confirmed::Agreed, Ok(()), Ok(())) => "pass".to_string(),
+            (learn::confirm::Confirmed::Agreed, Ok(()), Err(why)) => format!("fail: {why}"),
+            (learn::confirm::Confirmed::Agreed, Err(why), _) => format!("fail: the third value: {why}"),
+            (other, _, _) => format!("fail: the confirming browse {}", other.said()),
+        });
+        line["confirm"] = json!({ "verdict": ran.confirm.word(), "why": ran.confirm.why() });
+        line["third"] = json!(match &third {
+            Ok(()) => "pass".to_string(),
+            Err(why) => format!("fail: {why}"),
+        });
+        line["walks"] = json!(ran.walks);
+        line["own"] = json!(ran.own);
+        let route = &ran.route;
+        line["rung"] = json!(ran.third.rung);
+        line["made_steps"] = json!(ran.third.steps);
+        line["browser"] = json!(ran.third.browser);
+        line["error"] = json!(ran.third.error);
+        line["steps"] = json!(route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect::<Vec<_>>());
+        line["inputs"] = json!(route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
+        line["body"] = json!(route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) })));
+        line["over_scripts"] = json!(route.body.as_ref().map(|b| b.tests.iter().flat_map(|t| t.over_scripts.clone()).collect::<Vec<_>>()).unwrap_or_default());
+        line["checked"] = json!(route.checked.as_ref().map(|c| c.tests.clone()));
+        line
     }
 
     /// What the walk's recording holds for a row's signing header (`MATRIX_ROW`, default `signed-own`): each probe
