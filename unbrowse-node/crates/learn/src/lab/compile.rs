@@ -225,7 +225,7 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         steps.insert(next, step);
     }
     let steps: Vec<route::Step> = steps.into_values().collect();
-    let tests: Vec<route::Test> = tests.into_values().collect();
+    let mut tests: Vec<route::Test> = tests.into_values().collect();
     let mut slots: Vec<route::Slot> = Vec::new();
     for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
         if let Expr::Slot { name, or, .. } = expr {
@@ -236,7 +236,17 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     }
     // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
     let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
-    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+    // A reply the standard readers cannot read, that the site's own code unpacks: the decoder cut from the script
+    // that read it, run over the reply at call time. The sending script's hash is noted on the answer step's test.
+    let decode = (!page).then(|| lab.decoder(at)).flatten();
+    if let Some((_, Some(sha))) = &decode {
+        if let Some(test) = tests.iter_mut().find(|t| t.step == step_id(at)) {
+            if !test.over_scripts.contains(sha) {
+                test.over_scripts.push(sha.clone());
+            }
+        }
+    }
+    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page, decode: decode.map(|(d, _)| d) } })
 }
 
 /// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
