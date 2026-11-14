@@ -14,9 +14,27 @@ pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The node's home: `UNBROWSE_HOME` when set, else `.unbrowse` in the user's home.
+/// The node's home: the reader [`read_home_with`] set when there is one, else [`default_home`]. Every crate asks here,
+/// so a test that gives its thread a scratch home has the engine and the learner open their profiles, jars and
+/// browsers there too, never in the owner's.
 pub fn home() -> PathBuf {
+    match HOME_READER.get() {
+        Some(read) => read(),
+        None => default_home(),
+    }
+}
+
+/// `UNBROWSE_HOME` when set, else `.unbrowse` in the user's home.
+pub fn default_home() -> PathBuf {
     std::env::var_os("UNBROWSE_HOME").map(PathBuf::from).unwrap_or_else(|| user_home().join(".unbrowse"))
+}
+
+static HOME_READER: std::sync::OnceLock<fn() -> PathBuf> = std::sync::OnceLock::new();
+
+/// Has [`home`] answer with `read` from now on, for the whole process (the first reader set stays). A test binary sets
+/// the one that knows each test's scratch home; a node never sets one.
+pub fn read_home_with(read: fn() -> PathBuf) {
+    let _ = HOME_READER.set(read);
 }
 
 /// Writes `bytes` at `path`, whole, readable by the owner alone; the folder is made private if it isn't there.

@@ -174,13 +174,14 @@ pub fn downloaded_chromium() -> Option<std::path::PathBuf> {
 /// started with (its `AGENT_BROWSER_*` variables, a config file in the user's home or the folder it runs in) choose
 /// which browser a session attaches to, what it goes through or what it loads. The CLI reads a config file the node
 /// writes, holding nothing, runs in the node's own folder, and keeps any browser started without a profile in a
-/// folder of the node's.
+/// folder of the node's. Its daemon, and the browser under it, close after [`PROGRAM_IDLE`] without a command.
 pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), String> {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
             cmd.env_remove(&key);
         }
     }
+    cmd.env("AGENT_BROWSER_IDLE_TIMEOUT_MS", PROGRAM_IDLE.as_millis().to_string());
     let _ = std::fs::create_dir_all(home);
     let config = home.join("browser-config.json");
     if std::fs::read_to_string(&config).ok().as_deref() != Some("{}") {
@@ -190,6 +191,13 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
     cmd.current_dir(home).env("AGENT_BROWSER_RUNTIME_DIR", home.join("browser-runtime")).arg("--config").arg(&config);
     Ok(())
 }
+
+/// How long a browser the node starts through the browser program stays open without a command before its daemon
+/// closes it: the browse sessions' own idle time (a tab idle this long is closed), so a session nobody drives, or one
+/// whose node ended without closing it (a test process, a crash), never holds a browser for good. Stated to the
+/// program on every command; left unstated, the program's own default waited an hour and never closed one it took for
+/// a person's.
+pub const PROGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// How long one bridge command may take. A browser or a daemon that has stopped answering ends the bridge's answer
 /// rather than the call: a step no bridge answered is a step the browser runs, as it always was.
@@ -1381,6 +1389,19 @@ impl BrowserMint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command of the browser program states the idle time after which its daemon closes the browser it holds,
+    /// whatever this process was started with: a session nobody drives never keeps a browser for good.
+    #[test]
+    fn a_browser_the_program_holds_closes_once_idle() {
+        let home = std::env::temp_dir().join(format!("unbrowse-idle-{}", std::process::id()));
+        let mut cmd = Command::new("true");
+        on_its_own(&mut cmd, &home).unwrap();
+        let idle = cmd.get_envs().find(|(k, _)| *k == "AGENT_BROWSER_IDLE_TIMEOUT_MS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
+        assert_eq!(idle.as_deref(), Some(PROGRAM_IDLE.as_millis().to_string().as_str()), "the program is told when to close an idle browser");
+        assert!(PROGRAM_IDLE > std::time::Duration::ZERO, "0 would mean never");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     /// The browser program starts a daemon that outlives the command and can hold what the command writes to (on
     /// Windows, by inheriting it: issue #545). The command ends when the program does, with what it said, never when
