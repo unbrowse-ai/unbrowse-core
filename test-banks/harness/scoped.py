@@ -288,10 +288,29 @@ def reap(log_for=None):
 HEAVY_SIGNS = ('the_matrix_through_the_learner_the_switch_names', 'lab::corpus::')
 
 
+def ancestors(pid=None):
+    """This process and every process above it: a command that started us names what we run, and is not another run."""
+    pid = pid or os.getpid()
+    try:
+        out = subprocess.run(['/bin/ps', '-ax', '-o', 'pid=,ppid='], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {pid}
+    parent = {}
+    for row in out.split('\n'):
+        p = row.split()
+        if len(p) == 2:
+            parent[int(p[0])] = int(p[1])
+    chain = {pid}
+    while parent.get(pid, 0) > 1 and parent[pid] not in chain:
+        pid = parent[pid]
+        chain.add(pid)
+    return chain
+
+
 def machine_busy(max_load=None, me=None):
     """Why the machine cannot take a browser-heavy step now, or None: the load average above `max_load` (default the
     number of cores, HARNESS_MAX_LOAD), or another heavy run on it."""
-    me = me or os.getpid()
+    mine = ancestors(me)
     cores = os.cpu_count() or 1
     limit = float(max_load if max_load is not None else os.environ.get('HARNESS_MAX_LOAD') or cores)
     load = os.getloadavg()[0]
@@ -303,7 +322,7 @@ def machine_busy(max_load=None, me=None):
         out = ''
     for row in out.splitlines():
         pid, _, cmd = row.strip().partition(' ')
-        if pid.isdigit() and int(pid) != me and any(sign in cmd for sign in HEAVY_SIGNS) and '/tmp/uh-' not in cmd:
+        if pid.isdigit() and int(pid) not in mine and any(sign in cmd for sign in HEAVY_SIGNS) and '/tmp/uh-' not in cmd:
             return 'another run drives browsers on this machine (pid %s: %s)' % (pid, next(sg for sg in HEAVY_SIGNS if sg in cmd))
     return None
 
