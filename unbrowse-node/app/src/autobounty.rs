@@ -223,9 +223,29 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
                 _ => None,
             },
         };
-        if chain::bounty_confirm(chain_, keys, id, entry, cap).await.is_ok() {
-            edit(me, |m| forget(m, k))?;
-            done.confirmed.push(id);
+        match chain::bounty_confirm(chain_, keys, id, entry, cap).await {
+            Ok(_) => {
+                edit(me, |m| forget(m, k))?;
+                done.confirmed.push(id);
+            }
+            // Refused for its price: the cap stays, and the owner is told once, in the node's activity.
+            Err(e) if e.contains(chain::PRICE_MOVED) => {
+                if edit(me, |m| m.moved.insert(k.clone()))? {
+                    store::log_activity(&store::Activity {
+                        at: store::now(),
+                        who: "Node".into(),
+                        site: "Bounties".into(),
+                        what: format!("Didn't confirm your bounty {id} for entry {entry:#x}"),
+                        kind: "bounty".into(),
+                        result: "waiting".into(),
+                        ms: None,
+                        unb: None,
+                        tx: None,
+                        note: Some(e),
+                    });
+                }
+            }
+            Err(_) => {}
         }
     }
     // The owner's own bounties past their deadline: settled, the shares that are the owner's released, then what is the
