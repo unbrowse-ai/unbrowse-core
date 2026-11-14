@@ -338,13 +338,15 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         _ if nothing && standing.id != first.id => first_stands(&first, &standing),
         Confirmed::Agreed => {
             let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
-            store::update_route(&standing.id, |r| {
+            let confirmed = store::update_route(&standing.id, |r| {
                 r.provisional = false;
                 r.heard.said_back = word.clone();
             })
             .ok()
             .flatten()
-            .unwrap_or(standing)
+            .unwrap_or(standing);
+            agreed_in_place(&first, &confirmed);
+            confirmed
         }
         _ => {
             gives_way(&verdict, &first, &standing);
@@ -364,14 +366,22 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 
 /// What the browser's walk for the new value (`second`) answered the agent's ask with: the walk's own call of the
 /// route learned from it (`learned`), and the walk's call of the route it was compared beside (`first`, `walks_call`),
-/// each read as that route reads its answer (`as_the_route_reads`). The one with records for the new value
-/// (`found_nothing` false) answers; where neither holds any, the walk found nothing, and the first that reads as
-/// something says so. Nothing is asked of the site: the browser already got it. None where the walk made neither call.
+/// each read as that route reads its answer (`as_the_route_reads`). Of those whose request sends the new value, the
+/// one with records for it (`found_nothing` false) answers; where neither holds any, the walk found nothing, and the
+/// first that sends the value says so, never a call that does not send it (the page's own settings). Nothing is asked of the site: the browser already got it. None where the walk made neither call.
 fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
     let read: Vec<(usize, serde_json::Value)> = [own, beside].into_iter().flatten().collect();
-    read.iter().find(|(j, v)| !found_nothing(&second.exchanges[*j], v)).or(read.first()).map(|(_, v)| v.clone())
+    // A call that answers the ask sends the value asked: a call of the page's own (its server's name and settings)
+    // that a walk which found nothing learned is no answer to it.
+    let now: Vec<String> = moved(first, given).iter().map(|(_, _, now)| now.to_lowercase()).collect();
+    let sends = |j: usize| now.is_empty() || unbrowse_learn::slots::slots(&second.exchanges[j]).iter().any(|s| now.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
+    read.iter()
+        .find(|(j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v))
+        .or_else(|| read.iter().find(|(j, _)| sends(*j)))
+        .or(read.first())
+        .map(|(_, v)| v.clone())
 }
 
 /// Where the confirming browse's walk found nothing (`sighting_found_nothing`), the route learned from it beside the
@@ -387,6 +397,23 @@ fn first_stands(first: &Route, standing: &Route) -> Route {
         eprintln!("   [confirm] {}: could not retire {}: {e}", first.id, standing.id);
     }
     store::load_route(&first.id).unwrap_or_else(|| first.clone())
+}
+
+/// Where a confirming browse agreed, the route of one sighting it confirmed (`first`) is not kept beside the route of
+/// two that stands confirmed (`confirmed`), another id: it is retired for it (`store::retire_route_for`), so its id is
+/// answered by the confirmed route, and a later ask is never served by the unconfirmed copy (and browsed again). A
+/// route that stands on a record (`Route::stands`) is never retired. Whether it was.
+fn agreed_in_place(first: &Route, confirmed: &Route) -> bool {
+    if first.id == confirmed.id || confirmed.provisional {
+        return false;
+    }
+    match store::retire_route_for(&first.id, &confirmed.id) {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("   [confirm] {}: could not give way to {}: {e}", first.id, confirmed.id);
+            false
+        }
+    }
 }
 
 /// Whether `route` was learned from two sightings of its call: the body it was learned as holds two walks' calls of
@@ -916,5 +943,43 @@ mod tests {
         assert_eq!(the_whole(Some(cut.clone()), Some(&gone)), Some(cut.clone()));
         let (first, second) = (walk("brass", true), walk("glass", true));
         assert_eq!(compared(Some(&first), &route(), Ok(&the_whole(Some(cut), Some(&crate::run::Truncated { whole: Some(path.to_string_lossy().into_owned()), ..gone })).unwrap()), &second, &glass()), Confirmed::Agreed);
+    }
+
+    /// The browser's walk for a word nobody searches for found nothing on the search call, and the route it learned is
+    /// a call of the page's own that never sends the word (the server's name and settings): the reply is the search
+    /// call's own empty answer, never the page's settings.
+    #[test]
+    fn a_walk_that_found_nothing_answers_with_the_call_that_was_asked() {
+        let word = "qzxvorb";
+        let settings = call("https://shop.example/api/settings", r#"{"title":"The shop","search_enabled":true,"languages":["en","fr"]}"#);
+        let mut second = walk(word, false);
+        second.exchanges.push(settings);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &nothing_found(word).to_string()));
+        let mut learned = route();
+        learned.id = "settings".into();
+        learned.path = "/api/settings".into();
+        learned.inputs.clear();
+        learned.graph.steps[0].url = "https://shop.example/api/settings".into();
+        learned.graph.steps[0].fields.clear();
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &learned, &second, &asked), Some(nothing_found(word)));
+    }
+
+    /// A confirming browse agreed: the route of two sightings stands confirmed, and the route of one it confirmed is not
+    /// kept beside it, its id answered by the confirmed route. The same id, or a route left unconfirmed, retires nothing.
+    #[test]
+    fn a_route_confirmed_in_its_place_is_not_kept_beside_it() {
+        let home = store::scratch_home("confirm-agreed-in-place");
+        store::use_home(&home);
+        let (once, mut twice) = (sighted("once", 1), sighted("twice", 2));
+        twice.provisional = false;
+        for r in [&once, &twice] {
+            store::save_route(r).unwrap();
+        }
+        assert!(!agreed_in_place(&once, &once));
+        assert!(!agreed_in_place(&once, &sighted("unconfirmed", 2)), "an unconfirmed route takes no one's place");
+        assert!(agreed_in_place(&once, &twice));
+        assert!(store::load_route("once").is_none());
+        assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
     }
 }
