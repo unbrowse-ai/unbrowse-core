@@ -5,6 +5,8 @@
 //! - `UNBROWSE_NO_NONSENSE`: the probes that send the site a made-up value to see whether a call hears its caller.
 //! - `UNBROWSE_NO_SHRINK`: the leave-one-out asks that find the least of a walk's chain the site still answers.
 //! - `UNBROWSE_NO_TRY`: the page tried again behind a route that needed it (`try_the_page_later`).
+//! - `UNBROWSE_NO_PAGING`: the trial that asks the site for a route's next page to learn how it reads on
+//!   (`read_on_by_trial_for`). Held, a route reads on only as its walk or the page's own next link says.
 //!
 //! Beside them, `UNBROWSE_CONFIRM_BY_USE` is the serving path arm B is measured on: a route learned from one sighting
 //! answers its first ask for a new value through the browser, the route called once beside it (`confirm`).
@@ -19,9 +21,14 @@ pub enum Ask {
     Nonsense,
     Shrink,
     Try,
+    Paging,
 }
 
 impl Ask {
+    /// Every family a switch holds.
+    #[cfg(test)]
+    pub const EVERY: [Ask; 5] = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try, Ask::Paging];
+
     /// The environment switch that holds this family.
     pub fn switch(self) -> &'static str {
         match self {
@@ -29,6 +36,7 @@ impl Ask {
             Ask::Nonsense => "UNBROWSE_NO_NONSENSE",
             Ask::Shrink => "UNBROWSE_NO_SHRINK",
             Ask::Try => "UNBROWSE_NO_TRY",
+            Ask::Paging => "UNBROWSE_NO_PAGING",
         }
     }
 
@@ -39,6 +47,7 @@ impl Ask {
             Ask::Nonsense => "nonsense",
             Ask::Shrink => "shrink",
             Ask::Try => "try",
+            Ask::Paging => "paging",
         }
     }
 }
@@ -155,8 +164,7 @@ pub fn holding<T>(a: Ask, f: impl FnOnce() -> T) -> (T, Vec<String>) {
 mod tests {
     use super::*;
 
-    /// Every family a switch holds.
-    const EVERY: &[Ask] = &[Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try];
+    const EVERY: &[Ask] = &Ask::EVERY;
 
     #[test]
     fn the_switch_is_off_unless_set() {

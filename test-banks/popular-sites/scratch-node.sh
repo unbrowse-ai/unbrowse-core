@@ -12,9 +12,9 @@
 # launch without `--headless`, and the node runs with windows allowed (`UNBROWSE_HEADLESS=0`). Use it to check a site
 # whose door refuses a headless browser; the default run stays headless, as CI's does.
 # ARM_B=1 runs the node as arm B of the A/B of its own asks: none of them (no second look, no made-up value sent to
-# see whether a call hears, no leave-one-out shrinking, no try of the page's controls), and a route of one sighting is
-# served by the browser for its first new value, the route called beside it and compared (`UNBROWSE_CONFIRM_BY_USE`,
-# app/src/learn/own_asks.rs). Leave SECOND_WALK unset with it.
+# see whether a call hears, no leave-one-out shrinking, no try of the page's controls, no ask for a next page to see
+# how a route reads on), and a route of one sighting is served by the browser for its first new value, the route
+# called beside it and compared (`UNBROWSE_CONFIRM_BY_USE`, app/src/learn/own_asks.rs). Leave SECOND_WALK unset with it.
 # SENT_LOG=<file> has the node write one line per request it sends, names and shapes only (`UNBROWSE_SENT_LOG`): the
 # x-ray's route-to-transport column and the harness's count of site requests read it.
 # SECOND_WALK=1 has each learn walk its page a second time, for a word nobody searches for, before it keeps a call
@@ -78,17 +78,6 @@ if [ -n "${MODEL_BASE:-}" ]; then
   esac
 fi
 
-# The runtime the node signs a page's calls in: found here, in the caller's shell, because the node's own PATH below
-# doesn't hold it; SIGNING_PROGRAM names it where `node` on the path isn't right. The node runs a page's code only in a
-# runtime it can hold (no child process, no network, no SQLite of its own: `HELD` and `TRIED` in crates/learn/src/sandbox.rs, whose flags and trial these are, held to them by a test there), and
-# without one every page-signed route goes to the browser and a run never measures the sandbox. So the bank needs one.
-signing=${SIGNING_PROGRAM:-$(command -v node || true)}
-[ -n "$signing" ] || refuse "no runtime to sign a page's calls in: the bank needs Node 25 or later on the path, or SIGNING_PROGRAM naming one"
-holds='if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
-if ! "$signing" --permission --no-experimental-sqlite -e "$holds" > /dev/null 2>&1; then
-  refuse "$signing ($("$signing" --version 2> /dev/null || echo "no version")) can't hold a page's code: the bank needs Node 25 or later, whose permission model denies child processes and the network (22.13 to 24 leave the network open, older ones have no such model)"
-fi
-
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
 home=$dir/home/node
@@ -100,8 +89,10 @@ log=$dir/guard.log
 # fails fast and the rule decides, and the node never reaches for the Keychain item an owner's Clef key sits in.
 if [ -n "${MODEL_BASE:-}" ] || [ "${CLEF_OPT_IN:-}" = 1 ]; then model_base=${MODEL_BASE:-}; else model_base=http://127.0.0.1:9; fi
 
-# The DOM the node boots a page on: found here, in the caller's shell, because the node's own PATH and HOME below hold
-# neither it nor the runtime (`signing`, above). UNBROWSE_DOM_MODULE names it where the default isn't right.
+# The runtime the node signs a page's calls in, and the DOM it boots a page on: found here, in the caller's shell, because
+# the node's own PATH and HOME below hold neither. Without them every page-signed route goes to the browser and a run
+# never measures the sandbox. SIGNING_PROGRAM and UNBROWSE_DOM_MODULE name them where the defaults aren't right.
+signing=${SIGNING_PROGRAM:-$(command -v node || true)}
 dom=${UNBROWSE_DOM_MODULE:-}
 # A caller with no HOME (a test's bare environment) has no install to find.
 [ -n "$dom" ] || [ -z "${HOME:-}" ] || for d in "$HOME/.unbrowse/dom/node_modules/happy-dom" "$HOME/.local/share/unbrowse/dom/node_modules/happy-dom"; do
@@ -112,7 +103,7 @@ done
 in_scratch() {
   env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$SENT_LOG"} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$SENT_LOG"} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 settings() {

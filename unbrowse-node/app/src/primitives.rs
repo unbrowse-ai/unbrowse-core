@@ -709,12 +709,54 @@ fn a_rows_browser() {
 /// pick made again from both walks (by example, where the switch is on), and the route that stands put to the site's
 /// four tests. The call is made of the route that stands, which is handed back with what the call did.
 pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, node: Option<&crate::Node>) -> Result<(Ran, store::Route), String> {
+    learn_then_call_costed(base, row, first, second, None, node, &mut Cost::default()).map(|(ran, route, _)| (ran, route))
+}
+
+/// What a row cost beside its verdict, for the A/B of the node's own asks (`learn_then_call_costed`,
+/// `learn_then_confirm_costed`). What is not reached stays unset.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cost {
+    /// The learn of the walked value, until its route was kept.
+    pub ms_first: Option<u64>,
+    /// Arm A: the second look, where there is one, and the call for the called value. Arm B: the confirming browse of
+    /// the called value, its compare included.
+    pub ms_second: Option<u64>,
+    /// The third value's warm call.
+    pub ms_third: Option<u64>,
+    /// The page loads the learn made: the walks it holds at the end.
+    pub walks: usize,
+    /// The requests the harness's own calls sent (`http::sent_so_far`): arm A's calls for the called and third values,
+    /// arm B's call beside the confirming browse and its call for the third value. Anything else sent is the node's own.
+    pub harness_sent: u64,
+}
+
+/// `f`, its time in milliseconds put in `ms`.
+fn timed<T>(ms: &mut Option<u64>, f: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let out = f();
+    *ms = Some(began.elapsed().as_millis() as u64);
+    out
+}
+
+/// `f`, a harness call: the requests it sent added to `cost.harness_sent`.
+fn the_harnesss<T>(cost: &mut Cost, f: impl FnOnce() -> T) -> T {
+    let before = unbrowse_learn::http::sent_so_far();
+    let out = f();
+    cost.harness_sent += unbrowse_learn::http::sent_so_far().saturating_sub(before);
+    out
+}
+
+/// `learn_then_call_with`, what it cost put in `cost`; and where `third` is given, the route that stood called for it
+/// after the called value, warm, as the harness's own call: what that call did, or why it left nothing to read.
+#[allow(clippy::type_complexity)]
+pub fn learn_then_call_costed(base: &str, row: &Row, first: &str, second: &str, third: Option<&str>, node: Option<&crate::Node>, cost: &mut Cost) -> Result<(Ran, store::Route, Option<Result<Ran, String>>), String> {
     let home = store::home();
     let mut settings = store::load_settings();
     settings.headless_only = true;
     store::save_settings(&settings)?;
     a_rows_browser();
     let walks = learn::Walks::default();
+    let walked = |walks: &learn::Walks| walks.0.lock().map(|w| w.len()).unwrap_or_default();
     let url = format!("{base}{}?q={}", row.page, first.replace(' ', "+"));
     // With MATRIX_SEE set, what the learner saw of the walk is printed: each call, its score, the pick.
     let see = |e: learn::Eye| {
@@ -722,26 +764,44 @@ pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, no
             eprintln!("   [walk] {}", serde_json::to_string(&e).unwrap_or_default());
         }
     };
-    let (route, _, walk) = learn::learn_goal_walked(&walks, &url, "search items", "You", &see, node).map_err(|e| format!("not learned: {e}"))?;
+    let learned = timed(&mut cost.ms_first, || learn::learn_goal_walked(&walks, &url, "search items", "You", &see, node));
+    cost.walks = walked(&walks);
+    let (route, _, walk) = learned.map_err(|e| format!("not learned: {e}"))?;
+    let began = std::time::Instant::now();
     let route = match node {
         None => route,
         Some(node) => {
             learn::verification_begins(&url);
             learn::verify_learned(&walks, &url, "search items", "You", &walk, &route, Some(node));
+            cost.walks = walked(&walks);
             store::load_route(&route.id).or_else(|| store::took_the_place_of(&route.id)).ok_or("the second look let the route go, and none took its place")?
         }
     };
     let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(first)).map(|i| i.name.clone());
     let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
     let before = run::made_log_in(&home).len();
-    let called = run::call(&route.id, &HashMap::from([(input, second.to_string())]), "You")?;
+    let called = the_harnesss(cost, || run::call(&route.id, &HashMap::from([(input.clone(), second.to_string())]), "You"));
+    cost.ms_second = Some(began.elapsed().as_millis() as u64);
+    let called = called?;
     let lines = run::made_log_in(&home);
     let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
     let route = store::load_route(&route.id).unwrap_or(route);
-    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() }, route))
+    let ran = Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() };
+    let third = third.map(|value| {
+        let before = run::made_log_in(&home).len();
+        let mut ms = None;
+        let called = the_harnesss(cost, || timed(&mut ms, || run::call(&route.id, &HashMap::from([(input.clone(), value.to_string())]), "You")));
+        cost.ms_third = ms;
+        let called = called?;
+        let lines = run::made_log_in(&home);
+        let line = lines.get(before..).and_then(|new| new.last()).ok_or("the third value's call left no line in made.jsonl")?;
+        Ok(Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() })
+    });
+    let route = store::load_route(&route.id).unwrap_or(route);
+    Ok((ran, route, third))
 }
 
-/// What arm B of the A/B of the node's own asks made of a row (`learn_then_confirm`).
+/// What arm B of the A/B of the node's own asks made of a row (`learn_then_confirm_costed`).
 #[derive(Debug)]
 pub struct ArmB {
     /// What the confirming browse of the row's called value said of the route of one sighting.
@@ -762,7 +822,8 @@ pub struct ArmB {
 /// beside it (`learn::confirm::confirm_by_use`), whose walk is the learner's second; and the route that stands is
 /// called for the row's third value, its first warm call. The node asks the site nothing between: the two walks and
 /// the harness's two calls are all that is made.
-pub fn learn_then_confirm(base: &str, row: &Row) -> Result<ArmB, String> {
+/// What it cost is put in `cost`.
+pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Result<ArmB, String> {
     let home = store::home();
     let mut settings = store::load_settings();
     settings.headless_only = true;
@@ -771,17 +832,26 @@ pub fn learn_then_confirm(base: &str, row: &Row) -> Result<ArmB, String> {
     let walks = learn::Walks::default();
     let goal = "search items";
     let page = |value: &str| format!("{base}{}?q={}", row.page, value.replace(' ', "+"));
-    let (route, _, _) = learn::learn_goal_walked(&walks, &page(row.walked()), goal, "You", &|_| {}, None).map_err(|e| format!("not learned: {e}"))?;
+    let walked = |walks: &learn::Walks| walks.0.lock().map(|w| w.len()).unwrap_or_default();
+    let learned = timed(&mut cost.ms_first, || learn::learn_goal_walked(&walks, &page(row.walked()), goal, "You", &|_| {}, None));
+    cost.walks = walked(&walks);
+    let (route, _, _) = learned.map_err(|e| format!("not learned: {e}"))?;
     let before = run::made_log_in(&home).len();
     let input = route.inputs.iter().find(|i| i.default.as_deref() == Some(row.walked())).map(|i| i.name.clone());
     let input = input.ok_or_else(|| format!("the route takes no input for the value: {:?}", route.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
     let given = HashMap::from([(input.clone(), row.called().to_string())]);
-    let confirmation = learn::confirm::confirm_by_use(&walks, &page(row.called()), goal, "You", &route, &given, None).map_err(|e| format!("the confirming browse learned nothing: {e}"))?;
+    let confirmation = timed(&mut cost.ms_second, || learn::confirm::confirm_by_use(&walks, &page(row.called()), goal, "You", &route, &given, None));
+    cost.walks = walked(&walks);
+    let confirmation = confirmation.map_err(|e| format!("the confirming browse learned nothing: {e}"))?;
+    cost.harness_sent += confirmation.sent_beside;
     let standing = confirmation.standing;
     // The route that stood was learned on the called value: its input for it, else the first route's by name.
     let third_input = standing.inputs.iter().find(|i| i.default.as_deref() == Some(row.called())).or_else(|| standing.inputs.iter().find(|i| i.name == input)).map(|i| i.name.clone());
     let third_input = third_input.ok_or_else(|| format!("the route that stood takes no input for the value: {:?}", standing.inputs.iter().map(|i| (&i.name, &i.default)).collect::<Vec<_>>()))?;
-    let called = run::call(&standing.id, &HashMap::from([(third_input, row.third().to_string())]), "You")?;
+    let mut ms = None;
+    let called = the_harnesss(cost, || timed(&mut ms, || run::call(&standing.id, &HashMap::from([(third_input, row.third().to_string())]), "You")));
+    cost.ms_third = ms;
+    let called = called?;
     let lines = run::made_log_in(&home);
     let after = lines.get(before..).unwrap_or_default();
     let line = after.last().filter(|l| l.route == standing.id).ok_or("the third value's call left no line in made.jsonl")?;
@@ -1117,25 +1187,31 @@ mod one_row {
         // `MATRIX_ARM=b`: each row as arm B of the A/B of the node's own asks runs it (`arm_b_line`).
         let arm_b = std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("b"));
         let second_look = !arm_b && (learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some());
+        // Every request the node sends has a line in the sent log (`UNBROWSE_SENT_LOG`), which a process reads once:
+        // one log for the run, beside the table unless one is named, and a row's are the lines it added.
+        let sent_log = std::env::var_os("UNBROWSE_SENT_LOG").filter(|p| !p.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| {
+            let log = std::path::PathBuf::from(format!("{}.sent.jsonl", table.to_string_lossy()));
+            let _ = std::fs::remove_file(&log);
+            std::env::set_var("UNBROWSE_SENT_LOG", &log);
+            log
+        });
         let base = site();
         let mut lines = Vec::new();
         for r in matrix().into_iter().filter(|r| std::env::var("MATRIX_ROWS").map_or(true, |only| only.split(',').any(|id| id == r.id))) {
             eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
-            let line = if r.person {
-                let mut line = json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } });
-                if arm_b {
-                    line["arm"] = json!("b");
-                }
-                line
+            let sent_before = lines_in(&sent_log);
+            let mut cost = Cost::default();
+            let mut line = if r.person {
+                json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
             } else if arm_b {
                 store::scratch_home(&format!("matrix-{}", r.id));
-                arm_b_line(&base, &r)
+                arm_b_line(&base, &r, &mut cost)
             } else {
                 store::scratch_home(&format!("matrix-{}", r.id));
                 let node = second_look.then(|| crate::testchain::node("matrix"));
-                match learn_then_call_with(&base, &r, r.walked(), r.called(), node.as_deref()) {
+                match learn_then_call_costed(&base, &r, r.walked(), r.called(), Some(r.third()), node.as_deref(), &mut cost) {
                     Err(why) => json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": format!("fail: {why}") }),
-                    Ok((ran, route)) => {
+                    Ok((ran, route, third)) => {
                         let verdict = match ran.passes(&r, r.called()) {
                             Ok(()) => "pass".to_string(),
                             Err(why) => format!("fail: {why}"),
@@ -1143,24 +1219,74 @@ mod one_row {
                         let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect();
                         let body = route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) }));
                         let over_scripts: Vec<String> = route.body.as_ref().map(|b| b.tests.iter().flat_map(|t| t.over_scripts.clone()).collect()).unwrap_or_default();
-                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "made_steps": ran.steps, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
+                        // The third value's warm call, beside the verdict, which stays the called value's.
+                        let third = match third.unwrap_or_else(|| Err("not called".into())).and_then(|t| t.passes(&r, r.third())) {
+                            Ok(()) => "pass".to_string(),
+                            Err(why) => format!("fail: {why}"),
+                        };
+                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "third": third, "rung": ran.rung, "made_steps": ran.steps, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
                     }
                 }
             };
+            let sent = lines_in(&sent_log).saturating_sub(sent_before);
+            let made = run::made_log_in(&store::home()).len();
+            costed(&mut line, if arm_b { "b" } else { "a" }, &cost, sent, made);
             eprintln!("== verdict {}: {}", r.id, line["verdict"]);
             lines.push(line.to_string());
         }
         std::fs::write(&table, lines.join("\n") + "\n").expect("the table is written");
     }
 
-    /// A row's line of the table as arm B runs it (`learn_then_confirm`): the confirming browse's verdict, the third
+    /// A row's line of the table as arm B runs it (`learn_then_confirm_costed`): the confirming browse's verdict, the third
     /// value's warm call, the walks made and any call the node made on its own, beside the fields every line has.
     /// It passes only where the browse agreed, the third call passed, two walks were made and nothing else was called.
-    fn arm_b_line(base: &str, r: &Row) -> Value {
+    /// The lines of a file, none where there is no file.
+    fn lines_in(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path).map(|t| t.lines().count()).unwrap_or_default()
+    }
+
+    /// A row's line, with what it cost beside its verdict, the same in both arms: `arm` (`a` or `b`); `ms_first`,
+    /// `ms_second`, `ms_third` (`Cost`); `walks`, the page loads; `sent`, the requests the node sent during the row
+    /// (its lines of the sent log), and of them `sent_harness`, the harness's own calls', and `own_n`, the rest:
+    /// the node asking the site on its own; and `made`, the lines `made.jsonl` holds for the row. A field the line
+    /// already has (arm B's `own`, its list of calls) is left as it is.
+    fn costed(line: &mut Value, arm: &str, cost: &Cost, sent: usize, made: usize) {
+        line["arm"] = json!(arm);
+        line["ms_first"] = json!(cost.ms_first);
+        line["ms_second"] = json!(cost.ms_second);
+        line["ms_third"] = json!(cost.ms_third);
+        line["walks"] = json!(cost.walks);
+        line["sent"] = json!(sent);
+        line["sent_harness"] = json!(cost.harness_sent);
+        line["own_n"] = json!((sent as u64).saturating_sub(cost.harness_sent));
+        line["made"] = json!(made);
+    }
+
+    /// A row's cost is said the same in both arms, the node's own sends told apart from the harness's: what the
+    /// sent log holds past the harness's calls is the node's own, and a field the line had stays as it was.
+    #[test]
+    fn a_rows_line_counts_the_nodes_own_sends_apart_from_the_harnesss() {
+        let cost = Cost { ms_first: Some(1200), ms_second: Some(800), ms_third: Some(40), walks: 2, harness_sent: 3 };
+        let mut line = json!({ "row": "plain", "verdict": "pass", "own": ["r1"] });
+        costed(&mut line, "b", &cost, 5, 4);
+        assert_eq!(line, json!({ "row": "plain", "verdict": "pass", "own": ["r1"], "arm": "b", "ms_first": 1200, "ms_second": 800, "ms_third": 40, "walks": 2, "sent": 5, "sent_harness": 3, "own_n": 2, "made": 4 }));
+        let mut unreached = json!({ "row": "plain", "verdict": "fail: not learned" });
+        costed(&mut unreached, "a", &Cost::default(), 0, 0);
+        assert_eq!((unreached["ms_second"].clone(), unreached["own_n"].clone()), (Value::Null, json!(0)), "what was not reached stays unset");
+        let dir = std::env::temp_dir().join(format!("matrix-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("sent.jsonl");
+        assert_eq!(lines_in(&log), 0, "no log, no lines");
+        std::fs::write(&log, "{}\n{}\n{}\n").unwrap();
+        assert_eq!(lines_in(&log), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn arm_b_line(base: &str, r: &Row, cost: &mut Cost) -> Value {
         use learn::own_asks::{held, Ask};
-        let held: Vec<&str> = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try].into_iter().filter(|&a| held(a)).map(Ask::family).collect();
+        let held: Vec<&str> = Ask::EVERY.into_iter().filter(|&a| held(a)).map(Ask::family).collect();
         let mut line = json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "arm": "b", "held": held });
-        let ran = match learn_then_confirm(base, r) {
+        let ran = match learn_then_confirm_costed(base, r, cost) {
             Ok(ran) => ran,
             Err(why) => {
                 line["verdict"] = json!(format!("fail: {why}"));
