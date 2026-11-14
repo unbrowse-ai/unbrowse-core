@@ -6477,6 +6477,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 }
 
 mod checked;
+pub(crate) mod confirm;
 mod experiment;
 pub(crate) mod own_asks;
 mod trial;

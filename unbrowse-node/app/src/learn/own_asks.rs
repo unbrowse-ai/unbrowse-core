@@ -6,6 +6,9 @@
 //! - `UNBROWSE_NO_SHRINK`: the leave-one-out asks that find the least of a walk's chain the site still answers.
 //! - `UNBROWSE_NO_TRY`: the page tried again behind a route that needed it (`try_the_page_later`).
 //!
+//! Beside them, `UNBROWSE_CONFIRM_BY_USE` is the serving path arm B is measured on: a route learned from one sighting
+//! answers its first ask for a new value through the browser, the route called once beside it (`confirm`).
+//!
 //! A switch set to anything but empty or `0` holds its family. A held ask is skipped where it would be made, and one
 //! line says so (`   [own-ask] held: <family> at <function>`) on the node's log, so the x-ray and the A/B can count it.
 
@@ -43,6 +46,16 @@ impl Ask {
 /// Whether a switch read as `value` holds its family: set, and neither empty nor `0`.
 pub fn held_by(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The switch that serves a route's first ask for a new value by the browser, with the route called once beside it
+/// (`confirm::confirm_by_use`): arm B's serving path, where the node never asks a site on its own.
+pub const CONFIRM_BY_USE: &str = "UNBROWSE_CONFIRM_BY_USE";
+
+/// Whether a route learned from one sighting is confirmed by use on this node (`CONFIRM_BY_USE`), read as a holding
+/// switch is: set, and neither empty nor `0`.
+pub fn confirms_by_use() -> bool {
+    held_by(std::env::var(CONFIRM_BY_USE).ok().as_deref())
 }
 
 /// Whether the family `a` is held on this node.

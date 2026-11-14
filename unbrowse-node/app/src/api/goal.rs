@@ -107,6 +107,43 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             failed = failed.or(fail(json!(format!("its answer takes nothing from {}, so the page is learned", deaf.join(", ")))));
             continue;
         }
+        // A route learned from one sighting, asked a value it was not learned on, with the switch on: the browser
+        // serves the ask, a walk of this page for the value, and the route is called once beside it and compared
+        // (`learn::confirm`). The reply is the route that stands after the two walks, called for the value: what the
+        // walk's own call answered, never the first route's answer. A walk that learns nothing passes the route over.
+        if learn::own_asks::confirms_by_use() && !url.is_empty() && learn::confirm::served_by_the_browser(&route, &inputs) {
+            ready(node, crate::browsers::Need::Walk, browser).await?;
+            let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
+            let confirmed = tokio::task::spawn_blocking(move || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n))).await;
+            node.events.emit("activity", ());
+            let confirmation = match confirmed {
+                Ok(Ok(c)) => c,
+                Ok(Err(why)) => {
+                    failed = failed.or(fail(json!(format!("the browser's walk for this value learned nothing: {why}"))));
+                    continue;
+                }
+                Err(e) => {
+                    failed = failed.or(fail(json!(e.to_string())));
+                    continue;
+                }
+            };
+            let standing = confirmation.standing;
+            match do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await {
+                Ok(r) => {
+                    let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": own_records(r, &subject, &body.fields) });
+                    reply["route"]["verdict"] = json!(confirmation.verdict.word());
+                    reply["route"]["why"] = json!(confirmation.verdict.why());
+                    if standing.id != route.id {
+                        reply["route"]["was"] = json!(route.id);
+                    }
+                    return Ok(reply);
+                }
+                Err((_, e)) => {
+                    failed = failed.or(fail(json!(e)));
+                    continue;
+                }
+            }
+        }
         let asked = inputs.clone();
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
         if came_back_empty(&called, &route, &url) {
