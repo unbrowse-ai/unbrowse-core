@@ -96,7 +96,7 @@ rises without bound towards it, every buy takes all the UNB it offers, and there
 
 | Function | Who | What |
 |---|---|---|
-| `launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → (coin, coinsOut)` | the live entry's credited contributor, or `BOUNTIES` | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy for `to`, free of the snipe tax. A launch that buys nothing reverts: no coin without a buy. |
+| `launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → (coin, coinsOut)` | the live entry's credited contributor only (a bounty never launches a coin) | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy for `to`, free of the snipe tax. A launch that buys nothing reverts: no coin without a buy. |
 | `buy(address coin, uint256 unbIn, uint256 minCoins, uint256 deadline, address to) → coinsOut` | anyone, with its own UNB | a curve buy of all of `unbIn`, paying the 1% fee (to `FEE_RECIPIENT`) and within the snipe window the snipe tax (burned) |
 | `sell(address coin, uint256 coinsIn, uint256 minUnbOut, uint256 deadline, address to) → unbOut` | anyone, with its own coins | a curve sale after the fee, never more than the curve's real UNB |
 | `withdrawFees() → amount` | anyone, for itself | pays the caller the trade fees accrued to it (pull) |
@@ -296,7 +296,8 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 4. **The price record is on chain**: one running sum per coin, no ring, and the price that held before each of the last
    two blocks that traded (`CoinMarks`), from which `settledPriceOf` reads the price at the end of the block two
    before this one.
-5. *Retired:* a bounty never launches a coin (departure 16), so the bounty contract needs no launch of its own.
+5. *Retired:* a bounty never launches a coin (departure 16), and the bounty contract has no launch right
+   (`_checkLauncher`).
 6. **The fetch's buy has a drift bound the model doesn't** (audit round 2 H-2): within 1%, up or down, of both its
    15-minute mean and its settled price (the end of the block two before this one); a third party completes a parked
    buy only at a price no higher than the settled one. A coin younger than the window parks its fetches, so a fetch

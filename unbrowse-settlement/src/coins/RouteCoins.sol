@@ -358,7 +358,8 @@ contract RouteCoins is IRouteCoins, ReentrancyGuardTransient {
     function _checkLauncher(bytes32 entryId) private view {
         (address contributor,,, bool live) = SETTLEMENT.entry(entryId);
         if (contributor == address(0) || !live) revert NotLive(entryId);
-        if (msg.sender != contributor && msg.sender != BOUNTIES) revert NotLauncher();
+        // Only the contributor: a bounty never launches a coin (PR #549 review item 2).
+        if (msg.sender != contributor) revert NotLauncher();
     }
 
     function _checkDeadline(uint256 deadline) private view {

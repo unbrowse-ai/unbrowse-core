@@ -76,8 +76,8 @@ interface IRouteCoins {
 
     /// @notice `coin.launch`, `coin.per-entry`: deploys `entryId`'s coin at `CREATE2(this, salt = entryId)`, mints its
     ///         fixed supply to the curve, and makes the first buy of `unbIn` UNB for `to`, free of the snipe tax
-    ///         (`coin.snipe-tax`). Only the live entry's credited contributor (R2.18) or the bounty contract
-    ///         (`coin.bounty-launch`) may launch. Reverts unless it buys at least one coin (no coin without a buy).
+    ///         (`coin.snipe-tax`). Only the live entry's credited contributor (R2.18) may launch: a bounty never
+    ///         launches a coin. Reverts unless it buys at least one coin (no coin without a buy).
     /// @param minCoins the least coins accepted for all of `unbIn`.
     /// @param deadline the last timestamp the launch may run (CL-03).
     function launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)

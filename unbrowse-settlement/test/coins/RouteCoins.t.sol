@@ -158,10 +158,6 @@ contract RouteCoinsTest is CoinsBase {
         vm.prank(lister);
         vm.expectRevert(RouteCoins.AlreadyLaunched.selector);
         rc.launch(ENTRY, 1000 ether, 0, _now(), lister);
-        _fund(bounties, 1000 ether);
-        vm.prank(bounties);
-        vm.expectRevert(RouteCoins.AlreadyLaunched.selector);
-        rc.launch(ENTRY, 1000 ether, 0, _now(), bounties);
     }
 
     function test_launch_refuses_bad_terms() public {
