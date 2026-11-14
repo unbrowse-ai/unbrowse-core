@@ -1,0 +1,213 @@
+"""The harness end to end on a stand-in node (testdata/fake-node.py): a step killed mid-way leaves no process and no
+folder behind and resumes from the first unfinished step; a KILL is reaped by the next command; a finished step run
+again is a no-op; a budget stops a step; `after` and `hold` keep steps waiting; compare applies the rule."""
+import glob
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import cases as C  # noqa: E402
+import scoped  # noqa: E402
+
+HARNESS = os.path.join(HERE, 'harness')
+
+
+def write(path, text):
+    with open(path, 'w') as f:
+        f.write(text)
+
+
+class Fake(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='uht-')
+        self.root = os.path.join(self.tmp, 'root')
+        d = os.path.join(self.tmp, 'bin', 'debug')
+        os.makedirs(d)
+        self.node = os.path.join(d, 'unbrowse-node')
+        shutil.copy(os.path.join(HERE, 'testdata', 'fake-node.py'), self.node)
+        os.chmod(self.node, 0o755)
+        self.browser = os.path.join(d, 'agent-browser')
+        write(self.browser, '#!/bin/sh\nexit 0\n')
+        os.chmod(self.browser, 0o755)
+        self.signing = os.path.join(self.tmp, 'signing')
+        write(self.signing, '#!/bin/sh\nexit 0\n')
+        os.chmod(self.signing, 0o755)
+        self.control({})
+        self.env = dict(os.environ, HARNESS_ROOT=self.root, CHROME='/usr/bin/true', HARNESS_QUIET_S='1', HARNESS_SETTLE_S='3')
+
+    def tearDown(self):
+        for p in scoped.naming(self.tmp):
+            os.kill(p, signal.SIGKILL)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def control(self, c):
+        write(os.path.join(self.tmp, 'control.json'), json.dumps(c))
+
+    def h(self, *args, check=True):
+        p = subprocess.run([HARNESS] + list(args), env=self.env, capture_output=True, text=True, timeout=300)
+        lines = [json.loads(l) for l in p.stdout.splitlines() if l.strip()]
+        return p.returncode, lines, p.stderr
+
+    def new(self, cases='bank:pypi.org'):
+        code, lines, err = self.h('new', '--arm', 'B', '--cases', cases, '--node', self.node, '--browser', self.browser, '--signing', self.signing)
+        self.assertEqual(code, 0, err)
+        return lines[0]['run'], lines[0]['path']
+
+    def events(self, path):
+        return [json.loads(l) for l in open(os.path.join(path, 'events.jsonl'))]
+
+    def scope_dirs(self, path):
+        return [e['dir'] for e in self.events(path) if e['ev'] == 'scope.started']
+
+    def wait_started(self, path, key, timeout=120):
+        end = time.time() + timeout
+        while time.time() < end:
+            if any(e['ev'] == 'step.started' and e['key'] == key for e in self.events(path)):
+                dirs = self.scope_dirs(path)
+                if dirs and len(scoped.naming(dirs[-1] + '/home')) >= 2:  # the node and its browsers are up
+                    return dirs[-1]
+            time.sleep(0.5)
+        self.fail('%s never started' % key)
+
+    def left(self, d):
+        return [p for p in scoped.naming(d) if scoped.alive(p)]
+
+    def test_a_step_killed_mid_way_leaves_nothing_and_the_run_resumes_from_it(self):
+        rid, path = self.new()
+        self.control({'stall_on': 'flask', 'stall_s': 120})  # pypi.org's second value
+        p = subprocess.Popen([HARNESS, 'resume', rid], env=self.env, stdout=subprocess.PIPE, text=True)
+        d = self.wait_started(path, 'bank:pypi.org/second')
+        time.sleep(1)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 30)
+        lines = [json.loads(l) for l in out.splitlines()]
+        self.assertEqual(lines[0]['outcome'], 'answered')
+        self.assertEqual(lines[-1]['interrupted'], 'SIGTERM')
+        self.assertEqual(self.left(d), [], 'a process of the scope outlived it')
+        self.assertFalse(os.path.exists(d))
+        stopped = [e for e in self.events(path) if e['ev'] == 'scope.stopped' and e['key'] == 'bank:pypi.org/second']
+        self.assertEqual((stopped[0]['left'], stopped[0]['removed']), (0, True))
+        self.assertGreaterEqual(stopped[0]['stopped'], 3)  # the node, its child browser and the detached one
+        code, st, _ = self.h('status', rid)
+        self.assertEqual(st[0]['interrupted'], ['bank:pypi.org/second'])
+        self.assertEqual(st[0]['next'], 'bank:pypi.org/second')
+        self.control({})
+        code, lines, err = self.h('resume', rid)
+        self.assertEqual([l['value'] for l in lines], ['second', 'nonsense', 'third'], err)
+        self.assertEqual([l['outcome'] for l in lines], ['answered', 'answered_empty', 'answered'])
+        self.assertEqual(lines[0]['home_from'], 'previous step')
+        self.assertEqual(lines[0]['how'], 'called')  # warm: the first step's home was carried over
+        starts = [e['key'] for e in self.events(path) if e['ev'] == 'step.started']
+        self.assertEqual(starts.count('bank:pypi.org/first'), 1)
+        code, again, _ = self.h('step', rid, 'bank:pypi.org/first')
+        self.assertTrue(again[0]['recorded'])
+        self.assertEqual(len([e for e in self.events(path) if e['ev'] == 'step.started']), len(starts))
+        code, sc, _ = self.h('score', rid)
+        self.assertEqual(sc[0]['score']['right'], 4)
+
+    def test_a_kill_that_cannot_be_caught_is_reaped_by_the_next_command(self):
+        rid, path = self.new()
+        self.control({'stall_on': 'requests', 'stall_s': 120})
+        p = subprocess.Popen([HARNESS, 'resume', rid], env=self.env, stdout=subprocess.DEVNULL)
+        d = self.wait_started(path, 'bank:pypi.org/first')
+        p.send_signal(signal.SIGKILL)
+        p.wait(timeout=30)
+        self.assertNotEqual(self.left(d), [])  # nothing could clean up yet
+        self.h('status', rid)
+        self.assertEqual(self.left(d), [])
+        self.assertFalse(os.path.exists(d))
+        self.assertTrue(any(e['ev'] == 'scope.reaped' and e['left'] == 0 for e in self.events(path)))
+
+    def test_a_budget_stops_the_step_and_is_its_outcome(self):
+        rid, path = self.new()
+        meta = json.load(open(os.path.join(path, 'run.json')))
+        meta['cases']['bank:pypi.org']['budget'] = {'calls': 100, 'wall_s': 8}
+        write(os.path.join(path, 'run.json'), json.dumps(meta))
+        self.control({'stall_on': 'requests', 'stall_s': 120})
+        code, lines, err = self.h('step', rid, 'bank:pypi.org/first')
+        self.assertEqual((lines[0]['outcome'], lines[0].get('which'), code), ('budget_spent', 'wall_s', 18), (lines, err))
+        self.assertEqual(lines[0]['scope_left'], 0)
+
+    def test_a_held_goal_and_one_after_an_unrun_sign_up_wait(self):
+        rid, path = self.new('user:signed-in-account-email,user:register-news-site')
+        code, st, _ = self.h('status', rid)
+        w = st[0]['waiting']
+        self.assertIn('after user:register-package-index/goal', w['user:signed-in-account-email/goal'])
+        self.assertTrue(w['user:register-news-site/goal'].startswith('held:'))
+        self.assertEqual(st[0]['next'], 'user:register-package-index/goal')
+
+
+class Rule(unittest.TestCase):
+    def run_with(self, root, arm, lines, rule='r1'):
+        import run as R
+        os.environ['HARNESS_ROOT'] = root
+        scoped.ROOT = root
+        cs = {c['id']: c for c in C.load()['cases'] if c['id'] in ('bank:pypi.org', 'matrix:plain')}
+        r = R.create({'mode': 'live', 'arm': {'name': arm}, 'rule': json.load(open(os.path.join(HERE, 'rule.json'))), 'rule_sha': rule,
+                      'cases': cs, 'plan': C.plan(list(cs.values()), 'live'), 'binaries': {}})
+        for l in lines:
+            r.log('step.outcome', key=l['case'] + '/' + l['value'], line=l)
+        time.sleep(1.1)  # run ids are by the second
+        return r
+
+    def test_compare(self):
+        import score
+        root = tempfile.mkdtemp(prefix='uhr-')
+        try:
+            ok = lambda v, **k: dict({'case': 'bank:pypi.org', 'value': v, 'outcome': 'answered', 'browser': False, 'reply_ms': 1000, 'page_loads': 2}, **k)
+            a = self.run_with(root, 'A', [ok('first', page_loads=4), ok('second'), ok('nonsense', outcome='answered_empty'), ok('third')])
+            b = self.run_with(root, 'B', [ok('first', page_loads=1), ok('second'), ok('nonsense', outcome='answered_empty'), ok('third')])
+            self.assertEqual(score.compare(a, b)['verdict'], 'better')
+            c = self.run_with(root, 'B', [ok('first', page_loads=1), ok('second', outcome='answered_wrong'), ok('nonsense', outcome='answered_empty'), ok('third')])
+            v = score.compare(a, c)
+            self.assertEqual(v['verdict'], 'blocked')
+            self.assertEqual(v['recheck'], ['bank:pypi.org/second'])
+            d = self.run_with(root, 'B', [ok('first'), ok('second', browser=True)])
+            self.assertEqual(score.compare(a, d)['verdict'], 'blocked')
+            e = self.run_with(root, 'B', [ok('first')], rule='r2')
+            self.assertEqual(score.compare(a, e)['verdict'], 'incomparable')
+            f = self.run_with(root, 'B', [ok('first', page_loads=4), ok('second', reply_ms=5000), ok('nonsense', outcome='answered_empty'), ok('third')])
+            self.assertEqual(score.compare(a, f)['verdict'], 'worse')
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+class Cases(unittest.TestCase):
+    def test_cases_agree_with_their_sources(self):
+        self.assertEqual(subprocess.run([sys.executable, os.path.join(HERE, 'cases.py'), '--check'], capture_output=True).returncode, 0)
+
+    def test_a_sign_in_comes_after_its_sign_up(self):
+        cs = C.select(C.load()['cases'], 'user:signed-in-account-email')
+        keys = [s['key'] for s in C.plan(cs, 'live')]
+        self.assertEqual(keys, ['user:register-package-index/goal', 'user:signed-in-account-email/goal'])
+
+    def test_no_site_name_is_in_the_harness_code(self):
+        sites = {c['site'] for c in C.load()['cases'] if c['kind'] != 'matrix'}
+        for f in glob.glob(os.path.join(HERE, '*.py')):
+            if os.path.basename(f).startswith('test_') or f.endswith('cases.py'):
+                continue
+            text = open(f).read()
+            self.assertEqual([s for s in sites if s in text], [], f)
+
+
+class Affected(unittest.TestCase):
+    def test_functions_on_changed_lines_and_their_reach(self):
+        import affected as A
+        m = {'fns': {'a.rs::call': {'file': 'a.rs', 'line': 1, 'lines': 5, 'callers': []},
+                     'a.rs::send': {'file': 'a.rs', 'line': 10, 'lines': 5, 'callers': ['a.rs::call']},
+                     'b.rs::pick': {'file': 'b.rs', 'line': 1, 'lines': 3, 'callers': []}}}
+        self.assertEqual(A.fns_on(m, {'a.rs': (set(), {12})}, 1), ['a.rs::send'])
+        self.assertEqual(A.reach(m, ['a.rs::call']), {'a.rs::call', 'a.rs::send'})
+
+
+if __name__ == '__main__':
+    unittest.main()

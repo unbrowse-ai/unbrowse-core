@@ -94,7 +94,7 @@ def from_do(status, reply, *, first_hash=None, value_key=None):
     if how not in ('learned', 'called', 'network'):
         return 'untold', dict(ev, gap='G1')
     result = reply.get('result') or {}
-    ev.update({'ok': result.get('ok'), 'ms': result.get('ms'), 'browser': result.get('browser'),
+    ev.update({'ok': result.get('ok'), 'call_ms': result.get('ms'), 'browser': result.get('browser'),
                'fell_back': result.get('fell_back') or None})
     if not result.get('ok'):
         e = result.get('error') or ''

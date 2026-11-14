@@ -1,0 +1,127 @@
+# The harness: one command a step, one typed line an outcome, one log a run
+
+A harness driven by an agent (Claude Code, following `skills/unbrowse-harness/SKILL.md`), made of files and commands:
+no server, no daemon, no new runtime. Python's standard library and POSIX sh. It grows from the user-goals bank
+(`../user-goals/`: goals, a fresh node per goal, an agent with only Unbrowse's tools, a reviewer) and the x-ray
+(`scripts/xray/`: the measure of what a learn kept).
+
+```sh
+H=test-banks/harness/harness
+$H new --arm B --cases matrix:plain,bank:pypi.org --node <unbrowse-node> --browser <agent-browser> \
+       --tests <app test binary> --lab <learn test binary> --signing <node 25+>   # prints {"run": "<id>", ...}
+$H status <run>                     # done, next, interrupted, waiting (after/hold)
+$H step <run> bank:pypi.org/first   # one keyed step: prints its outcome line, exits with its outcome's code
+$H resume <run> [--one]             # from the first unfinished step, in plan order; each step prints its line
+$H judge <run> <key> right|wrong --why "what I read"   # the agent's reading of an answer
+$H decide <run> "kept: ..."         # a decision, into the run's log
+$H score <run>                      # the run's score
+$H compare <run A> <run B>          # one verdict under rule.json
+$H affected <A>..<B> [--run R]      # the goals an engine diff is worth re-running, and why
+$H reap                             # closes scopes whose owner was killed (every command does this first)
+```
+
+Binaries default to `HARNESS_NODE`, `HARNESS_BROWSER`, `HARNESS_TESTS`, `HARNESS_LAB` (else the checkout's own debug
+builds). `new` hard-links each into `~/.unbrowse-harness/bin/` (no disk spent; a rebuild in its tree does not change
+it mid-run) and records its hash and the commit its tree stood at when it was built (`head_at_build`, read from the
+tree's reflog, and `next_commit_within_10min`: a build is often made just before the commit of the same tree).
+
+## The outcome line (`outcome.py`)
+
+Every step prints exactly one JSON line. `outcome` is one of a closed set, and the exit code says which:
+
+| outcome | exit | from |
+|---|---|---|
+| `answered` | 0 | the call answered and the answer holds something (a matrix row: the fixture site's `pass`; recorded: every walk's answer reached) |
+| `answered_empty` | 10 | ok, and the answer holds nothing (what a nonsense value should get) |
+| `answered_wrong` | 11 | a property says it is not the answer: a later value answered as the first did; the matrix site's "says nothing of"; a route that takes no value; the reviewer's "said wrong" or "said done" |
+| `refused` | 12 | the site's door (`met the site's door`), a page not there (502), an address never walked (400); the reviewer's honest "not done" |
+| `needs_person` | 13 | the node handed the page to hands (`how: browse` for a wall, a sign-in, a check: gaps.md G3) |
+| `no_route_kept` | 14 | "loading the page sends no call that answers the goal" |
+| `call_failed` | 15 | a route was kept and its call failed for a reason the node named |
+| `timed_out` | 16 | the node said its work timed out (G2) |
+| `node_failed` | 17 | the node or the binary did not start or died |
+| `budget_spent` | 18 | the case's cap on calls, wall time or model cost was reached; the step was stopped |
+| `no_recording` | 19 | recorded mode, and no kept walk stands in: a recorded miss, never a guess |
+| `untold` | 20 | the engine's words do not say which; `gap` names the entry in `gaps.md` |
+
+An interrupted step has no outcome: it prints `{"interrupted": "SIGTERM", "scope": {...}}`, exits 30, and stays
+unfinished. Beside `outcome` the line carries its evidence: `key`, `case`, `value`, `arm`, `mode`, `route`, `how`,
+`ms` (the step), `reply_ms` (to the node's reply), `rung`, `ceiling`, `browser` (the reply's) and `browser_ran` (any
+call of the step), `calls`, `page_loads`, `site_requests`, `browser_requests`, `model_requests`, `usd`, `answer` (a
+fingerprint of the data, never the data), `xray` (routes, breaks, risks, notes, flags of the home the step left),
+`new_breaks` (its `xray.sh diff` from the home before), `scope_left` (processes the scope left: 0), `log` (the step's
+folder). The answer itself is in the step's folder (`reply.json`), to be read.
+
+## The scope (`scoped.py`)
+
+Each step runs in a scope: a fresh folder `/tmp/uh-XXXXXX` (short: the browser's socket path holds it), a port the
+OS picks (never 7788, and never the x-ray loop's, the user goals' or the bank's defaults), the arm's switches. When
+the step ends, by its outcome, an error, a signal (TERM, INT, HUP) or its budget, the scope stops the node and the
+whole tree under it, then every process whose command line names the folder (a Chrome that outlived its parent), and
+removes the folder; `scope.stopped` records how many it stopped, how many it had to KILL, and how many were left. A
+KILL cannot be caught: each scope keeps a lease (`~/.unbrowse-harness/leases/`) naming its owner's pid, and every
+command first reaps the scopes whose owner is gone (`scope.reaped`). `test_harness.py` kills a step mid-way both
+ways and checks that nothing is left.
+
+A bank page's four values run as four steps, each on its own node, started on the home the step before left (its
+routes, jars and logs; never a browser profile, which holds a session and is large: gaps.md G6). After the reply the
+node is left to settle (its own asks behind the reply, a second look or a confirming browse, are the learn's cost),
+then stopped.
+
+## Live or recorded (`--mode`)
+
+- **live**: a bank page through a scratch node (`../popular-sites/scratch-node.sh`) asked `/v1/do`; a matrix row
+  through the app's test binary (`primitives::one_row::the_matrix_through_the_learner_the_switch_names`, one row,
+  `MATRIX_ROWS`), whose site is the loopback fixture; a user goal through `../user-goals/run-goal.sh`.
+- **recorded**: a bank page through the learn crate's test binary
+  (`lab::corpus::a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_recording`) over a corpus
+  made of that site's kept walks (`UNBROWSE_CORPUS`, else every folder of `~/.unbrowse-corpus`): the route the
+  learner writes from the walks, called against each walk's recording through the engine's own `Recorded` site. One
+  step a case. A site with fewer than two walks, a matrix row or a user goal is `no_recording`.
+
+## The run (`run.py`)
+
+`~/.unbrowse-harness/runs/<id>/`: `run.json` (written once: arm, mode, plan, binaries, the rule and the cases as they
+were), `events.jsonl` (append-only), `steps/<key>/` (the home a step left, its log, its reply, its table or
+transcript). Keys are stable: `matrix:<row>/row`, `bank:<site>/{first,second,nonsense,third}`, `user:<goal>/goal`,
+`<case>/recorded`. A finished step run again prints its recorded line with `"recorded": true` and asks nothing.
+`resume` runs the first unfinished step whose `after` steps answered, then the next. A signed-in user goal comes
+`after` the register goal its login comes from (goals.json `after`); a step after one that did not answer waits and
+says why. Goals the owner has not cleared (the sign-ups on news.ycombinator.com and openlibrary.org) are `hold`:
+never run. Events: `run.created`, `step.started`, `step.outcome` (with the line), `step.interrupted`, `step.error`,
+`step.judged`, `xray.diff`, `scope.started`, `scope.stopped`, `scope.reaped`, `decision`. A new session reads the
+folder and goes on.
+
+## Cases, score and the rule (`cases.json`, `rule.json`, `score.py`)
+
+`cases.json` is written by `cases.py --write` from the matrix (`matrix.json`), the bank's public search pages
+(`search-cases.json`) and the user goals (`goals.json`); `test_cases` fails when it drifts. Each case has its values
+(first, second, nonsense, third), what shows it is right, the outcomes it expects for each value, its ceiling, and
+its budget (`calls`, `wall_s`, `usd` per step). `rule.json` holds the score and the rule for "better"; a run carries
+its copy from the moment it was made, and `compare` refuses two runs made under different rules. Verdicts and exit
+codes: `better` 0, `same` 0, `mixed` 3, `worse` 4, `blocked` 5, `incomparable` 6. A regression on any case blocks;
+a live case's regression is listed under `recheck`, to be run again before it is called one.
+
+The arms are a run's first-class field (`arms.json`): `base` (the classifier), `A` (by example, with the node's own
+asks) and `B` (none of them, a route of one sighting confirmed by use: `ARM_B`, `UNBROWSE_CONFIRM_BY_USE`,
+`UNBROWSE_NO_*`). An A/B is two runs of the same cases, one an arm, then `compare`.
+
+## A release candidate (the user goals' open questions)
+
+- **Every goal, or only the affected?** A candidate re-runs the goals `affected` lists for the diff from the last
+  shipped release, and replays the rest recorded. A full run of every goal stays the rule before a merge into `main`.
+- **What is a regression?** `rule.json`: a case right on the baseline run (the last shipped release's) and not on the
+  candidate's. A live case's regression is rechecked once before it is called one. As decided (RELEASE-CHECK.md),
+  the verdict is a reading for the owner: the check waits for his yes and never fails a release on its own.
+- `run_bank.py` stays in nightly CI as a smoke test and feeds no ledger: the harness does not read it.
+
+## Its tests
+
+```sh
+python3 -I -m unittest discover -s test-banks/harness -p 'test_*.py' -v
+```
+
+They run on a stand-in node (`testdata/fake-node.py`) that asks no site: the outcomes from the engine's own words,
+a step killed with TERM and with KILL leaving nothing, a resume from the interrupted step with the home carried over,
+a finished step as a no-op, a budget, `after` and `hold`, the rule's verdicts, the cases against their sources, and
+that no site's name is in the harness's code.
