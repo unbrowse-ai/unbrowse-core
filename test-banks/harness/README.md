@@ -18,6 +18,7 @@ $H score <run>                      # the run's score
 $H compare <run A> <run B>          # one verdict under rule.json
 $H affected <A>..<B> [--run R]      # the goals an engine diff is worth re-running, and why
 $H reap                             # closes scopes whose owner was killed (every command does this first)
+$H prune-bins [--dry-run]           # removes the pinned binaries no run names, saying what each frees
 $H hold -- <command>                # runs another heavy command holding the machine's lock (a matrix A/B)
 $H void <run> --from T --to T --why "..."   # a window whose timings are void (an overloaded machine)
 ```
@@ -25,7 +26,8 @@ $H void <run> --from T --to T --why "..."   # a window whose timings are void (a
 Binaries default to `HARNESS_NODE`, `HARNESS_BROWSER`, `HARNESS_TESTS`, `HARNESS_LAB` (else the checkout's own debug
 builds). `new` hard-links each into `~/.unbrowse-harness/bin/` (no disk spent; a rebuild in its tree does not change
 it mid-run) and records its hash and the commit its tree stood at when it was built (`head_at_build`, read from the
-tree's reflog, and `next_commit_within_10min`: a build is often made just before the commit of the same tree).
+tree's reflog, and `next_commit_within_10min`: a build is often made just before the commit of the same tree). A
+pin costs disk only once its tree's build replaced the original; `prune-bins` removes the pins no run names.
 
 ## The outcome line (`outcome.py`)
 

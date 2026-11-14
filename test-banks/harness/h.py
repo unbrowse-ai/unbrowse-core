@@ -12,6 +12,7 @@
   harness compare <run A> <run B>                                  one typed verdict under the rule
   harness affected <A..B> [--run R]                                the goals worth re-running for an engine diff
   harness reap                                                     closes scopes whose owner was killed
+  harness prune-bins [--dry-run]                                   removes pinned binaries no run names
   harness hold -- <command>                                        runs a heavy command holding the machine's lock
   harness void <run> [--from T] [--to T] --why TEXT                marks a window's timings void (an overloaded machine)
 """
@@ -295,6 +296,39 @@ def cmd_void(a):
     return 0
 
 
+def cmd_prune_bins(a):
+    """Removes the pinned binaries no run names. A pin is a hard link: it costs disk only once its build output was
+    replaced, so what each removal frees is said (the file's size where it was the last link, else 0)."""
+    import shutil
+    named = set()
+    root = R.runs_root()
+    for n in os.listdir(root) if os.path.isdir(root) else []:
+        try:
+            meta = json.load(open(os.path.join(root, n, 'run.json')))
+        except (OSError, ValueError):
+            continue
+        for b in (meta.get('binaries') or {}).values():
+            if b and b.get('pinned'):
+                named.add(os.path.realpath(os.path.dirname(os.path.dirname(b['pinned']))))
+    removed, kept = [], []
+    folder = os.path.join(scoped.ROOT, 'bin')
+    for h in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        d = os.path.realpath(os.path.join(folder, h))
+        if d in named:
+            kept.append(h)
+            continue
+        freed = 0
+        for dirpath, _, files in os.walk(d):
+            for f in files:
+                st = os.stat(os.path.join(dirpath, f))
+                freed += st.st_size if st.st_nlink == 1 else 0
+        if not a.dry_run:
+            shutil.rmtree(d)
+        removed.append({'pin': h, 'freed_bytes': freed})
+    emit({'kept': kept, 'removed': removed, 'dry_run': a.dry_run})
+    return 0
+
+
 def cmd_reap(a):
     emit({'reaped': reap(), **lock_state()})
     return 0
@@ -333,6 +367,8 @@ def main(argv=None):
     f.add_argument('range')
     f.add_argument('--run')
     sub.add_parser('reap')
+    pb = sub.add_parser('prune-bins')
+    pb.add_argument('--dry-run', action='store_true')
     hd = sub.add_parser('hold')
     hd.add_argument('command', nargs=argparse.REMAINDER)
     vd = sub.add_parser('void')
@@ -341,7 +377,7 @@ def main(argv=None):
     vd.add_argument('--to', dest='end', help='YYYY-MM-DD HH:MM (default: now)')
     vd.add_argument('--why', required=True)
     a = ap.parse_args(argv)
-    return globals()['cmd_' + a.cmd](a)
+    return globals()['cmd_' + a.cmd.replace('-', '_')](a)
 
 
 if __name__ == '__main__':
