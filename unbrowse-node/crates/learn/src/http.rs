@@ -412,7 +412,7 @@ impl ChromeFetch {
                 builder = builder.header(name, value);
             }
         }
-        match agreed {
+        match &agreed {
             Some(ua) => builder = builder.header(wreq::header::USER_AGENT, ua.as_str()),
             None => {
                 if let Some(ua) = &self.user_agent {
@@ -438,6 +438,19 @@ impl ChromeFetch {
             None => ReplayError::Transport(with_causes(&e)),
         })?;
         let status = resp.status().as_u16();
+        // One line per request sent, beside `made.jsonl`, where `UNBROWSE_SENT_LOG` names a file: names and shapes
+        // only (`sent_line`). Read once per process; unset, a call pays one branch.
+        if let Some(path) = sent_log() {
+            // What was handed to the client: a header whose name or value it refuses was never sent, as above.
+            let on_the_wire: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| !(agreed.is_some() && k.eq_ignore_ascii_case("user-agent")))
+                .filter(|(k, v)| wreq::header::HeaderName::from_bytes(k.as_bytes()).is_ok() && wreq::header::HeaderValue::from_str(v).is_ok())
+                .cloned()
+                .chain(agreed.clone().or_else(|| self.user_agent.clone()).map(|ua| ("user-agent".to_string(), ua)))
+                .collect();
+            note_sent(path, &sent_line(req, &on_the_wire, status, protocol(resp.version()), now_ms()));
+        }
         let mut response_headers = Vec::new();
         for (k, v) in resp.headers().iter() {
             if let Ok(v) = v.to_str() {
@@ -478,6 +491,77 @@ impl ChromeFetch {
     }
 }
 
+/// Where each request sent is written (`UNBROWSE_SENT_LOG`), read once per process: None leaves the call as it was.
+static SENT_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+fn sent_log() -> Option<&'static std::path::Path> {
+    SENT_LOG.get_or_init(|| std::env::var_os("UNBROWSE_SENT_LOG").filter(|p| !p.is_empty()).map(std::path::PathBuf::from)).as_deref()
+}
+
+/// The most a sent log grows to: past it no line is added, so a long-running node never fills a disk with it.
+pub(crate) const SENT_MOST: u64 = 8 * 1024 * 1024;
+
+/// The most header names a line carries.
+const SENT_NAMES: usize = 64;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn protocol(v: wreq::Version) -> &'static str {
+    if v == wreq::Version::HTTP_2 {
+        "h2"
+    } else if v == wreq::Version::HTTP_3 {
+        "h3"
+    } else if v == wreq::Version::HTTP_11 || v == wreq::Version::HTTP_10 || v == wreq::Version::HTTP_09 {
+        "h1"
+    } else {
+        "unknown"
+    }
+}
+
+/// What one request put on the wire, by name and shape, never a value: its exchange, method and site, its header names
+/// in the order they were handed to the client (the emulation adds its own defaults where a name is missing), each
+/// value's length, the names of the cookies its `cookie` header carried, the body's length, the protocol the answer
+/// came back on and its status. Neither the path nor the whole host is written, since either may carry the caller's
+/// values (a step whose address builds its host from what the caller asked): the host's site (`identity::site_of`)
+/// says where it went, and the exchange which step it was.
+pub(crate) fn sent_line(req: &Request, headers: &[(String, String)], status: u16, proto: &str, at_ms: u64) -> serde_json::Value {
+    let names: Vec<String> = headers.iter().take(SENT_NAMES).map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let lens: Vec<usize> = headers.iter().take(SENT_NAMES).map(|(_, v)| v.len()).collect();
+    let cookies: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .filter_map(|p| p.trim().split_once('=').map(|(k, _)| k.to_string()))
+        .take(SENT_NAMES)
+        .collect();
+    serde_json::json!({
+        "v": 1,
+        "at_ms": at_ms,
+        "exchange": (req.exchange != usize::MAX).then_some(req.exchange),
+        "method": req.method,
+        "site": req.url.host_str().map(crate::identity::site_of).unwrap_or_default(),
+        "headers": names,
+        "lens": lens,
+        "cookies": cookies,
+        "body": req.body.as_ref().map_or(0, Vec::len),
+        "proto": proto,
+        "status": status,
+    })
+}
+
+/// Appends a sent line to `path`, unless the file has reached `SENT_MOST`. A line that can't be written costs the
+/// call nothing.
+pub(crate) fn note_sent(path: &std::path::Path, line: &serde_json::Value) {
+    use std::io::Write;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= SENT_MOST) {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
 
 /// How long an event stream may go quiet before what arrived is the answer, how much of it a call keeps, and how long
 /// a stream may hold the call at most. An SSE answer is a stream the site may keep open for as long as it likes:
@@ -695,6 +779,52 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// A sent line says what went on the wire by name and shape, and never a value: the session's cookies, a token
+    /// header, the body and the caller's word in the address stay out; names keep their order.
+    #[test]
+    fn a_sent_line_names_and_measures_and_never_holds_a_value() {
+        let req = Request {
+            method: "POST".into(),
+            url: "https://lamps.shop.example/api/find?q=lamps".parse().unwrap(),
+            exchange: 3,
+            headers: Vec::new(),
+            body: Some(b"{\"q\":\"lamps\"}".to_vec()),
+        };
+        let headers = vec![
+            ("X-Token".to_string(), "tok-9f3k2m8q7z1x4b".to_string()),
+            ("accept".to_string(), "*/*".to_string()),
+            ("cookie".to_string(), "sid=sess-Zk3Qm9Lx2Pv7; theme=dark".to_string()),
+        ];
+        let line = sent_line(&req, &headers, 403, "h2", 7);
+        let text = line.to_string();
+        for value in ["tok-9f3k2m8q7z1x4b", "sess-Zk3Qm9Lx2Pv7", "dark", "lamps", "*/*"] {
+            assert!(!text.contains(value), "{value} leaked: {text}");
+        }
+        assert_eq!(line["headers"], serde_json::json!(["x-token", "accept", "cookie"]));
+        assert_eq!(line["lens"], serde_json::json!([18, 3, 33]));
+        assert_eq!(line["cookies"], serde_json::json!(["sid", "theme"]));
+        assert_eq!((line["exchange"].clone(), line["status"].clone(), line["proto"].clone(), line["body"].clone()), (serde_json::json!(3), serde_json::json!(403), serde_json::json!("h2"), serde_json::json!(13)));
+        assert_eq!(line["site"], "shop.example", "the host's site, not a host that carries the caller's word");
+        // A request that is no step of a route (a page fetched for its markup) has no exchange.
+        let page = Request { exchange: usize::MAX, ..req };
+        assert!(sent_line(&page, &[], 200, "h1", 7)["exchange"].is_null());
+    }
+
+    /// The sent log stops growing at its bound: a node left running never fills the disk with it.
+    #[test]
+    fn the_sent_log_stops_at_its_bound() {
+        let dir = std::env::temp_dir().join(format!("sent-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sent.jsonl");
+        std::fs::write(&path, vec![b'x'; SENT_MOST as usize]).unwrap();
+        note_sent(&path, &serde_json::json!({"v": 1}));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SENT_MOST, "nothing is added past the bound");
+        std::fs::write(&path, b"").unwrap();
+        note_sent(&path, &serde_json::json!({"v": 1}));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"v\":1}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Whoever builds a request, it leaves naming one browser: hints for one version under a user agent for another
     /// (or none) are brought to agree where the request is sent. Hints that name no Chrome, and a pair that already
