@@ -74,8 +74,8 @@ fn payCard(a: *App, c: *ui.Context, k: types.HandsAsk, p: types.HandsPay, left: 
     const m: u64 = @intFromFloat(@divFloor(left, 60));
     const s: u64 = @intFromFloat(@mod(left, 60));
     ui.text(c, c.print("{s} wants to pay with {s} on {s}", .{ k.agent, p.card, p.merchant }), .{ .size = 14, .weight = .semibold, .wrap = true });
-    if (p.route) |r| {
-        look.small(c, c.print("The call: {s}", .{r}));
+    if (p.route.len > 0) {
+        look.small(c, c.print("The call: {s}", .{p.route}));
         for (p.inputs) |i| look.small(c, i);
         look.small(c, c.print("The node can't read what this call costs: approve only if these values are what you mean to buy. This approval is for this one call. The agent waits {d}:{d:0>2} more and never sees the card.", .{ m, s }));
     } else {
