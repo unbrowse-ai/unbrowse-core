@@ -213,6 +213,10 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
+- **Read the route against the engine before naming a cause.** `scripts/xray/xray.sh --text` reads a node's kept
+  routes, its log of each learn and the engine's source as it stands, and lists for each finding the functions that
+  decide it (README beside it). Read those functions before saying why a site failed. A fresh learn's x-ray must not
+  show the finding. Its pages name sites and stay outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
 - **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
