@@ -1,0 +1,255 @@
+# Plan: the node itself as a harness
+
+A plan, not built. Written 14 November 2026 on `feat/agent-harness-2026-11-14`. No engine code is changed by it.
+
+The testing harness (`test-banks/harness/`) runs Unbrowse from outside. It reads each ask into a closed outcome, holds
+the ask's processes in a scope, logs every step, and enforces budgets. It does all of this by inferring things the
+node does not say. Each inference is a gap (`test-banks/harness/gaps.md`), and each gap is a place where the node's
+own replies and records are too loose. This plan moves the same ideas into the node, so that an agent calling
+Unbrowse gets them on every ask. The testing harness then reads them instead of guessing.
+
+The rule throughout is the repo's own (`CLAUDE.md`): each change is a property of the walk or the ask, never a site's
+name; each has one reader; a fallback says so.
+
+## Where it stands in the design graph
+
+`unbrowse-graph` decides the client's calling rules, and this plan implements three of them:
+- **`R3.17`**: the client checks each call mechanically and signs the result. A typed outcome is that check's result,
+  given to the agent as well as to the line.
+- **`R3.19`**: fall back to the next entry, and drive the browser only when no entry works. A fallback is a step of
+  the ask, logged and budgeted.
+- **`R5.17`**: an incumbent keeps its place until a challenger beats it by a stated test. The node's local
+  replacement of a route by a relearned one should follow the same kind of stated rule.
+
+Nothing in the graph covers the node's per-ask lifecycle: its outcome kinds, its scope of browsers, its log, its
+budgets, keyed asks. Under the graph's own rules, a behaviour with no node is added there first. The nodes this plan
+needs are drafted under "Graph nodes to add"; each would go in as `proposed`, because none has Lewis's words yet.
+
+## The six parts
+
+Each part says what the node does today, the change stated as a property, the files it touches, the test it needs,
+and the gaps it closes. They are in the order to build them: each later part leans on the earlier.
+
+### 1. Every reply says its outcome, from one closed set
+
+**Today:**
+- `/v1/do` and `unbrowse_do` answer with `how` (`learned`, `called`, `browse`, `network`) and free text (`why`,
+  `error`, `route_failed`).
+- `Unlearned` has four variants. `Hands(String)` carries a wall that held, a sign-in only the owner can give, and a
+  challenge a solver could pass, all as one string.
+- A walk that stopped on a challenge is reported as a timeout.
+- The harness reads outcomes with regular expressions over these words (`outcome.py`): a second, smaller reader of
+  what the node already knows, which AGENTS.md forbids ("one question, one reader").
+
+**Change:** a reply carries `outcome`, one of a closed enum the node owns. Its values are the harness's set, less the
+harness's own (`budget_spent` stays: see part 4; `machine_busy` and `no_recording` are the harness's alone).
+- **Values:** `answered`, `answered_empty`, `refused` (a door that held, a page not there, an address never walked),
+  `needs_person` (a sign-in only the owner can give), `challenge` (a check the browser or a solver may pass),
+  `no_route_kept`, `call_failed`, `timed_out`, `budget_spent`.
+- **Evidence:** the reply also carries `outcome_from`, the reader that decided it (`answer::not_an_answer`,
+  `Trace::door`, ...).
+- **Split `Unlearned::Hands`** into `Door`, `SignIn` and `Check`, each read from the walk: the refused document, the
+  sign-in form, the check's own frame.
+- **A timed-out walk** whose last document is the door's (`Trace::door`) is `Door`, not a timeout.
+- **"Found nothing" is said:** a page read as the answer that lists nothing, or a JSON answer that only echoes the
+  request beside an empty list, is `answered_empty`. The page reader already finds the list it reads; it says when
+  the list is empty.
+
+**Where:**
+- the enum and the split: `app/src/learn.rs` (`Unlearned`, `NEEDS_HANDS`) and `app/src/api/goal.rs` (the reply);
+- the readers: `crates/learn/src/answer.rs` and `trace.rs` (`Trace::door`);
+- the schema, as AGENTS.md's operating rules require: `PRIMITIVES` in `app/src/api.rs`, named types in
+  `apischema.rs`, then `agent-api.json` rewritten and both SDKs regenerated.
+
+**Tests:**
+- `every_do_reply_names_one_outcome`
+- `hands_says_whether_a_door_a_sign_in_or_a_check_stood_in_the_way`
+- `a_walk_stopped_on_a_challenge_is_said_as_the_door_not_a_timeout`
+- `a_page_read_as_the_answer_says_when_it_lists_nothing`
+
+The fixtures for each come from kept walks, named for the property.
+
+**Closes:** gaps G1, G2, G3, G12. **The harness after it:** `outcome.from_do` reads `reply.outcome` and its regular
+expressions go; a test over the kept run logs checks the two readings agree on every step recorded so far, before the
+old reader is deleted.
+
+### 2. No browser outlives the ask it was opened for
+
+**Today:**
+- A walk, a heal, a background try of the page (`try_the_page_later`, `page_try_starts`) and a mint each launch
+  Chrome.
+- A try runs in a profile under `tmp/unbrowse-node-tries/*/profile`, and nothing ties it to the ask that started
+  it. On 14 November, 292 of these were left alive by a scratch node, up to 20 hours old, and the machine went past
+  a load of 300 and restarted.
+- **The resource audit has started on this class** on the x-ray branch: dcf8e126 closes a browser the node opens
+  through the browser program once it is idle, and keeps a record of each launch (`browsers-launched`).
+
+**Change:** every browser belongs to a scope.
+- **Owning:** each ask holds a scope (`AskScope`), and every launch made on the ask's behalf is registered in it: the
+  walk, the heal, the try behind it, the confirming browse.
+- **Closing:** a scope closes when its work ends, however it ends (the reply, an error, a cancelled task, the
+  node's shutdown), and closing stops every browser registered in it.
+- **Background work:** a try behind a reply holds a child scope with a deadline, so it cannot outlive that deadline
+  either.
+- **Startup:** the launch records the audit added name their scope. A node starting up closes every recorded browser
+  whose scope is not live, which is the boot-time sweep the testing harness does for its own scopes (`scoped.reap`).
+
+**Where:** `app/src/browsers.rs` (`current`, the launch); `app/src/learn.rs` (`try_the_page_later`, the walk,
+`verify_learned`); `crates/learn/src/mint.rs`; and the records the audit added in `app/src/store.rs`. Built on the
+audit's commits, after its first pass, by its worker or with them.
+
+**Tests:**
+- `no_browser_of_an_ask_outlives_it` (count the browsers whose `--user-data-dir` is under the node's folder before
+  and after an ask, as `test_harness.py` does for a scope);
+- `a_tries_browser_closes_when_its_try_ends_however_it_ends`;
+- `a_node_starting_closes_the_browsers_of_a_scope_that_is_gone`.
+
+**Closes:** the leak class behind the restart; it turns `cost.browsers_left` from a measurement into a guarantee.
+
+### 3. Each ask keeps one event stream
+
+**Today:** what one ask did is spread over four records and never joined: `activity.jsonl` (walks, learns),
+`made.jsonl` (each call: rung, browser, steps), `sent.jsonl` (each request, under `UNBROWSE_SENT_LOG`), and
+`node.log` (free text, `eye` lines). None says which ask a line served. The node's own asks are logged only as
+`[own-ask] held` lines. Whether the work an ask started behind its reply has ended is never said; the harness waits
+for the files to stop moving (G8).
+
+**Change:** each ask gets an id, returned in its reply, and appends to `asks.jsonl`, append-only, one event a line:
+- events: `started`, `walk`, `own_ask` (its family, from `own_asks::Ask`), `call` (its rung, whether a browser ran),
+  `fell_back` (`RouteClient::fell_back`), `reply` (its outcome), `behind` (work that goes on after the reply),
+  `ended`;
+- every `sent.jsonl` line and every `made.jsonl` line carries the ask id and whose ask it served (the agent's call,
+  or an own-ask family).
+
+Names and shapes only, never a value, as `sent.jsonl` already writes. The existing records stay; they are folded into
+this stream only once every reader of them reads it.
+
+**Where:** `app/src/api/goal.rs` (the ask's start and reply); `app/src/run.rs` (`CallMade`, `made.jsonl`);
+`crates/learn/src/http.rs` (`sent_line`); `app/src/learn/own_asks.rs` (`held_at` logs an event, not a free line);
+`app/src/store.rs` (the file). The x-ray reads it (`scripts/xray/xray_log.py`), and so does the testing harness's
+`Watch`.
+
+**Tests:**
+- `every_sent_line_says_whose_ask_it_served`
+- `an_asks_own_work_behind_its_reply_says_when_it_ended`
+- `a_reply_says_the_rung_of_its_answer`
+
+**Closes:** gaps G7, G8, G14. It also gives the audit's `cost.own_asks` a reading on every ask, not only on matrix
+rows.
+
+### 4. The node holds each ask to a budget
+
+**Today:** the node's own asks are on or off by environment switch (`UNBROWSE_NO_SECOND_LOOK`, `_NONSENSE`, `_SHRINK`,
+`_TRY`, `_PAGING`, read in one place, `own_asks.rs`). Nothing caps how many browsers an ask launches or how many
+pages it loads. The audit's budgets (`docs/PERFORMANCE.md` on the x-ray branch) are measured afterwards, by the
+harness, not held.
+
+**Change:** each ask carries a budget, and the node spends it as it goes.
+- **What it caps:** browser launches, page loads, own asks by family, wall time.
+- **Defaults:** the audit's (`cost.browser_launches` 1 plus each kept probe, `cost.page_loads` 1 plus each kept
+  probe, `cost.own_asks` 0 plus each kept probe).
+- **The switches become budgets:** `own_asks::held(family)` asks whether that family's budget is spent, so one
+  reader covers both, and an `UNBROWSE_NO_*` switch is a budget of 0 for that family.
+- **A step the budget refuses is said:** an own ask skipped is an `own_ask` event marked `skipped: budget`; a reply
+  that could not be made within the budget is `budget_spent`, naming what ran out. Never a silent skip, never a fake
+  success.
+
+**This sets no default.** The values are the owner's, as graph `param` nodes; until he sets them, the defaults are
+today's behaviour, unbudgeted, and arm B of the A/B is the budget of 0 for every family. Flipping the learner's
+default is not this plan's to do.
+
+**Where:** `app/src/learn/own_asks.rs` (the one reader), `app/src/api/goal.rs` (the ask's budget),
+`app/src/browsers.rs` (a launch spends one), the settings (`store.rs`).
+
+**Tests:**
+- `an_own_ask_over_its_budget_is_skipped_and_said`
+- `a_held_switch_is_a_budget_of_zero`
+- `an_ask_that_cannot_answer_within_its_budget_says_budget_spent`
+
+### 5. An ask may carry a key, and a key is answered once
+
+**Today:** a write that may have reached the site says so (`CallResult::possible_commit`, `retry`: `as_is`,
+`check_first`, `never`), and the caller decides. An agent that retries after a lost reply cannot tell its retry from a
+new ask.
+
+**Change:** `unbrowse_do` and `unbrowse_call` take an optional `key`. The node keeps each keyed ask's reply, in the
+stream of part 3. The same key asked again returns the kept reply, marked `replayed: true`, and sends the site
+nothing. For writes this is the property CLAUDE.md names: no write is sent twice. For reads it is cheap idempotence,
+and a resumable session for an agent that lost its context.
+
+**Where:** `app/src/api.rs` (`PRIMITIVES`: one optional field, then the manifest and SDKs as AGENTS.md says),
+`app/src/run.rs`, `app/src/api/goal.rs`.
+
+**Tests:**
+- `a_write_asked_twice_with_one_key_is_sent_once`
+- `a_keyed_read_asked_again_answers_from_its_kept_reply_and_asks_the_site_nothing`
+
+### 6. A route is replaced only by a stated rule
+
+**Today:** a relearn or a second look can put another route in a route's place (`superseded` in `api/goal.rs`,
+`verify_learned`), each by its own conditions in its own code path.
+
+**Change:** one function decides whether a candidate route takes an incumbent's place, and every path asks it. It
+says its rule:
+- the candidate answers the site's tests (a second value changes the answer, a nonsense value finds nothing, a
+  recheck matches, no write sent twice) at least as well as the incumbent did;
+- and on more than one sighting.
+
+This is `R5.17`'s shape, the network's promotion rule, applied to the node's own routes, and the testing harness's
+`compare` rule (`rule.json`) in small.
+
+**Where:** `app/src/learn.rs` (`verify_learned`, `learn_the_page_again`), `app/src/api/goal.rs` (`superseded`),
+`app/src/learn/confirm.rs` (arm B's agreement).
+
+**Tests:**
+- `a_route_takes_anothers_place_only_where_it_passes_the_sites_tests_as_well`
+- `one_sighting_never_replaces_a_route`
+
+## What the testing harness gains, and how the change is checked
+
+Each part lets the harness drop an inference:
+- part 1: its regular expressions;
+- part 2: its own browser sweep, which stays only as a second check;
+- part 3: settling by quiet files, and the unread `cost.own_asks`;
+- part 4: its own budget polling, which stays as the outer cap;
+- part 5: its keyed steps for writes.
+
+Each part is checked through the harness by its own rule (`rule.json`): the matrix and the public goals, arm A on the
+build before the part and on the build with it. `compare` must say `better` or `same`, with no regression on any
+case, no new x-ray break, and `cost.browsers_left` 0. Part 1 is checked first offline, by the agreement test over
+every kept run log, then live once the owner allows browser-heavy runs.
+
+## Order, branch and size
+
+1. **Part 1**, outcomes. The largest change to the API, and the one everything else names. Engine work: about
+   `goal.rs`, `learn.rs` (`Unlearned`), `answer.rs`, `trace.rs`, plus the manifest and the SDKs.
+2. **Part 3**, the stream. Additive; it touches the writers of the three existing records.
+3. **Part 2**, scopes. On the resource audit's commits, after its first pass; with its worker, not beside it.
+4. **Part 4**, budgets. Small once parts 2 and 3 exist: a launch, a page load and an own ask are already events.
+5. **Part 5**, keys. Small, independent.
+6. **Part 6**, the replacement rule. Small, but it changes which route stands, so it is A/B'd alone.
+
+**Branch:** engine work goes on its own stacked branch, cut from `feat/xray-integration-2026-11-14` once the
+resource audit's first pass is in: `feat/node-harness-<date>`. This harness branch merges it, never the other way.
+None of it touches the learner's defaults, and none names a site.
+
+## Graph nodes to add (drafts, all `proposed`)
+
+- `client.ask-outcome`: every reply to an agent names one outcome from a closed set, decided by the client's own
+  readers (`R3.17`'s check, given to the agent).
+- `client.ask-scope`: no browser the client opens outlives the ask it was opened for.
+- `client.ask-log`: each ask keeps one append-only stream of its steps, and every request the client sends names the
+  ask it served. Names and shapes only.
+- `client.ask-budget`: the client holds each ask to a budget of browser launches, page loads, own asks and time, and
+  says what a budget refused. With `param.ask.browser_launches`, `param.ask.page_loads`, `param.ask.own_asks` and
+  `param.ask.wall`, each `open` until the owner sets it.
+- `client.ask-key`: an ask may carry a key; the client answers a key once and sends a write once.
+- `client.route-replace`: a route is replaced by a stated rule, never on one sighting (`R5.17`'s shape, locally).
+
+## For Lewis to decide
+
+- **Whether the budgets' values are his to set as `param` nodes**, and their first values. Until he sets them, the
+  defaults stay today's.
+- **Whether `budget_spent` and `challenge` are outcomes an agent sees.** They tell the agent the node stopped short,
+  and why.
+- **Whether keyed asks are in `PRIMITIVES` for every agent, or for the owner's agents first.**
