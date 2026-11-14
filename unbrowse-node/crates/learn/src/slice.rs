@@ -939,4 +939,29 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         let _ = std::fs::remove_dir_all(&theirs);
         assert!(!wrote, "the node wrote its helper into a folder another user made first");
     }
+
+    /// The same race for the helper that lists a script's string literals (`literals`): its folder was
+    /// `$TMPDIR/unbrowse-literals-<pid>-<n>`, guessable and taken as it was found, so another user who made it first
+    /// (here: a link to a folder they choose) had the node write its helper there and then run it. The literals are
+    /// still read where the runtime can be held.
+    #[cfg(unix)]
+    #[test]
+    fn red_the_literals_helpers_folder_is_not_one_someone_else_made_first() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let theirs = std::env::temp_dir().join(format!("red-literals-theirs-{}", std::process::id()));
+        std::fs::create_dir_all(&theirs).unwrap();
+        let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-literals-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
+        let found = literals("var salt = 'k-7f3a'; send(md5(body + salt));");
+        let wrote = theirs.join("slice_literals.js").exists() || theirs.join("acorn.js").exists() || theirs.join("spec.json").exists();
+        for p in &planted {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&theirs);
+        assert!(!wrote, "the node wrote its helper into a folder another user made first");
+        if crate::sandbox::available() {
+            assert_eq!(found, vec!["k-7f3a".to_string()], "the script's literals are still read");
+        }
+    }
 }
