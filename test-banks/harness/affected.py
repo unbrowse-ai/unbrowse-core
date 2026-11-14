@@ -8,8 +8,10 @@ rule before a merge (README.md).
      read from the route files the run kept).
   4. A case is affected by its call when a changed function is reached from the call of a route (`run.rs::call`), and by
      its pick when one is reached from the learn's pick: those touch every route, so every case is listed.
-  5. A matrix row is affected when the matrix's runner or fixture site changes (primitives.rs).
-  6. A user goal is affected when the tools' text changes (`agent-api.json`, the MCP server): the agent reads it.
+  5. A changed function the map resolves no caller of (a method, read by plain name it is not seen) has unknown
+     reach: every case counts, and the line says so.
+  6. A matrix row is affected when the matrix's runner or fixture site changes (primitives.rs).
+  7. A user goal is affected when the tools' text changes (`agent-api.json`, the MCP server): the agent reads it.
 
 Cost: two reads of the engine's source (one a side, O(source)), one pass over the diff, one over the run's routes.
 """
@@ -127,7 +129,7 @@ def affected(rng, run_ref=None):
     run = R.open_run(ref) if ref else None
     out = {'range': '%s..%s' % (a, b), 'run': run.id if run else None, 'rule': 'a full run before a merge; this list is for a candidate'}
     tools = sorted(p for p in other if p in TOOL_TEXT) + sorted('unbrowse-node/' + p for p in lines if 'unbrowse-node/' + p in TOOL_TEXT)
-    changed, kinds, missing = set(), set(), []
+    changed, kinds, missing, unresolved = set(), set(), [], []
     call_hit, pick_hit = [], []
     if lines:
         ma, mb = engine_map(a), engine_map(b)
@@ -137,12 +139,16 @@ def affected(rng, run_ref=None):
                 kinds.update(m['fns'][f].get('writes') or [])
                 kinds.update(m['fns'][f].get('reads') or [])
         missing = [r for r in CALL_ROOTS + PICK_ROOTS if r not in mb['fns']]
+        # A function the map resolves no caller of (a method: `engine-map.py` reads calls by plain name, so
+        # `client.send(..)` is not seen) has a reach nobody knows. Not knowing is not "nothing": every case counts.
+        unresolved = sorted(f for f in changed if not (mb['fns'].get(f) or ma['fns'].get(f) or {}).get('callers') and f not in CALL_ROOTS + PICK_ROOTS)
         call_reach, pick_reach = reach(mb, CALL_ROOTS) | reach(ma, CALL_ROOTS), reach(mb, PICK_ROOTS) | reach(ma, PICK_ROOTS)
         call_hit = sorted(changed & call_reach)
         pick_hit = sorted(changed & pick_reach)
         out['reach'] = {'call': len(reach(mb, CALL_ROOTS)), 'pick': len(reach(mb, PICK_ROOTS)), 'functions': len(mb['fns'])}
     out.update({'changed_functions': sorted(changed)[:60], 'changed_count': len(changed), 'kinds': sorted(kinds),
-                'touches_call': call_hit[:20], 'touches_pick': pick_hit[:20], 'tool_text': tools, 'roots_missing': missing})
+                'touches_call': call_hit[:20], 'touches_pick': pick_hit[:20], 'tool_text': tools, 'roots_missing': missing,
+                'reach_unknown': unresolved[:20]})
     if run is None:
         out['affected'] = []
         out['why'] = 'no run to read kept routes from: name one with --run'
@@ -158,6 +164,8 @@ def affected(rng, run_ref=None):
             why.append('the call of a kept route reaches %s' % ', '.join(call_hit[:3]))
         if pick_hit:
             why.append('the pick reaches %s' % ', '.join(pick_hit[:3]))
+        if unresolved:
+            why.append('the reach of %s is not known (the map resolves no caller of it): every case counts' % ', '.join(unresolved[:3]))
         if missing:
             why.append('the engine no longer has %s: every case counts' % ', '.join(missing))
         if case['kind'] == 'matrix' and any(f.split('::')[0] in MATRIX_FILES for f in changed):

@@ -22,7 +22,10 @@ OUTCOMES = {
     'budget_spent':    (18, "the goal's cap on calls, wall time or model cost was reached; the step was stopped"),
     'no_recording':    (19, 'recorded mode, and no kept walk stands in for this step: a recorded miss, not a guess'),
     'untold':          (20, "the engine's words do not say which outcome this is (see `gap`)"),
+    'machine_busy':    (21, 'the step did not start: the machine is loaded, or another run drives browsers on it; it stays unfinished'),
 }
+# Outcomes that leave a step unfinished: `resume` runs it again.
+UNFINISHED = ('machine_busy',)
 # Not an outcome: a step that was stopped by a signal has none, stays unfinished, and `resume` runs it again.
 INTERRUPTED_EXIT = 30
 

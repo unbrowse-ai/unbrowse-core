@@ -271,7 +271,7 @@ def recorded(run, step, case, scope, bins, out, budget, started):
     log = os.path.join(out, 'lab.log')
     watch = Watch([])
     with open(log, 'w') as f:
-        p = scope.spawn([bins['lab']['pinned'], LAB_TEST, '--exact', '--nocapture', '--test-threads', '1'], env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = scope.spawn(scoped.heavy_prefix() + [bins['lab']['pinned'], LAB_TEST, '--exact', '--nocapture', '--test-threads', '1'], env=env, stdout=f, stderr=subprocess.STDOUT)
         code = wait_proc(p, watch, budget, started, 'recorded')
     text = open(log, errors='replace').read()
     o, ev = O.from_lab(text, case['site'])
@@ -299,7 +299,7 @@ def matrix(run, step, case, scope, bins, arm, out, budget, started):
     watch = Watch([homes], captures=os.path.join(tmp, 'unbrowse-node-walks'), sent=sent)
     log = os.path.join(out, 'matrix.log')
     with open(log, 'w') as f:
-        p = scope.spawn([bins['tests']['pinned'], MATRIX_TEST, '--exact', '--ignored', '--nocapture', '--test-threads', '1'], env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = scope.spawn(scoped.heavy_prefix() + [bins['tests']['pinned'], MATRIX_TEST, '--exact', '--ignored', '--nocapture', '--test-threads', '1'], env=env, stdout=f, stderr=subprocess.STDOUT)
         code = wait_proc(p, watch, budget, started, 'matrix')
     rows = [json.loads(l) for l in open(table)] if os.path.exists(table) else []
     row = next((r for r in rows if r.get('row') == case['row']), None)
