@@ -144,6 +144,86 @@ pub fn other_values(body: &route::Route) -> Vec<String> {
     out
 }
 
+/// The slots of a body whose kind says what another value of them is (a date, a time, a number, a listed word), with
+/// their kinds: what the four tests ask a value of that kind of, rather than a word.
+pub fn kind_slots(body: &route::Route) -> Vec<(String, Kind)> {
+    body.slots.iter().filter_map(|s| body.meaning.kinds.get(&s.name).filter(|k| **k != Kind::Text).map(|k| (s.name.clone(), *k))).collect()
+}
+
+/// The written forms of `value` an answer may say it back in: as it is, and as each format the body's ways write the
+/// slot `name` in (`Expr::Format`). A date asked `2026-03-25` and sent `25/03/2026` is said back in either.
+pub fn said_as(body: &route::Route, name: &str, value: &str) -> Vec<String> {
+    let mut out = vec![value.to_string()];
+    for way in body.steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways) {
+        for e in way.expr.all() {
+            if let Expr::Format { of, read, write } = e {
+                if of.slots().contains(&name) {
+                    if let Some(v) = route::format::reformat(value, read, write).filter(|v| !out.contains(v)) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether an answer says `value` of the slot `name` back, in any form the route writes it ([`said_as`]): on more than
+/// half of its records where the body knows its records and which field says the asked value back, else on two of
+/// its lines at least, as the trial's reader holds a word.
+pub fn says_back(body: &route::Route, name: &str, value: &str, answer: &Value) -> bool {
+    let forms: Vec<String> = said_as(body, name, value).into_iter().map(|f| f.to_lowercase()).collect();
+    if let Some((n, saying)) = records_saying(body, answer, name, &forms) {
+        return n > 0 && saying * 2 > n;
+    }
+    crate::lab::answer::said_lines(answer, &[]).iter().filter(|line| forms.iter().any(|f| line.contains(f.as_str()))).count() >= 2
+}
+
+/// How many records the answer holds (`Meaning::records`), and how many of them say one of `forms` (small letters) in
+/// the field that says the slot `name` back. None where the body knows no such field.
+pub fn records_saying(body: &route::Route, answer: &Value, name: &str, forms: &[String]) -> Option<(usize, usize)> {
+    records_saying_but(body, answer, name, forms, &[])
+}
+
+/// [`records_saying`], counting only the records that say none of `but`: a second value that holds the first
+/// (`kettle one` beside `kettle`) says the first in every record of its own, and a record is the first's only where
+/// it says the first and not the second.
+pub fn records_saying_but(body: &route::Route, answer: &Value, name: &str, forms: &[String], but: &[String]) -> Option<(usize, usize)> {
+    let records = body.meaning.records.as_ref()?;
+    let field = records.fields.iter().find(|f| f.says.as_deref() == Some(name))?;
+    let items = answer.pointer(&records.list).and_then(Value::as_array).cloned().unwrap_or_default();
+    let says = |f: &str, forms: &[String]| forms.iter().any(|form| f.to_lowercase().contains(form.as_str()));
+    let saying = items.iter().filter(|r| r.pointer(&field.at).and_then(Value::as_str).is_some_and(|f| says(f, forms) && !says(f, but))).count();
+    Some((items.len(), saying))
+}
+
+/// A nonsense value of a slot's kind, where its kind says what one is: a date of the slot's own form a century from
+/// the walk's (a site has nothing for it, or fills in), a number of its form far from any. None for a listed word: the
+/// site's own table is what a nonsense word is held to ([`listed_nothing`]), and none for free text, which the tests
+/// give a nonsense word as before.
+pub fn nonsense_of_its_kind(body: &route::Route, name: &str, walked: &str) -> Option<String> {
+    let read = body.steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()).find_map(|e| match e {
+        Expr::Format { of, read, .. } if of.slots().contains(&name) => Some(read.clone()),
+        _ => None,
+    })?;
+    match &read {
+        Pattern::Time { form } => {
+            let m = route::format::Moment::read(walked, form)?;
+            route::format::Moment { year: m.year.map(|y| y - 100), ..m }.write(form)
+        }
+        Pattern::Number { point, group, .. } => Some(route::format::Figure { negative: false, whole: "987654321".into(), fraction: String::new() }.write(point, group, None)),
+    }
+}
+
+/// Where a slot of `inputs` is a listed word (`Kind::Listed`) that the site's own table does not list: no record fits
+/// it, and the page sends nothing for it. The slot and the word.
+pub fn listed_nothing(body: &route::Route, inputs: &std::collections::HashMap<String, String>) -> Option<(String, String)> {
+    body.slots.iter().filter(|s| body.meaning.kinds.get(&s.name) == Some(&Kind::Listed) && !s.choices.is_empty()).find_map(|s| {
+        let v = inputs.get(&s.name)?;
+        (!s.choices.iter().any(|c| c.eq_ignore_ascii_case(v))).then(|| (s.name.clone(), v.clone()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

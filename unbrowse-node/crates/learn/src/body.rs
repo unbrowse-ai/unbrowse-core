@@ -875,6 +875,8 @@ pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
     let mut body = from_graph(graph, stored.map_or("", |b| b.site.as_str()));
     let (mut laid, mut dropped) = (Vec::new(), Vec::new());
     let Some(stored) = stored else { return Overlaid { body, laid, dropped } };
+    // What the stored body found its values to mean is the body's to keep: its slots' kinds and its answer's records.
+    body.meaning = stored.meaning.clone();
     // Each stored step is the graph's step that is the same call: the two learners number one walk's calls otherwise
     // (the classifier counts only the calls it keeps), so a step is known by what it asks, in the walk's order.
     let mut taken: Vec<usize> = Vec::new();
