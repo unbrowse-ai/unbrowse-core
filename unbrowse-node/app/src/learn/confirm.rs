@@ -154,12 +154,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     }
     // The first walk's call, where the first walk is still in hand and made it.
     let there = first.and_then(|a| its_call(route, a).map(|i| (a, i)));
-    let one_moved = (now.len() == 1).then(|| now[0].as_str());
-    let found = match there {
-        Some((a, i)) => unbrowse_learn::graph::the_same_call_there(a, i, second, &was, one_moved),
-        None => its_call(route, second),
-    };
-    let Some(j) = found.filter(|&j| (200..300).contains(&second.exchanges[j].status)) else {
+    let Some(j) = walks_call(first, route, second, given) else {
         return differed("the browser's walk for the new value made no such call");
     };
     let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)) else {
@@ -200,6 +195,26 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// The browser's walk's (`second`) call of `route` for the new value (`given`), answered: the first walk's call made
+/// again there (`graph::the_same_call_there`), or the route's own call where the first walk is gone.
+fn walks_call(first: Option<&Trace>, route: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<usize> {
+    let moved = moved(route, given);
+    let was: Vec<String> = moved.iter().map(|(_, was, _)| was.to_string()).collect();
+    let one_moved = (moved.len() == 1).then(|| moved[0].2);
+    let found = match first.and_then(|a| its_call(route, a).map(|i| (a, i))) {
+        Some((a, i)) => unbrowse_learn::graph::the_same_call_there(a, i, second, &was, one_moved),
+        None => its_call(route, second),
+    };
+    found.filter(|&j| (200..300).contains(&second.exchanges[j].status))
+}
+
+/// Whether the browser's walk for the new value (`second`) found nothing: it made `route`'s call (`walks_call`), and
+/// that call answered with no records (`found_nothing`), read as the route reads it. Such a sighting says what a call
+/// answers when there is nothing to find; it cannot say which call lists what there is.
+fn sighting_found_nothing(first: Option<&Trace>, route: &Route, second: &Trace, given: &HashMap<String, String>) -> bool {
+    walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)).is_some_and(|read| found_nothing(&second.exchanges[j], &read)))
 }
 
 /// Why an answer that found nothing leaves the route unconfirmed.
@@ -270,7 +285,9 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     };
     let verdict = compared(earlier.as_ref(), &first, answer.as_ref().map_err(String::as_str), &second, given);
     eprintln!("   [confirm] {}: {}", first.id, verdict.said());
+    let nothing = sighting_found_nothing(earlier.as_ref(), &first, &second, given);
     let standing = match &verdict {
+        _ if nothing && standing.id != first.id => first_stands(&first, &standing),
         Confirmed::Agreed => {
             let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
             store::update_route(&standing.id, |r| {
@@ -287,6 +304,23 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         }
     };
     Ok(Confirmation { verdict, standing, sent_beside })
+}
+
+/// Where the confirming browse's walk found nothing (`sighting_found_nothing`), the route learned from it beside the
+/// first walk (`standing`), another call, does not choose the answer: a sighting of nothing found cannot tell the
+/// call that lists records from one that answers alike when there are none (a frame of counts). The route of one
+/// sighting (`first`) stands, unconfirmed and in its place, and `standing`, learned from two sightings one of which
+/// found nothing, is not kept beside it: it is retired for `first` (`store::retire_route_for`), so an id handed out
+/// for it is answered by `first`. A route that stands on a record (`Route::stands`) is never retired. The route that
+/// stands.
+fn first_stands(first: &Route, standing: &Route) -> Route {
+    eprintln!("   [confirm] {}: stands; {} was learned from a sighting that found nothing", first.id, standing.id);
+    if of_two_sightings(standing) && !of_two_sightings(first) {
+        if let Err(e) = store::retire_route_for(&standing.id, &first.id) {
+            eprintln!("   [confirm] {}: could not retire {}: {e}", first.id, standing.id);
+        }
+    }
+    store::load_route(&first.id).unwrap_or_else(|| first.clone())
 }
 
 /// Whether `route` was learned from two sightings of its call: the body it was learned as holds two walks' calls of
@@ -519,6 +553,36 @@ mod tests {
         assert!(gives_way(&Confirmed::Failed { why: "403".into() }, &once, &twice));
         assert!(store::load_route("once").is_none(), "the route of one sighting is no longer kept");
         assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
+    }
+
+    /// The confirming browse's walk was asked a word nobody searches for: the search call it shares with the first
+    /// walk answers an empty list, and a counts call beside it a frame of counts. The route learned from the two walks
+    /// picked the counts call; it does not take the place of the search route, which stands unconfirmed under its own
+    /// id, and the counts route is no longer kept. A sighting with records is not one that found nothing.
+    #[test]
+    fn a_sighting_that_found_nothing_never_replaces_a_route_that_did() {
+        let home = store::scratch_home("confirm-found-nothing");
+        store::use_home(&home);
+        let word = "qzxvorb";
+        let counts = |w: &str, n: u64| call(&format!("https://shop.example/api/search?q={w}&per_page=0"), &serde_json::json!({ "query": w, "results": [], "counts": { "lamps": n, "jars": n / 2 } }).to_string());
+        let mut first = walk("brass", true);
+        first.exchanges.push(counts("brass", 12));
+        let mut second = walk(word, false);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &nothing_found(word).to_string()));
+        second.exchanges.push(counts(word, 0));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        let (once, by_counts) = (sighted("once", 1), sighted("by-counts", 2));
+        for r in [&once, &by_counts] {
+            store::save_route(r).unwrap();
+        }
+        assert!(sighting_found_nothing(Some(&first), &once, &second, &asked));
+        assert!(!sighting_found_nothing(Some(&first), &once, &walk("glass", true), &glass()), "a sighting with records found something");
+        let stands = first_stands(&once, &by_counts);
+        assert_eq!(stands.id, "once", "the route whose answer held records stands");
+        assert!(stands_on_one_sighting(&stands), "unconfirmed");
+        assert!(store::load_route("once").is_some(), "kept in its place");
+        assert!(store::load_route("by-counts").is_none(), "the route of the sighting that found nothing is not kept");
+        assert_eq!(store::took_the_place_of("by-counts").map(|r| r.id), Some("once".to_string()));
     }
 
     /// A walk of the shop's slots page for the day `iso`, whose call sends it day first (`sent`), answered with that
