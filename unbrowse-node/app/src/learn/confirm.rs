@@ -1,0 +1,303 @@
+//! A route learned from one sighting, confirmed by use (`UNBROWSE_CONFIRM_BY_USE`): its first ask for a new value is
+//! served by the browser, a walk of the agent's own page for that value, and the route is called once beside it. The
+//! walk is the second sighting the learner pairs with the first (`history_of`, `route_of_by`), so the route that
+//! stands is built from two walks; the route's answer is held against the walk's own answer to the same call. The node
+//! asks the site nothing of its own: the walk is the agent's ask, and the one call beside it is the comparison.
+
+use super::*;
+
+/// What came of serving a route's first ask for a new value by the browser, the route called beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirmed {
+    /// The route gave the answer the browser's walk got: it stands confirmed.
+    Agreed,
+    /// It answered something else, or the walk made no such call: the route of the two walks stands, unconfirmed.
+    Differed { why: String },
+    /// The route's call failed: the route of the two walks stands, unconfirmed.
+    Failed { why: String },
+}
+
+impl Confirmed {
+    /// The verdict's word: `agreed`, `differed` or `failed`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Confirmed::Agreed => "agreed",
+            Confirmed::Differed { .. } => "differed",
+            Confirmed::Failed { .. } => "failed",
+        }
+    }
+
+    /// Why, where the route was not confirmed.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Confirmed::Agreed => None,
+            Confirmed::Differed { why } | Confirmed::Failed { why } => Some(why),
+        }
+    }
+
+    /// The verdict as the node's log says it: `agreed`, `differed: <why>`, `failed: <why>`.
+    pub fn said(&self) -> String {
+        match self.why() {
+            None => self.word().to_string(),
+            Some(why) => format!("{}: {why}", self.word()),
+        }
+    }
+}
+
+/// A confirming browse: the verdict, and the route that stands after it (learned from the two walks).
+#[derive(Clone, Debug)]
+pub struct Confirmation {
+    pub verdict: Confirmed,
+    pub standing: Route,
+}
+
+/// Whether `route` stands on one sighting: the site has not yet been seen to answer it for a second value (no word
+/// said back, `Heard::said_back`). A use that agrees records one, and the route is no longer served by the browser.
+pub fn stands_on_one_sighting(route: &Route) -> bool {
+    route.heard.said_back.is_none()
+}
+
+/// The values `given` asks of `route` in place of those it was learned on: each input's name, the value it was
+/// learned on, and the new one.
+fn moved<'a>(route: &'a Route, given: &'a HashMap<String, String>) -> Vec<(&'a str, &'a str, &'a str)> {
+    route
+        .inputs
+        .iter()
+        .filter_map(|i| {
+            let (was, now) = (i.default.as_deref()?, given.get(&i.name)?);
+            (was != now && now.trim().chars().count() >= 2).then_some((i.name.as_str(), was, now.as_str()))
+        })
+        .collect()
+}
+
+/// Whether an ask with `given` is served by the browser and the route compared beside it (`confirm_by_use`): the
+/// route only reads, it stands on one sighting, and the ask gives a value other than the one it was learned on. A
+/// route asked its own value answers as it was seen to.
+pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> bool {
+    !route.write && route.socket.is_none() && stands_on_one_sighting(route) && !moved(route, given).is_empty()
+}
+
+/// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
+fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
+    let step = route.graph.steps.last()?;
+    trace.exchanges.iter().rposition(|e| (200..300).contains(&e.status) && same_call(step, &e.method, &e.url, e.request_body.as_deref()))
+}
+
+/// What the route's answer to the new value (`answer`, or why its call failed) says beside the browser's walk for it
+/// (`second`), and the first walk (`first`, where it is still in hand). Nothing here asks the site: both walks and the
+/// one answer are read. The same answer is all of:
+/// - the walk made the route's call (`graph::the_same_call_there` from the first walk's call, or the route's own
+///   call where the first walk is gone), and it answered;
+/// - the route's answer and the walk's answer to that call each hold no record the other lacks, a line or two by a
+///   clock or an id aside (`nothing_of_its_own`, both ways). Where the call is the page, the page is read as shown;
+/// - the route's answer says the new value back on two lines or more, and is not the first walk's answer;
+/// - the two walks do not show the call deaf (`experiment::told`).
+pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json::Value, &str>, second: &Trace, given: &HashMap<String, String>) -> Confirmed {
+    let differed = |why: &str| Confirmed::Differed { why: why.to_string() };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(why) => return Confirmed::Failed { why: why.to_string() },
+    };
+    let moved = moved(route, given);
+    let was: Vec<String> = moved.iter().map(|(_, was, _)| was.to_string()).collect();
+    let now: Vec<String> = moved.iter().map(|(_, _, now)| now.to_string()).collect();
+    if now.is_empty() {
+        return differed("the ask gives no value other than the one the route was learned on");
+    }
+    // The first walk's call, where the first walk is still in hand and made it.
+    let there = first.and_then(|a| its_call(route, a).map(|i| (a, i)));
+    let one_moved = (now.len() == 1).then(|| now[0].as_str());
+    let found = match there {
+        Some((a, i)) => unbrowse_learn::graph::the_same_call_there(a, i, second, &was, one_moved),
+        None => its_call(route, second),
+    };
+    let Some(j) = found.filter(|&j| (200..300).contains(&second.exchanges[j].status)) else {
+        return differed("the browser's walk for the new value made no such call");
+    };
+    let Some(walked) = experiment::answer_of(&second.exchanges[j]) else {
+        return differed("the walk's own answer to the call reads as nothing");
+    };
+    let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
+    if ours.is_empty() {
+        return differed("the route's answer says nothing");
+    }
+    if !(nothing_of_its_own(&ours, &theirs) && nothing_of_its_own(&theirs, &ours)) {
+        return differed("the route's answer and the browser's hold different records");
+    }
+    // Said back: the lines of the route's answer that name a new value, for the value said most.
+    let said_back = now.iter().map(|v| v.to_lowercase()).map(|v| ours.iter().filter(|l| l.contains(&v)).count()).max().unwrap_or(0);
+    if said_back < 2 {
+        return differed("the route's answer never says the new value back");
+    }
+    if let Some((a, i)) = there {
+        if let Some(old) = experiment::answer_of(&a.exchanges[i]).map(|v| said_lines(&v, &[])) {
+            if !old.is_empty() && nothing_of_its_own(&ours, &old) {
+                return differed("the route answers what the first walk was answered, not the new value");
+            }
+        }
+        if experiment::told(a, i, &was, second, &now) == experiment::Told::Deaf {
+            return differed("the two walks answered the call the same: it does not hear its caller");
+        }
+    }
+    Confirmed::Agreed
+}
+
+/// The first walk of `url`'s page in hand that made `route`'s call: the newest other walk of the page
+/// (`history_of`), beside the walk `second`.
+fn first_walk(walks: &Walks, second: &str, url: &str, route: &Route) -> Option<Trace> {
+    let guard = walks.0.locked();
+    history_of(&guard, second, url).into_iter().map(|(t, _)| t).find(|t| its_call(route, t).is_some())
+}
+
+/// Serves `route`'s first ask for a new value (`given`, on the page `url`) by the browser: the page is walked for it
+/// through the learn an ask takes, with the same `walks`, so the walk is paired with the first as its second sighting
+/// and the route that stands is built from both; the route is called once for the new value beside it, and its answer
+/// held against the walk's (`compared`). Agreed, the route that stands is confirmed: no longer provisional, its
+/// `heard` saying the new value back. Otherwise it stands unconfirmed. Said on the node's log as
+/// `   [confirm] <route id>: agreed|differed: <why>|failed: <why>`. The reply to the ask is the route that stands,
+/// called for the new value: what the walk's own call answered, never `route`'s answer. Err: the walk learned nothing.
+pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &Route, given: &HashMap<String, String>, node: Option<&crate::Node>) -> Result<Confirmation, Unlearned> {
+    let first = route.clone();
+    let (standing, _, walk) = match learn_goal_walked(walks, url, goal, who, &|_| {}, node) {
+        Ok(learned) => learned,
+        Err(e) => {
+            eprintln!("   [confirm] {}: failed: the browser's walk for the new value learned nothing: {e}", first.id);
+            return Err(e);
+        }
+    };
+    let second = walks.0.locked().get(&walk).map(|w| w.trace.clone()).ok_or(Unlearned::Loading)?;
+    let earlier = first_walk(walks, &walk, url, &first);
+    // The one call beside the walk: the route as it was first learned, for the new value, answered as it stands.
+    let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new() };
+    let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
+    let answer: Result<serde_json::Value, String> = match called {
+        Ok(c) if c.ok => c.data.ok_or_else(|| "the route's call answered nothing".to_string()),
+        Ok(c) => Err(c.error.unwrap_or_else(|| "the route's call failed".into())),
+        Err(e) => Err(e),
+    };
+    let verdict = compared(earlier.as_ref(), &first, answer.as_ref().map_err(String::as_str), &second, given);
+    eprintln!("   [confirm] {}: {}", first.id, verdict.said());
+    let standing = match &verdict {
+        Confirmed::Agreed => {
+            let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
+            store::update_route(&standing.id, |r| {
+                r.provisional = false;
+                r.heard.said_back = word.clone();
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(standing)
+        }
+        _ => store::load_route(&standing.id).unwrap_or(standing),
+    };
+    Ok(Confirmation { verdict, standing })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(url: &str, body: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: Some(true),
+        }
+    }
+
+    fn records(word: &str) -> serde_json::Value {
+        // What a search finds is other things for another word, not the same names with the word swapped.
+        let kinds = if word == "brass" { ["table lamp", "door knocker", "candle holder", "picture frame"] } else { ["mixing bowl", "storage jar", "flower vase", "water carafe"] };
+        let rows: Vec<serde_json::Value> = (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("{word} {} number {n}", kinds[n % 4]) })).collect();
+        serde_json::json!({ "query": word, "results": rows })
+    }
+
+    /// A walk of the shop's search page for `word`: the page asks its search call, and a strip that answers alike.
+    fn walk(word: &str, search: bool) -> Trace {
+        let strip = r#"{"title":"You may also like","items":[{"name":"Garden chair"},{"name":"Desk fan"},{"name":"Wall clock"}]}"#;
+        let mut exchanges = vec![call(&format!("https://shop.example/api/strip?q={word}"), strip)];
+        if search {
+            exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &records(word).to_string()));
+        }
+        Trace { exchanges, inputs: Vec::new() }
+    }
+
+    /// The search route learned on one walk for `brass`.
+    fn route() -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "once", "site": "shop.example", "what": "search", "method": "GET", "path": "/api/search?q={q}",
+            "root": "https://shop.example/search?q=brass", "steps": 1, "browser_assisted": false, "write": false, "provisional": true, "learned_at": 1,
+            "inputs": [{ "name": "q", "secret": false, "default": "brass" }],
+            "graph": { "steps": [{ "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "brass" }] }], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    fn glass() -> HashMap<String, String> {
+        HashMap::from([("q".to_string(), "glass".to_string())])
+    }
+
+    /// The route answers the new value with the records the browser's walk got for it: the two agree, and the route is
+    /// confirmed. Its call failing is no agreement.
+    #[test]
+    fn a_route_that_answers_what_the_browser_got_is_confirmed() {
+        let (first, second) = (walk("brass", true), walk("glass", true));
+        assert_eq!(compared(Some(&first), &route(), Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
+        assert_eq!(compared(None, &route(), Ok(&records("glass")), &second, &glass()), Confirmed::Agreed, "the route's own call is found where the first walk is gone");
+        assert_eq!(compared(Some(&first), &route(), Err("403"), &second, &glass()), Confirmed::Failed { why: "403".into() });
+    }
+
+    /// An answer that holds the walk's records but never says the new value back is the site answering something else
+    /// that happens to match: it is not confirmed.
+    #[test]
+    fn a_route_that_agrees_but_never_says_the_new_word_is_not_confirmed() {
+        let shelf = serde_json::json!({ "results": (0..8).map(|n| serde_json::json!({ "id": n, "title": format!("shelf item number {n}") })).collect::<Vec<_>>() });
+        let (mut first, mut second) = (walk("brass", false), walk("glass", false));
+        first.exchanges.push(call("https://shop.example/api/search?q=brass", &shelf.to_string()));
+        second.exchanges.push(call("https://shop.example/api/search?q=glass", &shelf.to_string()));
+        let verdict = compared(Some(&first), &route(), Ok(&shelf), &second, &glass());
+        assert_eq!(verdict, Confirmed::Differed { why: "the route's answer never says the new value back".into() });
+    }
+
+    /// The browser's walk for the new value made no such call: nothing it got can confirm the route.
+    #[test]
+    fn a_route_whose_call_the_browser_never_made_is_not_confirmed() {
+        let (first, second) = (walk("brass", true), walk("glass", false));
+        let verdict = compared(Some(&first), &route(), Ok(&records("glass")), &second, &glass());
+        assert_eq!(verdict, Confirmed::Differed { why: "the browser's walk for the new value made no such call".into() });
+    }
+
+    /// The route answering what the first walk was answered is not the new value's answer, though the browser too got
+    /// the old records.
+    #[test]
+    fn a_route_that_answers_the_old_records_is_not_confirmed() {
+        let first = walk("brass", true);
+        let mut second = walk("glass", false);
+        second.exchanges.push(call("https://shop.example/api/search?q=glass", &records("brass").to_string()));
+        let verdict = compared(Some(&first), &route(), Ok(&records("brass")), &second, &glass());
+        assert!(matches!(verdict, Confirmed::Differed { .. }), "{verdict:?}");
+    }
+
+    /// A route that stands on one sighting, asked a value other than the one it was learned on, is served by the
+    /// browser and compared; asked its own value, or once a use has confirmed it, or a write, it is called.
+    #[test]
+    fn an_unverified_route_is_served_by_the_browser_and_compared() {
+        let once = route();
+        assert!(served_by_the_browser(&once, &glass()));
+        assert!(!served_by_the_browser(&once, &HashMap::from([("q".to_string(), "brass".to_string())])), "its own value");
+        let mut confirmed = once.clone();
+        confirmed.heard.said_back = Some("glass".into());
+        assert!(!served_by_the_browser(&confirmed, &glass()), "a use already confirmed it");
+        let mut write = once.clone();
+        write.write = true;
+        assert!(!served_by_the_browser(&write, &glass()), "a write is never asked twice");
+    }
+}

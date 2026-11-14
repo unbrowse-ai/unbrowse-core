@@ -82,7 +82,7 @@ fn place(e: &Exchange, asked: &[String]) -> String {
 }
 
 /// What a call answered, as something two answers are compared by: its data, or the page it rendered.
-fn answer_of(e: &Exchange) -> Option<serde_json::Value> {
+pub(super) fn answer_of(e: &Exchange) -> Option<serde_json::Value> {
     if let Some(v) = e.own_json() {
         return Some(v);
     }
