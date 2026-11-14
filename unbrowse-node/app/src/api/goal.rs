@@ -87,8 +87,14 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     if unbrowse_learn::goal::only_reads(&goal) {
         tries.sort_by_key(asks_least);
     }
-    for (n, route) in tries.into_iter().enumerate() {
-        if n > 0 && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
+    // A read route whose answer was not taken comes back once, `browsed`, to be served by the browser beside it.
+    let mut queue: std::collections::VecDeque<(store::Route, bool)> = tries.into_iter().map(|r| (r, false)).collect();
+    let mut n = 0;
+    while let Some((route, browsed)) = queue.pop_front() {
+        if !browsed {
+            n += 1;
+        }
+        if n > 1 && !browsed && (route.write || !unbrowse_learn::goal::only_reads(&goal)) {
             break;
         }
         // A route that needs a value this ask doesn't give can't be called for it. With a page to go to, the page is what
@@ -112,7 +118,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // (`learn::confirm`). The reply is what the walk's own call answered for the value, never the first route's
         // answer nor a call of the route that stands, which is noted beside it. A walk that learns nothing passes the
         // route over.
-        if learn::own_asks::confirms_by_use() && !url.is_empty() && learn::confirm::served_by_the_browser(&route, &inputs) {
+        if learn::own_asks::confirms_by_use() && !url.is_empty() && (browsed || learn::confirm::served_by_the_browser(&route, &inputs)) {
             ready(node, crate::browsers::Need::Walk, browser).await?;
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
@@ -191,6 +197,15 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                     let told = tokio::task::spawn_blocking(move || nothing_for_this_value(&held, &given, &reply, &mut crate::run::asked_plainly)).await.ok().flatten();
                     match told {
                         Some(said) => return Ok(json!({ "how": "called", "route": route_json(&route), "result": said })),
+                        None if learn::own_asks::confirms_by_use() && !url.is_empty() && !route.write && !browsed => {
+                            // With the browser the one fallback (`UNBROWSE_CONFIRM_BY_USE`), a read whose answer was
+                            // not taken is served by the browser, the route called beside it (`learn::confirm`): a
+                            // walk that finds nothing there too leaves the route standing and answers with what the
+                            // browser got, and one that finds what the route missed learns the route that stands.
+                            eprintln!("   [goal] {} {} was called and its answer not taken: the browser serves the ask beside it: {}", route.method, route.site, why.as_str().unwrap_or("it did not answer").chars().take(200).collect::<String>());
+                            queue.push_front((route.clone(), true));
+                            continue;
+                        }
                         None => {
                             // Said where the owner can read it: a called route's answer that is not taken is the
                             // reason the page is walked again, and nothing else records why.
