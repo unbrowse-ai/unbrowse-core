@@ -572,6 +572,38 @@ mod tests {
         assert!(!source.contains(&format!("\"{key}\": true")), "the walk holds a new target until it lets it go");
     }
 
+    /// A context slow to turn on never holds up the next (`learn.record`). A frame of the tab's start page took 14 s
+    /// to answer `Network.enable`; the worker the page started meanwhile waited behind it and made its call unseen,
+    /// and the walk said the page needs hands. Each is now turned on by itself. The slow one here answers only when
+    /// the test lets it, so no clock is read.
+    #[tokio::test]
+    async fn a_context_slow_to_turn_on_never_holds_up_the_next() {
+        let (said, mut turned_on) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let mut each = EachByItself::default();
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let slow = said.clone();
+        each.start(async move {
+            let _ = answered.await;
+            let _ = slow.send("the slow frame");
+        });
+        let quick = said.clone();
+        each.start(async move {
+            let _ = quick.send("the worker");
+        });
+        assert_eq!(turned_on.recv().await, Some("the worker"), "the worker is on while the slow frame has not answered");
+        let _ = answer.send(());
+        assert_eq!(turned_on.recv().await, Some("the slow frame"));
+        // Dropped with the walk, what is still turning on stops.
+        let late = said.clone();
+        each.start(async move {
+            std::future::pending::<()>().await;
+            let _ = late.send("after the walk");
+        });
+        drop(each);
+        drop(said);
+        assert_eq!(turned_on.recv().await, None, "nothing runs on past the walk");
+    }
+
     /// A body Chrome hands over encoded is text when its bytes are: an answer of one record a line comes that way,
     /// because Chrome reads its type as no text. Bytes that are no text stay out.
     #[test]
@@ -1765,36 +1797,45 @@ async fn walk_tab(
     // held back for it (`waitForDebuggerOnStart` stays off): a worker or frame held until the walk lets it go stalls
     // its page whenever the walk is slow to, and a stalled page is not the page an owner sees.
     //
+    // Each context is turned on by itself ([`EachByItself`]): a frame whose network takes seconds to answer (a start
+    // page's own frame did, 14 s) never holds up the worker announced after it, whose first call would go by unseen.
+    //
     // Each such session, and what Chrome says it is (`worker`, `iframe`, `service_worker`).
     let contexts: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> = Default::default();
     let _attaching = {
         let (client, contexts, mut started) = (client.clone(), contexts.clone(), client.relay());
-        // Stopped with the walk, however it ends: nothing more is attached to for it.
+        // Stopped with the walk, however it ends: nothing more is attached to for it, and what is being turned on
+        // stops with it.
         StopsWithTheWalk(tokio::spawn(async move {
+            let mut each = EachByItself::default();
             while let Some(next) = started.recv().await {
                 let Ok(msg) = next else { continue };
                 if !msg.text.contains("\"Target.attachedToTarget\"") {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) else { continue };
-                let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()) else { continue };
+                let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from) else { continue };
                 let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
                 if let Ok(mut known) = contexts.lock() {
-                    known.insert(child.to_string(), kind);
+                    known.insert(child.clone(), kind);
                 }
-                let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
-                // Its code is read as the page's is (`learn.record`).
-                read_the_pages_code(&client, child).await;
-                // A worker Chrome held at its first line anyway is let run.
-                let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
-                // A worker may start a worker.
-                let _ = client
-                    .send_command(
-                        "Target.setAutoAttach",
-                        Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
-                        Some(child),
-                    )
-                    .await;
+                let client = client.clone();
+                each.start(async move {
+                    let child = child.as_str();
+                    let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                    // Its code is read as the page's is (`learn.record`).
+                    read_the_pages_code(&client, child).await;
+                    // A worker Chrome held at its first line anyway is let run.
+                    let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
+                    // A worker may start a worker.
+                    let _ = client
+                        .send_command(
+                            "Target.setAutoAttach",
+                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+                            Some(child),
+                        )
+                        .await;
+                });
             }
         }))
     };
@@ -2540,6 +2581,18 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
 /// or data under a type of the site's own, is text all the same. So what a body is is read from its bytes
 /// ([`body_text`]), and only one that isn't text is left out.
 /// A task of the walk's, stopped when the walk is over, whichever way it ends.
+/// What turns on the contexts a page starts, each in a task of its own: one slow to answer never holds up the next.
+/// Dropped with the walk, it stops every one still running.
+#[derive(Default)]
+struct EachByItself(tokio::task::JoinSet<()>);
+
+impl EachByItself {
+    fn start(&mut self, turning_on: impl std::future::Future<Output = ()> + Send + 'static) {
+        while self.0.try_join_next().is_some() {}
+        self.0.spawn(turning_on);
+    }
+}
+
 struct StopsWithTheWalk(tokio::task::JoinHandle<()>);
 
 impl Drop for StopsWithTheWalk {
