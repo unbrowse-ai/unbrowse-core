@@ -900,6 +900,7 @@ pub(crate) mod tests {
         let (first, second) = (walked("desk lamp", "desk+lamp", "desk-lamp", "DESK LAMP", "desk%20lamp"), walked("red sofa", "red+sofa", "red-sofa", "RED SOFA", "red%20sofa"));
         let walks = [walk(&first, &[("q", "desk lamp")]), walk(&second, &[("q", "red sofa")])];
         let holes = Lab::new(&walks).holes(0);
+        assert_eq!(Lab::new(&walks).sightings(0), [Some(0), Some(0)], "the word written dashed in the path is the word: one call on both walks");
         let slot = || Expr::Slot { name: "q".into(), or: Some("desk lamp".into()), optional: false };
         let written = |how| Expr::Written { of: Box::new(slot()), how };
         assert_eq!(the_way(at(&holes, &query("q"))), &slot(), "a query's value is read as it means, and written as a query writes it");
