@@ -8359,6 +8359,30 @@ mod tests {
         assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
     }
 
+    /// The first ask, learned from one walk: the body by example is written from that one sighting, and a pass after
+    /// the learn (reading on to the next page) edits the graph the body is laid over, so a call for the next page sends
+    /// the page's handle through the body, and the word as the page writes it.
+    #[test]
+    fn by_example_from_one_walk_a_call_for_the_next_page_sends_what_a_later_pass_opened() {
+        store::scratch_home("by-example-one-walk-next-page");
+        let (base, asked) = a_shop_on_this_machine();
+        let twice = |word: &str| url::form_urlencoded::byte_serialize(word.replace(' ', "+").as_bytes()).collect::<String>().replace('%', "%25");
+        let (first, _) = two_walks_of(&base, &|word| format!("{base}/api/search?q={}", twice(word)));
+        let root = format!("{base}/search?q=red+lamp");
+        let mut route = route_of_by(&first, 1, "search the shop", &root, true, &[], &[], true).unwrap();
+        assert!(route.body.is_some(), "one walk writes a body");
+        let step = route.graph.steps.last_mut().unwrap();
+        unbrowse_learn::paging::place_optional(step, &unbrowse_learn::Loc::Query("page_handle".into()), "page_handle", None);
+        route.inputs = Route::from_graph(route.id.clone(), route.what.clone(), route.root.clone(), route.graph.clone()).unwrap().inputs;
+        route.offer_the_bodys_slots();
+        store::save_route(&route).unwrap();
+        let next = HashMap::from([("q".to_string(), "green chair".to_string()), ("page_handle".to_string(), "after-6".to_string())]);
+        let called = crate::run::calling_the_body(true, || crate::run::call(&route.id, &next, "You")).unwrap();
+        assert!(called.ok, "{:?}", called.error);
+        let sent = last_search(&asked);
+        assert!(sent.contains("page_handle=after-6") && sent.contains(&format!("q={}", twice("green chair"))), "the next page, through the body: {sent}");
+    }
+
     /// A shop on this machine that answers each request as `answer` says (its status, type and body), and keeps the
     /// address of every request it is asked, as sent.
     fn a_site_on_this_machine(answer: impl Fn(&url::Url) -> (u16, &'static str, String) + Send + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
