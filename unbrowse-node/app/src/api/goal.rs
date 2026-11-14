@@ -114,13 +114,16 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // route over.
         if learn::own_asks::confirms_by_use() && !url.is_empty() && learn::confirm::served_by_the_browser(&route, &inputs) {
             ready(node, crate::browsers::Need::Walk, browser).await?;
+            let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
             let confirmed = tokio::task::spawn_blocking(move || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n))).await;
             node.events.emit("activity", ());
             let confirmation = match confirmed {
                 Ok(Ok(c)) => c,
                 Ok(Err(why)) => {
-                    failed = failed.or(fail(json!(format!("the browser's walk for this value learned nothing: {why}"))));
+                    let why = format!("the browser's walk for this value learned nothing: {why}");
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    failed = failed.or(fail(json!(why)));
                     continue;
                 }
                 Err(e) => {
@@ -132,7 +135,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
             // called only where the walk made neither route's call.
             let answered = match confirmation.answer {
-                Some(data) => Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data)),
+                Some(data) => {
+                    crate::run::served_by_the_browser(&standing, true, began.elapsed().as_millis() as u64, None);
+                    Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data))
+                }
                 None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
             };
             match answered {
