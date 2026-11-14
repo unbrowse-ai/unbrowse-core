@@ -645,6 +645,23 @@ pub struct Cx<'a> {
 
 impl Expr {
     /// A fixed text.
+    /// The least rung a value made this way is counted at (`learn.rung`), whatever rung its way was written with:
+    /// the site's format of the caller's value is the walk's (0); a table the site ships and a count it searched for
+    /// are standard operations (1); a program of the site's own, fed or not, runs in the sandbox (2). The filler
+    /// counts each place at its way's rung or this, whichever is higher (`Built::rung`), so the one counter of rungs
+    /// says what a new operation cost however the learner wrote its way.
+    pub fn least_rung(&self) -> u8 {
+        self.all()
+            .into_iter()
+            .map(|e| match e {
+                Expr::Lookup { .. } | Expr::Solve { .. } => 1,
+                Expr::Program { .. } | Expr::ProgramReading { .. } => 2,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn text(is: impl Into<String>) -> Expr {
         Expr::Text { is: is.into() }
     }
