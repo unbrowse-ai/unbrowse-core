@@ -84,6 +84,7 @@ pub fn types() -> Map<String, Value> {
         ),
         ("CardLimit", all(json!({ "card": s(), "site": s(), "per_payment": num(), "per_day": num(), "day": int(), "spent": num() }))),
         ("CardCodes", all(json!({ "on": yes(), "forgotten": list(s()) }))),
+        ("PaymentApprover", obj(json!({ "approver": { "type": "string", "enum": ["dialog", "sdk"] }, "since": { "type": "integer" } }), &["approver"])),
         (
             "LinkPreview",
             obj(json!({ "link": s(), "site": s(), "entry": s(), "routes": list(r("Route")), "checked": yes(), "unavailable": s(), "next": s() }),
@@ -453,8 +454,9 @@ pub fn types() -> Map<String, Value> {
             obj(
                 json!({ "id": s(), "site": s(), "why": s(), "agent": s(), "asked_at": int(), "expires_at": int(),
                     // A payment the owner is asked to approve: the card, where it goes, and for a route call what the
-                    // route does and the other values it sends.
-                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()) }), &["card", "merchant"]) }),
+                    // route does and the other values it sends; the amount the agent says it costs, when it says, and
+                    // why it asks though a limit is set.
+                    "pay": obj(json!({ "card": s(), "merchant": s(), "route": s(), "inputs": list(s()), "amount": num(), "over": s() }), &["card", "merchant"]) }),
                 &["id", "site", "why", "agent", "asked_at", "expires_at"],
             ),
         ),
