@@ -101,6 +101,14 @@ class TheThreeColumns(unittest.TestCase):
         self.n.learn()
         self.n.capture('w1', walk_lines(WIRE))
 
+    def test_a_sent_line_that_names_the_site_not_the_host_fills_the_call_column(self):
+        self.common()
+        self.n.called()
+        with open(os.path.join(self.n.dir, 'sent.jsonl'), 'a') as f:
+            f.write(json.dumps({'v': 1, 'at_ms': (WALKED + 100) * 1000 - 100, 'exchange': 0, 'method': 'GET', 'site': 'shop.example', 'headers': ['accept', 'cookie'], 'lens': [3, 40], 'cookies': ['sid'], 'body': 0, 'proto': 'h2', 'status': 200}) + '\n')
+        r, w = self.n.wire()
+        self.assertEqual(w['steps'][0]['call']['from'], 'sent.jsonl')
+
     def test_a_header_the_browser_sent_that_the_call_did_not_is_a_difference(self):
         self.common()
         self.n.called()
