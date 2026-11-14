@@ -370,6 +370,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
         Err(Unlearned::Unwalkable(why)) => return Err((StatusCode::BAD_REQUEST, why)),
         Err(Unlearned::Gone(why)) => return Err((StatusCode::BAD_GATEWAY, why)),
+        // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
+        Err(_) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => {
+            return Err((StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED.to_string()))
+        }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
         Err(why) if body.many => json!({ "how": "browse", "why": why.to_string(),
@@ -1441,7 +1445,11 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
 pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
     let (asked_by, page, wanted) = (who.to_string(), url.to_string(), goal.to_string());
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
-    let out = tokio::task::spawn_blocking(move || {
+    // The walk ends when the ask gives up on it (`mcp::ask_stop`): its request cancelled or dropped. The blocking task
+    // outlives the request's future, so the future's end is passed in as a flag, and the profile it held goes back.
+    let stop = super::mcp::ask_stop();
+    let unanswered = super::mcp::StopsUnlessAnswered(Some(stop.clone()));
+    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
         let events = n.events.clone();
         // Pictures are their own small event (the window fetches the bytes); the rest is the eye's.
         let eye = move |e: learn::Eye| match &e {
@@ -1450,9 +1458,10 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
         };
         // `learn::save_learned` logs what became of the route: learned, or an old record that stood.
         learn::learn_goal_walked(&n.walks, &url, &goal, &who, &eye, Some(&n))
-    })
+    }))
     .await
     .map_err(|e| Unlearned::Hands(e.to_string()))?;
+    unanswered.answered();
     node.events.emit("activity", ());
     let (route, by, walk) = out?;
     // The route answers now. Behind the answer it is held to a second walk of the page (`learn::verify_learned`):
