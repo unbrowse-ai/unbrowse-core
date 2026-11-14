@@ -422,6 +422,77 @@ class AMalformedOriginIsAFindingNotACrash(Seeded):
             self.assertNotIn('/token', f.read(), 'the origin is said by its shape')
 
 
+# ---------------------------------------------------------------------------------------------- the cost strip
+def a_dead_pid():
+    p = subprocess.Popen(['true'])
+    p.wait()
+    return p.pid
+
+
+def a_home(walks=1, launches=1, calls=1, sent=1, reply=900, left=0):
+    """A node's home as it keeps its records: routes, the node's log (walks begun, browsers launched, replies' sizes),
+    made.jsonl (calls), sent.jsonl (requests sent) and the browsers it launched. Names, counts and sizes only."""
+    home = tempfile.mkdtemp(prefix='cost')
+    os.makedirs(os.path.join(home, 'routes'))
+    with open(os.path.join(home, 'routes', 'r1.json'), 'w') as f:
+        json.dump(clean(rid='r1'), f)
+    log = os.path.join(home, 'node.log')
+    with open(log, 'w') as f:
+        f.write('eye {"kind":"started","walk":"w1"}\n' * walks + 'browser {"launched":1,"open":1}\n' * launches + 'reply {"tool":"unbrowse_do","bytes":%d}\n' % reply)
+    with open(os.path.join(home, 'made.jsonl'), 'w') as f:
+        f.write(''.join(json.dumps({'route': 'r1', 'ok': True, 'ms': 40}) + '\n' for _ in range(calls)))
+    with open(os.path.join(home, 'sent.jsonl'), 'w') as f:
+        f.write(''.join(json.dumps({'site': 'shop.example', 'method': 'GET'}) + '\n' for _ in range(sent)))
+    rdir = os.path.join(home, 'browsers-launched')
+    os.makedirs(rdir)
+    # A browser whose node still runs is not left behind; one whose node is gone and that still runs is.
+    with open(os.path.join(rdir, 'alive.launch'), 'w') as f:
+        json.dump({'owner': os.getpid(), 'browser': os.getpid(), 'profile': '/p'}, f)
+    for n in range(left):
+        with open(os.path.join(rdir, 'left%d.launch' % n), 'w') as f:
+            json.dump({'owner': a_dead_pid(), 'browser': os.getpid(), 'profile': '/p'}, f)
+    return home, log
+
+
+# Each budget flag of the strip, and the home that goes over it alone.
+COST_SEEDS = {
+    'browsers_left': dict(left=1),
+    'launches_per_walk': dict(launches=2),
+    'sent_per_call': dict(sent=2),
+    'reply_bytes_max': dict(reply=12001),
+}
+
+
+class TheCostStripFlagsEachBudgetAlone(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import wiring
+        cls.W = wiring
+
+    def over(self, **seed):
+        home, log = a_home(**seed)
+        self.addCleanup(shutil.rmtree, home, True)
+        reader = self.W.Reader(homes=[home], log=log)
+        (group,) = reader.groups()
+        (cost,) = reader.cost(group)
+        return sorted(o['field'] for o in cost['over'])
+
+    def test_a_clean_home_raises_no_flag(self):
+        self.assertEqual(self.over(), [])
+
+    def test_each_budget_flag_fires_alone_on_the_home_over_it(self):
+        for field, seed in COST_SEEDS.items():
+            with self.subTest(flag=field):
+                self.assertEqual(self.over(**seed), [field])
+
+    def test_at_its_budget_a_home_is_not_flagged(self):
+        b = {k: v[0] for k, v in self.W.COST_BUDGETS.items()}
+        self.assertEqual(self.over(reply=b['reply_bytes_max']), [])
+
+    def test_every_budget_has_a_seed(self):
+        self.assertEqual(sorted(self.W.COST_BUDGETS), sorted(COST_SEEDS), 'a budget of the cost strip with no planted fault: add one here')
+
+
 class EveryFindingHasASeed(unittest.TestCase):
     def test_every_finding_has_a_seed(self):
         seeded_ids = set(ROUTE_SEEDS) | set(LOG_SEEDS) | set(TREE_SEEDS) | set(WALK_SEEDS)
