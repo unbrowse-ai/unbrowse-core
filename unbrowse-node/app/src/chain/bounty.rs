@@ -39,7 +39,7 @@ pub fn max_cost(budget: U256, quoted: U256) -> U256 {
 
 /// What a confirmation refused for its price says, wherever it reaches the poster: the command's answer and the
 /// node's activity.
-pub const PRICE_MOVED: &str = "price moved, set a limit or wait";
+pub const PRICE_MOVED: &str = "price moved: wait, or post the bounty again with a limit";
 
 /// What the poster is told when the node won't confirm on its own: no cap was kept from the owner's yes, because the
 /// entry's coin wasn't trading then (policy 1b).
