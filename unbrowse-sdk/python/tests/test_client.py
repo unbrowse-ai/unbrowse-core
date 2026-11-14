@@ -64,7 +64,7 @@ def answer(method, path, query, headers, body):
             return 422, {"error": "the walk failed: no Chrome"}
         return 404, {"error": "no such route"}
     if route == "GET /v1/whoami":
-        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac", "browser": "missing", "browser_fetch": False}
+        return 200, {"agent": "claude", "address": "0xabc", "node": "lewis-mac", "browser": "missing", "browser_fetch": False, "owner": "off"}
     if route == "GET /v1/routes":
         q = query.get("q", [""])[0]
         if q == "nothing here":
@@ -209,6 +209,10 @@ class ClientTest(unittest.TestCase):
         old = UnbrowseNode(token=OLD_TOKEN, base_url=self.base)
         self.assertEqual((old.whoami().browser, old.whoami().browser_fetch), (None, None))
         self.assertEqual(old.capabilities(), Capabilities(browser="unknown", fetches_browser=False, browser_option=False))
+
+    def test_whoami_says_whether_the_owner_can_be_asked_and_an_older_node_says_nothing(self):
+        self.assertEqual(self.node().whoami().owner, "off")
+        self.assertIsNone(UnbrowseNode(token=OLD_TOKEN, base_url=self.base).whoami().owner)
 
     def test_a_goal_that_needs_the_browser_the_node_lacks_raises_browser_missing_saying_what_and_how(self):
         with self.assertRaises(BrowserMissingError) as c:

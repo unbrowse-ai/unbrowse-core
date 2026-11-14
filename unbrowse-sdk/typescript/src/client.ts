@@ -263,6 +263,7 @@ export class UnbrowseNode {
       node: r.node,
       ...(r.browser !== undefined && { browser: r.browser }),
       ...(typeof r.browser_fetch === "boolean" && { browserFetch: r.browser_fetch }),
+      ...(r.owner !== undefined && { owner: r.owner }),
     };
   }
 

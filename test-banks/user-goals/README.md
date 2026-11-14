@@ -26,9 +26,14 @@ the engine or the tool's description for every site, never for the one in the ru
 One goal at a time. `run-goal.sh` holds no loop over goals and nothing here scores an answer: a queue runs it once
 per goal (`AGENTS.md`, "Testing against sites").
 
+`../popular-sites/run_bank.py` stays in the nightly CI as a smoke test and no longer feeds the ledger: readings for
+the ledger come from runs like these (Lewis, 14 November 2026). `RELEASE-CHECK.md` is the plan for running the goals
+against a release candidate; that check waits for his yes and never fails a release on its own.
+
 ## Accounts
 
-Goals that need an account use ones the agent makes itself. A `register` goal has the agent sign up with a login
+Goals that need an account use ones the agent makes itself, at the test inbox's address (`ug-<site>@…`): test
+accounts only, never a person's. A signed-in goal names the register goal its login comes from (`after`). A `register` goal has the agent sign up with a login
 the vault makes (`vault:new:<site>:<account>`: the password is derived from the node's root key and never stored);
 the `signed-in` goals of that site then sign in with it. No password of the owner's is ever given to a test node.
 
@@ -51,6 +56,8 @@ sessions and the browser profile are not kept: each run learns the site and sign
 | `run-goal.sh` | One run |
 | `goal.py`, `stamp.py`, `transcript.py` | Write a goal's texts; stamp each line of the record with its time; print the record. None judges |
 | `reviewer.md` | The reader's brief |
+| `inbox/` | The test inbox Worker |
+| `RELEASE-CHECK.md` | The plan for the release-candidate check, not built |
 
 ## The test inbox
 
