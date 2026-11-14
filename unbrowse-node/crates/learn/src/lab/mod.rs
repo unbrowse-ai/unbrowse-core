@@ -19,6 +19,7 @@ pub mod compile;
 pub mod forms;
 pub mod kept;
 pub mod meaning;
+pub mod propose;
 pub mod sighting;
 pub mod site;
 pub mod synth;

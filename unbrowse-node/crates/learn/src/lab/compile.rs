@@ -254,7 +254,17 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     // What its values mean, read from what the search found before any proposer is asked: each slot's kind by what
     // its ways do with it (a slot a way reads as a date is a date; one looked up in the site's table takes the
     // table's words, its choices), and the answer's records, read from its reply on every walk that made it.
-    let (kinds, choices) = crate::lab::meaning::kinds(&body);
+    let (mut kinds, choices) = crate::lab::meaning::kinds(&body);
+    // A slot the ways say only is free text is shown to the proposer, where there is one, with every walk's value of
+    // it; a place it names is kept only where every one of those values is a place's name (`propose::kind_of`).
+    if let Some(proposer) = lab.proposer() {
+        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text) {
+            let values: Vec<String> = lab.walks.iter().filter_map(|w| w.asked.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect();
+            if let Some(proposed) = crate::lab::propose::kind_of(proposer, name, &values) {
+                *kind = proposed;
+            }
+        }
+    }
     for slot in body.slots.iter_mut() {
         if let Some(listed) = choices.get(&slot.name).filter(|_| slot.choices.is_empty()) {
             slot.choices = listed.clone();
@@ -536,7 +546,7 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
             Some(crate::slice::tables(&String::from_utf8_lossy(rec.body(script.sha256.as_deref()?)?)))
         })
         .unwrap_or_default();
-    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables);
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured());
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
     // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.

@@ -23,6 +23,8 @@ pub struct Left {
     pub readings: Vec<Expr>,
     /// The slot to ask again, and a value for it on which the readings send different things.
     pub separates: (String, String),
+    /// A proposer chose the first of `readings` (`lab::propose`): the site's tests judge it, as any reading.
+    pub by_proposer: bool,
 }
 
 /// The most forms one value is read as: a value with more runs than this is no date a person writes.
@@ -425,7 +427,7 @@ pub fn left_standing(standing: &[Expr], walked: &str) -> Option<Left> {
         said.iter().any(|s| *s != said[0])
     };
     let separates = tried.into_iter().find(|v| parts(v))?;
-    Some(Left { readings: standing.to_vec(), separates: (name.to_string(), separates) })
+    Some(Left { readings: standing.to_vec(), separates: (name.to_string(), separates), by_proposer: false })
 }
 
 /// Whether a call sends `value`, an asked date, time or number, in a written form of the site's: a place of the call
