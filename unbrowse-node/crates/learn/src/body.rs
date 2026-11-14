@@ -267,7 +267,7 @@ pub fn from_graph(graph: &Graph, site: &str) -> route::Route {
     }
     let last = graph.steps.last();
     route::Route {
-        v: route::VERSION, tests: Vec::new(), plan: None,
+        v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(),
         site: site.to_string(),
         slots,
         steps: graph.steps.iter().map(|s| step_of(graph, s)).collect(),
@@ -1541,7 +1541,7 @@ pub(crate) mod tests {
     /// A body of these steps whose answer is the last, with the slot `q`.
     fn body_of(steps: Vec<route::Step>) -> route::Route {
         let slot = route::Slot { name: "q".into(), secret: false, example: None, choices: Vec::new() };
-        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps }
     }
 
     fn asked(q: &str) -> HashMap<String, String> {
@@ -2027,7 +2027,7 @@ pub(crate) mod tests {
             lifetime: None,
             shape: Some(serde_json::json!({ "results": [{ "name": "string" }] })),
         };
-        let body = route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "stays.example".into(), slots: vec![], steps: vec![page], answer: route::Answer { step: "x0".into(), page: false } };
+        let body = route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "stays.example".into(), slots: vec![], steps: vec![page], answer: route::Answer { step: "x0".into(), page: false } };
         let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
         assert_eq!(graph.visited, [0]);
         assert!(graph.asks_as_a_page(&graph.steps[0]));
@@ -2078,7 +2078,7 @@ pub(crate) mod tests {
         let slot = |or: &str| Expr::Slot { name: "q".into(), or: Some(or.into()), optional: false };
         let hole = |at: Place, ways: Vec<Expr>| route::Hole { at, ways: ways.into_iter().map(|expr| Way { rung: 0, expr }).collect(), over: false, open: false };
         let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
-        let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
+        let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
         let why = |b: route::Route| to_graph(&b).map(|_| ()).unwrap_err();
         let at = |e: Unsaid| (e.at, e.why);
         let q = || Place::Query("q".into());

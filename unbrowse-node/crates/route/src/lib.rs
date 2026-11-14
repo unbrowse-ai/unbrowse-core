@@ -17,6 +17,7 @@ pub mod body;
 pub mod expr;
 pub mod fill;
 pub mod format;
+pub mod meaning;
 pub mod wire;
 
 pub use body::{fragment_pairs, Answer, Asked, AskedAt, AskedBy, Caller, Chars, Done, Form, Hole, Part, Place, Plan, Route, Seen, Shape, Sighting, Slot, Source, Step, Test, Way, VERSION};

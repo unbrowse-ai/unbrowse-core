@@ -34,6 +34,9 @@ pub struct Route {
     /// What is needed to learn it again ([`Plan`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    /// What its values mean, where the learner found it (`meaning`): each slot's kind, and the answer's records.
+    #[serde(default, skip_serializing_if = "crate::meaning::Meaning::is_empty")]
+    pub meaning: crate::meaning::Meaning,
 }
 
 /// A value the caller writes.
