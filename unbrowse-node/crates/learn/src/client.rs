@@ -479,6 +479,11 @@ impl RouteClient {
         if !crate::sandbox::available() {
             return false;
         }
+        // Before the page's scripts are asked for, not after: a door pass that is off sends the site nothing.
+        if !crate::sandbox::door_pass_enabled() {
+            eprintln!("   [door] {}: its page's scripts are not run (UNBROWSE_DOOR_PASS=1 turns the door pass on)", door.url.path());
+            return false;
+        }
         let Some(html) = door.response_body.clone().filter(|b| b.contains("<script")) else { return false };
         let Some(site) = door.url.host_str().map(str::to_ascii_lowercase) else { return false };
         let alone = crate::trace::Trace { exchanges: vec![door.clone()], inputs: Vec::new() };
@@ -522,7 +527,7 @@ impl RouteClient {
             if transport.allows(req).is_err() {
                 return Err("the door's page asked for a host this call may not reach".to_string());
             }
-            transport.fetch(req).map_err(|e| e.to_string())
+            transport.fetch_unredirected(req).map_err(|e| e.to_string())
         });
         let Some(earned) = earned else { return false };
         let mut gained = Vec::new();
@@ -1369,7 +1374,8 @@ impl Fetch for Runner {
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
                 }
-                let ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                // The one address the page named: a redirect is the answer, and the sandbox hands the page none.
+                let ex = Fetch::fetch_unredirected(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };
@@ -2917,6 +2923,7 @@ mod tests {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
             return;
         }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
         let mut c = client_on_a_page();
         assert!(c.browser.is_none(), "nothing here can open a browser");
         assert!(c.refresh_with(&mut ScriptDoor), "the door's own page earned its pass");
@@ -2926,6 +2933,29 @@ mod tests {
         // With the pass the page answers, and there is nothing more to earn.
         let again = c.refresh_with(&mut ScriptDoor);
         assert!(!again, "the page answered and set nothing new");
+    }
+
+    /// The same door with the door pass as a node has it unless its owner turned it on: the page is not run, the
+    /// script it names is not even asked for, and the jar gains nothing.
+    #[test]
+    fn a_doors_page_is_not_run_on_a_call_unless_the_door_pass_is_turned_on() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        struct Asked(Vec<String>);
+        impl Fetch for Asked {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.push(req.url.path().to_string());
+                ScriptDoor.fetch(req)
+            }
+        }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(crate::sandbox::door_pass_on(None)));
+        let mut c = client_on_a_page();
+        let mut door = Asked(Vec::new());
+        assert!(!c.refresh_with(&mut door), "the door's page ran with the door pass off");
+        assert_eq!(c.jar.get("pass"), None, "{:?}", c.jar);
+        assert!(!door.0.iter().any(|p| p == "/door.js"), "the door's script was asked for: {:?}", door.0);
     }
 
     /// The same page, answering with the cookie it was sent: nothing new.

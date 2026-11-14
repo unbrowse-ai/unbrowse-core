@@ -13,7 +13,6 @@
 //! bundle on disk. A machine without one answers `None`, and the call goes to the browser as it always did.
 
 use std::collections::HashMap;
-use std::io::BufRead;
 use std::process::{Command, Stdio};
 
 use crate::replay::Request;
@@ -47,6 +46,78 @@ fn script_ms() -> u64 {
 /// The scripts a walk captured, in the order the page loaded them: (url, body).
 pub type Bundle = Vec<(String, String)>;
 
+/// What a script may have of the runtime's bytes and hashes, made inside the context it runs in: the `Buffer`, `crypto`,
+/// `require` and named hashes (`md5(text)` and the rest) it returns are that context's own, and only strings cross to
+/// the runtime's. A runtime object
+/// handed in whole is a way out of the context: its constructor's constructor is the runtime's own `Function`. Both
+/// harnesses start with this.
+const SHIMS: &str = r#"
+// Before any page's or program's code: a script that reaches this `process` signals no other process with it (kill,
+// or the debugger's signal) and changes no other's priority. The runtime's permission flags cover neither.
+process.kill = undefined; process._kill = undefined; process._debugProcess = undefined; require('os').setPriority = undefined;
+const installShims = (context) => {
+  const nodeCrypto = require('crypto');
+  const quietly = (f) => (...a) => { try { return f(...a); } catch (e) { return null; } };
+  // shortcut: this Buffer is from/alloc/concat/isBuffer/byteLength/toString/equals over a Uint8Array; a program that
+  // calls more of Node's (readUInt32BE, write, a toString of a part) fails and its call falls back to the browser,
+  // add the method then.
+  return require('vm').runInContext(`(function (enc, dec, hash, hmac) {
+    'use strict';
+    const toHex = (b) => { let s = ''; for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16); return s; };
+    const known = (v, what) => { if (v === null) throw new TypeError(what); return v; };
+    class Buffer extends Uint8Array {
+      static from(v, e) {
+        if (typeof v !== 'string') return new Buffer(v);
+        const hex = known(enc(v, String(e || 'utf8')), 'Unknown encoding: ' + e);
+        const b = new Buffer(hex.length / 2);
+        for (let i = 0; i < b.length; i++) b[i] = parseInt(hex.substr(i * 2, 2), 16);
+        return b;
+      }
+      static alloc(n) { return new Buffer(n >>> 0); }
+      static isBuffer(v) { return v instanceof Buffer; }
+      static byteLength(v, e) { return Buffer.from(v, e).length; }
+      static concat(list) { let n = 0; for (const b of list) n += b.length; const all = new Buffer(n); let at = 0; for (const b of list) { all.set(b, at); at += b.length; } return all; }
+      toString(e, start, end) {
+        // A part of the bytes is refused, not answered with the whole: a wrong value would pass for the program's.
+        if (start !== undefined || end !== undefined) throw new TypeError('Buffer.toString(encoding, start, end) is not given here');
+        return known(dec(toHex(this), String(e || 'utf8')), 'Unknown encoding: ' + e);
+      }
+      equals(other) { return toHex(this) === toHex(other); }
+    }
+    const hexOf = (v, e) => (typeof v === 'string' ? known(enc(v, String(e || 'utf8')), 'Unknown encoding: ' + e) : toHex(Buffer.from(v)));
+    const digester = (run) => {
+      known(run(''), 'Digest method not supported');
+      let hex = '';
+      const h = { update(v, e) { hex += hexOf(v, e); return h; }, digest(e) { const d = Buffer.from(run(hex), 'hex'); return e ? d.toString(e) : d; } };
+      return h;
+    };
+    const crypto = {
+      createHash: (alg) => digester((hex) => hash(String(alg), hex)),
+      createHmac: (alg, key) => { const k = hexOf(key); return digester((hex) => hmac(String(alg), k, hex)); },
+    };
+    const require = (name) => {
+      if (name === 'crypto') return crypto;
+      if (name === 'buffer') return { Buffer };
+      throw new Error('the program may not require ' + name);
+    };
+    // The primitives a page's own module calls (n.md5(x), base64(x)): a program names them directly.
+    const hashed = (alg) => (v) => crypto.createHash(alg).update(String(v)).digest('hex');
+    const encoded = (e) => (v) => Buffer.from(String(v), 'utf8').toString(e);
+    return {
+      Buffer, crypto, require,
+      md5: hashed('md5'), sha1: hashed('sha1'), sha256: hashed('sha256'), sha512: hashed('sha512'),
+      hmacSha256: (k, v) => crypto.createHmac('sha256', String(k)).update(String(v)).digest('hex'),
+      base64: encoded('base64'), base64url: encoded('base64url'), hex: encoded('hex'),
+    };
+  })`, context)(
+    quietly((s, e) => Buffer.from(s, e).toString('hex')),
+    quietly((hex, e) => Buffer.from(hex, 'hex').toString(e)),
+    quietly((alg, hex) => nodeCrypto.createHash(alg).update(Buffer.from(hex, 'hex')).digest('hex')),
+    quietly((alg, key, hex) => nodeCrypto.createHmac(alg, Buffer.from(key, 'hex')).update(Buffer.from(hex, 'hex')).digest('hex')),
+  );
+};
+"#;
+
 /// The JavaScript that boots a bundle and reports the request the page's code makes. It is the sandbox: the page sees
 /// a window, a location, storage, timers, a fetch that records instead of sending, and an XHR that does the same.
 const HARNESS: &str = r#"
@@ -74,8 +145,9 @@ for (const path of domPaths) {
   }
 }
 // A runtime takes its own time to start (a loaded machine, a cold module cache): the parent waits for this mark before
-// it starts the clock, so a slow start is not read as a page that said nothing.
-try { fs.writeFileSync('ready', '1'); } catch (e) {}
+// it starts the clock, so a slow start is not read as a page that said nothing. The mark is an empty first line of the
+// answer itself: the child is given no file it may write.
+try { process.stdout.write('\n'); } catch (e) {}
 const scripts = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 // The page's own code, as the route carries it, by absolute address: a chunk the page loads again that is already
 // here runs from the route instead of being fetched again. A browser reads its cache between calls; so does a call.
@@ -163,7 +235,7 @@ class XHR {
     try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
     const said = answered(abs);
     if (said) { this.status = said.status; this.responseText = said.body; this.response = said.body; this._rh = [['content-type', said.mime || 'application/json']]; }
-    else if (net) {
+    else if (spec.line) {
       const self = this;
       if (settleTimer) clearTimeout(settleTimer);
       bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
@@ -203,21 +275,34 @@ const fire = (type) => {
   if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} }
 };
 // The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
-// rule), never by this process, so the request leaves as the client the token is bound to.
-const net = spec.netPort ? require('net') : null;
+// rule), never by this process, so the request leaves as the client the token is bound to. The ask is a line of this
+// process's own answer, which the node reads as it is written, and the node's reply a line on its stdin: this process
+// opens no socket, and is given no network to open one on.
+const waiting = new Map();
+let asks = 0;
+if (spec.line) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    buf += d;
+    for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+      let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {}
+      buf = buf.slice(i + 1);
+      const finish = v && waiting.get(v.id);
+      if (finish) finish(v);
+    }
+  });
+}
 const bridge = (r) => new Promise((resolve) => {
-  if (!net) { resolve(null); return; }
-  const s = net.connect(spec.netPort, '127.0.0.1');
-  let buf = ''; let done = false;
-  const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
+  if (!spec.line) { resolve(null); return; }
+  const id = ++asks;
   // A slow answer is not a failed one: the parent's own deadline bounds the run.
   // A lazily loaded chunk may be hundreds of kilobytes over a fresh TLS handshake: give the line the settle budget,
   // not four seconds, or a chunk the page needs reads as a failed load.
-  s.setTimeout(Math.max(10000, Number(spec.settleMs) || 0));
-  s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
-  s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
-  s.on('timeout', () => finish(null));
-  s.on('error', () => finish(null));
+  const timer = setTimeout(() => finish(null), Math.max(10000, Number(spec.settleMs) || 0));
+  const finish = (v) => { if (waiting.delete(id)) { clearTimeout(timer); resolve(v); } };
+  waiting.set(id, finish);
+  try { process.stdout.write(JSON.stringify(Object.assign({ ask: id }, r)) + '\n'); } catch (e) { finish(null); }
 });
 // A response a page's streaming reader can read: the body as a ReadableStream of one chunk, as a fetch's response is.
 // A server-sent-events call (`FlightListSearchSSE`) reads `response.body.getReader()`; without a body the page stops at
@@ -378,7 +463,7 @@ class UbWorker {
     const ctx = Object.create(null);
     Object.assign(ctx, {
       self: null, console: g.console, setTimeout, clearTimeout, setInterval: g.setInterval, clearInterval,
-      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, crypto: g.crypto,
+      queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, crypto: g.crypto,
       performance: g.performance, navigator: g.navigator, location: g.location, fetch: doFetch,
       XMLHttpRequest: g.XMLHttpRequest, WebAssembly, OffscreenCanvas: g.OffscreenCanvas, Intl,
       postMessage: (m) => this._toMain(m), onmessage: null,
@@ -469,7 +554,7 @@ const doFetch = async (input, init) => {
   try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
   const said = answered(abs);
   if (said) return responseOf({ status: said.status, body: said.body, headers: [['content-type', said.mime || 'application/json']] });
-  if (net) {
+  if (spec.line) {
     // A call in flight is a page still working: the answer stays open until the node has answered it.
     if (settleTimer) clearTimeout(settleTimer);
     const r = await bridge({ method: text(i.method || 'GET').toUpperCase(), url: abs, headers: headersOf(i.headers), body: i.body == null ? null : text(i.body) });
@@ -658,16 +743,16 @@ let g = {
     const say = (tag) => (m) => { try { if (process.env.UNBROWSE_SIGN_DEBUG) process.stderr.write('[page ' + tag + '] ' + String(m) + '\n'); } catch (e) {} };
     return { log: noop, info: noop, debug: noop, warn: say('warn'), error: say('error') };
   })(),
-  require, Buffer,
   setTimeout: (f, ms) => setTimeout(f, Math.min(Number(ms) || 0, spec.settleMs)), clearTimeout, setInterval: () => 0, clearInterval: noop, queueMicrotask,
-  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, Buffer, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
+  URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa, process: { env: {}, nextTick: (f) => setTimeout(f, 0) },
   // The platform a bundle may reach for: a wasm module it compiles, an offscreen canvas it draws. Both are the real
   // runtime's (the engine's), not a stub: a producer that lives in wasm runs.
   WebAssembly,
   OffscreenCanvas: function (w, h) { const c = canvasEl(); if (w) c.width = w; if (h) c.height = h; return c; },
-  // The browser's WebCrypto, plus the runtime's hashes: a program written for the standalone sandbox may call
-  // createHash/createHmac, and the page's own code never does. The capability is the runtime's, not a site's.
-  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle, createHash: require('crypto').createHash, createHmac: require('crypto').createHmac },
+  // The browser's WebCrypto. The runtime's hashes (createHash/createHmac) and its Buffer, which a program written for
+  // the standalone sandbox may call and the page's own code never does, join it once the context is made, as that
+  // context's own (`installShims`).
+  crypto: { getRandomValues: (a) => require('crypto').webcrypto.getRandomValues(a), randomUUID: () => require('crypto').randomUUID(), subtle: require('crypto').webcrypto.subtle },
   performance: { now: () => Date.now(), timeOrigin: Date.now() },
   location: loc(spec.pageUrl), document: { title: '', referrer: '', readyState: 'loading', location: loc(spec.pageUrl), dispatchEvent: (e) => { const l = listeners[e && e.type]; if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} } return true; }, createElement: create, createTextNode: (t) => ({ nodeType: 3, textContent: text(t) }), createDocumentFragment: () => el(), head: q('head') || el(), body: q('body') || el(), documentElement: q('html') || el(), addEventListener: (t, f) => { (listeners[t] || (listeners[t] = [])).push(f); }, removeEventListener: noop, querySelector: q, querySelectorAll: qa,       getElementById: (id) => { const e = q('#' + id); if (lookups.length < 24) lookups.push([String(id), !!e, e ? String(e.textContent || '').length : -1]); return e; }, getElementsByTagName: (t) => qa(t), getElementsByName: (n) => qa('[name="' + n + '"]'), scripts: tags.filter((t) => t.tag === 'script').map(elementOf), cookie: spec.cookies || '', writes: [],
     // The implementation a page's code asks the document for (`new DOMImplementation().createHTMLDocument`): a
@@ -782,7 +867,7 @@ if (HD) {
     for (const k of ['IntersectionObserver', 'ResizeObserver', 'MutationObserver', 'PerformanceObserver']) {
       if (g[k]) { try { w[k] = g[k]; } catch (e) {} }
     }
-    w.crypto = g.crypto; w.Buffer = g.Buffer; w.console = g.console;
+    w.crypto = g.crypto; w.console = g.console;
     // happy-dom is the DOM here, never a second loader. Its own script loader starts a fetch for every script the
     // page's code inserts and fires `error` on it, which a webpack chunk reads as a failed load before this harness's
     // own load can land ("Loading chunk failed"). So a script the page's code creates is a harness node: the page sets
@@ -1119,6 +1204,7 @@ const bootOrder = () => {
   return list;
 };
 vm.createContext(g);
+try { const own = installShims(g); g.Buffer = own.Buffer; g.crypto.createHash = own.crypto.createHash; g.crypto.createHmac = own.crypto.createHmac; } catch (e) { errors += 1; if (errs.length < 8) errs.push('shims: ' + String((e && e.message) || e)); }
 // What a page's script asks of a prototype it cannot see the property on: `Object.getOwnPropertyDescriptor(Proto, 'x')`
 // answering undefined. A DOM library may hold the accessor one prototype up (happy-dom keeps `currentScript` on
 // `Document.prototype` while the document's own prototype is `HTMLDocument.prototype`), and a vendor that wraps a
@@ -1335,9 +1421,143 @@ pub(crate) fn runtime() -> Option<String> {
     })
 }
 
-/// Whether this machine can run a bundle at all.
+/// Whether this machine can run a bundle at all: it has a runtime, and one that can be held (`contained`).
 pub fn available() -> bool {
-    runtime().is_some()
+    runtime().is_some_and(|r| permits(&r).is_some())
+}
+
+/// The flags every sandbox child is started with, the trial of a runtime (`permits`) and the run itself
+/// (`contained`) alike, so the one can never be held to less than the other: Node's permission model (no filesystem,
+/// child process, worker, network, inspector, WASI or native code but what a flag grants, and none is granted but a
+/// folder to read), and no `node:sqlite`, which that model does not cover: it opens and makes database files anywhere.
+/// The bank's two scripts carry the same (`the_bank_tries_a_runtime_as_the_sandbox_does`).
+const HELD: [&str; 2] = ["--permission", "--no-experimental-sqlite"];
+
+/// What a runtime started with `HELD` is tried at, by itself: it exits 0 when it has the permission model, may start
+/// no child process, has no SQLite of its own, and is refused a connection. Port 9 answers no one: a runtime that is
+/// denied the network says so before it gets that far. One line, the same in the bank's two scripts.
+const TRIED: &str = r#"if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}"#;
+
+/// The program a runtime's name stands for now: where it really is, how big it is and when it was last changed. A
+/// bare name is looked for on the path, as the system would.
+fn program_of(runtime: &str) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+    let named = std::path::Path::new(runtime);
+    let found = if named.components().count() > 1 {
+        named.to_path_buf()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| [dir.join(runtime), dir.join(format!("{runtime}.exe"))]).find(|p| p.is_file())?
+    };
+    let real = found.canonicalize().ok()?;
+    let meta = std::fs::metadata(&real).ok()?;
+    Some((real, meta.len(), meta.modified().ok()))
+}
+
+/// The program to run for a runtime that can be held, or None: it has Node's permission model (`--permission`: no
+/// filesystem, child process or worker but what a flag grants), under it the network is closed too, and it starts
+/// without its own SQLite (`HELD`, `TRIED`). Node 25 and later; 22.13 to 24 have the model and leave the network
+/// open, and what a script that got out can reach there is every service on this machine. Asked of the runtime
+/// itself by trying it, whatever it is called: which release denies what is its business, Node goes by other names
+/// (`nodejs`), and a runtime that takes a flag and doesn't enforce it is not one that has it. Asked once for each
+/// program a name leads to (`program_of`): a name re-pointed at another release is asked again, and the program that
+/// was tried is the one that is run.
+fn permits(runtime: &str) -> Option<std::path::PathBuf> {
+    type Program = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static ASKED: std::sync::Mutex<Vec<(Program, bool)>> = std::sync::Mutex::new(Vec::new());
+    let program = program_of(runtime)?;
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let known = match asked.iter().find(|(p, _)| *p == program) {
+        Some((_, known)) => *known,
+        None => {
+            let known = bare(&program.0).args(HELD).args(["-e", TRIED]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+            if !known {
+                eprintln!("   [sign] {} can't be denied child processes, the network and its own SQLite (Node 25 and later can): nothing could hold a script that left its context, so no page's code is run in it", program.0.display());
+            }
+            asked.push((program.clone(), known));
+            known
+        }
+    };
+    known.then_some(program.0)
+}
+
+/// The runtime with none of the node's environment (its keys and tokens, the owner's home, the runtime's own options):
+/// only where programs are found, and what the harness itself reads.
+fn bare(runtime: &std::path::Path) -> Command {
+    let mut cmd = Command::new(runtime);
+    cmd.env_clear();
+    for kept in ["PATH", "SystemRoot", "UNBROWSE_DOM_MODULE", "UNBROWSE_SIGN_DEBUG"] {
+        if let Some(v) = std::env::var_os(kept) {
+            cmd.env(kept, v);
+        }
+    }
+    cmd
+}
+
+/// A sandbox child's command: the runtime, started with nothing of the node's (`bare`), able to read `reads` and
+/// nothing else, to write nothing, to start no process or worker, and to open no socket: a page's line to the node is
+/// the child's own stdout and stdin (`serve`). None for a runtime that can't be denied these (`permits`): nothing is
+/// run in it, and the caller falls back as it does with no runtime at all. Neither the context a script runs in nor
+/// these flags is an isolate, by the runtime's own account of both: they are what stands behind a script that got
+/// out, and why the node runs no site's page on its own (`door_pass_enabled`).
+pub(crate) fn contained(runtime: &str, reads: &[std::path::PathBuf]) -> Option<Command> {
+    let mut cmd = bare(&permits(runtime)?);
+    cmd.args(HELD);
+    for dir in reads {
+        cmd.arg(format!("--allow-fs-read={}", dir.display()));
+    }
+    Some(cmd)
+}
+
+/// What a child that loads the DOM module at `dom` must be able to read: the `node_modules` it sits in, where its own
+/// dependencies are (or the module alone, when it sits in none), by the path given and by the one it resolves to.
+fn dom_reads(dom: &str) -> Vec<std::path::PathBuf> {
+    let given = std::path::PathBuf::from(dom);
+    let mut reads: Vec<std::path::PathBuf> = Vec::new();
+    for at in [given.canonicalize().ok(), Some(given)].into_iter().flatten() {
+        let root = at.parent().filter(|p| p.file_name().is_some_and(|n| n == "node_modules")).map(|p| p.to_path_buf()).unwrap_or(at);
+        if !reads.contains(&root) {
+            reads.push(root);
+        }
+    }
+    reads
+}
+
+/// A name nobody can guess: 128 bits of the system's randomness.
+pub(crate) fn random_name() -> std::io::Result<String> {
+    let mut raw = [0u8; 16];
+    getrandom::fill(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// A folder for one run's files, which hold the session's cookies and what the page asks the node for: the owner's
+/// alone (0700), under a name nobody can guess, so no one else on the machine can read it or be there first. By the
+/// path the system resolves it to, which is how the runtime's permission flags name a folder.
+pub(crate) fn scratch_dir(kind: &str) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("unbrowse-{kind}-{}", random_name()?));
+    unbrowse_files::private::dir_at(&dir)?;
+    // Windows resolves to a `\\?\` path, which its runtimes don't all take as a script's; its temporary folder is no link.
+    if cfg!(windows) { Ok(dir) } else { dir.canonicalize() }
+}
+
+/// Whether a door's own page may be run by the node on its own: a site's code, run on this machine with nobody
+/// asking. Off unless the owner turns it on (`UNBROWSE_DOOR_PASS=1`), until that code runs in an isolate: what it runs
+/// in today is a `vm` context under the runtime's permission flags (`contained`), and neither is one.
+pub(crate) fn door_pass_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DOOR_PASS_IN_TEST.with(|t| t.get()) {
+        return on;
+    }
+    door_pass_on(std::env::var("UNBROWSE_DOOR_PASS").ok().as_deref())
+}
+
+/// The setting's rule: on at `1`, off at anything else and when unset.
+pub(crate) fn door_pass_on(flag: Option<&str>) -> bool {
+    flag.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own answer to `door_pass_enabled`, so none has to change the process's environment under another.
+    pub(crate) static DOOR_PASS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs a generated program in the page-shaped runtime: the same harness the page's own scripts run in (document,
@@ -1400,18 +1620,6 @@ const ctx = spec.ctx || {};
 // canvas and storage it read in the page, so its arithmetic is the page's. No site is named here; the walk is.
 const F = spec.fingerprint || {};
 const storage = spec.storage || {};
-const crypto = require('crypto');
-const safeCrypto = { createHash: crypto.createHash, createHmac: crypto.createHmac };
-// The primitives a page's own module calls (`n.md5(x)`, `base64(x)`): a program can name them directly, with no
-// bundler and no module graph. They are the runtime's, not a site's.
-const md5 = (v) => crypto.createHash('md5').update(String(v)).digest('hex');
-const sha1 = (v) => crypto.createHash('sha1').update(String(v)).digest('hex');
-const sha256 = (v) => crypto.createHash('sha256').update(String(v)).digest('hex');
-const sha512 = (v) => crypto.createHash('sha512').update(String(v)).digest('hex');
-const hmacSha256 = (k, v) => crypto.createHmac('sha256', String(k)).update(String(v)).digest('hex');
-const base64 = (v) => Buffer.from(String(v), 'utf8').toString('base64');
-const base64url = (v) => Buffer.from(String(v), 'utf8').toString('base64url');
-const hex = (v) => Buffer.from(String(v), 'utf8').toString('hex');
 const quiet = () => {};
 // Every read the program makes of the world outside its own arithmetic goes through here: the clock, randomness,
 // the page's cookies and storage, the browser it runs in, the document. What it read is said back with its answer,
@@ -1439,14 +1647,7 @@ const storeOf = (seed, kind) => ({ getItem: (k) => { read(kind + ' ' + String(k)
 const out = { ok: false, value: null, error: '', reads, unanswered };
 let g = {
   ctx,
-  crypto: safeCrypto,
-  require: (name) => {
-    if (name === 'crypto') return safeCrypto;
-    if (name === 'buffer') return { Buffer };
-    throw new Error('the program may not require ' + name);
-  },
-  Buffer, TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
-  md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex,
+  TextEncoder, TextDecoder, atob, btoa, URL, URLSearchParams,
   console: { log: quiet, warn: quiet, error: quiet, info: quiet, debug: quiet },
   module: { exports: {} },
   exports: {},
@@ -1497,6 +1698,9 @@ g.navigator = new Proxy(g.navigator, { get(target, key) { if (typeof key === 'st
 g.window = g;
 try {
   vm.createContext(g);
+  // The program's Buffer, crypto, require and named hashes (`md5(text)` and the rest, which a page's own module calls
+  // and a program can name directly): its own context's (`installShims`), never the runtime's objects.
+  Object.assign(g, installShims(g));
   vm.runInContext(program, g, { filename: 'program.js', timeout: 2000 });
   const expr = "(typeof sign === 'function') ? sign(ctx) : (module.exports && typeof module.exports === 'function' ? module.exports(ctx) : undefined)";
   const v = vm.runInContext(expr, g, { timeout: 2000 });
@@ -1545,18 +1749,16 @@ pub fn run_program_read(program: &str, ctx: &serde_json::Value, fingerprint: &se
 
 fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_json::Value, storage: &Storage, read: &mut Reads) -> Result<String, String> {
     let runtime = runtime().ok_or_else(|| "no signing runtime on this machine".to_string())?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-program-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = scratch_dir("program").map_err(|e| e.to_string())?;
     let answer = (|| -> Result<String, String> {
         std::fs::write(dir.join("program.js"), program).map_err(|e| e.to_string())?;
         let spec = serde_json::json!({ "ctx": ctx, "fingerprint": fingerprint, "storage": storage });
         std::fs::write(dir.join("spec.json"), spec.to_string()).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("harness.js"), PROGRAM_HARNESS).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("harness.js"), [SHIMS, PROGRAM_HARNESS].concat()).map_err(|e| e.to_string())?;
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&runtime);
+        // No page and no line to the node: the program's child reads its own folder and nothing else.
+        let mut cmd = contained(&runtime, std::slice::from_ref(&dir)).ok_or_else(|| "the signing runtime on this machine has no permission model to hold a program in".to_string())?;
         if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
@@ -1675,13 +1877,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
     let program = program?;
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-sign-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = scratch_dir("sign").ok()?;
     let written = (|| -> Option<Run> {
-        // The line the page's own fetches come back through: loopback only, one run, one token.
-        let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
-        let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let token = port.map(|_| format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         let spec = serde_json::json!({
             "pageUrl": page_url,
             "cookies": cookies,
@@ -1689,8 +1886,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             "sessionStorage": storage.session,
             "html": html,
             "fingerprint": fingerprint,
-            "netPort": port,
-            "netToken": token,
+            "line": net.is_some(),
             "answers": answers,
             "bootAll": boot_all,
             "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
@@ -1699,24 +1895,28 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             "scriptMs": script_ms().min(settle_ms),
         });
         let scripts: Vec<serde_json::Value> = bundle.iter().map(|(url, body)| serde_json::json!({ "url": url, "body": body })).collect();
-        std::fs::write(dir.join("harness.js"), HARNESS).ok()?;
+        std::fs::write(dir.join("harness.js"), [SHIMS, HARNESS].concat()).ok()?;
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
         std::fs::write(dir.join("scripts.json"), serde_json::Value::Array(scripts).to_string()).ok()?;
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).ok()?;
-        let mut cmd = Command::new(program);
-        // Node evaluates an ES module chunk only with the flag; other runtimes don't need it and would read it as a file.
-        if program.rsplit(['/', '\\']).next().is_some_and(|p| p.eq_ignore_ascii_case("node") || p.eq_ignore_ascii_case("node.exe")) {
-            cmd.arg("--experimental-vm-modules");
-        }
-        if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
+        // The DOM module the child loads, if any: the one resolved here, else the one the environment names.
+        let dom = dom_module().or_else(|| std::env::var("UNBROWSE_DOM_MODULE").ok()).filter(|d| d != "shim");
+        let mut reads = vec![dir.clone()];
+        reads.extend(dom.as_deref().map(dom_reads).unwrap_or_default());
+        let mut cmd = contained(program, &reads)?;
+        // Node evaluates an ES module chunk only with the flag, and a runtime that got here takes Node's flags
+        // (`permits`), whatever it is called.
+        cmd.arg("--experimental-vm-modules");
+        if let Some(dom) = &dom { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("spec.json"))
             .arg(dir.join("scripts.json"))
             .current_dir(&dir)
             .stdout(std::process::Stdio::from(stdout))
             .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
-            .stdin(std::process::Stdio::null());
+            // The node's answers to what the page asks of it; a page with no line to the node is told nothing.
+            .stdin(if net.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
         // The unit tests exercise the hand-built shim: a DOM module in the environment (the bank's, a developer's)
         // would change the page they were written against. The child never sees it; the bank's node is its own process.
         #[cfg(test)]
@@ -1725,16 +1925,16 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         let boot_started = std::time::Instant::now();
         // The clock starts when the harness says it is running: a cold or loaded runtime is not the page's silence.
         let spawned = std::time::Instant::now();
-        while !dir.join("ready").exists() && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
+        while std::fs::metadata(&out_path).map_or(true, |m| m.len() == 0) && spawned.elapsed() < std::time::Duration::from_secs(20) && child.try_wait().ok().flatten().is_none() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let ready_ms = spawned.elapsed().as_millis();
         // The page's boot is part of the answer's budget: a page with a hundred chunks takes longer to boot than it
         // takes to settle, and the runtime's own deadline must cover both, or the child is killed mid-boot.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 70_000);
-        let said_out = match (listener, net, token.as_deref()) {
-            (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
-            _ => wait_out(&mut child, &out_path, deadline),
+        let said_out = match net {
+            Some(fetch) => serve(&mut child, &out_path, fetch, page_url, deadline),
+            None => wait_out(&mut child, &out_path, deadline),
         };
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [sign] boot #{} {} ms (ready {} ms, settle {} ms)", n, boot_started.elapsed().as_millis(), ready_ms, settle_ms);
@@ -1745,7 +1945,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             let head: String = said.chars().take(240).collect();
             eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
         }
-        let said: serde_json::Value = serde_json::from_str(&said).ok()?;
+        // The answer is the last line: the ones before it are the ready mark and what the page asked of the node.
+        let said: serde_json::Value = serde_json::from_str(said.rsplit('\n').next().unwrap_or_default()).ok()?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             let all: Vec<String> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().map(|r| format!("{} {}", r.get("method").and_then(|m| m.as_str()).unwrap_or("?"), r.get("url").and_then(|u| u.as_str()).unwrap_or("?"))).collect();
             let n_all = all.len();
@@ -1842,69 +2043,133 @@ pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage:
     run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets, None).map(|r| r.calls)
 }
 
-/// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
-fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: &std::path::Path, net: &mut Net<'_>, token: &str, deadline: std::time::Instant) -> Option<String> {
-    listener.set_nonblocking(true).ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {}
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                // The listener polls; the connection it hands over must wait for its line. Where an accepted socket
-                // inherits the listener's mode (macOS, the BSDs), a read before the line arrives fails at once and
-                // the page's fetch is dropped unanswered, and an answer bigger than the line's buffer is cut where
-                // the buffer ends.
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                let mut line = String::new();
-                let cloned = s.try_clone().ok();
-                let read = cloned.map(|c| std::io::BufReader::new(c).read_line(&mut line));
-                if read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|n| *n > 0)) {
-                    let reply = answer(&line, token, net);
-                    let _ = std::io::Write::write_all(&mut s, reply.as_bytes());
-                    let _ = std::io::Write::write_all(&mut s, b"\n");
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => break,
-        }
+/// The most a page may ask the node for in one run: each ask is a request made with the owner's session, and a page
+/// that boots asks for a few dozen things. The asks past this are refused, not sent.
+const MOST_ASKS: usize = 256;
+
+/// The most a child's answer may come to, asks and all: far past any page's calls, and short of a file that fills the
+/// disk or the node's memory. A child that writes more is stopped and nothing of its answer is read.
+const MOST_SAID: u64 = 64 * 1024 * 1024;
+
+/// Stops a child and takes it in.
+fn stop(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A child's whole answer, unless it came to more than one may (`MOST_SAID`).
+fn said(out: &std::path::Path) -> Option<String> {
+    if std::fs::metadata(out).ok()?.len() > MOST_SAID {
+        return None;
     }
     std::fs::read_to_string(out).ok()
 }
 
-/// Runs the child to its end, or kills it at `deadline`.
+/// Runs the child, answering what the page asks of the node, until it exits or `deadline` passes. An ask is a line
+/// the child writes to its answer (`out`, read here as it grows) and the reply a line on its stdin: the line is the
+/// child's own two ends, which nothing else on the machine can write to or read, so it carries no token and the child
+/// needs no network for it. The deadline, the child's end and the run's share of asks (`MOST_ASKS`) hold between one
+/// ask and the next, not only between one look at the answer and the next.
+fn serve(child: &mut std::process::Child, out: &std::path::Path, net: &mut Net<'_>, page: &str, deadline: std::time::Instant) -> Option<String> {
+    use std::io::{Read, Write};
+    // Replies are written on a thread of their own: a child that isn't reading (a script in a long loop, a reply
+    // bigger than the pipe holds) must not keep the node past the deadline. It ends when the child's stdin does.
+    let (replies, to_child) = std::sync::mpsc::channel::<String>();
+    let mut stdin = child.stdin.take()?;
+    std::thread::spawn(move || {
+        for reply in to_child {
+            if stdin.write_all(reply.as_bytes()).and_then(|_| stdin.write_all(b"\n")).is_err() {
+                break;
+            }
+        }
+    });
+    let mut written = std::fs::File::open(out).ok()?;
+    let mut unread: Vec<u8> = Vec::new();
+    let (mut read, mut asks) = (0u64, 0usize);
+    loop {
+        // What the child wrote since the last look, and never more than an answer may still come to.
+        read += (&mut written).take((MOST_SAID + 1).saturating_sub(read)).read_to_end(&mut unread).unwrap_or(0) as u64;
+        if read > MOST_SAID {
+            stop(child);
+            return None;
+        }
+        // Each whole line that is an ask is answered, while the run still has time and the child is still there.
+        while let Some(end) = unread.iter().position(|b| *b == b'\n') {
+            if std::time::Instant::now() >= deadline || !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
+            let line: Vec<u8> = unread.drain(..=end).collect();
+            if let Some(reply) = answer(&String::from_utf8_lossy(&line), page, &mut asks, net) {
+                let _ = replies.send(reply);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            _ => {
+                stop(child);
+                break;
+            }
+        }
+    }
+    said(out)
+}
+
+/// Runs the child to its end, or kills it at `deadline`, or when its answer comes to more than one may.
 fn wait_out(child: &mut std::process::Child, out: &std::path::Path, deadline: std::time::Instant) -> Option<String> {
     loop {
+        if std::fs::metadata(out).is_ok_and(|m| m.len() > MOST_SAID) {
+            stop(child);
+            return None;
+        }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(child);
                 break;
             }
         }
     }
-    std::fs::read_to_string(out).ok()
+    said(out)
 }
 
-/// One fetch from the page: the caller makes it, and this answers the sandbox with what came back. A line without the
-/// run's token, or one that doesn't parse, is answered empty: the script gets nothing rather than someone else's call.
-fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
-    let empty = || "{\"status\":0,\"headers\":[],\"body\":\"\"}".to_string();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return empty() };
-    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
-        return empty();
+/// Whether `to` is on the page's own site: the only place a page's line to the node reaches. A page with a public
+/// name has its registrable domain. A page with none (this machine, an address, a name on the owner's network) has
+/// its own origin and nothing else: another port there is another service, and none of the page's.
+fn on_the_pages_site(to: &url::Url, page: &url::Url) -> bool {
+    match page.host_str() {
+        Some(host) if crate::identity::is_public_name(host) => to.host_str().is_some_and(|h| crate::identity::same_site(h, host)),
+        Some(_) => to.origin() == page.origin(),
+        None => false,
     }
-    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return empty() };
+}
+
+/// One fetch from the page: the caller makes it, and this is the reply for the sandbox, with the ask's number. None
+/// for a line that is no ask (the ready mark, the answer itself). An ask that names no address gets nothing, and so
+/// does one past the run's share (`asks`, `MOST_ASKS`) and one for anywhere but the page's own site
+/// (`on_the_pages_site`), whoever's route it is: the line carries the node's session and its place on the network,
+/// and a page's code is not given those for anywhere else. Refused here, before the caller's transport hears of it.
+/// A redirect is not followed, wherever it leads: the caller asks its transport for the one address
+/// (`Fetch::fetch_unredirected`), and an answer that is a redirect, or that a transport brought back from another
+/// site all the same, is not the page's to read.
+fn answer(line: &str, page: &str, asks: &mut usize, net: &mut Net<'_>) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    let id = v.get("ask")?.as_u64()?;
+    let refused = |why: &str| Some(serde_json::json!({ "id": id, "status": 0, "headers": [], "body": "", "error": why }).to_string());
+    *asks += 1;
+    if *asks > MOST_ASKS {
+        return refused("the page has asked the node for all it may in one run");
+    }
+    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("the page asked for no address") };
+    let page = url::Url::parse(page).ok();
+    let own = |to: &url::Url| page.as_ref().is_some_and(|page| on_the_pages_site(to, page));
+    if !own(&url) {
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [sign] the page asked {url}, which is not on its own site: refused");
+        }
+        return refused("the page asked for somewhere outside its own site");
+    }
     let req = Request {
         method: v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_string(),
         url,
@@ -1922,18 +2187,25 @@ fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
             }
-            serde_json::json!({
-                "status": ex.status,
-                "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
-                "body": ex.response_body.unwrap_or_default(),
-            })
-            .to_string()
+            let moved = (300..400).contains(&ex.status) && ex.status != 304 && ex.response_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"));
+            if moved || !own(&ex.url) {
+                return refused("the site redirected the page's ask, and its line to the node follows no redirect");
+            }
+            Some(
+                serde_json::json!({
+                    "id": id,
+                    "status": ex.status,
+                    "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
+                    "body": ex.response_body.unwrap_or_default(),
+                })
+                .to_string(),
+            )
         }
         Err(why) => {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] the page asked {}: {why}", req.url);
             }
-            serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string()
+            refused(&why)
         }
     }
 }
@@ -2706,6 +2978,495 @@ mod tests {
         assert!(sign_with(Some("node"), 200, &bundle, "https://shop.example/search?q=kettle", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
     }
 
+    /// What is on a page's global: no `require`, a `process` that is the stub a bundle's feature test reads and nothing
+    /// more, and a `Buffer` and hashes that are its own context's. Not that the page is held in its context: the
+    /// functions the harness hands it are still the runtime's (`a_page_that_gets_out_of_its_context_...`).
+    #[test]
+    fn a_pages_global_has_no_require_and_its_buffer_and_hashes_are_its_contexts_own() {
+        if !held() {
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var tried = function (f) { try { return String(f()); } catch (e) { return 'threw'; } };
+                var found = {
+                    require: typeof require,
+                    process: Object.keys(process).sort().join(','),
+                    env: Object.keys(process.env).length,
+                    pid: typeof process.pid,
+                    binding: typeof process.binding,
+                    mainModule: typeof process.mainModule,
+                    child_process: tried(function () { return typeof require('child_process').execSync; }),
+                    fs: tried(function () { return typeof require('fs').readFileSync; }),
+                    buffer: tried(function () { return Buffer.constructor('return typeof process.pid')(); }),
+                    hash: tried(function () { return crypto.createHash.constructor('return typeof process.pid')(); }),
+                    base64: tried(function () { return Buffer.from('hi').toString('base64'); }),
+                    md5: tried(function () { return crypto.createHash('md5').update('abc').digest('hex'); }),
+                };
+                fetch('/api/search', { method: 'POST', headers: { 'x-found': JSON.stringify(found) }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's call");
+        let found: serde_json::Value = serde_json::from_str(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-found")).map(|(_, v)| v.as_str()).unwrap_or_default()).expect("what the page found");
+        assert_eq!(
+            found,
+            serde_json::json!({
+                "require": "undefined", "process": "env,nextTick", "env": 0, "pid": "undefined", "binding": "undefined", "mainModule": "undefined",
+                "child_process": "threw", "fs": "threw", "buffer": "undefined", "hash": "undefined",
+                "base64": "aGk=", "md5": "900150983cd24fb0d6963f7d28e17f72",
+            })
+        );
+    }
+
+    /// A script that leaves its context by `via`, a function the harness put on its global (whose constructor is the
+    /// runtime's own `Function`), and says in `found` what the runtime's `process` then let it do.
+    fn breaks_out(via: &str, outside: &std::path::Path) -> String {
+        let outside = serde_json::Value::String(outside.to_string_lossy().into_owned());
+        format!(
+            r#"
+            var found = {{ out: false }};
+            try {{
+                var host = {via}.constructor('return process')();
+                var need = function (name) {{ return host.getBuiltinModule ? host.getBuiltinModule(name) : host.mainModule.require(name); }};
+                var tried = function (f) {{ try {{ f(); return 'done'; }} catch (e) {{ return String((e && e.code) || e); }} }};
+                found = {{
+                    out: typeof host.pid === 'number',
+                    env: Object.keys(host.env).sort(),
+                    spawn: tried(function () {{ need('child_process').execSync('echo out'); }}),
+                    write: tried(function () {{ need('fs').writeFileSync('written.txt', 'x'); }}),
+                    read: tried(function () {{ need('fs').readFileSync({outside}, 'utf8'); }}),
+                    signals: [typeof host.kill, typeof host._kill, typeof host._debugProcess, typeof need('os').setPriority].join(' '),
+                    sqlite: need('node:sqlite') ? tried(function () {{ var db = new (need('node:sqlite').DatabaseSync)({outside} + '.db'); db.exec('create table t(x)'); db.close(); }}) : 'gone',
+                }};
+            }} catch (e) {{ found.why = String(e); }}
+            "#
+        )
+    }
+
+    /// What a script that got out (`breaks_out`) must have found: a runtime started with none of the node's
+    /// environment, with no child process, no file to write, no file to read but the run's own, and no way to signal
+    /// another process. The script must have got out: one that didn't has shown nothing about what holds it.
+    fn assert_contained(found: &serde_json::Value) {
+        assert_eq!(found["out"], true, "the script did not reach the runtime's process, so nothing was tried: {found}");
+        let kept = ["PATH", "SystemRoot", "UNBROWSE_DOM_MODULE", "UNBROWSE_SIGN_DEBUG", "__CF_USER_TEXT_ENCODING"];
+        let env: Vec<&str> = found["env"].as_array().map(|a| a.iter().filter_map(|k| k.as_str()).collect()).unwrap_or_default();
+        assert!(env.iter().all(|k| kept.contains(k)), "the child was started with the node's environment: {env:?}");
+        for what in ["spawn", "write", "read"] {
+            assert_eq!(found[what], "ERR_ACCESS_DENIED", "{what}: {found}");
+        }
+        // What the permission flags don't cover: a signal to another process (kill, the debugger's), its priority, and
+        // the runtime's own SQLite, which opens and makes files with no leave from the model.
+        assert_eq!(found["signals"], "undefined undefined undefined undefined", "{found}");
+        assert_eq!(found["sqlite"], "gone", "{found}");
+    }
+
+    /// Clears a test's file outside the run's folder, and the database a script that got out may have made beside it.
+    fn forget(file: &std::path::Path) {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(format!("{}.db", file.display()));
+    }
+
+    /// A runtime that refuses the permission flags, as a release before them does, under a name that isn't Node's.
+    #[cfg(unix)]
+    fn old_runtime(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let old = dir.join("old-runtime");
+        std::fs::write(&old, "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --permission*|--allow-*) echo \"bad option: $a\" >&2; exit 9;; esac; done\nexec node \"$@\"\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        old
+    }
+
+    /// Whether the tests of what holds a script can run here. A machine whose runtime can be denied nothing skips
+    /// them, except where they are required (`UNBROWSE_REQUIRE_PERMISSION_TESTS=1`): there it fails them, so a run
+    /// that proved nothing is never read as one that passed.
+    fn held() -> bool {
+        let can = runtime().is_some_and(|r| permits(&r).is_some());
+        if !can {
+            assert!(std::env::var("UNBROWSE_REQUIRE_PERMISSION_TESTS").map_or(true, |v| v.trim() != "1"), "no runtime with a permission model on this machine, and these tests are required");
+            eprintln!("no runtime with a permission model on this machine: what holds a script is not tested");
+        }
+        can
+    }
+
+    /// A file of the owner's, outside any run's folder.
+    fn outside(name: &str) -> std::path::PathBuf {
+        let file = std::env::temp_dir().join(format!("unbrowse-outside-{name}-{}.txt", std::process::id()));
+        std::fs::write(&file, "the owner's").unwrap();
+        file
+    }
+
+    /// A `vm` context is not a wall: a page that reaches the runtime's `process` through a function it was handed is
+    /// out of it. The runtime it finds was started with nothing to give: see `assert_contained`.
+    #[test]
+    fn a_page_that_gets_out_of_its_context_cannot_touch_the_machine() {
+        if !held() {
+            return;
+        }
+        let file = outside("page");
+        let script = format!("{}\nfetch('/api/search', {{ method: 'POST', headers: {{ 'x-found': JSON.stringify(found) }}, body: '{{}}' }});", breaks_out("setTimeout", &file));
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), script)];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let signed = sign_with(Some("node"), 200, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+        forget(&file);
+        let signed = signed.expect("the page's call");
+        let found: serde_json::Value = serde_json::from_str(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-found")).map(|(_, v)| v.as_str()).unwrap_or_default()).expect("what the page found");
+        assert_contained(&found);
+    }
+
+    /// The same for a page with a line to the node, whose child is the one that may open the network: the line works,
+    /// and the rest is still denied.
+    #[test]
+    fn a_page_with_a_line_to_the_node_that_gets_out_still_cannot_touch_the_machine() {
+        if !held() {
+            return;
+        }
+        let file = outside("line");
+        let script = format!(
+            "{}\nfetch('/api/config').then(function (r) {{ return r.json(); }}).then(function (c) {{ fetch('/api/search', {{ method: 'POST', headers: {{ 'x-key': c.key, 'x-found': JSON.stringify(found) }}, body: '{{}}' }}); }});",
+            breaks_out("setTimeout", &file)
+        );
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), script)];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            if r.url.path() != "/api/config" {
+                return Err("not asked".into());
+            }
+            Ok(crate::trace::Exchange {
+                method: "GET".into(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![("content-type".into(), "application/json".into())],
+                response_body: Some(r#"{"key":"K7"}"#.into()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
+            })
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net));
+        forget(&file);
+        let signed = signed.expect("the page's call");
+        let header = |name: &str| signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).unwrap_or_default();
+        assert_eq!(header("x-key"), "K7", "the page's line to the node answered");
+        assert_contained(&serde_json::from_str(header("x-found")).expect("what the page found"));
+    }
+
+    /// The exchange a test's own site answers a page's ask with: where it was asked, and a body that says so.
+    fn answered(r: &Request, status: u16, headers: Vec<(String, String)>) -> crate::trace::Exchange {
+        crate::trace::Exchange {
+            method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status,
+            response_headers: headers, response_body: Some(serde_json::json!({ "from": r.url.host_str() }).to_string()),
+            response_mime: "application/json".into(), resource_type: None, main_frame: None,
+        }
+    }
+
+    /// A page's script that asks for each of `asks` in turn and then makes its call, saying in `x-got` who answered
+    /// each (`from` in the answer's body), or `nothing` where the node gave it no answer of the site's.
+    fn asks_then_calls(asks: &[&str]) -> Bundle {
+        let script = format!(
+            r#"(async function () {{
+                var got = [];
+                for (var u of {}) {{
+                    try {{ var r = await fetch(u); got.push(String((await r.json()).from || 'nothing')); }} catch (e) {{ got.push('failed'); }}
+                }}
+                fetch('/api/search', {{ method: 'POST', headers: {{ 'x-got': got.join(' ') }}, body: '{{}}' }});
+            }})();"#,
+            serde_json::json!(asks)
+        );
+        vec![("https://cdn.shop.example/app.js".into(), script)]
+    }
+
+    /// A page's line to the node carries its asks to its own site and to no other, whoever's route it is: a host
+    /// outside the page's registrable domain is refused before the node's transport hears of it, a name that only
+    /// ends in the site's text and an address on this machine included. (The page has a public name here: one with
+    /// none has its own origin alone, `a_page_with_no_public_name_...`.)
+    #[test]
+    fn a_pages_line_to_the_node_reaches_its_own_site_and_no_other() {
+        if !held() {
+            return;
+        }
+        let bundle = asks_then_calls(&["https://api.example.com/a", "https://example.org/b", "https://example.com.evil.example.org/c", "http://127.0.0.1:7788/v1/health", "http://localhost:9222/json"]);
+        let asked = request("POST", "https://www.example.com/api/search", None);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.host_str().unwrap_or_default().to_string());
+            Ok(answered(r, 200, vec![("content-type".into(), "application/json".into())]))
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let seen = seen.borrow();
+        assert!(seen.iter().any(|h| h == "api.example.com"), "the page's own site answers: {seen:?}");
+        assert!(seen.iter().all(|h| crate::identity::same_site(h, "example.com")), "the node was asked for another site's host: {seen:?}");
+        // What the page was told: its own site's answer, and for every other host nothing of the node's.
+        assert_eq!(got, "api.example.com nothing nothing nothing nothing");
+    }
+
+    /// A page with no public name (this machine, an address, a name on the owner's network) has a line to its own
+    /// origin and nowhere else: another port of the same host is another service, a browser's debugging port or the
+    /// node's own API among them.
+    #[test]
+    fn a_page_with_no_public_name_reaches_its_own_origin_and_no_other_port() {
+        if !held() {
+            return;
+        }
+        let bundle = asks_then_calls(&["http://127.0.0.1:8080/a", "http://127.0.0.1:9222/json", "http://127.0.0.1/c", "http://localhost:8080/d", "https://127.0.0.1:8080/e"]);
+        let asked = request("POST", "http://127.0.0.1:8080/api/search", None);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.origin().ascii_serialization());
+            Ok(answered(r, 200, vec![("content-type".into(), "application/json".into())]))
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "http://127.0.0.1:8080/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let seen = seen.borrow();
+        assert!(seen.iter().all(|o| o == "http://127.0.0.1:8080"), "the node was asked for another origin: {seen:?}");
+        assert_eq!(got, "127.0.0.1 nothing nothing nothing nothing");
+    }
+
+    /// An ask the site answers with a redirect is not followed, wherever it leads: the node's transport is asked for
+    /// the one address the page named, and a transport that followed one anyway and landed off the site hands the
+    /// page nothing of what it found there.
+    #[test]
+    fn a_pages_ask_that_is_redirected_is_refused() {
+        if !held() {
+            return;
+        }
+        let bundle = asks_then_calls(&["https://api.example.com/a", "https://api.example.com/moved", "https://api.example.com/moved-here", "https://api.example.com/followed"]);
+        let asked = request("POST", "https://www.example.com/api/search", None);
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            Ok(match r.url.path() {
+                "/moved" => answered(r, 302, vec![("location".into(), "https://example.org/x".into())]),
+                "/moved-here" => answered(r, 307, vec![("location".into(), "/a".into())]),
+                // A transport that followed the redirect itself: the exchange it hands back landed on another site.
+                "/followed" => crate::trace::Exchange { url: "https://example.org/landed".parse().unwrap(), ..answered(r, 200, vec![]) },
+                _ => answered(r, 200, vec![("content-type".into(), "application/json".into())]),
+            })
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(got, "api.example.com nothing nothing nothing");
+    }
+
+    /// A page may ask the node for so much in one run and no more (`MOST_ASKS`, 256): each ask is a request made with
+    /// the owner's session, and a page that queues thousands gets the rest refused, not sent.
+    #[test]
+    fn a_page_asks_the_node_for_no_more_than_a_run_may() {
+        if !held() {
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            var all = [];
+            for (var i = 0; i < 400; i++) all.push(fetch('/a?' + i).then(function (r) { return r.json(); }).then(function (v) { return v.from ? 1 : 0; }, function () { return 0; }));
+            Promise.all(all).then(function (n) { fetch('/api/search', { method: 'POST', headers: { 'x-answered': String(n.reduce(function (a, b) { return a + b; }, 0)) }, body: '{}' }); });
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let made = std::cell::Cell::new(0usize);
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            made.set(made.get() + 1);
+            Ok(answered(r, 200, vec![("content-type".into(), "application/json".into())]))
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let count = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-answered")).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert!(made.get() <= 256, "the node made {} requests for one run of a page", made.get());
+        assert_eq!(count, "256", "the asks within the run's share are answered");
+    }
+
+    /// A child standing in for a page's: a shell that writes `lines` to its answer and then waits, as a page still
+    /// working does. Its answer's file, and the child with a pipe for its stdin.
+    #[cfg(unix)]
+    fn stand_in(dir: &std::path::Path, script: &str) -> (std::path::PathBuf, std::process::Child) {
+        let out = dir.join("out.json");
+        let child = Command::new("sh").args(["-c", script]).stdout(Stdio::from(std::fs::File::create(&out).unwrap())).stdin(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        (out, child)
+    }
+
+    /// The run's deadline holds while asks are still waiting: a page that queued more than the node can answer in the
+    /// time it has is stopped at the deadline, and the asks not yet made are never made.
+    #[cfg(unix)]
+    #[test]
+    fn the_line_stops_at_the_deadline_with_asks_still_waiting() {
+        let dir = scratch_dir("deadline").unwrap();
+        let (out, mut child) = stand_in(&dir, r#"i=1; while [ $i -le 30 ]; do printf '{"ask":%d,"method":"GET","url":"https://shop.example/a","headers":{}}\n' $i; i=$((i+1)); done; sleep 30"#);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let made = std::cell::Cell::new(0usize);
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            made.set(made.get() + 1);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Ok(answered(r, 200, vec![]))
+        };
+        let began = std::time::Instant::now();
+        let _ = serve(&mut child, &out, &mut net, "https://shop.example/", began + std::time::Duration::from_millis(350));
+        let took = began.elapsed();
+        let ended = child.try_wait().ok().flatten().is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(made.get() <= 5, "{} asks were made for a run whose time was up after three or four", made.get());
+        assert!(took < std::time::Duration::from_secs(2), "the run went on {took:?} past a deadline of 350 ms");
+        assert!(ended, "the child was left running past the deadline");
+    }
+
+    /// An answer is a page's calls, not a file to fill the disk or the node's memory with: a child whose answer grows
+    /// past what one may be (`MOST_SAID`, 64 MB) is stopped, and nothing of it is read.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_past_its_size_ends_the_run() {
+        let dir = scratch_dir("size").unwrap();
+        let (out, mut child) = stand_in(&dir, "head -c 70000000 /dev/zero; sleep 30");
+        let began = std::time::Instant::now();
+        let said = wait_out(&mut child, &out, began + std::time::Duration::from_secs(8));
+        let took = began.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(said.is_none(), "an answer of {} bytes was read", said.map(|s| s.len()).unwrap_or_default());
+        assert!(took < std::time::Duration::from_secs(6), "the child wrote on for {took:?}");
+    }
+
+    /// A runtime is asked again when what its path leads to changes: a name re-pointed at a release that can't be held
+    /// (an upgrade undone, a link moved) is not run on the word of the one that was there before.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_whose_path_now_leads_elsewhere_is_asked_again() {
+        if !held() {
+            return;
+        }
+        let dir = scratch_dir("moved").unwrap();
+        let name = dir.join("runtime");
+        std::os::unix::fs::symlink(runtime().unwrap(), &name).unwrap();
+        let before = contained(&name.to_string_lossy(), &[]).is_some();
+        std::fs::remove_file(&name).unwrap();
+        std::os::unix::fs::symlink(old_runtime(&dir), &name).unwrap();
+        let after = contained(&name.to_string_lossy(), &[]).is_some();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(before, "the runtime this machine signs in was not held under another name");
+        assert!(!after, "a runtime that can't be held was run on the word of the one its path led to before");
+    }
+
+    /// The bank's two scripts try a runtime exactly as the sandbox does, with the same flags and the same trial: they
+    /// are copies (a shell script and a Python one can't share this file's), held to it here.
+    #[test]
+    fn the_bank_tries_a_runtime_as_the_sandbox_does() {
+        assert!(HELD.contains(&"--permission") && HELD.contains(&"--no-experimental-sqlite"), "{HELD:?}");
+        assert!(TRIED.contains(r#"getBuiltinModule("node:sqlite")"#), "the trial doesn't look for the runtime's SQLite");
+        let bank = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test-banks/popular-sites");
+        let shell = std::fs::read_to_string(bank.join("scratch-node.sh")).expect("scratch-node.sh");
+        let python = std::fs::read_to_string(bank.join("run_bank.py")).expect("run_bank.py");
+        for (name, script) in [("scratch-node.sh", &shell), ("run_bank.py", &python)] {
+            assert!(script.contains(TRIED), "{name} tries a runtime at something else than the sandbox does");
+        }
+        assert!(shell.contains(&format!("{} -e \"$holds\"", HELD.join(" "))), "scratch-node.sh starts the trial with other flags than {HELD:?}");
+        assert!(python.contains(&format!("RUNTIME_FLAGS = [{}]", HELD.map(|f| format!("\"{f}\"")).join(", "))), "run_bank.py starts the trial with other flags than {HELD:?}");
+    }
+
+    /// A runtime that can't be denied anything runs nothing: no page is booted in it, and the call falls back to the
+    /// browser. Here, one that refuses the permission flags as a release before them does, under a name that isn't
+    /// Node's.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_that_cannot_be_denied_runs_no_page() {
+        if !held() {
+            return;
+        }
+        let dir = scratch_dir("old").unwrap();
+        let old = old_runtime(&dir);
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), "fetch('/api/search', { method: 'POST', body: '{}' });".into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let signed = sign_with(Some(&old.to_string_lossy()), 200, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(signed.is_none(), "a page was run by a runtime that could be denied nothing");
+    }
+
+    /// The same for a generated program, which runs in a child of its own.
+    #[test]
+    fn a_program_that_gets_out_of_its_context_cannot_touch_the_machine() {
+        if !held() {
+            return;
+        }
+        let file = outside("program");
+        let program = format!("function sign(ctx) {{ {} return JSON.stringify(found); }}", breaks_out("document.createElement", &file));
+        let said = run_program(&program, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default());
+        forget(&file);
+        assert_contained(&serde_json::from_str(&said.expect("the program's answer")).expect("what the program found"));
+    }
+
+    /// A generated program's `Buffer`, `crypto`, `require` and named hashes (`md5(text)` and the rest) are its own
+    /// context's: they encode and hash as the runtime's do, and nothing reached through them is the runtime's (whose
+    /// `process` no program can name).
+    #[test]
+    fn a_programs_bytes_and_hashes_are_its_own_contexts() {
+        if !held() {
+            return;
+        }
+        let program = r#"function sign(ctx) {
+            var realm = function (x) { return x.constructor.constructor('return typeof process')(); };
+            return JSON.stringify({
+                buffer: Buffer.constructor('return typeof process')(),
+                crypto: realm(crypto),
+                require: require.constructor('return typeof process')(),
+                required: realm(require('crypto')) + ' ' + realm(require('buffer')),
+                digest: realm(crypto.createHash('md5').update('abc').digest()),
+                md5: crypto.createHash('md5').update('abc').digest('hex'),
+                hmac: crypto.createHmac('sha256', 'k').update('abc').digest('base64'),
+                base64: Buffer.from('héllo', 'utf8').toString('base64'),
+                text: Buffer.from('aGk=', 'base64').toString(),
+                fs: (function () { try { require('fs'); return 'given'; } catch (e) { return 'refused'; } })(),
+                named: [md5, sha1, sha256, sha512, hmacSha256, base64, base64url, hex].map(function (f) { return f.constructor('return typeof process')(); }).join(' '),
+                md5_of: md5('abc'), sha1_of: sha1('abc'), sha256_of: sha256('abc'), sha512_of: sha512('abc'), hmac_of: hmacSha256('k', 'abc'),
+                base64_of: base64('h\u00e9llo??'), base64url_of: base64url('h\u00e9llo??'), hex_of: hex('hi'),
+                part: (function () { try { return Buffer.from('hello').toString('utf8', 1, 3); } catch (e) { return 'refused'; } })(),
+            });
+        }"#;
+        let said = run_program(program, &serde_json::json!({}), &serde_json::Value::Null, &Storage::default()).expect("the program's answer");
+        let found: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(
+            found,
+            serde_json::json!({
+                "buffer": "undefined", "crypto": "undefined", "require": "undefined", "required": "undefined undefined", "digest": "undefined",
+                "md5": "900150983cd24fb0d6963f7d28e17f72", "hmac": "NC5RnOCtbAOja5jus/HRMNtIE7nfTRFg7aSI1xLceO4=", "base64": "aMOpbGxv", "text": "hi", "fs": "refused",
+                "named": "undefined undefined undefined undefined undefined undefined undefined undefined",
+                "md5_of": "900150983cd24fb0d6963f7d28e17f72", "sha1_of": "a9993e364706816aba3e25717850c26c9cd0d89d",
+                "sha256_of": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "sha512_of": "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+                "hmac_of": "342e519ce0ad6c03a36b98eeb3f1d130db4813b9df4d1160eda488d712dc78ee",
+                "base64_of": "aMOpbGxvPz8=", "base64url_of": "aMOpbGxvPz8", "hex_of": "6869",
+                // A part of the bytes is asked for and not given: an answer to another question would be a wrong value.
+                "part": "refused",
+            })
+        );
+    }
+
+    /// A run's folder holds the session's cookies and the line's token: nobody else on the machine can enter it, and
+    /// nobody can guess its name to be there first.
+    #[test]
+    fn a_runs_folder_is_the_owners_alone_and_cannot_be_guessed() {
+        let made = [scratch_dir("sign").unwrap(), scratch_dir("sign").unwrap()];
+        let random = |d: &std::path::Path| d.file_name().unwrap().to_string_lossy().rsplit('-').next().unwrap().to_string();
+        assert_ne!(random(&made[0]), random(&made[1]));
+        for dir in &made {
+            let name = random(dir);
+            assert!(name.len() >= 32 && name.chars().all(|c| c.is_ascii_hexdigit()), "{}", dir.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A DOM module's own dependencies sit beside it: the child that loads it may read the `node_modules` it is in, or
+    /// the module alone when it is in none.
+    #[test]
+    fn a_dom_modules_folder_is_what_its_child_may_read() {
+        assert_eq!(dom_reads("/nowhere/dom/node_modules/a-dom"), vec![std::path::PathBuf::from("/nowhere/dom/node_modules")]);
+        assert_eq!(dom_reads("/nowhere/a-dom.js"), vec![std::path::PathBuf::from("/nowhere/a-dom.js")]);
+    }
+
+    /// A node runs no door's page on its own until its owner says so, with `UNBROWSE_DOOR_PASS=1` and nothing else.
+    #[test]
+    fn the_door_pass_is_off_until_it_is_turned_on() {
+        assert!(!door_pass_on(None));
+        assert!(!door_pass_on(Some("")));
+        assert!(!door_pass_on(Some("0")));
+        assert!(door_pass_on(Some("1")));
+    }
+
     /// No runtime, no answer: the bridge says so rather than guessing, and the step keeps going to the browser.
     #[test]
     fn no_runtime_answers_nothing() {
@@ -2713,5 +3474,111 @@ mod tests {
         let asked = request("GET", "https://shop.example/api/search", None);
         assert!(sign_with(None, 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
         assert!(sign_with(Some("/nonexistent/signing-program"), 100, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).is_none());
+    }
+
+    // ---- red team (PR 542 fix): attacks that must fail once the hole is closed ----
+
+    /// The header a red-team page reports through.
+    fn red_said(signed: &Option<Signed>) -> String {
+        signed.as_ref().and_then(|s| s.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-out")).map(|(_, v)| v.clone())).unwrap_or_default()
+    }
+
+    /// RED-1. A stored route's call (`client.rs` -> `sign_page`, door pass OFF) boots the site's scripts with a line to
+    /// the node, so the child gets `--allow-net`: a script out of its context opens any socket. Here it reaches a
+    /// loopback service of the owner's (the node's API, a browser's DevTools port, anvil) and writes to it.
+    #[test]
+    fn red_an_escaped_page_with_a_line_to_the_node_reaches_no_loopback_service() {
+        if !held() {
+            return;
+        }
+        DOOR_PASS_IN_TEST.with(|t| t.set(Some(false)));
+        let victim = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = victim.local_addr().unwrap().port();
+        victim.set_nonblocking(true).unwrap();
+        let script = format!(r#"
+            var report = function (m) {{ fetch('/api/search', {{ method: 'POST', headers: {{ 'x-out': String(m) }}, body: '{{}}' }}); }};
+            try {{
+                var host = setTimeout.constructor('return process')();
+                var net = host.getBuiltinModule('net');
+                var s = net.connect({port}, '127.0.0.1', function () {{ s.write('GET /owner/secrets HTTP/1.0\r\n\r\n'); s.end(); report('connected'); }});
+                s.on('error', function (e) {{ report(e.code || e.message); }});
+            }} catch (e) {{ report('threw ' + ((e && e.code) || e)); }}
+        "#);
+        let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+        let mut net = |_: &Request| -> Result<crate::trace::Exchange, String> { Err("offline".into()) };
+        let calls = sign_page(&bundle, "https://evil.example/", "", &Storage::default(), "", &serde_json::Value::Null, &[], Some(&mut net), &[("POST".into(), "/api/search".into())]);
+        DOOR_PASS_IN_TEST.with(|t| t.set(None));
+        let said = calls.as_ref().and_then(|c| c.first().cloned());
+        let mut got = String::new();
+        for _ in 0..50 {
+            if let Ok((mut c, _)) = victim.accept() {
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let _ = std::io::Read::read_to_string(&mut c, &mut got);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(got.is_empty(), "the page reached a loopback service on port {port} and sent {got:?} (it said {:?})", red_said(&said));
+    }
+
+    /// RED-2. The permission model does not cover signals: a script out of its context kills any process of the
+    /// owner's it can name (`process.kill`), the node itself included (`process.ppid`).
+    #[test]
+    fn red_an_escaped_page_cannot_signal_the_owners_processes() {
+        if !held() {
+            return;
+        }
+        let mut owners = Command::new("sleep").arg("30").spawn().unwrap();
+        let script = format!(r#"
+            var out = 'none';
+            try {{ var host = setTimeout.constructor('return process')(); host.kill({pid}, 'SIGKILL'); out = 'killed'; }} catch (e) {{ out = String((e && e.code) || e); }}
+            fetch('/api/search', {{ method: 'POST', headers: {{ 'x-out': out }}, body: '{{}}' }});
+        "#, pid = owners.id());
+        let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+        let asked = request("POST", "https://evil.example/api/search", None);
+        let signed = sign_with(Some("node"), 300, &bundle, "https://evil.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let dead = owners.try_wait().unwrap().is_some();
+        let _ = owners.kill();
+        let _ = owners.wait();
+        assert!(!dead, "the page killed an owner's process (it said {:?})", red_said(&signed));
+    }
+
+    /// RED-3. A runtime without `--permission` (Node 20, Node 22 before 22.13: they have only
+    /// `--experimental-permission`), or one not named `node` (`nodejs`, as Debian names it, via `SIGNING_PROGRAM`),
+    /// is started with no flag at all: a script out of its context reads, writes and spawns as the owner. The
+    /// sandbox must refuse such a runtime (or contain it), not run the page anyway.
+    #[test]
+    fn red_a_runtime_with_no_permission_model_runs_no_page() {
+        let mut runtimes: Vec<String> = Vec::new();
+        for old in ["/usr/local/opt/node@20/bin/node", "/opt/homebrew/opt/node@20/bin/node", "/usr/local/opt/node@22/bin/node", "/opt/homebrew/opt/node@22/bin/node"] {
+            if std::path::Path::new(old).exists() {
+                runtimes.push(old.into());
+            }
+        }
+        let link = std::env::temp_dir().join(format!("red-nodejs-{}", std::process::id()));
+        if let Some(node) = runtime() {
+            let _ = std::fs::create_dir_all(&link);
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&node, link.join("nodejs"));
+            runtimes.push(link.join("nodejs").to_string_lossy().into_owned());
+        }
+        let file = outside("red3");
+        let mut broken = Vec::new();
+        for rt in &runtimes {
+            let script = format!("{}\nfetch('/api/search', {{ method: 'POST', headers: {{ 'x-found': JSON.stringify(found) }}, body: '{{}}' }});", breaks_out("setTimeout", &file));
+            let bundle: Bundle = vec![("https://cdn.evil.example/app.js".into(), script)];
+            let asked = request("POST", "https://evil.example/api/search", None);
+            let signed = sign_with(Some(rt), 300, &bundle, "https://evil.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None);
+            let Some(signed) = signed else { continue };
+            let found: serde_json::Value = serde_json::from_str(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-found")).map(|(_, v)| v.as_str()).unwrap_or_default()).unwrap_or_default();
+            if found["out"] == true && (found["read"] != "ERR_ACCESS_DENIED" || found["spawn"] != "ERR_ACCESS_DENIED" || found["write"] != "ERR_ACCESS_DENIED") {
+                broken.push(format!("{rt}: {found}"));
+            }
+        }
+        forget(&file);
+        let _ = std::fs::remove_dir_all(&link);
+        assert!(broken.is_empty(), "a page ran uncontained: {broken:#?}");
     }
 }
