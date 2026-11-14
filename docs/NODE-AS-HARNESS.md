@@ -2,9 +2,6 @@
 
 A plan, not built. Written 14 November 2026 on `feat/agent-harness-2026-11-14`. No engine code is changed by it.
 
-**Parts 1 to 4 are replaced by `docs/NODE-BUDGETS.md`**, which designs them in full on the audit's lifecycle commits.
-Parts 5 (keyed asks) and 6 (one replacement rule) stand as written here.
-
 The testing harness (`test-banks/harness/`) runs Unbrowse from outside. It reads each ask into a closed outcome, holds
 the ask's processes in a scope, logs every step, and enforces budgets. It does all of this by inferring things the
 node does not say. Each inference is a gap (`test-banks/harness/gaps.md`), and each gap is a place where the node's
@@ -48,7 +45,9 @@ and the gaps it closes. They are in the order to build them: each later part lea
 harness's own (`budget_spent` stays: see part 4; `machine_busy` and `no_recording` are the harness's alone).
 - **Values:** `answered`, `answered_empty`, `refused` (a door that held, a page not there, an address never walked),
   `needs_person` (a sign-in only the owner can give), `challenge` (a check the browser or a solver may pass),
-  `no_route_kept`, `call_failed`, `timed_out`, `budget_spent`.
+  `no_route_kept`, `call_failed`, `timed_out`, `budget_spent`, and the two a budget gives (part 4): `answered_cut` (the
+  reply was cut to its byte budget, saying what was left out and how to ask for it) and `still_working` (the caller's
+  wait was about to end; the reply carries what the node has and the ask's id, and the work goes on).
 - **Evidence:** the reply also carries `outcome_from`, the reader that decided it (`answer::not_an_answer`,
   `Trace::door`, ...).
 - **Split `Unlearned::Hands`** into `Door`, `SignIn` and `Check`, each read from the walk: the refused document, the
@@ -71,6 +70,10 @@ harness's own (`budget_spent` stays: see part 4; `machine_busy` and `no_recordin
 - `a_page_read_as_the_answer_says_when_it_lists_nothing`
 
 The fixtures for each come from kept walks, named for the property.
+
+**On the warm path:** nothing a warm call can feel. The outcome is a match on values the reply already holds (`ok`,
+`error`, whether the data is empty, which the readers already compute); the split reads the walk only on a learn that
+failed, never on a call.
 
 **Closes:** gaps G1, G2, G3, G12. **The harness after it:** `outcome.from_do` reads `reply.outcome` and its regular
 expressions go; a test over the kept run logs checks the two readings agree on every step recorded so far, before the
@@ -107,6 +110,9 @@ audit's commits, after its first pass, by its worker or with them.
 - `a_tries_browser_closes_when_its_try_ends_however_it_ends`;
 - `a_node_starting_closes_the_browsers_of_a_scope_that_is_gone`.
 
+**On the warm path:** nothing. A warm call launches nothing; its scope is a struct with empty lists, opened and
+dropped with the call.
+
 **Closes:** the leak class behind the restart; it turns `cost.browsers_left` from a measurement into a guarantee.
 
 ### 3. Each ask keeps one event stream
@@ -137,6 +143,10 @@ this stream only once every reader of them reads it.
 - `an_asks_own_work_behind_its_reply_says_when_it_ended`
 - `a_reply_says_the_rung_of_its_answer`
 
+**On the warm path:** one line a call, appended by the writer that already appends `made.jsonl`; the ask's few other
+events are buffered and written at its end. Under a millisecond against a warm call's ~200 ms; the harness checks it
+by `cost.ms_call` with the log on and off.
+
 **Closes:** gaps G7, G8, G14. It also gives the audit's `cost.own_asks` a reading on every ask, not only on matrix
 rows.
 
@@ -157,17 +167,49 @@ harness, not held.
   that could not be made within the budget is `budget_spent`, naming what ran out. Never a silent skip, never a fake
   success.
 
-**This sets no default.** The values are the owner's, as graph `param` nodes; until he sets them, the defaults are
-today's behaviour, unbudgeted, and arm B of the A/B is the budget of 0 for every family. Flipping the learner's
-default is not this plan's to do.
+**At the moment a budget is about to be exceeded**, the node does a stated thing there, not afterwards. What it did
+is a closed entry in the reply's `spent` (the budget, the count, the limit). An answer in hand is never discarded for
+a budget.
 
-**Where:** `app/src/learn/own_asks.rs` (the one reader), `app/src/api/goal.rs` (the ask's budget),
-`app/src/browsers.rs` (a launch spends one), the settings (`store.rs`).
+| Budget (the audit's field) | What the node does at that moment | `spent` entry | Outcome | Waits for the A/B and the owner |
+|---|---|---|---|---|
+| `cost.browser_launches`: 1 a learn, plus each kept probe | refuses to launch a second browser for one learn: an own ask that needs one is skipped; the agent's own walk always has its one | `refused_launch` (family) | unchanged; `budget_spent` only if the agent's own walk could not have its browser | **yes**: which probes are kept |
+| `cost.page_loads`: 1, plus each kept probe | stops loading pages for its own asks at the count | `stopped_loads` | unchanged | **yes** |
+| `cost.own_asks`: 0, plus each kept probe | stops its own asks of the site at the count; `own_asks::held` asks the count, so an `UNBROWSE_NO_*` switch is a budget of 0 for its family (one reader) | `stopped_own_asks` (family, count) | unchanged | **yes** |
+| `cost.reply_bytes`: the named fields, compact | cuts the reply to its byte budget, the named fields first, and says what was left out and how to ask for it: the field paths to name, the next page, the whole answer's file (`Truncated`, under today's `REPLY_BUDGET`) | `cut_reply` (kept and total bytes) | `answered_cut` | no |
+| `cost.ms_first_reply`: floor + 3 s | answers before the caller's wait ends: at the wait less a margin, it replies with what it has and the ask's id, and the work goes on in the ask's scope; the same id or key asked again collects it | `answered_early` | `still_working` | the wait's default no; the 3 s over the floor yes (what runs before the reply is the A/B's question) |
+| `cost.site_requests_per_call`: 1, +1 a page read on | sends a warm call's route steps and at most one read-on; a retry loop or a heal is not sent from the call path (REBUILD §7) | `refused_request` | `call_failed`, naming the step, where the route cannot answer without it | no |
+| `cost.browsers_left`: 0 | (held by part 2's scope) | — | — | no |
+| `cost.ms_call`, RSS, `cost.tools_bytes` | (speeds and sizes: flagged in the log, and held by tests: 100 warm calls with no growth; `tools/list` under 12 KB) | — | — | no |
+
+**Which wait.** The "+ each kept probe" of launches, page loads and own asks, and the seconds over the floor of the
+first reply, are what the A/B of the node's own asks decides. Until the owner reads it and sets `param.ask.*`, the
+node counts them in `spent` and enforces them as unlimited, so today's behaviour is unchanged. The other rows are
+enforced from their first commit. Flipping the learner's default is not this plan's to do.
+
+**The caller's wait.** A caller is not asked how long it will wait. The ask takes an optional `wait_ms`; with none,
+the node uses a default (section "For Lewis to decide"). No new primitive: the ask's id rides on `unbrowse_do`.
+
+**On the warm path:** nothing a warm call can feel. An integer compare at each launch, load and own ask, and a warm
+call makes none of those. The request count is one compare a request; the byte cut is the existing `REPLY_BUDGET`
+pass; the wait is one timer an ask, which a warm call answers long before. The harness checks it by `cost.ms_call` on
+the build before and after: `compare` must say `same` or `better`.
+
+**Where:** `app/src/learn/own_asks.rs` (the one reader), `app/src/api/goal.rs` (the ask's budget, `wait_ms`, the early
+reply), `app/src/browsers.rs` and the audit's `cdp/launched.rs` (a launch spends one), `app/src/run.rs`
+(`REPLY_BUDGET` and `Truncated` become `answered_cut`'s evidence; the call path's request count),
+`crates/learn/src/client.rs` (no heal launch inside a call), the settings (`store.rs`), `PRIMITIVES` and
+`apischema.rs` (`wait_ms`, `spent`).
 
 **Tests:**
 - `an_own_ask_over_its_budget_is_skipped_and_said`
 - `a_held_switch_is_a_budget_of_zero`
 - `an_ask_that_cannot_answer_within_its_budget_says_budget_spent`
+- `a_learn_never_launches_a_second_browser_past_its_budget`
+- `a_cut_reply_says_what_it_left_out_and_how_to_ask_for_it`
+- `an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope`
+- `a_warm_call_sends_only_its_routes_steps_and_one_read_on`
+- `an_answer_in_hand_is_never_discarded_for_a_budget`
 
 ### 5. An ask may carry a key, and a key is answered once
 
@@ -182,6 +224,8 @@ and a resumable session for an agent that lost its context.
 
 **Where:** `app/src/api.rs` (`PRIMITIVES`: one optional field, then the manifest and SDKs as AGENTS.md says),
 `app/src/run.rs`, `app/src/api/goal.rs`.
+
+**On the warm path:** one lookup of the key in a map before the call; nothing when no key is given.
 
 **Tests:**
 - `a_write_asked_twice_with_one_key_is_sent_once`
@@ -203,6 +247,8 @@ This is `R5.17`'s shape, the network's promotion rule, applied to the node's own
 
 **Where:** `app/src/learn.rs` (`verify_learned`, `learn_the_page_again`), `app/src/api/goal.rs` (`superseded`),
 `app/src/learn/confirm.rs` (arm B's agreement).
+
+**On the warm path:** nothing: the rule runs only where a learn proposes a replacement.
 
 **Tests:**
 - `a_route_takes_anothers_place_only_where_it_passes_the_sites_tests_as_well`
@@ -295,8 +341,15 @@ below in `nodes/calling/`, and four `open` params (`param.ask.browser_launches`,
 
 ## For Lewis to decide
 
-- **Whether the budgets' values are his to set as `param` nodes**, and their first values. Until he sets them, the
-  defaults stay today's.
-- **Whether `budget_spent` and `challenge` are outcomes an agent sees.** They tell the agent the node stopped short,
-  and why.
-- **Whether keyed asks are in `PRIMITIVES` for every agent, or for the owner's agents first.**
+- **Whether the budgets' values are his to set as `param` nodes**, and their first values. Default: until he sets them
+  after the A/B, they are counted and not enforced, so today's behaviour stands.
+- **Whether `budget_spent`, `still_working` and `challenge` are outcomes an agent sees.** They tell the agent the node
+  stopped short, and why. Default: yes; a reply that never comes is worse.
+- **Whether keyed asks are in `PRIMITIVES` for every agent, or for the owner's agents first.** Default: every agent.
+- **The caller's wait when none is stated (`wait_ms`).** Default: 50 s, inside the common 60 s MCP client timeout.
+- **The reply's byte budget.** Default: 32 KB, the named fields first, under today's 64 KB cut; the audit's ~6 KB
+  target follows once default fields are named.
+- **The deadline of the work behind a reply (`param.ask.wall`).** Default: 120 s; the longest second look and try the
+  audit measured ran about 50 s after the reply.
+- **Whether a heal launches inside a warm call or only behind it.** Default: behind it (REBUILD §7).
+- **The graph branch `design/node-as-harness-2026-11-14` is not opened as a PR:** its rules need the owner's words.
