@@ -3,9 +3,11 @@
 //! call and the first page are both already signed in, instead of walking the login page. One site at a time, on the
 //! owner's word, from one of two sources:
 //!
-//! - **The owner's browser on this machine** ([`session`]). The node copies that browser's cookie store into a
-//!   throwaway profile, opens it headless, and asks the browser (over DevTools) for the cookies it holds. The browser
-//!   decrypts them, as it does for the owner; the node never reads the cookie store itself.
+//! - **The owner's browsers on this machine** ([`session`]). The node copies each real browser's cookie store into a
+//!   throwaway profile, opens it headless in that same browser, and asks the browser (over DevTools) for the cookies it
+//!   holds. The browser decrypts them, as it does for the owner; the node never reads the cookie store itself. Every
+//!   browser the node can drive is tried, not only the one it browses with, so the owner's session is found whichever
+//!   browser they signed in with.
 //! - **A cookie file the owner exported** ([`session_from`]), for a node with no browser signed in (a server, say): a
 //!   cookie extension's JSON export, a Netscape `cookies.txt`, a Playwright or Puppeteer storage state, DevTools'
 //!   cookies, or a bare `Cookie:` header.
@@ -93,32 +95,83 @@ pub struct Kept {
     pub profile_error: Option<String>,
 }
 
-/// Imports the owner's browser session for `host`: the cookies that browser would send to it.
+/// Imports the owner's browser session for `host`: the cookies any browser on this machine would send to it. Every
+/// real browser the node can drive is read, not only the one it browses with, so the session is found whichever
+/// browser the owner signed in with. Each browser's cookies are read by that same browser (it holds the key that
+/// decrypts them), from a throwaway copy of its cookie store; another site's cookies are dropped before anything is
+/// kept, as ever.
 pub fn session(host: &str) -> Result<Kept, String> {
     let host = host_arg(host)?;
-    let exe = browsers::current().ok_or_else(browsers::missing)?;
-    let name = browsers::name_of(&exe).unwrap_or_else(|| "your browser".into());
-    let profile = browsers::profile_dir(&exe).ok_or_else(|| format!("the node doesn't know where {name} keeps its cookies on this machine"))?;
+    let sources = cookie_sources();
+    if sources.is_empty() {
+        return Err(format!(
+            "no ordinary browser here to read a session from (the node's own downloaded browser holds no sign-in). Sign in to {host} in a normally installed Chrome, Chromium, Brave, Edge or Vivaldi, or export the cookies and import the file (`unbrowse-node session import {host} --from cookies.json`)"
+        ));
+    }
 
     let import = store::home().join("import");
     leave_no_copies(&import, std::process::id());
-    let work = import.join(format!("{}-{}", session_name(&host), std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    let copied = copy_cookie_store(&profile, &work.join("profile"))?;
-    if !copied {
+
+    let mut held = Vec::new();
+    let mut had_store: Vec<String> = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
+    for (name, exe, profile) in &sources {
+        let work = import.join(format!("{}-{}-{}", session_name(&host), session_name(name), std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
-        return Err(format!("{name} has no cookies here yet: open {host} in it and sign in, then try again"));
+        match copy_cookie_store(profile, &work.join("profile")) {
+            Ok(true) => {
+                had_store.push(name.clone());
+                match read_cookies(exe, &work) {
+                    Ok(cookies) => held.extend(cookies),
+                    Err(e) => unread.push(format!("{name}: {e}")),
+                }
+            }
+            Ok(false) => {}
+            Err(e) => unread.push(format!("{name}: {e}")),
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
-    let held = read_cookies(&exe, &work);
-    let _ = std::fs::remove_dir_all(&work);
-    let mine = for_host(&host, held?, store::now() as f64);
-    if mine.is_empty() {
-        return Err(format!(
-            "no cookies for {host} in {name}. Sign in to {host} there first; if you already are, {name} may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
-        ));
+    if had_store.is_empty() {
+        let tried = sources.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(format!("no browser here has cookies yet (looked in {tried}): open {host} in your browser and sign in, then try again"));
     }
-    keep(&host, mine, &name)
+    let mine = for_host(&host, held, store::now() as f64);
+    if mine.is_empty() {
+        let read = had_store.join(", ");
+        let mut msg = format!(
+            "no cookies for {host} in your browsers ({read}). Sign in to {host} in one of them first; if you already are, that browser may lock its cookies to itself (app-bound encryption): export them to a file and import that (`unbrowse-node session import {host} --from cookies.json`), or sign in through Unbrowse once instead"
+        );
+        if !unread.is_empty() {
+            msg.push_str(&format!(". Couldn't read: {}", unread.join("; ")));
+        }
+        return Err(msg);
+    }
+    keep(&host, mine, &had_store.join(", "))
+}
+
+/// The owner's browsers on this machine the node can read a cookie store from: every real browser it can drive, not
+/// the Chrome for Testing it downloaded (which holds no one's session), one entry per cookie-store directory so a
+/// family that shows up under two names is read once. Each is (name, program, the directory it keeps its cookies in).
+fn cookie_sources() -> Vec<(String, String, PathBuf)> {
+    dedupe_sources(browsers::found(), browsers::profile_dir)
+}
+
+/// Drops the node's own downloaded browser and any second name for a cookie store already taken, keeping the browsers
+/// to read a session from. The profile lookup is passed in so this is tested without the machine's real browsers.
+fn dedupe_sources(found: Vec<browsers::Found>, profile_dir: impl Fn(&str) -> Option<PathBuf>) -> Vec<(String, String, PathBuf)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for f in found {
+        if f.downloaded {
+            continue;
+        }
+        let Some(dir) = profile_dir(&f.path) else { continue };
+        if seen.insert(dir.clone()) {
+            out.push((f.name, f.path, dir));
+        }
+    }
+    out
 }
 
 /// Takes away the copies of a cookie store an import that was killed left behind: each is named for the process that made
@@ -619,6 +672,32 @@ mod tests {
         assert!(!jar.contains_key("old"), "an expired cookie is left out");
         assert_eq!(jar.len(), 2);
         assert!(mine.iter().all(|c| c.sent_to("app.shop.com")), "nothing else reaches the browser profile either");
+    }
+
+    /// Import reads every real browser once: the node's own downloaded Chrome for Testing is left out (it holds no
+    /// one's session), a browser whose cookie-store directory the node can't place is left out, and a family that
+    /// shows up under two names is read once.
+    #[test]
+    fn import_reads_each_real_browser_once() {
+        let found = vec![
+            browsers::Found { name: "Chrome for Testing".into(), path: "/opt/cft/chrome".into(), downloaded: true },
+            browsers::Found { name: "Chromium".into(), path: "/usr/bin/chromium".into(), downloaded: false },
+            browsers::Found { name: "Chromium (snap)".into(), path: "/snap/bin/chromium".into(), downloaded: false },
+            browsers::Found { name: "Brave".into(), path: "/usr/bin/brave-browser".into(), downloaded: false },
+            browsers::Found { name: "Mystery".into(), path: "/opt/mystery/browser".into(), downloaded: false },
+        ];
+        let home = |exe: &str| {
+            if exe.contains("chromium") {
+                Some(PathBuf::from("/home/me/.config/chromium"))
+            } else if exe.contains("brave") {
+                Some(PathBuf::from("/home/me/.config/brave"))
+            } else {
+                None
+            }
+        };
+        let got = dedupe_sources(found, home);
+        let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["Chromium", "Brave"], "downloaded, unplaceable and same-store browsers are left out");
     }
 
     /// The files owners export, each read into the same cookies: a cookie extension's JSON, Playwright's storage state,
