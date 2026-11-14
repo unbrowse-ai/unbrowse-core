@@ -17,7 +17,9 @@ The same readings without a browser:
 
 ```sh
 UB_DIR=<node> scripts/xray/xray.sh state              # the state the page draws, as JSON, secrets shaped as on the page
-scripts/xray/xray.sh diff <home A> <home B>           # what changed, as text; exits 1 on a new break
+scripts/xray/xray.sh diff <home A> <home B>           # what changed, as text; exits 1 on a new break. A scratch
+                                                      # node's folder is read with its log and walks, so a call
+                                                      # that newly differs from its browser is listed (`+ differs`)
 UB_DIR=<node> scripts/xray/xray.sh --text             # each route's findings and the code they point at, as text
 UB_DIR=<node> scripts/xray/xray.sh pages              # static pages in ~/.unbrowse-xray (open index.html)
 scripts/xray/xray.sh <route.json | folder>...         # static pages of those routes
@@ -97,6 +99,45 @@ only when its file, its calls, its learn or its walk moved. On `~/.unbrowse` (28
    how many were folded by each.
 8. **A person**: a `person` or `door` field on a hole, or a sighting from one. No route carries one yet; the legend
    says which reading was used.
+9. **Route to transport** (`xray_wire.py`), in an opened route only. For each step of the last call there are three
+   columns, side by side:
+   - **The walk's browser**: the capture's `request_extra`, which holds Chrome's wire headers, its cookies, and its
+     pseudo-headers (they mean h2 or h3; none means h1). Beside it is the reply's status.
+   - **The route says**: each header and cookie hole, and its source.
+   - **What the call sent**: read from `<home>/sent.jsonl` (the engine addition below), the node's `[wire]` lines
+     (`UNBROWSE_WIRE_DEBUG`), or the names the client prints of a refused request (`UNBROWSE_SIGN_DEBUG`), in that
+     order. The node's log is cut into calls by its `call {"phase":"start"}` and `"end"` lines.
+
+   A column with nothing behind it says "not recorded", and says what would fill it. Each difference is a kind, read
+   as a rule:
+   - a header the browser sent that the call did not;
+   - one the call sent that the browser never did;
+   - the same headers in another order (only where the capture keeps the order; it does not today, since every wire
+     list is alphabetical);
+   - a cookie the browser carried that the call, or the jar, did not give;
+   - a value the route fills that went out empty, or as the walk's own;
+   - another protocol;
+   - client hints or a user agent that name another browser than the walk's (the jar's fingerprint sample, agreed
+     with the request's hints as `http.rs::agreeing_user_agent` does);
+   - a reply that reads as a refusal (`trace::REFUSED`, read from the engine's source), or as the site's door (the
+     engine's words, "met the site's door").
+
+   Where there is no record of the call, the browser's request is held to the route instead, and only for the
+   headers the page set: a name only Chrome's network stack wrote is the browser's own, and the transport writes
+   those itself. A refused request the route as it stands no longer names (it was learned again since) is held to
+   the walk's own request to that address. Click a difference for the engine's functions that build that part of
+   the request (`xray_wire.KINDS`, resolved like `WHY`). Three flags count at the top:
+   - *refused, the request differs*: the refused request's own differences, against the call's record or else the
+     route, and which of the two it was held to is said;
+   - *refused, the request identical*: the wall is not about the request's shape;
+   - *sent as walked, the session's*: a cookie sent as fixed text (the jar never replaces a cookie the request
+     carries: `client.rs::with_session_cookies`), or a fixed value equal to a cookie of the walk or a value of the jar.
+
+   Values are compared on this machine and never shown: names, lengths and kinds only. The exact request a call sent
+   is not written anywhere by the engine today. The engine addition that writes it, one line per request sent, names
+   and shapes only, under `UNBROWSE_SENT_LOG`, is kept outside the repository with its note. Start a node with
+   `UNBROWSE_SENT_LOG=$UB_DIR/home/node/sent.jsonl` and the call's column fills in with its cookies, protocol and
+   statuses.
 
 ## What the text and static modes read
 
@@ -139,7 +180,8 @@ python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
 ```
 
 They use made-up routes, logs and walk captures on `shop.example`. `test_xray.py` covers the catalogue and the log,
-`test_wiring.py` the drawing and its flags, and `test_harness.py` the one harness: findings on their holes, the engine
+`test_wiring.py` the drawing and its flags, and `test_transport.py` the route-to-transport columns, their kinds, flags, the engine's functions, the
+diff and the state, and `test_harness.py` the one harness: findings on their holes, the engine
 in one click, the pick (a learn that kept nothing, no candidate, a walk that ended early), the call log, the evidence
 that a fixed value moves, counts that agree with what is drawn, the person layer and the folds, the diff, the state
 as JSON and the front door. Every function of the running engine that `WHY` names must be in the source: rename one
