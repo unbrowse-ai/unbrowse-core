@@ -199,6 +199,29 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
 /// a person's.
 pub const PROGRAM_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+thread_local! {
+    /// The stop flag of the ask this thread works for ([`stops_with`]), handed to each walk it starts.
+    static STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` for an ask that can give up: each walk `work` starts on this thread ends when `stop` is set (the
+/// engine's `MintOptions::stop`), and [`asked_to_stop`] says so to whatever waits on its behalf.
+pub fn stops_with<T>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOP.with(|s| *s.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(STOP.with(|s| s.borrow_mut().replace(stop)));
+    work()
+}
+
+/// Whether the ask this thread works for has given up.
+pub fn asked_to_stop() -> bool {
+    STOP.with(|s| s.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 /// How long one bridge command may take. A browser or a daemon that has stopped answering ends the bridge's answer
 /// rather than the call: a step no bridge answered is a step the browser runs, as it always was.
 const CLI_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -986,6 +1009,7 @@ impl BrowserMint {
             intercept: false,
             executable_path: chromium(),
             cookies: self.seed.clone(),
+            stop: STOP.with(|s| s.borrow().clone()),
         };
         // A retry needs the settings once they have been handed to the engine.
         let retry = opts.clone();
@@ -997,6 +1021,10 @@ impl BrowserMint {
                 // the CLI and discarding the evidence. The engine has said what
                 // happened, and the CLI would only ask the same question again.
                 if e.starts_with("mint unresolved (") {
+                    return Err(MintError::Browser(e));
+                }
+                // Stopped because its ask gave up: nobody waits for another walk either, so none is started.
+                if e == agent_browser_core::session::STOPPED {
                     return Err(MintError::Browser(e));
                 }
                 // The site's profile is open in a browser already — this node's own signing browser, left open for the
@@ -1332,6 +1360,9 @@ impl Mint for BrowserMint {
 impl BrowserMint {
     /// The mint through the browser program, for a machine where the engine can't launch Chrome.
     fn mint_by_program(&mut self, url: &url::Url) -> Result<MintedSession, MintError> {
+        if asked_to_stop() {
+            return Err(MintError::Browser(agent_browser_core::session::STOPPED.to_string()));
+        }
         let _ = std::fs::remove_dir_all(&self.capture_dir);
         let profile = self.profile.clone();
         let ab = |args: &[&str]| -> Result<String, MintError> {
@@ -1389,6 +1420,20 @@ impl BrowserMint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ask's stop flag reaches what its thread does, and is gone once the ask's work ends: the next ask a pooled
+    /// thread works for never inherits it.
+    #[test]
+    fn a_stop_flag_holds_for_its_asks_work_alone() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(!asked_to_stop());
+        stops_with(stop.clone(), || {
+            assert!(!asked_to_stop());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(asked_to_stop(), "the ask gave up");
+        });
+        assert!(!asked_to_stop(), "the next work on this thread is not stopped");
+    }
 
     /// Every command of the browser program states the idle time after which its daemon closes the browser it holds,
     /// whatever this process was started with: a session nobody drives never keeps a browser for good.

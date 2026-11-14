@@ -917,6 +917,20 @@ pub struct MintOptions {
     /// page that needs it is walked signed in. A session cookie dies with the browser that got it, and the walk's
     /// browser is often a new one.
     pub cookies: Vec<SeedCookie>,
+    /// Set when whoever waits on the walk has given up on it (an agent's request cancelled, its connection dropped):
+    /// the walk ends at once, with [`STOPPED`], and its browser and profile go back. Nobody would read what it found.
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// What a walk stopped by its [`MintOptions::stop`] says.
+pub const STOPPED: &str = "stopped: whoever waited on this walk gave up on it";
+
+/// How often a walk that can be stopped looks whether it has been.
+const STOP_LOOKS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether the walk's [`MintOptions::stop`] has been set.
+fn asked_to_stop(opts: &MintOptions) -> bool {
+    opts.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A cookie a walk starts with. With no `domain` it is the walked host's alone, as one the host set for itself is.
@@ -1678,6 +1692,10 @@ pub async fn mint(opts: MintOptions) -> Result<MintedSession, String> {
     // How many browsers one walk may ask the site in: the remembered one, one that remembers nothing, a window, and a
     // window that remembers nothing. A site that refuses all four has answered in every browser the walk can be, and
     // asking again is the loop the door wait and the retries exist to end.
+    // A walk whose caller has already given up launches nothing.
+    if asked_to_stop(&opts) {
+        return Err(STOPPED.to_string());
+    }
     mint_at(opts, 0).await
 }
 
@@ -2102,6 +2120,9 @@ async fn walk_tab(
     let door_deadline = tokio::time::Instant::now() + DOOR_WAIT;
     let mut pass_deadline = settled_at;
     loop {
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
@@ -2155,6 +2176,9 @@ async fn walk_tab(
     let settle_at = deadline;
     loop {
         let now = tokio::time::Instant::now();
+        if asked_to_stop(opts) {
+            return Err(STOPPED.to_string());
+        }
         if now >= deadline {
             if open.holds(now.saturating_duration_since(settle_at), now) && !events.line_closed() {
                 deadline = now + std::time::Duration::from_millis(250);
@@ -2213,6 +2237,8 @@ async fn walk_tab(
             (false, true) => deadline.min(next_try),
             _ => deadline,
         };
+        // A walk that can be stopped looks at its flag at least this often, however quiet the page.
+        let wait_until = if opts.stop.is_some() { wait_until.min(now + STOP_LOOKS_EVERY) } else { wait_until };
         match tokio::time::timeout(wait_until - now, events.recv()).await {
             Ok(Some(Ok(msg))) => {
                 // Which session the event is from: the page's, or a worker's/out-of-process frame's. Its requests
@@ -2357,7 +2383,7 @@ async fn walk_tab(
     }
     // The walk has ended: a worker the page starts from here on runs at once, as it would in a browser nobody walks.
     let _ = client
-        .send_command("Target.setAutoAttach", Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })), Some(&session_id))
+        .send_command("Target.setAutoAttach", Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })), Some(session_id))
         .await;
     if missed > 0 {
         eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
