@@ -654,6 +654,60 @@ function sign(ctx) {{
     )))
 }
 
+/// A program that unpacks a reply as the page's own code does: the slice's script runs (its IIFE defines the page's
+/// own decoder and exposes a search function), then that function is called with `fetch` stubbed to hand back the
+/// reply and a capture in place of the callback it feeds the decoded answer to. What the callback receives is the
+/// answer, read back as JSON text. The page's private decoder need not be named: it is reached through the function
+/// the script exposes, exactly as the page reaches it. None when the slice carries no script. The primitives a
+/// bundler hands out as module exports are aliased, as a sender's are.
+pub fn assemble_decoder(scripts: &[(&str, &str)]) -> Option<String> {
+    if scripts.is_empty() {
+        return None;
+    }
+    // Each script the page loaded, run whole in load order: a bundle's IIFE exposes the search function and keeps its
+    // own decoder in its closure, exactly as the page runs it. A fragment does not re-run on its own; the whole script
+    // does.
+    let defs: String = scripts.iter().map(|(_, body)| format!("{body}\n")).collect();
+    if defs.trim().is_empty() {
+        return None;
+    }
+    Some(alias_primitives(&format!(
+        r#"var __unbrowse_before = (typeof window !== 'undefined') ? Object.keys(window).slice() : [];
+{defs}
+function sign(ctx) {{
+  var __unbrowse_reply = String((ctx && ctx.body) || '');
+  var __unbrowse_resolved = function (v) {{ return {{ then: function (f) {{ var r = f(v); return (r && typeof r.then === 'function') ? r : __unbrowse_resolved(r); }}, catch: function () {{ return this; }}, finally: function (f) {{ try {{ f(); }} catch (e) {{}} return this; }} }}; }};
+  var __unbrowse_resp = {{ ok: true, status: 200, headers: {{ get: function () {{ return null; }} }}, text: function () {{ return __unbrowse_resolved(__unbrowse_reply); }}, json: function () {{ return __unbrowse_resolved(JSON.parse(__unbrowse_reply)); }}, arrayBuffer: function () {{ return __unbrowse_resolved(__unbrowse_reply); }} }};
+  var __unbrowse_fetch = function () {{ return __unbrowse_resolved(__unbrowse_resp); }};
+  fetch = __unbrowse_fetch;
+  if (typeof globalThis !== 'undefined') globalThis.fetch = __unbrowse_fetch;
+  var __unbrowse_got;
+  var __unbrowse_have = false;
+  var __unbrowse_capture = function (v) {{ if (!__unbrowse_have) {{ __unbrowse_got = v; __unbrowse_have = true; }} }};
+  // The functions the script newly set on `window` (its search entry, keeping its own decoder in scope), each called
+  // with the capture in each argument slot: the page hands the decoded answer to the callback it was given.
+  var __unbrowse_fns = [];
+  if (typeof window !== 'undefined') {{
+    var __unbrowse_now = Object.keys(window);
+    for (var __j = 0; __j < __unbrowse_now.length; __j++) {{
+      var __k = __unbrowse_now[__j];
+      if (__unbrowse_before.indexOf(__k) < 0 && typeof window[__k] === 'function') __unbrowse_fns.push(window[__k]);
+    }}
+  }}
+  for (var __f = 0; __f < __unbrowse_fns.length && !__unbrowse_have; __f++) {{
+    for (var __slot = 0; __slot < 4 && !__unbrowse_have; __slot++) {{
+      var __args = [];
+      for (var __a = 0; __a < 4; __a++) __args[__a] = (__a === __slot) ? __unbrowse_capture : 'x';
+      try {{ __unbrowse_fns[__f].apply(null, __args); }} catch (e) {{}}
+    }}
+  }}
+  if (!__unbrowse_have || __unbrowse_got === undefined || __unbrowse_got === null) throw new Error('the page unpacked nothing');
+  return (typeof __unbrowse_got === 'string') ? __unbrowse_got : JSON.stringify(__unbrowse_got);
+}}
+"#,
+    )))
+}
+
 /// A bundler hands the hash primitives out as module exports — `(0, n.md5)(body)`, `o.sha256(x)` — where the program's
 /// runtime has them by name. The call is the same function; the module graph is not what the producer needs. Rewrite
 /// the call and let the verifier decide: a name that was not the primitive fails to reproduce the walk's value.

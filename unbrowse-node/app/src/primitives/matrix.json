@@ -22,6 +22,9 @@
     { "id": "place-code", "family": "sources", "page": "/p/place-code", "ceiling": 1, "person": false, "walked": "Lisbon", "called": "Porto", "what": "the caller's word is turned into the site's code by a table the page's script ships, and no call looks it up" },
     { "id": "protobuf-search", "family": "transports", "page": "/p/protobuf-search", "ceiling": 0, "person": false, "what": "the search is posted as a protobuf message the page names no schema for" },
     { "id": "msgpack-answer", "family": "codecs", "page": "/p/msgpack-answer", "ceiling": 0, "person": false, "what": "the answer is MessagePack, which the page's own script unpacks" },
-    { "id": "protobuf-long", "family": "transports", "page": "/p/protobuf-long", "ceiling": 0, "person": false, "what": "the search is posted as a protobuf message whose count and note are written with bytes past 127, so the body is no text" }
+    { "id": "protobuf-long", "family": "transports", "page": "/p/protobuf-long", "ceiling": 0, "person": false, "what": "the search is posted as a protobuf message whose count and note are written with bytes past 127, so the body is no text" },
+    { "id": "signed-reads", "family": "sources", "page": "/p/signed-reads", "ceiling": 2, "person": false, "what": "a header made by a function of the site's own that reads a cookie and a seed the page keeps in its storage" },
+    { "id": "pow", "family": "sources", "page": "/p/pow", "ceiling": 1, "person": false, "what": "a proof-of-work nonce the page searches for: a count whose hash of the challenge and it opens with zeros" },
+    { "id": "cipher-answer", "family": "codecs", "page": "/p/cipher-answer", "ceiling": 2, "person": false, "what": "an answer only the site's own function unpacks: the reply is XORed then base64, and the page's own decoder reads it" }
   ]
 }

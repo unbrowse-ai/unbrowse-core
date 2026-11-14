@@ -225,6 +225,11 @@ fn dated(d: &str) -> Option<String> {
     (1..=days).contains(&day).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
+/// The page's own proof-of-work search, as `/p/pow` runs it inline: read the challenge from the HTML, count up from
+/// zero until SHA-256 of the challenge, a colon and the count opens with three zero hex digits, then send both. The
+/// count is not the page's secret — the server checks the condition, so any count that meets it is accepted.
+const SOLVE: &str = "fetch('/api/pow/challenge').then(json).then(async function (j) {\n       var c = j.challenge, enc2 = new TextEncoder();\n       for (var n = 0; ; n++) {\n         var buf = await crypto.subtle.digest('SHA-256', enc2.encode(c + ':' + n));\n         var hex2 = Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');\n         if (hex2.slice(0, 3) === '000') { fetch('/api/pow/search?q=' + enc(q) + '&c=' + enc(c) + '&n=' + n).then(json).then(show); break; }\n       }\n     });";
+
 /// Whether a clock reading a request carries (milliseconds) is the present, give or take ten minutes.
 fn now_ish(ts: &str) -> bool {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i128).unwrap_or(0);
@@ -282,6 +287,9 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         ),
         // The same, made by a function of the site's own that no standard operation is.
         "signed-own" => page("Search items", "<script src=\"/s/signed-own.js\"></script>", "searchSigned(q, show);").into_response(),
+        // An answer the page decodes with its own code: the reply is ciphered (XORed, then base64), and only the
+        // page's own `unpack` turns it back into the records. No standard reader reads it.
+        "cipher-answer" => page("Search items", "<script src=\"/s/cipher.js\"></script>", "searchCipher(q, show);").into_response(),
         "post-json" => simple("Search items", "fetch('/api/post-json/search', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).then(json).then(show);"),
         // The results come as a stream of events.
         "events" => simple(
@@ -290,6 +298,10 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
                show({ results: text.split('\\n').filter(function (l) { return l.indexOf('data: ') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); }) });\n\
              });",
         ),
+        // A value the page searches for rather than computes: a proof-of-work nonce. The page fetches a fresh
+        // challenge, finds the least count whose SHA-256 after the challenge and a colon opens with three zeros, and
+        // sends both. The server checks the condition, not which count the page found.
+        "pow" => simple("Search items", SOLVE),
         // The answer is JSON, encoded again as text.
         "base64-answer" => simple("Search items", "fetch('/api/base64-answer/search?q=' + enc(q)).then(function (r) { return r.text(); }).then(function (t) { show(JSON.parse(atob(t))); });"),
         // The answer is one record a line.
@@ -372,6 +384,17 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
                return r(); }\n\
              fetch('/api/msgpack-answer/search?q=' + enc(q)).then(function (r) { return r.arrayBuffer(); }).then(function (buf) { show(unpack(new Uint8Array(buf))); });",
         ),
+        // A header made by a function of the site's own that reads the page's world: a cookie the page was given, and
+        // a seed it asked for once and keeps in its storage. Neither is sent as itself; both are mixed in.
+        "signed-reads" => {
+            let visitor = cookie(&headers, "vid").filter(|v| db.lock().expect("the site's state").issued.contains(v)).unwrap_or_else(|| {
+                let v = new_id(&db, "v_");
+                db.lock().expect("the site's state").issued.insert(v.clone());
+                v
+            });
+            let body = page("Search items", "<script src=\"/s/signed-reads.js\"></script>", "searchReading(q, show);");
+            ([(header::SET_COOKIE, format!("vid={visitor}; Path=/"))], body).into_response()
+        }
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -388,6 +411,29 @@ async fn a_script(Path(name): Path<String>) -> Response {
                fetch('/api/signed-own/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q) + mix(q + '|' + ts) } }).then(function (r) { return r.json(); }).then(done);\n\
              };\n\
              })();\n"),
+        "signed-reads.js" => js("(function () {\n\
+             function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n\
+             function vid() { var m = document.cookie.match(/(?:^|; )vid=([^;]*)/); return m ? m[1] : ''; }\n\
+             function send(q, done) {\n\
+               var ts = String(Date.now());\n\
+               var seed = localStorage.getItem('seed') || '';\n\
+               fetch('/api/signed-reads/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + seed + '|' + vid()) } }).then(function (r) { return r.json(); }).then(done);\n\
+             }\n\
+             window.searchReading = function (q, done) {\n\
+               if (localStorage.getItem('seed')) { send(q, done); return; }\n\
+               fetch('/api/signed-reads/seed', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (j) { localStorage.setItem('seed', j.seed); send(q, done); });\n\
+             };\n\
+             })();\n"),
+        "cipher.js" => js("(function () {\n\
+             function unpack(t) {\n\
+               var raw = atob(t), out = '';\n\
+               for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a);\n\
+               return JSON.parse(out);\n\
+             }\n\
+             window.searchCipher = function (q, done) {\n\
+               fetch('/api/cipher-answer/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n\
+             };\n\
+             })();\n"),
         "worker.js" => js("onmessage = function (e) { fetch('/api/worker/search?q=' + encodeURIComponent(e.data)).then(function (r) { return r.json(); }).then(function (d) { postMessage(d); }); };\n"),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -397,7 +443,7 @@ async fn a_script(Path(name): Path<String>) -> Response {
 async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let get = |k: &str| asked.get(k).cloned().unwrap_or_default();
     let q = get("q");
-    let site = db.lock().expect("the site's state");
+    let mut site = db.lock().expect("the site's state");
     match id.as_str() {
         "plain" | "frame" | "worker" => Json(results(&id, &q)).into_response(),
         "lies" => Json(results(&id, "kettle")).into_response(),
@@ -447,11 +493,46 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             }
             Json(results(&id, &q)).into_response()
         }
+        "signed-reads" => {
+            let (ts, sig) = (head(&headers, "x-ts").unwrap_or_default(), head(&headers, "x-sig").unwrap_or_default());
+            let visitor = cookie(&headers, "vid").unwrap_or_default();
+            if !site.issued.contains(&visitor) {
+                return refuse("no visitor the site gave a cookie to");
+            }
+            if !now_ish(&ts) {
+                return refuse("the clock reading is not the present");
+            }
+            // The seed is never sent: the signature is good only when it was mixed with a seed the site issued.
+            if !site.issued.iter().filter(|s| s.starts_with("sd_")).any(|seed| sig == mix(&format!("{ts}|{q}|{seed}|{visitor}"))) {
+                return refuse("the signature is not of this request");
+            }
+            Json(results(&id, &q)).into_response()
+        }
+        "pow" => {
+            let (challenge, nonce) = (get("c"), get("n"));
+            // A challenge answers once: the page is handed a fresh one each load, so the nonce must be searched for
+            // the challenge in front of it, never a nonce the walk already found for an older challenge.
+            if !site.issued.remove(&challenge) {
+                return refuse("the challenge is not one the site issued, or was already answered");
+            }
+            // Any count that meets the condition is one the site accepts: it checks the work, not the page's own count.
+            let digest = hex::encode(Sha256::digest(format!("{challenge}:{nonce}").as_bytes()));
+            if !nonce.bytes().all(|b| b.is_ascii_digit()) || !digest.starts_with("000") {
+                return refuse("the nonce is not a proof of work for the challenge");
+            }
+            Json(results(&id, &q)).into_response()
+        }
         "events" => {
             let body: String = records(&q).iter().map(|r| format!("data: {r}\n\n")).collect();
             ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
         }
         "base64-answer" => ([(header::CONTENT_TYPE, "text/plain")], base64::engine::general_purpose::STANDARD.encode(results(&id, &q).to_string())).into_response(),
+        "cipher-answer" => {
+            // The records, XORed with the key the page's own `unpack` knows, then base64: a reply only the site's
+            // own code reads. A standard base64-of-JSON reader decodes it to bytes that are not JSON.
+            let xored: Vec<u8> = results(&id, &q).to_string().bytes().map(|b| b ^ 0x5a).collect();
+            ([(header::CONTENT_TYPE, "text/plain")], base64::engine::general_purpose::STANDARD.encode(xored)).into_response()
+        }
         "json-lines" => {
             let body: String = records(&q).iter().map(|r| format!("{r}\n")).collect();
             ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
@@ -496,6 +577,16 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
             let sid = new_id(&db, "s_");
             db.lock().expect("the site's state").sessions.insert(sid.clone());
             ([(header::SET_COOKIE, format!("sid={sid}; Path=/; HttpOnly"))], Json(json!({ "started": true }))).into_response()
+        }
+        ("signed-reads", "seed") => {
+            let seed = new_id(&db, "sd_");
+            db.lock().expect("the site's state").issued.insert(seed.clone());
+            Json(json!({ "seed": seed })).into_response()
+        }
+        ("pow", "challenge") => {
+            let challenge = new_id(&db, "ch_");
+            db.lock().expect("the site's state").issued.insert(challenge.clone());
+            Json(json!({ "challenge": challenge })).into_response()
         }
         ("lookup", "suggest") => {
             let name = asked.get("q").cloned().unwrap_or_default();
@@ -559,6 +650,8 @@ pub struct Ran {
     /// The highest rung the call reached, and whether a browser ran for it (`made.jsonl`).
     pub rung: u8,
     pub browser: bool,
+    /// The rung of each step of the run that answered, in order, as `made.jsonl` writes them (the call's `steps`).
+    pub steps: Vec<u8>,
 }
 
 impl Ran {
@@ -635,7 +728,7 @@ pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, no
     let lines = run::made_log_in(&home);
     let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
     let route = store::load_route(&route.id).unwrap_or(route);
-    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser }, route))
+    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() }, route))
 }
 
 /// Runs one row in a scratch home of its own and says whether it passed, and why not.
@@ -753,6 +846,61 @@ mod tests {
         let bytes = answer.bytes().unwrap();
         assert_eq!(bytes[0], 0x83, "a map of three");
         assert!(bytes.windows(10).any(|w| w == b"kettle two"));
+    }
+
+    /// The rows of a value only the site's own code makes check what they are about: a search without it is refused,
+    /// and one made as the page makes it answers.
+    #[test]
+    fn the_site_refuses_a_search_its_own_code_did_not_make() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        // signed-reads: a visitor's cookie and a seed the site issued, mixed in as the page's function mixes them.
+        let page = http.get(format!("{base}/p/signed-reads?q=kettle")).send().unwrap();
+        let vid = page.headers().get("set-cookie").and_then(|v| v.to_str().ok()).and_then(|c| c.split(';').next()).and_then(|c| c.strip_prefix("vid=")).expect("the page gives a visitor cookie").to_string();
+        let seed: Value = http.post(format!("{base}/api/signed-reads/seed")).send().unwrap().json().unwrap();
+        let seed = seed["seed"].as_str().unwrap().to_string();
+        let ask = |sig: &str| http.get(format!("{base}/api/signed-reads/search?q=kettle")).header("cookie", format!("vid={vid}")).header("x-ts", &ts).header("x-sig", sig).send().unwrap().status();
+        assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|{vid}"))), 200, "signed as the page signs");
+        assert_eq!(ask(&mix(&format!("{ts}|kettle||{vid}"))), 403, "signed without the stored seed");
+        assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|"))), 403, "signed without the cookie");
+    }
+
+    /// The proof-of-work row: the site hands a challenge, and answers only a nonce whose hash of the challenge and it
+    /// opens with the zeros it asks. Any such nonce is accepted (the condition is the check), and one that does not
+    /// meet it, or a challenge the site never issued, is refused.
+    #[test]
+    fn the_site_refuses_a_proof_of_work_that_is_not_one() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        // A fresh challenge from the site's own endpoint, each one answering once.
+        let fresh = || {
+            let j: Value = http.get(format!("{base}/api/pow/challenge")).send().unwrap().json().unwrap();
+            j["challenge"].as_str().expect("the site issues a challenge").to_string()
+        };
+        let work = |c: &str| (0u64..).find(|n| hex::encode(Sha256::digest(format!("{c}:{n}").as_bytes())).starts_with("000")).unwrap();
+        let ask = |c: &str, n: String| http.get(format!("{base}/api/pow/search?q=kettle&c={c}&n={n}")).send().unwrap().status();
+        let (c1, c2) = (fresh(), fresh());
+        assert_eq!(ask(&c1, work(&c1).to_string()), 200, "a nonce that is a proof of work answers");
+        assert_eq!(ask(&c1, work(&c1).to_string()), 403, "a challenge already answered is refused: it answers once");
+        assert_eq!(ask(&c2, (work(&c2) + 1).to_string()), 403, "a count that does not meet the condition is refused");
+        assert_eq!(ask("ch_nothing", "0".into()), 403, "a challenge the site never issued is refused");
+    }
+
+    /// The ciphered-answer row: the reply is base64 of XORed JSON, which no standard reader reads as JSON, and the
+    /// records come back only when the site's own XOR is undone. The server check is the fixture's own encoding.
+    #[test]
+    fn the_cipher_answer_reply_is_not_json_until_the_sites_own_code_unpacks_it() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let raw = http.get(format!("{base}/api/cipher-answer/search?q=kettle")).send().unwrap().text().unwrap();
+        // A standard base64-of-JSON reader decodes it to bytes that are not JSON.
+        let bytes = base64::engine::general_purpose::STANDARD.decode(raw.trim()).expect("it is base64");
+        assert!(serde_json::from_slice::<Value>(&bytes).is_err(), "the decoded bytes are not JSON by themselves");
+        // Undo the XOR the page's own unpack does: now it is the records, saying the word back.
+        let unpacked: String = bytes.iter().map(|b| (b ^ 0x5a) as char).collect();
+        let v: Value = serde_json::from_str(&unpacked).expect("the site's own code reads it as JSON");
+        assert_eq!(v["results"][0]["title"], "kettle one");
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
@@ -902,7 +1050,7 @@ mod one_row {
                         let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect();
                         let body = route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) }));
                         let over_scripts: Vec<String> = route.body.as_ref().map(|b| b.tests.iter().flat_map(|t| t.over_scripts.clone()).collect()).unwrap_or_default();
-                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
+                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "made_steps": ran.steps, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
                     }
                 }
             };
