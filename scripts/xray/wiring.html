@@ -27,6 +27,10 @@ button:focus-visible,select:focus-visible,input:focus-visible,.hole:focus-visibl
 .rdraw{padding:4px 0 10px 24px;border-bottom:1px solid var(--ple)}
 .fn{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}.fn .who{color:var(--mute)}.gone{color:var(--bad)}
 .m-fell{background:var(--bad)}.m-open{background:var(--bad)}.m-frozen{background:var(--storage)}.m-ceiling{background:var(--warn)}.m-browser{background:var(--page)}.m-under{background:var(--clock)}.m-unknown{background:var(--unknown)}
+.m-refused-differs{background:var(--bad)}.m-refused-same{background:var(--warn)}.m-walked-session{background:var(--session)}
+.wire3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.wire3>div{border:1px solid var(--ple);border-radius:7px;padding:6px 8px;font-size:12px;overflow-wrap:anywhere}.wire3 b{font-size:11.5px}
+.wd{display:inline-block;font-size:10.5px;border-radius:9px;padding:0 6px;border:1px solid var(--bad);color:var(--bad);margin-right:4px;cursor:pointer}.wd.k-walked,.wd.k-reply{border-color:var(--warn);color:var(--warn)}
+.nm{display:inline-block;margin:1px 3px 1px 0;padding:0 4px;border-radius:4px;background:var(--ple)}.nm.off{outline:1px solid var(--bad)}
 main{padding:10px 18px 40px}
 .sub{color:var(--mute);margin:2px 0 6px;max-width:1100px}
 .leg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--mute);margin:6px 0}
@@ -90,13 +94,13 @@ const UI = {view: 'all', group: null, route: null, sideMode: 'graph', sideA: nul
 // route is opened, and again only when that route's own `sig` moved. A poll asks /version and nothing else when
 // nothing changed.
 const D = new Map(), DSIG = new Map();   // route key -> its detail, and the sig it was fetched at
-let ENG = {tips: {}, kinds: {}, why: {}};
+let ENG = {tips: {}, kinds: {}, why: {}, wire: {}};
 const PAGE = 40, STEPS = 12;
 const PREV = new Map(), CHANGED = new Map();
 const E = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const $ = id => document.getElementById(id);
 const COL = l => 'var(--' + l + ')';
-const FLAGMARK = {open: '?', frozen: '❄', ceiling: '▲', browser: 'B', fell: '⤓', under: '↓', unknown: '!'};
+const FLAGMARK = {open: '?', frozen: '❄', ceiling: '▲', browser: 'B', fell: '⤓', under: '↓', unknown: '!', 'refused-differs': '≠', 'refused-same': '=', 'walked-session': '◐'};
 const LVCOL = {break: 'var(--bad)', risk: 'var(--warn)', note: 'var(--mute)'};
 const RUNGCOL = r => r == null ? 'var(--fixed)' : ['var(--caller)', 'var(--answer)', 'var(--script)', 'var(--page)', 'var(--page)', 'var(--bad)'][Math.min(5, Math.max(0, r))];
 const worstOf = fs => { for (const lv of ['break', 'risk', 'note']) if ((fs || []).some(f => f.level === lv)) return lv; return null; };
@@ -123,7 +127,7 @@ async function need(keys) {
       const d = await (await fetch('/route?key=' + encodeURIComponent(k))).json();
       if (!d.route) return;
       D.set(k, d.route); DSIG.set(k, (summaryOf(k) || {}).sig);
-      if (d.engine) { ENG.tips = d.engine.tips; Object.assign(ENG.kinds, d.engine.kinds); Object.assign(ENG.why, d.engine.why); }
+      if (d.engine) { ENG.tips = d.engine.tips; Object.assign(ENG.kinds, d.engine.kinds); Object.assign(ENG.why, d.engine.why); Object.assign(ENG.wire, d.engine.wire || {}); }
     }));
   } finally { todo.forEach(k => fetching.delete(k)); }
   return true;
@@ -366,6 +370,7 @@ function viewOne() {
   html += `<p class="sub">Its calls (made.jsonl, oldest first): ${strip(r)}${r.walk ? ` · learned on walk <code>${E(r.walk)}</code>${r.capture ? ', its capture read' : ', no capture of it found'}` : ''}</p>`;
   const allF = findingsOf(r);
   if (allF.length) html += `<div class="card"><b>Findings</b> <span class="mute small">route-xray.py's catalogue, laid on what each is about. Click one for the engine's functions that decide it.</span><table>${allF.map(x => findingRow(r, x.f, x.where, x.key)).join('')}</table></div>`;
+  if (r.wire) html += wireHtml(r);
   if (r.slots && r.slots.length) html += `<p class="sub">Slots: ${r.slots.map(s => E(s.name) + (s.secret ? ' (secret)' : s.example ? ' = ' + E(s.example) : '')).join(', ')}</p>`;
   if (r.plan) html += `<p class="sub">Plan: ${E(r.plan.goal || '')} on ${E(r.plan.page || '')}; asked ${r.plan.asked.map(a => E(a.slot) + ' by ' + E(a.by)).join(', ')}</p>`;
   if (r.answer && r.answer.decode) html += `<p class="sub">The answer is decoded by a program (${r.answer.decode.bytes} bytes): ${E(r.answer.decode.evidence.join('; '))} ${srcButton(r, 'decode', 0, 0, 0)}</p>`;
@@ -388,6 +393,30 @@ function viewOne() {
     html += '</div>';
   });
   return html;
+}
+// Route to transport: per step of the last call, what the walk's browser sent, what the route says, what the call sent.
+function wireHtml(r) {
+  const w = r.wire, K = S.wire_kinds || {};
+  const names = (xs, other, lens) => (xs || []).map(n => `<span class="nm${other && !other.includes(n) ? ' off' : ''}" title="${lens && lens[n] != null ? lens[n] + ' chars' : ''}">${E(n)}</span>`).join('') || '<span class="mute">none</span>';
+  let html = `<div class="card"><b>Route to transport</b> <span class="mute small">the last call${w.last ? ' (' + (w.last.ok ? 'answered' : 'failed') + ', rung ' + w.last.rung + (w.last.browser ? ', a browser ran' : '') + ')' : ' (never called)'}, step by step: what the walk's browser sent, what the route says to send, what the call sent. Names and lengths only; an edged name is one the other side lacks. Click a difference for the engine's functions that build that part.</span>`;
+  for (const n of w.not_recorded || []) html += `<p class="small mute">Not recorded: ${E(n)}</p>`;
+  const b = w.build || {};
+  html += `<p class="small mute">Transport: ${b.emulation ? E(b.emulation) + ' emulation' : 'emulation not read'}${b.ech_grease ? ', ECH GREASE' : ''}${b.alps ? ', ALPS' : ''}${b.sigalgs ? ', the minting Chrome\'s signature algorithms' : ''}; ClientHello ${b.measured ? 'measured once against the minting Chrome (' + E(b.measured) + ')' : 'not measured in this source'}, its patch ${b.vendored ? 'vendored into this build' : 'not vendored here'}; per call: not recorded${(w.tls || []).length ? '. The log: ' + w.tls.map(E).join('; ') : ''}.${w.block && w.block.overlap ? ' Another call ran beside it: its log lines are matched by address.' : ''}${w.block && w.block.failed ? ' The call said: <code>' + E(w.block.failed) + '</code>' : ''}</p>`;
+  for (const st of w.steps || []) {
+    const B = st.browser, C = st.call, R = st.route;
+    html += `<div class="card step"><h3>${E(st.n)}. ${E(st.method)} ${E(st.host)}${E(st.path)}${st.off_route ? ' <span class="tag">refused, not a step of the route as it stands</span>' : ''}${st.reply ? ` <span class="tag" style="${st.reply.reads === 'answered' ? '' : 'color:var(--bad);border-color:var(--bad)'}">${E(st.reply.status)} ${E(st.reply.words)}</span>` : ''}</h3>` +
+      (st.diffs.length ? '<p class="small">' + st.diffs.map(d => `<span class="wd k-${E(d.kind)}" data-wire="${E(d.kind)}" title="${E(d.why)}">${E(K[d.kind] || d.kind)}${d.name ? ': ' + E(d.name) : ''}</span>`).join('') + '</p>' : '<p class="small mute">No difference in what is recorded.</p>') +
+      `<div class="wire3"><div><b>the walk's browser</b>${B ? `<br><span class="mute">${B.from === 'wire' ? "Chrome's wire headers" : "the page's request"}, ${E(B.proto || 'protocol not recorded')}, ${B.order === false ? 'order not kept by the capture' : 'in order'}${B.status != null ? ', answered ' + B.status : ''}</span><br>${names(B.names, C ? C.names : null, B.lens)}<br><span class="mute">cookies:</span> ${names(B.cookies, C && C.cookies)}` : '<br><span class="mute">not in the capture</span>'}</div>` +
+      `<div><b>the route says</b><br>${(R.headers.length + R.cookies.length) ? R.headers.concat(R.cookies).map(h => `<span class="nm" title="${E(h.source)}">${E(h.name)}</span><span class="small mute">${E(h.source)}</span>`).join('<br>') : '<span class="mute">no header or cookie hole</span>'}</div>` +
+      `<div><b>what the call sent</b>${C ? `<br><span class="mute">${E(C.from)}${C.note ? ': ' + E(C.note) : ''}${C.proto ? ', ' + E(C.proto) : ''}${C.status != null ? ', answered ' + C.status : ''}</span><br>${names(C.names, B ? B.names : null, C.lens)}<br><span class="mute">cookies:</span> ${C.cookies ? names(C.cookies, B && B.cookies) : '<span class="mute">not recorded</span>'}` : '<br><span class="mute">not recorded</span>'}</div></div></div>`;
+  }
+  return html + '</div>';
+}
+function openWire(kind) {
+  const fs = (ENG.wire || {})[kind], K = S.wire_kinds || {};
+  $('dbody').innerHTML = `<h3>${E(K[kind] || kind)}</h3><p class="small">The engine's functions that build this part of a request${Object.keys(ENG.tips || {}).length ? ' (' + Object.entries(ENG.tips).map(([k, v]) => E(k) + ' at ' + E(v)).join(' · ') + ')' : ''}. Read these before naming a cause; the fix goes in one of them, never in the route.</p>` +
+    (fs ? `<div class="card">${fnList(fs, 12)}</div>` : '<p class="small mute">The engine was not read (wiring.py --no-engine), or the server is older than this page.</p>');
+  $('drawer').classList.add('on'); $('drawer').focus();
 }
 function holeRow(r, si, h, hi) {
   const main = h.layers.length ? h.layers[0].layer : (h.open ? 'bad' : 'fixed');
@@ -635,8 +664,9 @@ setInterval(() => { // let a lit hole go dark again
 
 // ---------------------------------------------------------------------------------------------- input
 document.addEventListener('click', ev => {
-  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],[data-finding],[data-stepf],[data-pickf],[data-page],[data-expand],[data-more],#close,#theme');
+  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],[data-finding],[data-stepf],[data-pickf],[data-page],[data-expand],[data-more],[data-wire],#close,#theme');
   if (!t) return;
+  if (t.dataset.wire) { ev.preventDefault(); return openWire(t.dataset.wire); }
   if (t.dataset.hole !== undefined) { ev.preventDefault(); return openHole(t); }
   if (t.dataset.finding) { ev.preventDefault(); return openFinding(t.dataset.finding); }
   if (t.dataset.stepf) { ev.preventDefault(); const [rk, by, si] = t.dataset.stepf.split('|'); return openFinding([rk, by, si, 's', 0].join('|')); }
@@ -695,7 +725,7 @@ function toHash() {
     if (await need(wanted())) { noteChanges(true); render(); }
   } else {
     for (const k in S.details || {}) D.set(k, S.details[k]);
-    if (S.engine) ENG = Object.assign({tips: {}, kinds: {}, why: {}}, S.engine);
+    if (S.engine) ENG = Object.assign({tips: {}, kinds: {}, why: {}, wire: {}}, S.engine);
     noteChanges(true); render();
   }
   if (UI.hole) { const el = [...document.querySelectorAll('[data-hole]')].find(x => x.dataset.hole === UI.hole); if (el) openHole(el); }
