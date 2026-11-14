@@ -81,6 +81,22 @@ impl route::World for Calling<'_> {
         let site = |origin: &str| url::Url::parse(origin).ok().and_then(|u| u.host_str().map(crate::identity::site_of));
         site(a).is_some() && site(a) == site(b)
     }
+    /// A program of the site's own (rung 2) runs in the sandbox as the node's caller runs it (`generated::compute`),
+    /// given the request as it stands and the session's cookies, with what the page kept in its storage as the
+    /// session holds it. None where it fails or no runtime is on the machine: the step is made a rung down.
+    fn program(&mut self, source: &str, sent: &route::Built) -> Option<String> {
+        let request = crate::replay::Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
+        let mut storage = crate::sandbox::Storage::default();
+        for (name, value) in self.jar {
+            if let Some(key) = name.strip_prefix("localStorage:") {
+                storage.local.insert(key.to_string(), value.clone());
+            } else if let Some(key) = name.strip_prefix("sessionStorage:") {
+                storage.session.insert(key.to_string(), value.clone());
+            }
+        }
+        let env = crate::generated::Environment { storage, ..Default::default() };
+        crate::generated::compute(source, &request, &sent.cookies(), &env)
+    }
 }
 
 /// What a call of a body came to: the answer step's reply, and where each step's reply sits in the recording
@@ -244,6 +260,46 @@ mod tests {
         let mut site = Echo(None);
         call(&body, &asked("sofa"), &jar, 0, &mut site).expect("called");
         assert_eq!(site.0.as_deref(), Some(now));
+    }
+
+    /// A body whose value only the site's own function makes (rung 2) is called by the learner's own caller: the
+    /// program runs for the request as it stands, so the four tests and shrinking can ask such a body, and a call for
+    /// a word neither walk sent is signed for that word.
+    #[test]
+    fn the_learners_caller_runs_a_program_of_the_sites_own() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the program-caller test is skipped");
+            return;
+        }
+        use crate::lab::synth::tests::mix;
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q) + mix(q + '|' + ts) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str| {
+            let sig = format!("{}{}", mix(&format!("{ts}|{q}")), mix(&format!("{q}|{ts}")));
+            trace(vec![seen("GET", &format!("https://sign.example/api/search?q={q}&_={ts}"), &[("x-ts", ts), ("x-sig", &sig)], None, r#"{"results":[{"name":"one"}]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120"), walked("desk", "1794398401877"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let line = SCRIPT.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = SCRIPT.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        let producer = crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(SCRIPT, line, col).expect("the frame sits in its script"), frame: true };
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(producer), vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())]);
+        let body = compile::route(&lab, 0, "sign.example").expect("the search is a call");
+        assert!(body.holds_code(), "x-sig is the site's own function");
+        struct Checks(Option<bool>);
+        impl Site for Checks {
+            fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+                let head = |k: &str| built.headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                let q = built.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()).unwrap_or_default();
+                let (ts, sig) = (head("x-ts"), head("x-sig"));
+                self.0 = Some(sig == format!("{}{}", mix(&format!("{ts}|{q}")), mix(&format!("{q}|{ts}"))));
+                let mut e = seen("GET", built.url.as_str(), &[], None, r#"{"results":[{"name":"teapot one"}]}"#);
+                e.url = built.url.clone();
+                Said::Reply { at: None, reply: e }
+            }
+        }
+        let mut site = Checks(None);
+        call(&body, &asked("teapot"), &HashMap::new(), 1_794_398_500_000, &mut site).unwrap_or_else(|stopped| panic!("{stopped:?}"));
+        assert_eq!(site.0, Some(true), "the signature is the site's own, for the word asked and the clock sent");
     }
 
     /// The learner's own pick, written as a route: the search, which both walks made and whose reply says each

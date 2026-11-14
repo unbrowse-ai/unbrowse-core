@@ -1255,7 +1255,7 @@ pub(crate) mod tests {
 
     /// The FNV-shaped mixer `/s/signed-own.js` ships, in Rust, so a fixture's header is the one the script makes.
     /// `charCodeAt` reads UTF-16 units, as `encode_utf16` does.
-    fn mix(s: &str) -> String {
+    pub(crate) fn mix(s: &str) -> String {
         let mut h: u32 = 0x811c_9dc5;
         for c in s.encode_utf16() {
             h ^= u32::from(c);
