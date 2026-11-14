@@ -98,8 +98,10 @@ dom=${UNBROWSE_DOM_MODULE:-}
 done
 
 # Node env: nothing of the caller's. UNBROWSE_PORT stays unset, since it rewrites settings to the default.
+# Run as `in_place=1 in_scratch …` it takes the shell's place (`exec`): a subshell started for it would wait beside the
+# node for as long as the node runs, a copy of this script per node started.
 in_scratch() {
-  env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+  ${in_place:+exec} env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
     UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
@@ -132,8 +134,9 @@ GUARD
 chmod +x "$dir/guard-browser"
 
 # The node's own pid goes in node.pid, not a background function's subshell: `kill` has to reach the node, and a run measures it.
+# The subshell becomes the node (`in_place`), so no copy of this script is left waiting behind it.
 start() {
-  in_scratch sh -c 'echo $$ > "$0"; exec nohup "$1"' "$dir/node.pid" "$node" >> "$dir/node.log" 2>&1 &
+  (in_place=1 in_scratch sh -c 'echo $$ > "$0"; exec nohup "$1"' "$dir/node.pid" "$node" >> "$dir/node.log" 2>&1) &
 }
 
 wait_for() {
