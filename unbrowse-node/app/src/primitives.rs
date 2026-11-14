@@ -1195,6 +1195,9 @@ mod one_row {
             std::env::set_var("UNBROWSE_SENT_LOG", &log);
             log
         });
+        // Each browser the run launches is said on the log as the node says it (`browser {"launched"…}`), so a row's
+        // launches are the lines after its `== row` line; the records are kept beside the table.
+        let _ = agent_browser_core::cdp::launched::keep_records_in(std::path::Path::new(&format!("{}.launches", table.to_string_lossy())));
         let base = site();
         let mut lines = Vec::new();
         for r in matrix().into_iter().filter(|r| std::env::var("MATRIX_ROWS").map_or(true, |only| only.split(',').any(|id| id == r.id))) {
