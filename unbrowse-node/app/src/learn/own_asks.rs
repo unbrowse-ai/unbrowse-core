@@ -4,6 +4,7 @@
 //! - `UNBROWSE_NO_SECOND_LOOK`: the second walk a just-learned route is held to (`verify_learned`).
 //! - `UNBROWSE_NO_NONSENSE`: the probes that send the site a made-up value to see whether a call hears its caller.
 //! - `UNBROWSE_NO_SHRINK`: the leave-one-out asks that find the least of a walk's chain the site still answers.
+//! - `UNBROWSE_NO_TRY`: the page tried again behind a route that needed it (`try_the_page_later`).
 //!
 //! A switch set to anything but empty or `0` holds its family. A held ask is skipped where it would be made, and one
 //! line says so (`   [own-ask] held: <family> at <function>`) on the node's log, so the x-ray and the A/B can count it.
@@ -14,6 +15,7 @@ pub enum Ask {
     SecondLook,
     Nonsense,
     Shrink,
+    Try,
 }
 
 impl Ask {
@@ -23,6 +25,7 @@ impl Ask {
             Ask::SecondLook => "UNBROWSE_NO_SECOND_LOOK",
             Ask::Nonsense => "UNBROWSE_NO_NONSENSE",
             Ask::Shrink => "UNBROWSE_NO_SHRINK",
+            Ask::Try => "UNBROWSE_NO_TRY",
         }
     }
 
@@ -32,6 +35,7 @@ impl Ask {
             Ask::SecondLook => "second-look",
             Ask::Nonsense => "nonsense",
             Ask::Shrink => "shrink",
+            Ask::Try => "try",
         }
     }
 }
@@ -139,7 +143,7 @@ mod tests {
     use super::*;
 
     /// Every family a switch holds.
-    const EVERY: &[Ask] = &[Ask::SecondLook, Ask::Nonsense, Ask::Shrink];
+    const EVERY: &[Ask] = &[Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try];
 
     #[test]
     fn the_switch_is_off_unless_set() {
