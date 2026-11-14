@@ -459,6 +459,48 @@ mod tests {
         assert!(kept.exists());
     }
 
+    /// One window waits for a person at a site: a second walk of the site that meets the same check opens none. Over
+    /// every site no more than a few wait, and a window past that takes the place of the one that has waited longest.
+    #[test]
+    fn one_window_waits_at_a_site_and_the_longest_waiting_gives_way() {
+        assert_eq!(admit(&[], "shop.example", 3), Some(0), "the first window waits");
+        assert_eq!(admit(&["shop.example"], "shop.example", 3), None, "a second at the same site is not opened");
+        assert_eq!(admit(&["shop.example"], "news.example", 3), Some(0));
+        assert_eq!(admit(&["a.example", "b.example", "c.example"], "d.example", 3), Some(1), "the longest-waiting gives way");
+        assert_eq!(admit(&["a.example", "b.example", "c.example"], "b.example", 3), None, "full or not, a site has one");
+        assert_eq!(admit(&["a.example", "b.example", "c.example", "d.example"], "e.example", 3), Some(2));
+        assert_eq!(admit(&["a.example"], "b.example", 0), Some(1), "a window always may wait: it takes the only place");
+    }
+
+    /// The places as a node keeps them: a failing call asked a hundred times leaves one window, the fourth site's
+    /// window tells the first to close, and a window that has closed gives its place up for the site's next.
+    #[test]
+    fn a_site_asked_again_and_again_holds_one_window() {
+        let told = |w: &std::sync::Arc<std::sync::atomic::AtomicBool>| w.load(std::sync::atomic::Ordering::Relaxed);
+        let first = wait_for_a_person_at("one.waits.example").expect("the first window waits");
+        for _ in 0..100 {
+            assert!(wait_for_a_person_at("one.waits.example").is_none(), "the site already has its window");
+        }
+        assert!(!told(&first));
+        let second = wait_for_a_person_at("two.waits.example").unwrap();
+        let third = wait_for_a_person_at("three.waits.example").unwrap();
+        assert!(!told(&first) && !told(&second) && !told(&third), "three may wait");
+        let fourth = wait_for_a_person_at("four.waits.example").unwrap();
+        assert!(told(&first), "the one that waited longest is told to close");
+        assert!(!told(&second) && !told(&third) && !told(&fourth));
+        // The first is gone from the places already, so its site may have a window again; that takes the second's.
+        let again = wait_for_a_person_at("one.waits.example").expect("its place was given up");
+        assert!(told(&second));
+        // A window that closed by itself gives its place up.
+        no_longer_waiting(&third);
+        assert!(wait_for_a_person_at("three.waits.example").is_some());
+        for word in [&first, &second, &third, &fourth, &again] {
+            no_longer_waiting(word);
+        }
+        assert_eq!(site_walked("https://Shop.Example/search?q=a"), "shop.example");
+        assert_eq!(site_walked("https://shop.example:8443/x"), "shop.example", "a site is its host, whatever the port");
+    }
+
     #[test]
     fn a_handoff_ends_when_the_person_finishes_closes_or_never_comes() {
         assert_eq!(handoff_end(false, Some("challenge"), false), None, "still at the door");
@@ -1063,15 +1105,68 @@ fn run_handoff(
     end
 }
 
+/// A window this process has left open for a person: the site it was opened at, and the word that tells it to close.
+struct Waiting {
+    site: String,
+    give_way: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The windows waiting for a person, the one that has waited longest first. A node asked again and again for a site
+/// that wants a person would otherwise open a window each time: each waits out its own time, and a call that fails
+/// every minute and a half keeps seven of them up for as long as it is asked (an owner's node was found holding 46).
+static WAITING: std::sync::Mutex<Vec<Waiting>> = std::sync::Mutex::new(Vec::new());
+
+/// The most windows that wait for a person at once, over every site. One person passes one check at a time; a window
+/// past this takes the place of the one that has waited longest.
+const MOST_WAITING: usize = 3;
+
+/// What a walk does that would leave a window open for a person at `site`, given the sites windows already wait at
+/// (longest first). `None`: one already waits at this site, and it is the window the person is to use, so this walk
+/// opens no second. Otherwise the walk's window waits, and the answer is how many of the longest-waiting give way so
+/// that no more than `most` wait.
+fn admit(waiting: &[&str], site: &str, most: usize) -> Option<usize> {
+    if waiting.contains(&site) {
+        return None;
+    }
+    Some((waiting.len() + 1).saturating_sub(most.max(1)))
+}
+
+/// Takes a place among the waiting windows for a window at `site`, telling the longest-waiting to close if there
+/// are too many. Answers the word this window is told to close by, or `None` when a window already waits at the site.
+fn wait_for_a_person_at(site: &str) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let sites: Vec<&str> = waiting.iter().map(|w| w.site.as_str()).collect();
+    let give_way = admit(&sites, site, MOST_WAITING)?;
+    for gone in waiting.drain(..give_way) {
+        gone.give_way.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let word = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    waiting.push(Waiting { site: site.to_string(), give_way: word.clone() });
+    Some(word)
+}
+
+/// Gives up a window's place among the waiting: it has closed, however it came to.
+fn no_longer_waiting(word: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| !std::sync::Arc::ptr_eq(&w.give_way, word));
+}
+
+/// The site a walk of `url` is at, as the waiting windows are told apart: its host.
+fn site_walked(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).unwrap_or_else(|| url.to_string())
+}
+
 /// Leaves a headed browser open for a person, on a thread of its own: the walk's caller may drop its runtime as soon
 /// as the walk returns, and the window must outlive it. The thread reads the walked tab (`target`) once a second over a
 /// connection of its own; when the person finishes there, the window is closed through Chrome, so a remembered
-/// profile writes what they did, and anything left is killed.
+/// profile writes what they did, and anything left is killed. `give_way` is its place among the waiting windows
+/// ([`wait_for_a_person_at`]): told to give way, it closes as one nobody came to, and its place is given up when it
+/// closes, however that happens.
 fn leave_open_for_a_person(
     chrome: crate::cdp::chrome::ChromeProcess,
     target: Option<String>,
     throwaway: Option<String>,
     ttl: std::time::Duration,
+    give_way: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         use crate::cdp::client::CdpClient;
@@ -1102,7 +1197,7 @@ fn leave_open_for_a_person(
         let chrome = std::cell::RefCell::new(Some(chrome));
         let end = run_handoff(
             ttl,
-            || chrome.borrow_mut().as_mut().is_none_or(|c| c.has_exited()),
+            || give_way.load(std::sync::atomic::Ordering::Relaxed) || chrome.borrow_mut().as_mut().is_none_or(|c| c.has_exited()),
             &mut look,
             |end| {
                 let Some(mut c) = chrome.borrow_mut().take() else { return };
@@ -1120,6 +1215,7 @@ fn leave_open_for_a_person(
             },
             throwaway.as_deref(),
         );
+        no_longer_waiting(&give_way);
         if end == HandoffEnd::Finished {
             eprintln!("   [mint] the person finished in the window left open for them: it is closed");
         }
@@ -2097,8 +2193,18 @@ async fn walk_tab(
                     .ok()
                     .and_then(|v| v.pointer("/targetInfo/targetId").and_then(|t| t.as_str()).map(String::from));
                 let throwaway = opts.adopt.as_ref().and(opts.profile.clone());
-                leave_open_for_a_person(c, target, throwaway, crate::cdp::chrome::HANDOFF_TTL);
-                format!("browser left open for verification; reconnect at {endpoint}")
+                // One window waits for a person at a site. A walk that meets the same check while one waits opens no
+                // second: its browser closes, and the caller's own guard removes the throwaway it was opened in.
+                match wait_for_a_person_at(&site_walked(&opts.url)) {
+                    Some(give_way) => {
+                        leave_open_for_a_person(c, target, throwaway, crate::cdp::chrome::HANDOFF_TTL, give_way);
+                        format!("browser left open for verification; reconnect at {endpoint}")
+                    }
+                    None => {
+                        drop(c);
+                        "a window is already open for a person at this site, so this browser is closed".to_string()
+                    }
+                }
             } else if asked >= ASKS {
                 // Every browser the walk can be has asked: this is the site's answer, not another question.
                 drop(c);
