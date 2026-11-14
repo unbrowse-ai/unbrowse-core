@@ -605,6 +605,34 @@ mod tests {
         assert_eq!(learned.body.asked(), ["q"]);
     }
 
+    /// A place one walk cannot explain is sent as walked, plain: "open" is a mark for the learner, for a second
+    /// sighting to settle, and never a reason for a browser at call time. Found on a bank site driven by hand, where
+    /// a one-walk body sent its call through the browser (35 to 64 s) where the classifier's answered plain in 1.3 s.
+    #[test]
+    fn a_place_one_walk_cannot_explain_is_sent_as_walked_and_never_asks_for_a_browser() {
+        use crate::lab::sighting::tests::call;
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://shop.example/p/search?q=lamp", &[], None, "<html></html>"),
+                call("POST", "https://shop.example/api/search", &[("content-type", "application/json, application/json"), ("x-client-build", "2611")], Some(r#"{"q":"lamp","v":"x9"}"#), r#"{"items":[{"name":"Desk lamp"}]}"#),
+            ],
+            inputs: vec![crate::trace::Input::new("q", "lamp")],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path() == "/api/search";
+        let learned = body_by_example(&first, "https://shop.example/p/search?q=lamp", &[], is_target, None).expect("one walk writes a body");
+        let step = learned.body.steps.iter().find(|s| s.url.contains("/api/search")).expect("the search is a step");
+        let open: Vec<_> = step.holes.iter().filter(|h| h.open).collect();
+        assert!(!open.is_empty(), "the walk leaves something unexplained: {}", serde_json::to_string(&learned.body).unwrap());
+        for hole in &open {
+            assert_eq!(hole.ways[0].rung, 0, "{} is sent as walked, plain", hole.at);
+        }
+        assert!(!step.page, "an open place is no reason for the page to make the step");
+        if let Ok(graph) = crate::body::to_graph(&learned.body) {
+            assert!(graph.steps.iter().all(|s| !s.needs_browser && !s.is_page_signed()), "said as a graph, no step asks for a browser");
+        }
+    }
+
     /// Without a JavaScript runtime the sending script's constants and functions are not searched, so a header the
     /// script makes stays open: a learn says one line that names which, and says why. A machine with a runtime, or a
     /// call that left no such header open, says nothing.
