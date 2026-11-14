@@ -117,6 +117,13 @@ class Fake(unittest.TestCase):
         self.assertEqual(len([e for e in self.events(path) if e['ev'] == 'step.started']), len(starts))
         code, sc, _ = self.h('score', rid)
         self.assertEqual(sc[0]['score']['right'], 4)
+        # The resource audit's fields, on every line, with what could not be read said.
+        c = lines[0]['cost']
+        self.assertEqual((c['cost.browsers_left'], c['cost.browser_launches']), (0, 0))
+        self.assertGreater(c['cost.reply_bytes'], 0)
+        self.assertIsNotNone(c['cost.ms_call'])
+        self.assertIn('cost.floor_ms_call', lines[0]['cost_unread'])
+        self.assertEqual(sc[0]['score']['browsers_left'], 0)
 
     def test_a_kill_that_cannot_be_caught_is_reaped_by_the_next_command(self):
         rid, path = self.new()

@@ -26,7 +26,13 @@ def metrics(run, keys=None):
     st = run.state()
     done = {k: v for k, v in st['done'].items() if keys is None or k in keys}
     m = {'steps': len(done), 'right': 0, 'warm_browser': 0, 'over_ceiling': 0, 'new_breaks': 0, 'page_loads': 0,
-         'site_requests': 0, 'learns': 0, 'first_reply_ms': 0, 'second_reply_ms': 0, 'usd': 0.0}
+         'site_requests': 0, 'learns': 0, 'first_reply_ms': 0, 'second_reply_ms': 0, 'usd': 0.0,
+         'browsers_left': 0, 'browser_launches': 0, 'own_asks': 0, 'over_budget': 0, 'over': {}}
+    budgets = {k: v for k, v in ((run.meta.get('rule') or {}).get('budgets') or {}).items() if k.startswith('cost.')}
+    if not budgets:  # a run made before budgets were stated: read it under today's, and say so
+        import json, os
+        budgets = {k: v for k, v in (json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rule.json'))).get('budgets') or {}).items() if k.startswith('cost.')}
+        m['budgets_from'] = "rule.json as it is now: the run's own rule stated none"
     cases = {}
     for k, l in done.items():
         ok = right(run, k, l, st['judged'])
@@ -54,7 +60,22 @@ def metrics(run, keys=None):
         elif l['value'] == 'second' or (l['value'] == 'row' and l.get('ms_second')):
             m['second_reply_ms'] += l.get('ms_second') or l.get('reply_ms') or l.get('ms') or 0
         m['usd'] += l.get('usd') or 0
+        c = l.get('cost')
+        if c is None:  # a line written before the cost block: read from the step's kept folder
+            import steps as S
+            st_ = run.step(k)
+            c = S.cost(l, st_, run.step_dir(k))[0] if st_ else {}
+        m['browsers_left'] += c.get('cost.browsers_left') or l.get('browsers_left') or 0
+        m['browser_launches'] += c.get('cost.browser_launches') or 0
+        m['own_asks'] += c.get('cost.own_asks') or 0
+        for field, spec in budgets.items():
+            v, cap = c.get(field), spec.get('budget') if isinstance(spec, dict) else None
+            if isinstance(v, (int, float)) and isinstance(cap, (int, float)) and v > cap:
+                m['over_budget'] += 1
+                m['over'].setdefault(field, 0)
+                m['over'][field] += 1
     learns = max(m['learns'], 1)
+    m['browser_launches_per_learn'] = round(m['browser_launches'] / learns, 2)
     m['page_loads_per_learn'] = round(m['page_loads'] / learns, 2)
     m['site_requests_per_learn'] = round(m['site_requests'] / learns, 2)
     m['usd'] = round(m['usd'], 4)

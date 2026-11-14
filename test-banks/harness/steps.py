@@ -376,3 +376,62 @@ def xray(after, before):
         return counts, {'lines': lines, 'new_breaks': breaks}
     except Exception as e:  # a check that did not run is not a pass: say so
         return {'error': '%s: %s' % (type(e).__name__, e)}, None
+
+
+# ------------------------------------------------------------------------------------------------ the cost
+WARM_VALUES = ('second', 'nonsense', 'third')
+
+
+def launches_in(after):
+    """Browsers launched in a step: the scratch node's guard writes a line for each headless launch it lets through
+    (`chrome_headless_launch`, guard.log); a node that keeps launch records writes one a launch under
+    `browsers-launched/`. None where neither was kept."""
+    guard = os.path.join(after, 'guard.log')
+    if os.path.isfile(guard):
+        with open(guard, errors='replace') as f:
+            return sum(1 for l in f if l.startswith('chrome_headless_launch') or l.startswith('chrome_headed_launch'))
+    rec = os.path.join(after, 'home', 'node', 'browsers-launched')
+    if os.path.isdir(rec):
+        return len(os.listdir(rec))
+    return None
+
+
+def cost(line, step, out):
+    """The step's cost under the resource audit's names (docs/PERFORMANCE.md on the x-ray branch, "Budgets as score
+    fields"). A field the harness cannot read is None, and `unread` says why: never a guess."""
+    after = os.path.join(out, 'after')
+    value = step['value']
+    reply = os.path.join(out, 'reply.json')
+    reply_bytes = None
+    if os.path.isfile(reply):
+        try:
+            reply_bytes = len(json.dumps(json.load(open(reply)).get('reply'), ensure_ascii=False, separators=(',', ':')).encode())
+        except (OSError, ValueError):
+            pass
+    c = {
+        'cost.browsers_left': line.get('browsers_left'),
+        'cost.browser_launches': launches_in(after),
+        'cost.page_loads': line.get('page_loads'),
+        'cost.own_asks': line.get('own_n'),
+        'cost.site_requests_per_call': line.get('site_requests') if value in WARM_VALUES else None,
+        'cost.ms_first_reply': (line.get('reply_ms') if value == 'first' else line.get('ms_first') if value == 'row' else None),
+        'cost.floor_ms_first_reply': None,
+        'cost.ms_call': (line.get('reply_ms') if value in WARM_VALUES else line.get('ms_third') if value == 'row' else None),
+        'cost.floor_ms_call': None,
+        'cost.reply_bytes': reply_bytes,
+        'cost.tools_bytes': None,
+        'cost.rss_mb_idle': None,
+        'cost.rss_mb_after_100': None,
+    }
+    unread = {
+        'cost.floor_ms_first_reply': 'the harness times no bare Chrome load of the page',
+        'cost.floor_ms_call': 'the harness sends no curl of the warm request',
+        'cost.tools_bytes': 'a bank or matrix step makes no MCP session; a user goal\'s transcript holds the list',
+        'cost.rss_mb_idle': 'the harness samples no RSS',
+        'cost.rss_mb_after_100': 'the harness makes no 100 calls',
+    }
+    if c['cost.own_asks'] is None and step['kind'] == 'bank':
+        unread['cost.own_asks'] = 'the node does not tag its own requests in sent.jsonl apart from the agent\'s (gaps G14)'
+    if c['cost.browser_launches'] is None:
+        unread['cost.browser_launches'] = 'no guard.log and no browsers-launched records were kept for this step'
+    return c, {k: v for k, v in unread.items() if c.get(k) is None}
