@@ -34,6 +34,9 @@ impl World for Only {
     fn same_site(&self, _: &str, _: &str) -> bool {
         false
     }
+    fn program_reading(&mut self, _: &str, _: &unbrowse_route::Built, _: &[(unbrowse_route::Reach, Option<String>)]) -> Option<String> {
+        Some("made".into())
+    }
 }
 
 fn eval(expr: &Expr, slot: &str, value: &str) -> Result<Outcome, Why> {
@@ -120,4 +123,34 @@ fn a_routes_meaning_reads_back_and_an_empty_one_is_left_out() {
     assert_eq!(serde_json::from_value::<Meaning>(said).unwrap(), meaning);
     assert!(Meaning::default().is_empty());
     assert!(serde_json::from_value::<Meaning>(serde_json::json!({ "kinds": { "when": "weekday" } })).is_err(), "a kind this node does not know does not read");
+}
+
+/// Every new operation reports its rung through the one counter (`Built::rung`), whatever rung its way was written
+/// with: the site's format of a value 0, a table's code 1, a searched-for count 1, a fed program of the site's own 2.
+#[test]
+fn every_new_operation_reports_its_rung_through_the_one_counter() {
+    use unbrowse_route::{Algo, Feed, Hole, Place, Reach, Step, Way};
+    let rung_of = |expr: Expr| {
+        let step = Step {
+            id: "x0".into(),
+            method: "GET".into(),
+            url: "https://shop.example/api/search?v=x".into(),
+            holes: vec![Hole { at: Place::Query("v".into()), ways: vec![Way { rung: 0, expr }], over: false, open: false }],
+            body: None,
+            expect: 200,
+            script: None,
+            page: false,
+            writes: false,
+            on_load: false,
+            sets_cookie: false,
+            lifetime: None,
+            shape: None,
+        };
+        unbrowse_route::fill::request(&step, &mut Only(vec![("q".into(), "2026-11-07".into()), ("city".into(), "Porto".into())])).expect("it builds").rung()
+    };
+    let format = Expr::Format { of: slot("q"), read: Pattern::Time { form: "{yyyy}-{mm}-{dd}".into() }, write: Pattern::Time { form: "{dd}/{mm}/{yyyy}".into() } };
+    let lookup = Expr::Lookup { rows: vec![serde_json::json!({ "name": "Porto", "code": "OPO" })], fits: Fits::Equals { at: "/name".into(), is: slot("city") }, take: "/code".into() };
+    let solve = Expr::Solve { algo: Algo::Sha256, before: Box::new(Expr::text("ch:")), after: Box::new(Expr::text("")), zeros: 1 };
+    let reading = Expr::ProgramReading { source: "function sign(ctx) { return 'x'; }".into(), reads: vec![Feed { read: Reach::Local("seed".into()), from: Expr::text("s") }], evidence: None };
+    assert_eq!([rung_of(format), rung_of(lookup), rung_of(solve), rung_of(reading)], [0, 1, 1, 2]);
 }

@@ -99,7 +99,7 @@ pub fn start<'s>(step: &'s Step, world: &mut dyn World) -> Result<Draft<'s>, Stu
             match way.expr.eval(&mut Cx { world: &mut *world, host: host.as_deref(), sent: None }) {
                 Ok(Outcome::Is(value)) => {
                     values.push((hole.at.clone(), value));
-                    made.push((hole.at.clone(), way.rung));
+                    made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
                 }
                 Ok(Outcome::Unset) => unset.push(&hole.at),
                 Ok(Outcome::Absent) => {}
@@ -170,7 +170,7 @@ impl Draft<'_> {
                             // A value made over the request and sent in its body would change what it was made over.
                             _ => return Err((Stuck { at: Some(hole.at.clone()), why: Why::Needs(5) }, built)),
                         }
-                        built.made.push((hole.at.clone(), way.rung));
+                        built.made.push((hole.at.clone(), way.rung.max(way.expr.least_rung())));
                     }
                     Ok(_) => {}
                     Err(why) => {
