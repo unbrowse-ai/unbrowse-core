@@ -17,7 +17,8 @@
 # folder that keeps the test identity between runs: the scratch node's root key and its vault's index, so a login an
 # agent made by signing up (`vault:new:<site>:<account>`, a password derived from that key and never stored) still
 # signs in on a later run. It holds nothing of the owner's and is never inside a repository. UG_MODEL names the user
-# agent's model, UG_TURNS its turn limit.
+# agent's model, UG_TURNS its turn limit, UG_BUDGET_USD its cap on model cost (the harness sets
+# it from the goal's budget).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -86,7 +87,7 @@ mkdir -p "$dir/cwd"
 status=0
 (cd "$dir/cwd" && claude -p "$(cat "$out/ask.txt")" \
   --mcp-config "$dir/mcp.json" --strict-mcp-config --setting-sources project --tools "" \
-  --allowedTools "mcp__unbrowse" --max-turns "${UG_TURNS:-60}" ${UG_MODEL:+--model "$UG_MODEL"} \
+  --allowedTools "mcp__unbrowse" --max-turns "${UG_TURNS:-60}" ${UG_MODEL:+--model "$UG_MODEL"} ${UG_BUDGET_USD:+--max-budget-usd "$UG_BUDGET_USD"} \
   --no-session-persistence --output-format stream-json --verbose < /dev/null) 2> "$out/user-agent.err" \
   | python3 "$here/stamp.py" > "$out/transcript.jsonl" || status=$?
 echo "user agent ended: $status" >> "$out/node-start.txt"
