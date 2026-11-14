@@ -372,6 +372,11 @@ fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated
 fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
     let own = its_call(learned, second).and_then(|j| Some((j, as_the_route_reads(learned, &second.exchanges[j], &asked_of(learned, &HashMap::new()))?)));
     let beside = walks_call(earlier, first, second, given).and_then(|j| Some((j, as_the_route_reads(first, &second.exchanges[j], &asked_of(first, given))?)));
+    // The call the ask was for held records on its first walk and holds none now: the walk found nothing, and that
+    // call's own answer says so, whatever else the walk learned (a page's shell says nothing of the search).
+    if let Some((_, v)) = beside.as_ref().filter(|_| sighting_found_nothing(earlier, first, second, given)) {
+        return Some(v.clone());
+    }
     let read: Vec<(usize, serde_json::Value)> = [own, beside].into_iter().flatten().collect();
     // A call that answers the ask sends the value asked: a call of the page's own (its server's name and settings)
     // that a walk which found nothing learned is no answer to it.
@@ -981,5 +986,25 @@ mod tests {
         assert!(agreed_in_place(&once, &twice));
         assert!(store::load_route("once").is_none());
         assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
+    }
+
+    /// The search route held records on its first walk; the browser's walk for a word nobody searches for found
+    /// nothing on it, and learned the page itself, whose shell names the site and no result: the reply is the search
+    /// call's own empty answer, not the page.
+    #[test]
+    fn a_walk_that_found_nothing_on_the_asked_call_answers_with_it_not_the_page() {
+        let word = "qzxvorb";
+        let mut second = walk(word, false);
+        let mut shell = call(&format!("https://shop.example/search?q={word}"), "<html><head><title>The shop</title></head><body><div id=app>The shop</div></body></html>");
+        shell.response_mime = "text/html".into();
+        second.exchanges.insert(0, shell);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &nothing_found(word).to_string()));
+        let mut page = route();
+        page.id = "page".into();
+        page.path = "/search?q={q}".into();
+        page.graph.steps[0].url = "https://shop.example/search?q={q}".into();
+        page.graph.steps[0].exchange = 0;
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &page, &second, &asked), Some(nothing_found(word)));
     }
 }
