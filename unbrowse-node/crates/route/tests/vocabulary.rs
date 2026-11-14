@@ -1,7 +1,8 @@
-//! The operations and sources added after the first list: the caller's value in the site's format.
+//! The operations and sources added after the first list: the caller's value in the site's format, and a table the
+//! site's script ships.
 
 use unbrowse_route::expr::Cx;
-use unbrowse_route::{At, Clock, Expr, FileFact, Outcome, Pattern, Why, World};
+use unbrowse_route::{At, Clock, Expr, FileFact, Fits, Outcome, Pattern, Why, World};
 
 struct Only(Vec<(String, String)>);
 
@@ -51,4 +52,19 @@ fn the_callers_date_is_sent_in_the_sites_format_and_a_value_that_is_no_date_stop
     let said = serde_json::to_value(&way).unwrap();
     assert_eq!(said["op"], "format");
     assert_eq!(serde_json::from_value::<Expr>(said).unwrap(), way, "a format reads back as written");
+}
+
+#[test]
+fn a_table_the_site_ships_turns_the_callers_word_into_its_code() {
+    let rows = vec![serde_json::json!({ "name": "Lisbon", "code": "LIS" }), serde_json::json!({ "name": "Oslo", "code": "OSL" })];
+    let way = Expr::Lookup { rows, fits: Fits::Equals { at: "/name".into(), is: slot("city") }, take: "/code".into() };
+    assert_eq!(eval(&way, "city", "Oslo"), Ok(Outcome::Is("OSL".into())));
+    assert_eq!(eval(&way, "city", "Atlantis"), Err(Why::NotListed("Atlantis".into())), "a word the site does not list stops the call");
+    let said = serde_json::to_value(&way).unwrap();
+    assert_eq!(serde_json::from_value::<Expr>(said.clone()).unwrap(), way);
+    assert_eq!(way.slots(), vec!["city"]);
+    // An older node, which does not know the source, reads no body that holds it (`a_body_with_an_expression_this_node_does_not_know_does_not_read`).
+    let mut unknown = said;
+    unknown["op"] = serde_json::json!("lookup_later");
+    assert!(serde_json::from_value::<Expr>(unknown).is_err());
 }

@@ -1281,6 +1281,8 @@ pub(crate) fn refusal_of(stuck: &route::Stuck, n: usize, step: &Step, built: Opt
         // The caller's value is not a date, a time or a number in the form the route reads: nothing is sent, as the
         // site would be asked for another value than the caller's.
         Why::Unread(_) => (ReplayError::Refused(stuck.to_string()), false),
+        // The caller's word is none the site's own table lists: no code to send, so nothing is sent.
+        Why::NotListed(_) => (ReplayError::Refused(stuck.to_string()), false),
     }
 }
 

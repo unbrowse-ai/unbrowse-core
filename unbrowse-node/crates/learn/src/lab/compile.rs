@@ -217,7 +217,9 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         // Where this step hashed a constant of the script that sent it, or ran that script's own function as a
         // program, the script's hash is kept on its test, so a deploy that changes the script (and may change the
         // constant or the function) is seen when the body is checked again.
-        let runs_its_script = hashes_a_constant(&step) || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
+        // A table the script ships, kept on the route, is the script's data as a constant is.
+        let looks_up = step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.all().iter().any(|e| matches!(e, Expr::Lookup { .. })));
+        let runs_its_script = hashes_a_constant(&step) || looks_up || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
         if runs_its_script {
             test.over_scripts = lab.sender_sha_for(next).map(|sha| vec![sha.to_string()]).unwrap_or_default();
         }
@@ -496,7 +498,16 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
         }
     }
     let saw_sender = sender.is_some();
-    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
+    // The tables the sending script ships, read by the same parser: the site's data a caller's word may be turned into
+    // its code by (`Lab::listed`).
+    let tables = recording
+        .zip(target)
+        .and_then(|(rec, target)| {
+            let (script, _) = rec.sent_by_value(&target.method, target.url.as_str())?;
+            Some(crate::slice::tables(&String::from_utf8_lossy(rec.body(script.sha256.as_deref()?)?)))
+        })
+        .unwrap_or_default();
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
     // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.

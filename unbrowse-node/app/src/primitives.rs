@@ -122,6 +122,14 @@ fn mix(s: &str) -> String {
     format!("{h:08x}")
 }
 
+/// The places the `place-code` page's script ships, each with the code its search sends.
+fn place_table() -> Vec<Value> {
+    [("Lisbon", "LIS", "PT"), ("Oslo", "OSL", "NO"), ("Porto", "OPO", "PT"), ("Kettleby", "KTB", "GB"), ("Teapot Dome", "TPD", "US")]
+        .iter()
+        .map(|(name, code, country)| json!({ "name": name, "code": code, "country": country }))
+        .collect()
+}
+
 /// A date written `dd/mm/yyyy`, as `yyyy-mm-dd`: None where it is not a real day written so.
 fn dated(d: &str) -> Option<String> {
     let parts: Vec<&str> = d.split('/').collect();
@@ -256,6 +264,14 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         // The caller's date, sent in the site's own written form: the page is asked `2026-03-04`, its call sends the day,
         // the month and the year with slashes.
         "date-format" => simple("Search dates", "var p = q.split('-');\nfetch('/api/date-format/search?d=' + enc(p[2] + '/' + p[1] + '/' + p[0])).then(json).then(show);"),
+        // The caller's word turned into the site's code by a table the page's script ships: no call looks it up. The page
+        // links to its other places, as a page of destinations does.
+        "place-code" => page(
+            "Search places",
+            "<p>Also: <a href=\"/p/place-code?q=Oslo\">Oslo</a> <a href=\"/p/place-code?q=Porto\">Porto</a></p>",
+            &format!("var PLACES = {};\nvar p = PLACES.find(function (r) {{ return r.name.toLowerCase() === q.toLowerCase(); }});\nif (p) {{ fetch('/api/place-code/search?place=' + enc(p.code)).then(json).then(show); }}", serde_json::to_string(&place_table()).unwrap_or_default()),
+        )
+        .into_response(),
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -348,6 +364,11 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         "date-format" => match dated(&get("d")) {
             Some(iso) => Json(results(&id, &iso)).into_response(),
             None => refuse("d is not a day written day/month/year"),
+        },
+        // The code the page's table gives a place, answered as that place.
+        "place-code" => match place_table().into_iter().find(|r| r["code"] == get("place")) {
+            Some(r) => Json(results(&id, r["name"].as_str().unwrap_or_default())).into_response(),
+            None => refuse("place is not a code of the site's"),
         },
         "person-check" => match head(&headers, "x-pass") {
             Some(p) if site.issued.contains(&p) => Json(results(&id, &q)).into_response(),
@@ -590,6 +611,15 @@ mod tests {
         assert_eq!(ask("03%2F25%2F2026").status(), 403, "no twenty-fifth month");
         assert!(ask("04%2F03%2F2026").text().unwrap().contains("2026-03-04 two"));
         assert!(ask("03%2F04%2F2026").text().unwrap().contains("2026-04-03 two"), "the other way round is another date");
+    }
+
+    /// The place row's site answers a code of its own table, as that place, and refuses a place's name.
+    #[test]
+    fn the_site_answers_a_place_only_by_its_code() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        assert_eq!(http.get(format!("{base}/api/place-code/search?place=Oslo")).send().unwrap().status(), 403);
+        assert!(http.get(format!("{base}/api/place-code/search?place=OSL")).send().unwrap().text().unwrap().contains("Oslo two"));
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
