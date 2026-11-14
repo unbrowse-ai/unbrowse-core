@@ -2,6 +2,9 @@
 
 A plan, not built. Written 14 November 2026 on `feat/agent-harness-2026-11-14`. No engine code is changed by it.
 
+**Parts 1 to 4 are replaced by `docs/NODE-BUDGETS.md`**, which designs them in full on the audit's lifecycle commits.
+Parts 5 (keyed asks) and 6 (one replacement rule) stand as written here.
+
 The testing harness (`test-banks/harness/`) runs Unbrowse from outside. It reads each ask into a closed outcome, holds
 the ask's processes in a scope, logs every step, and enforces budgets. It does all of this by inferring things the
 node does not say. Each inference is a gap (`test-banks/harness/gaps.md`), and each gap is a place where the node's
