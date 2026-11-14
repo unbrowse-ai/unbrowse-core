@@ -140,6 +140,8 @@ pub struct Lab<'a> {
     /// The tables the script that sent the target call ships (`slice::tables`): the site's data, which a page may turn
     /// the caller's word into its code by with no call made ([`Lab::listed`]). Offered to that one call only.
     tables: Vec<Vec<serde_json::Value>>,
+    /// The proposer, where one is configured (`lab::propose`): asked only where the search leaves a choice open.
+    proposer: Option<crate::lab::propose::Proposer>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -286,7 +288,7 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new() }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new(), proposer: None }
     }
 
     /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
@@ -301,6 +303,17 @@ impl<'a> Lab<'a> {
         self.sender = sender;
         self.scripts = scripts;
         self
+    }
+
+    /// The lab with a proposer to ask where the search leaves a choice open (`lab::propose`).
+    pub fn with_proposer(mut self, proposer: Option<crate::lab::propose::Proposer>) -> Self {
+        self.proposer = proposer;
+        self
+    }
+
+    /// The proposer the lab asks, where it has one.
+    pub fn proposer(&self) -> Option<&crate::lab::propose::Proposer> {
+        self.proposer.as_ref()
     }
 
     /// The lab offered the tables the sending script of the call [`Lab::reading`] names ships (`slice::tables`).
@@ -574,7 +587,7 @@ impl<'a> Lab<'a> {
 
     /// The value is a field of the record, in a table the sending script ships, that another of its fields says the
     /// caller's word in (the caller says a city, the request sends its code): each table of the script, each record
-    /// holding the value sent, each other field of it equal to, or holding, what the page was asked written some way.
+    /// holding the value sent, each other field of it equal to what the page was asked written some way.
     /// In a fixed order (the script's tables in its order, a record's fields in theirs), so a body is the same bytes
     /// written twice. Which field fits is held to every sighting by [`Lab::rebuilds`]; a word one walk cannot tell the
     /// fields apart by is the first that fits.
@@ -593,13 +606,12 @@ impl<'a> Lab<'a> {
                             for hows in writings() {
                                 let written = written(theirs[0], &hows);
                                 let is = || Box::new(written_as(Self::slot(name, theirs[0]), &hows));
-                                let fits = if *field == written {
-                                    route::Fits::Equals { at: at.clone(), is: is() }
-                                } else if written.chars().count() >= 2 && field.to_lowercase() == written.to_lowercase() {
-                                    route::Fits::Holds { at: at.clone(), is: is() }
-                                } else {
+                                // The walks show a field equal to the word as written, so that is the condition: a field that
+                                // holds it inside a longer text is more than they show.
+                                if *field != written {
                                     continue;
-                                };
+                                }
+                                let fits = route::Fits::Equals { at: at.clone(), is: is() };
                                 let e = Expr::Lookup { rows: rows.clone(), fits, take: take.clone() };
                                 if !out.contains(&e) {
                                     out.push(e);
@@ -611,6 +623,36 @@ impl<'a> Lab<'a> {
             }
         }
         out
+    }
+
+    /// Where `kept` looks the caller's word up in a table the script ships, every other field of the table that also
+    /// rebuilds every sighting, and the first word the table lists on which they send different things: which field
+    /// the site holds the word to, the walks cannot say there ([`crate::lab::forms::Left`]).
+    fn listed_left(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], kept: &Expr, moved: bool) -> Option<crate::lab::forms::Left> {
+        if !kept.all().iter().any(|e| matches!(e, Expr::Lookup { .. })) {
+            return None;
+        }
+        let name = kept.slots().first()?.to_string();
+        let words: Vec<String> = self.tables.iter().flatten().flat_map(crate::slots::json_leaves).map(|(_, v)| v).filter(|v| v.chars().any(char::is_alphabetic)).collect();
+        // Readings that send the same for every word the table lists are one reading written twice (a field held
+        // `equals` and `holds`, a word written as it is and in small letters): the first of each is kept.
+        let mut standing: Vec<Expr> = Vec::new();
+        let mut does: Vec<Vec<Option<String>>> = Vec::new();
+        for e in self.listed(seen, loc, values, moved).into_iter().filter(|e| self.rebuilds(e, seen, values, loc)) {
+            let sends: Vec<Option<String>> = words.iter().map(|w| crate::lab::forms::sends(&e, &name, w)).collect();
+            if !does.contains(&sends) {
+                does.push(sends);
+                standing.push(e);
+            }
+        }
+        if standing.len() < 2 {
+            return None;
+        }
+        let separates = words.into_iter().find(|w| {
+            let said: Vec<Option<String>> = standing.iter().map(|e| crate::lab::forms::sends(e, &name, w)).collect();
+            said.iter().any(|s| *s != said[0])
+        })?;
+        Some(crate::lab::forms::Left { readings: standing, separates: (name, separates), by_proposer: false })
     }
 
     /// Where `kept` formats the caller's value, every other reading that also rebuilds every sighting, and whether
@@ -808,7 +850,16 @@ impl<'a> Lab<'a> {
                 // A table the site ships is its data, kept on the route as a digest's constant is: rung 1.
                 let rung = u8::from(expr.all().iter().any(|e| matches!(e, Expr::Lookup { .. })));
                 let mut made = hole(Kind::Callers, vec![Way { rung, expr: expr.clone() }], None);
-                made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same);
+                made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same).or_else(|| self.listed_left(&seen, &slot.loc, &values, &expr, !same));
+                // Where readings are left standing, the proposer (if any) is shown them and names one; it is one the
+                // search held to every sighting, and the site's tests judge it after.
+                if let (Some(left), Some(proposer)) = (made.left.as_mut(), self.proposer.as_ref()) {
+                    if let Some(i) = crate::lab::propose::which_reading(proposer, &slot.loc.to_string(), &made.sent, &left.readings, &left.separates) {
+                        left.readings.swap(0, i);
+                        left.by_proposer = true;
+                        made.ways = vec![Way { rung, expr: left.readings[0].clone() }];
+                    }
+                }
                 out.push(made);
             } else if same && seen.len() > 1 {
                 // The same on walks that differed, and nothing they were asked: not what moved between them.
@@ -1478,5 +1529,52 @@ pub(crate) mod tests {
         // The route file holds the message as its fields, and reads back as written.
         let said = serde_json::to_string(&step.body).unwrap();
         assert_eq!(serde_json::from_str::<Option<route::Form>>(&said).unwrap(), step.body);
+    }
+
+    /// Two fields of the site's table say both walks' words (a name and an alias), and they part on a word the table
+    /// lists: the hole says so. With no proposer the first field stands, as the search found it; a proposer shown only
+    /// the two readings names the other, which is one the search already held to every sighting.
+    #[test]
+    fn which_table_field_a_word_is_held_to_is_the_proposers_where_the_walks_cannot_say() {
+        let walked = |code: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?city={code}"), &[], None, "{}")]);
+        let (first, second) = (walked("LIS"), walked("OSL"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let table = vec![
+            serde_json::json!({ "name": "Lisbon", "alias": "Lisbon", "code": "LIS" }),
+            serde_json::json!({ "name": "Oslo", "alias": "Oslo", "code": "OSL" }),
+            serde_json::json!({ "name": "Porto", "alias": "Oporto", "code": "OPO" }),
+        ];
+        let lab = || Lab::new(&walks).reading(0, Vec::new(), None, None, Vec::new()).with_tables(vec![table.clone()]);
+        let holes = lab().holes(0);
+        let city = at(&holes, &query("city"));
+        let left = city.left.as_ref().expect("two fields left standing");
+        assert_eq!((left.readings.len(), left.separates.1.as_str(), left.by_proposer), (2, "Porto", false));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Porto").as_deref(), Some("OPO"), "with no proposer, the first field the search found");
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = asked.clone();
+        let proposer: crate::lab::propose::Proposer = std::rc::Rc::new(move |ask: &serde_json::Value| {
+            *seen.borrow_mut() = Some(ask.clone());
+            Some(serde_json::json!({ "reading": 1 }))
+        });
+        let holes = lab().with_proposer(Some(proposer)).holes(0);
+        let city = at(&holes, &query("city"));
+        assert!(city.left.as_ref().is_some_and(|l| l.by_proposer));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Oporto").as_deref(), Some("OPO"), "the alias, as the proposer named it");
+        let shown = asked.borrow().clone().expect("the proposer was asked");
+        assert_eq!(shown["readings"].as_array().map(Vec::len), Some(2), "shown only what is open: {shown}");
+        assert_eq!(shown["separates"]["value"], "Porto");
+    }
+
+    /// A slot the ways say only is free text is a place where the proposer says so and every walk's value is a name;
+    /// with no proposer it stays text.
+    #[test]
+    fn a_free_text_slot_is_a_place_where_the_proposer_says_so() {
+        let walked = |q: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?q={q}"), &[], None, r#"{"results":[{"title":"x"},{"title":"y"}]}"#)]);
+        let (first, second) = (walked("Lisbon"), walked("Oslo"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let kind = |lab: Lab| crate::lab::compile::route(&lab, 0, "shop.example").and_then(|b| b.meaning.kinds.get("q").copied());
+        assert_eq!(kind(Lab::new(&walks)), Some(route::meaning::Kind::Text));
+        let place: crate::lab::propose::Proposer = std::rc::Rc::new(|_| Some(serde_json::json!({ "kind": "place" })));
+        assert_eq!(kind(Lab::new(&walks).with_proposer(Some(place))), Some(route::meaning::Kind::Place));
     }
 }

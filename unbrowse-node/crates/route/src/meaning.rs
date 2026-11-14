@@ -25,6 +25,9 @@ pub enum Kind {
     Listed,
     /// Free text: a word or a phrase, sent as written.
     Text,
+    /// A place's name (a city, a country), where a proposer said so of a slot the ways say only is free text, and
+    /// every walk's value of it bears it out (`learn.proposer`).
+    Place,
 }
 
 /// The answer's records: the list in the answer step's reply that holds them, and each field a record carries.
