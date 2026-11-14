@@ -91,6 +91,14 @@ class FromLab(unittest.TestCase):
         self.assertEqual(O.from_lab(self.OUT, 'pans.example')[0], 'no_route_kept')
         self.assertEqual(O.from_lab(self.OUT, 'gone.example')[0], 'no_recording')
 
+    def test_a_line_that_follows_the_tests_name(self):
+        out = ("test lab::corpus::a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_recording ... "
+               "shop.example: GET shop.example/search/ (the page, read), 1 steps, 1 of 2 walks' answers reached\n"
+               "    walk 1: answered, and not with an answer: the site answered 200 with a page that runs code and says nothing\n"
+               "    kept: GET shop.example/search/ (the same)\n")
+        o, ev = O.from_lab(out, 'shop.example')
+        self.assertEqual((o, ev['reached'], ev['made']), ('call_failed', 1, 2))
+
 
 class FromReview(unittest.TestCase):
     def test_the_readers_word(self):
