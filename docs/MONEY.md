@@ -212,12 +212,12 @@ turns that on (`bounty_auto`; off by default).
 | Post a bounty | `UNB.approve`, then `CoinBounties.post(site, amount, limit, deadline)` | the amount, UNB, held by the contract | Any UNB holder (`bounty_post`): `limit` is the most it pays a coin, fees and tax included; open 30 days unless named |
 | Confirm an entry | `CoinBounties.confirm(id, entry, …)` | buys the entry's coin within the limit; an entry with no coin is refused (`NoCoin`), since a bounty never launches one, and so is a coin still in its snipe window (`Unsteady`); the coins are split between the lister and the poster and staked for each in its own lot | The poster only, after its own paid call on that entry passed and was claimed since posting (`bounty_confirm`). A buy above the limit doesn't fill |
 | Settle after the deadline | `CoinBounties.settle(id)` | fixes what use by others released: at most 5% of the USDC their counting lines paid while it was open, never more than the bounty | Anyone (`bounty_settle`) |
-| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price); refused otherwise, to be sent again later. What the limit doesn't fill stays the entry's for a later release. The share of an entry that had no coin when the bounty was settled goes to the poster, to take back, even if its coin launched since. A lister has to launch before settle to get the share. | Anyone (`bounty_release`) |
+| Release an entry's share by use | `CoinBounties.releaseByUse(id, entry)` | buys that entry's coin within the limit, in proportion to the USDC its lines paid, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price); refused otherwise, to be sent again later. What the limit doesn't fill stays the entry's for a later release. The share of an entry that had no coin when the bounty was settled goes to the poster, to take back, even if its coin launched since. A lister has to launch by the bounty's deadline to get the share. | Anyone (`bounty_release`) |
 | Take back what is the poster's | `CoinBounties.refund(id)` | what a confirmation didn't fill, and after settling what nobody's use reserved | The poster (`bounty_refund`) |
 
 Nothing burns a bounty for silence, nobody but the poster confirms, and a share that use earned waits for whoever
-releases it: the poster's refund can't take it, even when its limit fills none of it. Only the share of an entry with
-no coin is the poster's, once released.
+releases it: the poster's refund can't take it, even when its limit fills none of it. Only the share of an entry that had
+no coin when the bounty was settled, left the site or lost its contributor is the poster's, once released.
 
 A poster's node that already keeps an entry's route would run it free and never make that paid call. So while the
 owner has an open bounty for the entry's site and no counting line of its own on the entry since posting, the node
@@ -318,7 +318,7 @@ the sender. Each fee splits three ways, and nobody else is paid: there is no ser
 constant-product curve against UNB that never runs out and never moves anywhere else, so the curve is the coin's
 market for good. Every trade pays a 1% fee, and a buy in a coin's first 5 minutes pays a snipe tax that falls from 50%
 to nothing and is burned. Only the entry's credited contributor launches its coin (the node does it with the listing's
-first buy, 1% of the wallet's UNB unless the owner changes it), or a bounty confirmed for the entry.
+first buy, 1% of the wallet's UNB unless the owner changes it); a bounty never does.
 
 **Staking** (`CoinStakes.sol`). Coins are staked in lots, one per coin, wallet and exit delay. A lot earns from the
 next epoch close, and only while its wallet has checked the entry; it counts in the entry's rank by its delay, while
