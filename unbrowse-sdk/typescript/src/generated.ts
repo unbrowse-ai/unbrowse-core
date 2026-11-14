@@ -1548,7 +1548,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_auto">>("bounty_auto", { on });
   }
 
-  /** Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, for an entry whose coin isn't launched yet (a bounty never launches one), and while the coin is in its snipe window, with nothing spent. A lister has to launch before settle to get the share. Never sent twice. */
+  /** Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, for an entry whose coin isn't launched yet (a bounty never launches one), and while the coin is in its snipe window, with nothing spent. A lister has to launch by the bounty's deadline (and its snipe window pass before it) for a confirmation, and by the deadline to get a share by use. Never sent twice. */
   bountyConfirm(id: number, entry: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_confirm">>("bounty_confirm", { id, entry });
   }
@@ -1568,7 +1568,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_refund">>("bounty_refund", { id });
   }
 
-  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release. The share of an entry that had no coin when the bounty was settled goes to the poster to take back (bounty_refund), even if its coin launched since: a bounty never launches a coin. A lister has to launch before settle to get the share. Anyone may. */
+  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release. The share of an entry that had no coin when the bounty was settled goes to the poster to take back (bounty_refund), even if its coin launched since: a bounty never launches a coin. A lister has to launch by the bounty's deadline to get the share. Anyone may. */
   bountyRelease(id: number, entry: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_release">>("bounty_release", { id, entry });
   }
