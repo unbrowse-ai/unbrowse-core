@@ -30,6 +30,8 @@ out=${2:-$HOME/.unbrowse-user-goals/runs/$(date +%m%d-%H%M%S)-$goal}
 case "$dir" in /tmp/?* | /private/tmp/?*) ;; *) echo "UG_DIR must be a short folder under /tmp, not $dir" >&2; exit 1 ;; esac
 [ "$port" != 7788 ] || { echo "7788 is the owner's port" >&2; exit 1; }
 case "$identity" in "$here"/* | "$(cd "$here/../.." && pwd)"/*) echo "UG_IDENTITY must be outside the repository" >&2; exit 1 ;; esac
+# A run's record is the asset: a restart empties /tmp (14 November 2026: three runs' records went that way).
+case "$out" in /tmp/* | /private/tmp/* | /var/folders/*) echo "the out folder must outlast a restart: not under /tmp ($out)" >&2; exit 1 ;; esac
 
 mkdir -p "$out"
 python3 "$here/goal.py" "$goal" "$out" # writes ask.txt and done.txt, or fails naming the goals there are
@@ -37,8 +39,10 @@ python3 "$here/goal.py" "$goal" "$out" # writes ask.txt and done.txt, or fails n
 stop() {
   [ -f "$dir/node.pid" ] && kill "$(cat "$dir/node.pid")" 2> /dev/null || true
   sleep 1
-  # The pattern names the node's browser profile, so it never matches this script's own command line.
-  pkill -f "user-data-dir=$dir/home" 2> /dev/null || true
+  # Every browser the node started, by its profile: the site profiles under home, and the ones its background tries
+  # open under its temp folder, which a stopped node leaves running. Never the owner's Chrome, whose profile is
+  # elsewhere; and the pattern is in no command line of this script's own.
+  pkill -f "user-data-dir=$dir/" 2> /dev/null || true
 }
 # What the identity is: the debug node's root key, and the vault's index and sealed secrets. Never routes, sessions
 # or a browser profile: each run learns the site and signs in again, as a new install would.
