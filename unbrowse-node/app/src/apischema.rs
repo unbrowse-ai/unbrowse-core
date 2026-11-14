@@ -162,7 +162,9 @@ pub fn types() -> Map<String, Value> {
             ),
         ),
         // `browser` and `browser_fetch` are absent from a node older than the browser add-on.
-        ("Whoami", obj(json!({ "agent": s(), "address": s(), "node": s(), "browser": r("BrowserState"), "browser_fetch": yes() }), &["agent", "address", "node"])),
+        ("Whoami", obj(json!({ "agent": s(), "address": s(), "node": s(), "browser": r("BrowserState"), "browser_fetch": yes(), "owner": r("OwnerReach") }), &["agent", "address", "node"])),
+        // Whether `ask_owner` can reach the owner (`hands::owner_reach`); absent from an older node.
+        ("OwnerReach", one_of(&["watching", "can_open", "off"])),
         ("BrowserState", one_of(&["present", "missing", "installing"])),
         // A bug report (`report.rs`): the route's shape and the agent's last error are the node's additions, and
         // `contents` is the report as the relay is sent it, without the install id.
