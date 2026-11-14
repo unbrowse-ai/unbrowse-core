@@ -3085,7 +3085,13 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     assert_eq!(used, want);
     let cb = coins::CoinBounties::new(d.coins.coin_bounties, &p);
     let staked_before = CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap();
-    bounty_release_by_use(&chain, &lister, 1, entry).await.expect("anyone releases the entry's share");
+    // The lister's own node, with the bounty steps on, releases its entry with a coin and skips the one with none: no
+    // release, so no gas, and no share handed to the poster (Amit, 14 Nov).
+    let nonce = p.get_transaction_count(b_addr).await.unwrap();
+    let (_, done) = crate::autobounty::tick(&chain, &lister, true).await.unwrap().expect("a board");
+    assert_eq!(done.released, vec![(1, entry)], "only the entry with a coin is released");
+    assert!(!cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the coinless entry's share is untouched");
+    assert_eq!(p.get_transaction_count(b_addr).await.unwrap(), nonce + 1, "one write: the release of the entry with a coin");
     assert!(CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap() > staked_before, "the share bought the entry's coin");
     assert!(bounty_release_by_use(&chain, &lister, 1, entry).await.is_err(), "once per entry");
     let refundable = cb.refundableOf(U256::from(1u8)).call().await.unwrap();
