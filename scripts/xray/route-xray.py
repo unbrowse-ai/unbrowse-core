@@ -76,6 +76,8 @@ CATALOGUE = {
     'refused-when-learned': ('note', 'A step was not answered 2xx when it was learned', "It is expected to be refused again."),
     'unheard': ('note', 'No record that a second value was ever asked', "The route was kept on one page load's word."),
     'no-fields': ('note', "The answer's fields are not named", "They are chosen by rule at each call (`fields::defaults_on`), from the fields' names."),
+    'related-list': ('risk', "The answer is a list of other records for the page's item, and never names the item",
+                     "The page's address names one item and the call sends it, but the answer is records beside it (a list keyed by the page: related, similar, also bought), with nothing that names the item and no second value said back. The pick holds the goal's fields and not what the page is about (`fails_goal`)."),
     'no-page': ('note', 'No page is kept to learn it again from', "A failed route cannot be learned again as itself."),
     'never-called': ('note', 'Never called since it was learned', ""),
     'long-chain': ('note', 'More than three steps', "Each is an ask of the site on every call."),
@@ -184,6 +186,50 @@ def a_setting(v):
 def cookie_values(header):
     """The values of a Cookie header's pairs."""
     return [p.split('=', 1)[1].strip() if '=' in p else p.strip() for p in str(header or '').split(';') if p.strip()]
+
+
+def id_like(v):
+    """A value that names one thing: a long number, a long hex id, a uuid."""
+    s = str(v)
+    return bool(re.fullmatch(r'\d{5,}|[0-9a-fA-F]{16,}', s)) or shape(s) == 'a uuid'
+
+
+def records_only(sh):
+    """Whether an answer's shape is records in a list and nothing that is one record of its own: a list at the top, or
+    beside counts and flags, or under one key that holds only that."""
+    if isinstance(sh, list): return bool(sh) and isinstance(sh[0], dict)
+    if not isinstance(sh, dict): return False
+    lists = [v for v in sh.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
+    ones = [v for v in sh.values() if isinstance(v, dict)]
+    if lists: return not ones
+    return len(sh) == 1 and len(ones) == 1 and records_only(ones[0])
+
+
+def shape_keys(sh):
+    if isinstance(sh, dict):
+        for k, v in sh.items():
+            yield str(k).lower()
+            yield from shape_keys(v)
+    elif isinstance(sh, list):
+        for v in sh: yield from shape_keys(v)
+
+
+def beside_the_item(route, inputs, last):
+    """(input, the place it is sent at) when the page's own address names one item by its id, the answer's call sends
+    it, and the answer is only a list of records, none of which names that place: records beside the item, not the
+    item. None otherwise."""
+    root = U.urlsplit(str(route.get('root') or ''))
+    pieces = [U.unquote(p) for p in root.path.split('/') if p]
+    sh = last.get('response_shape')
+    if not records_only(sh): return None
+    keys = set(shape_keys(sh))
+    for i in inputs:
+        if not (i.get('default') and str(i['default']) in pieces and id_like(i['default'])): continue
+        for f in last.get('fields') or []:
+            loc = f.get('loc') or {}
+            if f.get('class') == 'input' and f.get('name') == i['name'] and str(loc.get('key') or '').lower() not in keys:
+                return i['name'], place(loc)
+    return None
 
 
 def well_formed(origin):
@@ -365,6 +411,9 @@ def xray(route):
     if steps and not heard.get('said_back') and not heard.get('probed'): find('unheard')
     if steps and not route.get('fields'): find('no-fields')
     if steps and not g.get('page'): find('no-page')
+    if steps and not heard.get('said_back'):
+        item = beside_the_item(route, inputs, steps[-1])
+        if item: find('related-list', len(steps), None, 'input %s, sent as %s' % item)
     stats = route.get('stats') or {}
     if stats.get('last_error'): find('failing', None, None, shape_of_error(stats['last_error']))
     if not stats.get('calls'): find('never-called')
