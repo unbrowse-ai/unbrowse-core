@@ -52,8 +52,11 @@ pub(crate) fn opened(browser: u32, profile: &Path) {
             let _ = std::fs::write(file, text);
         }
     }
-    if let Ok(mut open) = OPEN.lock() {
-        open.push((browser, file));
+    let Ok(mut open) = OPEN.lock() else { return };
+    open.push((browser, file));
+    // A process keeping records (the node) says each launch in its log, as a count: the x-ray's cost strip reads it.
+    if RECORDS.get().is_some() {
+        eprintln!("browser {{\"launched\":1,\"open\":{}}}", open.len());
     }
 }
 

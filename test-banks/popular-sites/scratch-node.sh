@@ -22,7 +22,7 @@
 # (`UNBROWSE_LEARN_BY_EXAMPLE`, docs/REBUILD.md); where that writes none, the classifier's route stands. Off by default.
 # FILL_BODY=1 has every call's requests built by the route body's filler (`UNBROWSE_FILL_BODY`, docs/REBUILD.md phase
 # 5); FILL_SHADOW=1 has the other builder make each request too and log any difference as a `[fill]` line. Off by default.
-# SENT_LOG=1 has the node write a line per request it sends to a site, names and sizes only, to <folder>/sent.jsonl
+# SENT_LOG=1 has the node write a line per request it sends to a site, names and sizes only, to <folder>/home/node/sent.jsonl, where the x-ray reads it
 # (`UNBROWSE_SENT_LOG`): what a call or a learn asked of the site, counted.
 # PROPOSE_PROGRAM names a command that proposes at learn time (`UNBROWSE_PROPOSE_PROGRAM`): it reads an ask as JSON on
 # stdin and answers JSON. What it proposes is only ever put to the site, which decides.
@@ -105,7 +105,7 @@ done
 in_scratch() {
   ${in_place:+exec} env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$dir/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$home/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 settings() {

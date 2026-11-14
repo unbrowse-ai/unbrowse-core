@@ -57,7 +57,13 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     let ok = |result: Value| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })));
     let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
     // Compact: an agent pays for every character of the text, and indentation was 44% of a search's reply.
-    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string(&v).unwrap_or_default() }], "isError": is_error });
+    // Each reply's size goes to the log by the tool's name (`reply {…}`), for the x-ray's cost strip: a size, never a value.
+    let tool = msg.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or(method).to_string();
+    let sized = |text: String| {
+        eprintln!("reply {}", json!({ "tool": tool, "bytes": text.len() }));
+        text
+    };
+    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": sized(serde_json::to_string(&v).unwrap_or_default()) }], "isError": is_error });
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
     // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
     let shot = |v: Value| {
@@ -67,7 +73,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
         json!({ "content": [
             { "type": "image", "data": data, "mimeType": mime },
-            { "type": "text", "text": serde_json::to_string(&v).unwrap_or_default() }
+            { "type": "text", "text": sized(serde_json::to_string(&v).unwrap_or_default()) }
         ], "isError": false })
     };
 
