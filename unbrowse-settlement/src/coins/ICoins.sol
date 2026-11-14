@@ -339,8 +339,9 @@ interface ICoinBounties {
     function post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) external returns (uint256 id);
 
     /// @notice `coin.bounty-confirm`: the poster releases bounty `id` to `entryId` once its own paid call on it has
-    ///         been claimed as a counting line after posting. Launches the coin or buys at market up to the limit, at
-    ///         once (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
+    ///         been claimed as a counting line after posting, once the entry's coin trades (reverts `NoCoin` before: a
+    ///         confirmation never launches a coin). Buys at market up to the limit, at once
+    ///         (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
     ///         contributor and the rest for the poster. What does not fill is the poster's to take back. `deadline`
     ///         bounds when the buy may run (CL-03); the limit is its least.
     function confirm(uint256 id, bytes32 entryId, uint256 deadline) external;

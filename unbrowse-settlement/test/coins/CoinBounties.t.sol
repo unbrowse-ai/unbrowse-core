@@ -86,20 +86,22 @@ contract CoinBountiesTest is StackBase {
 
     // ─────────────────────────────────────────────────────────────── confirm
 
-    /// `coin.bounty-launch`: a confirmed bounty launches the coin with itself as the first buy, untaxed, and stakes half
-    /// of what it bought for the credited contributor and half for the poster, each in its own fetch-delay lot.
-    function test_a_confirmation_launches_the_coin_and_splits_the_coins() public {
+    /// `coin.bounty-confirm`: a confirmed bounty buys the entry's coin and stakes half of what it bought for the
+    /// credited contributor and half for the poster, each in its own fetch-delay lot.
+    function test_a_confirmation_splits_the_coins() public {
+        address coin = _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours);
         uint256 id = _post(AMOUNT, 0);
-        _pay(E, poster, lister, 1); // no coin yet: the line's route share is owed to the lister
+        _pay(E, poster, lister, 1);
+        uint256 listerBefore = _staked(coin, lister);
+        uint256 posterBefore = _staked(coin, poster);
         vm.expectEmit(true, true, false, false, address(bounties));
         emit ICoinBounties.Released(id, E, false, 0, 0);
         _confirm(id, E);
-        address coin = rc.coinOf(E);
-        assertTrue(coin != address(0));
-        uint256 got = _staked(coin, lister) + _staked(coin, poster);
-        assertEq(_staked(coin, lister), got / 2);
-        assertEq(_lot(coin, lister, 1 days).pending, got / 2);
-        assertEq(unb.totalSupply(), minted); // the launch buy paid no snipe tax
+        uint256 toLister = _staked(coin, lister) - listerBefore;
+        uint256 got = toLister + _staked(coin, poster) - posterBefore;
+        assertEq(toLister, got / 2);
+        assertEq(_lot(coin, lister, 1 days).pending, toLister);
         assertEq(bounties.refundableOf(id), 0); // the whole bounty bought
         assertTrue(bounties.bountyOf(id).confirmed);
     }
@@ -125,7 +127,7 @@ contract CoinBountiesTest is StackBase {
         assertGt(owed, 0); // no coin: the line's route share is owed to the lister
         uint256 held = unb.balanceOf(address(bounties));
         vm.prank(poster);
-        vm.expectRevert(bytes4(keccak256("NoCoin()")));
+        vm.expectRevert(CoinBounties.NoCoin.selector);
         bounties.confirm(id, E, _now());
         assertEq(rc.coinOf(E), address(0));
         assertEq(unb.balanceOf(address(bounties)), held);
@@ -165,6 +167,7 @@ contract CoinBountiesTest is StackBase {
     }
 
     function test_confirm_refuses_bad_terms() public {
+        _launch(lister, E, 1_000_000 ether);
         uint256 id = _post(AMOUNT, 0);
         _pay(E, poster, lister, 1);
         _pay(E3, poster, lister, 1);
@@ -316,6 +319,7 @@ contract CoinBountiesTest is StackBase {
     }
 
     function test_settle_refuses_while_open_and_after_confirmation() public {
+        _launch(lister, E, 1_000_000 ether);
         uint256 id = _post(AMOUNT, 0);
         vm.expectRevert(CoinBounties.StillOpen.selector);
         bounties.settle(id);

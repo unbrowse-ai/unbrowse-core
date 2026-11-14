@@ -96,6 +96,9 @@ abstract contract QuintCoinsReplay is Test {
     ///      (`ICoinFetch.steadyPrice`) and is tried again later; the model has no price window for a release. The trace
     ///      stops when a release has to wait.
     string internal constant D_RELEASE_WAITS = "release by use waits for a steady price";
+    /// @dev README departure 16 (PR #549 review item 2): a confirmation never launches a coin; it reverts `NoCoin`. The
+    ///      model's `approve` launches it. The trace stops at that approve.
+    string internal constant D_NO_COIN = "a confirmation never launches a coin";
     /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
     ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
     ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
@@ -470,6 +473,10 @@ abstract contract QuintCoinsReplay is Test {
         catch (bytes memory reason) {
             if (bytes4(reason) == CoinBounties.NotUsedByPoster.selector && _usedOnlyBeforePost(id, e, poster)) {
                 _stop(i, F_SAME_MINUTE_USE, " (the poster's confirm: its counted line came before the post)");
+                return;
+            }
+            if (bytes4(reason) == CoinBounties.NoCoin.selector && coinBefore == address(0)) {
+                _stop(i, D_NO_COIN);
                 return;
             }
             assembly ("memory-safe") {

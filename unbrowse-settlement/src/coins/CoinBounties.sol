@@ -16,12 +16,13 @@ import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 ///        `coin.bounty-limit`, `coin.bounty-no-slicing`, `decide.bounty-cap-five`)
 /// @notice Anyone posts UNB for a site, with the most it pays per coin, fees and tax included, and a deadline. Before
 ///         the deadline the poster may confirm an entry of the site once its own paid call on it has been claimed as a
-///         counting line: the whole bounty buys the entry's coin at once, launching it if it has none, as far as it
-///         fills at or under the limit. After the deadline an unconfirmed bounty is released by use: every counting
-///         line on an entry of the site while it was open, from a payer that is not the entry's contributor's party,
-///         releases a share to that entry in proportion to the USDC it paid, and all of them together at most
-///         `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for the entry's credited
-///         contributor and the rest for the poster. What nothing fills or uses is the poster's to take back.
+///         counting line and the entry's coin trades: the whole bounty buys that coin at once, as far as it fills at
+///         or under the limit. A confirmation never launches a coin. After the deadline an unconfirmed bounty is
+///         released by use: every counting line on an entry of the site while it was open, from a payer that is not
+///         the entry's contributor's party, releases a share to that entry in proportion to the USDC it paid, and all
+///         of them together at most `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for
+///         the entry's credited contributor and the rest for the poster. What nothing fills or uses is the poster's to
+///         take back.
 /// @dev Use is counted in checkpoints per (site, entry) and per site, only while some bounty for the site is open, so a
 ///      line costs the same few writes however many bounties are open, and nothing loops over bounties or entries. A
 ///      checkpoint's key is its line's place in time: the second, then how many bounties were posted earlier in that
@@ -91,6 +92,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error AlreadyReleased();
     error NoUse();
     error NothingFills();
+    error NoCoin();
     error Unsteady();
     error LowGas();
     error NothingToRefund();
@@ -170,6 +172,8 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (contributor == address(0) || !live) revert NotLive();
         // `coin.bounty-confirm`: the poster's own paid call on the entry, claimed as a counting line since posting.
         if (_lastLine[entryId][msg.sender] <= _postedKey(id, b)) revert NotUsedByPoster();
+        // A confirmation never launches a coin (PR #549 review item 2): the contributor launches its own.
+        if (COINS.coinOf(entryId) == address(0)) revert NoCoin();
         b.confirmed = true;
         uint256 budget = b.amount;
         b.amount = 0;
