@@ -464,11 +464,9 @@ within the hour; a caller sent here meanwhile is refused, not served. The rules 
 [SHARING.md §3](SHARING.md#3-how-a-caller-finds-pays-for-keeps-and-runs-a-body).
 
 **Holding** (`hold_routes`, off by default) is the serving role of spec §6: each minute the node finds other
-contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds), records a
-hold on chain (`holdRoute`), and serves their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes
-(`peers::hold_tick`, `max_held`). `held.json` follows the chain: a hold is kept on record until its release shows on
-chain, and the first tick after a start reconciles the two. Holding on chain isn't needed to be paid the serving share:
-a line pays the server it names.
+contributors' routes for the sites it already touches (its own routes, the hosts it walked, what it holds) and serves
+their signed listings beside its own, up to `storage_gb ÷ 64 KB` routes (`peers::hold_tick`, `max_held`). Holding writes
+nothing to the chain: `held.json` is the whole record. A serving node is paid no share of a fee (`coin.split`).
 
 **Light mode** (`network light`, Settings `light`, R7.18, R7.23) only asks. The node:
 
