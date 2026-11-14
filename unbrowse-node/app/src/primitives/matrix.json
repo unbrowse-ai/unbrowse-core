@@ -17,6 +17,7 @@
     { "id": "session-cookie", "family": "state", "page": "/p/session-cookie", "ceiling": 0, "person": false, "what": "the search answers only a session the page started" },
     { "id": "frame", "family": "contexts", "page": "/p/frame", "ceiling": 0, "person": false, "what": "the call is made by a frame of the page" },
     { "id": "worker", "family": "contexts", "page": "/p/worker", "ceiling": 0, "person": false, "what": "the call is made by a worker of the page" },
-    { "id": "person-check", "family": "person", "page": "/p/person-check", "ceiling": 5, "person": true, "what": "nothing is asked for until someone presses a button" }
+    { "id": "person-check", "family": "person", "page": "/p/person-check", "ceiling": 5, "person": true, "what": "nothing is asked for until someone presses a button" },
+    { "id": "date-format", "family": "sources", "page": "/p/date-format", "ceiling": 0, "person": false, "walked": "2026-03-04", "called": "2026-11-07", "what": "the caller's date is sent in another written form, day first, on a day one walk cannot tell from the month" }
   ]
 }
