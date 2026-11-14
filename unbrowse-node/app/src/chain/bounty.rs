@@ -37,6 +37,27 @@ pub fn max_cost(budget: U256, quoted: U256) -> U256 {
     (budget * U256::from(1_000_000_000_000_000_000u128)).div_ceil(least)
 }
 
+/// What a confirmation refused for its price says, wherever it reaches the poster: the command's answer and the
+/// node's activity.
+pub const PRICE_MOVED: &str = "price moved, set a limit or wait";
+
+/// The most a confirmation of bounty `id` for `entry` would pay a coin if sent now (`max_cost` of the curve's quote for
+/// the whole bounty), or None while there is nothing to fix it from: no coin yet, a coin still in its snipe window
+/// (whose quote carries the tax), or a quote of nothing. The node fixes this once, when the owner allows the
+/// confirmation, and never quotes higher on a retry (red L-4).
+pub async fn bounty_confirm_cap(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<Option<U256>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let amount = CoinBounties::new(bounties_of(&d)?, &p).bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?.amount;
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    if coin.is_zero() || !rc.snipeTaxBps(coin).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
+    }
+    let quoted = rc.quoteBuy(coin, amount).call().await.map_err(|e| e.to_string())?.coinsOut;
+    Ok(if quoted.is_zero() { None } else { Some(max_cost(amount, quoted)) })
+}
+
 /// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
 pub const BOUNTY_OPEN: u64 = 30 * 86_400;
 
@@ -248,7 +269,7 @@ pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -
 /// owner's own paid call on the entry counted (claimed as a counting line since the bounty was posted), and only for an
 /// entry whose coin is launched (a bounty never launches one, `NoCoin`): the contract refuses it otherwise, and the
 /// node asks it first, so a refusal costs nothing. Never twice (`inflight`).
-pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
+pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>, _cap: Option<U256>) -> Result<BountyDone, String> {
     use crate::inflight::Settled;
     let d = chain.deployed()?;
     let b = bounties_of(&d)?;
