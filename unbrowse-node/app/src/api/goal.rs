@@ -109,8 +109,9 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         // A route learned from one sighting, asked a value it was not learned on, with the switch on: the browser
         // serves the ask, a walk of this page for the value, and the route is called once beside it and compared
-        // (`learn::confirm`). The reply is the route that stands after the two walks, called for the value: what the
-        // walk's own call answered, never the first route's answer. A walk that learns nothing passes the route over.
+        // (`learn::confirm`). The reply is what the walk's own call answered for the value, never the first route's
+        // answer nor a call of the route that stands, which is noted beside it. A walk that learns nothing passes the
+        // route over.
         if learn::own_asks::confirms_by_use() && !url.is_empty() && learn::confirm::served_by_the_browser(&route, &inputs) {
             ready(node, crate::browsers::Need::Walk, browser).await?;
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
@@ -128,7 +129,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 }
             };
             let standing = confirmation.standing;
-            match do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await {
+            // The browser's own answer for the value is the reply: the route that stands is noted beside it, and
+            // called only where the walk made neither route's call.
+            let answered = match confirmation.answer {
+                Some(data) => Ok(crate::run::as_a_reply(&standing, &inputs_for(&standing, &url, body.inputs.clone()), &body.fields, data)),
+                None => do_call_fields(node, a, standing.id.clone(), inputs_for(&standing, &url, body.inputs.clone()), body.fields.clone()).await,
+            };
+            match answered {
                 Ok(r) => {
                     let mut reply = json!({ "how": "learned", "picked_by": "the browser, for this value", "route": route_json(&standing), "result": own_records(r, &subject, &body.fields) });
                     reply["route"]["verdict"] = json!(confirmation.verdict.word());
