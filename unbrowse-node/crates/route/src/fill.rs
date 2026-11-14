@@ -326,6 +326,19 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
             }
             Ok(Some(body.to_string()))
         }
+        Some(Form::Wire { codec, template }) => {
+            let mut tree = template.clone();
+            for (place, v) in values {
+                if let Place::Json(p) = place {
+                    if let Some(leaf) = tree.pointer_mut(p) {
+                        *leaf = Value::String(v.clone());
+                    }
+                }
+            }
+            // The request is carried as text: bytes that are not one cannot be sent, and the step is no plain one.
+            let bytes = crate::wire::close(*codec, &tree).ok_or(Stuck { at: None, why: Why::Body })?;
+            Ok(Some(String::from_utf8(bytes).map_err(|_| Stuck { at: None, why: Why::Body })?))
+        }
         Some(Form::Multipart { boundary, parts }) => {
             let mut out = String::new();
             for part in parts {

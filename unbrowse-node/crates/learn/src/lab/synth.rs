@@ -25,7 +25,7 @@ use crate::lab::sighting::{axes, pairs, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
 use crate::signing::{fit_by_search_with, Sighting};
-use crate::slots::{bound_by_key, slots, Loc, Slot};
+use crate::slots::{bound_by_key, Loc, Slot};
 use crate::trace::Exchange;
 
 /// What a place of a call turned out to be.
@@ -760,7 +760,7 @@ impl<'a> Lab<'a> {
             .filter_map(|(walk, at)| {
                 let at = (*at)?;
                 let exchange = self.walks[walk].trace.exchanges.get(at)?;
-                Some(Seen { walk, at, exchange, slots: slots(exchange) })
+                Some(Seen { walk, at, exchange, slots: crate::slots::slots_with_wire(exchange) })
             })
             .collect()
     }
@@ -1399,5 +1399,42 @@ pub(crate) mod tests {
         // Without the table the code is nothing the walks show.
         let holes = Lab::new(&walks).holes(0);
         assert_eq!(at(&holes, &query("city")).kind, Kind::Open);
+    }
+
+    /// A search posted as a protobuf message with no schema: each field of the message is a place, the word's the
+    /// caller's, the count fixed, and the step is written as the message's fields, which a call for another word
+    /// writes back as that word's message, byte for byte.
+    #[test]
+    fn a_binary_bodys_fields_are_places_like_any_other() {
+        let message = |word: &str| {
+            let mut b = vec![0x0a, word.len() as u8];
+            b.extend(word.as_bytes());
+            b.extend([0x10, 0x14]);
+            String::from_utf8(b).unwrap()
+        };
+        let walked = |word: &str| trace(vec![call("POST", "https://shop.example/api/search", &[("content-type", "application/x-protobuf")], Some(&message(word)), "{}")]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        let word = at(&holes, &Loc::Json("/0/text".into()));
+        assert_eq!(word.kind, Kind::Callers);
+        assert_eq!(at(&holes, &Loc::Json("/1/int".into())).kind, Kind::Fixed);
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        assert!(matches!(step.body, Some(route::Form::Wire { codec: route::wire::Codec::Protobuf, .. })), "{:?}", step.body);
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "teapot".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.body, Some(message("teapot")));
     }
 }

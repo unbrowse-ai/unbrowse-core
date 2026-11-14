@@ -73,6 +73,8 @@ pub fn writes(step: &route::Step) -> bool {
                 }
             }
         }
+        // A binary body's fields, read as a JSON body's leaves are: the rule reads what the request says it asks.
+        Some(route::Form::Wire { template, .. }) => body.extend(unbrowse_route::wire::leaves(template).into_iter().map(|(pointer, leaf)| (Loc::Json(pointer), Cow::Owned(leaf)))),
         Some(route::Form::Upload { .. } | route::Form::Other) | None => {}
     }
     let mut query: Vec<Cow<'_, str>> = Vec::new();
@@ -129,7 +131,13 @@ fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
     let e = lab.walks.first()?.trace.exchanges.get(at)?;
     let fixed = |hole: &Hole| hole.kind == Kind::Fixed && matches!(hole.ways.as_slice(), [Way { expr: Expr::Text { .. }, .. }]);
     let made_pieces: BTreeSet<usize> = holes.iter().filter(|h| !fixed(h)).filter_map(|h| if let Loc::Path(i) = h.at { Some(i) } else { None }).collect();
-    let json: Option<Value> = (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten();
+    // A binary body opened into fields (`slots::wire_body`) is written as JSON's is: its tree the template, each made
+    // leaf emptied there.
+    let wire = crate::slots::wire_body(e);
+    let json: Option<Value> = match &wire {
+        Some((_, tree)) => Some(tree.clone()),
+        None => (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten(),
+    };
     let mut template = json.clone();
     let mut types: BTreeMap<String, String> = BTreeMap::new();
     let mut fields: Vec<(String, Option<String>)> = Vec::new();
@@ -173,7 +181,11 @@ fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
         BodyKind::Json => template.map(|template| route::Form::Json { template, types, follows: Vec::new() }),
         BodyKind::Form => Some(route::Form::Fields { fields }),
         // A multipart body, and one that is neither JSON nor a form, are not written by this learner yet.
-        BodyKind::Multipart | BodyKind::Other => Some(route::Form::Other),
+        BodyKind::Other => match (wire, template) {
+            (Some((codec, _)), Some(template)) => Some(route::Form::Wire { codec, template }),
+            _ => Some(route::Form::Other),
+        },
+        BodyKind::Multipart => Some(route::Form::Other),
     };
     // A call a page's script made goes out from that page; a page is asked for as a page.
     let page = e.resource_type.as_deref() == Some("Document");
