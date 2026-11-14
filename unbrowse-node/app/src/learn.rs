@@ -2392,6 +2392,22 @@ pub(crate) fn holds_records(v: &serde_json::Value) -> bool {
     at(v, 0)
 }
 
+/// Whether `walk` and `other`, another walk of the page, part on records where the page answered its ask: a call of
+/// `walk` that is the call a pair of them would settle on (`at`), or one that sends a value `walk` was asked, answered
+/// as data with records (`holds_records`) on one walk and with none on the other, the same call there
+/// (`graph::the_same_call_there`). A walk whose ask found nothing is no sighting of the answer: paired with one that
+/// found records, the build settles on whatever answers alike when there is nothing to find (a frame of counts), or
+/// takes the empty answer as the call's. A reply that is no data (a page, a script) is not judged here.
+fn parts_on_records(walk: &Trace, at: Option<usize>, other: &Trace) -> bool {
+    let asked: Vec<String> = walk.inputs.iter().filter(|i| !i.secret && i.value.trim().chars().count() >= 2).map(|i| i.value.to_lowercase()).collect();
+    let sends = |e: &Exchange| unbrowse_learn::slots::slots(e).iter().any(|s| asked.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
+    let holds = |e: &Exchange| if (200..300).contains(&e.status) { e.own_json().map(|v| holds_records(&v)) } else { None };
+    (0..walk.exchanges.len())
+        .filter(|&i| Some(i) == at || (!walk.exchanges[i].is_asset() && sends(&walk.exchanges[i])))
+        .filter_map(|i| Some((i, holds(&walk.exchanges[i])?)))
+        .any(|(i, here)| unbrowse_learn::graph::the_same_call_there(walk, i, other, &[], None).and_then(|j| holds(&other.exchanges[j])).is_some_and(|there| there != here))
+}
+
 /// An answer with fewer lines than this says too little to tell two answers apart.
 const TOO_LITTLE_TO_TELL: usize = 5;
 
@@ -2604,7 +2620,21 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Made this call: the same call by the one reader for that (`graph::the_same_call_there`), never just some call
     // at its address. A walk that met a door made the page's other calls and not this one.
     let here = trace.exchanges.iter().position(|e| e.method == target.method && e.url == target.url && e.request_body == target.request_body);
-    let again = history.iter().map(|(t, _)| t).find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
+    // A walk whose ask found nothing where this one found records, or found records where this one found nothing, is
+    // no sighting of the answer (`parts_on_records`): the next walk is the second sighting, else this walk stands alone.
+    // The signer still reads every walk (`signing::discover`): a header is sent alike whatever the ask found.
+    let sighted: Vec<&Trace> = history
+        .iter()
+        .map(|(t, _)| t)
+        .filter(|t| {
+            let parted = parts_on_records(trace, here, t);
+            if parted {
+                eprintln!("   [route] a walk of the page whose ask found nothing is no sighting of the answer: passed over");
+            }
+            !parted
+        })
+        .collect();
+    let again = sighted.iter().copied().find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
     let sightings: Vec<Trace> = std::iter::once(trace.clone()).chain(again.cloned()).collect();
     if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
@@ -2620,7 +2650,7 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
         use unbrowse_learn::lab::compile::{body_by_example_stored, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
         let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
-        let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
+        let others: Vec<&Trace> = sighted.iter().copied().filter(made_it).collect();
         let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
         let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
         match learned {
@@ -8420,6 +8450,48 @@ mod tests {
 
     fn records(word: &str) -> String {
         format!(r#"{{"results":[{}]}}"#, (0..6).map(|n| format!(r#"{{"id":"p{n}","name":"{word} number {n}"}}"#)).collect::<Vec<_>>().join(","))
+    }
+
+    /// A walk of a shop's search page for `word`, as a learn has it: the page, its results call (records, or an empty
+    /// list for a word nobody searches for), and a counts call at the same address that asks no results and answers a
+    /// frame of counts either way.
+    fn a_search_walk(word: &str, found: bool) -> Trace {
+        let root = format!("https://shop.example/search?q={word}");
+        let results = if found { records(word) } else { r#"{"results":[]}"#.to_string() };
+        let n = if found { 14 } else { 0 };
+        let counts = format!(r#"{{"query":"{word}","results":[],"counts":{{"lamps":{n},"jars":{}}}}}"#, n / 2);
+        Trace {
+            exchanges: vec![
+                walked("GET", &root, "<html><body>a shop</body></html>", true),
+                walked("GET", &format!("https://shop.example/api/find?q={word}&per=20"), &results, false),
+                walked("GET", &format!("https://shop.example/api/find?q={word}&per=0"), &counts, false),
+            ],
+            inputs: walk_inputs(&root, &[]),
+        }
+    }
+
+    /// The page walked for a word nobody searches for found nothing: its results call answered an empty list where
+    /// this walk's answered records. It is no sighting of the answer: the learn passes it over for the next walk with
+    /// records, else the walk stands alone, as if it had never been walked. Learned from the walk that found nothing,
+    /// the walk with records is no sighting of its counts call either.
+    #[test]
+    fn a_walk_that_found_nothing_is_no_sighting_of_the_answer() {
+        let (now, nothing, kettle) = (a_search_walk("lantern", true), a_search_walk("qzxvorb", false), a_search_walk("kettle", true));
+        assert!(parts_on_records(&now, Some(1), &nothing), "the results call holds records here and none there");
+        assert!(parts_on_records(&now, Some(2), &nothing), "the counts call is settled on, and the page's own call for the word parts them");
+        assert!(!parts_on_records(&now, Some(1), &kettle), "two walks with records are two sightings");
+        assert!(parts_on_records(&nothing, Some(2), &kettle), "the walk that found nothing, learned with one that found records");
+        let root = "https://shop.example/search?q=lantern";
+        let graph = |history: &[&Trace], by_example: bool| {
+            let history: Vec<(Trace, Vec<unbrowse_learn::trace::Probe>)> = history.iter().map(|t| ((*t).clone(), Vec::new())).collect();
+            let route = route_of_by(&now, 1, "search the shop", root, true, &[], &history, by_example).unwrap();
+            (serde_json::to_string(&route.graph).unwrap(), route.body.map(|b| b.tests.iter().map(|t| t.sightings.len()).collect::<Vec<_>>()))
+        };
+        for by_example in [false, true] {
+            assert_eq!(graph(&[&nothing, &kettle], by_example), graph(&[&kettle], by_example), "the next walk with records is the second sighting (by example: {by_example})");
+            assert_eq!(graph(&[&nothing], by_example), graph(&[], by_example), "else the walk stands alone (by example: {by_example})");
+        }
+        assert_ne!(graph(&[&kettle], true).1, graph(&[], true).1, "a walk with records is a second sighting of the call");
     }
 
     /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
