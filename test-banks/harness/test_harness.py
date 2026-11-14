@@ -259,6 +259,16 @@ class Affected(unittest.TestCase):
         self.assertEqual(A.fns_on(m, {'a.rs': (set(), {12})}, 1), ['a.rs::send'])
         self.assertEqual(A.reach(m, ['a.rs::call']), {'a.rs::call', 'a.rs::send'})
 
+    def test_a_function_whose_callers_climb_to_an_unresolved_one_has_unknown_reach(self):
+        import affected as A
+        m = {'fns': {'app/src/run.rs::call': {'callers': []},
+                     'h.rs::send': {'callers': []},                 # a method: nobody is seen calling it
+                     'h.rs::send_once': {'callers': ['h.rs::send']},
+                     'h.rs::line': {'callers': ['app/src/run.rs::call']}}}
+        self.assertTrue(A.climbs_to_unknown(m, 'h.rs::send_once'))
+        self.assertFalse(A.climbs_to_unknown(m, 'h.rs::line'))   # it climbs to a root, whose reach is known
+        self.assertFalse(A.climbs_to_unknown(m, 'gone.rs::f'))
+
 
 if __name__ == '__main__':
     unittest.main()

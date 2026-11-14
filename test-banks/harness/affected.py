@@ -8,8 +8,11 @@ rule before a merge (README.md).
      read from the route files the run kept).
   4. A case is affected by its call when a changed function is reached from the call of a route (`run.rs::call`), and by
      its pick when one is reached from the learn's pick: those touch every route, so every case is listed.
-  5. A changed function the map resolves no caller of (a method, read by plain name it is not seen) has unknown
-     reach: every case counts, and the line says so.
+  5. A changed function not reached from the roots, whose callers climb to one the map resolves no caller of (a method
+     or an entry point: `engine-map.py` reads calls by plain name, so `client.send(..)` is not seen), has a reach
+     nobody knows: every case counts, and the line says so. Measured on this tree: 850 of 4,000 functions have no
+     resolved caller, and 2,864 of the 2,871 functions outside the roots' reach climb to one. So an engine change
+     lists every case unless the map resolves its callers; the kinds still say which cases to read first.
   6. A matrix row is affected when the matrix's runner or fixture site changes (primitives.rs).
   7. A user goal is affected when the tools' text changes (`agent-api.json`, the MCP server): the agent reads it.
 
@@ -102,6 +105,37 @@ def reach(m, roots):
     return seen
 
 
+def climbs_to_unknown(m, name):
+    """Whether climbing a function's callers reaches one the map resolves no caller of, other than a root: a method or
+    an entry point, read by plain name it is not seen called. Its reach is then not known. A function the map does
+    not hold on this side climbs nowhere."""
+    fns = m['fns']
+    if name not in fns:
+        return False
+    seen, stack = set(), [name]
+    while stack:
+        x = stack.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        cs = (fns.get(x) or {}).get('callers') or []
+        if not cs and x not in CALL_ROOTS + PICK_ROOTS:
+            return True
+        stack += [c for c in cs if c in fns]
+    return False
+
+
+def call_hit_all(ma, mb):
+    """Every function reached from the roots on either side (memoised per pair of maps)."""
+    key = (id(ma), id(mb))
+    if key not in _REACHED:
+        _REACHED[key] = reach(ma, CALL_ROOTS + PICK_ROOTS) | reach(mb, CALL_ROOTS + PICK_ROOTS)
+    return _REACHED[key]
+
+
+_REACHED = {}
+
+
 def kinds_of_run(run):
     """{case: set of hole kinds} of the routes each case's steps kept, read with the x-ray's own reader."""
     sys.path.insert(0, XRAY)
@@ -141,7 +175,7 @@ def affected(rng, run_ref=None):
         missing = [r for r in CALL_ROOTS + PICK_ROOTS if r not in mb['fns']]
         # A function the map resolves no caller of (a method: `engine-map.py` reads calls by plain name, so
         # `client.send(..)` is not seen) has a reach nobody knows. Not knowing is not "nothing": every case counts.
-        unresolved = sorted(f for f in changed if not (mb['fns'].get(f) or ma['fns'].get(f) or {}).get('callers') and f not in CALL_ROOTS + PICK_ROOTS)
+        unresolved = sorted(f for f in changed if f not in call_hit_all(ma, mb) and (climbs_to_unknown(mb, f) or climbs_to_unknown(ma, f)))
         call_reach, pick_reach = reach(mb, CALL_ROOTS) | reach(ma, CALL_ROOTS), reach(mb, PICK_ROOTS) | reach(ma, PICK_ROOTS)
         call_hit = sorted(changed & call_reach)
         pick_hit = sorted(changed & pick_reach)
@@ -165,7 +199,7 @@ def affected(rng, run_ref=None):
         if pick_hit:
             why.append('the pick reaches %s' % ', '.join(pick_hit[:3]))
         if unresolved:
-            why.append('the reach of %s is not known (the map resolves no caller of it): every case counts' % ', '.join(unresolved[:3]))
+            why.append('the reach of %s is not known (its callers climb to one the map does not resolve): every case counts' % ', '.join(unresolved[:3]))
         if missing:
             why.append('the engine no longer has %s: every case counts' % ', '.join(missing))
         if case['kind'] == 'matrix' and any(f.split('::')[0] in MATRIX_FILES for f in changed):

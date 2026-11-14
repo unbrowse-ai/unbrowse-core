@@ -155,8 +155,10 @@ def from_matrix(row_line, person=False):
 
 
 # The lab's line for one site (lab/corpus.rs a_route_the_learner_writes_from_two_walks_is_called_against_each_walks_recording).
-LAB_REACHED = re.compile(r'^(?P<site>\S+): (?P<call>.+?), (?P<steps>\d+) steps, (?P<reached>\d+) of (?P<made>\d+) walks\' answers reached')
-LAB_NONE = re.compile(r'^(?P<site>\S+): no route: (?P<why>.*)$')
+# A site's line may follow the test's own name on the same line (`test lab::corpus::... ... <site>: ...`): read from
+# the site's name wherever the line holds it.
+LAB_REACHED = re.compile(r'(?:^|\.\.\. )(?P<site>\S+): (?P<call>.+?), (?P<steps>\d+) steps, (?P<reached>\d+) of (?P<made>\d+) walks\' answers reached')
+LAB_NONE = re.compile(r'(?:^|\.\.\. )(?P<site>\S+): no route: (?P<why>.*)$')
 
 
 def from_lab(stdout, site):
@@ -165,10 +167,10 @@ def from_lab(stdout, site):
     fewer is the recording saying no; no route is no route. A site with fewer than two walks is not read by it."""
     lines = stdout.splitlines()
     for i, l in enumerate(lines):
-        m = LAB_NONE.match(l)
+        m = LAB_NONE.search(l)
         if m and m.group('site') == site:
             return 'no_route_kept', {'why': m.group('why')[:300]}
-        m = LAB_REACHED.match(l)
+        m = LAB_REACHED.search(l)
         if m and m.group('site') == site:
             said = []
             for nxt in lines[i + 1:]:
@@ -179,7 +181,9 @@ def from_lab(stdout, site):
                   'made': int(m.group('made')), 'said': said[:6], 'browser': False, 'rung': None}
             if ev['made'] and ev['reached'] == ev['made']:
                 return 'answered', ev
-            if any('unheard' in s or 'not with an answer' in s for s in said):
+            # A walk whose recorded call was not heard (it differs from what the walk sent) is a route that answers
+            # another ask; one whose reply is not an answer (a page that needs its own browser) is a call that failed.
+            if any('unheard' in s for s in said):
                 return 'answered_wrong', ev
             return 'call_failed', ev
     return 'no_recording', {'why': 'the lab read no line for %s: fewer than two kept walks, or none' % site}

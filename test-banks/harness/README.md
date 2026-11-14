@@ -18,6 +18,8 @@ $H score <run>                      # the run's score
 $H compare <run A> <run B>          # one verdict under rule.json
 $H affected <A>..<B> [--run R]      # the goals an engine diff is worth re-running, and why
 $H reap                             # closes scopes whose owner was killed (every command does this first)
+$H hold -- <command>                # runs another heavy command holding the machine's lock (a matrix A/B)
+$H void <run> --from T --to T --why "..."   # a window whose timings are void (an overloaded machine)
 ```
 
 Binaries default to `HARNESS_NODE`, `HARNESS_BROWSER`, `HARNESS_TESTS`, `HARNESS_LAB` (else the checkout's own debug
@@ -43,6 +45,7 @@ Every step prints exactly one JSON line. `outcome` is one of a closed set, and t
 | `budget_spent` | 18 | the case's cap on calls, wall time or model cost was reached; the step was stopped |
 | `no_recording` | 19 | recorded mode, and no kept walk stands in: a recorded miss, never a guess |
 | `untold` | 20 | the engine's words do not say which; `gap` names the entry in `gaps.md` |
+| `machine_busy` | 21 | the step did not start: the load average is over the cores (`HARNESS_MAX_LOAD`), the machine's lock is held, or another run drives browsers (a matrix test binary, a lab corpus test). Nothing was opened; the step stays unfinished and `resume` stops there |
 
 An interrupted step has no outcome: it prints `{"interrupted": "SIGTERM", "scope": {...}}`, exits 30, and stays
 unfinished. Beside `outcome` the line carries its evidence: `key`, `case`, `value`, `arm`, `mode`, `route`, `how`,
@@ -58,9 +61,23 @@ Each step runs in a scope: a fresh folder `/tmp/uh-XXXXXX` (short: the browser's
 OS picks (never 7788, and never the x-ray loop's, the user goals' or the bank's defaults), the arm's switches. When
 the step ends, by its outcome, an error, a signal (TERM, INT, HUP) or its budget, the scope stops the node and the
 whole tree under it, then every process whose command line names the folder (a Chrome that outlived its parent), and
-removes the folder; `scope.stopped` records how many it stopped, how many it had to KILL, and how many were left. A
-KILL cannot be caught: each scope keeps a lease (`~/.unbrowse-harness/leases/`) naming its owner's pid, and every
-command first reaps the scopes whose owner is gone (`scope.reaped`). `test_harness.py` kills a step mid-way both
+removes the folder; `scope.stopped` records how many it stopped, how many it had to KILL, and how many were left. `scope.stopped` also counts the browsers whose profile
+(`--user-data-dir`) is inside the folder, before the sweep and after it (`browsers_before`, `browsers_left`): the
+node's own, a walk's, and the background tries' under `tmp/unbrowse-node-tries/*/profile`, which outlive the node
+that started them unless something stops them. A KILL cannot be caught: each scope keeps a lease (`~/.unbrowse-harness/leases/`) naming its owner's pid and the machine's boot time, and
+every command first reaps the scopes whose owner is gone or ran before the machine last started (`scope.reaped`: a pid
+is reused after a restart, so a lease of another boot is dead whatever its pid says). The lock is an `flock`: the
+kernel lets it go when its holder dies or the machine restarts; `reap` clears a dead holder's note.
+
+## The machine
+
+A browser-heavy step (any live step, and a recorded bank step, which runs the lab's corpus test) first asks whether
+the machine can take it: the load average under `HARNESS_MAX_LOAD` (default the number of cores), the lock free, and
+no other run driving browsers. If not, the step prints `machine_busy` and starts nothing. The matrix and lab binaries
+run under `agentgrid heavy --` where the machine has it (one heavy job a slot, machine-wide; `HARNESS_NO_HEAVY=1`
+leaves it out). Every outcome line carries `load` and `t_start`/`t_end`; `harness void` marks a window's timings
+void, and `score` and `compare` then leave those steps' times out (`timing_void`), while their outcomes and counts
+stand. `test_harness.py` kills a step mid-way both
 ways and checks that nothing is left.
 
 A bank page's four values run as four steps, each on its own node, started on the home the step before left (its
