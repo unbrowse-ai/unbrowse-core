@@ -365,7 +365,22 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     }
     let trace = trace_from_walk(&capture_dir, &session).ok_or("the walk recorded nothing")?;
     let probes = unbrowse_learn::walk::probes_from_walk(&capture_dir, &session);
-    let recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
+    let mut recording = unbrowse_learn::recording::Recording::read(&capture_dir, &session);
+    // The recording keeps what the page stored as the walk ended, for the page's own origin, where its capture did not:
+    // a value a call sends that the page held there is learned as the storage's (`lab::compile::page_storage`).
+    if let (Some(rec), Ok(page)) = (recording.as_mut(), url::Url::parse(url)) {
+        let origin = page.origin().ascii_serialization();
+        if !stored.local.is_empty() || !stored.session.is_empty() {
+            if rec.storage_at("end", &origin).is_none() {
+                rec.storage.push(unbrowse_learn::recording::StorageSnapshot {
+                    at: "end".into(),
+                    origin,
+                    local: stored.local.clone().into_iter().collect(),
+                    session: stored.session.clone().into_iter().collect(),
+                });
+            }
+        }
+    }
     let site = walked_site(&trace.exchanges, &host);
     let view = view_of(&id, url, &site, &trace, jar.cookies.len());
     store::log_activity(&Activity {

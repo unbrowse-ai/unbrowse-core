@@ -158,6 +158,18 @@ pub enum Area {
     Session,
 }
 
+impl Area {
+    /// The name a session's map of held values keeps `key` of this store under, beside the cookies and the headers
+    /// the session keeps by their own names: `localStorage:<key>` or `sessionStorage:<key>`. A cookie's name and a
+    /// header's name are tokens, which hold no `:`, so no cookie or header is ever read for a stored value.
+    pub fn held_as(self, key: &str) -> String {
+        match self {
+            Area::Local => format!("localStorage:{key}"),
+            Area::Session => format!("sessionStorage:{key}"),
+        }
+    }
+}
+
 /// Where in a reply a value is found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]

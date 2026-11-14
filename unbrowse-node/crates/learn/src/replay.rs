@@ -144,6 +144,13 @@ pub trait Fetch {
         None
     }
 
+    /// A value the page kept in its storage under `key`, as the session this runner keeps holds it (what the walk
+    /// that minted the session left there). A runner that keeps no session holds none, and the place is not sent, as
+    /// a cookie the jar does not hold is not.
+    fn stored(&self, _area: unbrowse_route::expr::Area, _key: &str) -> Option<String> {
+        None
+    }
+
     /// The browser the page's own code saw (its fingerprint and storage), for a generated producer that reads it. A
     /// runner that keeps the session answers it; one that doesn't gives the program an empty environment.
     fn environment(&self) -> crate::generated::Environment {

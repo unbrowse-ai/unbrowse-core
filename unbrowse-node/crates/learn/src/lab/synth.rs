@@ -133,6 +133,9 @@ pub struct Lab<'a> {
     /// cut from these and run ([`Lab::program`]). None when the walk kept no recording.
     sender: Option<crate::signing::Producer>,
     scripts: Vec<(String, String)>,
+    /// What each walk's page kept in its storage, by walk, where the walk's recording says ([`Lab::storing`]). A walk
+    /// with none known holds nothing a stored value could be read from.
+    storage: Vec<Option<crate::sandbox::Storage>>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -155,6 +158,9 @@ impl route::World for Sighted<'_, '_> {
     }
     fn cookie_for(&self, name: &str, _host: Option<&str>) -> Option<String> {
         self.cookie(name)
+    }
+    fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+        self.lab.stored_on(self.walk, area, key)
     }
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.lab.sightings(crate::body::exchange_of(step)?)[self.walk].filter(|&i| i < self.at)?;
@@ -279,7 +285,7 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new() }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), storage: Vec::new() }
     }
 
     /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
@@ -294,6 +300,26 @@ impl<'a> Lab<'a> {
         self.sender = sender;
         self.scripts = scripts;
         self
+    }
+
+    /// The lab knowing what walk `walk`'s page kept in its storage (its recording's snapshot of the page's origin):
+    /// a value a call sends that the page held there whole is the storage's ([`Lab::of_the_storage`]).
+    pub fn storing(mut self, walk: usize, storage: crate::sandbox::Storage) -> Self {
+        if self.storage.len() <= walk {
+            self.storage.resize(walk + 1, None);
+        }
+        self.storage[walk] = Some(storage);
+        self
+    }
+
+    /// What walk `walk`'s page kept under `key` in `area`, where the lab knows.
+    fn stored_on(&self, walk: usize, area: route::expr::Area, key: &str) -> Option<String> {
+        let storage = self.storage.get(walk)?.as_ref()?;
+        let kept = match area {
+            route::expr::Area::Local => &storage.local,
+            route::expr::Area::Session => &storage.session,
+        };
+        kept.get(key).cloned()
     }
 
     /// The SHA-256 of the script a digest of the call at `at` was offered constants of, when one was and the step
@@ -413,6 +439,11 @@ impl<'a> Lab<'a> {
                 }
             })
         })
+    }
+
+    /// [`Lab::rebuilds`] for one sighting.
+    fn rebuilds_one(&self, expr: &Expr, s: &Seen<'a>, sent: &str, loc: &Loc) -> bool {
+        self.rebuilds(expr, std::slice::from_ref(s), &[sent], loc)
     }
 
     /// What each walk's page was asked under the name the first walk asked at `j`: None when some walk was not
@@ -558,6 +589,34 @@ impl<'a> Lab<'a> {
             return Vec::new();
         }
         seen[0].exchange.cookies().into_iter().filter(|(_, v)| v == values[0]).map(|(name, _)| Expr::Cookie { name, here: false }).collect()
+    }
+
+    /// The value is one the first walk's page kept whole in its storage, under a key: the storage's, as a cookie is
+    /// the jar's, read from what the session holds when the call is made. Where the page got it (an answer it read,
+    /// a value it made) is the page's business: what the request sends is what the storage holds. The local store
+    /// first, then the session's, each key in its order, so a body is the same bytes written twice. Whether each walk
+    /// held it there is for [`Lab::rebuilds`] to say; a walk whose storage is not known holds nothing.
+    fn of_the_storage(&self, seen: &[Seen<'a>], values: &[&str]) -> Vec<Expr> {
+        if values[0].len() < MIN_TRACEABLE || a_plain_word(values[0]) {
+            return Vec::new();
+        }
+        let Some(storage) = self.storage.get(seen[0].walk).and_then(Option::as_ref) else { return Vec::new() };
+        let sorted = |kept: &HashMap<String, String>| {
+            let mut keys: Vec<String> = kept.iter().filter(|(_, v)| v.as_str() == values[0]).map(|(k, _)| k.clone()).collect();
+            keys.sort();
+            keys
+        };
+        let local = sorted(&storage.local).into_iter().map(|key| Expr::Stored { area: route::expr::Area::Local, key });
+        let session = sorted(&storage.session).into_iter().map(|key| Expr::Stored { area: route::expr::Area::Session, key });
+        local.chain(session).collect()
+    }
+
+    /// Whether `expr`, a value of the page's storage, makes what each sighting sent whose walk's storage the lab
+    /// knows, the first's among them. For a value every sighting sent alike: a walk whose storage is not known sent
+    /// the same, and says nothing against it.
+    fn rebuilds_where_stored(&self, expr: &Expr, seen: &[Seen<'a>], values: &[&str], loc: &Loc) -> bool {
+        let known = |s: &Seen<'a>| self.storage.get(s.walk).is_some_and(Option::is_some);
+        known(&seen[0]) && seen.iter().zip(values).filter(|(s, _)| known(s)).all(|(s, sent)| self.rebuilds_one(expr, s, sent, loc))
     }
 
     /// The name the jar keeps a header under, where the header at `loc`, sent as `value` by the first walk's call, is
@@ -736,6 +795,9 @@ impl<'a> Lab<'a> {
                 // The same on walks that differed, and nothing they were asked: not what moved between them.
                 if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
                     out.push(hole(Kind::Session, vec![way(cookie)], None));
+                } else if let Some(stored) = self.of_the_storage(&seen, &values).into_iter().find(|e| self.rebuilds_where_stored(e, &seen, &values, &slot.loc)) {
+                    // What the page kept in its storage, sent alike by walks of one session: the storage's.
+                    out.push(hole(Kind::Session, vec![way(stored)], None));
                 } else if let Some(name) = self.a_session_header(&seen, &slot.loc, values[0]) {
                     // A header the session keeps, as the classifier reads one: the jar holds it, and the route names it.
                     out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None));
@@ -744,6 +806,9 @@ impl<'a> Lab<'a> {
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
                 }
             } else if let Some(expr) = kept(self.of_the_session(&seen, &values)) {
+                out.push(hole(Kind::Session, vec![way(expr)], None));
+            } else if let Some(expr) = kept(self.of_the_storage(&seen, &values)) {
+                // What each walk's page kept in its storage, moved with it: the storage's.
                 out.push(hole(Kind::Session, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.read(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Read, vec![way(expr)], None));

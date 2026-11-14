@@ -1165,6 +1165,10 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
         self.fetch.minted_cookie(name, host)
     }
 
+    fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+        self.fetch.stored(area, key)
+    }
+
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         let source = self.responses.get(&exchange_of(step)?)?;
         crate::provenance::extract(source, &crate::replay::rekeyed(&at_back(at), self.graph, self.inputs, source.response_body.as_deref()))

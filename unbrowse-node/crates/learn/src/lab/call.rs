@@ -41,6 +41,10 @@ impl route::World for Calling<'_> {
     fn cookie(&self, name: &str) -> Option<String> {
         self.jar.get(name).cloned()
     }
+    /// The session's map holds what the page kept in its storage under the store's name for it (`Area::held_as`).
+    fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+        self.jar.get(&area.held_as(key)).cloned()
+    }
     fn read(&self, step: &str, at: &route::At) -> Option<String> {
         crate::provenance::extract(self.replies.get(step)?, &at_back(at))
     }
@@ -194,6 +198,52 @@ mod tests {
             assert_eq!(called.heard, [("x0".to_string(), Some(0)), ("x2".to_string(), Some(2))]);
             assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
         }
+    }
+
+    /// A value a request sends that the walk's page held in its storage is the storage's: the page issued a token
+    /// once, kept it, and every later call sends what it kept, so two walks of one session send the same text. Read as
+    /// the storage's (`Expr::Stored`), a call sends what the session holds now, not the walk's own token; a walk whose
+    /// storage is not known says nothing, and the place stays the fixed text it was.
+    #[test]
+    fn a_value_the_page_kept_in_its_storage_is_the_storages() {
+        let token = "t_8c1d4e9a2f7b3c50";
+        let first = trace(vec![
+            seen("POST", "https://shop.example/api/issue", &[], None, &format!(r#"{{"token":"{token}"}}"#)),
+            seen("GET", "https://shop.example/api/search?q=lamp", &[("x-token", token)], None, r#"{"items":[{"name":"Desk lamp"}]}"#),
+        ]);
+        // The second walk found the token kept, and asked for none.
+        let second = trace(vec![seen("GET", "https://shop.example/api/search?q=sofa", &[("x-token", token)], None, r#"{"items":[{"name":"Red sofa"}]}"#)]);
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let kept = crate::sandbox::Storage { local: HashMap::from([("token".to_string(), token.to_string()), ("theme".to_string(), "dark".to_string())]), session: HashMap::new() };
+        let stored = route::Expr::Stored { area: route::expr::Area::Local, key: "token".into() };
+        let header = crate::slots::Loc::Header("x-token".into());
+        let holes = Lab::new(&walks).storing(0, kept.clone()).holes(1);
+        let hole = holes.iter().find(|h| h.at == header).expect("the header is a place");
+        assert_eq!((hole.kind, &hole.ways[0].expr), (crate::lab::synth::Kind::Session, &stored));
+        // Unknown storage: as before, the walked text.
+        let holes = Lab::new(&walks).holes(1);
+        assert_eq!(holes.iter().find(|h| h.at == header).map(|h| h.kind), Some(crate::lab::synth::Kind::Fixed));
+        // A storage that holds another value under the key is not where the header came from.
+        let other = crate::sandbox::Storage { local: HashMap::from([("token".to_string(), "t_000000000000000".to_string())]), session: HashMap::new() };
+        let holes = Lab::new(&walks).storing(0, other).holes(1);
+        assert_ne!(holes.iter().find(|h| h.at == header).map(|h| &h.ways[0].expr), Some(&stored));
+        // The body sends what the session's storage holds when it is called: a token the walk never saw.
+        let body = compile::route(&Lab::new(&walks).storing(0, kept), 1, "shop.example").expect("the search is a call of the first walk");
+        assert!(body.steps.iter().all(|s| s.id != "x0"), "the token's issuing is not re-sent: the storage holds it");
+        let now = "t_ffff0000eeee1111";
+        let jar = HashMap::from([(route::expr::Area::Local.held_as("token"), now.to_string())]);
+        struct Echo(Option<String>);
+        impl Site for Echo {
+            fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+                self.0 = built.headers.iter().find(|(k, _)| k == "x-token").map(|(_, v)| v.clone());
+                let mut e = seen("GET", built.url.as_str(), &[], None, r#"{"items":[{"name":"Green sofa"}]}"#);
+                e.url = built.url.clone();
+                Said::Reply { at: None, reply: e }
+            }
+        }
+        let mut site = Echo(None);
+        call(&body, &asked("sofa"), &jar, 0, &mut site).expect("called");
+        assert_eq!(site.0.as_deref(), Some(now));
     }
 
     /// The learner's own pick, written as a route: the search, which both walks made and whose reply says each
