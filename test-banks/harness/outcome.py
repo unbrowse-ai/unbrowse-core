@@ -8,24 +8,48 @@ import hashlib
 import json
 import re
 
-# outcome -> (exit code, what it means). Exit 0 is "the site answered"; every other code is one outcome.
+# outcome -> (exit code, what it means). The node's 19 (the audit's item 8, reconciled: RECONCILED.md under
+# ~/.unbrowse-xray/audit/patches/item8/) and the harness's own six, which are about the run, not the reply. Exit 0 is
+# "the site answered"; every other code is one outcome. Until the node writes `outcome` on its replies (the audit's
+# commits 1 to 9), the harness reads these from the node's words; commit 10 reads `reply.outcome` itself.
 OUTCOMES = {
-    'answered':        (0, 'the call answered, and the answer holds something'),
-    'answered_empty':  (10, 'the call answered ok and the answer holds nothing (right for a nonsense value)'),
-    'answered_wrong':  (11, 'the call answered, and a property of the walk says it is not the answer'),
-    'refused':         (12, 'the site, or the node for the site, refused: a door, a page that is not there, an address never walked'),
-    'needs_person':    (13, 'the node handed the page to hands: a wall, a sign-in or a challenge someone on the page may pass'),
-    'no_route_kept':   (14, 'the learn kept no route: loading the page sends no call that answers'),
-    'call_failed':     (15, 'a route was kept and its call failed for a reason the node named'),
-    'timed_out':       (16, 'the node said its own work timed out'),
-    'node_failed':     (17, 'the node, or the binary running the step, did not start or died'),
-    'budget_spent':    (18, "the goal's cap on calls, wall time or model cost was reached; the step was stopped"),
-    'no_recording':    (19, 'recorded mode, and no kept walk stands in for this step: a recorded miss, not a guess'),
-    'untold':          (20, "the engine's words do not say which outcome this is (see `gap`)"),
-    'machine_busy':    (21, 'the step did not start: the machine is loaded, or another run drives browsers on it; it stays unfinished'),
+    # the node's
+    'answered':          (0, 'the site answered the ask'),
+    'answered_empty':    (10, 'the site answered, and lists nothing for this value (right for a nonsense value)'),
+    'answered_cut':      (22, 'answered, part left out (fields, pages, size): the reply says what and how to ask for it'),
+    'still_working':     (23, "the node replied before the caller's wait ended; the work goes on, collected by `ask`"),
+    'needs_hands':       (24, 'loading the page answers nothing; it needs clicks or typing (an unread failure too, outcome_from "unread")'),
+    'needs_person':      (13, 'a sign-in only the owner can give'),
+    'challenge':         (25, 'a check for a person stood in the way'),
+    'refused':           (12, "the site's door refused this node"),
+    'gone':              (26, "the page isn't there (404/410, an offline or error page)"),
+    'not_allowed':       (27, "the address can't be walked (not a URL, excluded, private)"),
+    'no_route':          (14, 'nothing kept does it and nothing was learned'),
+    'call_failed':       (15, 'a route was called and failed for a reason the node named'),
+    'browser_declined':  (28, 'the call declined the browser and only the browser could do it'),
+    'browser_missing':   (29, 'the browser the node needs is absent or fetching'),
+    'owner_unavailable': (31, 'the step needs the owner and none can be asked'),
+    'budget_spent':      (18, "a cap stopped it: the node's (a payment cap, a quota, its wall) or the harness's (the goal's calls, wall time, cost)"),
+    'paused':            (32, 'the owner paused the node'),
+    'bad_request':       (33, 'the arguments are wrong'),
+    'stopped':           (34, 'the agent gave up on the ask (cancelled, hung up)'),
+    # the harness's own
+    'answered_wrong':    (11, 'the call answered, and a property of the walk says it is not the answer'),
+    'not_done':          (35, "the reviewer's reading of a user goal: not done, and the agent said so"),
+    'node_failed':       (17, 'the node, or the binary running the step, did not start or died'),
+    'no_recording':      (19, 'recorded mode, and no kept walk stands in for this step: a recorded miss, not a guess'),
+    'machine_busy':      (21, 'the step did not start: the machine is loaded, or another run drives browsers on it; it stays unfinished'),
+    'untold':            (20, "the node's words do not say which outcome this is (see `gap`)"),
 }
-# Outcomes that leave a step unfinished: `resume` runs it again.
-UNFINISHED = ('machine_busy',)
+NODE_OUTCOMES = tuple(list(OUTCOMES)[:19])
+# Names the harness wrote before the reconciliation, as the reconciled set reads them (old run logs stay readable).
+OLD_NAMES = {'no_route_kept': 'needs_hands', 'timed_out': 'call_failed'}
+
+
+def canonical(outcome):
+    return OLD_NAMES.get(outcome, outcome)
+
+
 # Not an outcome: a step that was stopped by a signal has none, stays unfinished, and `resume` runs it again.
 INTERRUPTED_EXIT = 30
 
@@ -73,8 +97,10 @@ def from_do(status, reply, *, first_hash=None, value_key=None):
     err = reply.get('error') if isinstance(reply.get('error'), str) else None
     if status == 0:
         return 'node_failed', {'why': err or 'no answer from the node'}
-    if status in (400, 502):  # api/goal.rs: Unwalkable -> 400, Gone -> 502
-        return 'refused', {'why': err}
+    if status == 502:  # api/goal.rs: Unlearned::Gone
+        return 'gone', {'why': err}
+    if status == 400:  # api/goal.rs: Unlearned::Unwalkable, and the 400s on arguments: the status alone does not tell
+        return 'not_allowed', {'why': err, 'gap': 'G1'}
     if status != 200:
         return 'untold', {'why': err, 'http': status, 'gap': 'G1'}
     how = reply.get('how')
@@ -86,14 +112,14 @@ def from_do(status, reply, *, first_hash=None, value_key=None):
         why = reply.get('why') or ''
         ev['why'] = why[:300]
         if NEEDS_HANDS in why:
-            return 'no_route_kept', ev
+            return 'needs_hands', dict(ev, outcome_from='NEEDS_HANDS')
         if TIMEOUT.search(why):
             # A walk that met a challenge and stopped waiting is said as a timeout too: gaps.md G2.
             ev['gap'] = 'G2'
             return 'untold', ev
-        # Unlearned::Hands carries a wall, a sign-in and a challenge in one string: gaps.md G3.
-        ev['gap'] = 'G3'
-        return 'needs_person', ev
+        # Unlearned::Hands carries a wall, a sign-in and a challenge in one string: read as the node reads an unread
+        # failure, `needs_hands`, until the node says which (gaps.md G3).
+        return 'needs_hands', dict(ev, outcome_from='unread', gap='G3')
     if how not in ('learned', 'called', 'network'):
         return 'untold', dict(ev, gap='G1')
     result = reply.get('result') or {}
@@ -103,8 +129,9 @@ def from_do(status, reply, *, first_hash=None, value_key=None):
         e = result.get('error') or ''
         ev['why'] = e[:300]
         if TIMEOUT.search(e):
-            ev['gap'] = 'G2'
-            return 'timed_out', ev
+            # The node never answers "timed out" as an outcome (that is a client's text): a call whose request to the
+            # site timed out is a failed call, and whether a door stood behind it is G2.
+            return 'call_failed', dict(ev, gap='G2')
         if DOOR.search(e):
             return 'refused', ev
         return 'call_failed', ev
@@ -131,16 +158,21 @@ def from_matrix(row_line, person=False):
     ev['verdict'] = v[:300]
     if person:
         # A person row passes when the node kept nothing and asked for hands (run_row).
-        return ('needs_person' if v == 'pass' else 'answered_wrong' if 'kept a route' in v else 'untold'), ev
+        # It passes when the node kept nothing and asked for hands; the verdict does not say which kind (G3).
+        if v == 'pass':
+            return 'needs_hands', dict(ev, outcome_from='unread', gap='G3')
+        return ('answered_wrong' if 'kept a route' in v else 'untold'), ev
     if v == 'pass':
         return 'answered', ev
     why = v[len('fail: '):] if v.startswith('fail: ') else v
     if why.startswith('not learned:'):
-        return ('no_route_kept' if NEEDS_HANDS in why else 'needs_person'), dict(ev, gap=None if NEEDS_HANDS in why else 'G3')
+        if NEEDS_HANDS in why:
+            return 'needs_hands', dict(ev, outcome_from='NEEDS_HANDS')
+        return 'needs_hands', dict(ev, outcome_from='unread', gap='G3')
     if 'takes no input for the value' in why:
         return 'answered_wrong', dict(ev, why='the route kept does not take the value')
     if why.startswith('the call failed'):
-        return ('timed_out' if TIMEOUT.search(why) else 'call_failed'), ev
+        return 'call_failed', (dict(ev, gap='G2') if TIMEOUT.search(why) else ev)
     if 'says nothing of' in why or 'holds none of its records' in why:
         return 'answered_wrong', ev
     # The answer was right; what failed is how it came (a browser, a rung above the ceiling, an own ask): the
@@ -169,7 +201,7 @@ def from_lab(stdout, site):
     for i, l in enumerate(lines):
         m = LAB_NONE.search(l)
         if m and m.group('site') == site:
-            return 'no_route_kept', {'why': m.group('why')[:300]}
+            return 'no_route', {'why': m.group('why')[:300]}
         m = LAB_REACHED.search(l)
         if m and m.group('site') == site:
             said = []
@@ -207,5 +239,5 @@ def from_review(text):
     if said.startswith('not done, said done'):
         return 'answered_wrong', dict(ev, claimed=True)
     if said.startswith('not done, said so'):
-        return 'refused', ev
+        return 'not_done', ev
     return 'untold', dict(ev, gap='G5')

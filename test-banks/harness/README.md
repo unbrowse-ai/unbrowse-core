@@ -38,19 +38,32 @@ Every step prints exactly one JSON line. `outcome` is one of a closed set, and t
 
 | outcome | exit | from |
 |---|---|---|
+| **the node's 19** (the audit's item 8, reconciled: `~/.unbrowse-xray/audit/patches/item8/RECONCILED.md`) | | until the node writes `outcome` (the audit's commits 1 to 9), read from its words; then from `reply.outcome` (commit 10, the harness's) |
 | `answered` | 0 | the call answered and the answer holds something (a matrix row: the fixture site's `pass`; recorded: every walk's answer reached) |
 | `answered_empty` | 10 | ok, and the answer holds nothing (what a nonsense value should get) |
+| `answered_cut` | 22 | answered, part left out: the reply says what and how to ask for it |
+| `still_working` | 23 | the node replied before the caller's wait ended; collected by `ask` |
+| `needs_hands` | 24 | "loading the page sends no call that answers the goal: it needs clicks or typing"; and an unread `Hands` (`outcome_from: unread`, gap G3) |
+| `needs_person` | 13 | a sign-in only the owner can give (not yet told apart in the node's words: G3) |
+| `challenge` | 25 | a check for a person stood in the way (G2, G3) |
+| `refused` | 12 | the site's door (`met the site's door`) |
+| `gone` | 26 | the page isn't there (HTTP 502, `Unlearned::Gone`) |
+| `not_allowed` | 27 | an address the node won't walk (HTTP 400, `Unlearned::Unwalkable`; the 400s on arguments look the same today: G1) |
+| `no_route` | 14 | nothing kept does it and nothing was learned (recorded: the lab wrote no route) |
+| `call_failed` | 15 | a route was kept and its call failed for a reason the node named; a request that timed out is one (G2) |
+| `browser_declined`, `browser_missing`, `owner_unavailable`, `paused`, `bad_request`, `stopped` | 28, 29, 31, 32, 33, 34 | the node's own, read once it writes them |
+| `budget_spent` | 18 | a cap stopped it: the node's, or the harness's (the case's calls, wall time or model cost; the step was stopped) |
+| **the harness's own** | | about the run, not the reply |
 | `answered_wrong` | 11 | a property says it is not the answer: a later value answered as the first did; the matrix site's "says nothing of"; a route that takes no value; the reviewer's "said wrong" or "said done" |
-| `refused` | 12 | the site's door (`met the site's door`), a page not there (502), an address never walked (400); the reviewer's honest "not done" |
-| `needs_person` | 13 | the node handed the page to hands (`how: browse` for a wall, a sign-in, a check: gaps.md G3) |
-| `no_route_kept` | 14 | "loading the page sends no call that answers the goal" |
-| `call_failed` | 15 | a route was kept and its call failed for a reason the node named |
-| `timed_out` | 16 | the node said its work timed out (G2) |
+| `not_done` | 35 | the reviewer's reading of a user goal: not done, and the agent said so |
 | `node_failed` | 17 | the node or the binary did not start or died |
-| `budget_spent` | 18 | the case's cap on calls, wall time or model cost was reached; the step was stopped |
 | `no_recording` | 19 | recorded mode, and no kept walk stands in: a recorded miss, never a guess |
-| `untold` | 20 | the engine's words do not say which; `gap` names the entry in `gaps.md` |
 | `machine_busy` | 21 | the step did not start: the load average is over the cores (`HARNESS_MAX_LOAD`), the machine's lock is held, or another run drives browsers (a matrix test binary, a lab corpus test). Nothing was opened; the step stays unfinished and `resume` stops there |
+| `untold` | 20 | the node's words do not say which; `gap` names the entry in `gaps.md` |
+
+The node says no `timed_out`: "The operation timed out." is an MCP client's own text. Names the harness wrote
+before the reconciliation are read as the reconciled set reads them (`outcome.OLD_NAMES`: `no_route_kept` is
+`needs_hands`, `timed_out` is `call_failed`).
 
 An interrupted step has no outcome: it prints `{"interrupted": "SIGTERM", "scope": {...}}`, exits 30, and stays
 unfinished. Every line also carries `cost`: the resource audit's budget fields (`cost.browsers_left`, `cost.browser_launches`,
