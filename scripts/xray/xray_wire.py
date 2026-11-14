@@ -177,7 +177,7 @@ def read_sent(path, most=20000):
     for l in lines:
         try: r = json.loads(l)
         except ValueError: continue
-        if isinstance(r, dict) and r.get('host'): out.append(r)
+        if isinstance(r, dict) and (r.get('site') or r.get('host')): out.append(r)
     return out
 
 
@@ -276,12 +276,20 @@ def order_kept(cap):
 
 
 # ------------------------------------------------------------------------------------------------ the call
+def same_place(line, host):
+    """Whether a sent line went to the step's host: the engine writes the host's site, never the whole host (a host may
+    carry the caller's word); an older line wrote the host itself."""
+    site = line.get('site')
+    if site: return bool(host) and (host == site or str(host).endswith('.' + site))
+    return line.get('host') == host
+
+
 def call_side(step, sent, block, made, window_ms=3000):
     """What the last call sent for this step, from the most exact record there is, or None."""
     host, method, ex = step.get('host'), str(step.get('method') or 'GET').upper(), step.get('exchange')
     if made and sent:
         at, ms = (made.get('at') or 0) * 1000, made.get('ms') or 0
-        hits = [r for r in sent if r.get('host') == host and str(r.get('method') or '').upper() == method and at - ms - window_ms <= (r.get('at_ms') or 0) <= at + window_ms
+        hits = [r for r in sent if same_place(r, host) and str(r.get('method') or '').upper() == method and at - ms - window_ms <= (r.get('at_ms') or 0) <= at + window_ms
                 and (ex is None or r.get('exchange') is None or r.get('exchange') == ex)]
         if hits:
             r = hits[-1]
