@@ -111,7 +111,7 @@ bounty contract (`coin.bounty-launch`).
 - **Release by use.** Every counted paid call on the site after posting, from any wallet, releases a share of the
   bounty to that entry, in proportion to the USDC it paid and at most **5%** of that USDC. That is the burn's share,
   which a faker who owns the site and the stake never gets back (`coin.bounty-by-use`). An entry with no coin when
-  the bounty is settled gives its share to the poster. A lister has to launch before settle to get the share.
+  the bounty is settled gives its share to the poster. A lister has to launch by the bounty's deadline to get the share.
 - **Deadline.** A bounty that approves no entry by its deadline goes back to the poster, and the poster takes back
   whatever nobody used.
 
