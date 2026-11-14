@@ -183,6 +183,9 @@ def _run_locked(run, key, step, case, budget, arm, bins, mode, out, prev_after, 
                       ceiling=case.get('ceiling'), scope_left=swept['left'], browsers_left=swept.get('browsers_left'),
                       t_start=round(started, 1), t_end=round(time.time(), 1), load=round(os.getloadavg()[0], 1), log=rel)
         line = O.line(o, **fields)
+        line['cost'], unread = S.cost(line, step, out)
+        if unread:
+            line['cost_unread'] = unread
         run.log('step.outcome', key=key, line=line)
         emit(line)
         return O.code(o)
