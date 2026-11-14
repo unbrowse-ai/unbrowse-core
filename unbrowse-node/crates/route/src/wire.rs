@@ -464,6 +464,21 @@ pub fn answer_as_json(content_type: &str, bytes: &[u8]) -> Option<String> {
     open(named(content_type)?, bytes).map(|tree| tree.to_string())
 }
 
+/// A reply's bytes as every reader of a reply reads them, the one place a reply's bytes become its text: the JSON a
+/// binary answer of a codec this crate reads holds ([`answer_as_json`]), else the bytes as they are where they are
+/// text (UTF-8, no NUL). None for bytes that are neither, which no reader reads. What the text then says (JSON, a
+/// guarded or padded answer, a stream's events, an answer only the site's own code unpacks) is the trace's
+/// `own_json`'s to read, once, the same for a walk's record and a call's live answer.
+pub fn reply_text(content_type: &str, bytes: &[u8]) -> Option<String> {
+    answer_as_json(content_type, bytes).or_else(|| std::str::from_utf8(bytes).ok().filter(|t| !t.contains('\0')).map(String::from))
+}
+
+/// [`reply_text`] for a live answer, which is always some text: bytes that are neither are carried lossily, as a
+/// transport has always carried them, and read as nothing by the readers after.
+pub fn reply_read(content_type: &str, bytes: &[u8]) -> String {
+    reply_text(content_type, bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// The places of an opened tree a value of the walk's sits at: each leaf that carries a value (never a field's number
 /// or a frame's flag), by pointer, with its text.
 pub fn leaves(tree: &Value) -> Vec<(String, String)> {
