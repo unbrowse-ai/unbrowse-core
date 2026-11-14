@@ -92,14 +92,27 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
 fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
-    its_calls(route, trace).last().copied()
+    its_calls(route, trace).first().copied()
 }
 
-/// Every answered request of `trace` that is `route`'s call, in the walk's order: a page that loads twice (a check
-/// that reloads it) made the call twice.
+/// Every answered request of `trace` that is `route`'s call, the route's own first: a page that loads twice (a check
+/// that reloads it) made the call twice, and one that reads on as it scrolls made it once a page. The route's own is
+/// the one that sends what the route sends where the caller gives nothing: the most of its inputs' own values (the
+/// first page, the page's size), then the latest.
 fn its_calls(route: &Route, trace: &Trace) -> Vec<usize> {
     let Some(step) = route.graph.steps.last() else { return Vec::new() };
-    (0..trace.exchanges.len()).filter(|&i| (200..300).contains(&trace.exchanges[i].status) && same_call(step, &trace.exchanges[i].method, &trace.exchanges[i].url, trace.exchanges[i].request_body.as_deref())).collect()
+    let own = |e: &Exchange| {
+        step.fields
+            .iter()
+            .filter(|f| match (&f.loc, &f.class) {
+                (unbrowse_learn::slots::Loc::Query(k), unbrowse_learn::graph::Class::Input { default: Some(d), .. }) => e.url.query_pairs().any(|(q, v)| q == k.as_str() && v == d.as_str()),
+                _ => false,
+            })
+            .count()
+    };
+    let mut calls: Vec<usize> = (0..trace.exchanges.len()).filter(|&i| (200..300).contains(&trace.exchanges[i].status) && same_call(step, &trace.exchanges[i].method, &trace.exchanges[i].url, trace.exchanges[i].request_body.as_deref())).collect();
+    calls.sort_by_key(|&i| std::cmp::Reverse((own(&trace.exchanges[i]), i)));
+    calls
 }
 
 /// What the walk's record `e` of `route`'s call answered, read as the route's call reads its live answer, for a call
@@ -225,14 +238,14 @@ fn the_same_records(was: &std::collections::BTreeSet<String>, now: &std::collect
 
 /// The browser's walk's (`second`) call of `route` for the new value (`given`), answered: the first walk's call made
 /// again there (`graph::the_same_call_there`), or the route's own call where the first walk is gone. Where the first
-/// walk made the call more than once (a page a check reloaded), it was made again if any of those was, the last first:
-/// one load on the new walk pairs with only one of them.
+/// walk made the call more than once (a page a check reloaded), it was made again if any of those was, the route's own
+/// first (`its_calls`): one load on the new walk pairs with only one of them.
 fn walks_call(first: Option<&Trace>, route: &Route, second: &Trace, given: &HashMap<String, String>) -> Option<usize> {
     let moved = moved(route, given);
     let was: Vec<String> = moved.iter().map(|(_, was, _)| was.to_string()).collect();
     let one_moved = (moved.len() == 1).then(|| moved[0].2);
     let found = match first.filter(|a| its_call(route, a).is_some()) {
-        Some(a) => its_calls(route, a).into_iter().rev().find_map(|i| unbrowse_learn::graph::the_same_call_there(a, i, second, &was, one_moved)),
+        Some(a) => its_calls(route, a).into_iter().find_map(|i| unbrowse_learn::graph::the_same_call_there(a, i, second, &was, one_moved)),
         None => its_call(route, second),
     };
     found.filter(|&j| (200..300).contains(&second.exchanges[j].status))
@@ -845,5 +858,38 @@ mod tests {
         second.exchanges.push(call("https://shop.example/api/search?q=glass", &ranked("glass", 40, 40).to_string()));
         assert_eq!(compared(Some(&first), &route(), Ok(&ranked("glass", 40, 37)), &second, &glass()), Confirmed::Agreed);
         assert!(matches!(compared(Some(&first), &route(), Ok(&ranked("glass", 40, 20)), &second, &glass()), Confirmed::Differed { .. }));
+    }
+
+    /// Page `n` of the search for `word`: other records on each page.
+    fn paged(word: &str, n: usize) -> Exchange {
+        let kinds = if word == "brass" { ["table lamp", "door knocker", "candle holder", "picture frame"] } else { ["mixing bowl", "storage jar", "flower vase", "water carafe"] };
+        let rows: Vec<serde_json::Value> = (0..8).map(|k| serde_json::json!({ "id": n * 100 + k, "title": format!("{word} {} {k} on page {n}", kinds[k % 4]) })).collect();
+        call(&format!("https://shop.example/api/search?q={word}&page={n}"), &serde_json::json!({ "query": word, "page": n, "results": rows }).to_string())
+    }
+
+    /// The search route with its page as an optional input, learned on page 1 for `brass`.
+    fn paged_route() -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "paged", "site": "shop.example", "what": "search", "method": "GET", "path": "/api/search?q={q}&page={page}",
+            "root": "https://shop.example/search?q=brass", "steps": 1, "browser_assisted": false, "write": false, "provisional": true, "learned_at": 1,
+            "inputs": [{ "name": "q", "secret": false, "default": "brass" }, { "name": "page", "secret": false, "default": "1", "optional": true }],
+            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}&page={page}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "brass" },
+                           { "loc": { "in": "query", "key": "page" }, "class": "input", "name": "page", "secret": false, "default": "1", "optional": true }] }], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    /// Both walks read on as the page scrolled (pages 1, 2 and 3 of the search): the walk's call of the route is the
+    /// one that sends the route's own values (page 1), not the last page the walk fetched, and the route's answer
+    /// for the new value is held against that.
+    #[test]
+    fn the_walks_call_of_a_route_is_the_one_sending_the_routes_own_values() {
+        let pages = |w: &str| Trace { exchanges: (1..=3).map(|n| paged(w, n)).collect(), inputs: Vec::new() };
+        let (first, second) = (pages("brass"), pages("glass"));
+        assert_eq!(walks_call(Some(&first), &paged_route(), &second, &glass()), Some(0));
+        assert_eq!(walks_call(None, &paged_route(), &second, &glass()), Some(0));
+        let answer = serde_json::from_str::<serde_json::Value>(paged("glass", 1).response_body.as_deref().unwrap()).unwrap();
+        assert_eq!(compared(Some(&first), &paged_route(), Ok(&answer), &second, &glass()), Confirmed::Agreed);
     }
 }
