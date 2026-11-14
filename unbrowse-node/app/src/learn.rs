@@ -1933,7 +1933,18 @@ fn spares(route: &Route, asks: u64) -> bool {
 /// say which is the count. Learn time only.
 /// With a second word the page was walked for, where there is one: where the walk's own word lists too little to
 /// have a next page, the question is asked with that one (`asked_where_it_lists`).
-pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>, second_look_to_come: bool) -> Route {
+pub(crate) fn read_on_by_trial_for(route: Route, other_word: Option<&str>, second_look_to_come: bool) -> Route {
+    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+        client.call_with_ledger(i).0.ok()
+    };
+    read_on_by_trial_with(route, other_word, second_look_to_come, &mut answers)
+}
+
+/// `read_on_by_trial_for`, the site's answers given by `answers`. Held (`UNBROWSE_NO_PAGING`), the site is asked
+/// nothing and the route reads on only as its walk or the page's own next link said when it was built
+/// (`offered_by`, `next_page_linked`).
+fn read_on_by_trial_with(mut route: Route, other_word: Option<&str>, second_look_to_come: bool, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Route {
     // Whether it reads on is a question the route can do without, on a site that has said it has few asks left. And
     // it gives way to the second look where that is still to come: two walks settle what the route's values are,
     // which every call depends on, and the second look asks about paging again once it has.
@@ -1942,23 +1953,19 @@ pub(crate) fn read_on_by_trial_for(mut route: Route, other_word: Option<&str>, s
         eprintln!("   [route] not asked whether it reads on: the site says it has few asks left");
         return route;
     }
+    // A route the trial never asks about (`read_on_with`) is not counted as held.
+    if !(route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed())) && own_asks::held_at(own_asks::Ask::Paging, "learn::read_on_by_trial_for") {
+        return route;
+    }
     // The word is lent to the question only: what the site was heard to say back stays as it was found.
     let heard = route.heard.said_back.clone();
     if heard.is_none() {
         route.heard.said_back = other_word.map(String::from);
-        let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
-            let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
-            client.call_with_ledger(i).0.ok()
-        };
-        let mut read = read_on_with(route, &mut answers);
+        let mut read = read_on_with(route, answers);
         read.heard.said_back = heard;
         return read;
     }
-    let mut answers = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
-        let mut client = unbrowse_learn::RouteClient::new(g.clone()).with_chrome_transport().with_session_store(store::jars_dir());
-        client.call_with_ledger(i).0.ok()
-    };
-    read_on_with(route, &mut answers)
+    read_on_with(route, answers)
 }
 
 /// The lengths of the lists an answer holds, longest first.
@@ -10932,6 +10939,41 @@ mod own_ask_tests {
         assert!(checking.route.checked.is_none() && checking.said.contains("shrinking is held"));
         let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: shrink at ")).collect();
         assert_eq!(at, ["learn::mint_trial_as_walked", "learn::checked::checked_with"]);
+    }
+
+    /// A held paging trial asks the site nothing: a route the page's own next link said reads on by `page` keeps
+    /// that, unasked, where the trial would have asked the site for its first and next pages.
+    #[test]
+    fn a_held_paging_trial_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://paging-held.example/api/search?q={q}&page={page}", "needs_browser": false,
+                "fields": [
+                    { "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" },
+                    { "loc": { "in": "query", "key": "page" }, "class": "input", "name": "page", "secret": false, "default": "1", "optional": true }
+                ] }]
+        }))
+        .unwrap();
+        let mut linked = Route::from_graph("held".into(), "search".into(), "https://paging-held.example/search?q=rust".into(), graph).unwrap();
+        linked.paging = Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 });
+        let mut asked = 0;
+        let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+            asked += 1;
+            Some(serde_json::json!({ "items": ["one", "two", "three"] }))
+        };
+        let _ = read_on_by_trial_with(linked.clone(), None, false, &mut answers);
+        assert!(asked > 0, "unheld, the trial asks the site for the first and next pages");
+        asked = 0;
+        let (kept, said) = holding(Ask::Paging, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                Some(serde_json::json!({ "items": ["one", "two", "three"] }))
+            };
+            read_on_by_trial_with(linked.clone(), Some("lamp"), false, &mut answers)
+        });
+        assert_eq!(asked, 0, "held, the site is asked nothing");
+        assert_eq!(serde_json::to_value(&kept).unwrap(), serde_json::to_value(&linked).unwrap(), "the route reads on as the page's link said");
+        assert_eq!(said, vec!["   [own-ask] held: paging at learn::read_on_by_trial_for".to_string()]);
     }
 
     /// A held try of the page starts no browser: a route whose try is due is not tried, and says so once; one whose

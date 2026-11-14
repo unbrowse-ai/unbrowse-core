@@ -438,6 +438,7 @@ impl ChromeFetch {
             None => ReplayError::Transport(with_causes(&e)),
         })?;
         let status = resp.status().as_u16();
+        SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // One line per request sent, beside `made.jsonl`, where `UNBROWSE_SENT_LOG` names a file: names and shapes
         // only (`sent_line`). Read once per process; unset, a call pays one branch.
         if let Some(path) = sent_log() {
@@ -489,6 +490,15 @@ impl ChromeFetch {
         };
         Ok((status, response_headers, response_body))
     }
+}
+
+/// The requests this process has put on the wire and been answered for, the ones a sent log has a line each for
+/// (`UNBROWSE_SENT_LOG`), counted whether or not one is kept: the difference across a stretch of work is what it sent.
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The requests this process has sent so far and been answered for (`SENT`), across every thread.
+pub fn sent_so_far() -> u64 {
+    SENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where each request sent is written (`UNBROWSE_SENT_LOG`), read once per process: None leaves the call as it was.
