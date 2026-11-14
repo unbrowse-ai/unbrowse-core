@@ -157,6 +157,10 @@ pub fn asks_the_owner(cmd: &str, a: &Value) -> Option<String> {
             "Something on this computer is asking Unbrowse to keep your cards' security codes, so agents can pay where a checkout asks for one without you. {} {only}",
             crate::vault::KEEPING_CODES_COSTS
         )),
+        // Letting the owner SDK approve card payments is a yes given once for many payments; going back asks nothing.
+        "payment_approver" if a.get("approver").and_then(Value::as_str) == Some("sdk") => Some(format!(
+            "Something on this computer is asking Unbrowse to let a program holding the owner token approve card payments without this dialog: one that asks you on another device, such as the daemon hub's Telegram bot. Each payment is still asked and logged, one at a time, but any program running as you on this computer could then approve one an agent waits on. `unbrowse-node vault card approver dialog` turns it off. {only}"
+        )),
         // The two commands that set what `save_settings` asks about one at a time ask the same.
         "bounty_auto" if a.get("on").and_then(Value::as_bool) == Some(true) && !store::load_settings().bounty_auto => {
             Some(format!("Something on this computer is asking Unbrowse to take bounty steps for you. {only}"))
@@ -1240,9 +1244,24 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         run: |node, a| Box::pin(async move { out(hands::input(&arg::<String>(a, "site")?, a, &node.events).await?) }),
     },
     OwnerCommand {
+        name: "payment_approver",
+        description: "Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it.",
+        input: || args(json!({ "approver": { "type": ["string", "null"], "enum": ["dialog", "sdk", null] } }), &[]),
+        returns: || r("PaymentApprover"),
+        sdk_ts: "paymentApprover",
+        sdk_py: "payment_approver",
+        run: |node, a| Box::pin(async move {
+            let keys = node.key()?;
+            match arg::<Option<String>>(a, "approver")? {
+                Some(to) => out(crate::owner_dialog::set_payment_approver(keys, &to, "You")?),
+                None => out(crate::owner_dialog::payment_approver(Some(keys as &dyn unbrowse_core::KeyStore))),
+            }
+        }),
+    },
+    OwnerCommand {
         name: "hands_give_back",
-        description: "Gives a page back to the agents, telling the one that asked whether the owner did what it needed.",
-        input: || args(json!({ "site": s(), "done": { "type": ["boolean", "null"] } }), &["site"]),
+        description: "Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered (\"Telegram\"), for the activity they read.",
+        input: || args(json!({ "site": s(), "done": { "type": ["boolean", "null"] }, "ask": { "type": ["string", "null"] }, "via": { "type": ["string", "null"] } }), &["site"]),
         returns: || {
             json!({ "type": "object", "properties": { "site": s(), "answered": { "type": "integer" } }, "required": ["site", "answered"], "additionalProperties": false })
         },
@@ -1252,6 +1271,37 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
             Box::pin(async move {
                 let how = if arg::<Option<bool>>(a, "done")?.unwrap_or(true) { hands::Answer::Done } else { hands::Answer::Declined };
                 let site = arg::<String>(a, "site")?;
+                // An answer naming its ask answers that one: given after it lapsed, it would answer whatever asks
+                // there now, which the owner never saw.
+                let ask = arg::<Option<String>>(a, "ask")?;
+                if let Some(id) = &ask {
+                    if !hands::asks().iter().any(|x| x.site == site && &x.id == id) {
+                        return Err(OwnerError::Failed(format!("the ask {} on {site} isn't waiting any more (it was answered or it lapsed): nothing was done", crate::owner_dialog::plain(id).chars().take(60).collect::<String>())));
+                    }
+                }
+                // With the owner SDK set to approve card payments (`payment_approver`, turned on with the owner's yes
+                // in the dialog), done naming a waiting payment's ask approves that payment, and only it, with no
+                // dialog: the owner answered on another device. Logged where the owner reads it.
+                if how == hands::Answer::Done {
+                    if let Some(pay) = ask.as_deref().and_then(|id| hands::payment_asked(&site, id)) {
+                        if crate::owner_dialog::sdk_approves_payments(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)) {
+                            let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
+                            store::log_activity(&store::Activity {
+                                at: store::now(),
+                                who: "You".into(),
+                                site: site.clone(),
+                                what: format!("Approved paying with {} on {} from {}, without the dialog (payment approver: sdk)", pay.card, pay.merchant, via.as_deref().unwrap_or("the owner SDK")),
+                                kind: "vault".into(),
+                                result: "done".into(),
+                                ms: None,
+                                unb: None,
+                                tx: None,
+                                note: None,
+                            });
+                            return out(hands::give_back_approving(&site, how, Some(&pay), &node.events).await?);
+                        }
+                    }
+                }
                 // Done, while a card payment waits there, approves that payment: the window's button and anything
                 // else holding the owner token send this same command, so the yes is the owner's own, in the node's
                 // dialog, and it approves the payment it named and no other (external security review round 4, H5).
@@ -1652,6 +1702,8 @@ mod tests {
             ("card_limits", json!({})),
             ("keep_card_codes", json!({ "on": false })),
             ("keep_card_codes", json!({ "on": null })),
+            ("payment_approver", json!({ "approver": null })),
+            ("payment_approver", json!({ "approver": "dialog" })),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
@@ -1972,5 +2024,138 @@ mod tests {
         let (rt, node) = scratch_node(&home);
         assert!(matches!(rt.block_on(owner(&node, "pledge", json!({}))), Err(OwnerError::Unknown)));
         assert!(matches!(rt.block_on(owner(&node, "", json!({}))), Err(OwnerError::Unknown)));
+    }
+
+
+    // ---- UNB-117: a card payment answered away from the machine ----
+
+    /// A card payment waiting on the owner at `site`, as a checkout's fill makes one: the ask and its id.
+    async fn payment_waits(site: &'static str) -> (tokio::task::JoinHandle<hands::Answer>, String) {
+        let pay = hands::Pay { card: "kast (card ending 4242)".into(), merchant: site.into(), route: None, inputs: Vec::new(), over: None, amount: Some(42.5) };
+        let waiting = tokio::spawn(hands::ask(site, None, "approve paying", "claude-code", std::time::Duration::from_secs(30), Some(pay), |_| {}));
+        loop {
+            if let Some(a) = hands::asks().into_iter().find(|a| a.site == site) {
+                return (waiting, a.id);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// With the approver left at the dialog (the default), a give-back naming the payment's ask still waits on the
+    /// owner's yes in the node's dialog, exactly as one that names none: no dialog or a no approves nothing.
+    #[test]
+    fn with_the_dialog_as_approver_a_payment_still_waits_on_the_dialog() {
+        let home = store::scratch_home("approver-dialog");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            assert_eq!(owner(&node, "payment_approver", json!({ "approver": null })).await.ok().unwrap()["approver"], "dialog");
+            let site = "approver-dialog.example";
+            let (waiting, id) = payment_waits(site).await;
+            for answer in [None, Some(false)] {
+                crate::owner_dialog::answer_in_test(answer);
+                match owner(&node, "hands_give_back", json!({ "site": site, "done": true, "ask": id, "via": "Telegram" })).await {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog") || m.contains("said no"), "{m}"),
+                    other => panic!("approved with no yes in the dialog: {:?}", other.ok()),
+                }
+                assert!(hands::payment_waiting(site).is_some(), "the payment waits on");
+            }
+            crate::owner_dialog::answer_in_test(Some(true));
+            owner(&node, "hands_give_back", json!({ "site": site, "done": true, "ask": id })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), hands::Answer::Done);
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), 3, "each try asked the dialog");
+        });
+    }
+
+    /// With the approver set to sdk, done naming the payment's own ask approves it with no dialog, and the owner's
+    /// activity says so and where it came from. A give-back naming no ask still asks the dialog, and an ask that no
+    /// longer waits is refused, so a late tap never approves a payment that came after it.
+    #[test]
+    fn with_the_sdk_as_approver_a_give_back_naming_the_ask_approves_that_payment() {
+        let home = store::scratch_home("approver-sdk");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            crate::owner_dialog::answer_in_test(Some(true));
+            assert_eq!(owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.ok().unwrap()["approver"], "sdk");
+            let asked = crate::owner_dialog::asked_in_test().len();
+            crate::owner_dialog::answer_in_test(None);
+            let site = "approver-sdk.example";
+            let (waiting, id) = payment_waits(site).await;
+            // What the owner's other device reads: the waiting asks, each with its card, site and stated amount.
+            let listed = owner(&node, "hands", json!({})).await.ok().unwrap();
+            let ask = listed["asks"].as_array().unwrap().iter().find(|a| a["id"] == id.as_str()).cloned().unwrap();
+            assert_eq!((ask["pay"]["card"].as_str(), ask["pay"]["merchant"].as_str(), ask["pay"]["amount"].as_f64()), (Some("kast (card ending 4242)"), Some(site), Some(42.5)));
+            // No ask named: the dialog, as before.
+            assert!(owner(&node, "hands_give_back", json!({ "site": site, "done": true })).await.is_err());
+            assert!(hands::payment_waiting(site).is_some());
+            // Another ask's id: refused, nothing answered.
+            assert!(matches!(owner(&node, "hands_give_back", json!({ "site": site, "done": true, "ask": "ask-0-0" })).await, Err(OwnerError::Failed(m)) if m.contains("isn't waiting")));
+            assert!(hands::payment_waiting(site).is_some());
+            // Its own id: approved, no dialog.
+            let answered = owner(&node, "hands_give_back", json!({ "site": site, "done": true, "ask": id, "via": "Telegram" })).await.ok().unwrap();
+            assert_eq!(answered["answered"], 1);
+            assert_eq!(waiting.await.unwrap(), hands::Answer::Done);
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), asked + 1, "only the give-back naming no ask asked the dialog");
+            let said = store::read_activity(20).into_iter().map(|a| a.what).collect::<Vec<_>>();
+            assert!(said.iter().any(|w| w.contains("Approved paying with kast (card ending 4242) on approver-sdk.example from Telegram")), "{said:?}");
+            // The same id again, once answered: refused.
+            assert!(owner(&node, "hands_give_back", json!({ "site": site, "done": true, "ask": id })).await.is_err());
+            // A decline from the other device answers it too, with no dialog, as a decline always did.
+            let (waiting, id) = payment_waits(site).await;
+            owner(&node, "hands_give_back", json!({ "site": site, "done": false, "ask": id, "via": "Telegram" })).await.ok().unwrap();
+            assert_eq!(waiting.await.unwrap(), hands::Answer::Declined);
+        });
+    }
+
+    /// The sdk approver covers card payments only: with it on, the recovery phrase, a vault password, a backup of
+    /// the key and a higher spending cap still wait on the owner's yes in the dialog.
+    #[test]
+    fn with_the_sdk_as_approver_everything_but_a_payment_still_asks_the_dialog() {
+        let home = store::scratch_home("approver-sdk-rest");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            crate::owner_dialog::answer_in_test(Some(true));
+            owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.ok().unwrap();
+            owner(&node, "vault_add", json!({ "site": "a.example", "account": "me", "kind": "stored", "password": "hunter2-secret" })).await.ok().unwrap();
+            crate::owner_dialog::answer_in_test(None);
+            for (name, a) in [
+                ("wallet_phrase", json!({})),
+                ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
+                ("wallet_export", json!({ "passphrase": "a long passphrase" })),
+                ("keep_card_codes", json!({ "on": true })),
+                ("card_limit", json!({ "card": "kast", "site": "a.example", "per_payment": 50.0, "per_day": 100.0 })),
+            ] {
+                match owner(&node, name, a).await {
+                    Err(OwnerError::Failed(m)) => assert!(m.contains("dialog"), "{name}: {m}"),
+                    Ok(v) => panic!("{name} ran with no yes in the dialog: {v}"),
+                    Err(OwnerError::Unknown) => panic!("{name} is unknown"),
+                }
+            }
+        });
+    }
+
+    /// Letting the sdk approve payments is itself the owner's yes in the dialog: the owner token alone, no dialog or a
+    /// no leaves it at the dialog, and so does a record of it the node's key didn't seal (a hand-written file). Going
+    /// back to the dialog asks nothing.
+    #[test]
+    fn letting_the_sdk_approve_payments_needs_the_dialog() {
+        let home = store::scratch_home("approver-switch");
+        let (rt, node) = scratch_node(&home);
+        rt.block_on(async {
+            for answer in [None, Some(false)] {
+                crate::owner_dialog::answer_in_test(answer);
+                assert!(owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.is_err());
+                assert_eq!(owner(&node, "payment_approver", json!({})).await.ok().unwrap()["approver"], "dialog");
+            }
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), 2);
+            std::fs::write(crate::owner_dialog::approver_file(), r#"{"approver":"sdk","since":1,"mac":"00"}"#).unwrap();
+            assert_eq!(owner(&node, "payment_approver", json!({})).await.ok().unwrap()["approver"], "dialog", "a record the node didn't seal");
+            crate::owner_dialog::answer_in_test(Some(true));
+            assert_eq!(owner(&node, "payment_approver", json!({ "approver": "sdk" })).await.ok().unwrap()["approver"], "sdk");
+            crate::owner_dialog::answer_in_test(None);
+            assert_eq!(owner(&node, "payment_approver", json!({ "approver": "dialog" })).await.ok().unwrap()["approver"], "dialog");
+            assert_eq!(crate::owner_dialog::asked_in_test().len(), 3, "going back asked nothing");
+            assert!(!crate::owner_dialog::approver_file().exists());
+            assert!(owner(&node, "payment_approver", json!({ "approver": "anyone" })).await.is_err());
+        });
     }
 }
