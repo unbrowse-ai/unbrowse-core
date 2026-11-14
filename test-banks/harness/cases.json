@@ -504,7 +504,9 @@
    "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes); a person row is right when the node keeps nothing and asks for hands",
    "expect": {
     "row": [
-     "needs_person"
+     "needs_hands",
+     "needs_person",
+     "challenge"
     ],
     "recorded": [
      "no_recording"
@@ -780,7 +782,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -820,7 +823,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -860,7 +864,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -900,7 +905,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -940,7 +946,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -980,7 +987,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1020,7 +1028,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1060,7 +1069,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1100,7 +1110,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1140,7 +1151,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1180,7 +1192,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1220,7 +1233,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1260,7 +1274,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1300,7 +1315,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1340,7 +1356,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1380,7 +1397,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1420,7 +1438,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1460,7 +1479,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1500,7 +1520,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1540,7 +1561,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1580,7 +1602,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1620,7 +1643,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1660,7 +1684,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1700,7 +1725,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1740,7 +1766,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1780,7 +1807,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1820,7 +1848,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1860,7 +1889,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1900,7 +1930,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1940,7 +1971,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -1980,7 +2012,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2020,7 +2053,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2060,7 +2094,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2100,7 +2135,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2140,7 +2176,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2180,7 +2217,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2220,7 +2258,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2260,7 +2299,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2300,7 +2340,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2340,7 +2381,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2380,7 +2422,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2420,7 +2463,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2460,7 +2504,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2500,7 +2545,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2540,7 +2586,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2580,7 +2627,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2620,7 +2668,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2660,7 +2709,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2700,7 +2750,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2740,7 +2791,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2780,7 +2832,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2820,7 +2873,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2860,7 +2914,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2900,7 +2955,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2940,7 +2996,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -2980,7 +3037,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -3020,7 +3078,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -3060,7 +3119,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [
@@ -3100,7 +3160,8 @@
     ],
     "nonsense": [
      "answered_empty",
-     "no_route_kept",
+     "no_route",
+     "gone",
      "refused"
     ],
     "third": [

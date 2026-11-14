@@ -28,7 +28,7 @@ GOALS = os.path.join(REPO, 'test-banks', 'user-goals', 'goals.json')
 OUT = os.path.join(HERE, 'cases.json')
 
 NONSENSE = 'zqxvkjwpf'  # the bank's word nobody searches for
-NOTHING = ['answered_empty', 'no_route_kept', 'refused']
+NOTHING = ['answered_empty', 'no_route', 'gone', 'refused']
 BUDGET = {
     'matrix': {'calls': 40, 'wall_s': 420, 'usd': 0},
     'bank': {'calls': 60, 'wall_s': 300, 'usd': 0},
@@ -50,7 +50,7 @@ def build():
             'right': 'the fixture site checks every value it is sent; the answer holds the value\'s own records ("<value> two"), '
                      'no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)'
                      + ('; a person row is right when the node keeps nothing and asks for hands' if r['person'] else ''),
-            'expect': {'row': ['needs_person'] if r['person'] else ['answered'], 'recorded': ['no_recording']},
+            'expect': {'row': ['needs_hands', 'needs_person', 'challenge'] if r['person'] else ['answered'], 'recorded': ['no_recording']},
             'budget': BUDGET['matrix'],
         })
     for c in json.load(open(BANK))['cases']:

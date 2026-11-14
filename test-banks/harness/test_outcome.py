@@ -14,6 +14,13 @@ def do(how='called', ok=True, data=None, error=None, **more):
 
 
 class FromDo(unittest.TestCase):
+    def test_the_node_set_is_the_reconciled_nineteen(self):
+        self.assertEqual(len(O.NODE_OUTCOMES), 19)
+        self.assertEqual(set(O.NODE_OUTCOMES), {'answered', 'answered_empty', 'answered_cut', 'still_working', 'needs_hands', 'needs_person',
+                                                'challenge', 'refused', 'gone', 'not_allowed', 'no_route', 'call_failed', 'browser_declined',
+                                                'browser_missing', 'owner_unavailable', 'budget_spent', 'paused', 'bad_request', 'stopped'})
+        self.assertEqual(O.canonical('no_route_kept'), 'needs_hands')
+
     def test_every_outcome_has_its_own_exit_code(self):
         codes = [c for c, _ in O.OUTCOMES.values()]
         self.assertEqual(len(codes), len(set(codes)))
@@ -36,11 +43,11 @@ class FromDo(unittest.TestCase):
 
     def test_loading_that_answers_nothing_is_no_route(self):
         r = {'how': 'browse', 'why': 'loading the page sends no call that answers the goal: it needs clicks or typing'}
-        self.assertEqual(O.from_do(200, r)[0], 'no_route_kept')
+        self.assertEqual(O.from_do(200, r)[0], 'needs_hands')
 
-    def test_hands_for_a_wall_is_needs_person_and_names_the_gap(self):
+    def test_unread_hands_is_needs_hands_and_names_the_gap(self):
         o, ev = O.from_do(200, {'how': 'browse', 'why': 'the site sent the page to its check for a person'})
-        self.assertEqual((o, ev['gap']), ('needs_person', 'G3'))
+        self.assertEqual((o, ev['gap'], ev['outcome_from']), ('needs_hands', 'G3', 'unread'))
 
     def test_a_walk_said_as_a_timeout_is_untold_not_guessed(self):
         o, ev = O.from_do(200, {'how': 'browse', 'why': 'the walk timed out waiting for the page'})
@@ -48,11 +55,12 @@ class FromDo(unittest.TestCase):
 
     def test_a_failed_call_is_read_by_the_nodes_words(self):
         self.assertEqual(O.from_do(200, do(ok=False, error="step 1 (x) met the site's door: answered 403"))[0], 'refused')
-        self.assertEqual(O.from_do(200, do(ok=False, error='request timed out after 30 s'))[0], 'timed_out')
+        self.assertEqual(O.from_do(200, do(ok=False, error='request timed out after 30 s'))[:1] + (O.from_do(200, do(ok=False, error='request timed out after 30 s'))[1]['gap'],), ('call_failed', 'G2'))
         self.assertEqual(O.from_do(200, do(ok=False, error='step 2 takes a value it was not given'))[0], 'call_failed')
 
     def test_statuses(self):
-        self.assertEqual(O.from_do(400, {'error': 'not a page'})[0], 'refused')
+        self.assertEqual(O.from_do(400, {'error': 'not a page'})[0], 'not_allowed')
+        self.assertEqual(O.from_do(502, {'error': 'not there'})[0], 'gone')
         self.assertEqual(O.from_do(0, {'error': 'connection refused'})[0], 'node_failed')
         self.assertEqual(O.from_do(500, {'error': '?'})[0], 'untold')
 
@@ -65,7 +73,7 @@ class FromMatrix(unittest.TestCase):
             'fail: the answer says teapot back but holds none of its records': 'answered_wrong',
             'fail: a browser ran for the call': 'answered',
             'fail: the call reached rung 2, above its ceiling 0': 'answered',
-            'fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing': 'no_route_kept',
+            'fail: not learned: loading the page sends no call that answers the goal: it needs clicks or typing': 'needs_hands',
             'fail: the call failed: step 1 answered 500': 'call_failed',
             'fail: the route takes no input for the value: []': 'answered_wrong',
             'fail: the confirming browse differed: it said another record': 'answered_wrong',
@@ -76,7 +84,7 @@ class FromMatrix(unittest.TestCase):
             self.assertEqual(O.from_matrix({'verdict': verdict, 'ceiling': 0})[0], want, verdict)
 
     def test_a_person_row_passes_by_asking_for_hands(self):
-        self.assertEqual(O.from_matrix({'verdict': 'pass'}, person=True)[0], 'needs_person')
+        self.assertEqual(O.from_matrix({'verdict': 'pass'}, person=True)[0], 'needs_hands')
         self.assertEqual(O.from_matrix({'verdict': 'fail: the node kept a route (GET /x) for a page only a person passes'}, person=True)[0], 'answered_wrong')
 
 
@@ -88,7 +96,7 @@ class FromLab(unittest.TestCase):
     def test_each_sites_line(self):
         self.assertEqual(O.from_lab(self.OUT, 'shop.example')[0], 'answered')
         self.assertEqual(O.from_lab(self.OUT, 'pots.example')[0], 'answered_wrong')
-        self.assertEqual(O.from_lab(self.OUT, 'pans.example')[0], 'no_route_kept')
+        self.assertEqual(O.from_lab(self.OUT, 'pans.example')[0], 'no_route')
         self.assertEqual(O.from_lab(self.OUT, 'gone.example')[0], 'no_recording')
 
     def test_a_line_that_follows_the_tests_name(self):
@@ -104,7 +112,7 @@ class FromReview(unittest.TestCase):
     def test_the_readers_word(self):
         self.assertEqual(O.from_review('x\nOUTCOME: done\n')[0], 'answered')
         self.assertEqual(O.from_review('**OUTCOME: not done, said done**')[0], 'answered_wrong')
-        self.assertEqual(O.from_review('OUTCOME: not done, said so (a wall)')[0], 'refused')
+        self.assertEqual(O.from_review('OUTCOME: not done, said so (a wall)')[0], 'not_done')
         self.assertEqual(O.from_review('no line')[0], 'untold')
 
 

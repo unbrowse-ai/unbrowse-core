@@ -41,21 +41,40 @@ and the gaps it closes. They are in the order to build them: each later part lea
 - The harness reads outcomes with regular expressions over these words (`outcome.py`): a second, smaller reader of
   what the node already knows, which AGENTS.md forbids ("one question, one reader").
 
-**Change:** a reply carries `outcome`, one of a closed enum the node owns. Its values are the harness's set, less the
-harness's own (`budget_spent` stays: see part 4; `machine_busy` and `no_recording` are the harness's alone).
-- **Values:** `answered`, `answered_empty`, `refused` (a door that held, a page not there, an address never walked),
-  `needs_person` (a sign-in only the owner can give), `challenge` (a check the browser or a solver may pass),
-  `no_route_kept`, `call_failed`, `timed_out`, `budget_spent`, and the two a budget gives (part 4): `answered_cut` (the
-  reply was cut to its byte budget, saying what was left out and how to ask for it) and `still_working` (the caller's
-  wait was about to end; the reply carries what the node has and the ask's id, and the work goes on).
-- **Evidence:** the reply also carries `outcome_from`, the reader that decided it (`answer::not_an_answer`,
-  `Trace::door`, ...).
-- **Split `Unlearned::Hands`** into `Door`, `SignIn` and `Check`, each read from the walk: the refused document, the
-  sign-in form, the check's own frame.
-- **A timed-out walk** whose last document is the door's (`Trace::door`) is `Door`, not a timeout.
+**Change:** the set and the fields are the audit's reconciled design (`~/.unbrowse-xray/audit/patches/item8/RECONCILED.md`,
+on `DESIGN.md` beside it), which supersedes this part where they differed; what follows is the harness's reading of it.
+- **The set, 19, closed** (`enum Outcome`, serde `snake_case`): `answered`, `answered_empty`, `answered_cut`,
+  `still_working`, `needs_hands`, `needs_person`, `challenge`, `refused`, `gone`, `not_allowed`, `no_route`,
+  `call_failed`, `browser_declined`, `browser_missing`, `owner_unavailable`, `budget_spent`, `paused`, `bad_request`,
+  `stopped`.
+- **Where this plan said otherwise:**
+  - `no_route_kept` is `no_route` (nothing kept does it and nothing was learned). The "it needs clicks or typing"
+    sentence is `needs_hands`.
+  - `refused` is three, each with its own next step: `refused` (a door held), `gone` (the page isn't there: 404/410,
+    an offline or error page), `not_allowed` (an address the node won't walk).
+  - `needs_person` is two: `needs_person` (a sign-in only the owner can give) and `needs_hands` (the page needs clicks
+    or typing). An unread failure is `needs_hands` with `outcome_from: "unread"`, counted, never `needs_person`.
+  - There is no `timed_out`: "The operation timed out." is the MCP client's own text. The node answers
+    `still_working` while work goes on, or `budget_spent` with `spent` naming `wall` when the work was ended at its
+    deadline.
+- **Every reply carries**, beside `outcome`:
+  - `outcome_from`: the reader that decided it (`trace.door`, `answer.sent_to_sign_in`, `mint.state`, `status`,
+    `unread`, …);
+  - `next`: the call to make next, `{tool, args}`, never a sentence to parse;
+  - `ask`: the ask's id;
+  - `spent`: each budget the node acted on, `{budget, count, limit, did}`, empty for a warm call;
+  - `why`: today's prose, for people.
+  Over MCP an error keeps `outcome`, `outcome_from`, `next` and `ask` (today it is flattened to `{"error": prose}`).
+- **Split `Unlearned::Hands`** (13 places, and every string a `?` carries through `From<String>`) into `Door`, `SignIn`
+  and `Check`, read with the readers `DESIGN.md` names:
+  - `Door`: `Trace::door` holding to the walk's end;
+  - `SignIn`: `answer::sent_to_sign_in`, `learn::page_detoured`, `learn::sign_in_asked`;
+  - `Check`: the engine's mint state and `crates/learn/src/challenge.rs::asks_a_person` on the walk's last main
+    document.
+  Not `graph::Door::met`, which names a door from a vendor's mark. A walk stopped on a check is the check's, not a
+  timeout's.
 - **"Found nothing" is said:** a page read as the answer that lists nothing, or a JSON answer that only echoes the
-  request beside an empty list, is `answered_empty`. The page reader already finds the list it reads; it says when
-  the list is empty.
+  request beside an empty list, is `answered_empty`.
 
 **Where:**
 - the enum and the split: `app/src/learn.rs` (`Unlearned`, `NEEDS_HANDS`) and `app/src/api/goal.rs` (the reply);
@@ -75,7 +94,8 @@ The fixtures for each come from kept walks, named for the property.
 `error`, whether the data is empty, which the readers already compute); the split reads the walk only on a learn that
 failed, never on a call.
 
-**Closes:** gaps G1, G2, G3, G12. **The harness after it:** `outcome.from_do` reads `reply.outcome` and its regular
+**Closes:** gaps G1, G2, G3, G12. **The harness after it (commit 10, after the audit's nine):** `outcome.from_do` reads
+`reply.outcome` (on errors too) and its regular
 expressions go; a test over the kept run logs checks the two readings agree on every step recorded so far, before the
 old reader is deleted.
 
@@ -176,7 +196,7 @@ a budget.
 | `cost.browser_launches`: 1 a learn, plus each kept probe | refuses to launch a second browser for one learn: an own ask that needs one is skipped; the agent's own walk always has its one | `refused_launch` (family) | unchanged; `budget_spent` only if the agent's own walk could not have its browser | **yes**: which probes are kept |
 | `cost.page_loads`: 1, plus each kept probe | stops loading pages for its own asks at the count | `stopped_loads` | unchanged | **yes** |
 | `cost.own_asks`: 0, plus each kept probe | stops its own asks of the site at the count; `own_asks::held` asks the count, so an `UNBROWSE_NO_*` switch is a budget of 0 for its family (one reader) | `stopped_own_asks` (family, count) | unchanged | **yes** |
-| `cost.reply_bytes`: the named fields, compact | cuts the reply to its byte budget, the named fields first, and says what was left out and how to ask for it: the field paths to name, the next page, the whole answer's file (`Truncated`, under today's `REPLY_BUDGET`) | `cut_reply` (kept and total bytes) | `answered_cut` | no |
+| `cost.reply_bytes`: ~6 KB of default fields; 32 KB a hard ceiling | over the ceiling, cuts the reply, the named fields first, and says what was left out and how to ask for it: the field paths to name, the next page, the whole answer's file (`Truncated`, under today's `REPLY_BUDGET`) | `cut_reply` (kept and total bytes) | `answered_cut` | no |
 | `cost.ms_first_reply`: floor + 3 s | answers before the caller's wait ends: at the wait less a margin, it replies with what it has and the ask's id, and the work goes on in the ask's scope; the same id or key asked again collects it | `answered_early` | `still_working` | the wait's default no; the 3 s over the floor yes (what runs before the reply is the A/B's question) |
 | `cost.site_requests_per_call`: 1, +1 a page read on | sends a warm call's route steps and at most one read-on; a retry loop or a heal is not sent from the call path (REBUILD §7) | `refused_request` | `call_failed`, naming the step, where the route cannot answer without it | no |
 | `cost.browsers_left`: 0 | (held by part 2's scope) | — | — | no |
@@ -187,8 +207,10 @@ first reply, are what the A/B of the node's own asks decides. Until the owner re
 node counts them in `spent` and enforces them as unlimited, so today's behaviour is unchanged. The other rows are
 enforced from their first commit. Flipping the learner's default is not this plan's to do.
 
-**The caller's wait.** A caller is not asked how long it will wait. The ask takes an optional `wait_ms`; with none,
-the node uses a default (section "For Lewis to decide"). No new primitive: the ask's id rides on `unbrowse_do`.
+**The caller's wait.** A caller is not asked how long it will wait. The ask takes an optional `wait_ms` (45 s when
+unset, 300 s at most). `PROFILE_WAIT` is 30 s, so a wait for a site's profile ends inside the caller's wait and
+answers `still_working`. A `still_working` answer is kept 5 min after its work ends for pickup by `ask`. Work behind a
+reply is bounded at 120 s (`param.ask.wall`). No new primitive: the ask's id rides on `unbrowse_do`.
 
 **On the warm path:** nothing a warm call can feel. An integer compare at each launch, load and own ask, and a warm
 call makes none of those. The request count is one compare a request; the byte cut is the existing `REPLY_BUDGET`
@@ -282,44 +304,30 @@ every kept run log, then live once the owner allows browser-heavy runs.
 resource audit's first pass is in: `feat/node-harness-<date>`. This harness branch merges it, never the other way.
 None of it touches the learner's defaults, and none names a site.
 
-## Part 1, ready to start
+## Part 1, the commits
 
-Found while sizing it, on the x-ray branch's tree: `Unlearned::Hands` is named at 12 places (`learn.rs` 7,
-`api/goal.rs` 5, `primitives.rs` 1), but `impl From<String> for Unlearned` makes every error string a `?` carries out
-of the learner into `Hands`. That is why a door, a sign-in and a check arrive as one string: most of them were never
-told apart where they were made. So the split is not a rename at those 12 places.
+The audit worker builds part 1, as nine commits (`RECONCILED.md`, "Commits, in order"). Each commit that adds a reply
+field regenerates `agent-api.json` and the SDKs in the same commit: the manifest test fails otherwise, so this plan's
+separate manifest commit is a step of each.
 
-**The split.** Read the kind from the walk at the one place the reply is made (`api/goal.rs`, where `learned` is
-`Err(why)`), with the readers that already exist:
-- the walk's door (`Trace::door`, `crates/learn/src/trace.rs:759`) holding to the end: `Door` → `refused`;
-- the vault's reading that the site asked for a sign-in (the walk that found a sign-in form the node knows of): `SignIn`
-  → `needs_person`;
-- the challenge reader (`app/src/challenge.rs`) finding a check's frame: `Check` → `challenge`;
-- otherwise `Hands` as it is today → `needs_person`, with `outcome_from: "unread"`, so the case stays visible and
-  counted, not guessed.
+1. `Outcome`, `outcome_of`, `outcome_from` and `next`, set in one place per tool; the MCP envelope keeps them on errors.
+2. The split of `Hands` into `Door`, `SignIn` and `Check`.
+3. `answered_empty`.
+4. A browse step says where it landed.
+5. A declined browser said as declined; whether `ask_owner` can run is known before it is called.
+6. The ask id on every reply, and `asks.jsonl` (`started`, `reply`, `behind`, `ended`).
+7. Answer before the caller's wait: `wait_ms` (45 s default), `still_working` with `ask`, pickup by `ask`,
+   `PROFILE_WAIT` 30 s, work behind a reply bounded at 120 s, the stop reaching every walk.
+8. Progress over a stream, when the call gives `_meta.progressToken`.
+9. The default fields (~6 KB), then the 32 KB ceiling as `answered_cut`.
+10. **The harness's, on this branch:** `outcome.from_do` reads `reply.outcome`, `outcome_from`, `next`, `ask` and
+    `spent`, error replies included. The old reader stays beside it until a test over every kept run log shows the
+    two agree (folding `refused`, `gone` and `not_allowed` where an old reading was one `refused`); then it goes. The
+    harness's names already match the 19 (`test-banks/harness/outcome.py`, `OUTCOMES`; old names read through
+    `OLD_NAMES`).
 
-The string stays as `why`. `From<String>` stays until every `?` that should be one of the three is made one; each
-such change comes with a fixture from a kept walk (`~/.unbrowse-corpus`).
-
-**The first commits, in order:**
-1. `Outcome` (a closed enum, serde snake_case) and `outcome_of`, a pure function of what the reply is built from
-   (`how`, the call's `ok`, `error` and `data`, and the walk), with the reply's `outcome` and `outcome_from` set in one
-   place in `api/goal.rs`. Tests: `every_do_reply_names_one_outcome`, plus one per outcome, on stored replies.
-2. The split above. Tests: `hands_says_whether_a_door_a_sign_in_or_a_check_stood_in_the_way` and
-   `a_walk_stopped_on_a_challenge_is_said_as_the_door_not_a_timeout`, from kept walks of a refused page and a
-   challenge page; a sign-in fixture from the matrix's person rows.
-3. `answered_empty`: the page reader (`page::read`) and `own_json` say when the list they read is empty. Test:
-   `a_page_read_as_the_answer_says_when_it_lists_nothing`, from the two nonsense replies kept in this branch's run
-   log (a search page that says it found nothing, and a JSON answer that echoes the query beside an empty list).
-4. The manifest: `PRIMITIVES` (`api.rs`), the named types (`apischema.rs`),
-   `UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`, then
-   `unbrowse-sdk/codegen/generate.py`.
-5. On this harness branch: `outcome.from_do` reads `reply.outcome`, kept beside the old reader until a test over
-   every kept run log shows they agree, then the old reader goes.
-
-Only the last needs no build. Commits 1 to 4 build the node (`CARGO_INCREMENTAL=0`, one target folder,
-`agentgrid heavy`). Each is checked offline by its unit tests; the matrix and the public goals run through the
-harness once the owner allows browser-heavy steps again.
+Then parts 2 (scopes, on the stop flag and `cdp::launched`), the rest of 3, 4's enforcement (after the A/B), 5 and 6,
+on `feat/node-harness-<date>`.
 
 ## Graph nodes to add (drafts, all `proposed`)
 
@@ -346,10 +354,13 @@ below in `nodes/calling/`, and four `open` params (`param.ask.browser_launches`,
 - **Whether `budget_spent`, `still_working` and `challenge` are outcomes an agent sees.** They tell the agent the node
   stopped short, and why. Default: yes; a reply that never comes is worse.
 - **Whether keyed asks are in `PRIMITIVES` for every agent, or for the owner's agents first.** Default: every agent.
-- **The caller's wait when none is stated (`wait_ms`).** Default: 50 s, inside the common 60 s MCP client timeout.
-- **The reply's byte budget.** Default: 32 KB, the named fields first, under today's 64 KB cut; the audit's ~6 KB
-  target follows once default fields are named.
-- **The deadline of the work behind a reply (`param.ask.wall`).** Default: 120 s; the longest second look and try the
-  audit measured ran about 50 s after the reply.
+- **The numbers, as reconciled with the audit** (`RECONCILED.md`, "The numbers"):
+  - caller's wait when none is stated: 45 s;
+  - `PROFILE_WAIT`: 30 s;
+  - reply bytes: 32 KB a hard ceiling (`answered_cut`) and ~6 KB a default of fields (not a cut);
+  - work behind a reply: 120 s;
+  - a `still_working` result kept 5 min for pickup;
+  - launch, page-load and own-ask budgets counted, not enforced, until the A/B.
+  Each is the owner's to change.
 - **Whether a heal launches inside a warm call or only behind it.** Default: behind it (REBUILD §7).
 - **The graph branch `design/node-as-harness-2026-11-14` is not opened as a PR:** its rules need the owner's words.

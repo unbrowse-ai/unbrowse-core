@@ -14,7 +14,8 @@ def right(run, key, line, judged):
     read = (judged.get(key) or {}).get('read')
     if read:
         return read == 'right'
-    return line['outcome'] in want
+    import outcome as O
+    return O.canonical(line['outcome']) in want
 
 
 def browser_of(line):
