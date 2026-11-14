@@ -233,7 +233,51 @@ every kept run log, then live once the owner allows browser-heavy runs.
 resource audit's first pass is in: `feat/node-harness-<date>`. This harness branch merges it, never the other way.
 None of it touches the learner's defaults, and none names a site.
 
+## Part 1, ready to start
+
+Found while sizing it, on the x-ray branch's tree: `Unlearned::Hands` is named at 12 places (`learn.rs` 7,
+`api/goal.rs` 5, `primitives.rs` 1), but `impl From<String> for Unlearned` makes every error string a `?` carries out
+of the learner into `Hands`. That is why a door, a sign-in and a check arrive as one string: most of them were never
+told apart where they were made. So the split is not a rename at those 12 places.
+
+**The split.** Read the kind from the walk at the one place the reply is made (`api/goal.rs`, where `learned` is
+`Err(why)`), with the readers that already exist:
+- the walk's door (`Trace::door`, `crates/learn/src/trace.rs:759`) holding to the end: `Door` → `refused`;
+- the vault's reading that the site asked for a sign-in (the walk that found a sign-in form the node knows of): `SignIn`
+  → `needs_person`;
+- the challenge reader (`app/src/challenge.rs`) finding a check's frame: `Check` → `challenge`;
+- otherwise `Hands` as it is today → `needs_person`, with `outcome_from: "unread"`, so the case stays visible and
+  counted, not guessed.
+
+The string stays as `why`. `From<String>` stays until every `?` that should be one of the three is made one; each
+such change comes with a fixture from a kept walk (`~/.unbrowse-corpus`).
+
+**The first commits, in order:**
+1. `Outcome` (a closed enum, serde snake_case) and `outcome_of`, a pure function of what the reply is built from
+   (`how`, the call's `ok`, `error` and `data`, and the walk), with the reply's `outcome` and `outcome_from` set in one
+   place in `api/goal.rs`. Tests: `every_do_reply_names_one_outcome`, plus one per outcome, on stored replies.
+2. The split above. Tests: `hands_says_whether_a_door_a_sign_in_or_a_check_stood_in_the_way` and
+   `a_walk_stopped_on_a_challenge_is_said_as_the_door_not_a_timeout`, from kept walks of a refused page and a
+   challenge page; a sign-in fixture from the matrix's person rows.
+3. `answered_empty`: the page reader (`page::read`) and `own_json` say when the list they read is empty. Test:
+   `a_page_read_as_the_answer_says_when_it_lists_nothing`, from the two nonsense replies kept in this branch's run
+   log (a search page that says it found nothing, and a JSON answer that echoes the query beside an empty list).
+4. The manifest: `PRIMITIVES` (`api.rs`), the named types (`apischema.rs`),
+   `UNBROWSE_WRITE_AGENT_API=1 cargo test -p unbrowse-node-app the_agent_api_manifest_is_current`, then
+   `unbrowse-sdk/codegen/generate.py`.
+5. On this harness branch: `outcome.from_do` reads `reply.outcome`, kept beside the old reader until a test over
+   every kept run log shows they agree, then the old reader goes.
+
+Only the last needs no build. Commits 1 to 4 build the node (`CARGO_INCREMENTAL=0`, one target folder,
+`agentgrid heavy`). Each is checked offline by its unit tests; the matrix and the public goals run through the
+harness once the owner allows browser-heavy steps again.
+
 ## Graph nodes to add (drafts, all `proposed`)
+
+Written on `unbrowse-graph` branch `design/node-as-harness-2026-11-14` (8c0a8eb, local, not pushed): the six rules
+below in `nodes/calling/`, and four `open` params (`param.ask.browser_launches`, `param.ask.page_loads`,
+`param.ask.own_asks`, `param.ask.wall`, answered by Lewis). `graph.py check` passes; the review is recorded and
+`INDEX.md` rewritten.
 
 - `client.ask-outcome`: every reply to an agent names one outcome from a closed set, decided by the client's own
   readers (`R3.17`'s check, given to the agent).
