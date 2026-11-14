@@ -106,6 +106,18 @@ def _header_tie(r):
     add(r, 'x-request-id', 'derived', where='header', origin=read_of(7, pointer='/rid'))
 
 
+ITEM = '1468513870'
+
+
+def item_page(r, shape, said_back=None):
+    """The route of an item's page (`/p/<id>/`): its call sends the item's id, and answers with `shape`."""
+    r.update(root='https://www.shop.example/p/%s/' % ITEM, inputs=[{'name': 'p', 'default': ITEM}], heard=dict({'probed': True}, **({'said_back': said_back} if said_back else {})))
+    r['graph']['page'] = 'https://www.shop.example/p/{p}/'
+    answer(r).update(url='https://www.shop.example/related?product_id={p}&lang=en', response_shape=shape)
+    answer(r)['fields'][0] = {'loc': {'in': 'query', 'key': 'product_id'}, 'class': 'input', 'name': 'p', 'default': ITEM, 'secret': False}
+    return r
+
+
 def _place_name(r):
     r['inputs'].append({'name': 'part0', 'default': 'find'})
     add(r, 'p0', 'input', name='part0', default='find')
@@ -132,6 +144,8 @@ ROUTE_SEEDS = {
     'header-tie': _header_tie,
     # A session's cookie written into the step as the walk's text, where the jar should fill it.
     'fixed-cookie': lambda r: add(r, 'visitor', 'constant', 'v1.8f3a2c9e41d07b55', where='cookie'),
+    # The page is one item's, the call sends its id, and the answer is a list of other records that never names it.
+    'related-list': lambda r: item_page(r, {'results': [{'id': 'string', 'title': 'string'}], 'total': 'number'}),
     'page-made': lambda r: add(r, 'sig', 'computed'),
     'needs-browser': lambda r: answer(r).update(needs_browser=True),
     'post-in-read': lambda r: answer(r).update(method='POST'),
@@ -325,6 +339,24 @@ class ACookieAsFixedText(Seeded):
         self.assertEqual(got[rs[1]['id']], set(), 'a Cookie header of settings only')
         self.assertEqual(got['setting'], set(), 'a cookie that is a setting the page wrote')
         self.assertEqual(got['jar'], set(), 'a cookie the jar fills')
+
+
+class ARelatedListPickedAsTheAnswer(Seeded):
+    def test_the_items_own_answer_is_not_a_related_list(self):
+        rs = [item_page(clean(rid='detail'), {'product': {'id': 'string', 'title': 'string'}, 'related': [{'id': 'string'}]}),
+              item_page(clean(rid='names-it'), {'results': [{'product_id': 'string', 'title': 'string'}]}),
+              item_page(clean(rid='said-back'), {'results': [{'id': 'string'}]}, said_back='1468513871'),
+              item_page(clean(rid='nested'), {'data': {'items': [{'id': 'string'}]}})]
+        got = {x['id']: ids(x) for x in run_xray(self.routes(*rs))['routes']}
+        self.assertEqual(got['detail'], set(), 'an answer with a record of its own beside the list is the item')
+        self.assertEqual(got['names-it'], set(), "records that carry the place the page's item is sent at")
+        self.assertEqual(got['said-back'], set(), 'a second item was said back')
+        self.assertEqual(got['nested'], {'related-list'}, 'a list under one key that holds only it')
+
+    def test_a_search_answered_with_a_list_is_not_a_related_list(self):
+        r = clean(rid='search')
+        r['heard'] = {'probed': True}
+        self.assertEqual([ids(x) for x in run_xray(self.routes(r))['routes']], [set()], 'the page asked for a word, not one item')
 
 
 class AMalformedOriginIsAFindingNotACrash(Seeded):

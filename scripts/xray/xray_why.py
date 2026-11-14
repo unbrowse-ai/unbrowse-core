@@ -63,6 +63,10 @@ WHY = {
     'unheard': dict(seam=['learn/trial.rs::with_another_word', 'learn/links.rs::borne_out'], tree='an answer two walks settle', rebuild=['lab/answer.rs::settle', 'lab/answer.rs::settle_of_two']),
     'no-fields': dict(seam=['fields.rs::defaults_on', 'learn/links.rs::with_proposed_fields'], tree=None, rebuild=['lab/answer.rs::said_lines'],
                       gap='The answer names a step and whether it is a page. It names no fields, so which fields are the result is worked out again at each call.'),
+    # The pick is held to the goal's fields; that its answer names the item the page is about is asked of a goal for one
+    # thing only, so a list beside the item (related, similar) passes for the page's answer.
+    'related-list': dict(seam=['learn.rs::fails_goal', 'learn.rs::pick_and_keep', 'learn.rs::holding_of', 'learn.rs::address_ids'], tree='answer.step, settled by two walks or not written',
+                         rebuild=['lab/answer.rs::own_lines_back', 'lab/answer.rs::settle_of_two']),
     'no-page': dict(seam=['learn.rs::route_of'], tree=None, rebuild=[], gap='A body keeps no page to learn it again from.'),
     'never-called': dict(seam=[], tree='', rebuild=[]),
     'long-chain': dict(seam=['learn.rs::the_least_chain'], tree='the steps the answer\'s reads need, and no other', rebuild=['lab/compile.rs::route']),
