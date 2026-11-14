@@ -71,6 +71,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     mapping(bytes32 entryId => mapping(address payer => uint96)) private _lastLine;
     /// @dev Each bounty's place among the bounties posted in its second.
     mapping(uint256 id => uint32) private _postIndex;
+    /// @dev How many coins had launched when each bounty was settled (`RouteCoins.launches`): an entry's coin numbered
+    ///      above it launched after the settle, and takes no share by use (Amit, 14 Nov).
+    mapping(uint256 id => uint64) private _launchesAtSettle;
     /// @dev The second of the latest post, and how many bounties were posted in it.
     uint64 private _postSecond;
     uint32 private _postsInSecond;
@@ -232,9 +235,10 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         }
         (address contributor, bytes32 site,) = _entry(entryId);
         address coin = COINS.coinOf(entryId);
-        // An entry that left the site, lost its contributor, or has no coin gives its share to the poster: a bounty
-        // never launches a coin (PR #549 review item 2).
-        if (site != b.site || contributor == address(0) || coin == address(0)) {
+        // An entry that left the site, lost its contributor, or had no coin when the bounty was settled gives its share
+        // to the poster: a bounty never launches a coin (PR #549 review item 2), and a coin launched after the settle
+        // comes too late for it.
+        if (site != b.site || contributor == address(0) || !_hadCoin(id, coin)) {
             shareLeftOf[id][entryId] = 0;
             b.amount -= share;
             _refundable[id] += share;
@@ -273,6 +277,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return _refundable[id];
     }
 
+    /// @inheritdoc ICoinBounties
+    function coinAtSettle(uint256 id, bytes32 entryId) external view returns (bool) {
+        return _bounties[id].settled && _hadCoin(id, COINS.coinOf(entryId));
+    }
+
     function bountyCount() external view returns (uint256) {
         return _bounties.length;
     }
@@ -301,6 +310,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (b.confirmed || b.settled) revert Closed();
         if (block.timestamp <= b.deadline) revert StillOpen();
         b.settled = true;
+        _launchesAtSettle[id] = COINS.launches();
         uint256 use = _useOf(_siteUse[b.site], id, b);
         uint256 reserved;
         if (use != 0) {
@@ -368,6 +378,12 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         (bool ok, bytes memory ret) = address(POOL).staticcall{gas: QUOTE_GAS}(abi.encodeWithSelector(selector, usdcIn));
         if (!ok || ret.length < 32) return (false, 0);
         return (true, abi.decode(ret, (uint256)));
+    }
+
+    /// @dev Whether `coin` had launched when bounty `id` was settled: by launch number, so a launch in the settle's own
+    ///      block counts before or after it as it was ordered.
+    function _hadCoin(uint256 id, address coin) private view returns (bool) {
+        return coin != address(0) && COINS.launchNumberOf(coin) <= _launchesAtSettle[id];
     }
 
     function _entry(bytes32 entryId) private view returns (address contributor, bytes32 site, bool live) {

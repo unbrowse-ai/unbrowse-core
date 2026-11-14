@@ -109,6 +109,12 @@ interface IRouteCoins {
     /// @notice The entry a launched coin is for; zero for any other address.
     function entryOf(address coin) external view returns (bytes32);
 
+    /// @notice How many coins have launched so far: a launch's number is the count once it is done.
+    function launches() external view returns (uint64);
+
+    /// @notice `coin`'s place among launches, from 1; zero for any address that is no coin.
+    function launchNumberOf(address coin) external view returns (uint64);
+
     function stateOf(address coin) external view returns (CoinState);
 
     /// @notice The curve's real reserves (`rank.last-out` and `rank.twap-cap` are computed from these and the
@@ -369,6 +375,10 @@ interface ICoinBounties {
 
     function bountyOf(uint256 id) external view returns (Bounty memory);
     function refundableOf(uint256 id) external view returns (uint256);
+
+    /// @notice Whether bounty `id` is settled and `entryId`'s coin had launched when it was: only then does a release by
+    ///         use buy for the entry; otherwise the entry's share is the poster's.
+    function coinAtSettle(uint256 id, bytes32 entryId) external view returns (bool);
 
     /// @notice The deployment these bounties are wired to, which Settlement's constructor checks.
     function SETTLEMENT() external view returns (ICoinSettlement);
