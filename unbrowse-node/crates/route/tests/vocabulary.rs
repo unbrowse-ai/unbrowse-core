@@ -154,3 +154,26 @@ fn every_new_operation_reports_its_rung_through_the_one_counter() {
     let reading = Expr::ProgramReading { source: "function sign(ctx) { return 'x'; }".into(), reads: vec![Feed { read: Reach::Local("seed".into()), from: Expr::text("s") }], evidence: None };
     assert_eq!([rung_of(format), rung_of(lookup), rung_of(solve), rung_of(reading)], [0, 1, 1, 2]);
 }
+
+/// A body holding every operation added after the first list at once (a date in the site's format, a table's code, a
+/// searched-for count, a fed program of the site's own, a binary body, what its values mean and the answer's decoder)
+/// reads here as written, and is run. An older node reads none of it and the route stands as its graph there:
+/// `scripts/older-node/check.sh <base> tests/fixtures/a_body_holding_every_new_operation.json` reads it with that
+/// node's own crate, which refuses each of them by name.
+#[test]
+fn a_body_holding_every_new_operation_reads_here_and_is_run() {
+    let text = include_str!("fixtures/a_body_holding_every_new_operation.json");
+    let body: unbrowse_route::Route = serde_json::from_str(text).expect("this build reads it");
+    assert_eq!(body.refused(), None);
+    let ops: Vec<&str> = body.steps[0].holes.iter().map(|h| match &h.ways[0].expr {
+        Expr::Format { .. } => "format",
+        Expr::Lookup { .. } => "lookup",
+        Expr::Solve { .. } => "solve",
+        Expr::ProgramReading { .. } => "program_reading",
+        _ => "other",
+    }).collect();
+    assert_eq!(ops, ["other", "format", "lookup", "solve", "program_reading"]);
+    assert!(matches!(body.steps[0].body, Some(unbrowse_route::Form::Wire { .. })));
+    assert!(body.answer.decode.is_some() && body.meaning.records.is_some());
+    assert_eq!(serde_json::to_value(&body).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap(), "it writes back as it reads");
+}
