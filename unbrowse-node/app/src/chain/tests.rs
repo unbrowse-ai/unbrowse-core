@@ -3137,7 +3137,7 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
 /// Red L-4 on a devnet: the most a confirmation pays a coin is fixed when the owner allows it, before the poster's line
 /// on the entry is claimed. A wallet that buys the coin up after that, a block or more before the node's pass, can't
 /// lift it: the confirmation fails for its price on that pass and the next, the cap kept as it was and nothing sent,
-/// the owner told once ("price moved, set a limit or wait"), and the buyer can't sell back at a profit.
+/// the owner told once ("price moved: wait, or post the bounty again with a limit"), and the buyer can't sell back at a profit.
 /// `cargo test -p unbrowse-node-app a_confirm_keeps_its_cap -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]

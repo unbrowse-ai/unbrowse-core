@@ -68,13 +68,17 @@ pub struct Memory {
     #[serde(default)]
     pub released: BTreeSet<String>,
     /// The most each allowed confirmation pays a coin (`chain::bounty_confirm_cap`, UNB a coin scaled by 1e18, as a
-    /// decimal), fixed when the owner allowed it, or at the first quote after if its coin wasn't trading then. No retry
-    /// pays more: a price pushed since makes every try fail (red L-4). By the same key, kept with `approved`.
+    /// decimal), fixed when the owner allowed it. No retry pays more: a price pushed since makes every try fail (red
+    /// L-4). One allowed while its coin wasn't trading has none, and the node never confirms it on its own (policy
+    /// 1b). By the same key, kept with `approved`.
     #[serde(default)]
     pub caps: BTreeMap<String, String>,
     /// The allowed confirmations whose last try was refused for its price, so the owner is told once, not every pass.
     #[serde(default)]
     pub moved: BTreeSet<String>,
+    /// The allowed confirmations with no cap the owner was told need a hand confirm, so it is said once.
+    #[serde(default)]
+    pub hand: BTreeSet<String>,
 }
 
 /// The cap kept for `key`, if any.
@@ -87,6 +91,7 @@ fn forget(m: &mut Memory, k: &str) {
     m.approved.remove(k);
     m.caps.remove(k);
     m.moved.remove(k);
+    m.hand.remove(k);
 }
 
 /// Keeps the owner's yes to confirming bounty `id` for `entry`, with the most it may pay a coin, read now from the curve:
@@ -212,18 +217,27 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
             edit(me, |m| forget(m, k))?;
             continue;
         }
-        // The most it pays a coin is fixed once, never quoted again higher on a retry (red L-4).
-        let cap = match cap_in(&memory, k) {
-            Some(c) => Some(c),
-            None => match chain::bounty_confirm_cap(chain_, id, entry).await {
-                Ok(Some(c)) => {
-                    edit(me, |m| m.caps.insert(k.clone(), c.to_string()))?;
-                    Some(c)
-                }
-                _ => None,
-            },
+        // The most it pays a coin was fixed with the owner's yes, never quoted again higher on a retry (red L-4). With no
+        // cap kept from that yes the node never confirms on its own (policy 1b): once the coin trades and a confirmation
+        // could run, the owner is told, once, that it needs a hand confirm or posting again with a limit.
+        let Some(cap) = cap_in(&memory, k) else {
+            if matches!(chain::bounty_confirm_cap(chain_, id, entry).await, Ok(Some(_))) && edit(me, |m| m.hand.insert(k.clone()))? {
+                store::log_activity(&store::Activity {
+                    at: store::now(),
+                    who: "Node".into(),
+                    site: "Bounties".into(),
+                    what: format!("Won't confirm your bounty {id} for entry {entry:#x} on its own"),
+                    kind: "bounty".into(),
+                    result: "waiting".into(),
+                    ms: None,
+                    unb: None,
+                    tx: None,
+                    note: Some(format!("Its coin wasn't trading when you allowed it, so no price cap was kept: it {}", chain::NEEDS_HAND)),
+                });
+            }
+            continue;
         };
-        match chain::bounty_confirm(chain_, keys, id, entry, cap).await {
+        match chain::bounty_confirm(chain_, keys, id, entry, Some(cap)).await {
             Ok(_) => {
                 edit(me, |m| forget(m, k))?;
                 done.confirmed.push(id);
@@ -542,6 +556,8 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     if does {
         allow(&node.chain, me, id, entry).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
+    // Allowed while the entry's coin wasn't trading: no cap was kept, so the node won't confirm it on its own.
+    let capped = cap_of(me, id, &entry).is_some();
     store::log_activity(&store::Activity {
         at: store::now(),
         who: a.name.clone(),
@@ -552,13 +568,18 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         ms: None,
         unb: None,
         tx: None,
-        note: Some(if does { "Your owner allowed it: the node confirms it once the call is claimed".into() } else { "Not asked about this entry again".into() }),
+        note: Some(match (does, capped) {
+            (true, true) => "Your owner allowed it: the node confirms it once the call is claimed".into(),
+            (true, false) => format!("Your owner allowed it, but the entry's coin isn't trading yet, so no price cap was kept: it {}", chain::NEEDS_HAND),
+            (false, _) => "Not asked about this entry again".into(),
+        }),
     });
     node.events.emit("activity", ());
     kick();
-    let next = match does {
-        true => format!("Your owner allowed it. Kept: the node confirms bounty {id} for entry {entry:#x} in a pass once your call on it is claimed, buying that entry's coin with the bounty."),
-        false => format!("Kept: the node won't ask about bounty {id} for entry {entry:#x} again."),
+    let next = match (does, capped) {
+        (true, true) => format!("Your owner allowed it. Kept: the node confirms bounty {id} for entry {entry:#x} in a pass once your call on it is claimed, buying that entry's coin with the bounty."),
+        (true, false) => format!("Your owner allowed it, but entry {entry:#x} has no coin trading yet, so no price cap was kept and the node won't confirm bounty {id} on its own: it {}.", chain::NEEDS_HAND),
+        (false, _) => format!("Kept: the node won't ask about bounty {id} for entry {entry:#x} again."),
     };
     Ok(json!({ "answered": { "bounty": id, "entry": format!("{entry:#x}"), "does": does }, "next": next }))
 }
