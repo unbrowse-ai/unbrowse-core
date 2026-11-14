@@ -611,8 +611,7 @@ def public(g, site=None):
     for n in g['nodes']:
         if n['key'] not in keep: continue
         nodes.append({'key': n['key'], 'id': n['id'], 'site': n['site'], 'what': n['what'], 'by': n['by'], 'state': n['state'], 'write': n['write'],
-                      'gives': [thing_words(x) for x in n['gives']], 'takes': [thing_words(x) for x in n['takes']],
-                      'outside': [thing_words(x) for x in g['outside'].get(n['key'], [])], 'findings': fs.get(n['key'], [])})
+                      'gives': folded(n['gives']), 'takes': folded(n['takes'], outside={t['thing'] for t in g['outside'].get(n['key'], [])}), 'findings': fs.get(n['key'], [])})
     groups = lambda gs, f: [{'key': f(x['key']), 'n': len([r for r in x['routes'] if r in keep]), 'routes': [r for r in x['routes'] if r in keep],
                              'steps': {r: x['items'][r].get('n') for r in x['routes'] if r in keep and isinstance(x['items'][r], dict)}}
                             for x in gs if len([r for r in x['routes'] if r in keep]) >= 2]
@@ -636,6 +635,27 @@ def counts_of_site(g, keep):
            'costs': {'same_step': [x for x in (g.get('costs') or {}).get('same_step') or [] if any(grp['key'] == x['key'] and len([r for r in grp['routes'] if r in keep]) >= 2 for grp in g['same_step'])]},
            'same_step': [x for x in g['same_step'] if len([r for r in x['routes'] if r in keep]) >= 2], 'same_script': [x for x in g['same_script'] if len([r for r in x['routes'] if r in keep]) >= 2]}
     return counts(sub)
+
+
+def folded(xs, most_fields=12, outside=()):
+    """Things as the page shows them: one line a thing, with the steps it is at, and a route's answer keys cut to
+    `most_fields` (the count of the rest said). A step's repeats of one cookie are one line; a take nothing in the
+    home gives is marked `outside`."""
+    by, order, fields = {}, [], 0
+    for x in xs:
+        if x['thing'][0] == 'field':
+            fields += 1
+            if fields > most_fields: continue
+        k = x['thing']
+        if k not in by:
+            by[k] = dict(thing_words(x), steps=[])
+            by[k].pop('step', None)
+            if k in outside: by[k]['outside'] = True
+            order.append(k)
+        if x.get('step') is not None and x['step'] not in by[k]['steps']: by[k]['steps'].append(x['step'])
+    out = [by[k] for k in order]
+    if fields > most_fields: out.append({'kind': 'field', 'name': '… %d more keys' % (fields - most_fields), 'steps': []})
+    return out
 
 
 def thing_words(x):
