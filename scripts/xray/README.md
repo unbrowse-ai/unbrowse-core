@@ -1,103 +1,128 @@
-# The route x-ray
+# The x-ray harness
 
-Reads the routes a node keeps against the engine's source as it is now. It says what each route leaves unstrung, which
-functions of the engine decide it, and how the rebuild's tree says the same hole. It asks no site.
+One harness for reading what the engine learned, against the engine as it stands. Its default is a live page. Its
+text and static modes give the same readings to CI and to sessions without a browser. It asks no site.
 
 Run it straight after a learn, from the checkout you are fixing:
 
 ```sh
-UB_DIR=<scratch node folder> scripts/xray/xray.sh --text        # the node's routes and its log, as text
-scripts/xray/xray.sh <route.json | folder>...                   # pages in ~/.unbrowse-xray (open index.html)
-scripts/xray/xray.sh build                                      # builds route_tree once (see below)
-scripts/xray/xray.sh walks [corpus]                             # kept walks, as the rebuild's learner reads them
+UB_DIR=<scratch node folder> scripts/xray/xray.sh     # THE LIVE VIEW of that node: prints http://127.0.0.1:7317/
+scripts/xray/xray.sh                                  # without UB_DIR: ~/.unbrowse and the matrix runs under $TMPDIR
 ```
 
-The header of `xray.sh` lists what can be set (`XRAY_RUNNING`, `XRAY_REBUILD`, `XRAY_LOG`, `XRAY_OUT`, ...).
+The page redraws as the node's files change (route files, `made.jsonl`, `node.log`, the walk captures, the engine's
+source). `XRAY_PORT` sets the port; if it is taken, the next free one is used and printed.
 
-**Its pages name sites, so they never go into a repository.** `route-xray.py` refuses to write into one. No value of
-a route is written anywhere: a value is described by its shape. The words a page was asked are written `‹word›`, and a
-value shaped like a key or an id is written `‹token›`.
+The same readings without a browser:
 
-## What it reads
+```sh
+UB_DIR=<node> scripts/xray/xray.sh state              # the state the page draws, as JSON, secrets shaped as on the page
+scripts/xray/xray.sh diff <home A> <home B>           # what changed, as text; exits 1 on a new break
+UB_DIR=<node> scripts/xray/xray.sh --text             # each route's findings and the code they point at, as text
+UB_DIR=<node> scripts/xray/xray.sh pages              # static pages in ~/.unbrowse-xray (open index.html)
+scripts/xray/xray.sh <route.json | folder>...         # static pages of those routes
+scripts/xray/xray.sh build                            # builds route_tree once (see below)
+scripts/xray/xray.sh walks [corpus]                   # kept walks, as the rebuild's learner reads them
+```
+
+`wiring.py` is the live view itself (`serve`, `render`, `state`, `diff`; `--home`, `--ub-dir`, `--matrix`, `--log`,
+`--captures`, `--engine`, `--map`). `xray.sh` calls it with the scratch node, the checkout and the rebuild's map
+filled in. A worker hands back the `diff` output, not prose. The header of `xray.sh` lists what can be set
+(`UB_DIR`, `XRAY_PORT`, `XRAY_RUNNING`, `XRAY_REBUILD`, `XRAY_LOG`, `XRAY_OUT`, ...).
+
+**Pages and snapshots name sites, so they never go into a repository.** `route-xray.py` and `wiring.py render`
+refuse to write into one. No value of a route is printed: a value is described by its shape. A word the page was asked
+is written `‹word›`. A value shaped like a key, an id or a number of six digits or more is shown by its shape
+(`‹18 chars, token-like›`). A cookie, a stored value or a secret slot is shown by its name.
+
+## What the live view shows
+
+Every route of a home at once. Each hole of each request sits on the bottom sheet, with a string running up to the
+layer its value comes from: the caller, earlier answers, the session, page storage, the clock, the sending script,
+the page, or a person. Views: all routes; one route large, step by step in fill order; side by side (a route's graph
+against its body, or two groups matched by matrix row).
+
+1. **Findings**, from `route-xray.py`'s catalogue (break, risk, note), asked of its code and never re-implemented.
+   Each sits on the hole, step or route it is about, in the catalogue's words. A ring round a hole shows its worst
+   finding, and the counts are at the top beside the flags. On a route kept as a body, a finding is found on the
+   route's graph and laid on the same place of the same call. Where a flag and a finding say the same thing (open; a
+   time of the walk sent as walked), the finding is kept and carries the flag's evidence.
+2. **From a hole to the engine, in one click.** Click a hole or a finding to see its kind (`Class::`, `Expr::`,
+   `Held`), with the functions that write it and the functions that branch on it: file, line, length, callers. They
+   are read by `engine-map.py` from the checkout the harness runs from, uncommitted edits included, and read again
+   when a source file changes. The rebuild comes from the map `xray.sh` makes (`--map`). Under each finding is
+   `WHY`'s line for it, resolved against the source: who wrote it this way, who would have strung it, the pass that
+   decides the seam, how the rebuild's tree says it, and what neither can say yet. A name the source no longer has is
+   shown as gone.
+3. **The pick**, fed by the node's log through `xray_log.py` (`$UB_DIR/node.log`, or `--log`). Each walk shows every
+   candidate call with its score, what it holds, why it was held back, which one was picked, and the pick's reasons.
+   A learn that kept no route ("it needs clicks or typing") shows here, since it has no route file, and so does a
+   walk with no candidate at all. Where the walk's capture is at hand (`$UB_DIR/tmp/unbrowse-node-walks`), it says
+   whether the page started a worker or frame that made no call (the walk ended before it called). A frame or worker
+   whose calls trace back to one of the browser's own pages (its new-tab page) is not the page's.
+4. **The call log.** Each route's last calls from `made.jsonl` appear as a strip of squares, oldest first, coloured
+   by rung (B where a browser ran, a red edge for a failure). Each step's number takes the colour of the rung the
+   last call ran it at (`made.jsonl`'s `steps`, the answer's step last). *Fell to the browser* flags a route that
+   answered plain before and ran a browser on its last call.
+5. **Flags**, each a rule, counted at the top, and listed per route in `flags` with the number of holes:
+   - *open*: no way;
+   - *fixed, but it moves* (evidence below);
+   - *above its ceiling*;
+   - *a browser ran*;
+   - *fell to the browser*;
+   - *rung under-reported*;
+   - *unknown op*.
+
+   A hole counts once for each kind. A hole with a flag or a finding is never folded, so what is counted is drawn.
+6. **Fixed, but it moves.** A hole sent as fixed text, with any of this evidence (shapes only):
+   - its sightings moved between walks;
+   - the route's own graph strings it to a source;
+   - the route notes a `tied`;
+   - it equals a value that an earlier reply or the page's storage held in the walk (with the capture at hand);
+   - it is a header shaped like an id, on a step that follows a write (POST) the route left out (from its graph or its
+     walk);
+   - it is a header shaped like an id, the route keeps none of the calls the walk made before it, and nothing else
+     explains it.
+7. **The browser's own headers fold** into a chip per step. Each is read in this order: the route's sightings
+   (`Kind::Browsers`); then the walk (a header sent on what the document loads by itself, where no page code sets
+   one: `slots::BrowsersOwn`'s property); then, only where neither says, the Fetch standard's names. The legend says
+   how many were folded by each.
+8. **A person**: a `person` or `door` field on a hole, or a sighting from one. No route carries one yet; the legend
+   says which reading was used.
+
+## What the text and static modes read
 
 1. **The route as the node kept it** (`<node>/routes/*.json`). Every value a step sends is a *hole*. Its *string* is
    where the value comes from: the caller, the session, an earlier answer, the clock, or nothing (sent as walked).
-   Unstrung holes, bad strings and open seams are its findings, at three levels: break, risk and note.
-   `route-xray.py` holds the catalogue of findings.
+   Unstrung holes, bad strings and open seams are the findings. `route-xray.py` holds their catalogue and reads the
+   route's graph.
 2. **The engine's source as it stands** (`engine-map.py`). It reads a checkout (uncommitted edits included) and the
-   rebuild branch by ref. For each kind a hole can have (`Class::`, `Held`, and the rebuild's `Kind::` and `Expr::`),
-   it lists the functions that write it and that branch on it, with file, line and callers.
-
-   `xray_why.py` names, for each finding, the kinds and functions that decide it. It names them only: where they are is
-   read from the source on each run, and a name the source no longer has is shown as gone. So under each finding the
-   x-ray lists:
-   - who *wrote it this way*;
-   - who *would have strung it*;
-   - which pass *decides this seam*;
-   - how the rebuild's tree says the same hole.
-3. **The node's own log of the learn** (`xray_log.py`, from a node started with `SIGN_DEBUG=1`). It shows each call the
-   walk made, every candidate scored and why each was held back, the pick and its reasons, and each value's kind at
-   each build. After the pick it shows every line the node logged (`[trial]`, `[hears]`, `[verify]`, `[links]`,
-   `[goal]`), and why the learn began where a called route's answer was set aside. A wrong pick shows here and nowhere
-   among the route's holes.
+   rebuild branch by ref. For each kind a hole can have, it lists the functions that write it and that branch on it.
+   `xray_why.py` (`WHY`) names, for each finding, the kinds and functions that decide it. It names them only: where
+   they are is read from the source on each run.
+3. **The node's own log of the learn** (`xray_log.py`, from a node started with `SIGN_DEBUG=1`). It reads each call
+   the walk made, every candidate scored and why each was held back, the pick and its reasons, each value's kind at
+   each build, and every line after the pick. A wrong pick shows here and nowhere among the route's holes.
 
 The rebuild's own reading comes from `route_tree`, an example of the rebuild's learner crate. With `body` it says a
-kept route as the tree and shows what `Route::refused` refuses. With `walks` it shows what `lab::compile::learn` writes
-from two kept walks, or why it writes none. `xray.sh build` builds it from a checkout that has
-`unbrowse-node/crates/learn/examples/route_tree.rs` (`XRAY_TREE_SRC`). Without it, the holes are not shown as trees,
-and everything else is.
+kept route as the tree and shows what `Route::refused` refuses. With `walks` it shows what `lab::compile::learn`
+writes from two kept walks, or why it writes none. `xray.sh build` builds it from a checkout that has
+`unbrowse-node/crates/learn/examples/route_tree.rs` (`XRAY_TREE_SRC`).
 
 ## How it is used
 
 One site at a time:
 
 1. Drive the site: only the ask typed, three words and then a word nobody searches for.
-2. Run the x-ray, and read the functions it lists before naming a cause.
+2. Open the live view (`UB_DIR=<node> scripts/xray/xray.sh`). Click the hole or finding, and read the functions it
+   lists before naming a cause. If the learn kept nothing, read the pick.
 3. Fix one of them as a property of the walk, with a test named for it. Never fix the route.
-4. Learn the site afresh: the new x-ray must not show the finding. Then try a second site.
+4. Learn the site afresh: the view redraws, and the finding must be gone. Hand back
+   `xray.sh diff <home before> <home after>`. Then try a second site.
 
-Where the x-ray does not explain a failure, extend it until it does: a finding in the catalogue, the functions that
-decide it in `WHY`, and the log lines that raise it in `xray_log.findings`. Never add a finding to hide one.
-
-## The wiring view: how each route is wired, live
-
-`wiring.py` draws every route of a home at once: each hole of each request sits on a bottom sheet, and a string runs
-from it up to the layer its value comes from (the caller, earlier answers, the session, page storage, the clock, the
-sending script, the page, a person). A dotted arc under the sheet joins two holes of one request where one reads the
-other (`sent`). Everything is read from the files, never typed: a route's `body` (its ways, each an `Expr` and a rung)
-where it has one, else its `graph` (each class mapped to a layer), and `made.jsonl` for the last call's verdict, rung
-and whether a browser ran.
-
-```sh
-scripts/xray/wiring.py serve --home ~/.unbrowse --matrix          # prints http://127.0.0.1:7317/ ; redraws as files change
-scripts/xray/wiring.py serve --home <scratch node folder>          # watch one learn wire itself
-scripts/xray/wiring.py render --matrix --runs 3 --out /tmp/wiring.html   # a snapshot (never into a repository)
-```
-
-`--matrix` reads every `$TMPDIR/unbrowse-test-matrix-<row>-<pid>-<n>/` home, one group per run (pid), newest first, with
-each row's ceiling from `unbrowse-node/app/src/primitives/matrix.json` (this checkout's, then other worktrees'). A home
-may be a node folder or its `routes/` folder (`UNBROWSE_ROUTES`). Standard library only, no build step, no network.
-
-- **Views.** All routes (one segment each, wrapped to the window); one route large, step by step in fill order; side by
-  side, either a route's graph against its body, or two groups (a classifier run against a by-example run) matched by
-  matrix row or by site and goal, with the holes that differ ringed.
-- **Live.** The page polls `/version` (mtimes of every route file and `made.jsonl`) and refetches `/state` when it
-  moves. A hole whose way or rung changed is lit for a few seconds.
-- **Flags**, each a rule, counted at the top: *open* (no way); *fixed, but it moves* (fixed text whose sightings moved
-  between walks, or that the route's own graph strings to a source); *above its ceiling*; *a browser ran*; *rung
-  under-reported* (the last call's rung is below the highest, over the holes, of each hole's cheapest way); *unknown
-  op* (an op not in `expr.rs`, drawn in its own colour, never dropped). The known ops are this file's list plus whatever
-  the checkout's `crates/route/src/expr.rs` declares.
-- **The browser's own headers are folded** into a chip per step: a fixed-text hole whose `tests` sightings all say
-  `browser`, else a fixed-text header from the Fetch standard's browser-set list (stated in the legend).
-- **No secret is shown.** Cookie and stored values by name, a secret slot by name, fixed text over 40 characters or
-  shaped like a token by its shape. A program's source is not in `/state`: the live page fetches it from 127.0.0.1 when
-  you open it, and `render` writes it only with `--source`.
-
-What it cannot show: why a call was or was not picked as the answer. That is decided before any route exists and lives
-in the node's log, not in a route file. The page keeps a labelled panel, *the pick*, for it: give `--log <node.log>`
-(a node started with `SIGN_DEBUG=1`) and each learn's candidates, pick and reasons show there, read by `xray_log.py`.
-No route field marks a person yet, so that layer stays empty.
+Where the x-ray does not explain a failure, extend it until it does. That means a finding in the catalogue, the
+functions that decide it in `WHY`, and the log lines that raise it in `xray_log.findings`. The view shows a new finding
+with no change of its own. Never add a finding to hide one.
 
 ## Its tests
 
@@ -105,7 +130,9 @@ No route field marks a person yet, so that layer stays empty.
 python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
 ```
 
-They use a made-up route and log on `shop.example` (`test_wiring.py` builds its own small routes the same way). They check that a route is read by shape and no value is written
-out, that the log says why a learn began, and that no page is written into a repository. They also check that every
-function of the running engine `WHY` names is in the source. If you rename a function the x-ray points at, that test
-fails until `WHY` follows.
+They use made-up routes, logs and walk captures on `shop.example`. `test_xray.py` covers the catalogue and the log,
+`test_wiring.py` the drawing and its flags, and `test_harness.py` the one harness: findings on their holes, the engine
+in one click, the pick (a learn that kept nothing, no candidate, a walk that ended early), the call log, the evidence
+that a fixed value moves, counts that agree with what is drawn, the person layer and the folds, the diff, the state
+as JSON and the front door. Every function of the running engine that `WHY` names must be in the source: rename one
+and that test fails until `WHY` follows.

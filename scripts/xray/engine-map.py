@@ -151,7 +151,7 @@ def read_tree(root):
                     files.append(rel)
     fns, writes, reads, by_name, texts = {}, {}, {}, {}, {}
     for rel in files:
-        src = open(os.path.join(base, rel), encoding='utf-8', errors='replace').read()
+        with open(os.path.join(base, rel), encoding='utf-8', errors='replace') as fh: src = fh.read()
         code = without_tests(code_only(src))
         found = functions(code)
         line_of = lambda at: code.count('\n', 0, at) + 1

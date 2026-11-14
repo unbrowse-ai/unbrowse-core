@@ -19,7 +19,10 @@ button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
 button:focus-visible,select:focus-visible,input:focus-visible,.hole:focus-visible,.rlab:focus-visible{outline:2px solid var(--hi);outline-offset:2px}
 .flag{display:inline-flex;gap:5px;align-items:center}.flag b{font-variant-numeric:tabular-nums}
 .mark{display:inline-block;min-width:16px;height:16px;border-radius:4px;font-size:11px;font-weight:700;line-height:16px;text-align:center;color:#fff}
-.m-open{background:var(--bad)}.m-frozen{background:var(--storage)}.m-ceiling{background:var(--warn)}.m-browser{background:var(--page)}.m-under{background:var(--clock)}.m-unknown{background:var(--unknown)}
+.lv{display:inline-block;font-size:10.5px;font-weight:700;border-radius:9px;padding:0 6px;border:1px solid}.lv-break{color:var(--bad);border-color:var(--bad)}.lv-risk{color:var(--warn);border-color:var(--warn)}.lv-note{color:var(--mute);border-color:var(--mute)}
+.fd{cursor:pointer}.fd:hover{text-decoration:underline}.strip{display:inline-flex;gap:2px;vertical-align:middle}.strip i{display:inline-block;width:9px;height:12px;border-radius:2px;font-style:normal;font-size:8px;line-height:12px;text-align:center;color:#fff}
+.fn{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}.fn .who{color:var(--mute)}.gone{color:var(--bad)}
+.m-fell{background:var(--bad)}.m-open{background:var(--bad)}.m-frozen{background:var(--storage)}.m-ceiling{background:var(--warn)}.m-browser{background:var(--page)}.m-under{background:var(--clock)}.m-unknown{background:var(--unknown)}
 main{padding:10px 18px 40px}
 .sub{color:var(--mute);margin:2px 0 6px;max-width:1100px}
 .leg{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--mute);margin:6px 0}
@@ -65,12 +68,12 @@ details summary{cursor:pointer;color:var(--mute)}
     <input id="filter" placeholder="filter: site, route, row…" aria-label="Filter routes" size="18">
     <button id="theme" title="light or dark">◐</button>
   </div>
-  <div class="bar" id="flags" aria-label="Flags"></div>
+  <div class="bar" id="flags" aria-label="Flags and findings"></div>
 </header>
 <main>
   <div id="legend"></div>
   <div id="view"></div>
-  <h2>The pick</h2>
+  <h2>The pick <span class="mute small">which call of each walk was taken as the answer, from the node's log</span></h2>
   <div id="pick"></div>
 </main>
 <aside id="drawer" aria-label="The hole" tabindex="-1"><button id="close" style="float:right">close (Esc)</button><div id="dbody"></div></aside>
@@ -83,7 +86,14 @@ const PREV = new Map(), CHANGED = new Map();
 const E = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const $ = id => document.getElementById(id);
 const COL = l => 'var(--' + l + ')';
-const FLAGMARK = {open: '?', frozen: '❄', ceiling: '▲', browser: 'B', under: '↓', unknown: '!'};
+const FLAGMARK = {open: '?', frozen: '❄', ceiling: '▲', browser: 'B', fell: '⤓', under: '↓', unknown: '!'};
+const LVCOL = {break: 'var(--bad)', risk: 'var(--warn)', note: 'var(--mute)'};
+const RUNGCOL = r => r == null ? 'var(--fixed)' : ['var(--caller)', 'var(--answer)', 'var(--script)', 'var(--page)', 'var(--page)', 'var(--bad)'][Math.min(5, Math.max(0, r))];
+const worstOf = fs => { for (const lv of ['break', 'risk', 'note']) if ((fs || []).some(f => f.level === lv)) return lv; return null; };
+function strip(r) {
+  const cs = r.calls || []; if (!cs.length) return '<span class="mute small">never called</span>';
+  return '<span class="strip" title="its last ' + cs.length + ' call(s), oldest first: rung, ✗ failed, B a browser ran">' + cs.map(c => `<i style="background:${c.browser ? 'var(--page)' : RUNGCOL(c.rung)};${c.ok ? '' : 'outline:2px solid var(--bad);outline-offset:-2px'}" title="${E((c.ok ? 'answered' : 'failed') + ' at rung ' + c.rung + (c.browser ? ', a browser ran' : '') + ', ' + c.ms + ' ms' + (c.steps ? '; steps at ' + c.steps.map(x => 'r' + x).join(' ') : ''))}">${c.browser ? 'B' : c.ok ? '' : '✗'}</i>`).join('') + '</span>';
+}
 const cut = (s, n) => (s = String(s || '')).length > n ? s.slice(0, n - 1) + '…' : s;
 
 function routesOf(g) { return (S && S.routes[g]) || []; }
@@ -92,10 +102,10 @@ function routeByKey(k) { return allRoutes().find(r => r.key === k); }
 function label(r) { return r.row || cut(r.what || r.id, 26); }
 function visible(rs) {
   const f = UI.filter.toLowerCase();
-  return rs.filter(r => (!f || [r.row, r.id, r.site, r.what, r.file].join(' ').toLowerCase().includes(f)) && (!UI.only || (r.counts && r.counts[UI.only])));
+  return rs.filter(r => (!f || [r.row, r.id, r.site, r.what, r.file].join(' ').toLowerCase().includes(f)) && (!UI.only || (r.counts && r.counts[UI.only]) || (r.found && r.found[UI.only])));
 }
 function holeKey(r, si, h) { return r.key + '|' + r.by + '|' + si + '|' + h.place; }
-function holeSig(h) { return JSON.stringify([h.ways.map(w => [w.rung, w.line]), h.layers.map(l => l.layer), h.flags.map(f => f.kind)]); }
+function holeSig(h) { return JSON.stringify([h.ways.map(w => [w.rung, w.line]), h.layers.map(l => l.layer), h.flags.map(f => f.kind), (h.findings || []).map(f => f.id)]); }
 
 // What changed since the last draw: a hole whose way or rung is new is lit for a few seconds.
 function noteChanges(first) {
@@ -110,6 +120,7 @@ function noteChanges(first) {
 
 // ---------------------------------------------------------------------------------------------- the drawing
 const CAP = 40;
+const FOLDWORD = {sightings: "the route's sightings (Kind::Browsers)", walk: "the walk: sent on what the document loads by itself", address: 'fixed address pieces', rule: 'the name list'};
 const G = {HW: 34, SG: 12, RG: 30, X0: 236, SK: 38, LH: 34, LS: 50, TOP: 14, RH: 46};
 function layersUsed(rs) {
   const used = new Set(S.layers.map(l => l[0]).filter(l => l !== 'unknown'));
@@ -121,13 +132,15 @@ function segment(r) {
   const items = [];
   (r.steps || []).forEach((s, si) => {
     const openK = r.key + '|' + r.by + '|' + si, open = UI.open.has(openK);
-    const folded = s.holes.filter(h => h.fold);
-    let shown = s.holes.map((h, hi) => ({h, hi})).filter(x => !x.h.fold);
+    const folded = s.holes.filter(h => h.fold && !h.flags.length && !(h.findings || []).length);
+    let shown = s.holes.map((h, hi) => ({h, hi})).filter(x => folded.indexOf(x.h) < 0);
     // In the overview a step's run of fixed text (no string to draw) and a step past CAP holes fold into chips too.
     let fixedN = 0, moreN = 0;
-    const fx = shown.filter(x => x.h.fixed && !x.h.flags.length);
-    if (fx.length > 8) { shown = shown.filter(x => !(x.h.fixed && !x.h.flags.length)); fixedN = fx.length; }
-    if (shown.length > CAP) { moreN = shown.length - CAP; shown = shown.slice(0, CAP); }
+    const marked = h => h.flags.length || (h.findings || []).length;
+    const fx = shown.filter(x => x.h.fixed && !marked(x.h));
+    if (fx.length > 8) { shown = shown.filter(x => !(x.h.fixed && !marked(x.h))); fixedN = fx.length; }
+    // Past CAP, what is folded is never a hole with a flag or a finding: what is counted at the top is drawn.
+    if (shown.length > CAP) { const keep = shown.filter(x => marked(x.h)), rest = shown.filter(x => !marked(x.h)); const room = Math.max(0, CAP - keep.length); moreN = rest.length - Math.min(room, rest.length); shown = shown.filter(x => marked(x.h) || rest.indexOf(x) < room); }
     if (open) shown = s.holes.map((h, hi) => ({h, hi}));
     for (const {h, hi} of shown) items.push({kind: 'hole', r, s, si, h, hi});
     const how = folded.reduce((a, h) => (a[h.fold] = (a[h.fold] || 0) + 1, a), {});
@@ -157,7 +170,7 @@ function draw(rs, opts) {
     sg.x = x; cur.push(sg); x += sg.w + G.RG;
   }
   if (cur.length) bands.push(cur);
-  if (!bands.length) return '<p class="empty">No route to draw here.</p>';
+  if (!bands.length) return `<p class="empty">No route to draw here.${S.pick && S.pick.some(l => !l.kept) ? ' This node kept no route from a learn: the pick, below, says why.' : ''}</p>`;
   let html = '';
   for (const band of bands) {
     const last = band[band.length - 1], W = Math.max(width, last.x + last.w + 60);
@@ -177,12 +190,16 @@ function draw(rs, opts) {
       for (const it of sg.items) {
         if (it.kind === 'gap') { hx += G.SG; continue; }
         if (prevStep !== null && it.si !== prevStep) out.push(`<line class="stepdiv" x1="${hx - HW / 2 - G.SG / 2}" y1="${REQY + 4}" x2="${hx - HW / 2 - G.SG / 2}" y2="${REQY + G.RH - 4}"/>`);
-        if (it.si !== prevStep) out.push(`<text class="dl" x="${hx - HW / 2 + 2}" y="${REQY + 11}"><title>step ${it.s.n}: ${E(it.s.method + ' ' + it.s.path)}${it.s.answer ? ', the answer' : ''}</title>step ${it.s.n}${it.s.answer ? ' ★' : ''}</text>`);
+        if (it.si !== prevStep) {
+          const sw = worstOf(it.s.findings);
+          out.push(`<text class="dl" x="${hx - HW / 2 + 2}" y="${REQY + 11}" style="${it.s.ran != null ? 'fill:' + RUNGCOL(it.s.ran) + ';font-weight:700' : ''}"><title>step ${it.s.n}: ${E(it.s.method + ' ' + it.s.path)}${it.s.answer ? ', the answer' : ''}${it.s.ran != null ? '; the last call ran it at rung ' + it.s.ran : ''}${(it.s.findings || []).map(f => '; [' + f.level + '] ' + f.title).join('')}</title>step ${it.s.n}${it.s.answer ? ' ★' : ''}${it.s.ran != null ? ' r' + it.s.ran : ''}</text>`);
+          if (sw) out.push(`<g class="fd" data-stepf="${E(r.key + '|' + r.by + '|' + it.si)}"><title>${E((it.s.findings || []).map(f => '[' + f.level + '] ' + f.title).join('; '))}</title><circle cx="${hx - HW / 2 + 52}" cy="${REQY + 7}" r="5" style="fill:${LVCOL[sw]}"/></g>`);
+        }
         prevStep = it.si;
         if (first === null) first = hx; lastX = hx;
         if (it.kind === 'fold') {
           const on = it.open, parts = [];
-          if (it.browserN) parts.push(it.browserN + " of the browser's own headers (" + Object.entries(it.how).map(([k, v]) => v + ' by ' + (k === 'sightings' ? "the route's sightings" : k === 'address' ? 'fixed address pieces' : 'the rule')).join(', ') + ')');
+          if (it.browserN) parts.push(it.browserN + " of the browser's own headers (" + Object.entries(it.how).map(([k, v]) => v + ' by ' + FOLDWORD[k]).join(', ') + ')');
           if (it.fixedN) parts.push(it.fixedN + ' values sent as fixed text');
           if (it.moreN) parts.push(it.moreN + ' more holes past the first ' + CAP);
           const what = on ? 'fold' : 'show';
@@ -193,12 +210,15 @@ function draw(rs, opts) {
         const h = it.h, k = holeKey(r, it.si, h);
         pos.set(it.si + '|' + h.place.toLowerCase(), hx);
         const main = h.layers.length ? h.layers[0].layer : (h.open ? 'bad' : 'fixed');
+        const worst = worstOf(h.findings);
         const cls = ['hole', h.fixed ? 'fixed' : '', h.open ? 'open' : '', CHANGED.has(k) ? 'changed' : '', UI.sel === k ? 'sel' : '', (opts.diff && opts.diff.has(k)) ? 'diff' : ''].join(' ');
-        const tip = `${label(r)} · step ${it.s.n} · ${h.place}: ${h.ways.length ? h.ways.map(w => 'r' + w.rung + ' ' + w.line).join('  |  ') : 'no way'}${h.flags.length ? '  ⚑ ' + h.flags.map(f => f.why).join('; ') : ''}`;
+        const tip = `${label(r)} · step ${it.s.n} · ${h.place}: ${h.ways.length ? h.ways.map(w => 'r' + w.rung + ' ' + w.line).join('  |  ') : 'no way'}${h.flags.length ? '  ⚑ ' + h.flags.map(f => f.why).join('; ') : ''}${(h.findings || []).map(f => '  [' + f.level + '] ' + f.title).join('')}`;
         holes.push(`<g class="${cls}" tabindex="0" role="button" data-hole="${E(k)}" data-route="${E(r.key)}" data-by="${r.by}" data-si="${it.si}" data-hi="${it.hi}" aria-label="${E(tip)}"><title>${E(tip)}</title>` +
           `<ellipse class="halo" cx="${hx}" cy="${HY}" rx="${15 * sc}" ry="${10 * sc}"/><ellipse class="dring" cx="${hx}" cy="${HY}" rx="${16 * sc}" ry="${11 * sc}"/>` +
+          (worst ? `<ellipse cx="${hx}" cy="${HY}" rx="${14 * sc}" ry="${9.5 * sc}" style="fill:none;stroke:${LVCOL[worst]};stroke-width:${worst === 'break' ? 3.2 : 2}"/>` : '') +
           `<ellipse class="ring" cx="${hx}" cy="${HY}" rx="${11 * sc}" ry="${7 * sc}" style="stroke:${COL(main)}"/>` + (h.ways.length > 1 ? `<text class="dl" x="${hx}" y="${HY + 3.5}" text-anchor="middle">${h.ways.length}</text>` : '') + '</g>');
-        h.flags.forEach((f, i) => holes.push(`<g class="badge"><rect x="${hx - 7 + i * 15}" y="${REQY - 11}" width="14" height="13" rx="3" class="m-${f.kind}" style="fill:${f.kind === 'open' ? 'var(--bad)' : f.kind === 'frozen' ? 'var(--storage)' : 'var(--unknown)'}"/><text x="${hx + i * 15}" y="${REQY - 1}" text-anchor="middle">${FLAGMARK[f.kind]}</text></g>`));
+        h.flags.forEach((f, i) => holes.push(`<g class="badge"><title>${E(f.why)}</title><rect x="${hx - 7 + i * 15}" y="${REQY - 11}" width="14" height="13" rx="3" class="m-${f.kind}" style="fill:${f.kind === 'open' ? 'var(--bad)' : f.kind === 'frozen' ? 'var(--storage)' : 'var(--unknown)'}"/><text x="${hx + i * 15}" y="${REQY - 1}" text-anchor="middle">${FLAGMARK[f.kind]}</text></g>`));
+        if (worst) holes.push(`<g class="badge"><title>${E(h.findings.map(f => '[' + f.level + '] ' + f.title).join('; '))}</title><rect x="${hx - 7 + h.flags.length * 15}" y="${REQY - 11}" width="14" height="13" rx="7" style="fill:${LVCOL[worst]}"/><text x="${hx + h.flags.length * 15}" y="${REQY - 1}" text-anchor="middle">${h.findings.length}</text></g>`);
         labels.push(`<text class="hl" transform="translate(${hx - 3},${LABY}) rotate(52)">${E(cut(h.place, 20))}${h.rung ? ' · r' + h.rung : ''}</text>`);
         h.layers.forEach((l, i) => {
           const ly = LY[l.layer]; if (ly === undefined) return;
@@ -230,11 +250,15 @@ function draw(rs, opts) {
       levels[lv].push([cx - tw / 2, cx + tw / 2]);
       const ly = LABY + 124 + lv * 34; maxLab = Math.max(maxLab, ly);
       const m = r.made, verdict = m ? `<tspan class="${m.ok ? 'ok' : 'no'}">${m.ok ? '✓' : '✗'} r${m.rung}</tspan>${m.browser ? ' · browser' : ''}` : 'never called';
+      const fsum = r.found ? ['break', 'risk', 'note'].filter(lv => r.found[lv]).map(lv => `<tspan style="fill:${LVCOL[lv]}">${r.found[lv]} ${lv}</tspan>`).join(' ') : '';
       const ceil = r.ceiling && r.ceiling.value != null ? ` · ceiling r${r.ceiling.value}` : '';
       labels.push(`<line x1="${(first === null ? sg.x : first) - 12}" y1="${LABY + 108}" x2="${(lastX === null ? sg.x + sg.w : lastX) + 12}" y2="${LABY + 108}" class="bracket"/>`);
       labels.push(`<g class="rlab" tabindex="0" role="button" data-one="${E(r.key)}" style="cursor:pointer"><title>${E((r.site || '') + ' · ' + (r.what || '') + ' · ' + r.file + ' · drawn from its ' + r.by)}. Open it large.</title><text class="rl" x="${cx}" y="${ly}" text-anchor="middle">${E(text)}${r.by === 'graph' ? ' ◇' : ''}</text>` +
-        `<text class="rr" x="${cx}" y="${ly + 14}" text-anchor="middle">${verdict}${ceil}</text></g>`);
-      (r.flags || []).forEach((f, i) => labels.push(`<g class="badge"><title>${E(f.why)}</title><rect x="${cx + tw / 2 - 4 + i * 15}" y="${ly - 11}" width="14" height="13" rx="3" style="fill:${f.kind === 'ceiling' ? 'var(--warn)' : f.kind === 'browser' ? 'var(--page)' : 'var(--clock)'}"/><text x="${cx + tw / 2 + 3 + i * 15}" y="${ly - 1}" text-anchor="middle">${FLAGMARK[f.kind]}</text></g>`));
+        `<text class="rr" x="${cx}" y="${ly + 14}" text-anchor="middle">${verdict}${ceil}</text>` + (fsum ? `<text class="rr" x="${cx}" y="${ly + 27}" text-anchor="middle">${fsum}</text>` : '') + '</g>');
+      const cs = (r.calls || []).slice(-12), sx0 = cx - cs.length * 5.5;
+      cs.forEach((c, i) => labels.push(`<rect x="${sx0 + i * 11}" y="${ly + 31}" width="9" height="9" rx="2" style="fill:${c.browser ? 'var(--page)' : RUNGCOL(c.rung)};${c.ok ? '' : 'stroke:var(--bad);stroke-width:2'}"><title>${E((c.ok ? 'answered' : 'failed') + ' at rung ' + c.rung + (c.browser ? ', a browser ran' : '') + ', ' + c.ms + ' ms')}</title></rect>`));
+      maxLab = Math.max(maxLab, ly + 30);
+      (r.flags || []).filter(f => f.on === 'route').forEach((f, i) => labels.push(`<g class="badge"><title>${E(f.why)}</title><rect x="${cx + tw / 2 - 4 + i * 15}" y="${ly - 11}" width="14" height="13" rx="3" style="fill:${f.kind === 'ceiling' ? 'var(--warn)' : f.kind === 'browser' ? 'var(--page)' : 'var(--clock)'}"/><text x="${cx + tw / 2 + 3 + i * 15}" y="${ly - 1}" text-anchor="middle">${FLAGMARK[f.kind]}</text></g>`));
     }
     const H = maxLab + 24;
     html += `<div class="scroll"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="group" aria-label="Holes of ${band.length} route(s), each strung to the layer its value comes from">${out.join('')}${strings.join('')}${arcs.join('')}${holes.join('')}${dots.join('')}${labels.join('')}</svg></div>`;
@@ -265,6 +289,9 @@ function viewOne() {
     (r.made ? ` · last call ${r.made.ok ? 'answered' : 'failed'} at rung ${r.made.rung}${r.made.browser ? ', a browser ran' : ''}, ${r.made.ms} ms` : ' · never called') +
     (r.ceiling ? ` · row ceiling ${r.ceiling.value == null ? 'unknown (' + E(r.ceiling.from) + ')' : 'r' + r.ceiling.value}` : '') + ` · the body fills at rung ${r.floor} or above</p>`;
   for (const f of r.flags || []) html += `<p class="sub"><span class="mark m-${f.kind}">${FLAGMARK[f.kind]}</span> ${E(f.why)}</p>`;
+  html += `<p class="sub">Its calls (made.jsonl, oldest first): ${strip(r)}${r.walk ? ` · learned on walk <code>${E(r.walk)}</code>${r.capture ? ', its capture read' : ', no capture of it found'}` : ''}</p>`;
+  const allF = findingsOf(r);
+  if (allF.length) html += `<div class="card"><b>Findings</b> <span class="mute small">route-xray.py's catalogue, laid on what each is about. Click one for the engine's functions that decide it.</span><table>${allF.map(x => findingRow(r, x.f, x.where, x.key)).join('')}</table></div>`;
   if (r.slots && r.slots.length) html += `<p class="sub">Slots: ${r.slots.map(s => E(s.name) + (s.secret ? ' (secret)' : s.example ? ' = ' + E(s.example) : '')).join(', ')}</p>`;
   if (r.plan) html += `<p class="sub">Plan: ${E(r.plan.goal || '')} on ${E(r.plan.page || '')}; asked ${r.plan.asked.map(a => E(a.slot) + ' by ' + E(a.by)).join(', ')}</p>`;
   if (r.answer && r.answer.decode) html += `<p class="sub">The answer is decoded by a program (${r.answer.decode.bytes} bytes): ${E(r.answer.decode.evidence.join('; '))} ${srcButton(r, 'decode', 0, 0, 0)}</p>`;
@@ -272,21 +299,24 @@ function viewOne() {
   html += '<h2>Step by step, in fill order</h2>';
   r.steps.forEach((s, si) => {
     const tags = [s.answer ? 'the answer' : '', s.page ? 'needs the page' : '', s.writes ? 'writes' : '', s.on_load ? 'on load' : '', s.sets_cookie ? 'sets a cookie' : '', s.body ? 'body ' + s.body : '', s.script ? 'sent by a script of ' + s.script : '', s.walks ? s.walks + ' walk(s) seen' : '', s.over_scripts ? 'checked against ' + s.over_scripts + ' script hash(es)' : ''].filter(Boolean);
-    html += `<div class="card step"><h3>${s.n}. ${E(s.method)} ${E(s.host)}${E(s.path)} ${tags.map(t => `<span class="tag">${E(t)}</span>`).join('')}</h3><table><tr><th></th><th>place</th><th>rung</th><th>its way (first of ${'the ways'})</th><th>flags</th></tr>`;
+    if (s.ran != null) tags.push('the last call ran it at rung ' + s.ran);
+    html += `<div class="card step"><h3><span style="color:${s.ran != null ? RUNGCOL(s.ran) : 'inherit'}">${s.n}.</span> ${E(s.method)} ${E(s.host)}${E(s.path)} ${tags.map(t => `<span class="tag">${E(t)}</span>`).join('')}</h3>` +
+      ((s.findings || []).length ? `<p class="small">${s.findings.map((f, fi) => `<span class="lv lv-${f.level}">${f.level}</span> <a href="#" class="fd" data-finding="${E(r.key + '|' + r.by + '|' + si + '|s|' + fi)}">${E(f.title)}</a>${f.more ? ' <span class="mute">(' + E(f.more) + ')</span>' : ''}`).join('<br>')}</p>` : '') +
+      `<table><tr><th></th><th>place</th><th>rung</th><th>its way (first of the ways)</th><th>flags and findings</th></tr>`;
     const folded = [];
     for (const {h, hi} of fillOrder(s)) {
-      if (h.fold) { folded.push(h); continue; }
+      if (h.fold && !h.flags.length && !(h.findings || []).length) { folded.push(h); continue; }
       html += holeRow(r, si, h, hi);
     }
     html += '</table>';
-    if (folded.length) html += `<details><summary>${folded.length} of the browser's own headers, sent as walked (${folded.filter(h => h.fold === 'sightings').length} by the route's own sightings, ${folded.filter(h => h.fold !== 'sightings').length} by the rule)</summary><table>${folded.map(h => holeRow(r, si, h, s.holes.indexOf(h))).join('')}</table></details>`;
+    if (folded.length) html += `<details><summary>${folded.length} of the browser's own headers, sent as walked (${Object.entries(folded.reduce((a, h) => (a[h.fold] = (a[h.fold] || 0) + 1, a), {})).map(([k, v]) => v + ' by ' + FOLDWORD[k]).join(', ')})</summary><table>${folded.map(h => holeRow(r, si, h, s.holes.indexOf(h))).join('')}</table></details>`;
     html += '</div>';
   });
   return html;
 }
 function holeRow(r, si, h, hi) {
   const main = h.layers.length ? h.layers[0].layer : (h.open ? 'bad' : 'fixed');
-  return `<tr><td><span class="chip" style="background:${COL(main)}"></span></td><td><a href="#" data-hole="${E(holeKey(r, si, h))}" data-route="${E(r.key)}" data-by="${r.by}" data-si="${si}" data-hi="${hi}"><code>${E(h.place)}</code></a></td><td>${h.rung == null ? '—' : 'r' + h.rung}</td><td><code>${E(h.ways.length ? h.ways[0].line : 'no way')}</code>${h.ways.length > 1 ? ` <span class="mute">+${h.ways.length - 1} more</span>` : ''}</td><td>${h.flags.map(f => `<span class="mark m-${f.kind}" title="${E(f.why)}">${FLAGMARK[f.kind]}</span>`).join(' ')}</td></tr>`;
+  return `<tr><td><span class="chip" style="background:${COL(main)}"></span></td><td><a href="#" data-hole="${E(holeKey(r, si, h))}" data-route="${E(r.key)}" data-by="${r.by}" data-si="${si}" data-hi="${hi}"><code>${E(h.place)}</code></a></td><td>${h.rung == null ? '—' : 'r' + h.rung}</td><td><code>${E(h.ways.length ? h.ways[0].line : 'no way')}</code>${h.ways.length > 1 ? ` <span class="mute">+${h.ways.length - 1} more</span>` : ''}</td><td>${h.flags.map(f => `<span class="mark m-${f.kind}" title="${E(f.why)}">${FLAGMARK[f.kind]}</span>`).join(' ')} ${(h.findings || []).map(f => `<span class="lv lv-${f.level}" title="${E(f.title + (f.more ? ' (' + f.more + ')' : ''))}">${E(f.id)}</span>`).join(' ')}</td></tr>`;
 }
 // Holes of two readings of a route, matched by step (method, host, path) and place.
 function pairHoles(a, b) {
@@ -341,6 +371,56 @@ function srcButton(r, step, hole, way, n) {
   if (!LIVE) return '<span class="mute">(source: run serve, local only)</span>';
   return `<details data-src="${E(JSON.stringify({route: r.key, step, hole, way, n}))}"><summary>source (local only)</summary><pre>…</pre></details>`;
 }
+// ---------------------------------------------------------------------------------------------- findings, and the engine
+function findingsOf(r) {
+  const out = [];
+  (r.findings || []).forEach((f, fi) => out.push({f, where: 'the route', key: r.key + '|' + r.by + '|-|r|' + fi}));
+  (r.steps || []).forEach((s, si) => {
+    (s.findings || []).forEach((f, fi) => out.push({f, where: 'step ' + s.n, key: r.key + '|' + r.by + '|' + si + '|s|' + fi}));
+    s.holes.forEach((h, hi) => (h.findings || []).forEach((f, fi) => out.push({f, where: 'step ' + s.n + ' · ' + h.place, key: r.key + '|' + r.by + '|' + si + '|h' + hi + '|' + fi})));
+  });
+  const lv = {break: 0, risk: 1, note: 2};
+  return out.sort((a, b) => lv[a.f.level] - lv[b.f.level]);
+}
+function findingRow(r, f, where, key) {
+  return `<tr><td><span class="lv lv-${f.level}">${f.level}</span></td><td><a href="#" class="fd" data-finding="${E(key)}">${E(f.title)}</a>${f.more ? ' <span class="mute">(' + E(f.more) + ')</span>' : ''}${f.also ? '<br><span class="small mute">also the ' + E(f.also) + '</span>' : ''}</td><td class="mute small">${E(where)}</td></tr>`;
+}
+function fnList(fs, most) {
+  if (!fs || !fs.length) return '<span class="mute">none</span>';
+  return fs.slice(0, most || 8).map(f => f.gone ? `<div class="fn gone">${E(f.gone)} (gone from the source)</div>` :
+    `<div class="fn">${E(f.file)}:${f.line} <b>${E(f.name)}</b> <span class="who">${f.lines} lines${Array.isArray(f.callers) ? ', called by ' + (f.callers.length ? E(f.callers.join(', ')) + (f.ncallers > f.callers.length ? ' +' + (f.ncallers - f.callers.length) : '') : 'nothing traced') : f.callers != null ? ', ' + f.callers + ' caller(s)' : ''}</span></div>`).join('') + (fs.length > (most || 8) ? `<div class="mute small">+${fs.length - (most || 8)} more</div>` : '');
+}
+function engineWhy(f) {
+  const E_ = S.engine; if (!E_) return '<p class="small mute">The engine was not read (wiring.py --no-engine).</p>';
+  const w = E_.why[f.id + '|' + (f.classes || []).join(',')] || E_.why[f.id + '|'];
+  if (!w) return '<p class="small mute">WHY names nothing for this finding.</p>';
+  const rows = [['wrote it this way', w.wrote], ['would have strung it', w.missed], ['decides this seam', w.seam], ['the rebuild', w.rebuild]].filter(x => x[1] && x[1].length);
+  return `<p class="small">In the engine (${Object.entries(E_.tips).map(([k, v]) => E(k) + ' at ' + E(v)).join(' · ')}). Read these before naming a cause; the fix goes in one of them, never in the route.</p>` +
+    rows.map(([n, fs]) => `<div class="card"><b>${E(n)}</b>${fnList(fs)}</div>`).join('') +
+    `<p class="small"><b>The tree:</b> ${w.tree != null ? '<code>' + E(w.tree) + '</code>' : 'cannot say it yet'}${w.gap ? '<br><span class="mute">' + E(w.gap) + '</span>' : ''}</p>`;
+}
+function engineKinds(kinds) {
+  const E_ = S.engine; if (!E_ || !kinds || !kinds.length) return '';
+  return '<h3 style="margin-top:10px">Its kind, in the engine</h3>' + kinds.map(k => {
+    const row = E_.kinds[k] || {};
+    const per = Object.entries(row).map(([eng, x]) => `<p class="small"><b>${E(eng)}</b>: written by ${x.writes_n}, branched on by ${x.reads_n}</p><div class="card"><b>writes ${E(k)}</b>${fnList(x.writes, 6)}</div><div class="card"><b>branches on ${E(k)}</b>${fnList(x.reads, 6)}</div>`).join('');
+    return `<details open><summary><code>${E(k)}</code></summary>${per || '<p class="small mute">No function of the engine read names this kind (the checkout may not carry its crate; give xray.sh a rebuild map).</p>'}</details>`;
+  }).join('');
+}
+function openFinding(key) {
+  const [rk, by, si, where, fi] = key.split('|');
+  const r = routeByKey(rk); if (!r) return;
+  const m = by === 'graph' && r.by === 'body' ? r.graph : r;
+  let f, h = null, s = null;
+  if (where === 'r') f = m.findings[+fi];
+  else { s = m.steps[+si]; if (where === 's') f = s.findings[+fi]; else { h = s.holes[+where.slice(1)]; f = h.findings[+fi]; } }
+  if (!f) return;
+  let html = `<h3><span class="lv lv-${f.level}">${f.level}</span> ${E(f.title)}</h3><p class="sub">${E(label(r))} · ${E(f.where)}${f.more ? ' · ' + E(f.more) : ''}</p><p class="small">${E(f.points)}</p>`;
+  if (f.also) html += `<p class="small">Also the ${E(f.also)}</p>`;
+  html += engineWhy(f);
+  if (h) html += engineKinds(h.kinds);
+  $('dbody').innerHTML = html; $('drawer').classList.add('on'); $('drawer').focus();
+}
 function openHole(el) {
   const r = routeByKey(el.dataset.route); if (!r) return;
   const m = el.dataset.by === 'graph' && r.by === 'body' ? r.graph : r;
@@ -348,6 +428,7 @@ function openHole(el) {
   UI.sel = el.dataset.hole;
   let html = `<h3><code>${E(h.place)}</code></h3><p class="sub">Step ${s.n} of ${E(label(r))} (${E(m.by)}): ${E(s.method)} ${E(s.host)}${E(s.path)}${s.answer ? ', the answer' : ''}. ${h.fold ? "One of the browser's own headers (" + (h.fold === 'sightings' ? "the route's sightings say so" : h.fold === 'address' ? 'a fixed piece of the address' : 'by the rule') + ').' : ''}</p>`;
   for (const f of h.flags) html += `<p><span class="mark m-${f.kind}">${FLAGMARK[f.kind]}</span> ${E(f.why)}</p>`;
+  (h.findings || []).forEach((f, fi) => { html += `<div class="card"><span class="lv lv-${f.level}">${f.level}</span> <a href="#" class="fd" data-finding="${E(r.key + '|' + el.dataset.by + '|' + si + '|h' + hi + '|' + fi)}"><b>${E(f.title)}</b></a>${f.more ? ' <span class="mute">(' + E(f.more) + ')</span>' : ''}${f.also ? '<br><span class="small mute">also the ' + E(f.also) + '</span>' : ''}<p class="small mute">${E(f.points)}</p>${engineWhy(f)}</div>`; });
   if (!h.ways.length) html += '<p class="empty">No way: nothing makes this value.</p>';
   h.ways.forEach((w, wi) => {
     html += `<div class="card"><b>way ${wi + 1}: rung ${w.rung}</b> <span class="mute">${E(S.rungs[w.rung] || '')}</span>${w.class ? ' <span class="tag">class ' + E(w.class) + '</span>' : ''}<pre>${E(w.tree)}</pre>`;
@@ -363,6 +444,7 @@ function openHole(el) {
   if (h.reads && h.reads.length) html += `<p class="small">Reads, of an earlier answer: ${h.reads.map(x => 'step ' + E(x.n || x.step) + ' ' + E(x.what)).join(', ')}</p>`;
   if (h.sightings && h.sightings.length) html += `<h3 style="margin-top:10px">Sightings (tests)</h3><table><tr><th>walk</th><th>from</th><th>shape</th></tr>${h.sightings.map(x => `<tr><td>${x.walk}</td><td>${E(x.from)}</td><td>${E(x.shape)}</td></tr>`).join('')}</table>`;
   else if (m.by === 'body') html += '<p class="small mute">No sighting of this place in the route\'s tests.</p>';
+  html += engineKinds(h.kinds);
   $('dbody').innerHTML = html;
   $('drawer').classList.add('on');
   $('drawer').focus();
@@ -380,12 +462,14 @@ function groupTitle(k) { const g = S.groups.find(g => g.key === k); return g ? g
 function counts() {
   const rs = UI.view === 'side' && UI.sideMode === 'two' ? visible(routesOf(UI.sideA)).concat(visible(routesOf(UI.sideB))) : UI.view === 'one' ? [routeByKey(UI.route)].filter(Boolean) : visible(routesOf(UI.group));
   const c = {}; for (const [k] of S.flags) c[k] = 0;
-  for (const r of rs) for (const k in r.counts || {}) c[k] += r.counts[k];
+  for (const lv of S.levels || []) c[lv] = 0;
+  for (const r of rs) { for (const k in r.counts || {}) c[k] = (c[k] || 0) + r.counts[k]; for (const k in r.found || {}) c[k] = (c[k] || 0) + r.found[k]; }
   return c;
 }
 function frame() {
   const c = counts();
-  $('flags').innerHTML = S.flags.map(([k, name, why]) => `<button class="flag" data-only="${k}" aria-pressed="${UI.only === k}" title="${E(why)}. Click: only routes with it."><span class="mark m-${k}">${FLAGMARK[k]}</span>${E(name)} <b>${c[k] || 0}</b></button>`).join('');
+  $('flags').innerHTML = '<span class="mute small">findings</span>' + (S.levels || []).map(lv => `<button class="flag" data-only="${lv}" aria-pressed="${UI.only === lv}" title="route-xray.py's findings at ${lv}. Click: only routes with one."><span class="lv lv-${lv}">${lv}</span> <b>${c[lv] || 0}</b></button>`).join('') +
+    '<span class="mute small">flags</span>' + S.flags.map(([k, name, why]) => `<button class="flag" data-only="${k}" aria-pressed="${UI.only === k}" title="${E(why)}. Click: only routes with it."><span class="mark m-${k}">${FLAGMARK[k]}</span>${E(name)} <b>${c[k] || 0}</b></button>`).join('');
   const gsel = $('group');
   gsel.innerHTML = S.groups.map(g => `<option value="${E(g.key)}" ${g.key === UI.group ? 'selected' : ''}>${E(g.title)}</option>`).join('');
   const rs = visible(routesOf(UI.group));
@@ -399,20 +483,38 @@ function frame() {
     `<span><span class="chip" style="background:var(--fixed)"></span>sent as fixed text (no string)</span><span><span class="sw" style="background:var(--script);height:2px"></span>dotted arc: reads another hole of the same request</span>` +
     `<span>a number in a hole: how many ways it has; r<i>n</i>: its cheapest way's rung (0 walk values · 1 a standard operation · 2 the site's own function · 3 bundle · 4 kept page · 5 browser)</span>` +
     `<span>yellow halo: its way or rung changed since the last draw</span></div>` +
-    `<div class="leg"><span><b>The browser's own headers are folded</b> (+<i>n</i> chips): a fixed-text hole whose sightings in the route's <code>tests</code> all say <code>browser</code>; where a route does not say, a fixed-text header named by the Fetch standard's browser-set list (${S.rule.map(E).join(', ')}); and a graph's fixed path pieces. Click a chip to unfold it.</span></div>` +
+    `<div class="leg"><span><b>The browser's own headers are folded</b> (+<i>n</i> chips), read in this order: a fixed-text hole whose sightings in the route's <code>tests</code> all say <code>browser</code> (<code>Kind::Browsers</code>); with the walk's capture in hand, a header the browser sent on what the document loads by itself, where no page code sets one (<code>slots::BrowsersOwn</code>'s property); only where neither says, the Fetch standard's browser-set names (${S.rule.map(E).join(', ')}); and a graph's fixed path pieces. A hole with a flag or a finding is never folded. Here: ${Object.entries((S.legend || {}).folds || {}).map(([k, v]) => v + ' by ' + E(FOLDWORD[k])).join(', ') || 'none folded'}.</span></div>` +
+    `<div class="leg"><span><b>A person</b>: ${(S.legend || {}).person ? (S.legend.person + ' hole(s) a route marks with a <code>person</code> or <code>door</code> field, or a sighting from one') : 'no route read here marks a person (<code>person</code> or <code>door</code> on a hole, or a sighting from one), so the layer stays empty'}.</span></div>` +
+    `<div class="leg"><span><b>Findings</b> are route-xray.py's catalogue (break, risk, note), laid on the hole, step or route each is about; a ring round a hole is its worst. Where a finding and a flag say the same thing (open; a time of the walk sent as walked) the finding is kept and says the flag's evidence. A step's number takes the colour of the rung the last call ran it at (made.jsonl <code>steps</code>); the squares under a route are its last calls, oldest first (B a browser ran, a red edge a failure).</span></div>` +
     `<div class="leg"><span>Flags: ${S.flags.map(([k, n, w]) => `<span class="mark m-${k}">${FLAGMARK[k]}</span> ${E(n)}: ${E(w)}`).join(' · ')}. Ops known: ${S.known_ops.length} (${E(S.known_ops.join(', '))}).</span></div><div class="leg"><span>In the overview a step's run of more than 8 fixed-text holes, and its holes past the first ${CAP}, fold into the same chip.</span></div></details>`;
+}
+function pickHtml() {
+  if (!S.pick) return `<div class="empty">Why a call was or was not picked as the answer comes before any route exists, and lives in the pick log (the node's own log), not in a route file. Serve a scratch node (<code>xray.sh</code> with <code>UB_DIR</code>, or <code>--ub-dir</code>) or give its log with <code>--log &lt;node.log&gt;</code> (a node started with <code>SIGN_DEBUG=1</code>): each walk's candidates, the pick and its reasons show here, read by <code>xray_log.py</code>. A learn that kept no route shows here too.</div>`;
+  if (!S.pick.length) return `<div class="empty">The log (${E(S.log)}) holds no learn.</div>`;
+  return S.pick.slice().reverse().map((l, i) => {
+    const bad = !l.kept;
+    const rows = l.candidates.map(c => `<tr style="${c.picked ? 'font-weight:600;background:color-mix(in srgb,var(--answer) 14%,transparent)' : ''}"><td>${c.picked ? 'picked' : c.noise ? 'noise' : ''}</td><td style="text-align:right">${c.score.toFixed(1)}</td><td><code>${E(c.call)}</code></td><td class="small">${E(c.holds.join(', '))}</td><td class="small mute">${E(c.held)}</td></tr>`).join('');
+    return `<details class="card" ${i === 0 ? 'open' : ''}><summary><b>${E(l.goal)}</b> <span class="mute">${E(l.site)}${E(l.page)} · walk ${E(l.walk)}</span> <span class="tag" style="${bad ? 'color:var(--bad);border-color:var(--bad)' : ''}">${E(l.outcome)}</span> ${l.findings.map(f => `<span class="lv lv-${f.level}" title="${E(f.title + (f.more ? ' (' + f.more + ')' : ''))}">${E(f.id)}</span>`).join(' ')}</summary>` +
+      (l.failed ? `<p style="color:var(--bad)">The learn kept no route: ${E(l.failed)}</p>` : '') +
+      (l.set_aside ? `<p class="small">Why this learn began: ${E(l.set_aside)}</p>` : '') +
+      `<p class="small">The walk: ${l.seen} call(s) seen (${Object.entries(l.sorts).map(([k, v]) => v + ' ' + E(k)).join(', ') || 'none'}); ${l.candidates.length} candidate(s) scored.${l.early ? ' <b>Workers and frames:</b> ' + E(l.early) + '.' : ''}</p>` +
+      (rows ? `<table><tr><th></th><th>score</th><th>call</th><th>holds</th><th>why it was held back</th></tr>${rows}</table>` : '<p class="empty">No candidate at all: no call of the walk was scored as an answer.</p>') +
+      (l.picked ? `<p class="small">Picked by <b>${E(l.picked.by)}</b>: ${E(l.picked.reasons.join('; '))}</p>` : '') +
+      l.findings.map(f => `<p class="small"><span class="lv lv-${f.level}">${f.level}</span> <a href="#" class="fd" data-pickf="${E(f.id)}">${E(f.title)}</a>${f.more ? ' <span class="mute">(' + E(f.more) + ')</span>' : ''}</p>`).join('') +
+      `<details><summary>every line the log holds for it</summary><pre>${E(l.text.join('\n'))}</pre></details></details>`;
+  }).join('');
 }
 function render() {
   if (!S) return;
   if (!UI.group || !S.groups.some(g => g.key === UI.group)) UI.group = S.groups.length ? S.groups[0].key : null;
   if (!UI.sideA) UI.sideA = UI.group;
   if (!UI.sideB) UI.sideB = (S.groups[1] || S.groups[0] || {}).key;
-  frame();
   const sx = window.scrollX, sy = window.scrollY;
-  $('view').innerHTML = UI.view === 'one' ? viewOne() : UI.view === 'side' ? viewSide() : viewAll();
+  const body = UI.view === 'one' ? viewOne() : UI.view === 'side' ? viewSide() : viewAll();
+  frame();  // after the view has chosen its route, so the counts at the top are those of what is drawn
+  $('view').innerHTML = body;
   window.scrollTo(sx, sy);
-  $('pick').innerHTML = S.pick && S.pick.length ? S.pick.map(l => `<div class="card"><b>${E(l.goal)}</b> <span class="mute">walk ${E(l.walk)} · ${E(l.site)}</span> ${l.findings.map(f => '<span class="tag">' + E(f) + '</span>').join('')}<pre>${E(l.text.join('\n'))}</pre></div>`).join('')
-    : `<div class="empty">Why a call was or was not picked as the answer comes before any route exists, and lives in the pick log, not in a route file. Start the node with <code>SIGN_DEBUG=1</code> and give its log with <code>--log &lt;node.log&gt;</code>: each learn's candidates, the pick and its reasons show here, read by <code>xray_log.py</code>.</div>`;
+  $('pick').innerHTML = pickHtml();
   if (S.groups.length) toHash();
   $('filter').value = UI.filter;
   $('status').textContent = (LIVE ? ' · live, ' : ' · snapshot, ') + 'read ' + new Date(S.now * 1000).toLocaleTimeString();
@@ -451,9 +553,12 @@ setInterval(() => { // let a lit hole go dark again
 
 // ---------------------------------------------------------------------------------------------- input
 document.addEventListener('click', ev => {
-  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],#close,#theme');
+  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],[data-finding],[data-stepf],[data-pickf],#close,#theme');
   if (!t) return;
   if (t.dataset.hole !== undefined) { ev.preventDefault(); return openHole(t); }
+  if (t.dataset.finding) { ev.preventDefault(); return openFinding(t.dataset.finding); }
+  if (t.dataset.stepf) { ev.preventDefault(); const [rk, by, si] = t.dataset.stepf.split('|'); return openFinding([rk, by, si, 's', 0].join('|')); }
+  if (t.dataset.pickf) { ev.preventDefault(); const f = {id: t.dataset.pickf, classes: []}; const l = (S.pick || []).flatMap(x => x.findings).find(x => x.id === f.id) || {}; $('dbody').innerHTML = `<h3><span class="lv lv-${l.level}">${E(l.level)}</span> ${E(l.title)}</h3>` + engineWhy(f); $('drawer').classList.add('on'); return; }
   if (t.dataset.view) { UI.view = t.dataset.view; return go(); }
   if (t.dataset.fold) { UI.open.has(t.dataset.fold) ? UI.open.delete(t.dataset.fold) : UI.open.add(t.dataset.fold); return render(); }
   if (t.dataset.one) { UI.view = 'one'; UI.route = t.dataset.one; return go(); }

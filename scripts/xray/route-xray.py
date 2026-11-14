@@ -383,6 +383,30 @@ def walk_x(line):
     return tally(x)
 
 
+def with_log(all_x, read_log):
+    """The node's log laid over the routes read: each route's learn adds the findings the log raises, and a route that
+    took the place of one no longer on the node is told so. Returns (learns by route id, learns that kept no route,
+    learns whose route is no longer on the node). The live view (wiring.py) asks this same function."""
+    # The node's log of each learn, by the route it saved; a later learn of the same route replaces an earlier one.
+    learns = {(l['saved'] or {}).get('route'): l for l in read_log if l.get('saved')}
+    # Learns that kept no route have no route to x-ray: they are shown by what the engine surfaced, each on its own.
+    unkept = [l for l in read_log if not l.get('saved') and (l['seen'] or l['failed'])]
+    for x in all_x:
+        if x['id'] in learns:
+            for fid, more in G.findings(learns[x['id']]): note(x, fid, more)
+            tally(x)
+    # Learns whose route is no longer on the node: replaced by a later learn, and shown beside it.
+    on_node = {x['id'] for x in all_x}
+    gone = [l for l in read_log if l.get('saved') and l['saved'].get('route') not in on_node]
+    for x in all_x:
+        l = learns.get(x['id'])
+        before = [g for g in gone if l and l.get('set_aside') and g['goal'] == l['goal'] and read_log.index(g) < read_log.index(l)]
+        if before:
+            note(x, 'replaced-a-route', 'the route of walk %s, on %s' % (before[-1]['walk'], before[-1]['saved'].get('site') or before[-1]['site']))
+            tally(x)
+    return learns, unkept, gone
+
+
 def shape_of_error(e):
     """An error's first words: what kind of failure, without what it carried."""
     return re.sub(r'https?://\S+', '<address>', str(e))[:90]
@@ -709,11 +733,7 @@ def main():
     lines_of = lambda f: [json.loads(l) for l in open(f) if l.strip()] if f else []
     trees = {os.path.basename(str(l.get('file'))): l for l in lines_of(given.get('--tree'))}
     walk_xs = [walk_x(l) for l in lines_of(given.get('--walks'))]
-    # The node's log of each learn, by the route it saved; a later learn of the same route replaces an earlier one.
     read_log = G.read(given['--log']) if '--log' in given else []
-    learns = {(l['saved'] or {}).get('route'): l for l in read_log if l.get('saved')}
-    # Learns that kept no route have no route to x-ray: they are shown by what the engine surfaced, each on a page of its own.
-    unkept = [l for l in read_log if not l.get('saved') and (l['seen'] or l['failed'])]
     if not paths and walk_xs: paths = []
     elif not paths: sys.exit(__doc__)
     files = []
@@ -728,19 +748,9 @@ def main():
         if not isinstance(route, dict) or 'graph' not in route: continue
         x = xray(route)
         if trees: with_tree(x, trees.get(os.path.basename(f)))
-        if x['id'] in learns:
-            for fid, more in G.findings(learns[x['id']]): note(x, fid, more)
-            tally(x)
         all_x.append(x)
-    # Learns whose route is no longer on the node: replaced by a later learn, and shown beside it.
-    on_node = {x['id'] for x in all_x}
-    gone = [l for l in read_log if l.get('saved') and l['saved'].get('route') not in on_node] if files else []
-    for x in all_x:
-        l = learns.get(x['id'])
-        before = [g for g in gone if l and l.get('set_aside') and g['goal'] == l['goal'] and read_log.index(g) < read_log.index(l)]
-        if before:
-            note(x, 'replaced-a-route', 'the route of walk %s, on %s' % (before[-1]['walk'], before[-1]['saved'].get('site') or before[-1]['site']))
-            tally(x)
+    learns, unkept, gone = with_log(all_x, read_log)
+    if not files: gone = []
     if as_json:
         json.dump({'routes': all_x, 'walks': walk_xs}, sys.stdout); return
     if as_text:

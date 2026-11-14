@@ -213,10 +213,14 @@ weird deterministic code".
   counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
 - **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
   verdict. Say what you read.
-- **Read the route against the engine before naming a cause.** `scripts/xray/xray.sh --text` reads a node's kept
-  routes, its log of each learn and the engine's source as it stands, and lists for each finding the functions that
-  decide it (README beside it). Read those functions before saying why a site failed. A fresh learn's x-ray must not
-  show the finding. Its pages name sites and stay outside the repository.
+- **Read the route against the engine before naming a cause.** After a learn, run `UB_DIR=<scratch node>
+  scripts/xray/xray.sh`: the live x-ray of that node (README beside it). Each hole is strung to where its value comes
+  from, with the findings on it; a click on a hole or a finding lists the engine's functions that write its kind and
+  branch on it, read from your checkout as it stands, and `WHY`'s line for it. The pick panel shows each walk's
+  candidates and why each was dropped, including a learn that kept no route. Read those functions before saying why a
+  site failed. Without a browser: `xray.sh state` (the same state as JSON) or `xray.sh --text`. In a handback, paste
+  `xray.sh diff <home before> <home after>`, not prose; it exits 1 on a new break. A fresh learn's x-ray must not show
+  the finding. Its pages and snapshots name sites and stay outside the repository.
 - **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
   node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
 - **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A

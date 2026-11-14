@@ -1,17 +1,24 @@
 #!/bin/sh
-# The route x-ray: the routes a node keeps, read against the engine's source as it is now. What is not strung on each
-# route, which functions of the engine decide it, and how the rebuild's tree says the same hole. No site is asked.
-# README.md beside this file says how it works.
+# The x-ray harness: the routes a node keeps, read against the engine's source as it is now. Each hole strung to where
+# its value comes from, the findings on it, the functions of the engine that decide each, the node's pick, and each
+# route's calls. No site is asked. README.md beside this file says how it works.
 #
-#   xray.sh <route.json|folder>...   those routes; the pages go to ~/.unbrowse-xray (open index.html)
-#   xray.sh                          a scratch node's routes ($UB_DIR/home/node/routes) and its log ($UB_DIR/node.log)
-#   xray.sh --text [routes...]       the findings and the code they point at, as text (straight after a learn)
+#   xray.sh                          THE LIVE VIEW (the default after a learn): serves wiring.py on 127.0.0.1
+#                                    ($XRAY_PORT, default 7317, the next free one if taken) for the scratch node in
+#                                    $UB_DIR (its routes, made.jsonl, node.log, walk captures); without UB_DIR,
+#                                    ~/.unbrowse and the matrix runs under $TMPDIR. It redraws as the files change.
+#   xray.sh state                    the same state the page draws, as JSON (no server): for a session without a browser
+#   xray.sh diff <home A> <home B>   what changed between two homes, as text; exits 1 on a new break
+#   xray.sh --text [routes...]       the findings and the code they point at, as text
+#   xray.sh pages                    the static pages of the scratch node's routes, in ~/.unbrowse-xray
+#   xray.sh <route.json|folder>...   static pages of those routes, in ~/.unbrowse-xray (open index.html)
 #   xray.sh build                    builds the engine's own tree reader (route_tree) once; a few minutes
 #   xray.sh walks [corpus]           reads kept walks with the rebuild's learner (default: the folder under
 #                                    ~/.unbrowse-corpus with the most cases); about five minutes, kept until asked again
 #
 # What it reads, each settable:
-#   UB_DIR         a scratch node's folder: its routes and its log are read when no route is named
+#   UB_DIR         a scratch node's folder: its routes, its log and its walks are read when no route is named
+#   XRAY_PORT      the live view's port (default 7317)
 #   XRAY_LOG       the node's log to read (default $UB_DIR/node.log)
 #   XRAY_RUNNING   the running engine's source: a checkout (read as it stands, uncommitted edits and all) or a git ref.
 #                  Default: the checkout this file is in.
@@ -84,9 +91,31 @@ else
   echo "the engine's source was not found (set XRAY_RUNNING to a checkout): the pages will not show the code" >&2
 fi
 
+# The live view, its JSON and its diff: wiring.py, which reads the running engine itself (live, edits included) and
+# the rebuild from the map made above.
+LOG=${XRAY_LOG:-${UB_DIR:+$UB_DIR/node.log}}
+mapflag=""; [ ! -s "$WORK/engine-map.json" ] || mapflag="--map $WORK/engine-map.json"
+engflag=""; [ ! -d "$RUNNING/unbrowse-node" ] || engflag="--engine $RUNNING"
+where=""
+if [ -n "$UB_DIR" ]; then where="--ub-dir $UB_DIR"; else where="--home $HOME/.unbrowse --matrix"; fi
+[ -z "$LOG" ] || [ ! -s "$LOG" ] || where="$where --log $LOG"
+case "${1:-}" in
+  ""|serve)
+    [ "${1:-}" != serve ] || shift
+    # shellcheck disable=SC2086
+    exec python3 "$S/wiring.py" serve $where $engflag $mapflag --port "${XRAY_PORT:-7317}" "$@" ;;
+  state)
+    shift
+    # shellcheck disable=SC2086
+    exec python3 "$S/wiring.py" state $where $engflag $mapflag "$@" ;;
+  diff)
+    shift
+    exec python3 "$S/wiring.py" diff "$@" ;;
+esac
+
 text=""; routes=""
 for a in "$@"; do
-  case "$a" in --text) text=--text ;; *) routes="$routes $a" ;; esac
+  case "$a" in --text) text=--text ;; pages) ;; *) routes="$routes $a" ;; esac
 done
 if [ -z "$routes" ]; then
   [ -n "$UB_DIR" ] || { echo "name the routes to read (route files or folders), or set UB_DIR to a scratch node's folder" >&2; exit 2; }
@@ -107,7 +136,6 @@ fi
 [ ! -s "$WORK/walks.jsonl" ] || [ -n "$text" ] || args="$args --walks $WORK/walks.jsonl"
 
 # What the engine surfaced while it learned each route: the node's own log.
-LOG=${XRAY_LOG:-${UB_DIR:+$UB_DIR/node.log}}
 [ -z "$LOG" ] || [ ! -s "$LOG" ] || args="$args --log $LOG"
 XRAY_TREE_TIP=$(cat "$BIN.tip" 2>/dev/null || true); export XRAY_TREE_TIP
 # shellcheck disable=SC2086
