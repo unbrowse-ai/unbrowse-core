@@ -179,6 +179,24 @@ class Fake(unittest.TestCase):
         self.assertEqual(st[0]['next'], 'user:register-package-index/goal')
 
 
+class Busy(unittest.TestCase):
+    def test_the_command_that_started_us_is_not_another_run(self):
+        # A shell whose command line names a heavy test, running the check: its own parent is not another run.
+        code = ("import sys; sys.path.insert(0, %r); import scoped; r = scoped.machine_busy(max_load=10**6); "
+                "print('busy' if r else 'free')") % HERE
+        out = subprocess.run(['sh', '-c', 'echo lab::corpus:: >/dev/null; %s -c "%s"' % (sys.executable, code)], capture_output=True, text=True).stdout
+        self.assertEqual(out.strip(), 'free')
+
+    def test_another_heavy_run_makes_the_machine_busy(self):
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', 'the_matrix_through_the_learner_the_switch_names'])
+        try:
+            time.sleep(0.3)
+            self.assertIn('another run drives browsers', scoped.machine_busy(max_load=10**6) or '')
+        finally:
+            p.kill()
+            p.wait()
+
+
 class Boot(unittest.TestCase):
     def test_a_lease_from_another_boot_is_reaped_though_its_pid_lives(self):
         root = tempfile.mkdtemp(prefix='uhb-')
