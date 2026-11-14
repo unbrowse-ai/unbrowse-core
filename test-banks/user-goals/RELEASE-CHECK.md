@@ -23,11 +23,14 @@ The runs need the test identity (`UG_IDENTITY`: the scratch node's root key and 
 test accounts and the test inbox. It holds no login of a person's, but it should still stay on a machine Lewis owns,
 not in a hosted runner's secrets.
 
-- **The deck pulls.** A daemon hub routine on the deck looks at `release/*` on GitHub every few minutes. A new head
-  commit with no `user-goals` status starts a hub programme. GitHub is never given a way in: no ssh key or Tailscale
+- **The deck pulls.** A daemon hub routine on the deck looks every few minutes for a new release candidate: a
+  finished run of the Release workflow for a `release/*` head whose commit has no `user-goals` status. That starts a
+  hub programme. GitHub is never given a way in: no ssh key or Tailscale
   key in its secrets.
-- **It tests what ships.** The deck downloads the Linux programs CI built for that commit and runs those. It does not
-  build: the deck cannot build this workspace, and a rebuild is not the release candidate.
+- **It tests what ships.** `release.yml` already builds every `release/X.Y` commit CI passes and publishes it as
+  `X.Y.P-rc.N` on npm's `next` tag, with the run's `programs-linux-x64` artifact. The deck fetches that candidate
+  (the npm package, or `gh run download`) and runs those programs. It does not build: the deck cannot build this
+  workspace, and a rebuild is not the release candidate.
 - **One goal a step.** The programme runs the harness queue one goal at a time, each on a fresh scratch node, the
   register goal of a site before its signed-in goals. The hub's own budget and time limits cap the run, and it
   pauses at the Claude usage limit and carries on after.
@@ -42,11 +45,11 @@ not in a hosted runner's secrets.
 | # | Blocker | As found on 14 November | What clears it |
 |---|---|---|---|
 | 1 | The deck's disk | 8 GB free on `/home`; the hub's health check reads "down" for it | Lewis chooses what goes; old offload build folders are the likely first candidates |
-| 2 | `scratch-node.sh` takes only a debug build | It refuses any `NODE` whose path lacks `/debug/`, because a macOS release build takes the owner's Keychain root key | A Linux release build run with its own `UNBROWSE_HOME` keeps its root key in a file there; allow that case, keep the refusal on macOS, with a test |
-| 3 | A release candidate's Linux programs | `release.yml` builds `linux-x64` only for `main` | A job that builds the same programs for a `release/*` head and keeps them as an artifact the deck can fetch |
+| 2 | ~~`scratch-node.sh` takes only a debug build~~ | Done: `RELEASE_BUILD=1` lets a release build through on Linux only, with its root key in a file in its own folder; macOS stays refused. Checked on the deck and by tests | Not yet run with a real release node: the first candidate will show whether it starts |
+| 3 | ~~A release candidate's Linux programs~~ | Not a blocker: my first reading was wrong. `release.yml` builds and publishes every `release/*` commit CI passes | Nothing to build. Which of the two the deck fetches (npm `next` or the run's artifact) is chosen when the routine is written |
 | 4 | No browser on the deck | No Chrome or Chromium installed | The node fetches its own (`fetch_browser`); check it does so on SteamOS |
 | 5 | Node 25 or later on the deck | The deck has Node 24; the page sandbox needs 25 | Install it beside 24 and name it in `SIGNING_PROGRAM` |
-| 6 | The test identity on the deck | It lives on the laptop, in `~/.unbrowse-user-goals/identity` | Copy it once over ssh; from then the deck's copy is the one that grows, and the laptop's is a backup |
+| 6 | The test identity on the deck | It lives on the laptop, in `~/.unbrowse-user-goals/identity`, made by a debug build, whose key file is `devnet/root.key`; a release build reads `root.key` | Copy it once over ssh, the key under the release build's name; from then the deck's copy is the one that grows. Unchecked: that a release build opens a vault a debug build sealed |
 | 7 | No `release/*` branch yet | None on origin | The first release cut |
 | 8 | Only Linux is tested | The deck never runs the Mac build | Said in every report. A Mac run stays a hand run on the laptop until a Mac runner Lewis owns exists |
 | 9 | A sign-up cannot finish yet | The challenge picture and the vault's two safeguards (worklist, 14 November) | Engine fixes, queued elsewhere |
