@@ -188,9 +188,10 @@ class Fake(unittest.TestCase):
 class Busy(unittest.TestCase):
     def test_the_command_that_started_us_is_not_another_run(self):
         # A shell whose command line names a heavy test, running the check: its own parent is not another run.
-        code = ("import sys; sys.path.insert(0, %r); import scoped; r = scoped.machine_busy(max_load=10**6); "
-                "print('busy' if r else 'free')") % HERE
-        out = subprocess.run(['sh', '-c', 'echo lab::corpus:: >/dev/null; %s -c "%s"' % (sys.executable, code)], capture_output=True, text=True).stdout
+        sign = 'uh-sign-%d' % os.getpid()  # a sign only this test uses, so other runs on the machine do not count
+        code = ("import sys; sys.path.insert(0, %r); import scoped; scoped.HEAVY_SIGNS = (%r,); r = scoped.machine_busy(max_load=10**6); "
+                "print('busy' if r else 'free')") % (HERE, sign)
+        out = subprocess.run(['sh', '-c', 'echo %s >/dev/null; %s -c "%s"' % (sign, sys.executable, code)], capture_output=True, text=True).stdout
         self.assertEqual(out.strip(), 'free')
 
     def test_another_heavy_run_makes_the_machine_busy(self):
