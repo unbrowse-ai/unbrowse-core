@@ -1,7 +1,7 @@
 {
  "about": "The score and the rule for 'better', stated before a candidate runs: `harness new` copies this file into the run, and `harness compare` applies the baseline run's copy, refusing a pair whose copies differ.",
  "score": {
-  "right":                  {"better": "higher", "what": "steps whose outcome is one the case expects (cases.json `expect`), less any the agent read as wrong (`harness judge`)"},
+  "right":                  {"better": "higher", "what": "steps whose outcome is one the case expects (cases.json `expect`), where the agent read a step (`harness judge`), its reading instead"},
   "warm_browser":           {"better": "lower",  "what": "warm steps (a value after the first, or a matrix row's call) that ran a browser"},
   "over_ceiling":           {"better": "lower",  "what": "steps whose call reached a rung above the case's ceiling"},
   "new_breaks":             {"better": "lower",  "what": "x-ray breaks each step's diff added (xray.sh diff)"},
