@@ -3438,6 +3438,10 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::H
 /// when it carries every field the goal asks for that has a look of its own (a price, a link, a date), and either
 /// some of the goal's fields or the goal's words in its own name. The rule always has a best call; one that holds
 /// nothing of the goal is never kept for it, or it would be called for that goal from then on.
+/// How many of a page's own links, or of the records it embeds, must say what it was asked before the page is said to
+/// list its results itself.
+const LISTS_IT: usize = 5;
+
 fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>) -> Result<(usize, Vec<String>), String> {
     let fields = goal::fields(goal);
     let shown = page_shown(&trace.exchanges, &view.url, &[]);
@@ -3579,7 +3583,20 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let e = &trace.exchanges[i];
         if e.is_main_document() || markup(e) { 0 } else { query_values.iter().filter(|v| sends_value(e, v)).count() }
     };
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, usize, usize, usize) {
+    // Whether the page itself lists what it was asked: a page that renders its own results links to each of them, and
+    // several of those links say the word. A page that only mentions the word in its text (a heading, a paragraph)
+    // lists nothing, and the call that fills it is still the answer.
+    let page_says_it_back = held.iter().any(|(h, _, i, _)| {
+        let e = &trace.exchanges[*i];
+        // Its results may sit in the state the page embeds, as records that say the word back, or in its markup, as
+        // links that do.
+        e.is_main_document() && (h.echoes && h.records >= LISTS_IT) || e.is_main_document() && {
+            let read = unbrowse_learn::page::read(e.response_body.as_deref().unwrap_or_default(), &e.url);
+            let said = |text: &str| query_values.iter().any(|v| v.chars().count() >= 3 && text.to_lowercase().contains(&v.to_lowercase()));
+            read["links"].as_array().is_some_and(|links| links.iter().filter(|l| l["text"].as_str().is_some_and(said)).count() >= LISTS_IT)
+        }
+    });
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
@@ -3589,7 +3606,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let page_or_data = e.is_main_document() || !markup(e);
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
+            (true, itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
             // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
@@ -3599,7 +3616,12 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             // (`h.echoes`), then the one holding most of it, and only then how many of its values the call repeats.
             // Trip.com's flight list says back the route and the day; the neighbouring-days calendar repeats the query
             // but answers other days, and holding none of the goal's fields.
-            (answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
+            // Before all of that: where the page lists what was asked itself and a call's records mostly do not say
+            // it, the call lists something else than what the page shows for the word (a strip of the site's own
+            // picks, beside the results). It took the word and answers with its records all the same, so it looked
+            // like the search; it is a list at the side of it, and the page is the answer.
+            let beside = page_says_it_back && !e.is_main_document() && !markup(e) && !h.echoes;
+            (!beside, answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -6997,6 +7019,37 @@ mod tests {
         let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
         let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
         assert_eq!(trace.exchanges[i].url.path(), "/api/search", "the call, not the page that renders it");
+    }
+
+    /// The walk that exposed it: a marketplace's search page renders its listings itself, each naming what was asked,
+    /// and beside them fetches a strip of the site's certified items. The strip's call takes the word and answers
+    /// with priced records, so it ranked as the search; its records are the same for every word of a kind, and three
+    /// words were answered alike. Where the page's own records say the word back and a call's mostly do not, the
+    /// call lists something else than the page shows for the word.
+    #[test]
+    fn a_list_beside_the_results_does_not_beat_the_page_that_shows_them() {
+        let url = "https://market.example/search/kettle/";
+        let listings: String = (0..24).map(|i| format!("<div class=\"card\"><a href=\"/p/{i}\">Steel kettle number {i}</a><span>${i}.00</span></div>")).collect();
+        let page = main_page(200, url, &format!("<html><head><title>kettle</title></head><body><main>{listings}</main></body></html>"));
+        let strip = Exchange {
+            method: "POST".into(),
+            url: "https://market.example/api/certified-search/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some(r#"{"query":{"queryString":"kettle"}}"#.into()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({ "searched": "kettle", "results": (0..15).map(|i| serde_json::json!({ "id": format!("P{i}"), "name": format!("Certified phone {i}"), "price": format!("${i}99.00") })).collect::<Vec<_>>() }).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![page, strip], inputs: vec![] };
+        let site = site_of("market.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["kettle".to_string()];
+        let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
+        let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
+        assert!(trace.exchanges[i].is_main_document(), "the page that shows the results, not the strip beside them: {}", trace.exchanges[i].url.path());
     }
 
     /// A goal for one thing names one thing (`price of bitcoin`); a plural names a list of them (`flights from
