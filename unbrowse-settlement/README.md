@@ -665,7 +665,7 @@ curve it never sells out. There is no expiry and no refund (`coin.no-expiry`).
 
 | Function | Who | What |
 |---|---|---|
-| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor, or `CoinBounties` | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
+| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
 | `buy(coin, unbIn, minCoins, deadline, to)`, `sell(coin, coinsIn, minUnbOut, deadline, to)` | anyone, with its own tokens | curve trades with a deadline and a minimum (CL-03), paying the trade fee and, on a buy within the snipe window, the snipe tax (burned) |
 | `withdrawFees()` | anyone, for itself | the trade fees accrued to it |
 | `predict`, `coinOf`, `entryOf`, `stateOf`, `curveOf`, `quoteBuy`, `quoteUnbForCoins`, `quoteSell`, `snipeTaxBps`, `priceOf`, `observe`, `lastTradeAt`, `settledPriceOf`, `feesOf` | view | where a coin is, its state and reserves, quotes, `rank.score`'s time-weighted price record, and the settled price (the end of the block two before this one, `CoinMarks`) the fetch's drift bound reads |
