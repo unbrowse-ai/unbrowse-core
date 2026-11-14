@@ -1169,7 +1169,7 @@ impl BrowserMint {
         let mut fetch = crate::http::ChromeFetch::new().ok()?.with_identity(&ua).with_client_hints(crate::http::ClientHints::of(&fingerprint));
         self.door_clearance_with(&page.url, &html, &bundle, &at, &fingerprint, &site, &seed, |req| {
             use crate::replay::Fetch;
-            fetch.fetch(req).map_err(|e| e.to_string())
+            fetch.fetch_unredirected(req).map_err(|e| e.to_string())
         })
     }
 

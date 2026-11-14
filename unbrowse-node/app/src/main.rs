@@ -206,9 +206,9 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a folder that already
-/// holds the key's file, a node in a folder of its own (a scratch `UNBROWSE_HOME`) whose owner asked for one
-/// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with no Secret Service to keep it.
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
+/// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
+/// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
@@ -231,18 +231,26 @@ fn root_in_file() -> bool {
     })
 }
 
-/// The rule `root_in_file` decides by. A dev build's key is always a file, and a key's file already in the folder
-/// (`has_file`) is always the key: a node that turned from it to the keystore would come up as someone else. Otherwise
-/// a release build's key is in the system's keystore, where another process of this user can't simply read it, except
-/// on a machine with no keystore to keep it (`no_keystore`) and in a folder of the node's own whose owner asked for a
-/// file (`asked`).
-fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, _linux: bool, no_keystore: impl FnOnce() -> bool) -> bool {
-    dev || has_file || (!the_owners && asked) || no_keystore()
+/// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
+/// keystore, where another process of this user can't simply read or replace it, except: in a folder of the node's
+/// own, where a key's file already there (`has_file`) is the key, as is one its owner asked for (`asked`); on Linux,
+/// where a file already there is the key in the owner's folder too (it is where a machine with no keystore keeps
+/// it); and on a machine with no keystore to keep it (`no_keystore`). In the owner's own folder off Linux the
+/// keystore wins over a file: a file there could be anyone's (`ignored_key_file`).
+fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, linux: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+    dev || (!the_owners && (asked || has_file)) || (linux && has_file) || no_keystore()
 }
 
-/// What the node says of a root key's file it passes over.
-fn ignored_key_file(_dev: bool, _the_owners: bool, _has_file: bool, _in_file: bool, _file: &std::path::Path) -> Option<String> {
-    None
+/// What the node says of a root key's file it passes over: in the owner's own folder, where the keystore keeps the
+/// key (`root_goes_in_a_file`), a `root.key` is not the key. Said once a run and by the file's path, so a key an
+/// earlier build left there is found rather than lost.
+fn ignored_key_file(dev: bool, the_owners: bool, has_file: bool, in_file: bool, file: &std::path::Path) -> Option<String> {
+    (!dev && the_owners && has_file && !in_file).then(|| {
+        format!(
+            "{} is not this node's key and is not read: the key is the one in the system's keystore. Any program of yours can write that file, so it is never taken as the key here. If it holds a key you want (an earlier build kept one there), back it up before you remove it",
+            file.display()
+        )
+    })
 }
 
 /// The keystore account a node in `home` keeps its root key under. The owner's own folder (`~/.unbrowse`) keeps the

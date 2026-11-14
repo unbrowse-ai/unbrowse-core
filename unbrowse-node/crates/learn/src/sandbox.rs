@@ -52,9 +52,9 @@ pub type Bundle = Vec<(String, String)>;
 /// handed in whole is a way out of the context: its constructor's constructor is the runtime's own `Function`. Both
 /// harnesses start with this.
 const SHIMS: &str = r#"
-// Before any page's or program's code: a script that reaches this `process` signals no other process with it. The
-// runtime's permission flags don't cover signals.
-process.kill = undefined; process._kill = undefined;
+// Before any page's or program's code: a script that reaches this `process` signals no other process with it (kill,
+// or the debugger's signal) and changes no other's priority. The runtime's permission flags cover neither.
+process.kill = undefined; process._kill = undefined; process._debugProcess = undefined; require('os').setPriority = undefined;
 const installShims = (context) => {
   const nodeCrypto = require('crypto');
   const quietly = (f) => (...a) => { try { return f(...a); } catch (e) { return null; } };
@@ -1423,41 +1423,65 @@ pub(crate) fn runtime() -> Option<String> {
 
 /// Whether this machine can run a bundle at all: it has a runtime, and one that can be held (`contained`).
 pub fn available() -> bool {
-    runtime().is_some_and(|r| permits(&r))
+    runtime().is_some_and(|r| permits(&r).is_some())
 }
 
-/// The flags a sandbox child is started with.
-const HELD: [&str; 1] = ["--permission"];
+/// The flags every sandbox child is started with, the trial of a runtime (`permits`) and the run itself
+/// (`contained`) alike, so the one can never be held to less than the other: Node's permission model (no filesystem,
+/// child process, worker, network, inspector, WASI or native code but what a flag grants, and none is granted but a
+/// folder to read), and no `node:sqlite`, which that model does not cover: it opens and makes database files anywhere.
+/// The bank's two scripts carry the same (`the_bank_tries_a_runtime_as_the_sandbox_does`).
+const HELD: [&str; 2] = ["--permission", "--no-experimental-sqlite"];
 
-/// What a runtime started with `HELD` is tried at. Port 9 answers no one: a runtime that is denied the network says so
-/// before it gets that far.
-const TRIED: &str = "if (!process.permission || process.permission.has('child')) process.exit(1); \
-    const denied = (e) => process.exit(e && e.code === 'ERR_ACCESS_DENIED' ? 0 : 1); \
-    try { require('net').connect(9, '127.0.0.1').on('error', denied).on('connect', () => process.exit(1)); } catch (e) { denied(e); }";
+/// What a runtime started with `HELD` is tried at, by itself: it exits 0 when it has the permission model, may start
+/// no child process, has no SQLite of its own, and is refused a connection. Port 9 answers no one: a runtime that is
+/// denied the network says so before it gets that far. One line, the same in the bank's two scripts.
+const TRIED: &str = r#"if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}"#;
 
-/// Whether the runtime can be held: it has Node's permission model (`--permission`: no filesystem, child process or
-/// worker but what a flag grants), and under it the network is closed too. Node 25 and later; 22.13 to 24 have the
-/// model and leave the network open, and what a script that got out can reach there is every service on this
-/// machine. Asked of the runtime itself, once, by trying it, whatever it is called: which release denies what is its
-/// business, Node goes by other names (`nodejs`), and a runtime that takes the flag and doesn't enforce it is not one
-/// that has it.
-fn permits(runtime: &str) -> bool {
-    static ASKED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+/// The program a runtime's name stands for now: where it really is, how big it is and when it was last changed. A
+/// bare name is looked for on the path, as the system would.
+fn program_of(runtime: &str) -> Option<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> {
+    let named = std::path::Path::new(runtime);
+    let found = if named.components().count() > 1 {
+        named.to_path_buf()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| [dir.join(runtime), dir.join(format!("{runtime}.exe"))]).find(|p| p.is_file())?
+    };
+    let real = found.canonicalize().ok()?;
+    let meta = std::fs::metadata(&real).ok()?;
+    Some((real, meta.len(), meta.modified().ok()))
+}
+
+/// The program to run for a runtime that can be held, or None: it has Node's permission model (`--permission`: no
+/// filesystem, child process or worker but what a flag grants), under it the network is closed too, and it starts
+/// without its own SQLite (`HELD`, `TRIED`). Node 25 and later; 22.13 to 24 have the model and leave the network
+/// open, and what a script that got out can reach there is every service on this machine. Asked of the runtime
+/// itself by trying it, whatever it is called: which release denies what is its business, Node goes by other names
+/// (`nodejs`), and a runtime that takes a flag and doesn't enforce it is not one that has it. Asked once for each
+/// program a name leads to (`program_of`): a name re-pointed at another release is asked again, and the program that
+/// was tried is the one that is run.
+fn permits(runtime: &str) -> Option<std::path::PathBuf> {
+    type Program = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+    static ASKED: std::sync::Mutex<Vec<(Program, bool)>> = std::sync::Mutex::new(Vec::new());
+    let program = program_of(runtime)?;
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, known)) = asked.iter().find(|(r, _)| r == runtime) {
-        return *known;
-    }
-    let known = bare(runtime).args(HELD).args(["-e", TRIED]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
-    if !known {
-        eprintln!("   [sign] {runtime} can't be denied child processes and the network (Node 25 and later can): nothing could hold a script that left its context, so no page's code is run in it");
-    }
-    asked.push((runtime.to_string(), known));
-    known
+    let known = match asked.iter().find(|(p, _)| *p == program) {
+        Some((_, known)) => *known,
+        None => {
+            let known = bare(&program.0).args(HELD).args(["-e", TRIED]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+            if !known {
+                eprintln!("   [sign] {} can't be denied child processes, the network and its own SQLite (Node 25 and later can): nothing could hold a script that left its context, so no page's code is run in it", program.0.display());
+            }
+            asked.push((program.clone(), known));
+            known
+        }
+    };
+    known.then_some(program.0)
 }
 
 /// The runtime with none of the node's environment (its keys and tokens, the owner's home, the runtime's own options):
 /// only where programs are found, and what the harness itself reads.
-fn bare(runtime: &str) -> Command {
+fn bare(runtime: &std::path::Path) -> Command {
     let mut cmd = Command::new(runtime);
     cmd.env_clear();
     for kept in ["PATH", "SystemRoot", "UNBROWSE_DOM_MODULE", "UNBROWSE_SIGN_DEBUG"] {
@@ -1475,10 +1499,7 @@ fn bare(runtime: &str) -> Command {
 /// these flags is an isolate, by the runtime's own account of both: they are what stands behind a script that got
 /// out, and why the node runs no site's page on its own (`door_pass_enabled`).
 pub(crate) fn contained(runtime: &str, reads: &[std::path::PathBuf]) -> Option<Command> {
-    if !permits(runtime) {
-        return None;
-    }
-    let mut cmd = bare(runtime);
+    let mut cmd = bare(&permits(runtime)?);
     cmd.args(HELD);
     for dir in reads {
         cmd.arg(format!("--allow-fs-read={}", dir.display()));
@@ -2022,10 +2043,33 @@ pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage:
     run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets, None).map(|r| r.calls)
 }
 
+/// The most a page may ask the node for in one run: each ask is a request made with the owner's session, and a page
+/// that boots asks for a few dozen things. The asks past this are refused, not sent.
+const MOST_ASKS: usize = 256;
+
+/// The most a child's answer may come to, asks and all: far past any page's calls, and short of a file that fills the
+/// disk or the node's memory. A child that writes more is stopped and nothing of its answer is read.
+const MOST_SAID: u64 = 64 * 1024 * 1024;
+
+/// Stops a child and takes it in.
+fn stop(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A child's whole answer, unless it came to more than one may (`MOST_SAID`).
+fn said(out: &std::path::Path) -> Option<String> {
+    if std::fs::metadata(out).ok()?.len() > MOST_SAID {
+        return None;
+    }
+    std::fs::read_to_string(out).ok()
+}
+
 /// Runs the child, answering what the page asks of the node, until it exits or `deadline` passes. An ask is a line
 /// the child writes to its answer (`out`, read here as it grows) and the reply a line on its stdin: the line is the
 /// child's own two ends, which nothing else on the machine can write to or read, so it carries no token and the child
-/// needs no network for it.
+/// needs no network for it. The deadline, the child's end and the run's share of asks (`MOST_ASKS`) hold between one
+/// ask and the next, not only between one look at the answer and the next.
 fn serve(child: &mut std::process::Child, out: &std::path::Path, net: &mut Net<'_>, page: &str, deadline: std::time::Instant) -> Option<String> {
     use std::io::{Read, Write};
     // Replies are written on a thread of their own: a child that isn't reading (a script in a long loop, a reply
@@ -2041,12 +2085,21 @@ fn serve(child: &mut std::process::Child, out: &std::path::Path, net: &mut Net<'
     });
     let mut written = std::fs::File::open(out).ok()?;
     let mut unread: Vec<u8> = Vec::new();
+    let (mut read, mut asks) = (0u64, 0usize);
     loop {
-        // What the child wrote since the last look: each whole line that is an ask is answered.
-        let _ = written.read_to_end(&mut unread);
+        // What the child wrote since the last look, and never more than an answer may still come to.
+        read += (&mut written).take((MOST_SAID + 1).saturating_sub(read)).read_to_end(&mut unread).unwrap_or(0) as u64;
+        if read > MOST_SAID {
+            stop(child);
+            return None;
+        }
+        // Each whole line that is an ask is answered, while the run still has time and the child is still there.
         while let Some(end) = unread.iter().position(|b| *b == b'\n') {
+            if std::time::Instant::now() >= deadline || !matches!(child.try_wait(), Ok(None)) {
+                break;
+            }
             let line: Vec<u8> = unread.drain(..=end).collect();
-            if let Some(reply) = answer(&String::from_utf8_lossy(&line), page, net) {
+            if let Some(reply) = answer(&String::from_utf8_lossy(&line), page, &mut asks, net) {
                 let _ = replies.send(reply);
             }
         }
@@ -2054,47 +2107,68 @@ fn serve(child: &mut std::process::Child, out: &std::path::Path, net: &mut Net<'
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(child);
                 break;
             }
         }
     }
-    std::fs::read_to_string(out).ok()
+    said(out)
 }
 
-/// Runs the child to its end, or kills it at `deadline`.
+/// Runs the child to its end, or kills it at `deadline`, or when its answer comes to more than one may.
 fn wait_out(child: &mut std::process::Child, out: &std::path::Path, deadline: std::time::Instant) -> Option<String> {
     loop {
+        if std::fs::metadata(out).is_ok_and(|m| m.len() > MOST_SAID) {
+            stop(child);
+            return None;
+        }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(child);
                 break;
             }
         }
     }
-    std::fs::read_to_string(out).ok()
+    said(out)
+}
+
+/// Whether `to` is on the page's own site: the only place a page's line to the node reaches. A page with a public
+/// name has its registrable domain. A page with none (this machine, an address, a name on the owner's network) has
+/// its own origin and nothing else: another port there is another service, and none of the page's.
+fn on_the_pages_site(to: &url::Url, page: &url::Url) -> bool {
+    match page.host_str() {
+        Some(host) if crate::identity::is_public_name(host) => to.host_str().is_some_and(|h| crate::identity::same_site(h, host)),
+        Some(_) => to.origin() == page.origin(),
+        None => false,
+    }
 }
 
 /// One fetch from the page: the caller makes it, and this is the reply for the sandbox, with the ask's number. None
 /// for a line that is no ask (the ready mark, the answer itself). An ask that names no address gets nothing, and so
-/// does one for a host outside the page's own site (`site`), whoever's route it is: the line carries the node's
-/// session and its place on the network, and a page's code is not given those for anywhere else. Refused here, before
-/// the caller's transport hears of it.
-fn answer(line: &str, page: &str, net: &mut Net<'_>) -> Option<String> {
-    let site = url::Url::parse(page).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+/// does one past the run's share (`asks`, `MOST_ASKS`) and one for anywhere but the page's own site
+/// (`on_the_pages_site`), whoever's route it is: the line carries the node's session and its place on the network,
+/// and a page's code is not given those for anywhere else. Refused here, before the caller's transport hears of it.
+/// A redirect is not followed, wherever it leads: the caller asks its transport for the one address
+/// (`Fetch::fetch_unredirected`), and an answer that is a redirect, or that a transport brought back from another
+/// site all the same, is not the page's to read.
+fn answer(line: &str, page: &str, asks: &mut usize, net: &mut Net<'_>) -> Option<String> {
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
     let id = v.get("ask")?.as_u64()?;
     let refused = |why: &str| Some(serde_json::json!({ "id": id, "status": 0, "headers": [], "body": "", "error": why }).to_string());
+    *asks += 1;
+    if *asks > MOST_ASKS {
+        return refused("the page has asked the node for all it may in one run");
+    }
     let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("the page asked for no address") };
-    if !url.host_str().is_some_and(|host| crate::identity::same_site(host, &site)) {
+    let page = url::Url::parse(page).ok();
+    let own = |to: &url::Url| page.as_ref().is_some_and(|page| on_the_pages_site(to, page));
+    if !own(&url) {
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            eprintln!("   [sign] the page asked {url}, which is not on its own site ({site}): refused");
+            eprintln!("   [sign] the page asked {url}, which is not on its own site: refused");
         }
-        return refused("the page asked for a host outside its own site");
+        return refused("the page asked for somewhere outside its own site");
     }
     let req = Request {
         method: v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_string(),
@@ -2112,6 +2186,10 @@ fn answer(line: &str, page: &str, net: &mut Net<'_>) -> Option<String> {
         Ok(ex) => {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
+            }
+            let moved = (300..400).contains(&ex.status) && ex.status != 304 && ex.response_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location"));
+            if moved || !own(&ex.url) {
+                return refused("the site redirected the page's ask, and its line to the node follows no redirect");
             }
             Some(
                 serde_json::json!({
@@ -3003,7 +3081,7 @@ mod tests {
     /// them, except where they are required (`UNBROWSE_REQUIRE_PERMISSION_TESTS=1`): there it fails them, so a run
     /// that proved nothing is never read as one that passed.
     fn held() -> bool {
-        let can = runtime().is_some_and(|r| permits(&r));
+        let can = runtime().is_some_and(|r| permits(&r).is_some());
         if !can {
             assert!(std::env::var("UNBROWSE_REQUIRE_PERMISSION_TESTS").map_or(true, |v| v.trim() != "1"), "no runtime with a permission model on this machine, and these tests are required");
             eprintln!("no runtime with a permission model on this machine: what holds a script is not tested");
@@ -3068,42 +3146,6 @@ mod tests {
         assert_contained(&serde_json::from_str(header("x-found")).expect("what the page found"));
     }
 
-    /// A page's line to the node carries its asks to its own site and to no other, whoever's route it is: a host
-    /// outside the page's registrable domain is refused before the node's transport hears of it, a name that only
-    /// ends in the site's text and an address on this machine included.
-    #[test]
-    fn a_pages_line_to_the_node_reaches_its_own_site_and_no_other() {
-        if !held() {
-            return;
-        }
-        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
-            (async function () {
-                var got = [];
-                for (var u of ['https://api.shop.example/a', 'https://elsewhere.example/b', 'https://shop.example.evil.example/c', 'http://127.0.0.1:7788/v1/health', 'http://localhost:9222/json']) {
-                    try { var r = await fetch(u); got.push(String((await r.json()).from || 'nothing')); } catch (e) { got.push('failed'); }
-                }
-                fetch('/api/search', { method: 'POST', headers: { 'x-got': got.join(' ') }, body: '{}' });
-            })();
-        "#.into())];
-        let asked = request("POST", "https://shop.example/api/search", None);
-        let seen = std::cell::RefCell::new(Vec::new());
-        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
-            seen.borrow_mut().push(r.url.host_str().unwrap_or_default().to_string());
-            Ok(crate::trace::Exchange {
-                method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
-                response_headers: vec![("content-type".into(), "application/json".into())],
-                response_body: Some(serde_json::json!({ "from": r.url.host_str() }).to_string()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
-            })
-        };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
-        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
-        let seen = seen.borrow();
-        assert!(seen.iter().any(|h| h == "api.shop.example"), "the page's own site answers: {seen:?}");
-        assert!(seen.iter().all(|h| crate::identity::same_site(h, "shop.example")), "the node was asked for another site's host: {seen:?}");
-        // What the page was told: its own site's answer, and for every other host nothing of the node's.
-        assert_eq!(got, "api.shop.example nothing nothing nothing nothing");
-    }
-
     /// The exchange a test's own site answers a page's ask with: where it was asked, and a body that says so.
     fn answered(r: &Request, status: u16, headers: Vec<(String, String)>) -> crate::trace::Exchange {
         crate::trace::Exchange {
@@ -3127,6 +3169,31 @@ mod tests {
             serde_json::json!(asks)
         );
         vec![("https://cdn.shop.example/app.js".into(), script)]
+    }
+
+    /// A page's line to the node carries its asks to its own site and to no other, whoever's route it is: a host
+    /// outside the page's registrable domain is refused before the node's transport hears of it, a name that only
+    /// ends in the site's text and an address on this machine included. (The page has a public name here: one with
+    /// none has its own origin alone, `a_page_with_no_public_name_...`.)
+    #[test]
+    fn a_pages_line_to_the_node_reaches_its_own_site_and_no_other() {
+        if !held() {
+            return;
+        }
+        let bundle = asks_then_calls(&["https://api.example.com/a", "https://example.org/b", "https://example.com.evil.example.org/c", "http://127.0.0.1:7788/v1/health", "http://localhost:9222/json"]);
+        let asked = request("POST", "https://www.example.com/api/search", None);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.host_str().unwrap_or_default().to_string());
+            Ok(answered(r, 200, vec![("content-type".into(), "application/json".into())]))
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let seen = seen.borrow();
+        assert!(seen.iter().any(|h| h == "api.example.com"), "the page's own site answers: {seen:?}");
+        assert!(seen.iter().all(|h| crate::identity::same_site(h, "example.com")), "the node was asked for another site's host: {seen:?}");
+        // What the page was told: its own site's answer, and for every other host nothing of the node's.
+        assert_eq!(got, "api.example.com nothing nothing nothing nothing");
     }
 
     /// A page with no public name (this machine, an address, a name on the owner's network) has a line to its own
@@ -3159,20 +3226,20 @@ mod tests {
         if !held() {
             return;
         }
-        let bundle = asks_then_calls(&["https://api.shop.example/a", "https://api.shop.example/moved", "https://api.shop.example/moved-here", "https://api.shop.example/followed"]);
-        let asked = request("POST", "https://shop.example/api/search", None);
+        let bundle = asks_then_calls(&["https://api.example.com/a", "https://api.example.com/moved", "https://api.example.com/moved-here", "https://api.example.com/followed"]);
+        let asked = request("POST", "https://www.example.com/api/search", None);
         let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
             Ok(match r.url.path() {
-                "/moved" => answered(r, 302, vec![("location".into(), "https://elsewhere.example/x".into())]),
+                "/moved" => answered(r, 302, vec![("location".into(), "https://example.org/x".into())]),
                 "/moved-here" => answered(r, 307, vec![("location".into(), "/a".into())]),
                 // A transport that followed the redirect itself: the exchange it hands back landed on another site.
-                "/followed" => crate::trace::Exchange { url: "https://elsewhere.example/landed".parse().unwrap(), ..answered(r, 200, vec![]) },
+                "/followed" => crate::trace::Exchange { url: "https://example.org/landed".parse().unwrap(), ..answered(r, 200, vec![]) },
                 _ => answered(r, 200, vec![("content-type".into(), "application/json".into())]),
             })
         };
-        let signed = sign_with(Some("node"), 12000, &bundle, "https://shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.example.com/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
         let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
-        assert_eq!(got, "api.shop.example nothing nothing nothing");
+        assert_eq!(got, "api.example.com nothing nothing nothing");
     }
 
     /// A page may ask the node for so much in one run and no more (`MOST_ASKS`, 256): each ask is a request made with

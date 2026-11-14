@@ -527,7 +527,7 @@ impl RouteClient {
             if transport.allows(req).is_err() {
                 return Err("the door's page asked for a host this call may not reach".to_string());
             }
-            transport.fetch(req).map_err(|e| e.to_string())
+            transport.fetch_unredirected(req).map_err(|e| e.to_string())
         });
         let Some(earned) = earned else { return false };
         let mut gained = Vec::new();
@@ -1374,7 +1374,8 @@ impl Fetch for Runner {
                 if foreign && !self.on_the_routes_site(with.url.as_str()) {
                     return Err("the sandbox asked for a host off the route's site".to_string());
                 }
-                let ex = Fetch::fetch(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
+                // The one address the page named: a redirect is the answer, and the sandbox hands the page none.
+                let ex = Fetch::fetch_unredirected(self.transport.as_mut(), &with).map_err(|e| e.to_string())?;
                 self.keep_set_cookies(&ex);
                 Ok(ex)
             };

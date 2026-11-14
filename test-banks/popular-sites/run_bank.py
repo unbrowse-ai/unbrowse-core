@@ -1664,8 +1664,10 @@ def one_ask_refusal(node_log, guard_log):
     return None
 
 
-# What sandbox.rs's `permits` and scratch-node.sh try: under the permission model, no child process and no network.
-RUNTIME_HOLDS = 'if(!process.permission||process.permission.has("child"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
+# The flags and the trial of sandbox.rs (`HELD`, `TRIED`) and scratch-node.sh, held to them by a test in sandbox.rs: under
+# the permission model, no child process, no network, and no SQLite of the runtime's own.
+RUNTIME_FLAGS = ["--permission", "--no-experimental-sqlite"]
+RUNTIME_HOLDS = 'if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
 
 
 def runtime_refusal(program=None):
@@ -1676,7 +1678,7 @@ def runtime_refusal(program=None):
     if not program:
         return "no runtime to sign a page's calls in: the bank needs Node 25 or later on the path, or SIGNING_PROGRAM naming one"
     try:
-        holds = subprocess.run([program, "--permission", "-e", RUNTIME_HOLDS], capture_output=True, timeout=30).returncode == 0
+        holds = subprocess.run([program, *RUNTIME_FLAGS, "-e", RUNTIME_HOLDS], capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         holds = False
     if holds:
