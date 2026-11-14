@@ -471,6 +471,8 @@ pub struct Ran {
     /// The highest rung the call reached, and whether a browser ran for it (`made.jsonl`).
     pub rung: u8,
     pub browser: bool,
+    /// The rung of each step of the run that answered, in order, as `made.jsonl` writes them (the call's `steps`).
+    pub steps: Vec<u8>,
 }
 
 impl Ran {
@@ -547,7 +549,7 @@ pub fn learn_then_call_with(base: &str, row: &Row, first: &str, second: &str, no
     let lines = run::made_log_in(&home);
     let line = lines.get(before..).and_then(|new| new.last()).ok_or("the call left no line in made.jsonl")?;
     let route = store::load_route(&route.id).unwrap_or(route);
-    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser }, route))
+    Ok((Ran { ok: called.ok, answer: called.data.unwrap_or(Value::Null), error: called.error, rung: line.rung.number(), browser: line.browser, steps: line.steps.iter().map(|r| r.number()).collect() }, route))
 }
 
 /// Runs one row in a scratch home of its own and says whether it passed, and why not.
@@ -827,7 +829,7 @@ mod one_row {
                         let steps: Vec<String> = route.graph.steps.iter().map(|s| format!("{} {}", s.method, s.url.split('?').next().unwrap_or_default())).collect();
                         let body = route.body.as_ref().map(|b| json!({ "steps": b.steps.len(), "slots": b.slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), "said_as_a_graph": unbrowse_learn::body::to_graph(b).is_ok(), "plan": b.plan.as_ref().map(|p| p.page.clone()) }));
                         let over_scripts: Vec<String> = route.body.as_ref().map(|b| b.tests.iter().flat_map(|t| t.over_scripts.clone()).collect()).unwrap_or_default();
-                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
+                        json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": verdict, "rung": ran.rung, "made_steps": ran.steps, "browser": ran.browser, "error": ran.error, "steps": steps, "inputs": route.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>(), "body": body, "over_scripts": over_scripts, "checked": route.checked.as_ref().map(|c| c.tests.clone()) })
                     }
                 }
             };
