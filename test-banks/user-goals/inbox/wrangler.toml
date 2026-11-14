@@ -1,0 +1,10 @@
+# The test inbox for user-goal runs (README.md beside this). Deployed by hand: `npx wrangler deploy` here.
+name = "unbrowse-test-inbox"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+routes = [{ pattern = "inbox.unbrowse.si", custom_domain = true }]
+
+[[kv_namespaces]]
+binding = "INBOX"
+id = "7202c52587ec48fb9929ca021e8b84ca"

@@ -1711,6 +1711,37 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
 
+/// The run that exposed it: an agent asked to make an account was shown an empty list of logins, guessed a reference
+/// for one, and told its user only they could add to the vault. Every logins reply, a full one or an empty one, says
+/// how a new login is made, and the two tools an agent signs up with say it before it tries.
+#[test]
+fn an_agent_shown_no_login_is_told_how_to_make_one() {
+    let home = store::scratch_home("no-login-yet");
+    store::use_home(&home);
+    let view = logins_view();
+    assert_eq!(view["logins"], json!([]), "{view}");
+    let said = view["sign_up"].as_str().unwrap();
+    assert!(said.contains("vault:new:<site>:<account>") && said.contains("fill"), "{said}");
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_logins").unwrap();
+    crate::apischema::check(&(p.returns)(), &view, &crate::apischema::types()).unwrap();
+    for tool in ["unbrowse_logins", "unbrowse_browse"] {
+        let text = PRIMITIVES.iter().find(|p| p.tool == tool).unwrap().description;
+        assert!(text.contains("vault:new:<site>:<account>"), "{tool}: {text}");
+    }
+}
+
+/// An agent is told before it asks whether the owner can be asked at all, and that a check asking for a person is one
+/// to try itself first: the browse tool says both, and whoami's answer carries the first.
+#[test]
+fn the_browse_tool_says_who_can_pass_a_check_and_whether_the_owner_can_be_asked() {
+    let tool = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_browse").unwrap().description;
+    assert!(tool.contains("try yourself first with unbrowse_challenge"), "{tool}");
+    assert!(tool.contains("unbrowse_whoami's owner") && tool.contains("refused at once"), "{tool}");
+    for reach in ["watching", "can_open", "off"] {
+        crate::apischema::check(&crate::apischema::r("OwnerReach"), &json!(reach), &crate::apischema::types()).unwrap();
+    }
+}
+
 /// A site's listings in other words than the goal's go to the agent to judge, with the id to call one by, rather than
 /// being taken for the goal by a guess or dropped unsaid (R3.2); none is said when there are none.
 #[test]
