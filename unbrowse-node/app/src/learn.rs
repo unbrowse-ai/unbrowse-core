@@ -2373,6 +2373,25 @@ fn words_asked<'r>(route: &'r Route, asked: &[String]) -> Vec<&'r store::RouteIn
     route.inputs.iter().filter(|i| !i.secret && !i.file).filter(|i| i.default.as_deref().is_some_and(|d| a_word(d) && asked.iter().any(|a| a.eq_ignore_ascii_case(d)))).collect()
 }
 
+/// Whether an answer holds a list of named records near its top: two or more objects, each with a word among its
+/// values (a name, a symbol), not just figures. A search that found nothing (an empty list, a frame of counts) holds
+/// none, however often it says the ask back. The one reader of "it holds records" for an answer a reply hands back
+/// (`api::pages`) and for a confirming browse (`confirm::compared`).
+pub(crate) fn holds_records(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    fn named(x: &Value) -> bool {
+        x.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_alphabetic))))
+    }
+    fn at(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => a.iter().filter(|x| named(x)).count() >= 2 || (depth < 4 && a.iter().any(|x| at(x, depth + 1))),
+            Value::Object(o) => depth < 4 && o.values().any(|x| at(x, depth + 1)),
+            _ => false,
+        }
+    }
+    at(v, 0)
+}
+
 /// An answer with fewer lines than this says too little to tell two answers apart.
 const TOO_LITTLE_TO_TELL: usize = 5;
 

@@ -136,6 +136,8 @@ fn asked_of(route: &Route, given: &HashMap<String, String>) -> Vec<String> {
 ///   clock or an id aside (`nothing_of_its_own`, both ways). Where the call is the page, the page is read as shown;
 /// - the walks' two calls do not leave two writings of the caller's value standing that write the new value alike
 ///   (`two_writings_fit`): where they do, the answer cannot tell, and the verdict says so (`CannotTell`);
+/// - both answers hold records (`found_nothing`): two answers that found nothing agree on nothing, and the verdict
+///   cannot tell (`CannotTell`);
 /// - the route's answer says the new value back on two lines or more, and is not the first walk's answer;
 /// - the two walks do not show the call deaf (`experiment::told`).
 pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json::Value, &str>, second: &Trace, given: &HashMap<String, String>) -> Confirmed {
@@ -170,6 +172,11 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     if !(nothing_of_its_own(&ours, &theirs) && nothing_of_its_own(&theirs, &ours)) {
         return differed("the route's answer and the browser's hold different records");
     }
+    // The two agree on nothing found: an empty list says the new value back as readily as any call that carries it,
+    // and the route that answers it may be another call than the one that lists the records.
+    if found_nothing(&second.exchanges[j], &walked) || found_nothing(&second.exchanges[j], answer) {
+        return Confirmed::CannotTell { why: NO_RECORDS.into() };
+    }
     // Two writings of the caller's value fit both walks and write the new one alike: the route sent what the browser's
     // page sent, whichever writing it holds, and its answer settles nothing about a value they part on.
     if let Some((a, i)) = there {
@@ -193,6 +200,20 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// Why an answer that found nothing leaves the route unconfirmed.
+const NO_RECORDS: &str = "an answer with no records confirms nothing";
+
+/// Whether `read`, what the walk's call `e` (or the route's call beside it) answered, found nothing: a reply read as
+/// data that holds no list of records (`learn::holds_records`), an empty list or a frame of counts. A page, or text a
+/// site serves as data (`answer::text_answer`: its type and its text, nothing else), is read for its text and says
+/// what it found as text does: it is not judged here.
+fn found_nothing(e: &Exchange, read: &serde_json::Value) -> bool {
+    let body = e.response_body.as_deref().unwrap_or_default();
+    let markup = unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) && serde_json::from_str::<serde_json::Value>(body).is_err();
+    let text = read.as_object().is_some_and(|o| o.len() == 2 && o.get("text").is_some_and(serde_json::Value::is_string) && o.get("content_type").is_some_and(serde_json::Value::is_string));
+    !markup && !text && !crate::learn::holds_records(read)
 }
 
 /// Where the first walk's call of the route (`was_call`) and the browser's walk's (`now_call`) send a moved value
@@ -388,6 +409,27 @@ mod tests {
         second.exchanges.push(call("https://shop.example/api/search?q=glass", &records("brass").to_string()));
         let verdict = compared(Some(&first), &route(), Ok(&records("brass")), &second, &glass());
         assert!(matches!(verdict, Confirmed::Differed { .. }), "{verdict:?}");
+    }
+
+    /// A search's answer for a word nobody searches for: no records, and the word said back on lines of its own.
+    fn nothing_found(word: &str) -> serde_json::Value {
+        serde_json::json!({ "query": word, "params": format!("query={word}&per_page=100"), "message": format!("no items match {word}"), "results": [] })
+    }
+
+    /// The route and the browser's walk both answer a word nobody searches for with an empty list that says the word
+    /// back: they agree, and the agreement confirms nothing. The verdict cannot tell, and says why. Records on both
+    /// sides still agree as before.
+    #[test]
+    fn an_answer_with_no_records_confirms_nothing() {
+        let word = "qzxvorb";
+        let first = walk("brass", true);
+        let mut second = walk(word, false);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &nothing_found(word).to_string()));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        let verdict = compared(Some(&first), &route(), Ok(&nothing_found(word)), &second, &asked);
+        assert_eq!(verdict, Confirmed::CannotTell { why: NO_RECORDS.into() });
+        assert!(!verdict.said().contains(word), "the reason never names the caller's value: {}", verdict.said());
+        assert_eq!(compared(Some(&first), &route(), Ok(&records("glass")), &walk("glass", true), &glass()), Confirmed::Agreed);
     }
 
     /// A route that stands on one sighting, asked a value other than the one it was learned on, is served by the
