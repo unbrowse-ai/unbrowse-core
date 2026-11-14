@@ -56,7 +56,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
     let Some(id) = id else { return (StatusCode::ACCEPTED, Json(Value::Null)) };
     let ok = |result: Value| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "result": result })));
     let err = |code: i64, message: String| (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } })));
-    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }], "isError": is_error });
+    // Compact: an agent pays for every character of the text, and indentation was 44% of a search's reply.
+    let text = |v: Value, is_error: bool| json!({ "content": [{ "type": "text", "text": serde_json::to_string(&v).unwrap_or_default() }], "isError": is_error });
     // The reply, with the page's picture as an image content block when it carries one (`image`, a path the node
     // wrote): the agent's own model sees the page as a picture, beside the JSON that names it.
     let shot = |v: Value| {
@@ -66,7 +67,7 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
         json!({ "content": [
             { "type": "image", "data": data, "mimeType": mime },
-            { "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() }
+            { "type": "text", "text": serde_json::to_string(&v).unwrap_or_default() }
         ], "isError": false })
     };
 
