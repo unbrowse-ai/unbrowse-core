@@ -817,8 +817,15 @@ impl<'a> Lab<'a> {
             } else if browsers {
                 out.push(hole(Kind::Browsers, vec![way(Expr::text(values[0]))], None));
             } else if seen.len() == 1 {
-                // One sighting: sent as walked, and nothing yet says what it is.
-                out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None));
+                // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
+                // tell the site's own text from the session's or a value made anew for each call. A header the
+                // session keeps, as the classifier reads one from one walk, is the jar's.
+                // A piece of the path is the address's own: the call is known by it.
+                match self.a_session_header(&seen, &slot.loc, values[0]) {
+                    Some(name) => out.push(hole(Kind::Session, vec![way(Expr::Cookie { name, here: false })], None)),
+                    None if matches!(slot.loc, Loc::Path(_)) => out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None)),
+                    None => out.push(hole(Kind::Open, vec![way(Expr::text(values[0]))], None)),
+                }
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
                 // An expression of standard operations over the request: rung 1 (`learn.rung`).
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));

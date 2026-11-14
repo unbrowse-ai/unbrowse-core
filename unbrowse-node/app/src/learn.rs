@@ -2422,8 +2422,10 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     let mut graph = unbrowse_learn::build(&sightings, is_target).map_err(|e| format!("couldn't build the route: {e}"))?;
     // By example: the same two walks, read by the learner by example, write the graph in the classifier's place. Where
     // it writes none, the classifier's stands, and says why. The body it writes is kept beside whichever graph stands.
+    // One walk is enough to write one: what one sighting can say (`compile::body_by_example`), so the first ask, and a
+    // page whose door refused the second walk, are answered from the body too.
     let mut body = None;
-    if again.is_some() && by_example {
+    if by_example {
         use unbrowse_learn::lab::compile::{body_by_example, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
         let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));

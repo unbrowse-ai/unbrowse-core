@@ -461,9 +461,10 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
             Some((other, asked))
         })
         .collect();
-    if again.is_empty() {
-        return Err("no other walk of the page has a page of its own".into());
-    }
+    // With no other walk, one sighting says what one walk can: the asked value's places are the caller's, a value an
+    // earlier reply, the jar, the page's storage or the clock makes is that, and the rest is sent as walked and marked
+    // open (`synth::Lab::holes`), for a second sighting to settle. The first ask is answered from this body, and a door
+    // that refuses the second walk leaves it standing.
     let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
     walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
@@ -570,6 +571,38 @@ mod tests {
 
     fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
         of.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// One walk writes a body, saying what one sighting can: the asked value's place is the caller's, a value an
+    /// earlier reply of the walk holds is read from that reply, a cookie is the jar's, and a value nothing the walk
+    /// shows makes is sent as walked and marked open, for a second sighting to settle. So the first ask, and a page
+    /// whose door refused the second walk, are answered from a body.
+    #[test]
+    fn one_walk_writes_a_body_whose_asked_place_is_the_callers_and_whose_unexplained_places_are_open() {
+        use crate::lab::sighting::tests::call;
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://shop.example/p/search?q=lamp", &[], None, "<html></html>"),
+                call("GET", "https://shop.example/api/config", &[], None, r#"{"build":"b_7c6b5a4f3e2d1c0b9a"}"#),
+                call("GET", "https://shop.example/api/search?q=lamp&build=b_7c6b5a4f3e2d1c0b9a", &[("x-app-hash", "9a8b7c6d5e4f3a2b"), ("x-client-build", "2611"), ("cookie", "sid=s_0f1e2d3c4b5a69788")], None, r#"{"items":[{"name":"Desk lamp"}]}"#),
+            ],
+            inputs: vec![crate::trace::Input::new("q", "lamp")],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path() == "/api/search";
+        let learned = body_by_example(&first, "https://shop.example/p/search?q=lamp", &[], is_target, None).expect("one walk writes a body");
+        let step = learned.body.steps.iter().find(|s| s.url.contains("/api/search")).unwrap_or_else(|| panic!("the search is a step: {}", serde_json::to_string(&learned.body).unwrap()));
+        let hole = |at: route::Place| step.holes.iter().find(|h| h.at == at).unwrap_or_else(|| panic!("no hole at {at}"));
+        assert_eq!(hole(route::Place::Query("q".into())).ways[0].expr, Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false });
+        assert!(!hole(route::Place::Query("q".into())).open);
+        assert!(matches!(hole(route::Place::Query("build".into())).ways[0].expr, Expr::Read { .. }), "read from the config's reply");
+        assert_eq!(hole(route::Place::Cookie("sid".into())).ways[0].expr, Expr::Cookie { name: "sid".into(), here: false });
+        // A long header nothing explains is the session's, as the classifier reads one from one walk: one reader.
+        assert_eq!(hole(route::Place::Header("x-app-hash".into())).ways[0].expr, Expr::Cookie { name: "x-app-hash".into(), here: false });
+        let unexplained = hole(route::Place::Header("x-client-build".into()));
+        assert_eq!((unexplained.open, &unexplained.ways[0].expr), (true, &Expr::text("2611")));
+        assert_eq!(step.url, "https://shop.example/api/search", "the path is the address's own");
+        assert_eq!(learned.body.asked(), ["q"]);
     }
 
     /// Without a JavaScript runtime the sending script's constants and functions are not searched, so a header the
