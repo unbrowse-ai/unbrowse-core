@@ -808,6 +808,11 @@ impl<'a> Lab<'a> {
                     let tied = if matches!(slot.loc, Loc::Header(_)) { None } else { self.read(&seen, &values).filter(|e| self.rebuilds(e, &seen[..1], &values[..1], &slot.loc)) };
                     out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], tied));
                 }
+            } else if browsers {
+                // A header the browser wrote by itself is the browser's, sent as it sent it: never read from an earlier
+                // reply, the clock or the session, whatever one of those happens to hold the same text (a referer that
+                // names a frame an earlier reply linked to).
+                out.push(hole(Kind::Browsers, vec![way(Expr::text(values[0]))], None));
             } else if let Some(expr) = kept(self.of_the_session(&seen, &values)) {
                 out.push(hole(Kind::Session, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.of_the_storage(&seen, &values)) {
@@ -817,8 +822,6 @@ impl<'a> Lab<'a> {
                 out.push(hole(Kind::Read, vec![way(expr)], None));
             } else if let Some(expr) = kept(self.clock(&seen, &values).into_iter().collect()) {
                 out.push(hole(Kind::Clock, vec![way(expr)], None));
-            } else if browsers {
-                out.push(hole(Kind::Browsers, vec![way(Expr::text(values[0]))], None));
             } else if seen.len() == 1 {
                 // One sighting, and nothing it shows makes the value: sent as walked, and open, since one walk cannot
                 // tell the site's own text from the session's or a value made anew for each call. A header the
@@ -1258,6 +1261,25 @@ pub(crate) mod tests {
 
     /// The FNV-shaped mixer `/s/signed-own.js` ships, in Rust, so a fixture's header is the one the script makes.
     /// `charCodeAt` reads UTF-16 units, as `encode_utf16` does.
+    /// A header the browser wrote by itself is the browser's, even where an earlier reply holds the same text: one
+    /// walk's call to a token service names, as its referer, a player frame an earlier reply linked to. Read from
+    /// that reply, the route would load the frame's page as a step; it is sent as the browser sent it.
+    #[test]
+    fn a_header_the_browser_wrote_is_never_read_from_an_earlier_reply() {
+        let frame = "https://player.example/embed/x1a2b3.html";
+        let mut page = call("GET", "https://shop.example/search/volcano", &[("referer", "https://shop.example/")], None, "<html></html>");
+        page.resource_type = Some("Document".into());
+        let t = trace(vec![
+            page,
+            call("GET", "https://shop.example/api/config", &[], None, &format!(r#"{{"player":"{frame}"}}"#)),
+            call("POST", "https://auth.example/token", &[("referer", frame)], Some("grant=client"), r#"{"token":"t"}"#),
+        ]);
+        let walks = [walk(&t, &[("q", "volcano")])];
+        let holes = Lab::new(&walks).holes(2);
+        let referer = at(&holes, &Loc::Header("referer".into()));
+        assert_eq!((referer.kind, the_way(referer)), (Kind::Browsers, &Expr::text(frame)));
+    }
+
     pub(crate) fn mix(s: &str) -> String {
         let mut h: u32 = 0x811c_9dc5;
         for c in s.encode_utf16() {
