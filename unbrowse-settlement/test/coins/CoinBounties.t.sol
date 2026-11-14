@@ -146,6 +146,28 @@ contract CoinBountiesTest is StackBase {
         assertTrue(bounties.bountyOf(id).confirmed);
     }
 
+    /// A confirmation waits out its coin's snipe window (Amit, 14 Nov): inside it the confirm reverts `Unsteady` and
+    /// burns nothing; once the tax has fallen to zero the same bounty confirms.
+    function test_a_confirmation_waits_out_the_snipe_window() public {
+        uint256 id = _post(AMOUNT, 0);
+        _pay(E, poster, lister, 1);
+        address coin = _launch(lister, E, 1 ether);
+        uint256 supply = unb.totalSupply();
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.Unsteady.selector);
+        bounties.confirm(id, E, _now());
+        _warpBy(rc.SNIPE_WINDOW() - 1);
+        assertGt(rc.snipeTaxBps(coin), 0);
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.Unsteady.selector);
+        bounties.confirm(id, E, _now());
+        _warpBy(1);
+        assertEq(rc.snipeTaxBps(coin), 0);
+        _confirm(id, E);
+        assertTrue(bounties.bountyOf(id).confirmed);
+        assertEq(unb.totalSupply(), supply, "no snipe tax burned");
+    }
+
     function test_confirm_refuses_without_the_posters_own_counting_line() public {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
