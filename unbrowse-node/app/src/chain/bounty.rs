@@ -320,6 +320,14 @@ pub async fn bounty_share_left(chain: &Chain, id: u64, entry: FixedBytes<32>) ->
     Ok(!left.is_zero())
 }
 
+/// Whether settled bounty `id` found `entry`'s coin launched when it was settled (`CoinBounties.coinAtSettle`): only
+/// then does a release by use buy for the entry; otherwise its share is the poster's.
+pub async fn bounty_coin_at_settle(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    CoinBounties::new(bounties_of(&d)?, &p).coinAtSettle(U256::from(id), entry).call().await.map_err(|e| e.to_string())
+}
+
 /// When `payer`'s latest counting line on `entry` was claimed, while a bounty for its site was open: the chain's
 /// timestamp (`CoinBounties.lastCounted`), 0 for none. A bounty posted before it can be confirmed by `payer`.
 pub async fn bounty_last_counted(chain: &Chain, entry: FixedBytes<32>, payer: Address) -> Result<u64, String> {
