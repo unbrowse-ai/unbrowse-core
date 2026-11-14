@@ -453,7 +453,7 @@ it paid under, kept on disk with its proof (`listing::held_listing`), and announ
 owner serves kept routes (`serve_kept`). So a route stays findable while its contributor is offline. It is off by
 default: a provider record for a site says to anyone who asks that this node, and the identity behind it, uses that
 site. A seeker checks every listing itself, so a
-keeper can't change one or make one up, and the serving share pays it for the bodies it serves. It serves a listing only
+keeper can't change one or make one up. Serving earns it no share of the fee (`coin.split`). It serves a listing only
 while the body is on disk and the chain shows the listing standing, read at most once a minute (`KEPT_LISTINGS_FOR`), and
 stops when the route is delisted or let go. A light node serves none.
 
