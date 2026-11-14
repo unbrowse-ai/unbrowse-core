@@ -56,6 +56,11 @@ WHY = {
     'header-tie': dict(wrote=[('Class', 'Derived')], seam=['provenance.rs::find_origin_on'], tree='read(step, header)', rebuild=['lab/synth.rs::holes']),
     'place-name': dict(seam=['learn/trial.rs::the_address_left', 'learn.rs::path_inputs', 'learn.rs::note_address'], tree=None, rebuild=['lab/sighting.rs::asked_again', 'lab/kept.rs::asked'],
                        gap='A slot has a name, an example and choices. Nothing says what kind of value it is or what the page calls it, so an unnamed piece keeps its place for a name.'),
+    # A page read at the address the walk landed on: the landing is told apart from the asking (learn::landed), a plain
+    # page read asks at the page's own address and follows the redirect (learn::learn_plain), and the classifier makes
+    # an address piece the caller's only where a caller's value sits (graph::classify, learn::address_ids).
+    'redirected-piece': dict(wrote='hole', missed=[('Class', 'Input')], seam=['learn.rs::landed', 'learn.rs::learn_plain', 'graph.rs::classify', 'learn.rs::address_ids'],
+                             tree='slot(name), or the page asked at its own address with the redirect followed', rebuild=['lab/sighting.rs::asked_again']),
     'off-site-step': dict(seam=['learn.rs::the_least_chain'], tree='a step of another site is a step like any other', rebuild=['lab/compile.rs::route']),
     'post-in-read': dict(seam=['ledger.rs::writes'], tree='step.writes: never sent to try, never sent twice', rebuild=['lab/compile.rs::writes']),
     'no-shape': dict(seam=['learn.rs::route_of'], tree='step.shape of the answer', rebuild=['lab/compile.rs::step']),

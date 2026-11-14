@@ -118,6 +118,19 @@ def item_page(r, shape, said_back=None):
     return r
 
 
+def landed_page(r, url='https://www.shop.example/item/{id}/oak-desk-lamp', reads_page=True):
+    """The route of an item's page asked at `/item/<id>`, whose step reads the page at `url`."""
+    r.update(root='https://www.shop.example/item/%s' % ITEM, inputs=[{'name': 'id', 'default': ITEM}])
+    r['graph']['page'] = 'https://www.shop.example/item/{id}'
+    s = answer(r)
+    s.update(url=url, reads_page=reads_page)
+    s.pop('response_shape')
+    if not reads_page: s['response_shape'] = {'title': 'string'}
+    s['fields'] = [{'loc': {'in': 'path', 'key': 1}, 'class': 'input', 'name': 'id', 'default': ITEM, 'secret': False},
+                   {'loc': {'in': 'cookie', 'key': 'sid'}, 'class': 'minted', 'name': 'sid'}]
+    return r
+
+
 def _place_name(r):
     r['inputs'].append({'name': 'part0', 'default': 'find'})
     add(r, 'p0', 'input', name='part0', default='find')
@@ -146,6 +159,8 @@ ROUTE_SEEDS = {
     'fixed-cookie': lambda r: add(r, 'visitor', 'constant', 'v1.8f3a2c9e41d07b55', where='cookie'),
     # The page is one item's, the call sends its id, and the answer is a list of other records that never names it.
     'related-list': lambda r: item_page(r, {'results': [{'id': 'string', 'title': 'string'}], 'total': 'number'}),
+    # The page asked at /item/<id> landed at /item/<id>/<its name>, and the route reads it there with the name fixed.
+    'redirected-piece': landed_page,
     'page-made': lambda r: add(r, 'sig', 'computed'),
     'needs-browser': lambda r: answer(r).update(needs_browser=True),
     'post-in-read': lambda r: answer(r).update(method='POST'),
@@ -357,6 +372,22 @@ class ARelatedListPickedAsTheAnswer(Seeded):
         r = clean(rid='search')
         r['heard'] = {'probed': True}
         self.assertEqual([ids(x) for x in run_xray(self.routes(r))['routes']], [set()], 'the page asked for a word, not one item')
+
+
+class ARedirectedPieceKeptAsFixedText(Seeded):
+    def test_a_page_read_where_it_was_asked_or_a_call_beside_it_is_not_a_redirected_piece(self):
+        rs = [landed_page(clean(rid='as-asked'), 'https://www.shop.example/item/{id}'),
+              landed_page(clean(rid='api'), 'https://www.shop.example/item/{id}/reviews', reads_page=False),
+              landed_page(clean(rid='query'), 'https://www.shop.example/item/{id}?variant=7')]
+        got = {x['id']: {(f['id'], f['at']) for f in x['findings']} for x in run_xray(self.routes(*rs))['routes']}
+        self.assertEqual(got['as-asked'], set(), 'the page read at the address it was asked at')
+        self.assertEqual(got['api'], set(), 'a call of its own beside the page is not the page moved')
+        self.assertEqual(got['query'], {('redirected-piece', 'query:variant')}, 'a query key the site added')
+
+    def test_the_piece_is_said_by_its_place_never_its_text(self):
+        x = run_xray(self.routes(seeded('redirected-piece')))['routes'][0]
+        self.assertEqual([(f['id'], f['at']) for f in x['findings']], [('redirected-piece', 'path piece 2')])
+        self.assertNotIn('oak-desk-lamp', json.dumps(x['findings']))
 
 
 class AMalformedOriginIsAFindingNotACrash(Seeded):
