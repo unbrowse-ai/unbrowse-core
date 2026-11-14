@@ -891,6 +891,53 @@ impl<'a> Lab<'a> {
     }
 
 
+    /// The site's own decoder for the target reply, when the standard readers cannot read it: cut from the script that
+    /// read the reply (the recording's sender of the answer call, whose `.then` holds the unpacker) and run over the
+    /// reply at call time (`route::Decode`, `generated::decode`). None when the reply reads by itself (JSON, a stream,
+    /// base64 of JSON, a page) -- that is a rung-0/1 answer, not a rung-2 decode -- or when no cut function turns every
+    /// walk's reply into JSON that says that walk's word back. Held to every walk's reply (`generated::verify_decoder`),
+    /// two at least. The sending script's SHA is handed back, to note on the answer step's test.
+    pub fn decoder(&self, at: usize) -> Option<(route::Decode, Option<String>)> {
+        let producer = self.sender.as_ref().filter(|_| self.target_at == Some(at))?;
+        let seen = self.seen(at);
+        if seen.len() < 2 {
+            return None;
+        }
+        // Each walk's raw reply and the words that walk was asked: a reply that reads by itself, or is a page, is no
+        // decode.
+        let mut replies: Vec<(String, Vec<String>)> = Vec::new();
+        for s in &seen {
+            let body = s.exchange.response_body.as_deref().filter(|b| !b.trim().is_empty())?;
+            if crate::page::is_markup(&s.exchange.response_mime, body) {
+                return None;
+            }
+            let words: Vec<String> = self.walks[s.walk].asked.iter().map(|(_, v)| v.clone()).collect();
+            replies.push((body.to_string(), words));
+        }
+        let already = |reply: &str| crate::trace::body_json(reply).is_some() || crate::trace::encoded_json(reply).is_some();
+        if replies.iter().any(|(r, _)| already(r)) {
+            return None;
+        }
+        let scripts: Vec<(&str, &str)> = self.scripts.iter().map(|(u, b)| (u.as_str(), b.as_str())).collect();
+        let env = crate::generated::Environment::default();
+        // Every script the page loaded is run and the function it exposes is fed the reply, the decoded answer read
+        // off the callback it hands it to (`slice::assemble_decoder`): the page's private decoder need not be named.
+        let program = crate::slice::assemble_decoder(&scripts)?;
+        if !crate::generated::verify_decoder(&program, &replies, &already, &env) {
+            return None;
+        }
+        let evidence = crate::generated::Evidence {
+            header: String::new(),
+            sightings: replies.len(),
+            producer: Some(producer.clone()),
+            proposed_by: "the reply's own script".into(),
+            evidence_hash: String::new(),
+            exact: true,
+            scripts: Vec::new(),
+        };
+        Some((route::Decode { source: program, evidence: serde_json::to_value(evidence).ok() }, self.sender_sha_for(at).map(String::from)))
+    }
+
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
     fn seen(&self, at: usize) -> Vec<Seen<'a>> {
         self.sightings(at)
@@ -1476,6 +1523,12 @@ pub(crate) mod tests {
         crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(script, line, col).expect("the frame sits in its script"), frame: true }
     }
 
+    fn the_fetch_frame_in(url: &str, script: &str) -> crate::signing::Producer {
+        let line = script.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = script.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        crate::signing::Producer { script: url.into(), at: crate::slice::offset_at(script, line, col).expect("the frame sits in its script"), frame: true }
+    }
+
     fn stored(local: &[(&str, &str)]) -> crate::sandbox::Storage {
         crate::sandbox::Storage { local: local.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), session: Default::default() }
     }
@@ -1574,6 +1627,57 @@ pub(crate) mod tests {
         let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
         let holes = Lab::new(&walks).holes(0);
         assert_eq!(at(&holes, &query("n")).kind, Kind::Open);
+    }
+
+    /// The ciphered reply, as `/s/cipher.js` writes it: the JSON XORed with the key the page's own `unpack` knows,
+    /// then base64. `charCodeAt` reads UTF-16 units, as the page does.
+    fn cipher(text: &str) -> String {
+        use base64::Engine;
+        let xored: Vec<u8> = text.bytes().map(|b| b ^ 0x5a).collect();
+        base64::engine::general_purpose::STANDARD.encode(xored)
+    }
+
+    /// An answer no standard reader reads, that the site's own function unpacks: the decoder is cut from the script
+    /// that read the reply, run over every walk's reply, and kept because it turns each into JSON that says that
+    /// walk's word back. Run over a reply for a word neither walk had, it unpacks it the same. The engine names no site.
+    #[test]
+    fn an_answer_only_the_sites_own_function_unpacks_is_cut_and_run() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the decoder test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { var raw = atob(t), out = ''; for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a); return JSON.parse(out); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/cipher-answer/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let walked = |q: &str| {
+            let reply = cipher(&format!("{{\"query\":\"{q}\",\"results\":[{{\"title\":\"{q} one\"}},{{\"title\":\"{q} two\"}}]}}"));
+            trace(vec![call("GET", &format!("https://cy.example/api/cipher-answer/search?q={q}"), &[], None, &reply)])
+        };
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://cy.example/s/cipher.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame_in("https://cy.example/s/cipher.js", SCRIPT)), scripts);
+        let (decode, sha) = lab.decoder(0).expect("the decoder is cut and verified");
+        assert_eq!(sha, None, "no recording sha was handed in this test");
+        // Run over a reply for a word neither walk had.
+        let reply = cipher("{\"query\":\"teapot\",\"results\":[{\"title\":\"teapot one\"}]}");
+        let env = crate::generated::Environment::default();
+        let out = crate::generated::decode(&decode.source, &reply, &env).expect("the decoder runs");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("it answers JSON");
+        assert_eq!(v["results"][0]["title"], "teapot one");
+    }
+
+    /// A reply that reads as JSON by itself is no decode: the standard readers have it, and the decoder is not reached.
+    #[test]
+    fn a_reply_that_reads_as_json_is_no_decode() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { return JSON.parse(t); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/plain/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let walked = |q: &str| trace(vec![call("GET", &format!("https://cy.example/api/plain/search?q={q}"), &[], None, &format!("{{\"query\":\"{q}\",\"results\":[{{\"title\":\"{q} one\"}}]}}"))]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://cy.example/s/cipher.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame_in("https://cy.example/s/cipher.js", SCRIPT)), scripts);
+        assert!(lab.decoder(0).is_none(), "a reply that is already JSON needs no decoder");
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.

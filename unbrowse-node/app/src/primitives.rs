@@ -166,6 +166,9 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         ),
         // The same, made by a function of the site's own that no standard operation is.
         "signed-own" => page("Search items", "<script src=\"/s/signed-own.js\"></script>", "searchSigned(q, show);").into_response(),
+        // An answer the page decodes with its own code: the reply is ciphered (XORed, then base64), and only the
+        // page's own `unpack` turns it back into the records. No standard reader reads it.
+        "cipher-answer" => page("Search items", "<script src=\"/s/cipher.js\"></script>", "searchCipher(q, show);").into_response(),
         "post-json" => simple("Search items", "fetch('/api/post-json/search', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).then(json).then(show);"),
         // The results come as a stream of events.
         "events" => simple(
@@ -265,6 +268,16 @@ async fn a_script(Path(name): Path<String>) -> Response {
                fetch('/api/signed-reads/seed', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (j) { localStorage.setItem('seed', j.seed); send(q, done); });\n\
              };\n\
              })();\n"),
+        "cipher.js" => js("(function () {\n\
+             function unpack(t) {\n\
+               var raw = atob(t), out = '';\n\
+               for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a);\n\
+               return JSON.parse(out);\n\
+             }\n\
+             window.searchCipher = function (q, done) {\n\
+               fetch('/api/cipher-answer/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n\
+             };\n\
+             })();\n"),
         "worker.js" => js("onmessage = function (e) { fetch('/api/worker/search?q=' + encodeURIComponent(e.data)).then(function (r) { return r.json(); }).then(function (d) { postMessage(d); }); };\n"),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -358,6 +371,12 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
         }
         "base64-answer" => ([(header::CONTENT_TYPE, "text/plain")], base64::engine::general_purpose::STANDARD.encode(results(&id, &q).to_string())).into_response(),
+        "cipher-answer" => {
+            // The records, XORed with the key the page's own `unpack` knows, then base64: a reply only the site's
+            // own code reads. A standard base64-of-JSON reader decodes it to bytes that are not JSON.
+            let xored: Vec<u8> = results(&id, &q).to_string().bytes().map(|b| b ^ 0x5a).collect();
+            ([(header::CONTENT_TYPE, "text/plain")], base64::engine::general_purpose::STANDARD.encode(xored)).into_response()
+        }
         "json-lines" => {
             let body: String = records(&q).iter().map(|r| format!("{r}\n")).collect();
             ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response()
@@ -643,6 +662,22 @@ mod tests {
         assert_eq!(ask(&c1, work(&c1).to_string()), 403, "a challenge already answered is refused: it answers once");
         assert_eq!(ask(&c2, (work(&c2) + 1).to_string()), 403, "a count that does not meet the condition is refused");
         assert_eq!(ask("ch_nothing", "0".into()), 403, "a challenge the site never issued is refused");
+    }
+
+    /// The ciphered-answer row: the reply is base64 of XORed JSON, which no standard reader reads as JSON, and the
+    /// records come back only when the site's own XOR is undone. The server check is the fixture's own encoding.
+    #[test]
+    fn the_cipher_answer_reply_is_not_json_until_the_sites_own_code_unpacks_it() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let raw = http.get(format!("{base}/api/cipher-answer/search?q=kettle")).send().unwrap().text().unwrap();
+        // A standard base64-of-JSON reader decodes it to bytes that are not JSON.
+        let bytes = base64::engine::general_purpose::STANDARD.decode(raw.trim()).expect("it is base64");
+        assert!(serde_json::from_slice::<Value>(&bytes).is_err(), "the decoded bytes are not JSON by themselves");
+        // Undo the XOR the page's own unpack does: now it is the records, saying the word back.
+        let unpacked: String = bytes.iter().map(|b| (b ^ 0x5a) as char).collect();
+        let v: Value = serde_json::from_str(&unpacked).expect("the site's own code reads it as JSON");
+        assert_eq!(v["results"][0]["title"], "kettle one");
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,

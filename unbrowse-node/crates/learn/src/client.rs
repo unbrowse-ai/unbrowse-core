@@ -993,8 +993,19 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         self.made.answered(run.rungs.clone());
-        let body = run.target.response_body.as_deref().unwrap_or_default();
-        let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
+        let raw_body = run.target.response_body.as_deref().unwrap_or_default();
+        // A reply the standard readers cannot read, that the route says the site's own code unpacks (`Answer::decode`):
+        // the decoder cut at learn time is run over the live reply, and its JSON is the answer. A decoder that does not
+        // run leaves the raw reply, for the standard path to refuse as it would.
+        let decoded = body.and_then(|b| b.answer.decode.as_ref()).and_then(|d| {
+            let env = crate::generated::Environment { fingerprint: self.fingerprint.clone(), storage: self.storage.clone(), ..Default::default() };
+            crate::generated::decode(&d.source, raw_body, &env)
+        });
+        let body: &str = decoded.as_deref().unwrap_or(raw_body);
+        let content_type = match &decoded {
+            Some(_) => "application/json".to_string(),
+            None => run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string(),
+        };
         // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer
         // with the state it embeds when that holds what the page shows, else with the page read (`page::answer`).
         let like = graph.steps.last().and_then(|s| s.response_shape.as_ref());

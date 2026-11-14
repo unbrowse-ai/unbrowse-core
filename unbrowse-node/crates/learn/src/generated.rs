@@ -188,6 +188,39 @@ pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(Stri
     call(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers), env).ok()
 }
 
+/// Runs a decoder over a reply the standard readers could not: `ctx.body` is the raw reply text, and the program
+/// answers the decoded text (the page's own code unpacks a ciphered or obfuscated answer). The minimal sandbox, as a
+/// decoder is a pure function of the reply; None when it did not run or answered nothing.
+pub fn decode(program: &str, reply: &str, env: &Environment) -> Option<String> {
+    let ctx = serde_json::json!({ "method": "GET", "url": "", "path": "", "search": "", "host": "", "origin": "", "body": reply, "cookies": {}, "headers": {} });
+    crate::sandbox::run_program(program, &ctx, &env.fingerprint, &env.storage).ok().filter(|v| !v.is_empty())
+}
+
+/// Whether a decoder may ship: on every walk's reply it answers JSON that holds the word that walk was asked (what the
+/// page then showed), the answers differ between walks (not a constant), and the raw reply does not already read as
+/// that JSON by itself (the standard readers could not -- else this is no rung-2 decode). Two replies at least.
+pub fn verify_decoder(program: &str, replies: &[(String, Vec<String>)], already: &dyn Fn(&str) -> bool, env: &Environment) -> bool {
+    if replies.len() < 2 {
+        return false;
+    }
+    let mut decoded: Vec<String> = Vec::new();
+    for (reply, words) in replies {
+        if already(reply) {
+            return false;
+        }
+        let Some(out) = decode(program, reply, env) else { return false };
+        if serde_json::from_str::<serde_json::Value>(&out).is_err() {
+            return false;
+        }
+        let low = out.to_lowercase();
+        if !words.iter().filter(|w| !w.is_empty()).all(|w| low.contains(&w.to_lowercase())) {
+            return false;
+        }
+        decoded.push(out);
+    }
+    decoded.iter().any(|d| d != &decoded[0])
+}
+
 /// The `navigator` property a program read, as the key the sandbox's recorded browser answers it under. None for a
 /// property the sandbox answers from no recording.
 pub fn navigator_key(name: &str) -> Option<&'static str> {
