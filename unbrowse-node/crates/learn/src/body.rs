@@ -673,6 +673,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
             content_type: content_type.clone(),
         }),
         Some(route::Form::Other) => Some(Body::Other),
+        Some(route::Form::Wire { .. }) => return Err(here(None, "a graph holds no binary body's fields", String::new())),
     };
     // The address as `graph::build` writes it: the path's made pieces as holes, and the query's values in their order,
     // each one made for the call as a hole of its key.
@@ -884,6 +885,19 @@ pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
             names.insert(step.id.clone(), body.steps[n].id.clone());
         }
     }
+    // A binary body the graph's step cannot open (its body is opaque to a graph) is the stored step's own: its form,
+    // and each hole in its fields, which the graph's step has no place for, are taken whole.
+    for step in &stored.steps {
+        let (Some(route::Form::Wire { .. }), Some(id)) = (&step.body, names.get(&step.id)) else { continue };
+        let Some(theirs) = body.steps.iter_mut().find(|s| s.id == *id).filter(|s| matches!(s.body, Some(route::Form::Other))) else { continue };
+        theirs.body = step.body.clone();
+        for hole in step.holes.iter().filter(|h| matches!(h.at, Place::Json(_)) && h.ways.iter().all(|w| w.expr.reads().is_empty())) {
+            if !theirs.holes.iter().any(|h| h.at == hole.at) {
+                theirs.holes.push(hole.clone());
+                laid.push((id.clone(), hole.at.clone()));
+            }
+        }
+    }
     for step in &stored.steps {
         for hole in step.holes.iter().filter(|h| !a_graph_says(stored, step, h)) {
             let Some(id) = names.get(&step.id) else {
@@ -1050,7 +1064,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
                 Ok(protocol) => Body::Upload { input: slot.clone(), protocol, content_type: content_type.clone() },
                 Err(_) => Body::Other,
             },
-            route::Form::Other => Body::Other,
+            route::Form::Other | route::Form::Wire { .. } => Body::Other,
         });
         let mut skeleton = Step {
             exchange: number[step.id.as_str()],

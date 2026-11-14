@@ -68,3 +68,40 @@ fn a_table_the_site_ships_turns_the_callers_word_into_its_code() {
     unknown["op"] = serde_json::json!("lookup_later");
     assert!(serde_json::from_value::<Expr>(unknown).is_err());
 }
+
+/// A search posted as a protobuf message with no schema: the body is the walk's message as fields, the word's leaf a
+/// hole, and the request for another word is the same message with that leaf's bytes.
+#[test]
+fn a_binary_body_is_written_from_its_fields_with_the_callers_value_in_its_place() {
+    use unbrowse_route::wire::{close, open, Codec};
+    use unbrowse_route::{Form, Hole, Place, Step, Way};
+    let message = |word: &str| {
+        let mut b = vec![0x0a, word.len() as u8];
+        b.extend(word.as_bytes());
+        b.extend([0x10, 0x14]);
+        b
+    };
+    let mut template = open(Codec::Protobuf, &message("kettle")).expect("the walk's body opens");
+    template[0]["text"] = serde_json::Value::Null;
+    let step = Step {
+        id: "x0".into(),
+        method: "POST".into(),
+        url: "https://shop.example/api/search".into(),
+        holes: vec![Hole { at: Place::Json("/0/text".into()), ways: vec![Way { rung: 0, expr: *slot("q") }], over: false, open: false }],
+        body: Some(Form::Wire { codec: Codec::Protobuf, template: template.clone() }),
+        expect: 200,
+        script: None,
+        page: false,
+        writes: false,
+        on_load: false,
+        sets_cookie: false,
+        lifetime: None,
+        shape: None,
+    };
+    let built = unbrowse_route::fill::request(&step, &mut Only(vec![("q".into(), "teapot".into())])).expect("it builds");
+    assert_eq!(built.body.map(String::into_bytes), Some(message("teapot")));
+    assert_eq!(close(Codec::Protobuf, &template), None, "a leaf left empty writes no message");
+    let said = serde_json::to_value(step.body.as_ref().unwrap()).unwrap();
+    assert_eq!(said["kind"], "wire");
+    assert_eq!(serde_json::from_value::<Form>(said).unwrap(), step.body.unwrap());
+}

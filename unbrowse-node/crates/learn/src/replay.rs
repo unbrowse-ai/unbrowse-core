@@ -250,6 +250,11 @@ impl Fetch for HttpFetch {
         } else {
             match self.egress.answer_max() {
                 Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                None if unbrowse_route::wire::named(&response_mime).is_some() => {
+                    let bytes = res.bytes()?;
+                    unbrowse_route::wire::answer_as_json(&response_mime, &bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+                }
                 None => res.text()?,
             }
         };

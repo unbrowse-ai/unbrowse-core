@@ -122,6 +122,72 @@ fn mix(s: &str) -> String {
     format!("{h:08x}")
 }
 
+/// The word a posted protobuf message searches for: field 1, a text, beside field 2, the count 20. Read field by field,
+/// as the wire format writes them; anything else is no message the page sends.
+fn searched_for(b: &[u8]) -> Option<String> {
+    let varint = |at: &mut usize| -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *b.get(*at)?;
+            *at += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let (mut at, mut word, mut count) = (0, None, None);
+    while at < b.len() {
+        let key = varint(&mut at)?;
+        match (key >> 3, key & 7) {
+            (1, 2) => {
+                let len = varint(&mut at)? as usize;
+                word = Some(String::from_utf8(b.get(at..at + len)?.to_vec()).ok()?);
+                at += len;
+            }
+            (2, 0) => count = Some(varint(&mut at)?),
+            _ => return None,
+        }
+    }
+    (count == Some(20)).then_some(word).flatten()
+}
+
+/// A search's answer as MessagePack: maps, lists, texts and small counts, each in its narrowest form.
+fn packed(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    fn go(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                out.push(0x80 | m.len() as u8);
+                for (k, v) in m {
+                    go(&Value::String(k.clone()), out);
+                    go(v, out);
+                }
+            }
+            Value::Array(a) => {
+                out.push(0x90 | a.len() as u8);
+                a.iter().for_each(|v| go(v, out));
+            }
+            Value::String(s) if s.len() < 32 => {
+                out.push(0xa0 | s.len() as u8);
+                out.extend(s.as_bytes());
+            }
+            Value::String(s) => {
+                out.extend([0xd9, s.len() as u8]);
+                out.extend(s.as_bytes());
+            }
+            Value::Number(n) => match n.as_u64().unwrap_or_default() {
+                small @ 0..=0x7f => out.push(small as u8),
+                byte => out.extend([0xcc, byte as u8]),
+            },
+            _ => out.push(0xc0),
+        }
+    }
+    go(v, &mut out);
+    out
+}
+
 /// The places the `place-code` page's script ships, each with the code its search sends.
 fn place_table() -> Vec<Value> {
     [("Lisbon", "LIS", "PT"), ("Oslo", "OSL", "NO"), ("Porto", "OPO", "PT"), ("Kettleby", "KTB", "GB"), ("Teapot Dome", "TPD", "US")]
@@ -272,6 +338,21 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             &format!("var PLACES = {};\nvar p = PLACES.find(function (r) {{ return r.name.toLowerCase() === q.toLowerCase(); }});\nif (p) {{ fetch('/api/place-code/search?place=' + enc(p.code)).then(json).then(show); }}", serde_json::to_string(&place_table()).unwrap_or_default()),
         )
         .into_response(),
+        // The search is posted as a protobuf message with no schema the page names: field 1 the word, field 2 a count.
+        "protobuf-search" => simple(
+            "Search items",
+            "var w = new TextEncoder().encode(q); var b = new Uint8Array(4 + w.length); b[0] = 0x0a; b[1] = w.length; b.set(w, 2); b[2 + w.length] = 0x10; b[3 + w.length] = 0x14;\n\
+             fetch('/api/protobuf-search/search', { method: 'POST', headers: { 'content-type': 'application/x-protobuf' }, body: b }).then(json).then(show);",
+        ),
+        // The answer is MessagePack, which the page's own script unpacks.
+        "msgpack-answer" => simple(
+            "Search items",
+            "function unpack(b) { var i = 0; var text = function (l) { var s = new TextDecoder().decode(b.subarray(i, i + l)); i += l; return s; };\n\
+               function r() { var t = b[i++], n, o, a; if (t < 0x80) return t; if (t < 0x90) { o = {}; for (n = t & 15; n--;) { var k = r(); o[k] = r(); } return o; }\n\
+                 if (t < 0xa0) { a = []; for (n = t & 15; n--;) a.push(r()); return a; } if (t < 0xc0) return text(t & 31); if (t === 0xd9) return text(b[i++]); if (t === 0xcc) return b[i++]; throw new Error('tag ' + t); }\n\
+               return r(); }\n\
+             fetch('/api/msgpack-answer/search?q=' + enc(q)).then(function (r) { return r.arrayBuffer(); }).then(function (buf) { show(unpack(new Uint8Array(buf))); });",
+        ),
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -370,6 +451,7 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             Some(r) => Json(results(&id, r["name"].as_str().unwrap_or_default())).into_response(),
             None => refuse("place is not a code of the site's"),
         },
+        "msgpack-answer" => ([(header::CONTENT_TYPE, "application/x-msgpack")], packed(&results(&id, &q))).into_response(),
         "person-check" => match head(&headers, "x-pass") {
             Some(p) if site.issued.contains(&p) => Json(results(&id, &q)).into_response(),
             _ => refuse("nobody pressed the button"),
@@ -407,8 +489,14 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
 }
 
 /// The one search that is posted: its value is in a JSON body.
-async fn posted_search(Path(id): Path<String>, body: String) -> Response {
-    match (id.as_str(), serde_json::from_str::<Value>(&body)) {
+async fn posted_search(Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    if id == "protobuf-search" {
+        return match searched_for(&body) {
+            Some(q) => Json(results(&id, &q)).into_response(),
+            None => refuse("the body is not the message the page sends"),
+        };
+    }
+    match (id.as_str(), serde_json::from_slice::<Value>(&body)) {
         ("post-json", Ok(v)) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
         ("post-json", _) => refuse("the body is not the JSON the page sends"),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -620,6 +708,26 @@ mod tests {
         let http = reqwest::blocking::Client::new();
         assert_eq!(http.get(format!("{base}/api/place-code/search?place=Oslo")).send().unwrap().status(), 403);
         assert!(http.get(format!("{base}/api/place-code/search?place=OSL")).send().unwrap().text().unwrap().contains("Oslo two"));
+    }
+
+    /// The binary rows' site reads a posted message only as the page writes it, and answers MessagePack.
+    #[test]
+    fn the_binary_rows_site_reads_and_writes_its_bytes() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let post = |b: Vec<u8>| http.post(format!("{base}/api/protobuf-search/search")).header("content-type", "application/x-protobuf").body(b).send().unwrap();
+        let mut message = vec![0x0a, 6];
+        message.extend(b"kettle");
+        message.extend([0x10, 0x14]);
+        assert!(post(message.clone()).text().unwrap().contains("kettle two"));
+        let last = message.len() - 1;
+        message[last] = 0x15;
+        assert_eq!(post(message).status(), 403, "another count is another message");
+        let answer = http.get(format!("{base}/api/msgpack-answer/search?q=kettle")).send().unwrap();
+        assert_eq!(answer.headers()["content-type"], "application/x-msgpack");
+        let bytes = answer.bytes().unwrap();
+        assert_eq!(bytes[0], 0x83, "a map of three");
+        assert!(bytes.windows(10).any(|w| w == b"kettle two"));
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,

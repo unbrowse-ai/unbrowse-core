@@ -448,6 +448,7 @@ impl ChromeFetch {
             .get(wreq::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|m| m.to_ascii_lowercase().contains("text/event-stream"));
+        let binary = resp.headers().get(wreq::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|m| unbrowse_route::wire::named(m).is_some()).map(String::from);
         let response_body = if event_stream {
             // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
             let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
@@ -462,7 +463,14 @@ impl ChromeFetch {
                 let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
                 String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
             }
-            None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            None => match binary {
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                Some(mime) => {
+                    let bytes = self.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
+                    unbrowse_route::wire::answer_as_json(&mime, &bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+                }
+                None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            },
             }
         };
         Ok((status, response_headers, response_body))
