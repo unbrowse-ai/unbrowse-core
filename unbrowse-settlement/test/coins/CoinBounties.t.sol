@@ -115,6 +115,34 @@ contract CoinBountiesTest is StackBase {
         assertEq(_staked(coin, poster) - posterBefore + _staked(coin, lister), q);
     }
 
+    /// A bounty never launches a coin by confirmation (Lewis, PR #549 review item 2): the contributor launches its own,
+    /// keeping the untaxed first buy and, until then, the route share in USDC. The refusal moves nothing and leaves the
+    /// bounty open, so the poster may confirm once the coin trades, or take it back after the deadline.
+    function test_a_confirmation_refuses_an_entry_with_no_coin() public {
+        uint256 id = _post(AMOUNT, 0);
+        _pay(E, poster, lister, 1);
+        uint256 owed = fetch.owedOf(lister);
+        assertGt(owed, 0); // no coin: the line's route share is owed to the lister
+        uint256 held = unb.balanceOf(address(bounties));
+        vm.prank(poster);
+        vm.expectRevert(bytes4(keccak256("NoCoin()")));
+        bounties.confirm(id, E, _now());
+        assertEq(rc.coinOf(E), address(0));
+        assertEq(unb.balanceOf(address(bounties)), held);
+        assertEq(unb.balanceOf(poster), 0);
+        assertEq(fetch.owedOf(lister), owed);
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        assertEq(b.amount, AMOUNT);
+        assertFalse(b.confirmed);
+        assertEq(bounties.refundableOf(id), 0);
+        // Once the contributor launches, the same bounty confirms.
+        address coin = _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours);
+        _confirm(id, E);
+        assertEq(rc.coinOf(E), coin);
+        assertTrue(bounties.bountyOf(id).confirmed);
+    }
+
     function test_confirm_refuses_without_the_posters_own_counting_line() public {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
