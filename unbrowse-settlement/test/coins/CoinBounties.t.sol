@@ -191,6 +191,7 @@ contract CoinBountiesTest is StackBase {
 
     function test_confirm_refuses_bad_terms() public {
         _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours); // past the snipe window
         uint256 id = _post(AMOUNT, 0);
         _pay(E, poster, lister, 1);
         _pay(E3, poster, lister, 1);
@@ -343,6 +344,7 @@ contract CoinBountiesTest is StackBase {
 
     function test_settle_refuses_while_open_and_after_confirmation() public {
         _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours); // past the snipe window
         uint256 id = _post(AMOUNT, 0);
         vm.expectRevert(CoinBounties.StillOpen.selector);
         bounties.settle(id);

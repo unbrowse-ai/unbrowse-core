@@ -44,14 +44,16 @@ abstract contract QuintTrace is QuintCoinsReplay {
     }
 }
 
-/// @notice `bounty_buys_trading` (30 steps, replayed to the end): feedback, tick, pick, transfer, post, pay, swap,
-///         falseFail, list, launch, buy, approve.
+/// @notice `bounty_buys_trading` (30 steps, replayed to step 29): feedback, tick, pick, transfer, post, pay, swap,
+///         falseFail, list, launch, buy, approve. It stops at the model's approve, which buys inside the coin's snipe
+///         window; the contracts' confirm waits it out.
 contract QuintTraceBountyBuysTradingTest is QuintTrace {
     function test_replay_bounty_buys_trading() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_buys_trading(), 30, "", d);
+        d[2] = D_CONFIRM_SNIPE;
+        _check(QuintFixtures.bounty_buys_trading(), 29, string.concat(D_CONFIRM_SNIPE, " at step 29"), d);
     }
 }
 

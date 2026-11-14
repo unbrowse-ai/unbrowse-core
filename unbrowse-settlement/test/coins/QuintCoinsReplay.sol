@@ -100,6 +100,9 @@ abstract contract QuintCoinsReplay is Test {
     ///      and a release by use gives the entry's share to the poster; the model's `approve` and `settle` launch it.
     ///      The trace stops at that step.
     string internal constant D_NO_COIN = "a bounty never launches a coin";
+    /// @dev README departure 17: a confirmation inside its coin's snipe window reverts `Unsteady`; the model's `approve`
+    ///      buys there. The trace stops at that approve.
+    string internal constant D_CONFIRM_SNIPE = "a confirmation waits out the snipe window";
     /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
     ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
     ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
@@ -478,6 +481,10 @@ abstract contract QuintCoinsReplay is Test {
             }
             if (bytes4(reason) == CoinBounties.NoCoin.selector && coinBefore == address(0)) {
                 _stop(i, D_NO_COIN);
+                return;
+            }
+            if (bytes4(reason) == CoinBounties.Unsteady.selector && rc.snipeTaxBps(coinBefore) != 0) {
+                _stop(i, D_CONFIRM_SNIPE);
                 return;
             }
             assembly ("memory-safe") {

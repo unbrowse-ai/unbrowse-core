@@ -170,8 +170,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (contributor == address(0) || !live) revert NotLive();
         // `coin.bounty-confirm`: the poster's own paid call on the entry, claimed as a counting line since posting.
         if (_lastLine[entryId][msg.sender] <= _postedKey(id, b)) revert NotUsedByPoster();
-        // A confirmation never launches a coin (PR #549 review item 2): the contributor launches its own.
-        if (COINS.coinOf(entryId) == address(0)) revert NoCoin();
+        // A confirmation never launches a coin (PR #549 review item 2): the contributor launches its own. Nor does it
+        // buy inside the coin's snipe window, where a launch sent just ahead of it would burn the bounty as tax.
+        address coin = COINS.coinOf(entryId);
+        if (coin == address(0)) revert NoCoin();
+        if (COINS.snipeTaxBps(coin) != 0) revert Unsteady();
         b.confirmed = true;
         uint256 budget = b.amount;
         b.amount = 0;

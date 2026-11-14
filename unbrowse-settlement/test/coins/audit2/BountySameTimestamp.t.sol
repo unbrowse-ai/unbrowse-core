@@ -19,6 +19,7 @@ contract BountySameTimestampTest is StackBase {
         settlement.setEpochSeconds(1 days);
         _list(ENTRY, lister, SITE);
         _launch(lister, ENTRY, 1 ether); // a confirmation buys a coin that trades; it never launches one
+        _warpBy(1 hours); // and only past the coin's snipe window
     }
 
     function test_a_line_before_the_post_in_the_same_timestamp_does_not_confirm_it() public {
