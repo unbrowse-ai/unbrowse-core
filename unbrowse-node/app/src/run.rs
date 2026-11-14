@@ -905,7 +905,7 @@ fn fragment(url: &str) -> String {
 /// An answer the browser got for `route`'s ask with `values` (a confirming browse's, `learn::confirm`), as a call of
 /// the route hands its answer back: the fields shown are the route's, else the ones its answer's own shape names for
 /// what was asked (`fields::defaults_on`), and an answer over `REPLY_BUDGET` is cut, saying so. Nothing is asked of
-/// the site and nothing is recorded of the route: the browser answered, not the route.
+/// the site; what the ask cost is written by `served_by_the_browser`.
 pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>, asked_for: &[String], v: serde_json::Value) -> serde_json::Value {
     let all = unbrowse_learn::fields::paths(&v);
     let held = !route.fields.is_empty() && route.fields.iter().filter(|p| all.iter().any(|f| &f.path == *p)).count() * 2 > route.fields.len() && !unbrowse_learn::fields::misses_the_records(&route.fields, &all);
@@ -930,6 +930,24 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         Truncated { kept_bytes, total_bytes, cuts, whole, note }
     });
     serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+}
+
+/// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
+/// written: a line of `made.jsonl` at the browser's rung, and the route's last call (`stats.last_at`, `last_ms`,
+/// `last_error`). It counts no call and no pass of the route: the browser answered, not the route, and a pass would
+/// lift a route nothing confirmed out of provisional (`RouteStats::sighted`). `ms` is the ask's time to its reply.
+pub(crate) fn served_by_the_browser(route: &store::Route, ok: bool, ms: u64, error: Option<String>) {
+    let mut made = unbrowse_learn::Made::default();
+    made.reach(unbrowse_learn::Rung::Browser);
+    if ok {
+        made.answered(vec![unbrowse_learn::Rung::Browser]);
+    }
+    log_made(&CallMade::of(route, ok, ms, &made, 0));
+    let _ = store::update_route(&route.id, |now| {
+        now.stats.last_ms = Some(ms);
+        now.stats.last_at = Some(store::now());
+        now.stats.last_error = error;
+    });
 }
 
 /// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
@@ -1409,6 +1427,28 @@ mod tests {
         let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
         let (_, _, cuts, _) = cut.expect("cut");
         assert_eq!((v["title"].as_str(), cuts[0].at.as_str(), cuts[0].unit, cuts[0].total), (Some("post"), "/text", "chars", 300_000));
+    }
+
+    /// An ask the browser served for a route (a confirming browse) is a line of `made.jsonl` at the browser's rung,
+    /// and the route's last call, as a call is; it counts no call or pass of the route, which stays provisional.
+    #[test]
+    fn an_ask_the_browser_served_is_written_as_a_call_is() {
+        let home = store::scratch_home("run-browser-served");
+        let mut r = route();
+        r.provisional = true;
+        store::save_route(&r).unwrap();
+        served_by_the_browser(&r, true, 1234, None);
+        let lines = made_log_in(&home);
+        assert_eq!(lines.len(), 1, "one line for the ask");
+        assert_eq!((lines[0].route.as_str(), lines[0].ok, lines[0].ms, lines[0].browser), ("r1", true, 1234, true));
+        assert_eq!((lines[0].rung, lines[0].steps.clone()), (unbrowse_learn::Rung::Browser, vec![unbrowse_learn::Rung::Browser]));
+        let now = store::load_route("r1").unwrap();
+        assert_eq!((now.stats.last_ms, now.stats.calls, now.stats.passed), (Some(1234), 0, 0));
+        assert!(now.stats.last_at.is_some() && now.provisional);
+        served_by_the_browser(&r, false, 99, Some("the browser's walk for this value learned nothing".into()));
+        assert_eq!(made_log_in(&home).len(), 2);
+        assert!(made_log_in(&home)[1].steps.is_empty() && !made_log_in(&home)[1].ok);
+        assert!(store::load_route("r1").unwrap().stats.last_error.is_some());
     }
 
     #[test]
