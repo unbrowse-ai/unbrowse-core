@@ -31,6 +31,8 @@ WHY = {
                              rebuild=[('Expr', 'Stamp'), 'lab/synth.rs::stamp_form']),
     'dangling': dict(wrote=[('Class', 'Derived')], seam=['learn.rs::the_least_chain', 'learn/links.rs::applied'], tree='read(step, at); a body that reads a step it lacks is refused whole',
                      rebuild=['route/src/body.rs::refused', 'lab/compile.rs::route']),
+    'bad-origin': dict(wrote=[('Class', 'Derived')], seam=['provenance.rs::find_origin_on', 'learn/links.rs::applied'], tree='read(step, at); a read with no step or place is refused whole',
+                       rebuild=['route/src/body.rs::refused', 'lab/compile.rs::route']),
     'backwards': dict(wrote=[('Class', 'Derived')], seam=['learn.rs::the_least_chain'], tree='read(step, at); a read of a later step is refused whole', rebuild=['route/src/body.rs::refused', 'lab/compile.rs::route']),
     'deaf': dict(seam=['learn/links.rs::borne_out', 'learn/trial.rs::with_another_word'], tree='a slot the answer does not change with is not a slot', rebuild=['lab/answer.rs::told', 'lab/answer.rs::settle_of_two']),
     'failing': dict(seam=['client.rs::call_with_ledger', 'replay.rs::replay_ledgered'], tree=None, rebuild=['lab/call.rs::call', 'lab/call.rs::not_the_answer'],
