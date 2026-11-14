@@ -568,6 +568,12 @@ impl<'a> Lab<'a> {
                 if form.chars().count() < 2 {
                     continue;
                 }
+                // A writing is read from every sighting, not the first alone: two writings of the first value can be
+                // the same text (a word with no space, plain or with a plus for each space), and only a later
+                // sighting's value tells them apart. A writing some sighting does not hold is not how it was written.
+                if !values.iter().enumerate().skip(1).all(|(k, v)| theirs.get(k).is_some_and(|t| v.contains(written(t, hows).as_str()))) {
+                    continue;
+                }
                 let struck = route::expr::swapped(&text, &form, &mark(used.len()));
                 if struck != text {
                     text = struck;
@@ -1249,6 +1255,39 @@ pub(crate) mod tests {
     use super::*;
     use crate::lab::sighting::tests::{call, trace, walk};
     use crate::trace::Trace;
+
+    /// A value's writing is read from every sighting: the first walk's word has no space, so written plainly or with
+    /// a plus for each space it is the same text, and only the second walk's (`kettle one`, sent `kettle+one` in the
+    /// page's own address the referer carries) tells the writings apart. Read from the first alone, the referer was
+    /// left as the walk's text, and a call for another word sent the walked word in it.
+    #[test]
+    fn a_values_writing_is_read_from_every_sighting_not_the_first_alone() {
+        let walked = |word: &str| {
+            let referer = format!("https://shop.example/p/search?q={}", word.replace(' ', "+"));
+            trace(vec![call("GET", &format!("https://shop.example/api/search?q={}", word.replace(' ', "%20")), &[("referer", &referer)], None, &format!(r#"{{"results":[{{"title":"{word} one"}}]}}"#))])
+        };
+        let (a, b) = (walked("kettle"), walked("kettle one"));
+        let walks = [walk(&a, &[("q", "kettle")]), walk(&b, &[("q", "kettle one")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        let referer = at(&holes, &Loc::Header("referer".into()));
+        assert_eq!(referer.kind, Kind::Callers, "{:?}", referer.ways);
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "red lamp".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.headers.iter().find(|(k, _)| k == "referer").map(|(_, v)| v.as_str()), Some("https://shop.example/p/search?q=red+lamp"));
+    }
 
     fn at<'h>(holes: &'h [Hole], loc: &Loc) -> &'h Hole {
         holes.iter().find(|h| h.at == *loc).unwrap_or_else(|| panic!("no hole at {loc}"))
