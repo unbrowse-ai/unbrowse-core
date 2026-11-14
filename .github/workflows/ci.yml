@@ -172,6 +172,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The page sandbox and scratch-node.sh need Node 25 or later (26 is the LTS): older Nodes let a page's scripts reach the network
+      # under --permission.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
