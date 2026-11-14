@@ -1437,4 +1437,46 @@ pub(crate) mod tests {
         let built = route::fill::request(&step, &mut Q).expect("it builds");
         assert_eq!(built.body, Some(message("teapot")));
     }
+
+    /// A message no text carries (a field of 150 bytes, a count of 300: both written with bytes past 127) is the
+    /// walk's bytes, and a call for another word sends the same bytes with that word in its place, byte for byte, as
+    /// the transport sends them.
+    #[test]
+    fn a_binary_body_that_is_no_text_is_sent_as_its_bytes() {
+        let filler = "x".repeat(150);
+        let message = |word: &str| {
+            let mut b = vec![0x0a, word.len() as u8];
+            b.extend(word.as_bytes());
+            b.extend([0x10, 0xac, 0x02]); // field 2: 300
+            b.extend([0x1a, 0x96, 0x01]); // field 3: 150 bytes
+            b.extend(filler.as_bytes());
+            b
+        };
+        assert!(std::str::from_utf8(&message("lamp")).is_err(), "the message is no text");
+        let walked = |word: &str| trace(vec![call("POST", "https://shop.example/api/search", &[("content-type", "application/x-protobuf")], Some(&route::wire::carried(&message(word))), "{}")]);
+        let (first, second) = (walked("lamp"), walked("desk"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let lab = Lab::new(&walks);
+        let holes = lab.holes(0);
+        assert_eq!(at(&holes, &Loc::Json("/0/text".into())).kind, Kind::Callers);
+        assert_eq!(at(&holes, &Loc::Json("/1/int".into())).sent[0].as_deref(), Some("300"));
+        let step = crate::lab::compile::step(&lab, 0).expect("a step");
+        struct Q;
+        impl route::World for Q {
+            fn slot(&self, n: &str) -> Option<String> { (n == "q").then(|| "teapot".to_string()) }
+            fn cookie(&self, _: &str) -> Option<String> { None }
+            fn read(&self, _: &str, _: &route::At) -> Option<String> { None }
+            fn answered(&self, _: &str) -> bool { false }
+            fn fresh(&mut self, id: &str, _: route::Clock) -> String { id.into() }
+            fn now_ms(&self) -> u64 { 0 }
+            fn digits(&mut self, n: usize) -> String { "0".repeat(n) }
+            fn file(&self, _: &str, _: route::FileFact) -> Result<String, String> { Err(String::new()) }
+            fn same_site(&self, _: &str, _: &str) -> bool { true }
+        }
+        let built = route::fill::request(&step, &mut Q).expect("it builds");
+        assert_eq!(built.body.as_deref().map(route::wire::bytes_of), Some(message("teapot")));
+        // The route file holds the message as its fields, and reads back as written.
+        let said = serde_json::to_string(&step.body).unwrap();
+        assert_eq!(serde_json::from_str::<Option<route::Form>>(&said).unwrap(), step.body);
+    }
 }

@@ -153,6 +153,16 @@ fn searched_for(b: &[u8]) -> Option<String> {
     (count == Some(20)).then_some(word).flatten()
 }
 
+/// The word a long posted message searches for: field 1 the word, field 2 the count 300, field 3 a note of 150 `n`s,
+/// read by its wire format.
+fn searched_for_long(b: &[u8]) -> Option<String> {
+    let mut word = vec![0x0a];
+    let at = 2 + *b.get(1)? as usize;
+    word.extend(b.get(1..at)?);
+    let tail: Vec<u8> = [0x10, 0xac, 0x02, 0x1a, 0x96, 0x01].into_iter().chain(std::iter::repeat_n(b'n', 150)).collect();
+    (b.get(at..)? == tail.as_slice()).then(|| String::from_utf8(b.get(2..at)?.to_vec()).ok()).flatten()
+}
+
 /// A search's answer as MessagePack: maps, lists, texts and small counts, each in its narrowest form.
 fn packed(v: &Value) -> Vec<u8> {
     let mut out = Vec::new();
@@ -344,6 +354,15 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             "var w = new TextEncoder().encode(q); var b = new Uint8Array(4 + w.length); b[0] = 0x0a; b[1] = w.length; b.set(w, 2); b[2 + w.length] = 0x10; b[3 + w.length] = 0x14;\n\
              fetch('/api/protobuf-search/search', { method: 'POST', headers: { 'content-type': 'application/x-protobuf' }, body: b }).then(json).then(show);",
         ),
+        // The same, as most messages are: a count of 300 and a note of 150 bytes, each written with bytes past 127, so the
+        // body is no text.
+        "protobuf-long" => simple(
+            "Search items",
+            "var w = new TextEncoder().encode(q), note = new TextEncoder().encode(new Array(151).join('n'));\n\
+             var b = new Uint8Array(2 + w.length + 3 + 3 + note.length); var i = 0; b[i++] = 0x0a; b[i++] = w.length; b.set(w, i); i += w.length;\n\
+             b[i++] = 0x10; b[i++] = 0xac; b[i++] = 0x02; b[i++] = 0x1a; b[i++] = 0x96; b[i++] = 0x01; b.set(note, i);\n\
+             fetch('/api/protobuf-long/search', { method: 'POST', headers: { 'content-type': 'application/x-protobuf' }, body: b }).then(json).then(show);",
+        ),
         // The answer is MessagePack, which the page's own script unpacks.
         "msgpack-answer" => simple(
             "Search items",
@@ -490,6 +509,12 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
 
 /// The one search that is posted: its value is in a JSON body.
 async fn posted_search(Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    if id == "protobuf-long" {
+        return match searched_for_long(&body) {
+            Some(q) => Json(results(&id, &q)).into_response(),
+            None => refuse("the body is not the message the page sends"),
+        };
+    }
     if id == "protobuf-search" {
         return match searched_for(&body) {
             Some(q) => Json(results(&id, &q)).into_response(),

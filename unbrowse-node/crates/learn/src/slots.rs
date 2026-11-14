@@ -289,7 +289,13 @@ pub fn wire_body(ex: &Exchange) -> Option<(unbrowse_route::wire::Codec, Value)> 
     if body_kind(ex) != BodyKind::Other {
         return None;
     }
-    unbrowse_route::wire::opened(ex.request_header("content-type"), body.as_bytes())
+    unbrowse_route::wire::opened(ex.request_header("content-type"), &unbrowse_route::wire::bytes_of(body))
+}
+
+/// The texts a binary body's fields hold ([`wire_body`]), where a codec opens it: what a reader that looks for a value
+/// in a request's body reads of one that is no text. Empty for any other body.
+pub fn wire_texts(ex: &Exchange) -> Vec<String> {
+    wire_body(ex).map(|(_, tree)| unbrowse_route::wire::leaves(&tree).into_iter().map(|(_, v)| v).collect()).unwrap_or_default()
 }
 
 /// Every place of a request, as [`slots`] reads them, and each field of a binary body [`wire_body`] opens, as a leaf by

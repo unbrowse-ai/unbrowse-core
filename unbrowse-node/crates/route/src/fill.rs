@@ -335,9 +335,9 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
                     }
                 }
             }
-            // The request is carried as text: bytes that are not one cannot be sent, and the step is no plain one.
+            // Bytes that are no text are carried marked (`wire::carried`), and each transport sends the bytes.
             let bytes = crate::wire::close(*codec, &tree).ok_or(Stuck { at: None, why: Why::Body })?;
-            Ok(Some(String::from_utf8(bytes).map_err(|_| Stuck { at: None, why: Why::Body })?))
+            Ok(Some(crate::wire::carried(&bytes)))
         }
         Some(Form::Multipart { boundary, parts }) => {
             let mut out = String::new();

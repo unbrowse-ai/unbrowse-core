@@ -1218,7 +1218,7 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     }
 
     fn program(&mut self, source: &str, sent: &route::Built) -> Option<String> {
-        let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
+        let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.as_deref().map(unbrowse_route::wire::bytes_of) };
         crate::generated::compute(source, &request, &sent.cookies(), &self.fetch.environment())
     }
 }

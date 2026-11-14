@@ -8,10 +8,10 @@
 //!
 //! The trees:
 //! - protobuf: a list of fields, each `{"n": <field number>, ...}` with one of `"int"` (a varint, as a number),
-//!   `"text"` (a length-delimited UTF-8 text), `"msg"` (a length-delimited message, as a list), `"hex"` (other
+//!   `"text"` (a length-delimited UTF-8 text), `"msg"` (a length-delimited message, as a list), `"b64"` (other
 //!   length-delimited bytes), `"x64"` and `"x32"` (fixed eight and four bytes, in hex);
 //! - gRPC-web: a list of frames, each `{"flag": <byte>}` with `"msg"` (a message frame, as a protobuf list) or
-//!   `"hex"` (a frame that is not one: trailers);
+//!   `"b64"` (a frame that is not one: trailers);
 //! - MessagePack: the value as JSON, where every map's keys are texts and no integer or float is written in a
 //!   width other than the narrowest one that holds it.
 
@@ -41,6 +41,17 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Bytes as a route file writes them: base64.
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn unb64(s: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
 }
 
 fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
@@ -106,7 +117,7 @@ fn read_message(bytes: &[u8], depth: usize) -> Option<Vec<Value>> {
                     Some(text) => json!({ "n": n, "text": text }),
                     None => match (depth < 16).then(|| read_message(b, depth + 1)).flatten().filter(|m| !m.is_empty()) {
                         Some(inner) => json!({ "n": n, "msg": inner }),
-                        None => json!({ "n": n, "hex": hex(b) }),
+                        None => json!({ "n": n, "b64": b64(b) }),
                     },
                 }
             }
@@ -145,8 +156,8 @@ fn write_message(fields: &[Value], out: &mut Vec<u8>) -> Option<()> {
         } else {
             let inner: Vec<u8> = if let Some(v) = f.get("text") {
                 leaf_text(v)?.into_bytes()
-            } else if let Some(v) = f.get("hex") {
-                unhex(&leaf_text(v)?)?
+            } else if let Some(v) = f.get("b64") {
+                unb64(&leaf_text(v)?)?
             } else {
                 let mut inner = Vec::new();
                 write_message(f.get("msg")?.as_array()?, &mut inner)?;
@@ -170,7 +181,7 @@ fn read_frames(bytes: &[u8]) -> Option<Vec<Value>> {
         at += 5 + len;
         out.push(match flag & 0x80 {
             0 => json!({ "flag": flag, "msg": read_message(b, 0)? }),
-            _ => json!({ "flag": flag, "hex": hex(b) }),
+            _ => json!({ "flag": flag, "b64": b64(b) }),
         });
     }
     (!out.is_empty()).then_some(out)
@@ -185,7 +196,7 @@ fn write_frames(frames: &[Value], out: &mut Vec<u8>) -> Option<()> {
                 write_message(m.as_array()?, &mut b)?;
                 b
             }
-            None => unhex(&leaf_text(f.get("hex")?)?)?,
+            None => unb64(&leaf_text(f.get("b64")?)?)?,
         };
         out.push(flag);
         out.extend(u32::try_from(payload.len()).ok()?.to_be_bytes());
@@ -407,6 +418,29 @@ pub fn opened(content_type: Option<&str>, bytes: &[u8]) -> Option<(Codec, Value)
     named.iter().find_map(|c| open(*c, bytes).map(|t| (*c, t)))
 }
 
+/// How a body that is no text is carried where bodies are text (a request as the filler builds it, a walk's record of
+/// a request): this mark, then the bytes in base64. A NUL opens it, and no text body holds a NUL (a walk keeps none:
+/// `agent-browser-core`'s `body_text`), so a text body never reads as one.
+pub const BYTES_MARK: &str = "\u{0}bytes:base64:";
+
+/// `bytes` as a body is carried: as they are where they are text (UTF-8, no NUL), else marked ([`BYTES_MARK`]).
+pub fn carried(bytes: &[u8]) -> String {
+    use base64::Engine;
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => text.to_string(),
+        _ => format!("{BYTES_MARK}{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
+    }
+}
+
+/// The bytes a carried body is ([`carried`]): a marked body's bytes, and a text body's own.
+pub fn bytes_of(body: &str) -> Vec<u8> {
+    use base64::Engine;
+    match body.strip_prefix(BYTES_MARK) {
+        Some(b64) => base64::engine::general_purpose::STANDARD.decode(b64).unwrap_or_default(),
+        None => body.as_bytes().to_vec(),
+    }
+}
+
 /// The codec a content type names, where it names one this crate reads: no guess from the bytes.
 pub fn named(content_type: &str) -> Option<Codec> {
     let kind = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
@@ -476,6 +510,19 @@ mod tests {
         let mut filled = tree.clone();
         filled[0]["text"] = json!("teapot");
         assert_eq!(close(Codec::Protobuf, &filled), Some(search("teapot")));
+    }
+
+    /// Bytes that are no text are carried marked and come back as they were; text is carried as itself, and a text
+    /// body never reads as marked.
+    #[test]
+    fn a_body_of_bytes_is_carried_as_its_bytes() {
+        let bytes: Vec<u8> = vec![0x0a, 0x80, 0x01, 0xff, 0x00, 0x10];
+        let carried_bytes = carried(&bytes);
+        assert!(carried_bytes.starts_with(BYTES_MARK));
+        assert_eq!(bytes_of(&carried_bytes), bytes);
+        assert_eq!(carried(b"{\"q\":\"kettle\"}"), "{\"q\":\"kettle\"}");
+        assert_eq!(bytes_of("caf\u{e9}"), "caf\u{e9}".as_bytes());
+        assert!(carried(b"a\0b").starts_with(BYTES_MARK), "a NUL is no text");
     }
 
     #[test]
