@@ -59,13 +59,53 @@ One site at a time:
 Where the x-ray does not explain a failure, extend it until it does: a finding in the catalogue, the functions that
 decide it in `WHY`, and the log lines that raise it in `xray_log.findings`. Never add a finding to hide one.
 
+## The wiring view: how each route is wired, live
+
+`wiring.py` draws every route of a home at once: each hole of each request sits on a bottom sheet, and a string runs
+from it up to the layer its value comes from (the caller, earlier answers, the session, page storage, the clock, the
+sending script, the page, a person). A dotted arc under the sheet joins two holes of one request where one reads the
+other (`sent`). Everything is read from the files, never typed: a route's `body` (its ways, each an `Expr` and a rung)
+where it has one, else its `graph` (each class mapped to a layer), and `made.jsonl` for the last call's verdict, rung
+and whether a browser ran.
+
+```sh
+scripts/xray/wiring.py serve --home ~/.unbrowse --matrix          # prints http://127.0.0.1:7317/ ; redraws as files change
+scripts/xray/wiring.py serve --home <scratch node folder>          # watch one learn wire itself
+scripts/xray/wiring.py render --matrix --runs 3 --out /tmp/wiring.html   # a snapshot (never into a repository)
+```
+
+`--matrix` reads every `$TMPDIR/unbrowse-test-matrix-<row>-<pid>-<n>/` home, one group per run (pid), newest first, with
+each row's ceiling from `unbrowse-node/app/src/primitives/matrix.json` (this checkout's, then other worktrees'). A home
+may be a node folder or its `routes/` folder (`UNBROWSE_ROUTES`). Standard library only, no build step, no network.
+
+- **Views.** All routes (one segment each, wrapped to the window); one route large, step by step in fill order; side by
+  side, either a route's graph against its body, or two groups (a classifier run against a by-example run) matched by
+  matrix row or by site and goal, with the holes that differ ringed.
+- **Live.** The page polls `/version` (mtimes of every route file and `made.jsonl`) and refetches `/state` when it
+  moves. A hole whose way or rung changed is lit for a few seconds.
+- **Flags**, each a rule, counted at the top: *open* (no way); *fixed, but it moves* (fixed text whose sightings moved
+  between walks, or that the route's own graph strings to a source); *above its ceiling*; *a browser ran*; *rung
+  under-reported* (the last call's rung is below the highest, over the holes, of each hole's cheapest way); *unknown
+  op* (an op not in `expr.rs`, drawn in its own colour, never dropped). The known ops are this file's list plus whatever
+  the checkout's `crates/route/src/expr.rs` declares.
+- **The browser's own headers are folded** into a chip per step: a fixed-text hole whose `tests` sightings all say
+  `browser`, else a fixed-text header from the Fetch standard's browser-set list (stated in the legend).
+- **No secret is shown.** Cookie and stored values by name, a secret slot by name, fixed text over 40 characters or
+  shaped like a token by its shape. A program's source is not in `/state`: the live page fetches it from 127.0.0.1 when
+  you open it, and `render` writes it only with `--source`.
+
+What it cannot show: why a call was or was not picked as the answer. That is decided before any route exists and lives
+in the node's log, not in a route file. The page keeps a labelled panel, *the pick*, for it: give `--log <node.log>`
+(a node started with `SIGN_DEBUG=1`) and each learn's candidates, pick and reasons show there, read by `xray_log.py`.
+No route field marks a person yet, so that layer stays empty.
+
 ## Its tests
 
 ```sh
 python3 -I -m unittest discover -s scripts/xray -p 'test_*.py' -v
 ```
 
-They use a made-up route and log on `shop.example`. They check that a route is read by shape and no value is written
+They use a made-up route and log on `shop.example` (`test_wiring.py` builds its own small routes the same way). They check that a route is read by shape and no value is written
 out, that the log says why a learn began, and that no page is written into a repository. They also check that every
 function of the running engine `WHY` names is in the source. If you rename a function the x-ray points at, that test
 fails until `WHY` follows.
