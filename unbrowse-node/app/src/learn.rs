@@ -3469,11 +3469,9 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         if carries_page && !sends_as_its_own(e, v) {
             return false;
         }
-        if list {
-            asks_by_value(e, v)
-        } else {
-            sends_value(e, v)
-        }
+        (if list { asks_by_value(e, v) } else { sends_value(e, v) })
+        // The page turned the caller's word into the site's code by a table its own script ships: the call sends it.
+        || unbrowse_learn::slice::sent_by_a_shipped_table(trace, e, v)
     };
     if !asked.is_empty() && !e.is_main_document() && !asked.iter().any(sends) {
         // A goal for one thing may be answered by a list that holds it (every coin, for one coin's page): such a call

@@ -137,6 +137,9 @@ pub struct Lab<'a> {
     /// cut from these and run ([`Lab::program`]). None when the walk kept no recording.
     sender: Option<crate::signing::Producer>,
     scripts: Vec<(String, String)>,
+    /// The tables the script that sent the target call ships (`slice::tables`): the site's data, which a page may turn
+    /// the caller's word into its code by with no call made ([`Lab::listed`]). Offered to that one call only.
+    tables: Vec<Vec<serde_json::Value>>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -283,7 +286,7 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new() }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), tables: Vec::new() }
     }
 
     /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
@@ -297,6 +300,12 @@ impl<'a> Lab<'a> {
         self.target_at = Some(at);
         self.sender = sender;
         self.scripts = scripts;
+        self
+    }
+
+    /// The lab offered the tables the sending script of the call [`Lab::reading`] names ships (`slice::tables`).
+    pub fn with_tables(mut self, tables: Vec<Vec<serde_json::Value>>) -> Self {
+        self.tables = tables;
         self
     }
 
@@ -563,6 +572,47 @@ impl<'a> Lab<'a> {
         self.askable(seen, loc, moved).into_iter().flat_map(|(_, name, theirs)| crate::lab::forms::candidates(name, theirs[0], values[0], moved)).collect()
     }
 
+    /// The value is a field of the record, in a table the sending script ships, that another of its fields says the
+    /// caller's word in (the caller says a city, the request sends its code): each table of the script, each record
+    /// holding the value sent, each other field of it equal to, or holding, what the page was asked written some way.
+    /// In a fixed order (the script's tables in its order, a record's fields in theirs), so a body is the same bytes
+    /// written twice. Which field fits is held to every sighting by [`Lab::rebuilds`]; a word one walk cannot tell the
+    /// fields apart by is the first that fits.
+    fn listed(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
+        if self.tables.is_empty() || self.target_at != Some(seen[0].at) {
+            return Vec::new();
+        }
+        let asked = self.askable(seen, loc, moved);
+        let mut out = Vec::new();
+        for rows in &self.tables {
+            for row in rows {
+                let leaves = crate::slots::json_leaves(row);
+                for (take, _) in leaves.iter().filter(|(_, v)| v == values[0]) {
+                    for (at, field) in leaves.iter().filter(|(at, f)| at != take && !f.is_empty()) {
+                        for (_, name, theirs) in &asked {
+                            for hows in writings() {
+                                let written = written(theirs[0], &hows);
+                                let is = || Box::new(written_as(Self::slot(name, theirs[0]), &hows));
+                                let fits = if *field == written {
+                                    route::Fits::Equals { at: at.clone(), is: is() }
+                                } else if written.chars().count() >= 2 && field.to_lowercase() == written.to_lowercase() {
+                                    route::Fits::Holds { at: at.clone(), is: is() }
+                                } else {
+                                    continue;
+                                };
+                                let e = Expr::Lookup { rows: rows.clone(), fits, take: take.clone() };
+                                if !out.contains(&e) {
+                                    out.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Where `kept` formats the caller's value, every other reading that also rebuilds every sighting, and whether
     /// they part on another value ([`crate::lab::forms::left_standing`]).
     fn formats_left(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], kept: &Expr, moved: bool) -> Option<crate::lab::forms::Left> {
@@ -752,9 +802,12 @@ impl<'a> Lab<'a> {
                     .or_else(|| kept(self.holding_inside(&seen, &slot.loc, &values, moved).into_iter().collect()))
                     .or_else(|| kept(self.piece(&seen, &slot.loc, &values, moved)))
                     .or_else(|| kept(self.formatted(&seen, &slot.loc, &values, moved)))
+                    .or_else(|| kept(self.listed(&seen, &slot.loc, &values, moved)))
             };
             if let Some(expr) = of_the_caller(!same) {
-                let mut made = hole(Kind::Callers, vec![way(expr.clone())], None);
+                // A table the site ships is its data, kept on the route as a digest's constant is: rung 1.
+                let rung = u8::from(expr.all().iter().any(|e| matches!(e, Expr::Lookup { .. })));
+                let mut made = hole(Kind::Callers, vec![Way { rung, expr: expr.clone() }], None);
                 made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same);
                 out.push(made);
             } else if same && seen.len() > 1 {
@@ -1325,5 +1378,26 @@ pub(crate) mod tests {
         let d = at(&holes, &query("d"));
         assert_eq!(d.left, None, "the site said which");
         assert_eq!(crate::lab::forms::sends(the_way(d), "date", "2026-12-01").as_deref(), Some("01/12/2026"));
+    }
+
+    /// The caller says a city and the search sends its code, which no call looked up: the page's script ships the
+    /// table. Two walks for two cities each send the code of the record their city is in, and the hole is a lookup of
+    /// that table, which sends a third city's code; a word the table does not list stops the call.
+    #[test]
+    fn the_callers_word_turned_into_the_sites_code_by_a_table_its_script_ships_is_a_lookup() {
+        let walked = |code: &str| trace(vec![call("GET", &format!("https://shop.example/api/search?city={code}&n=2"), &[], None, "{}")]);
+        let (first, second) = (walked("LIS"), walked("OSL"));
+        let walks = [walk(&first, &[("q", "Lisbon")]), walk(&second, &[("q", "Oslo")])];
+        let table = vec![serde_json::json!({ "name": "Lisbon", "code": "LIS" }), serde_json::json!({ "name": "Oslo", "code": "OSL" }), serde_json::json!({ "name": "Porto", "code": "OPO" })];
+        let holes = Lab::new(&walks).reading(0, Vec::new(), Some("5c1d".into()), None, Vec::new()).with_tables(vec![table]).holes(0);
+        let city = at(&holes, &query("city"));
+        assert_eq!(city.kind, Kind::Callers);
+        assert_eq!(city.ways[0].rung, 1, "the site's data kept on the route, as a digest's constant");
+        assert!(matches!(the_way(city), Expr::Lookup { take, .. } if take == "/code"), "{:?}", the_way(city));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Porto").as_deref(), Some("OPO"));
+        assert_eq!(crate::lab::forms::sends(the_way(city), "q", "Atlantis"), None);
+        // Without the table the code is nothing the walks show.
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(at(&holes, &query("city")).kind, Kind::Open);
     }
 }
