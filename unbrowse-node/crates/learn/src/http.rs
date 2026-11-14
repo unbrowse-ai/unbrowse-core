@@ -462,13 +462,13 @@ impl ChromeFetch {
                     return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
                 }
                 let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
-                String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
+                unbrowse_route::wire::reply_read(binary.as_deref().unwrap_or_default(), &self.rt.block_on(read).map_err(ReplayError::Transport)?)
             }
             None => match binary {
                 // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
                 Some(mime) => {
                     let bytes = self.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
-                    unbrowse_route::wire::answer_as_json(&mime, &bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+                    unbrowse_route::wire::reply_read(&mime, &bytes)
                 }
                 None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
             },

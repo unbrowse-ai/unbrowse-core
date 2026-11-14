@@ -828,15 +828,16 @@ impl HarEntry {
             // readers fall back to the page's embedded state blob through
             // `json_body`.
             //
-            // A body recorded in base64 is bytes: kept only where its content type names a codec the engine reads and
-            // it opens exactly (`route::wire::answer_as_json`), as the JSON it holds, which every reader of an answer
-            // reads as it reads any JSON. A call of the route reads the live answer the same way (`http`, `replay`).
+            // A body recorded in base64 is bytes, read as every reply's bytes are (`route::wire::reply_text`): the
+            // JSON a codec the engine reads holds, else its text where it is text (a reply the page's own code
+            // unpacks, recorded as bytes, is still the text that code reads); bytes that are neither are no body. A
+            // call of the route reads the live answer the same way (`http`, `replay`).
             response_body: match self.response.content.encoding.as_deref() {
                 None => self.response.content.text,
                 Some(enc) if enc.eq_ignore_ascii_case("base64") => self.response.content.text.as_deref().and_then(|t| {
                     use base64::Engine;
                     let bytes = base64::engine::general_purpose::STANDARD.decode(t.trim()).ok()?;
-                    unbrowse_route::wire::answer_as_json(self.response.content.mime_type.as_deref().unwrap_or_default(), &bytes)
+                    unbrowse_route::wire::reply_text(self.response.content.mime_type.as_deref().unwrap_or_default(), &bytes)
                 }),
                 Some(_) => None,
             },
@@ -961,6 +962,38 @@ mod tests {
         assert_eq!(e.own_json(), Some(serde_json::json!({ "query": "kettle", "n": 2 })));
         assert_eq!(read("image/png", &encoded).response_body, None);
         assert_eq!(read("application/x-msgpack", "AAAA").response_body, None, "bytes that do not open are no body");
+    }
+
+    /// A reply is read in one place, whether the walk recorded it as text or as bytes: a binary answer of a codec the
+    /// engine reads is the JSON it holds, a reply the page's own code unpacks (recorded as bytes, as the capture keeps
+    /// every reply the page's script read) is its text and reaches the decoder, and a plain reply is itself. Only the
+    /// one no standard reader reads reaches the decoder: the binary answer, read by its codec, never does.
+    #[test]
+    fn a_ciphered_a_binary_and_a_plain_reply_are_each_read_once_in_one_place() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        // {"query": "kettle", "n": 2}, as MessagePack.
+        let mut packed = vec![0x82, 0xa5];
+        packed.extend(b"query");
+        packed.push(0xa6);
+        packed.extend(b"kettle");
+        packed.extend([0xa1, b'n', 0x02]);
+        let har = |mime: &str, text: &str, encoding: &str| format!(r#"{{"log":{{"entries":[{{"request":{{"method":"GET","url":"https://shop.example/api/search?q=kettle","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":"{text}"{encoding}}}}}}}]}}}}"#);
+        let read = |mime: &str, text: &str, encoding: &str| Trace::from_har(&har(mime, text, encoding), Vec::new()).unwrap().exchanges[0].clone();
+        let as_bytes = r#","encoding":"base64""#;
+        let binary = read("application/x-msgpack", &b64(&packed), as_bytes);
+        let ciphered = read("text/plain", &b64(b"@@not-json-not-base64-%%"), as_bytes);
+        let plain = read("application/json", r#"{\"real\":1}"#, "");
+        assert_eq!(ciphered.response_body.as_deref(), Some("@@not-json-not-base64-%%"), "a reply recorded as bytes that is text is its text");
+        let _guard = super::DecodedGuard::set(vec!["function sign(ctx){ return JSON.stringify({ decoded: true }); }".to_string()]);
+        assert_eq!(binary.own_json(), Some(serde_json::json!({ "query": "kettle", "n": 2 })), "a binary answer is the JSON its codec opens, not the decoder's");
+        assert_eq!(plain.own_json(), Some(serde_json::json!({ "real": 1 })), "a plain reply reads as itself");
+        if crate::sandbox::available() {
+            assert_eq!(ciphered.own_json(), Some(serde_json::json!({ "decoded": true })), "only the reply no standard reader reads reaches the decoder");
+        }
+        // A live answer is read by the same rule: the codec's JSON, else the text.
+        assert_eq!(unbrowse_route::wire::reply_read("application/x-msgpack", &packed), binary.response_body.clone().unwrap());
+        assert_eq!(unbrowse_route::wire::reply_read("text/plain", b"@@not-json-not-base64-%%"), "@@not-json-not-base64-%%");
     }
 
     /// A reply a standard reader reads never reaches a decoder: with a learn's decoder set (one that would turn any
