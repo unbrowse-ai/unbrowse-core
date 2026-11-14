@@ -523,7 +523,7 @@ contract RealStackInvariantsTest is RealStackBase {
         }
         _entries.push(keccak256("e1"));
         _entries.push(keccak256("e2"));
-        _entries.push(keccak256("e3")); // no coin: its lines are owed to its contributor, until a bounty launches it
+        _entries.push(keccak256("e3")); // no coin, and none launches it: its lines are owed to its contributor
         bytes32 site = keccak256("site.example");
         for (uint256 i; i < 3; ++i) {
             settlement.setEntry(_entries[i], _actors[i % 2], true);
@@ -588,6 +588,12 @@ contract RealStackInvariantsTest is RealStackBase {
         }
         assertGe(usdc.balanceOf(address(stakes)), owedUsdc);
         assertEq(unb.balanceOf(address(stakes)), 0);
+    }
+
+    /// A bounty never launches a coin (PR #549 review item 2): the entry no contributor launches stays coinless, however
+    /// often it is confirmed or released by use.
+    function invariant_a_bounty_never_launches_a_coin() public view {
+        assertEq(rc.coinOf(_entries[2]), address(0), "a bounty launched a coin");
     }
 
     /// Bounties hold exactly every bounty's unspent amount and what posters may take back.
