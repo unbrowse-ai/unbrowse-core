@@ -1866,7 +1866,9 @@ class RuntimeRefusalTests(unittest.TestCase):
     def test_scratch_node_refuses_it_before_it_writes_anything(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp, "run")
-            done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), str(folder)], env={"PATH": os.environ["PATH"], "PORT": "17899", "SIGNING_PROGRAM": runtime(tmp, False)}, capture_output=True, text=True, timeout=30)
+            # A node that isn't there: were the refusal ever lost, nothing would start.
+            env = {"PATH": os.environ["PATH"], "PORT": "17899", "NODE": str(Path(tmp, "debug", "unbrowse-node")), "SIGNING_PROGRAM": runtime(tmp, False)}
+            done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), str(folder)], env=env, capture_output=True, text=True, timeout=30)
             self.assertFalse(folder.exists(), "nothing written")
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("Node 25", done.stderr)

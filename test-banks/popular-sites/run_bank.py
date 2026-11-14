@@ -1664,6 +1664,26 @@ def one_ask_refusal(node_log, guard_log):
     return None
 
 
+# What sandbox.rs's `permits` and scratch-node.sh try: under the permission model, no child process and no network.
+RUNTIME_HOLDS = 'if(!process.permission||process.permission.has("child"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
+
+
+def runtime_refusal(program=None):
+    """Why the bank can't run with this signing runtime, or None. The node runs a page's code only in a runtime it can hold
+    (no child process, no network), and with any other every page-signed route goes to the browser: a run would measure
+    nothing of the sandbox. The runtime is the one scratch-node.sh gives the node: SIGNING_PROGRAM, else `node` on the path."""
+    program = program or os.environ.get("SIGNING_PROGRAM") or shutil.which("node")
+    if not program:
+        return "no runtime to sign a page's calls in: the bank needs Node 25 or later on the path, or SIGNING_PROGRAM naming one"
+    try:
+        holds = subprocess.run([program, "--permission", "-e", RUNTIME_HOLDS], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        holds = False
+    if holds:
+        return None
+    return f"{program} can't hold a page's code: the bank needs Node 25 or later, whose permission model denies child processes and the network (22.13 to 24 leave the network open, older ones have no such model)"
+
+
 def private_node_refusal(cases, node_home, token_file):
     """Why these cases can't run on this node, or None. A node with `private_network` on is for a test's stub site: a public
     page there could send a route at this machine's own services. Settings are read from the node's home, else the scratch
@@ -1697,7 +1717,7 @@ def command_run(args):
     wanted = args.sites.split(",")
     if len(wanted) > MAX_BATCH:
         raise SystemExit(f"a batch is at most {MAX_BATCH} sites")
-    refusal = (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
+    refusal = runtime_refusal() or (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
     if refusal:
         raise SystemExit(refusal)
     node = Node(args.node, Path(args.token_file).read_text().strip())

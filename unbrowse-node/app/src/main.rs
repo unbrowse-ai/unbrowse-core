@@ -161,7 +161,17 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         };
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &keychain_account(&store::home(), &account_home())).map_err(|e| e.to_string())?))
+    // A folder of the node's own can't always reach the keystore: say what else it can do.
+    let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+}
+
+/// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
+/// it, and one not there yet would be named one way on its first run and another on every run after.
+fn root_account() -> String {
+    let home = store::home();
+    let _ = unbrowse_files::private::dir_at(&home);
+    keychain_account(&home, &account_home())
 }
 
 const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
@@ -196,19 +206,19 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
-/// its own (a scratch `UNBROWSE_HOME`) whose owner asked for one (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with
-/// no Secret Service to keep it (and, once that file exists, always there).
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a folder that already
+/// holds the key's file, a node in a folder of its own (a scratch `UNBROWSE_HOME`) whose owner asked for one
+/// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with no Secret Service to keep it.
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *IN_FILE.get_or_init(|| {
-        // A folder that isn't the owner's own (`~/.unbrowse`) may keep its key in itself: the system's keystore item is
-        // one per user, not per folder, so a node under another folder that read it would be the owner's node under a
-        // second name (`takes_keychain_key`), and a machine with no default keychain in that folder refuses it
-        // outright. A plain file is a weaker place for a real key, so a release build does that only when asked.
+        // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
+        // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
+        // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
+        // asked, or when the file is already there.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
         let has_file = store::home().join("root.key").exists();
@@ -216,16 +226,26 @@ fn root_in_file() -> bool {
     })
 }
 
-/// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
-/// keystore, where another process of this user can't simply read it, except on a machine with no keystore to keep it
-/// (`no_keystore`) and in a folder of the node's own whose owner asked for a file (`asked`).
+/// The rule `root_in_file` decides by. A dev build's key is always a file, and a key's file already in the folder
+/// (`has_file`) is always the key: a node that turned from it to the keystore would come up as someone else. Otherwise
+/// a release build's key is in the system's keystore, where another process of this user can't simply read it, except
+/// on a machine with no keystore to keep it (`no_keystore`) and in a folder of the node's own whose owner asked for a
+/// file (`asked`).
 fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, no_keystore: impl FnOnce() -> bool) -> bool {
-    dev || (!the_owners && asked) || (cfg!(target_os = "linux") && has_file) || no_keystore()
+    dev || has_file || (!the_owners && asked) || no_keystore()
 }
 
-/// The keystore account a node in `home` keeps its root key under.
-fn keychain_account(_home: &std::path::Path, _user_home: &std::path::Path) -> String {
-    KEYCHAIN_ACCOUNT.to_string()
+/// The keystore account a node in `home` keeps its root key under. The owner's own folder (`~/.unbrowse`) keeps the
+/// account it always had. The keystore's item is one per account, not per folder, so any other folder gets an account
+/// of its own, named for the folder as the system resolves it: a node there is never the owner's node under a second
+/// name, and nothing it writes or replaces is an item of the owner's.
+fn keychain_account(home: &std::path::Path, user_home: &std::path::Path) -> String {
+    if takes_keychain_key(home, user_home) {
+        return KEYCHAIN_ACCOUNT.to_string();
+    }
+    use sha2::Digest;
+    let at = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    format!("{KEYCHAIN_ACCOUNT}@{}", hex::encode(&sha2::Sha256::digest(at.to_string_lossy().as_bytes())[..8]))
 }
 
 /// The keystore account a restore keeps the key it replaced under: beside the root key's own.
@@ -657,7 +677,7 @@ fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrows
         let dir = if DEV { store::home().join("devnet") } else { store::home() };
         return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&keychain_account(&store::home(), &account_home()), &previous.to_string()))?))
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
 
 fn restored(done: unbrowse_core::Restored) -> RestoreView {

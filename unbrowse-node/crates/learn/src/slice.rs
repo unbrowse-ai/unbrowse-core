@@ -206,7 +206,7 @@ fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
         });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
         // The helper reads a site's scripts: it is held as the sandbox's children are, reading its own folder alone.
-        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir), false)?
+        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
             .arg(dir.join("helper.js"))
             .arg(dir.join("spec.json"))
             .current_dir(&dir)
@@ -732,7 +732,8 @@ mod tests {
     /// call it is made with is known.
     #[test]
     fn a_module_is_parsed_as_a_module() {
-        if crate::sandbox::runtime().is_none() {
+        // The parser helper runs only in a runtime that can be held (`sandbox::contained`).
+        if !crate::sandbox::available() {
             return;
         }
         let module = r#"import { md5 } from "./hash.js";

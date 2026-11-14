@@ -13,7 +13,6 @@
 //! bundle on disk. A machine without one answers `None`, and the call goes to the browser as it always did.
 
 use std::collections::HashMap;
-use std::io::BufRead;
 use std::process::{Command, Stdio};
 
 use crate::replay::Request;
@@ -236,7 +235,7 @@ class XHR {
     try { abs = new URL(abs, spec.pageUrl).href; } catch (e) {}
     const said = answered(abs);
     if (said) { this.status = said.status; this.responseText = said.body; this.response = said.body; this._rh = [['content-type', said.mime || 'application/json']]; }
-    else if (net) {
+    else if (spec.line) {
       const self = this;
       if (settleTimer) clearTimeout(settleTimer);
       bridge({ method: text(this._m || 'GET').toUpperCase(), url: abs, headers: this._h, body: this._b })
@@ -276,21 +275,34 @@ const fire = (type) => {
   if (l) for (const f of l.slice()) { try { f(e); } catch (_) {} }
 };
 // The page's own network: a fetch it makes while signing is answered by the node (its session, its transport, its
-// rule), never by this process, so the request leaves as the client the token is bound to.
-const net = spec.netPort ? require('net') : null;
+// rule), never by this process, so the request leaves as the client the token is bound to. The ask is a line of this
+// process's own answer, which the node reads as it is written, and the node's reply a line on its stdin: this process
+// opens no socket, and is given no network to open one on.
+const waiting = new Map();
+let asks = 0;
+if (spec.line) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    buf += d;
+    for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+      let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {}
+      buf = buf.slice(i + 1);
+      const finish = v && waiting.get(v.id);
+      if (finish) finish(v);
+    }
+  });
+}
 const bridge = (r) => new Promise((resolve) => {
-  if (!net) { resolve(null); return; }
-  const s = net.connect(spec.netPort, '127.0.0.1');
-  let buf = ''; let done = false;
-  const finish = (v) => { if (!done) { done = true; try { s.destroy(); } catch (e) {} resolve(v); } };
+  if (!spec.line) { resolve(null); return; }
+  const id = ++asks;
   // A slow answer is not a failed one: the parent's own deadline bounds the run.
   // A lazily loaded chunk may be hundreds of kilobytes over a fresh TLS handshake: give the line the settle budget,
   // not four seconds, or a chunk the page needs reads as a failed load.
-  s.setTimeout(Math.max(10000, Number(spec.settleMs) || 0));
-  s.on('connect', () => s.write(JSON.stringify(Object.assign({ token: spec.netToken }, r)) + '\n'));
-  s.on('data', (d) => { buf += d; const i = buf.indexOf('\n'); if (i >= 0) { let v = null; try { v = JSON.parse(buf.slice(0, i)); } catch (e) {} finish(v); } });
-  s.on('timeout', () => finish(null));
-  s.on('error', () => finish(null));
+  const timer = setTimeout(() => finish(null), Math.max(10000, Number(spec.settleMs) || 0));
+  const finish = (v) => { if (waiting.delete(id)) { clearTimeout(timer); resolve(v); } };
+  waiting.set(id, finish);
+  try { process.stdout.write(JSON.stringify(Object.assign({ ask: id }, r)) + '\n'); } catch (e) { finish(null); }
 });
 // A response a page's streaming reader can read: the body as a ReadableStream of one chunk, as a fetch's response is.
 // A server-sent-events call (`FlightListSearchSSE`) reads `response.body.getReader()`; without a body the page stops at
@@ -542,7 +554,7 @@ const doFetch = async (input, init) => {
   try { abs = new URL(String(url), spec.pageUrl).href; } catch (e) {}
   const said = answered(abs);
   if (said) return responseOf({ status: said.status, body: said.body, headers: [['content-type', said.mime || 'application/json']] });
-  if (net) {
+  if (spec.line) {
     // A call in flight is a page still working: the answer stays open until the node has answered it.
     if (settleTimer) clearTimeout(settleTimer);
     const r = await bridge({ method: text(i.method || 'GET').toUpperCase(), url: abs, headers: headersOf(i.headers), body: i.body == null ? null : text(i.body) });
@@ -1411,32 +1423,28 @@ pub(crate) fn runtime() -> Option<String> {
 
 /// Whether this machine can run a bundle at all: it has a runtime, and one that can be held (`contained`).
 pub fn available() -> bool {
-    runtime().is_some_and(|r| permits(&r).0)
+    runtime().is_some_and(|r| permits(&r))
 }
 
-/// What the runtime can be denied: whether it has Node's permission model (`--permission`: no filesystem, child
-/// process or worker but what a flag grants), and whether that model also closes the network until `--allow-net`
-/// opens it. Asked of the runtime itself, once, whatever it is called: which release has which flag is its business,
-/// Node goes by other names (`nodejs`), and a runtime that takes the flag and doesn't enforce it is not one that has it.
-fn permits(runtime: &str) -> (bool, bool) {
-    static ASKED: std::sync::Mutex<Vec<(String, (bool, bool))>> = std::sync::Mutex::new(Vec::new());
+/// Whether the runtime can be held: it has Node's permission model (`--permission`: no filesystem, child process or
+/// worker but what a flag grants), and under it the network is closed too. Node 25 and later; 22.13 to 24 have the
+/// model and leave the network open, and what a script that got out can reach there is every service on this
+/// machine. Asked of the runtime itself, once, by trying it, whatever it is called: which release denies what is its
+/// business, Node goes by other names (`nodejs`), and a runtime that takes the flag and doesn't enforce it is not one
+/// that has it.
+fn permits(runtime: &str) -> bool {
+    static ASKED: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, known)) = asked.iter().find(|(r, _)| r == runtime) {
         return *known;
     }
-    let denies = |flags: &[&str]| {
-        bare(runtime)
-            .args(flags)
-            .args(["-e", "process.exit(process.permission && !process.permission.has('child') ? 0 : 1)"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    };
-    let known = if denies(&["--permission", "--allow-net"]) { (true, true) } else { (denies(&["--permission"]), false) };
-    if !known.0 {
-        eprintln!("   [sign] {runtime} has no permission model (Node 22.13 and later do): nothing could hold a script that left its context, so no page's code is run in it");
+    // Port 9 answers no one: a runtime that is denied the network says so before it gets that far.
+    const TRIED: &str = "if (!process.permission || process.permission.has('child')) process.exit(1); \
+        const denied = (e) => process.exit(e && e.code === 'ERR_ACCESS_DENIED' ? 0 : 1); \
+        try { require('net').connect(9, '127.0.0.1').on('error', denied).on('connect', () => process.exit(1)); } catch (e) { denied(e); }";
+    let known = bare(runtime).args(["--permission", "-e", TRIED]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !known {
+        eprintln!("   [sign] {runtime} can't be denied child processes and the network (Node 25 and later can): nothing could hold a script that left its context, so no page's code is run in it");
     }
     asked.push((runtime.to_string(), known));
     known
@@ -1456,23 +1464,19 @@ fn bare(runtime: &str) -> Command {
 }
 
 /// A sandbox child's command: the runtime, started with nothing of the node's (`bare`), able to read `reads` and
-/// nothing else, to write nothing, to start no process or worker, and to open the network only when the page has a
-/// line to the node (`net`). None for a runtime that can't be denied these (`permits`): nothing is run in it, and the
-/// caller falls back as it does with no runtime at all. Neither the context a script runs in nor these flags is an
-/// isolate, by the runtime's own account of both: they are what stands behind a script that got out, and why the
-/// node runs no site's page on its own (`door_pass_enabled`).
-pub(crate) fn contained(runtime: &str, reads: &[std::path::PathBuf], net: bool) -> Option<Command> {
-    let (denies, closes_net) = permits(runtime);
-    if !denies {
+/// nothing else, to write nothing, to start no process or worker, and to open no socket: a page's line to the node is
+/// the child's own stdout and stdin (`serve`). None for a runtime that can't be denied these (`permits`): nothing is
+/// run in it, and the caller falls back as it does with no runtime at all. Neither the context a script runs in nor
+/// these flags is an isolate, by the runtime's own account of both: they are what stands behind a script that got
+/// out, and why the node runs no site's page on its own (`door_pass_enabled`).
+pub(crate) fn contained(runtime: &str, reads: &[std::path::PathBuf]) -> Option<Command> {
+    if !permits(runtime) {
         return None;
     }
     let mut cmd = bare(runtime);
     cmd.arg("--permission");
     for dir in reads {
         cmd.arg(format!("--allow-fs-read={}", dir.display()));
-    }
-    if net && closes_net {
-        cmd.arg("--allow-net");
     }
     Some(cmd)
 }
@@ -1498,7 +1502,7 @@ pub(crate) fn random_name() -> std::io::Result<String> {
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A folder for one run's files, which hold the session's cookies and the token of its line to the node: the owner's
+/// A folder for one run's files, which hold the session's cookies and what the page asks the node for: the owner's
 /// alone (0700), under a name nobody can guess, so no one else on the machine can read it or be there first. By the
 /// path the system resolves it to, which is how the runtime's permission flags name a folder.
 pub(crate) fn scratch_dir(kind: &str) -> std::io::Result<std::path::PathBuf> {
@@ -1728,7 +1732,7 @@ fn run_program_in(program: &str, ctx: &serde_json::Value, fingerprint: &serde_js
         let out_path = dir.join("out.json");
         let stdout = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
         // No page and no line to the node: the program's child reads its own folder and nothing else.
-        let mut cmd = contained(&runtime, std::slice::from_ref(&dir), false).ok_or_else(|| "the signing runtime on this machine has no permission model to hold a program in".to_string())?;
+        let mut cmd = contained(&runtime, std::slice::from_ref(&dir)).ok_or_else(|| "the signing runtime on this machine has no permission model to hold a program in".to_string())?;
         if let Some(dom) = dom_module() { cmd.env("UNBROWSE_DOM_MODULE", dom); }
         cmd.arg(dir.join("harness.js"))
             .arg(dir.join("program.js"))
@@ -1849,13 +1853,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = scratch_dir("sign").ok()?;
     let written = (|| -> Option<Run> {
-        // The line the page's own fetches come back through: loopback only, one run, one token.
-        let listener = net.as_ref().and_then(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).ok());
-        let port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
-        let token = match port {
-            Some(_) => Some(random_name().ok()?),
-            None => None,
-        };
+        // The page's site: the only one its line to the node carries an ask to (`answer`).
+        let site = url::Url::parse(page_url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
         let spec = serde_json::json!({
             "pageUrl": page_url,
             "cookies": cookies,
@@ -1863,8 +1862,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             "sessionStorage": storage.session,
             "html": html,
             "fingerprint": fingerprint,
-            "netPort": port,
-            "netToken": token,
+            "line": net.is_some(),
             "answers": answers,
             "bootAll": boot_all,
             "targets": targets.iter().map(|(m, p)| serde_json::json!({ "method": m, "path": p })).collect::<Vec<_>>(),
@@ -1882,7 +1880,7 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         let dom = dom_module().or_else(|| std::env::var("UNBROWSE_DOM_MODULE").ok()).filter(|d| d != "shim");
         let mut reads = vec![dir.clone()];
         reads.extend(dom.as_deref().map(dom_reads).unwrap_or_default());
-        let mut cmd = contained(program, &reads, port.is_some())?;
+        let mut cmd = contained(program, &reads)?;
         // Node evaluates an ES module chunk only with the flag, and a runtime that got here takes Node's flags
         // (`permits`), whatever it is called.
         cmd.arg("--experimental-vm-modules");
@@ -1893,7 +1891,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             .current_dir(&dir)
             .stdout(std::process::Stdio::from(stdout))
             .stderr(if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() { std::process::Stdio::inherit() } else { std::process::Stdio::null() })
-            .stdin(std::process::Stdio::null());
+            // The node's answers to what the page asks of it; a page with no line to the node is told nothing.
+            .stdin(if net.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
         // The unit tests exercise the hand-built shim: a DOM module in the environment (the bank's, a developer's)
         // would change the page they were written against. The child never sees it; the bank's node is its own process.
         #[cfg(test)]
@@ -1909,9 +1908,9 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
         // The page's boot is part of the answer's budget: a page with a hundred chunks takes longer to boot than it
         // takes to settle, and the runtime's own deadline must cover both, or the child is killed mid-boot.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(settle_ms + 70_000);
-        let said_out = match (listener, net, token.as_deref()) {
-            (Some(l), Some(fetch), Some(tok)) => serve(&mut child, l, &out_path, fetch, tok, deadline),
-            _ => wait_out(&mut child, &out_path, deadline),
+        let said_out = match net {
+            Some(fetch) => serve(&mut child, &out_path, fetch, &site, deadline),
+            None => wait_out(&mut child, &out_path, deadline),
         };
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [sign] boot #{} {} ms (ready {} ms, settle {} ms)", n, boot_started.elapsed().as_millis(), ready_ms, settle_ms);
@@ -1922,7 +1921,8 @@ fn run_all(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url: &st
             let head: String = said.chars().take(240).collect();
             eprintln!("   [sign] sandbox raw {} bytes: {head:?}", said.len());
         }
-        let said: serde_json::Value = serde_json::from_str(&said).ok()?;
+        // The answer is the last line: the ones before it are the ready mark and what the page asked of the node.
+        let said: serde_json::Value = serde_json::from_str(said.rsplit('\n').next().unwrap_or_default()).ok()?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             let all: Vec<String> = said.get("requests").and_then(|r| r.as_array()).into_iter().flatten().map(|r| format!("{} {}", r.get("method").and_then(|m| m.as_str()).unwrap_or("?"), r.get("url").and_then(|u| u.as_str()).unwrap_or("?"))).collect();
             let n_all = all.len();
@@ -2019,39 +2019,42 @@ pub(crate) fn sign_page(bundle: &Bundle, page_url: &str, cookies: &str, storage:
     run_all(Some(&program), settle_ms(), bundle, page_url, cookies, storage, html, fingerprint, answers, net, false, targets, None).map(|r| r.calls)
 }
 
-/// Runs the child, answering the page's own fetches on `listener`, until it exits or `deadline` passes.
-fn serve(child: &mut std::process::Child, listener: std::net::TcpListener, out: &std::path::Path, net: &mut Net<'_>, token: &str, deadline: std::time::Instant) -> Option<String> {
-    listener.set_nonblocking(true).ok()?;
+/// Runs the child, answering what the page asks of the node, until it exits or `deadline` passes. An ask is a line
+/// the child writes to its answer (`out`, read here as it grows) and the reply a line on its stdin: the line is the
+/// child's own two ends, which nothing else on the machine can write to or read, so it carries no token and the child
+/// needs no network for it.
+fn serve(child: &mut std::process::Child, out: &std::path::Path, net: &mut Net<'_>, site: &str, deadline: std::time::Instant) -> Option<String> {
+    use std::io::{Read, Write};
+    // Replies are written on a thread of their own: a child that isn't reading (a script in a long loop, a reply
+    // bigger than the pipe holds) must not keep the node past the deadline. It ends when the child's stdin does.
+    let (replies, to_child) = std::sync::mpsc::channel::<String>();
+    let mut stdin = child.stdin.take()?;
+    std::thread::spawn(move || {
+        for reply in to_child {
+            if stdin.write_all(reply.as_bytes()).and_then(|_| stdin.write_all(b"\n")).is_err() {
+                break;
+            }
+        }
+    });
+    let mut written = std::fs::File::open(out).ok()?;
+    let mut unread: Vec<u8> = Vec::new();
     loop {
+        // What the child wrote since the last look: each whole line that is an ask is answered.
+        let _ = written.read_to_end(&mut unread);
+        while let Some(end) = unread.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = unread.drain(..=end).collect();
+            if let Some(reply) = answer(&String::from_utf8_lossy(&line), site, net) {
+                let _ = replies.send(reply);
+            }
+        }
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {}
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
             }
-        }
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                // The listener polls; the connection it hands over must wait for its line. Where an accepted socket
-                // inherits the listener's mode (macOS, the BSDs), a read before the line arrives fails at once and
-                // the page's fetch is dropped unanswered, and an answer bigger than the line's buffer is cut where
-                // the buffer ends.
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                let mut line = String::new();
-                let cloned = s.try_clone().ok();
-                let read = cloned.map(|c| std::io::BufReader::new(c).read_line(&mut line));
-                if read.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|n| *n > 0)) {
-                    let reply = answer(&line, token, net);
-                    let _ = std::io::Write::write_all(&mut s, reply.as_bytes());
-                    let _ = std::io::Write::write_all(&mut s, b"\n");
-                }
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(_) => break,
         }
     }
     std::fs::read_to_string(out).ok()
@@ -2073,15 +2076,22 @@ fn wait_out(child: &mut std::process::Child, out: &std::path::Path, deadline: st
     std::fs::read_to_string(out).ok()
 }
 
-/// One fetch from the page: the caller makes it, and this answers the sandbox with what came back. A line without the
-/// run's token, or one that doesn't parse, is answered empty: the script gets nothing rather than someone else's call.
-fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
-    let empty = || "{\"status\":0,\"headers\":[],\"body\":\"\"}".to_string();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { return empty() };
-    if v.get("token").and_then(|t| t.as_str()) != Some(token) {
-        return empty();
+/// One fetch from the page: the caller makes it, and this is the reply for the sandbox, with the ask's number. None
+/// for a line that is no ask (the ready mark, the answer itself). An ask that names no address gets nothing, and so
+/// does one for a host outside the page's own site (`site`), whoever's route it is: the line carries the node's
+/// session and its place on the network, and a page's code is not given those for anywhere else. Refused here, before
+/// the caller's transport hears of it.
+fn answer(line: &str, site: &str, net: &mut Net<'_>) -> Option<String> {
+    let v = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    let id = v.get("ask")?.as_u64()?;
+    let refused = |why: &str| Some(serde_json::json!({ "id": id, "status": 0, "headers": [], "body": "", "error": why }).to_string());
+    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return refused("the page asked for no address") };
+    if !url.host_str().is_some_and(|host| crate::identity::same_site(host, site)) {
+        if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
+            eprintln!("   [sign] the page asked {url}, which is not on its own site ({site}): refused");
+        }
+        return refused("the page asked for a host outside its own site");
     }
-    let Some(url) = v.get("url").and_then(|u| u.as_str()).and_then(|u| url::Url::parse(u).ok()) else { return empty() };
     let req = Request {
         method: v.get("method").and_then(|m| m.as_str()).unwrap_or("GET").to_string(),
         url,
@@ -2099,18 +2109,21 @@ fn answer(line: &str, token: &str, net: &mut Net<'_>) -> String {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] page call {} {} -> {} in {} ms", req.method, req.url, ex.status, asked_at.elapsed().as_millis());
             }
-            serde_json::json!({
-                "status": ex.status,
-                "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
-                "body": ex.response_body.unwrap_or_default(),
-            })
-            .to_string()
+            Some(
+                serde_json::json!({
+                    "id": id,
+                    "status": ex.status,
+                    "headers": ex.response_headers.iter().map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect::<Vec<_>>(),
+                    "body": ex.response_body.unwrap_or_default(),
+                })
+                .to_string(),
+            )
         }
         Err(why) => {
             if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
                 eprintln!("   [sign] the page asked {}: {why}", req.url);
             }
-            serde_json::json!({ "status": 0, "headers": [], "body": "", "error": why }).to_string()
+            refused(&why)
         }
     }
 }
@@ -2967,7 +2980,7 @@ mod tests {
     /// them, except where they are required (`UNBROWSE_REQUIRE_PERMISSION_TESTS=1`): there it fails them, so a run
     /// that proved nothing is never read as one that passed.
     fn held() -> bool {
-        let can = runtime().is_some_and(|r| permits(&r).0);
+        let can = runtime().is_some_and(|r| permits(&r));
         if !can {
             assert!(std::env::var("UNBROWSE_REQUIRE_PERMISSION_TESTS").map_or(true, |v| v.trim() != "1"), "no runtime with a permission model on this machine, and these tests are required");
             eprintln!("no runtime with a permission model on this machine: what holds a script is not tested");
@@ -3045,7 +3058,7 @@ mod tests {
             (async function () {
                 var got = [];
                 for (var u of ['https://api.shop.example/a', 'https://elsewhere.example/b', 'https://shop.example.evil.example/c', 'http://127.0.0.1:7788/v1/health', 'http://localhost:9222/json']) {
-                    try { var r = await fetch(u); got.push(String(r.status)); } catch (e) { got.push('failed'); }
+                    try { var r = await fetch(u); got.push(String((await r.json()).from || 'nothing')); } catch (e) { got.push('failed'); }
                 }
                 fetch('/api/search', { method: 'POST', headers: { 'x-got': got.join(' ') }, body: '{}' });
             })();
@@ -3057,7 +3070,7 @@ mod tests {
             Ok(crate::trace::Exchange {
                 method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
                 response_headers: vec![("content-type".into(), "application/json".into())],
-                response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
+                response_body: Some(serde_json::json!({ "from": r.url.host_str() }).to_string()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
             })
         };
         let signed = sign_with(Some("node"), 12000, &bundle, "https://www.shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
@@ -3065,7 +3078,8 @@ mod tests {
         let seen = seen.borrow();
         assert!(seen.iter().any(|h| h == "api.shop.example"), "the page's own site answers: {seen:?}");
         assert!(seen.iter().all(|h| crate::identity::same_site(h, "shop.example")), "the node was asked for another site's host: {seen:?}");
-        assert!(got.starts_with("200 ") && !got[4..].contains("200"), "the page got an answer from outside its site: {got}");
+        // What the page was told: its own site's answer, and for every other host nothing of the node's.
+        assert_eq!(got, "api.shop.example nothing nothing nothing nothing");
     }
 
     /// A runtime that can't be denied anything runs nothing: no page is booted in it, and the call falls back to the
