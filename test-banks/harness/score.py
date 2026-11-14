@@ -9,8 +9,11 @@ WARM = ('second', 'nonsense', 'third', 'row')  # a matrix row's call is warm: it
 def right(run, key, line, judged):
     case = run.meta['cases'][line['case']]
     want = (case.get('expect') or {}).get(line['value']) or ['answered']
-    if (judged.get(key) or {}).get('read') == 'wrong':
-        return False
+    # The agent's reading, where it gave one, is the verdict (gaps.md G9, G12): an answer read as wrong is wrong, and
+    # one read as right is right even where the harness's properties could not tell (a page saying it found nothing).
+    read = (judged.get(key) or {}).get('read')
+    if read:
+        return read == 'right'
     return line['outcome'] in want
 
 
