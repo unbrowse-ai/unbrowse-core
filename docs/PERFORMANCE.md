@@ -29,6 +29,7 @@ measured here and left as it is.
 | Browser processes during one learn (peak) | `ask.sh` peak | 13 (one headless Chrome is 6 to 7 processes; the walk, then the second look and the try overlap) | 6 to 7 (one bare headless Chrome) | 7: one browser at a time per ask | 2× while background work overlaps the walk; awaits the A/B (second look, try) |
 | Browser launches per first ask | `chrome_headless_launch` lines in the run's `guard.log`; now `browser {"launched"…}` in `node.log` and the x-ray's cost strip | 3 (walk, second look, try of the page's controls); on a site that refused the try's empty profile, a fourth (a clean browser in its place), and the try ran until ~50 s after the reply | 1 | 1, plus each probe the A/B keeps | 2 launches; awaits the A/B |
 | A timed-out walk holding the site's profile so the retry queues behind it | *reported* (an ask answered "timed out" while its walk ran on) | not re-measured: the walk is not cancelled when the ask that waited on it gives up | the retry starts at once | the walk ends with the ask, or the retry joins it | open (next) |
+| A browser the node starts through the browser program (a route's browser step, a bridge's visit in the site's profile) | `ps` after the matrix ended | **1 left**: a headless Chrome (12 processes) under an `agent-browser` daemon, profile `~/.unbrowse/profiles/<the matrix's site>`, still up after the test process ended; the node passes no `--idle-timeout`, so it stays until someone closes it | 0 | closed with the node, or idle-closed at the browse sessions' 30 min | open (next): pass the program a stated idle timeout; and the matrix's program browser opens in the real home's profile, not the test's |
 | Browse sessions' idle close | `browse::TAB_IDLE` | 30 min a tab; a browser whose every tab is idle closes whole | — | stated, 30 min | none (stated) |
 | A person's handoff window | `cdp::chrome::HANDOFF_TTL` | closed at 10 min | — | stated, 10 min | none (stated) |
 | Node RSS, idle | `ps -o rss= -p $(cat node.pid)` after start | 32 MB | — | 50 MB | none |
@@ -44,7 +45,7 @@ measured here and left as it is.
 
 | What | How measured | Today | Floor | Budget | Gap |
 |---|---|---|---|---|---|
-| Time to first reply, page never seen | `ask.sh <port> <dir> '{"goal":…,"url":…}'` on a fresh home | 14.8 s and 14.5 s (two public search pages). *Reported* 15 to 54 s on others, one 190 s | 4.1 to 4.5 s: a bare headless Chrome launching, loading the page and settling (`Google Chrome --headless=new --dump-dom --virtual-time-budget=6000`) | floor + 3 s | ~7 s over budget: the walk's own settle (6 s), the pick, a first call. The second look, `hears`, `deaf_to` and relearn walks run before the reply on other pages (*reported*): awaits the A/B |
+| Time to first reply, page never seen | `ask.sh <port> <dir> '{"goal":…,"url":…}'` on a fresh home | 14.8 s and 14.5 s (two public search pages); a third 22.3 s, now 16.8 s (34788707: below). *Reported* 15 to 54 s on others, one 190 s | 4.1 to 4.5 s: a bare headless Chrome launching, loading the page and settling (`Google Chrome --headless=new --dump-dom --virtual-time-budget=6000`) | floor + 3 s | ~7 s over budget: the walk's own settle (6 s), the pick, a first call. The second look, `hears`, `deaf_to` and relearn walks run before the reply on other pages (*reported*): awaits the A/B |
 | A later ask behind a background check | *reported*: waits up to 60 to 90 s on the second look (`api::goal::learn_page` waits for the first call, then `verify_learned`) | not re-measured | 0 | 0 (never waits on a check) | awaits the A/B |
 | Warm route call, a value not called before | the node's own `call … "ms"` in `node.log`, 10 new values | was 221 to 312 ms (median 270): each call built a transport of its own and paid DNS, TCP and TLS again. Now 195 to 213 ms (median 201), the connection reused (9ebc00d1, `calls_to_one_site_share_one_connection`: five calls, one connect) | 40 ms: `curl` of the same request, a new process and connection each time (330 ms the first, DNS cold) | floor + 30 ms | ~4×, inside the node: one request goes out per call (`SENT_LOG=1`), so the rest is the node's own work on the answer, on a debug build; to measure on a release build and profile |
 | Warm route call, a value called before | same, 90 repeats | 37 ms median (the kept reply) | 0.6 ms (an empty MCP round trip) | floor + 50 ms | none |
@@ -56,6 +57,21 @@ measured here and left as it is.
 | The node's start | `scratch-node.sh` start to first `/v1/health` | ≤ 2.1 s (the script polls every 2 s) | — | 1 s | to measure finer |
 | An empty MCP round trip | `mcp.sh … '{"method":"ping"}'` ×3 | 0.5 to 0.9 ms | — | 5 ms | none |
 | The learner on the corpus (pairing calls across walks, the wiring per hole, the digest search) | `docs/COMPLEXITY.md` (harness branch) | see that table | — | linear in the walk | there |
+
+### Time to first reply, by phase
+
+Read from a walk's own capture (each line's `t`) and the node's `call` lines, one search page never seen
+(`ask.sh`, a fresh home). Before 34788707, then after:
+
+| Phase | Before | After | Floor | What it is |
+|---|---|---|---|---|
+| Launch and attach | 1.4 s | 1.4 s | ~1 s (bare Chrome start) | a new browser per walk; the site's open browser is reused when one runs (`browse::browser_in`) |
+| Load to ready | 1.5 s | 1.5 s | the page's own | — |
+| Walk window after ready | 14.1 s | 8.6 s | 0 s once the page's data call has answered | `settle_ms` 6 s, then four nudges 1.5 s apart, each keeping the walk 2.5 s more (8.6 s); before, the browser's own new-tab page's requests held it 5.5 s more (fixed, 34788707). The nudges are how a page that asks for more only on scrolling is learned; ending them early when a nudge does nothing is the next change, measured against the matrix |
+| The learn's own work, walk end to first call | 4.7 s | ~4 s | — | scoring the candidates, the pick, keeping the route, on a debug build: to profile with item 2 |
+| First call | 0.6 s | 0.6 s | curl | — |
+| After the reply | — | — | — | the second look (a second walk) and the try of the page's controls (a third browser) start after it: awaits the A/B |
+| Total | 22.3 s | 16.8 s | 4.1 to 4.5 s | — |
 
 ## Requests and tool calls
 
@@ -96,3 +112,11 @@ flag. Names, counts, sizes and times only, never a value.
 | `cost.reply_bytes` | bytes of the MCP reply text | the named fields, compact |
 | `cost.tools_bytes` | `tools/list` bytes, per session | 12000 |
 | `cost.rss_mb_idle` / `cost.rss_mb_after_100` | node RSS idle and after 100 calls | 50 / no growth |
+
+## Verification of the performance commits (14 November, 072933db)
+
+clippy `-D warnings`: unbrowse-learn and unbrowse-node-app clean; `agent-browser-core` on its own fails with 45 errors,
+none in a line these commits wrote (41 in `session.rs`, dead fields in `chrome.rs`), so they were there before. Learn
+lib 689 passed (6 ignored) with the filler off and on; the app's filters 425 (32 ignored); x-ray 86; the browser
+crate 199 of 200, the failure this branch's own (`closing_all…` closed another test's fake Chrome: fixed in 454dba92,
+then 200 of 200 three times); the matrix with the switch on 25 of 25, and 25 of 25 again on 34788707 (the walk fix), the browser crate 201 of 201. Logs in `~/.unbrowse-xray/audit/verify/`.
