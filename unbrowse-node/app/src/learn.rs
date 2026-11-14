@@ -1052,7 +1052,8 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     let history = history_of(&guard, walk, &w.url);
     // A learn by example reads the sender script's constants from this walk's recording (`the_sender_script`): set
     // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
-    let mut route = with_the_recording(w.recording.clone(), || route_of(&trace, index, what, &w.url, true, &w.probes, &history))?;
+    let stored = stored_of_others(&guard, walk, &w.url);
+    let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(&trace, index, what, &w.url, true, &w.probes, &history)))?;
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
     mint_walked_cookies(&mut route, &trace);
@@ -2327,6 +2328,35 @@ thread_local! {
     static THE_RECORDING: std::cell::RefCell<Option<unbrowse_learn::recording::Recording>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// What each other walk of the page kept in its storage, by the walk it is of (`walked_as`), set by `keep_as`
+    /// around the build beside `THE_RECORDING`: a function of the sending script that reads the page's storage is held
+    /// to each walk with its own. Empty for every other build.
+    static THE_OTHERS_STORED: std::cell::RefCell<Vec<(String, unbrowse_learn::sandbox::Storage)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Which walk a trace is, as `THE_OTHERS_STORED` keys it: the page its main frame went to and how many calls it holds.
+fn walked_as(trace: &Trace) -> String {
+    format!("{}#{}", trace.exchanges.iter().find(|e| e.is_main_document()).map(|e| e.url.as_str()).unwrap_or_default(), trace.exchanges.len())
+}
+
+/// What each other walk of the page in memory kept in its storage, by `walked_as`, where its recording held any.
+fn stored_of_others(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(String, unbrowse_learn::sandbox::Storage)> {
+    walks
+        .iter()
+        .filter(|(k, _)| k.as_str() != id)
+        .filter_map(|(_, w)| Some((walked_as(&w.trace), unbrowse_learn::lab::compile::storage_when_called(w.recording.as_ref()?, url)?)))
+        .collect()
+}
+
+/// `f`, with `stored` the other walks' storage for the build it runs (`THE_OTHERS_STORED`), restored after.
+fn with_the_others_stored<T>(stored: Vec<(String, unbrowse_learn::sandbox::Storage)>, f: impl FnOnce() -> T) -> T {
+    let was = THE_OTHERS_STORED.with(|r| r.replace(stored));
+    let out = f();
+    THE_OTHERS_STORED.with(|r| *r.borrow_mut() = was);
+    out
+}
+
 /// `f`, with `recording` the walk's for the build it runs (`THE_RECORDING`), restored after.
 fn with_the_recording<T>(recording: Option<unbrowse_learn::recording::Recording>, f: impl FnOnce() -> T) -> T {
     let was = THE_RECORDING.with(|r| r.replace(recording));
@@ -2409,11 +2439,12 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // it writes none, the classifier's stands, and says why. The body it writes is kept beside whichever graph stands.
     let mut body = None;
     if again.is_some() && by_example {
-        use unbrowse_learn::lab::compile::{body_by_example, counted, counted_body};
+        use unbrowse_learn::lab::compile::{body_by_example_stored, counted, counted_body};
         // Every walk of the page in hand that made the call, not the newest alone.
         let made_it = |t: &&Trace| t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status));
         let others: Vec<&Trace> = history.iter().map(|(t, _)| t).filter(made_it).collect();
-        let learned = THE_RECORDING.with(|rec| body_by_example(trace, root, &others, is_target, rec.borrow().as_ref()));
+        let others_stored: Vec<Option<unbrowse_learn::sandbox::Storage>> = THE_OTHERS_STORED.with(|s| others.iter().map(|t| s.borrow().iter().find(|(k, _)| *k == walked_as(t)).map(|(_, v)| v.clone())).collect());
+        let learned = THE_RECORDING.with(|rec| body_by_example_stored(trace, root, &others, is_target, rec.borrow().as_ref(), &others_stored));
         match learned {
             Ok(learned) => {
                 // Where a graph says the body, the graph is the body, and every later pass edits it. The body is kept

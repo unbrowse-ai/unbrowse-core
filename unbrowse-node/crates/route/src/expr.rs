@@ -105,6 +105,50 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+    /// A program of the site's own whose reads of the page's world are holes of their own: each thing it read when it
+    /// ran in the page (a cookie, a stored key, the browser's name) is made by its own expression at call time from a
+    /// source the node holds, and handed to the program as the page would have had it. So the program reads what the
+    /// node's session holds, and a read the node cannot answer is known before the program runs. Private, as
+    /// [`Expr::Program`] is.
+    ProgramReading {
+        source: String,
+        reads: Vec<Feed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<serde_json::Value>,
+    },
+}
+
+/// One read a program makes of the page's world, and the expression that answers it at call time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub read: Reach,
+    pub from: Expr,
+}
+
+/// What of the page's world a program reads. The list is closed: a read the evaluator does not know refuses the body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "of", content = "key", rename_all = "snake_case")]
+pub enum Reach {
+    /// A cookie of the page's, by name, as `document.cookie` lists it.
+    Cookie(String),
+    /// A key of the page's local storage.
+    Local(String),
+    /// A key of the page's session storage.
+    Session(String),
+    /// A property of the browser's `navigator`, by name.
+    Navigator(String),
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reach::Cookie(name) => write!(f, "the cookie {name}"),
+            Reach::Local(key) => write!(f, "localStorage {key}"),
+            Reach::Session(key) => write!(f, "sessionStorage {key}"),
+            Reach::Navigator(name) => write!(f, "navigator.{name}"),
+        }
+    }
 }
 
 /// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
@@ -433,6 +477,11 @@ pub trait World {
     fn program(&mut self, _source: &str, _sent: &Built) -> Option<String> {
         None
     }
+    /// The value a program makes for the request as it stands, given what each of its reads came to (None: the page
+    /// would have found nothing there). None from a world that runs no programs.
+    fn program_reading(&mut self, _source: &str, _sent: &Built, _fed: &[(Reach, Option<String>)]) -> Option<String> {
+        None
+    }
 }
 
 /// What an expression came to.
@@ -557,6 +606,8 @@ impl Expr {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
             }
+            // What a program reads is handed to it, not sent.
+            Expr::ProgramReading { reads, .. } if into_digests => reads.iter().for_each(|f| f.from.gather(into_digests, out)),
             _ => {}
         }
     }
@@ -588,6 +639,7 @@ impl Expr {
                 key.rename_steps(rename);
                 of.rename_steps(rename);
             }
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_steps(rename)),
             _ => {}
         }
     }
@@ -617,12 +669,12 @@ impl Expr {
 
     /// Whether the expression reads the request it is part of, so it can only be worked out once the rest is built.
     pub fn reads_the_request(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Whether the expression holds a program.
     pub fn holds_code(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Works the expression out.
@@ -748,6 +800,18 @@ impl Expr {
             Expr::Program { source, .. } => {
                 let sent = cx.sent.ok_or(Why::Unbuilt)?;
                 Is(cx.world.program(source, sent).ok_or(Why::Needs(2))?)
+            }
+            Expr::ProgramReading { source, reads, .. } => {
+                let sent = cx.sent.ok_or(Why::Unbuilt)?;
+                let mut fed = Vec::with_capacity(reads.len());
+                for feed in reads {
+                    let mut inner = Cx { world: &mut *cx.world, host: cx.host, sent: Some(sent) };
+                    fed.push((feed.read.clone(), match feed.from.eval(&mut inner)? {
+                        Is(v) => Some(v),
+                        Unset | Absent => None,
+                    }));
+                }
+                Is(cx.world.program_reading(source, sent, &fed).ok_or(Why::Needs(2))?)
             }
         })
     }

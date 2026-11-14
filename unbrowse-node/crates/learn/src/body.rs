@@ -1207,6 +1207,29 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
         let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
         crate::generated::compute(source, &request, &sent.cookies(), &self.fetch.environment())
     }
+
+    fn program_reading(&mut self, source: &str, sent: &route::Built, fed: &[(route::Reach, Option<String>)]) -> Option<String> {
+        let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
+        // The program sees what its reads were fed and nothing else of the session, as it was held to the walks: the
+        // cookies its feeds hand it, the stored keys, the browser's name; the rest of the sandbox's world is the bare one.
+        crate::generated::compute_reading(source, &request, &[], &crate::generated::Environment::default(), fed)
+    }
+
+    fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+        stored_at_call(self.fetch, area, key)
+    }
+}
+
+/// A value the page keeps in its storage, as the node holds it at call time: the storage the walk's page left, kept
+/// beside the session (`Fetch::environment`). The one seam for a stored value at call time; the learners' own storage
+/// source (`Expr::Stored` at learn and call time) replaces it when it lands.
+pub(crate) fn stored_at_call<F: Fetch + ?Sized>(fetch: &F, area: route::expr::Area, key: &str) -> Option<String> {
+    let env = fetch.environment();
+    let store = match area {
+        route::expr::Area::Local => &env.storage.local,
+        route::expr::Area::Session => &env.storage.session,
+    };
+    store.get(key).cloned()
 }
 
 /// Whether a replay also builds each step's request the other way, and holds the two to each other: in this crate's

@@ -188,6 +188,75 @@ pub fn compute(program: &str, request: &crate::replay::Request, cookies: &[(Stri
     call(program, &context_of(&request.method, request.url.as_str(), body, cookies, &headers), env).ok()
 }
 
+/// The `navigator` property a program read, as the key the sandbox's recorded browser answers it under. None for a
+/// property the sandbox answers from no recording.
+pub fn navigator_key(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "userAgent" => "ua",
+        "language" => "lang",
+        "languages" => "langs",
+        "platform" => "platform",
+        "vendor" => "vendor",
+        "hardwareConcurrency" => "cores",
+        "maxTouchPoints" => "touch",
+        _ => return None,
+    })
+}
+
+/// The environment and the cookies a program runs with when its reads are fed (`route::Expr::ProgramReading`): each
+/// read put where the page's own code finds it — a cookie in the jar `document.cookie` lists, a key in the store it
+/// names, a property on `navigator`. A read fed nothing is taken away, as a page that lacked it would find nothing.
+/// The one function both the learner (holding a program to each walk) and the caller (running it for a call) use, so
+/// what was verified is what runs.
+pub fn fed(env: &Environment, cookies: &[(String, String)], fed: &[(unbrowse_route::Reach, Option<String>)]) -> (Environment, Vec<(String, String)>) {
+    use unbrowse_route::Reach;
+    let mut env = env.clone();
+    let mut cookies = cookies.to_vec();
+    if !env.fingerprint.is_object() {
+        env.fingerprint = serde_json::json!({});
+    }
+    for (read, value) in fed {
+        match read {
+            Reach::Cookie(name) => {
+                cookies.retain(|(k, _)| k != name);
+                if let Some(v) = value {
+                    cookies.push((name.clone(), v.clone()));
+                }
+            }
+            Reach::Local(key) | Reach::Session(key) => {
+                let store = if matches!(read, Reach::Local(_)) { &mut env.storage.local } else { &mut env.storage.session };
+                match value {
+                    Some(v) => store.insert(key.clone(), v.clone()),
+                    None => store.remove(key),
+                };
+            }
+            Reach::Navigator(name) => {
+                let (Some(key), Some(fp)) = (navigator_key(name), env.fingerprint.as_object_mut()) else { continue };
+                match value {
+                    // A list of languages is said as the header says it, one after another.
+                    Some(v) if key == "langs" => fp.insert(key.into(), serde_json::json!(v.split(',').map(|l| l.split(';').next().unwrap_or_default().trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>())),
+                    Some(v) => fp.insert(key.into(), serde_json::Value::String(v.clone())),
+                    None => fp.remove(key),
+                };
+            }
+        }
+    }
+    (env, cookies)
+}
+
+/// [`compute`], for a program whose reads are fed.
+pub fn compute_reading(program: &str, request: &crate::replay::Request, cookies: &[(String, String)], env: &Environment, reads: &[(unbrowse_route::Reach, Option<String>)]) -> Option<String> {
+    let (env, cookies) = fed(env, cookies, reads);
+    compute(program, request, &cookies, &env)
+}
+
+/// What a program read of the page's world when run on one sighting: the sandbox's own names for each read
+/// (`localStorage seed`, `document.cookie`, `navigator.userAgent`, `the clock`, …), the minimal sandbox's. Empty with
+/// no runtime.
+pub fn reads_of(program: &str, sample: &Sample, env: &Environment) -> Vec<String> {
+    crate::sandbox::run_program_read(program, &sample_context(sample), &env.fingerprint, &env.storage).1.read
+}
+
 /// Whether a program embeds one of the values it was shown: the cheapest hardcode, and the one the gate must never
 /// let through. A real producer may carry a constant prefix, but a whole value it reproduced is the answer, not a
 /// computation of it.
@@ -263,15 +332,33 @@ pub fn verify(program: &str, samples: &[Sample], env: &Environment) -> Verdict {
             Err(why) => Verdict::Failed(why),
         };
     }
+    verify_each(program, samples, &vec![env.clone(); samples.len()])
+}
+
+/// [`verify`], with each sighting run in its own environment: a program whose reads of the page's world are fed
+/// ([`fed`]) is held to each walk with what that walk's page had (its storage, its cookies, its browser), and to the
+/// perturbed input with the first walk's. The same judge: every sighting reproduced, no sighting's value carried, an
+/// input it never saw still answered. The minimal sandbox only; a page-shaped environment is one boot for all.
+pub fn verify_each(program: &str, samples: &[Sample], envs: &[Environment]) -> Verdict {
+    if program.trim().is_empty() {
+        return Verdict::Failed("the agent proposed no program".into());
+    }
+    if samples.is_empty() || envs.len() != samples.len() {
+        return Verdict::Failed("no sighting of the value to judge a program by".into());
+    }
+    let proven = samples.len() >= 2;
+    if hardcodes(program, samples) {
+        return Verdict::Failed("the program carries a sighting's own value instead of computing it".into());
+    }
     let mut differs = false;
-    for (n, sample) in samples.iter().enumerate() {
+    for (n, (sample, env)) in samples.iter().zip(envs).enumerate() {
         match call(program, &sample_context(sample), env) {
             Ok(value) if value == sample.expected => {}
             Ok(_) => differs = true,
             Err(why) => return Verdict::Failed(format!("failed on sighting {} of {}: {why}", n + 1, samples.len())),
         }
     }
-    match call(program, &sample_context(&perturbed(&samples[0])), env) {
+    match call(program, &sample_context(&perturbed(&samples[0])), &envs[0]) {
         Ok(value) if !value.is_empty() => {
             if differs || !proven {
                 Verdict::Differs
