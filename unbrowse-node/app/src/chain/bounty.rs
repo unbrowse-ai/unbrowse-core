@@ -62,9 +62,11 @@ pub async fn bounty_confirm_cap(chain: &Chain, id: u64, entry: FixedBytes<32>) -
     Ok(if quoted.is_zero() { None } else { Some(max_cost(amount, quoted)) })
 }
 
-/// What a confirmation refused for its price (`CostAboveMax`) says. (Stub: the text before blue B-2.)
-pub fn price_moved_error(id: u64, entry: &FixedBytes<32>, most: U256, _capped: bool) -> String {
-    format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay, a bound fixed when it was allowed and never raised for a retry)", unb_f(most))
+/// What a confirmation refused for its price (`CostAboveMax`) says: the bound it was held to, which was fixed when the
+/// confirmation was allowed only if a cap was kept then; otherwise it was the quote when it was sent (blue B-2).
+pub fn price_moved_error(id: u64, entry: &FixedBytes<32>, most: U256, capped: bool) -> String {
+    let bound = if capped { "a bound fixed when it was allowed and never raised for a retry" } else { "the quote when it was sent, with the 1% slippage" };
+    format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay: {bound})", unb_f(most))
 }
 
 /// What a confirmation sends as its `maxCost`: the cap fixed when it was allowed, or the fresh quote's bound if that is
