@@ -326,7 +326,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
     let sent_beside = unbrowse_learn::http::sent_so_far().saturating_sub(sent_before);
     let answer: Result<serde_json::Value, String> = match called {
-        Ok(c) if c.ok => c.data.ok_or_else(|| "the route's call answered nothing".to_string()),
+        Ok(c) if c.ok => the_whole(c.data, c.truncated.as_ref()).ok_or_else(|| "the route's call answered nothing".to_string()),
         Ok(c) => Err(c.error.unwrap_or_else(|| "the route's call failed".into())),
         Err(e) => Err(e),
     };
@@ -352,6 +352,14 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         }
     };
     Ok(Confirmation { verdict, standing, sent_beside, answer: browsers })
+}
+
+/// The whole answer of a call whose reply carried `data`: a reply cut to the budget a reply carries
+/// (`run::REPLY_BUDGET`) keeps only the first records of each list, and held against the browser's whole answer it
+/// would hold fewer records than the walk's; the whole is read from where the call kept it (`Truncated::whole`). The
+/// cut answer where the whole was not kept.
+fn the_whole(data: Option<serde_json::Value>, cut: Option<&crate::run::Truncated>) -> Option<serde_json::Value> {
+    cut.and_then(|t| t.whole.as_ref()).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).or(data)
 }
 
 /// What the browser's walk for the new value (`second`) answered the agent's ask with: the walk's own call of the
@@ -891,5 +899,22 @@ mod tests {
         assert_eq!(walks_call(None, &paged_route(), &second, &glass()), Some(0));
         let answer = serde_json::from_str::<serde_json::Value>(paged("glass", 1).response_body.as_deref().unwrap()).unwrap();
         assert_eq!(compared(Some(&first), &paged_route(), Ok(&answer), &second, &glass()), Confirmed::Agreed);
+    }
+
+    /// A route's answer over the budget a reply carries is cut to its first records; the comparison reads the whole
+    /// answer the call kept, and the cut one only where none was kept.
+    #[test]
+    fn a_cut_answer_is_compared_whole() {
+        let home = store::scratch_home("confirm-whole");
+        let (whole, cut) = (records("glass"), serde_json::json!({ "query": "glass", "results": [records("glass")["results"][0]] }));
+        let path = home.join("whole.json");
+        std::fs::write(&path, serde_json::to_vec(&whole).unwrap()).unwrap();
+        let t = crate::run::Truncated { kept_bytes: 10, total_bytes: 100, cuts: Vec::new(), whole: Some(path.to_string_lossy().into_owned()), note: String::new() };
+        assert_eq!(the_whole(Some(cut.clone()), Some(&t)), Some(whole.clone()));
+        assert_eq!(the_whole(Some(cut.clone()), None), Some(cut.clone()));
+        let gone = crate::run::Truncated { whole: None, ..t };
+        assert_eq!(the_whole(Some(cut.clone()), Some(&gone)), Some(cut.clone()));
+        let (first, second) = (walk("brass", true), walk("glass", true));
+        assert_eq!(compared(Some(&first), &route(), Ok(&the_whole(Some(cut), Some(&crate::run::Truncated { whole: Some(path.to_string_lossy().into_owned()), ..gone })).unwrap()), &second, &glass()), Confirmed::Agreed);
     }
 }
