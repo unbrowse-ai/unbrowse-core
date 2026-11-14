@@ -5261,7 +5261,7 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         });
         break (route, by);
     };
-    try_the_page_later(&route);
+    try_the_page_later(&route, "learn::pick_and_keep");
     Ok((route, by))
 }
 
@@ -5307,12 +5307,19 @@ fn page_tried(route: &mut Route, trace: Option<&Trace>, now: u64) {
     }
 }
 
-/// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found.
-fn try_the_page_later(route: &Route) {
-    if !cfg!(test) && page_try_due(route, store::now()) {
+/// Tries the route's page in the background, so the reply isn't held for it: the next call has what it found. `at` is
+/// the function that asked for the try, as a held try says it.
+fn try_the_page_later(route: &Route, at: &str) {
+    if !cfg!(test) && page_try_starts(route, store::now(), at) {
         let id = route.id.clone();
         std::thread::spawn(move || try_the_page(&id));
     }
+}
+
+/// Whether a try of `route`'s page starts now: it is due (`page_try_due`), and tries are not held
+/// (`UNBROWSE_NO_TRY`). Only a try that was due is said as held.
+fn page_try_starts(route: &Route, now: u64, at: &str) -> bool {
+    page_try_due(route, now) && !own_asks::held_at(own_asks::Ask::Try, at)
 }
 
 /// A call of `route` passed: a route in use whose page a try didn't read is worth trying again, within the same bounds. A
@@ -5320,7 +5327,7 @@ fn try_the_page_later(route: &Route) {
 /// start browsers for every old route at once.
 pub(crate) fn try_the_page_again(route: &Route) {
     if route.page_tries.at > 0 {
-        try_the_page_later(route);
+        try_the_page_later(route, "run::call (learn::try_the_page_again)");
     }
 }
 
@@ -5862,7 +5869,7 @@ fn keep_browsed(mut route: Route, site: &str, who: &str, id: &str, eye: Sink) ->
         steps: route.steps,
         inputs: route.inputs.iter().map(|i| i.name.clone()).collect(),
     });
-    try_the_page_later(&route);
+    try_the_page_later(&route, "learn::keep_browsed");
     Ok(route)
 }
 
@@ -10924,5 +10931,21 @@ mod own_ask_tests {
         assert!(checking.route.checked.is_none() && checking.said.contains("shrinking is held"));
         let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: shrink at ")).collect();
         assert_eq!(at, ["learn::mint_trial_as_walked", "learn::checked::checked_with"]);
+    }
+
+    /// A held try of the page starts no browser: a route whose try is due is not tried, and says so once; one whose
+    /// try is not due says nothing.
+    #[test]
+    fn a_held_try_starts_no_browser() {
+        let due = a_route_on("try-held.example");
+        let now = PAGE_TRY_GAP + 1;
+        assert!(page_try_starts(&due, now, "a test"), "unheld, the try is due and starts");
+        let (started, said) = holding(Ask::Try, || page_try_starts(&due, now, "a test"));
+        assert!(!started);
+        assert_eq!(said, vec!["   [own-ask] held: try at a test".to_string()]);
+        let mut tried = due.clone();
+        tried.tried_page = true;
+        let (started, said) = holding(Ask::Try, || page_try_starts(&tried, now, "a test"));
+        assert!(!started && said.is_empty(), "a try that was not due is not counted as held");
     }
 }
