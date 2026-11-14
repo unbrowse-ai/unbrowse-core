@@ -688,7 +688,7 @@ function siteHtml(site) {
     (g.cycles.length ? `<h4>Cycles</h4><ul class="small">${g.cycles.map(c => '<li>' + c.map(k => E(nodeName(g, k))).join(' → ') + '</li>').join('')}</ul>` : '') +
     `<details><summary>what the files do not record</summary><ul class="small">${g.not_recorded.map(x => '<li>' + E(x) + '</li>').join('')}</ul></details></div>`;
 }
-function thingRow(x) { return `<tr><td>${E(x.kind)}</td><td><code>${E(x.name)}</code></td><td>${x.step == null ? '' : '#' + x.step}</td><td class="small mute">${E(x.place || x.why || '')}${x.how ? ' (' + E(x.how) + ')' : ''}</td></tr>`; }
+function thingRow(x) { return `<tr><td>${E(x.kind)}</td><td><code>${E(x.name)}</code></td><td>${(x.steps || []).map(n => '#' + n).join(' ')}</td><td class="small mute">${E(x.place || x.why || '')}${x.how ? ' (' + E(x.how) + ')' : ''}</td></tr>`; }
 function openEdge(i) {
   const g = siteGraph(UI.site); if (!g) return; const e = g.edges[i];
   const ev = e.evidence.map(x => `<tr><td><code>${E(x.name)}</code></td><td>${x.giver_step == null ? '' : '#' + x.giver_step} ${E(x.why || '')}</td><td>#${E(x.taker_step)} ${E(x.at || '')}${x.how ? ' (' + E(x.how) + ')' : ''}</td></tr>`).join('');
@@ -700,8 +700,8 @@ function openGNode(k) {
   const g = siteGraph(UI.site); if (!g) return; const n = g.nodes.find(n => n.key === k);
   if (!n) { const d = (g.doors || []).find(d => d.key === k) || {}; $('dbody').innerHTML = `<h3>The door of ${E(d.site)}</h3><p>Met by ${(d.met_by || []).length} route(s); it issues ${E((d.credential || []).join(', ') || 'no named credential')}; earned by ${E((d.earn || []).join(', ') || 'the browser')}.</p>`; $('drawer').classList.add('on'); return; }
   $('dbody').innerHTML = `<h3>${E(n.what || n.id)} <span class="tag">${E(n.state)}</span></h3><p><a href="#" data-one="${E(n.key)}">open its holes</a></p>` +
-    `<h4>Gives</h4><table>${n.gives.map(thingRow).join('') || '<tr><td class="mute">nothing a route records</td></tr>'}</table><h4>Takes</h4><table>${n.takes.map(thingRow).join('')}</table>` +
-    (n.outside.length ? `<h4>From outside the home</h4><table>${n.outside.map(thingRow).join('')}</table>` : '');
+    `<h4>Gives</h4><table>${n.gives.map(thingRow).join('') || '<tr><td class="mute">nothing a route records</td></tr>'}</table><h4>Takes</h4><table>${n.takes.filter(x => !x.outside).map(thingRow).join('') || '<tr><td class="mute">nothing another route gives</td></tr>'}</table>` +
+    (n.takes.some(x => x.outside) ? `<h4>From outside the home</h4><p class="small mute">the jar, the mint or a person: nothing in the home gives these</p><table>${n.takes.filter(x => x.outside).map(thingRow).join('')}</table>` : '');
   $('drawer').classList.add('on');
 }
 
