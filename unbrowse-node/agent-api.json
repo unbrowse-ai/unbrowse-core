@@ -3273,6 +3273,15 @@
       ],
       "additionalProperties": false
     },
+    "OwnerReach": {
+      "title": "OwnerReach",
+      "type": "string",
+      "enum": [
+        "watching",
+        "can_open",
+        "off"
+      ]
+    },
     "PageAnswer": {
       "title": "PageAnswer",
       "type": "object",
@@ -5257,6 +5266,9 @@
         },
         "browser_fetch": {
           "type": "boolean"
+        },
+        "owner": {
+          "$ref": "#/types/OwnerReach"
         }
       },
       "required": [
@@ -5556,7 +5568,7 @@
     },
     {
       "tool": "unbrowse_browse",
-      "description": "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it), and when the page asks for a security code the vault doesn't keep, ask_owner and the owner types it on the page: the first fill on a checkout waits for the owner to approve the payment unless you add --amount <what it costs>, that amount is on the page, and it fits the owner's limit for that card and site; you never see the card. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+      "description": "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. To sign in, fill the password box with a login's reference from unbrowse_logins (fill <ref> vault:<site>:<account>) and the node types the password; to sign up, fill it with vault:new:<site>:<account> and the node makes the password, types it and keeps the login. A page that asks whether a person is there (a box to tick, a puzzle, a picture to pick) is one to try yourself first with unbrowse_challenge. When the page needs the owner (a sign-in to an account that exists and the vault has no login for, a two-step code, a check unbrowse_challenge couldn't pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. ask_owner needs a window the owner can see: unbrowse_whoami's owner says whether one is open (watching), can be opened (can_open) or is kept off this node (off), and where it is off ask_owner is refused at once, so tell the user what you need instead. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it), and when the page asks for a security code the vault doesn't keep, ask_owner and the owner types it on the page: the first fill on a checkout waits for the owner to approve the payment unless you add --amount <what it costs>, that amount is on the page, and it fits the owner's limit for that card and site; you never see the card. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
       "method": "POST",
       "path": "/v1/browse",
       "renamed": [],
@@ -5790,7 +5802,7 @@
     },
     {
       "tool": "unbrowse_logins",
-      "description": "The owner's logins and payment cards in the node's vault, as references only: never a password, a code or a card number. Fill a reference into a page with unbrowse_browse (fill <ref> vault:…) and the node types the secret itself. Each login has ref (vault:<site>:<account>), and code (vault:code:<site>:<account>) when the vault makes its two-step codes. Each card has its label, its last four digits and a reference for each field the vault keeps: number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only when the owner chose to have the vault keep card security codes. Without cvv, when a checkout asks for the code, ask_owner and the owner types it on the page. Filling a card asks the owner first, in their window. A login or card that isn't listed is one the owner hasn't added: ask them.",
+      "description": "The owner's logins and payment cards in the node's vault, as references only: never a password, a code or a card number. Fill a reference into a page with unbrowse_browse (fill <ref> vault:…) and the node types the secret itself. Each login has ref (vault:<site>:<account>), and code (vault:code:<site>:<account>) when the vault makes its two-step codes. Each card has its label, its last four digits and a reference for each field the vault keeps: number, expiry (MM/YY), month, year (YYYY), yy, name, and cvv only when the owner chose to have the vault keep card security codes. Without cvv, when a checkout asks for the code, ask_owner and the owner types it on the page. Filling a card asks the owner first, in their window. To make a new account, you need no login listed: on the site's sign-up page, fill the password box (and the box that asks for it again) with vault:new:<site>:<account>, where account is the username or email you sign up with, and the node makes a password, types it and keeps the login, which is listed here from then on as vault:<site>:<account>. You never see the password and never write one yourself. The reply's sign_up says this too. A login that isn't listed for an account that already exists is one the owner hasn't added, and a card is only ever the owner's: ask them.",
       "method": "GET",
       "path": "/v1/logins",
       "renamed": [],
@@ -5819,11 +5831,15 @@
             "items": {
               "$ref": "#/types/Card"
             }
+          },
+          "sign_up": {
+            "type": "string"
           }
         },
         "required": [
           "logins",
-          "cards"
+          "cards",
+          "sign_up"
         ],
         "additionalProperties": false
       }
@@ -6192,7 +6208,7 @@
     },
     {
       "tool": "unbrowse_whoami",
-      "description": "Which agent key this is: its name, its address and the node it reaches, and whether that node has its browser (browser: present, missing or installing; browser_fetch: whether it fetches the browser itself when a goal needs it). Use it to check you are connected to the node you mean before anything else.",
+      "description": "Which agent key this is: its name, its address and the node it reaches, whether that node has its browser (browser: present, missing or installing; browser_fetch: whether it fetches the browser itself when a goal needs it), and whether the owner can be asked through unbrowse_browse's ask_owner (owner: watching, a window of theirs is open; can_open, none is open and the node opens one when you ask; off, the owner keeps windows off this node and ask_owner is refused, so tell the user what you need instead). Use it to check you are connected to the node you mean before anything else.",
       "method": "GET",
       "path": "/v1/whoami",
       "renamed": [],

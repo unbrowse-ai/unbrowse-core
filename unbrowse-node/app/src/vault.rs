@@ -776,10 +776,21 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, S
         return reveal(keep, keys, &r.site, &r.account);
     }
     if !r.new {
-        return Err(format!("{} isn't in the vault: the owner adds it in the Unbrowse app (Vault)", r.name()));
+        return Err(missing(r));
     }
     let root = RootKey::load(keys).map_err(|e| e.to_string())?;
     Ok(root.password(&r.site, next_counter(&list(), &r.site), 20).to_string())
+}
+
+/// What an agent is told when it names a login the vault doesn't hold: it can make one itself where it is signing up,
+/// and how; only a login for an account that already exists is the owner's to add.
+fn missing(r: &Ref) -> String {
+    format!(
+        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it and keeps the login. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
+        name = r.name(),
+        site = r.site,
+        account = r.account
+    )
 }
 
 /// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
@@ -1329,6 +1340,19 @@ mod tests {
         assert!(removed.is_err(), "the index refused it");
         assert!(list().iter().any(|l| l.site == "shop.example"));
         assert_eq!(keep.get(Slot::Password, "shop.example", "me").unwrap(), "kept");
+    }
+
+    /// A login the vault doesn't hold is not always the owner's to add: the error names the reference that makes it,
+    /// with the site and account the agent asked for, and that reference then works.
+    #[test]
+    fn an_unknown_logins_error_names_the_way_to_create_it() {
+        let keys = with_login();
+        let keep = sealed_apart(&keys);
+        let said = secret_for(&keep, &keys, &Ref::parse("vault:new-shop.example:someone").unwrap()).unwrap_err();
+        assert!(said.contains("vault:new:new-shop.example:someone"), "{said}");
+        assert!(said.contains("sign-up") && said.contains("already exists"), "{said}");
+        let named = Ref::parse("vault:new:new-shop.example:someone").unwrap();
+        assert!(secret_for(&keep, &keys, &named).is_ok(), "the reference the error names makes the login's password");
     }
 
     /// Two accounts on one site are two logins: one found out says nothing of the other, and rotating one moves it past

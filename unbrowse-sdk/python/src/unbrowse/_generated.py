@@ -915,6 +915,7 @@ class Login(_LoginRequired, total=False):
 class LoginsResult(TypedDict):
     logins: List[Login]
     cards: List[Card]
+    sign_up: str
 
 
 class Money(TypedDict):
@@ -1717,6 +1718,7 @@ class _WhoamiRequired(TypedDict):
 class Whoami(_WhoamiRequired, total=False):
     browser: BrowserState
     browser_fetch: bool
+    owner: OwnerReach
 
 
 class WrongPage(TypedDict):
@@ -1731,6 +1733,9 @@ DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
+
+
+OwnerReach = Literal["watching", "can_open", "off"]
 
 
 Retry = Literal["as_is", "check_first", "never"]
