@@ -1419,8 +1419,9 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     node.events.emit("activity", ());
     let (route, by, walk) = out?;
     // The route answers now. Behind the answer it is held to a second walk of the page (`learn::verify_learned`):
-    // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict.
-    if !cfg!(test) {
+    // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict. A held second
+    // look starts no thread and marks no site, so no later ask waits for a verdict.
+    if !cfg!(test) && !learn::own_asks::held_at(learn::own_asks::Ask::SecondLook, "api::goal::learn_page") {
         let (n, who, url, goal, first) = (node.clone(), asked_by, page, wanted, route.clone());
         learn::verification_begins(&url);
         std::thread::spawn(move || {

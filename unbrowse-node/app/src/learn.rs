@@ -4500,8 +4500,12 @@ fn learn_the_page_again(page: &str, goal: &str, who: &str, node: Option<&crate::
     let own = Walks::default();
     let walks = node.map(|n| &n.walks).unwrap_or(&own);
     let (first, _, walk) = learn_goal_walked(walks, page, goal, who, &|_| {}, node).map_err(|e| e.to_string())?;
-    verification_begins(page);
-    verify_learned(walks, page, goal, who, &walk, &first, node);
+    // A held second look keeps the relearn and skips the walk it is held to; the site is never marked as verifying,
+    // so no ask waits for a verdict that never comes.
+    if !own_asks::held_at(own_asks::Ask::SecondLook, "learn::learn_the_page_again") {
+        verification_begins(page);
+        verify_learned(walks, page, goal, who, &walk, &first, node);
+    }
     store::load_route(&first.id).or_else(|| store::took_the_place_of(&first.id)).ok_or_else(|| "the route its second look stood by was let go".to_string())
 }
 
@@ -4559,6 +4563,14 @@ fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
 }
 
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
+    // A held second look walks nothing, and the site's mark is cleared as the end of a look clears it, for a caller
+    // that marked it before asking.
+    if own_asks::held_at(own_asks::Ask::SecondLook, "learn::verify_learned") {
+        if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
+            VERIFYING.locked().remove(&site);
+        }
+        return;
+    }
     // A second look walks the page again and asks the site several times more. On a site that has said it has few
     // asks left, those are the caller's: the route stands as first learned, already held to the site once.
     if !spares(first, SECOND_LOOK_ASKS) {
@@ -6437,6 +6449,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 mod checked;
 mod experiment;
+pub(crate) mod own_asks;
 mod trial;
 
 #[cfg(test)]
@@ -10786,5 +10799,36 @@ mod mint_trial_tests {
             "exchange": 1, "method": "POST", "status": 200, "url": "https://shop.example/api/b", "needs_browser": false, "fields": []
         })).unwrap();
         assert_eq!(walked_value(&trace, &step, "w-payload-source"), Some("two".into()));
+    }
+}
+
+#[cfg(test)]
+mod own_ask_tests {
+    use super::own_asks::{holding, Ask};
+    use super::*;
+
+    /// A plain GET route on `site` that takes one word, `q`, in its query.
+    fn a_route_on(site: &str) -> Route {
+        serde_json::from_value(serde_json::json!({
+            "id": "held", "site": site, "what": "w", "method": "GET", "path": "/api/search",
+            "root": format!("https://{site}/"), "inputs": [], "steps": 1, "browser_assisted": false,
+            "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/search?q=rust"), "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" }] }], "provisional": false }
+        }))
+        .unwrap()
+    }
+
+    /// A second look that is held walks nothing and asks nothing, says so once, and leaves no site waiting for its
+    /// verdict.
+    #[test]
+    fn a_held_second_look_walks_nothing() {
+        let url = "https://second-look-held.example/search?q=rust";
+        let route = a_route_on("second-look-held.example");
+        verification_begins(url);
+        assert!(verifying(url));
+        let ((), said) = holding(Ask::SecondLook, || verify_learned(&Walks::default(), url, "search", "You", "no-such-walk", &route, None));
+        assert_eq!(said, vec!["   [own-ask] held: second-look at learn::verify_learned".to_string()]);
+        assert!(!verifying(url), "no later ask waits for a verdict that never comes");
     }
 }
