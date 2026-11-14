@@ -1201,7 +1201,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     // ---- bounties (spec ch. 8): UNB posted for a site no route answers yet, as a limit order ----
     OwnerCommand {
         name: "bounty_post",
-        description: "Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which launches or buys that entry's coin, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land.",
+        description: "Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which buys that entry's coin once it trades, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land.",
         input: || args(json!({ "site": s(), "amount": num(), "limit": { "type": ["number", "null"] }, "days": { "type": ["number", "null"] } }), &["site", "amount"]),
         returns: || r("BountyDone"),
         sdk_ts: "bountyPost",
@@ -1218,7 +1218,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_confirm",
-        description: "Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it launches or buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, with nothing spent. Never sent twice.",
+        description: "Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, and for an entry whose coin isn't launched yet (a bounty never launches one), with nothing spent. Never sent twice.",
         input: || args(json!({ "id": bounty_id(), "entry": s() }), &["id", "entry"]),
         returns: || r("BountyDone"),
         sdk_ts: "bountyConfirm",
@@ -1236,7 +1236,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
     },
     OwnerCommand {
         name: "bounty_release",
-        description: "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release: it is never the poster's. Anyone may.",
+        description: "Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release. The share of an entry with no coin goes to the poster to take back (bounty_refund): a bounty never launches a coin. Anyone may.",
         input: || args(json!({ "id": bounty_id(), "entry": s() }), &["id", "entry"]),
         returns: || r("BountyDone"),
         sdk_ts: "bountyRelease",
