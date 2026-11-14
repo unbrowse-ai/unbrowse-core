@@ -290,7 +290,7 @@ def call_side(step, sent, block, made, window_ms=3000):
     if made and sent:
         at, ms = (made.get('at') or 0) * 1000, made.get('ms') or 0
         hits = [r for r in sent if same_place(r, host) and str(r.get('method') or '').upper() == method and at - ms - window_ms <= (r.get('at_ms') or 0) <= at + window_ms
-                and (ex is None or r.get('exchange') is None or r.get('exchange') == ex)]
+                and (ex is None or r.get('exchange') is None or r.get('exchange') == ex or r.get('exchange') in (step.get('_also') or ()))]
         if hits:
             r = hits[-1]
             names = [str(h).lower() for h in r.get('headers') or []]
