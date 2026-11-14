@@ -34,6 +34,24 @@ pub struct Row {
     pub ceiling: u8,
     /// Only a person can pass it: the node asks its owner, and never runs it headless.
     pub person: bool,
+    /// The value the row's page is walked with, and the one its route is then called for, where the row is about a
+    /// kind of value a word is not (a date): `kettle` and `teapot` otherwise.
+    #[serde(default)]
+    pub walked: Option<String>,
+    #[serde(default)]
+    pub called: Option<String>,
+}
+
+impl Row {
+    /// The value the row is walked with.
+    pub fn walked(&self) -> &str {
+        self.walked.as_deref().unwrap_or(WALKED)
+    }
+
+    /// The value the row's route is called for.
+    pub fn called(&self) -> &str {
+        self.called.as_deref().unwrap_or(CALLED)
+    }
 }
 
 /// The families every matrix has rows of.
@@ -102,6 +120,25 @@ fn mix(s: &str) -> String {
         h ^= h >> 13;
     }
     format!("{h:08x}")
+}
+
+/// A date written `dd/mm/yyyy`, as `yyyy-mm-dd`: None where it is not a real day written so.
+fn dated(d: &str) -> Option<String> {
+    let parts: Vec<&str> = d.split('/').collect();
+    let [day, month, year] = parts[..] else { return None };
+    if day.len() != 2 || month.len() != 2 || year.len() != 4 {
+        return None;
+    }
+    let (day, month, year): (u32, u32, i32) = (day.parse().ok()?, month.parse().ok()?, year.parse().ok()?);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    (1..=days).contains(&day).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 /// Whether a clock reading a request carries (milliseconds) is the present, give or take ten minutes.
@@ -216,6 +253,9 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             ))
             .into_response()
         }
+        // The caller's date, sent in the site's own written form: the page is asked `2026-03-04`, its call sends the day,
+        // the month and the year with slashes.
+        "date-format" => simple("Search dates", "var p = q.split('-');\nfetch('/api/date-format/search?d=' + enc(p[2] + '/' + p[1] + '/' + p[0])).then(json).then(show);"),
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -303,6 +343,11 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         "session-cookie" => match cookie(&headers, "sid") {
             Some(sid) if site.sessions.contains(&sid) => Json(results(&id, &q)).into_response(),
             _ => refuse("no session the site started"),
+        },
+        // The date read as the page writes it, day first: a date written otherwise is another date, or none.
+        "date-format" => match dated(&get("d")) {
+            Some(iso) => Json(results(&id, &iso)).into_response(),
+            None => refuse("d is not a day written day/month/year"),
         },
         "person-check" => match head(&headers, "x-pass") {
             Some(p) if site.issued.contains(&p) => Json(results(&id, &q)).into_response(),
@@ -475,7 +520,7 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
         };
     }
-    learn_then_call(base, row, WALKED, CALLED)?.passes(row, CALLED)
+    learn_then_call(base, row, row.walked(), row.called())?.passes(row, row.called())
 }
 
 /// Every row of `family`, run: the rows that did not pass, each with why.
@@ -534,6 +579,19 @@ mod tests {
         assert!(signed.text().unwrap().contains("kettle one"));
     }
 
+    /// The date row's site answers only a day written day first, and answers it as the date it names: the date as
+    /// the caller wrote it, or with the day and the month the other way round, is refused or is another date.
+    #[test]
+    fn the_site_answers_a_date_only_as_the_page_writes_it() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let ask = |d: &str| http.get(format!("{base}/api/date-format/search?d={d}")).send().unwrap();
+        assert_eq!(ask("2026-03-04").status(), 403);
+        assert_eq!(ask("03%2F25%2F2026").status(), 403, "no twenty-fifth month");
+        assert!(ask("04%2F03%2F2026").text().unwrap().contains("2026-03-04 two"));
+        assert!(ask("03%2F04%2F2026").text().unwrap().contains("2026-04-03 two"), "the other way round is another date");
+    }
+
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
     /// the route answers for another value with no browser, at the first rung.
     #[test]
@@ -575,7 +633,7 @@ mod tests {
     fn a_row_whose_page_lies_fails_the_matrix() {
         store::scratch_home("matrix-lies");
         let base = site();
-        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false };
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None };
         let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
         assert!(ran.ok, "the lying page's call answers: {ran:?}");
         let verdict = ran.passes(&lies, CALLED);
@@ -671,10 +729,10 @@ mod one_row {
             } else {
                 store::scratch_home(&format!("matrix-{}", r.id));
                 let node = second_look.then(|| crate::testchain::node("matrix"));
-                match learn_then_call_with(&base, &r, WALKED, CALLED, node.as_deref()) {
+                match learn_then_call_with(&base, &r, r.walked(), r.called(), node.as_deref()) {
                     Err(why) => json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": format!("fail: {why}") }),
                     Ok((ran, route)) => {
-                        let verdict = match ran.passes(&r, CALLED) {
+                        let verdict = match ran.passes(&r, r.called()) {
                             Ok(()) => "pass".to_string(),
                             Err(why) => format!("fail: {why}"),
                         };

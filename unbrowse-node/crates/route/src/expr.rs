@@ -105,6 +105,13 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+
+    // Operations added after the first list. An older node does not read a body that holds one, and the route stands
+    // as its graph there (`store::Route::body`).
+    /// The value read as a date, a time or a number written one way (`read`), and written another (`write`): the
+    /// caller's value in the site's format (`format`). A value that does not read so stops the call: the site would
+    /// be sent another date than the caller's.
+    Format { of: Box<Expr>, read: crate::format::Pattern, write: crate::format::Pattern },
 }
 
 /// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
@@ -475,6 +482,8 @@ pub enum Why {
     OtherOrigin { own: String, to: String },
     /// A value the request holds in a list could not be made: a list with a gap is another request.
     Gap,
+    /// The value does not read as the date, the time or the number its way reads.
+    Unread(String),
 }
 
 /// A hole that could not be filled, and why.
@@ -504,6 +513,7 @@ impl std::fmt::Display for Stuck {
             Why::BadUrl(why) => write!(f, "the address does not read: {why}"),
             Why::OtherOrigin { own, to } => write!(f, "an earlier reply handed {own} over to {to}, another origin: the node does not send it there"),
             Why::Gap => write!(f, "a value in a list could not be made, and a list with a gap is another request"),
+            Why::Unread(value) => write!(f, "{value:?} does not read as the date, the time or the number the way reads"),
         }
     }
 }
@@ -545,7 +555,7 @@ impl Expr {
         out.push(self);
         match self {
             Expr::Join { parts, .. } => parts.iter().for_each(|p| p.gather(into_digests, out)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } => of.gather(into_digests, out),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => of.gather(into_digests, out),
             Expr::Swap { within, now, .. } => {
                 within.gather(into_digests, out);
                 now.gather(into_digests, out);
@@ -579,7 +589,7 @@ impl Expr {
                 }
             }
             Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_steps(rename)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } => of.rename_steps(rename),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_steps(rename),
             Expr::Swap { within, now, .. } => {
                 within.rename_steps(rename);
                 now.rename_steps(rename);
@@ -749,6 +759,10 @@ impl Expr {
                 let sent = cx.sent.ok_or(Why::Unbuilt)?;
                 Is(cx.world.program(source, sent).ok_or(Why::Needs(2))?)
             }
+            Expr::Format { of, read, write } => match of.eval(cx)? {
+                Is(v) => Is(crate::format::reformat(&v, read, write).ok_or_else(|| Why::Unread(v.chars().take(40).collect()))?),
+                other => other,
+            },
         })
     }
 }

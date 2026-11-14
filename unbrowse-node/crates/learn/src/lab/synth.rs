@@ -71,6 +71,10 @@ pub struct Hole {
     pub tied: Option<Expr>,
     /// What differed between the sightings this was seen on.
     pub axes: Axes,
+    /// Where more than one reading of the caller's value rebuilds every sighting and they part on another value (a
+    /// day of twelve or less read as a day or as a month): every reading, and the value a next walk is to be asked so
+    /// the site says which ([`crate::lab::forms::Left`]). The hole's first way is the first of them until then.
+    pub left: Option<crate::lab::forms::Left>,
 }
 
 /// How a caller's value may be written where it sits, plainest first.
@@ -552,6 +556,24 @@ impl<'a> Lab<'a> {
             .collect()
     }
 
+    /// The value is what the page was asked, as a date, a time or a number written in the site's own form, whole or
+    /// inside a longer text that is otherwise the same on every sighting ([`crate::lab::forms::candidates`]): both forms read from
+    /// the first sighting, the asked value's and the sent one's.
+    fn formatted(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], moved: bool) -> Vec<Expr> {
+        self.askable(seen, loc, moved).into_iter().flat_map(|(_, name, theirs)| crate::lab::forms::candidates(name, theirs[0], values[0], moved)).collect()
+    }
+
+    /// Where `kept` formats the caller's value, every other reading that also rebuilds every sighting, and whether
+    /// they part on another value ([`crate::lab::forms::left_standing`]).
+    fn formats_left(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str], kept: &Expr, moved: bool) -> Option<crate::lab::forms::Left> {
+        if !kept.all().iter().any(|e| matches!(e, Expr::Format { .. })) {
+            return None;
+        }
+        let standing: Vec<Expr> = self.formatted(seen, loc, values, moved).into_iter().filter(|e| self.rebuilds(e, seen, values, loc)).collect();
+        let walked = kept.slots().first().and_then(|name| self.walks[seen[0].walk].asked.iter().find(|(n, _)| n == name)).map(|(_, v)| v.clone())?;
+        crate::lab::forms::left_standing(&standing, &walked)
+    }
+
     /// The value is a cookie the request carries.
     fn of_the_session(&self, seen: &[Seen<'a>], values: &[&str]) -> Vec<Expr> {
         if values[0].len() < MIN_TRACEABLE || a_plain_word(values[0]) {
@@ -705,7 +727,7 @@ impl<'a> Lab<'a> {
         let mut out = Vec::new();
         for slot in &first.slots {
             let sent: Vec<Option<String>> = (0..self.walks.len()).map(|walk| seen.iter().find(|s| s.walk == walk).and_then(|s| s.slots.iter().find(|t| t.loc == slot.loc)).map(|t| t.value.clone())).collect();
-            let hole = |kind: Kind, ways: Vec<Way>, tied: Option<Expr>| Hole { at: slot.loc.clone(), sent: sent.clone(), kind, ways, tied, axes: seen_on };
+            let hole = |kind: Kind, ways: Vec<Way>, tied: Option<Expr>| Hole { at: slot.loc.clone(), sent: sent.clone(), kind, ways, tied, axes: seen_on, left: None };
             // A cookie is the session's, whatever it holds.
             if let Loc::Cookie(name) = &slot.loc {
                 out.push(hole(Kind::Session, vec![way(Expr::Cookie { name: name.clone(), here: false })], None));
@@ -729,9 +751,12 @@ impl<'a> Lab<'a> {
                     .or_else(|| kept(self.holding(&seen, &slot.loc, &values, moved).into_iter().collect()))
                     .or_else(|| kept(self.holding_inside(&seen, &slot.loc, &values, moved).into_iter().collect()))
                     .or_else(|| kept(self.piece(&seen, &slot.loc, &values, moved)))
+                    .or_else(|| kept(self.formatted(&seen, &slot.loc, &values, moved)))
             };
             if let Some(expr) = of_the_caller(!same) {
-                out.push(hole(Kind::Callers, vec![way(expr)], None));
+                let mut made = hole(Kind::Callers, vec![way(expr.clone())], None);
+                made.left = self.formats_left(&seen, &slot.loc, &values, &expr, !same);
+                out.push(made);
             } else if same && seen.len() > 1 {
                 // The same on walks that differed, and nothing they were asked: not what moved between them.
                 if let Some(cookie) = kept(self.of_the_session(&seen, &values)) {
@@ -1264,5 +1289,41 @@ pub(crate) mod tests {
         assert_eq!(at(&holes, &query("q")).sent, [Some("lamp".to_string()), None]);
         assert_eq!(at(&holes, &query("q")).kind, Kind::Callers, "one sighting reads as one walk does");
         assert_eq!(at(&holes, &query("q")).axes, Axes::default());
+    }
+
+    /// The caller's date, sent in the site's own written form: two walks for two dates, each sent as the day, the
+    /// month and the year with slashes, are one format of the slot, and a call for a third date sends it so.
+    #[test]
+    fn the_callers_date_in_the_sites_format_is_read_from_two_walks() {
+        let walked = |d: &str| trace(vec![call("GET", &format!("https://shop.example/api/slots?d={d}&n=2"), &[], None, "{}")]);
+        let (first, second) = (walked("14%2F03%2F2026"), walked("05%2F11%2F2026"));
+        let walks = [walk(&first, &[("date", "2026-03-14")]), walk(&second, &[("date", "2026-11-05")])];
+        let holes = Lab::new(&walks).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.kind, Kind::Callers);
+        assert!(matches!(the_way(d), Expr::Format { .. }), "{:?}", the_way(d));
+        assert_eq!(crate::lab::forms::sends(the_way(d), "date", "2027-01-31").as_deref(), Some("31/01/2027"));
+        assert_eq!(d.left, None, "a day above twelve and a day below ten leave one reading");
+    }
+
+    /// One walk on the fourth of March: the day and the month could each be the other, and the hole says so, with
+    /// the value a next walk is to be asked. A second walk on that value leaves one reading.
+    #[test]
+    fn a_date_one_walk_cannot_read_says_which_value_would_separate_its_readings() {
+        let walked = |d: &str| trace(vec![call("GET", &format!("https://shop.example/api/slots?d={d}&n=2"), &[], None, "{}")]);
+        let first = walked("04%2F03%2F2026");
+        let alone = [walk(&first, &[("date", "2026-03-04")])];
+        let holes = Lab::new(&alone).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.kind, Kind::Callers);
+        let left = d.left.as_ref().expect("two readings left standing");
+        assert_eq!(left.readings.len(), 2);
+        assert_eq!(left.separates, ("date".to_string(), "2026-03-25".to_string()));
+        let second = walked("25%2F03%2F2026");
+        let walks = [walk(&first, &[("date", "2026-03-04")]), walk(&second, &[("date", "2026-03-25")])];
+        let holes = Lab::new(&walks).holes(0);
+        let d = at(&holes, &query("d"));
+        assert_eq!(d.left, None, "the site said which");
+        assert_eq!(crate::lab::forms::sends(the_way(d), "date", "2026-12-01").as_deref(), Some("01/12/2026"));
     }
 }

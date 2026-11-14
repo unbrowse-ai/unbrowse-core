@@ -1278,6 +1278,9 @@ pub(crate) fn refusal_of(stuck: &route::Stuck, n: usize, step: &Step, built: Opt
         Why::Breaks { part } => (ReplayError::BreaksBody { step: n, url: url(), part: part.clone() }, false),
         Why::BadUrl(why) => (ReplayError::BadUrl(why.clone()), false),
         Why::OtherOrigin { own, to } => (ReplayError::Transport(format!("an earlier answer handed {own} over to {to}, another origin: the node doesn't send it there")), false),
+        // The caller's value is not a date, a time or a number in the form the route reads: nothing is sent, as the
+        // site would be asked for another value than the caller's.
+        Why::Unread(_) => (ReplayError::Refused(stuck.to_string()), false),
     }
 }
 

@@ -16,6 +16,7 @@
 pub mod answer;
 pub mod call;
 pub mod compile;
+pub mod forms;
 pub mod kept;
 pub mod sighting;
 pub mod site;
