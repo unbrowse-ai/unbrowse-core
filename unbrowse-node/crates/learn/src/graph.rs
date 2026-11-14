@@ -1828,9 +1828,13 @@ fn align_with(a: &Trace, b: &Trace, asked: &[String], now: Option<&str>, answere
         // something an earlier answer handed over. One with no such source is the address itself, and two addresses
         // are two calls (`/resource/Search/get/` beside `/resource/Topic/get/`). Asked of the one pair chosen: where
         // a value came from is read from every answer before it.
+        // A value of several words may be written into a path with a mark in place of each space (`desk-lamp`,
+        // `desk_lamp`): the piece is the value all the same.
+        let spaced = |text: &str| text.replace(['-', '_'], " ");
         let is = |piece: &str, value: &str| {
             let plain = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().replace('+', " ");
-            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || plain.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(value))
+            let trimmed = plain.trim_matches(|c: char| !c.is_alphanumeric());
+            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || trimmed.eq_ignore_ascii_case(value) || (value.contains(' ') && spaced(trimmed).eq_ignore_ascii_case(value)))
         };
         let a_value = |x: &str, y: &str| {
             let moved = a.inputs.iter().map(|inp| &inp.value).chain(asked).any(|v| is(x, v)) && now.is_none_or(|w| is(y, w));
