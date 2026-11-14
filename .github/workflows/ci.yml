@@ -168,6 +168,9 @@ jobs:
     defaults:
       run:
         working-directory: unbrowse-node
+    env:
+      # The tests of what holds a page's script fail here, rather than skip, if the runner's Node can't be held.
+      UNBROWSE_REQUIRE_PERMISSION_TESTS: 1
     steps:
       - uses: actions/checkout@v7
         with:
