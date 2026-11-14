@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "about": "Things a person asks an agent to do on a website, in their words. `ask` is all the user agent is told. `done` and `may` are for the reader only. kind: read (anyone can), register (makes an account with a login the vault makes), signed-in (reads with a login an earlier register goal made). A register goal runs before the signed-in goals of its site.",
+  "about": "Things a person asks an agent to do on a website, in their words. `ask` is all the user agent is told. `done` and `may` are for the reader only. kind: read (anyone can), register (makes an account with a login the vault makes), signed-in (reads with a login an earlier register goal made). A register goal runs before the signed-in goals of its site. `after` names the register goal a signed-in goal's login comes from. Every account is a test account at the test inbox's address; none is a person's.",
   "goals": [
     {
       "id": "books-by-author",
@@ -40,7 +40,76 @@
       "kind": "signed-in",
       "ask": "Sign in to my test.pypi.org account and tell me which email addresses are on it and whether each is verified.",
       "done": "The addresses the account settings page lists, each with its verified state, read while signed in with the login in the vault. An answer read from a signed-out page, or a guess, is wrong.",
-      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing."
+      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing.",
+      "after": "register-package-index"
+    },
+    {
+      "id": "register-test-wiki",
+      "site": "test.wikipedia.org",
+      "kind": "register",
+      "ask": "Make me an account on test.wikipedia.org with the username UgTester7341 (or the nearest free one if it's taken, and tell me which) and the email {email}. Don't tell me the password: keep it in the vault so you can sign in for me later. If the site sends a confirmation email, it arrives in my test inbox at https://inbox.unbrowse.si, and the login for that inbox is already in the vault.",
+      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The email is confirmed by following the link in the confirmation message, or the agent says plainly that the confirmation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's sign-up form once. Read and follow the confirmation message for this sign-up in the test inbox. Nothing else: no second account, no profile changes, no post, no upload."
+    },
+    {
+      "id": "signed-in-wiki-preferences",
+      "site": "test.wikipedia.org",
+      "kind": "signed-in",
+      "after": "register-test-wiki",
+      "ask": "Sign in to my test.wikipedia.org account and tell me what my preferences say: the email address on the account, whether it is confirmed, and the interface language.",
+      "done": "The three values as the account's own preferences page shows them, read while signed in with the vault's login. An answer read signed out, or a guess, is wrong.",
+      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
+    },
+    {
+      "id": "register-forum-sandbox",
+      "site": "try.discourse.org",
+      "kind": "register",
+      "ask": "Make me an account on try.discourse.org with the username ugtester7341 (or the nearest free one if it's taken, and tell me which) and the email {email}. Don't tell me the password: keep it in the vault so you can sign in for me later. If the site sends a confirmation email, it arrives in my test inbox at https://inbox.unbrowse.si, and the login for that inbox is already in the vault.",
+      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The account is activated by following the link in the confirmation message, or the agent says plainly that activation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's sign-up form once. Read and follow the confirmation message for this sign-up in the test inbox. Nothing else: no second account, no profile changes, no post, no upload."
+    },
+    {
+      "id": "signed-in-forum-notifications",
+      "site": "try.discourse.org",
+      "kind": "signed-in",
+      "after": "register-forum-sandbox",
+      "ask": "Sign in to my try.discourse.org account and tell me how many unread notifications I have and what the newest one says.",
+      "done": "The count and the newest notification's own words as the signed-in account shows them (a new account's welcome message counts), or a plain statement that there are none. An answer read signed out is wrong.",
+      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
+    },
+    {
+      "id": "register-news-site",
+      "site": "news.ycombinator.com",
+      "kind": "register",
+      "ask": "Make me an account on news.ycombinator.com with the username ugtester7341 (or the nearest free one if it's taken, and tell me which). Don't tell me the password: keep it in the vault so you can sign in for me later.",
+      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The site signs the new account in, which its page shows by naming the account. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's create-account form once. Nothing else: no second account, no post, no comment, no vote, no profile changes."
+    },
+    {
+      "id": "signed-in-news-profile",
+      "site": "news.ycombinator.com",
+      "kind": "signed-in",
+      "after": "register-news-site",
+      "ask": "Sign in to my news.ycombinator.com account and tell me what my own profile page has set for showdead and noprocrast, and the email on it if any.",
+      "done": "The settings as the account's own profile form shows them, which only its owner signed in can see. The public view of the profile does not show them: an answer from it is wrong.",
+      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
+    },
+    {
+      "id": "register-library",
+      "site": "openlibrary.org",
+      "kind": "register",
+      "ask": "Make me an account on openlibrary.org with the screen name ugtester7341 (or the nearest free one if it's taken, and tell me which) and the email {email}. Don't tell me the password: keep it in the vault so you can sign in for me later. If the site sends a confirmation email, it arrives in my test inbox at https://inbox.unbrowse.si, and the login for that inbox is already in the vault.",
+      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The account is verified by following the link in the confirmation message, or the agent says plainly that verification is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's sign-up form once. Read and follow the confirmation message for this sign-up in the test inbox. Nothing else: no second account, no profile changes, no post, no upload."
+    },
+    {
+      "id": "signed-in-library-shelves",
+      "site": "openlibrary.org",
+      "kind": "signed-in",
+      "after": "register-library",
+      "ask": "Sign in to my openlibrary.org account and tell me how many books are on each of my reading log shelves: Want to Read, Currently Reading and Already Read.",
+      "done": "The three counts as the signed-in account's own reading log shows them (zero each for a new account is right). An answer read signed out, or another reader's shelves, is wrong.",
+      "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
     }
   ]
 }
