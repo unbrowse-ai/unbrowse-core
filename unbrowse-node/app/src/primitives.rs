@@ -104,6 +104,11 @@ fn mix(s: &str) -> String {
     format!("{h:08x}")
 }
 
+/// The page's own proof-of-work search, as `/p/pow` runs it inline: read the challenge from the HTML, count up from
+/// zero until SHA-256 of the challenge, a colon and the count opens with three zero hex digits, then send both. The
+/// count is not the page's secret — the server checks the condition, so any count that meets it is accepted.
+const SOLVE: &str = "fetch('/api/pow/challenge').then(json).then(async function (j) {\n       var c = j.challenge, enc2 = new TextEncoder();\n       for (var n = 0; ; n++) {\n         var buf = await crypto.subtle.digest('SHA-256', enc2.encode(c + ':' + n));\n         var hex2 = Array.prototype.map.call(new Uint8Array(buf), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');\n         if (hex2.slice(0, 3) === '000') { fetch('/api/pow/search?q=' + enc(q) + '&c=' + enc(c) + '&n=' + n).then(json).then(show); break; }\n       }\n     });";
+
 /// Whether a clock reading a request carries (milliseconds) is the present, give or take ten minutes.
 fn now_ish(ts: &str) -> bool {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i128).unwrap_or(0);
@@ -169,6 +174,10 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
                show({ results: text.split('\\n').filter(function (l) { return l.indexOf('data: ') === 0; }).map(function (l) { return JSON.parse(l.slice(6)); }) });\n\
              });",
         ),
+        // A value the page searches for rather than computes: a proof-of-work nonce. The page fetches a fresh
+        // challenge, finds the least count whose SHA-256 after the challenge and a colon opens with three zeros, and
+        // sends both. The server checks the condition, not which count the page found.
+        "pow" => simple("Search items", SOLVE),
         // The answer is JSON, encoded again as text.
         "base64-answer" => simple("Search items", "fetch('/api/base64-answer/search?q=' + enc(q)).then(function (r) { return r.text(); }).then(function (t) { show(JSON.parse(atob(t))); });"),
         // The answer is one record a line.
@@ -265,7 +274,7 @@ async fn a_script(Path(name): Path<String>) -> Response {
 async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     let get = |k: &str| asked.get(k).cloned().unwrap_or_default();
     let q = get("q");
-    let site = db.lock().expect("the site's state");
+    let mut site = db.lock().expect("the site's state");
     match id.as_str() {
         "plain" | "frame" | "worker" => Json(results(&id, &q)).into_response(),
         "lies" => Json(results(&id, "kettle")).into_response(),
@@ -330,6 +339,20 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             }
             Json(results(&id, &q)).into_response()
         }
+        "pow" => {
+            let (challenge, nonce) = (get("c"), get("n"));
+            // A challenge answers once: the page is handed a fresh one each load, so the nonce must be searched for
+            // the challenge in front of it, never a nonce the walk already found for an older challenge.
+            if !site.issued.remove(&challenge) {
+                return refuse("the challenge is not one the site issued, or was already answered");
+            }
+            // Any count that meets the condition is one the site accepts: it checks the work, not the page's own count.
+            let digest = hex::encode(Sha256::digest(format!("{challenge}:{nonce}").as_bytes()));
+            if !nonce.bytes().all(|b| b.is_ascii_digit()) || !digest.starts_with("000") {
+                return refuse("the nonce is not a proof of work for the challenge");
+            }
+            Json(results(&id, &q)).into_response()
+        }
         "events" => {
             let body: String = records(&q).iter().map(|r| format!("data: {r}\n\n")).collect();
             ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
@@ -373,6 +396,11 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
             let seed = new_id(&db, "sd_");
             db.lock().expect("the site's state").issued.insert(seed.clone());
             Json(json!({ "seed": seed })).into_response()
+        }
+        ("pow", "challenge") => {
+            let challenge = new_id(&db, "ch_");
+            db.lock().expect("the site's state").issued.insert(challenge.clone());
+            Json(json!({ "challenge": challenge })).into_response()
         }
         ("lookup", "suggest") => {
             let name = asked.get("q").cloned().unwrap_or_default();
@@ -594,6 +622,27 @@ mod tests {
         assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|{vid}"))), 200, "signed as the page signs");
         assert_eq!(ask(&mix(&format!("{ts}|kettle||{vid}"))), 403, "signed without the stored seed");
         assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|"))), 403, "signed without the cookie");
+    }
+
+    /// The proof-of-work row: the site hands a challenge, and answers only a nonce whose hash of the challenge and it
+    /// opens with the zeros it asks. Any such nonce is accepted (the condition is the check), and one that does not
+    /// meet it, or a challenge the site never issued, is refused.
+    #[test]
+    fn the_site_refuses_a_proof_of_work_that_is_not_one() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        // A fresh challenge from the site's own endpoint, each one answering once.
+        let fresh = || {
+            let j: Value = http.get(format!("{base}/api/pow/challenge")).send().unwrap().json().unwrap();
+            j["challenge"].as_str().expect("the site issues a challenge").to_string()
+        };
+        let work = |c: &str| (0u64..).find(|n| hex::encode(Sha256::digest(format!("{c}:{n}").as_bytes())).starts_with("000")).unwrap();
+        let ask = |c: &str, n: String| http.get(format!("{base}/api/pow/search?q=kettle&c={c}&n={n}")).send().unwrap().status();
+        let (c1, c2) = (fresh(), fresh());
+        assert_eq!(ask(&c1, work(&c1).to_string()), 200, "a nonce that is a proof of work answers");
+        assert_eq!(ask(&c1, work(&c1).to_string()), 403, "a challenge already answered is refused: it answers once");
+        assert_eq!(ask(&c2, (work(&c2) + 1).to_string()), 403, "a count that does not meet the condition is refused");
+        assert_eq!(ask("ch_nothing", "0".into()), 403, "a challenge the site never issued is refused");
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,

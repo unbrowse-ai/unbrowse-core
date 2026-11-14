@@ -116,6 +116,50 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+
+    // Searches.
+    /// A value the page searched for rather than made (a proof of work): the least count from zero, in decimal, such
+    /// that the `algo` digest of `before`, the count and `after` starts with `zeros` zero hexadecimal digits. Any such
+    /// count is one the condition accepts, so the evaluator finds its own; the work is bounded ([`most_tries`]), and a
+    /// search past the bound needs the page's own code (rung 2).
+    Solve {
+        algo: Algo,
+        before: Box<Expr>,
+        #[serde(default = "nothing_text", skip_serializing_if = "is_nothing_text")]
+        after: Box<Expr>,
+        zeros: u32,
+    },
+}
+
+fn nothing_text() -> Box<Expr> {
+    Box::new(Expr::text(""))
+}
+
+fn is_nothing_text(e: &Expr) -> bool {
+    matches!(e, Expr::Text { is } if is.is_empty())
+}
+
+/// The most zeros a search is held to: past six hexadecimal digits the work is more than a call waits for.
+pub const MOST_ZEROS: u32 = 6;
+
+/// How many counts a search for `zeros` leading zeros tries before it stops: 64 times the number it takes on average,
+/// so a search fails by chance once in e^64.
+pub fn most_tries(zeros: u32) -> u64 {
+    16u64.saturating_pow(zeros.min(MOST_ZEROS)).saturating_mul(64)
+}
+
+/// How many zero hexadecimal digits `digest` opens with.
+pub fn leading_zeros(digest: &str) -> u32 {
+    digest.chars().take_while(|c| *c == '0').count() as u32
+}
+
+/// The least count from zero whose digest, between `before` and `after`, opens with `zeros` zeros, within
+/// [`most_tries`]. None past the bound, or for more zeros than [`MOST_ZEROS`].
+pub fn solve(algo: Algo, before: &str, after: &str, zeros: u32) -> Option<u64> {
+    if zeros > MOST_ZEROS {
+        return None;
+    }
+    (0..most_tries(zeros)).find(|n| leading_zeros(&algo.hash(&format!("{before}{n}{after}"))) >= zeros)
 }
 
 /// One read a program makes of the page's world, and the expression that answers it at call time.
@@ -606,6 +650,10 @@ impl Expr {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
             }
+            Expr::Solve { before, after, .. } if into_digests => {
+                before.gather(into_digests, out);
+                after.gather(into_digests, out);
+            }
             // What a program reads is handed to it, not sent.
             Expr::ProgramReading { reads, .. } if into_digests => reads.iter().for_each(|f| f.from.gather(into_digests, out)),
             _ => {}
@@ -640,6 +688,10 @@ impl Expr {
                 of.rename_steps(rename);
             }
             Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_steps(rename)),
+            Expr::Solve { before, after, .. } => {
+                before.rename_steps(rename);
+                after.rename_steps(rename);
+            }
             _ => {}
         }
     }
@@ -813,6 +865,10 @@ impl Expr {
                 }
                 Is(cx.world.program_reading(source, sent, &fed).ok_or(Why::Needs(2))?)
             }
+            Expr::Solve { algo, before, after, zeros } => match (before.eval(cx)?, after.eval(cx)?) {
+                (Is(b), Is(a)) => Is(solve(*algo, &b, &a, *zeros).ok_or(Why::Needs(2))?.to_string()),
+                (Is(_), other) | (other, _) => other,
+            },
         })
     }
 }

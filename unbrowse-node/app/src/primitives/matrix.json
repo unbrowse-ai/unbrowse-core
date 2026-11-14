@@ -18,6 +18,7 @@
     { "id": "frame", "family": "contexts", "page": "/p/frame", "ceiling": 0, "person": false, "what": "the call is made by a frame of the page" },
     { "id": "worker", "family": "contexts", "page": "/p/worker", "ceiling": 0, "person": false, "what": "the call is made by a worker of the page" },
     { "id": "person-check", "family": "person", "page": "/p/person-check", "ceiling": 5, "person": true, "what": "nothing is asked for until someone presses a button" },
-    { "id": "signed-reads", "family": "sources", "page": "/p/signed-reads", "ceiling": 2, "person": false, "what": "a header made by a function of the site's own that reads a cookie and a seed the page keeps in its storage" }
+    { "id": "signed-reads", "family": "sources", "page": "/p/signed-reads", "ceiling": 2, "person": false, "what": "a header made by a function of the site's own that reads a cookie and a seed the page keeps in its storage" },
+    { "id": "pow", "family": "sources", "page": "/p/pow", "ceiling": 1, "person": false, "what": "a proof-of-work nonce the page searches for: a count whose hash of the challenge and it opens with zeros" }
   ]
 }
