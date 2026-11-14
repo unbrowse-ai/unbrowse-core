@@ -202,7 +202,7 @@ pub const App = struct {
 
     /// Whether `site`'s ask is a route call's payment: there is no page to watch, only the ask to answer.
     pub fn pageless(a: *App, site: []const u8) bool {
-        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) if (k.pay) |p| if (p.route != null) return true;
+        for (a.asks()) |k| if (std.mem.eql(u8, k.site, site)) if (k.pay) |p| if (p.route.len > 0) return true;
         return false;
     }
 
