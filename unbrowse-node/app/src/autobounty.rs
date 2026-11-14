@@ -13,7 +13,8 @@
 //!   taken back (`bounty_settle`, `bounty_refund`), its own UNB, so an owner who switched the steps off loses nothing to
 //!   waiting. With the steps on, the share of each settled bounty that the use of an entry this wallet lists earned is
 //!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet. A bounty never
-//!   launches a coin: the share of an entry with no coin goes to the poster.
+//!   launches a coin: an entry that had no coin when the bounty was settled gives its share to the poster, so the node
+//!   leaves it alone and spends no gas on it (`bounty_coin_at_settle`).
 //!
 //! - **A line to confirm by (`coin.bounty-confirm`)**, with the steps on or off: confirming needs the poster's own paid,
 //!   counting line on the entry since the bounty was posted (`CoinBounties.NotUsedByPoster`). A call to another
@@ -193,6 +194,10 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
             for (entry, _) in used {
                 let k = key(b.id, &entry);
                 if memory.released.contains(&k) || chain::entry_by_hash(chain_, entry).await.ok().flatten().map(|(c, _)| c) != Some(me) {
+                    continue;
+                }
+                // With no coin at the settle the release would only hand the share to the poster: none is sent.
+                if !chain::bounty_coin_at_settle(chain_, b.id, entry).await.unwrap_or(false) {
                     continue;
                 }
                 // A release refused now (the price isn't steady, or nothing fills at the limit) is tried again on a
