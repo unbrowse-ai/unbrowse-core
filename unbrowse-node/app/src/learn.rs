@@ -1102,7 +1102,7 @@ fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrows
     let Some(answer_step) = route.graph.steps.last() else { return };
     // The answer step's exchange in this trace, by its call (the graph's own `exchange` indexes the lean trace the
     // route was built from, not the walk's full trace): the last matching call the walk made, with a reply.
-    let want = url::Url::parse(&answer_step.url.split('?').next().unwrap_or_default()).ok();
+    let want = url::Url::parse(answer_step.url.split('?').next().unwrap_or_default()).ok();
     let Some(e) = trace.exchanges.iter().rev().find(|e| {
         e.method.eq_ignore_ascii_case(&answer_step.method)
             && want.as_ref().is_some_and(|w| e.url.host_str() == w.host_str() && e.url.path() == w.path())
