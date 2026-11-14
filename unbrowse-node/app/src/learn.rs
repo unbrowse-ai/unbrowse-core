@@ -1483,6 +1483,10 @@ fn mint_trial_as_walked(
     if route.inputs.iter().any(|i| i.default.is_none() && !i.optional) {
         return route;
     }
+    // Held, the route is the chain the walk made: nothing is tried shorter or plainer, and the site is asked nothing.
+    if own_asks::held_at(own_asks::Ask::Shrink, "learn::mint_trial_as_walked") {
+        return route;
+    }
     // The trial asks what the walk did not: a value the request sends moves, so a header bound to the body is wrong.
     let mut inputs: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     if let Some((name, moved)) = moved_input(&route, &inputs) {
@@ -10875,5 +10879,47 @@ mod own_ask_tests {
         assert_eq!(asked, 0, "no made-up value reached the site");
         let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: nonsense at ")).collect();
         assert_eq!(at, ["learn::hears_with", "learn::spaced_with", "learn::held_where_with", "learn::the_calls_address_with", "learn::trial::of_the_address"]);
+    }
+
+    /// The site, failing any test that asks it anything.
+    struct Unasked;
+    impl unbrowse_learn::lab::site::Site for Unasked {
+        fn ask(&mut self, _: &unbrowse_learn::route::Step, _: &unbrowse_learn::route::Built) -> unbrowse_learn::lab::site::Said {
+            panic!("the site was asked")
+        }
+    }
+
+    /// Shrinking held, a route the page signs is not tried plain or shorter, and a route learned by example is not
+    /// put to the four tests and shrunk: it stands as walked, and the site is asked nothing.
+    #[test]
+    fn a_held_shrink_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "page": "https://shrink-held.example/search",
+            "scripts": [{ "url": "https://shrink-held.example/app.js", "body": "headers['x-app']=1" }],
+            "steps": [{
+                "exchange": 0, "method": "POST", "status": 200, "url": "https://shrink-held.example/api/search", "needs_browser": true, "page_signed": true,
+                "page_producers": [{ "loc": { "in": "header", "key": "x-app" }, "producer": { "script": "https://shrink-held.example/app.js", "at": 1 } }],
+                "fields": [{ "loc": { "in": "header", "key": "content-type" }, "class": "constant", "value": "application/json" }]
+            }]
+        }))
+        .unwrap();
+        let mut route = Route::from_graph("r".into(), "search".into(), "https://shrink-held.example/".into(), graph).unwrap();
+        route.browser_assisted = true;
+        let plain = a_route_on("shrink-held.example");
+        let mut asked = 0;
+        let ((kept, checking), said) = holding(Ask::Shrink, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                true
+            };
+            let kept = mint_trial_as_walked(route.clone(), &Trace { exchanges: vec![], inputs: vec![] }, &mut answers, &mut |_| true);
+            (kept, checked::checked_with(&plain, &[], &HashMap::new(), 0, &mut Unasked))
+        });
+        assert_eq!(asked, 0);
+        assert!(kept.graph.steps[0].is_page_signed() && kept.browser_assisted, "the step keeps what the page writes");
+        assert!(checking.route.checked.is_none() && checking.said.contains("shrinking is held"));
+        let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: shrink at ")).collect();
+        assert_eq!(at, ["learn::mint_trial_as_walked", "learn::checked::checked_with"]);
     }
 }
