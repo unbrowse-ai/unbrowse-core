@@ -97,7 +97,7 @@ fn forget(m: &mut Memory, k: &str) {
 /// Keeps the owner's yes to confirming bounty `id` for `entry`, with the most it may pay a coin, read now from the curve:
 /// before the poster's line on the entry is claimed, so before anyone can see a confirmation is coming.
 pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedBytes<32>) -> Result<(), String> {
-    let cap = chain::bounty_confirm_cap(chain_, id, entry).await.ok().flatten();
+    let cap = chain::bounty_confirm_cap(chain_, id, entry).await?;
     let k = key(id, &entry);
     edit(me, |m| {
         m.approved.insert(k.clone());
@@ -107,9 +107,10 @@ pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedByte
     })
 }
 
-/// The cap a yes keeps, as `answer` reads it before anything is kept. (Stub: the behaviour before blue B-3.)
+/// The cap a yes keeps, as `answer` reads it before anything is kept: a read that fails is a 503 and nothing is kept,
+/// so the yes is never kept without a cap for a reason that isn't true (blue B-3). None is no coin trading yet.
 fn yes_cap(read: Result<Option<U256>, String>) -> Result<Option<U256>, Fail> {
-    Ok(read.ok().flatten())
+    read.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("can't read the coin's price now, so nothing was kept: answer again ({e})")))
 }
 
 /// The agent's word on `k` and, with a yes, the owner's approval and its cap, written to the memory together.
@@ -544,6 +545,8 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         let n = now.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet".to_string()))?;
         n.board.bounties.iter().find(|b| b.id == id && b.mine && b.state == "open").cloned().ok_or((StatusCode::NOT_FOUND, format!("bounty {id} isn't an open bounty of your owner's")))?
     };
+    // The cap first: a read that fails keeps nothing and asks the owner nothing (blue B-3).
+    let cap = if does { yes_cap(chain::bounty_confirm_cap(&node.chain, id, entry).await)? } else { None };
     if does {
         if let Some(at) = REFUSED.locked().get(&(id, entry)).copied().filter(|at| store::now() < at + REFUSED_FOR) {
             return Err((
@@ -566,13 +569,7 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     }
     ASKED.locked().remove(&(a.index, id, entry));
     let k = key(id, &entry);
-    edit(me, |m| {
-        m.said.insert(k.clone(), Said { does, by: a.name.clone(), at: store::now() });
-    })
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if does {
-        allow(&node.chain, me, id, entry).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    }
+    edit(me, |m| keep_answer(m, &k, Said { does, by: a.name.clone(), at: store::now() }, cap)).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     // Allowed while the entry's coin wasn't trading: no cap was kept, so the node won't confirm it on its own.
     let capped = cap_of(me, id, &entry).is_some();
     store::log_activity(&store::Activity {
