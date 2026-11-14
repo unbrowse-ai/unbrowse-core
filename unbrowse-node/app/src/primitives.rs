@@ -1158,7 +1158,7 @@ mod one_row {
     /// It passes only where the browse agreed, the third call passed, two walks were made and nothing else was called.
     fn arm_b_line(base: &str, r: &Row) -> Value {
         use learn::own_asks::{held, Ask};
-        let held: Vec<&str> = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try].into_iter().filter(|&a| held(a)).map(Ask::family).collect();
+        let held: Vec<&str> = Ask::EVERY.into_iter().filter(|&a| held(a)).map(Ask::family).collect();
         let mut line = json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "arm": "b", "held": held });
         let ran = match learn_then_confirm(base, r) {
             Ok(ran) => ran,
