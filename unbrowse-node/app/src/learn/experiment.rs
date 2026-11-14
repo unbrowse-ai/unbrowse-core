@@ -30,6 +30,8 @@ pub(super) fn asked_apart(first: &str, second: &str) -> (Vec<String>, Vec<String
 /// The page's address asked for `word` in place of each word it was asked (`values`): in the query under the same
 /// key, and in the path at the same place. A flag, a number or a single letter is no word and stays: a guest count
 /// asked as a nonsense word is another page, not another search. None when the address holds no word to replace.
+/// A path piece that is an asked word inside marks of the site's own is that word's place too: one walk reads the
+/// word out of `chicken-`, and a second walk has to put another back in the same way.
 pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Option<String> {
     let mut u = url::Url::parse(url).ok()?;
     let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2 && values.iter().any(|x| x == v);
@@ -41,9 +43,14 @@ pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Opti
         u.query_pairs_mut().clear().extend_pairs(moved);
     }
     let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
-    if segments.iter().any(|p| a_word(p)) {
+    // A piece that is a word inside the site's own marks (`/search/chicken-`): the word is moved and the marks stay.
+    let marked = |p: &str| {
+        let core = p.trim_matches(|c: char| !c.is_alphanumeric());
+        (core != p && a_word(core)).then(|| p.replacen(core, word, 1))
+    };
+    if segments.iter().any(|p| a_word(p) || marked(p).is_some()) {
         replaced = true;
-        let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { p }).collect();
+        let moved: Vec<String> = segments.into_iter().map(|p| if a_word(&p) { word.to_string() } else { marked(&p).unwrap_or(p) }).collect();
         u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
     }
     // A page may be asked in its fragment, written as a query is (`/search#q=bonds`): the word sits there, and the
@@ -256,6 +263,10 @@ mod tests {
         // The walk that exposed it: a fund site asked in its fragment, which got no second walk at all.
         assert_eq!(for_another_word("https://a.example/search#q=bonds&tab=all", &asked(&["bonds", "all"]), "zqx").as_deref(), Some("https://a.example/search#q=zqx&tab=zqx"));
         assert_eq!(for_another_word("https://a.example/docs#install", &asked(&["install"]), "zqx"), None, "a place on the page is not an ask");
+        // The word inside the site's own marks is moved, and the marks stay; a piece that only resembles it is not.
+        assert_eq!(for_another_word("https://a.example/search/chicken-", &asked(&["chicken"]), "pasta").as_deref(), Some("https://a.example/search/pasta-"));
+        assert_eq!(for_another_word("https://a.example/search/chicken-", &asked(&["chicken"]), "beef stew").as_deref(), Some("https://a.example/search/beef%20stew-"));
+        assert_eq!(for_another_word("https://a.example/search/chickens-", &asked(&["chicken"]), "pasta"), None);
     }
 
     /// The plan a body keeps writes the page for another word as the trial does: from the stored plan alone (its JSON

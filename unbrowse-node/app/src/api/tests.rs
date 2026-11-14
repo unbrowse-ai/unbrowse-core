@@ -2149,3 +2149,142 @@ fn two_answers_differing_only_in_the_asked_words_are_one() {
     assert!(goal::same_answer(&a, &b, &["kindle", "coffee"]));
     assert!(!goal::same_answer(&a, &c, &["kindle", "coffee"]));
 }
+
+/// The walk that exposed it: a shop whose search page writes the caller's word twice, as a piece of its path in the
+/// site's own writing and as a value of its query, and whose call does the same. The route was learned for one word.
+/// An address for another word differed in the piece, the piece was "the query's, never the path's", nothing was
+/// read from it, and the node walked the page again for every word. A piece the step writes the caller's value into
+/// whole is that input's: the address is the route's own page asked another value.
+#[test]
+fn an_address_whose_piece_and_query_both_hold_the_new_word_is_the_routes_own_page() {
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+        "url": "https://www.shop.example/tag/{path[1]}/?data=true&q={q}",
+        "fields": [
+            {"loc": {"in": "path", "key": 0}, "class": "constant", "value": "tag"},
+            {"loc": {"in": "path", "key": 1}, "class": "constant", "value": "lamps"},
+            {"loc": {"in": "query", "key": "data"}, "class": "constant", "value": "true"},
+            {"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "lamps", "secret": false}
+        ],
+        "held": [{"loc": {"in": "path", "key": 1}, "input": "q", "sits": "lamps", "written": "dashed"}]
+    }], "provisional": false}))
+    .unwrap();
+    let route = crate::store::Route::from_graph("r".into(), "search the shop".into(), "https://www.shop.example/tag/lamps/?q=lamps".into(), graph).unwrap();
+    let read = |address: &str| super::goal::path_inputs(&route, &url::Url::parse(address).unwrap());
+    assert_eq!(read("https://www.shop.example/tag/chairs/?q=chairs").get("q").map(String::as_str), Some("chairs"));
+    // Two words, written the site's way in the piece: the value is the words.
+    assert_eq!(read("https://www.shop.example/tag/floor-lamps/?q=floor-lamps").get("q").map(String::as_str), Some("floor lamps"));
+    // Another page of the site is not this one: a piece the step fills from nobody still has to be the page's own.
+    assert!(read("https://www.shop.example/brand/chairs/?q=chairs").is_empty());
+    assert!(read("https://www.shop.example/tag/chairs/more/?q=chairs").is_empty());
+
+    // A site that writes the caller's word inside marks of its own (`/search/lamps-`): the piece moved between the
+    // marks is the page asked another value, and a piece without them is another address.
+    let marked: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false,
+        "url": "https://www.cook.example/search/{path[1]}",
+        "fields": [
+            {"loc": {"in": "path", "key": 0}, "class": "constant", "value": "search"},
+            {"loc": {"in": "path", "key": 1}, "class": "constant", "value": "chicken-"}
+        ],
+        "held": [{"loc": {"in": "path", "key": 1}, "input": "search", "sits": "chicken", "written": "plain"}]
+    }], "provisional": false}))
+    .unwrap();
+    let route = crate::store::Route::from_graph("m".into(), "search recipes".into(), "https://www.cook.example/search/chicken-".into(), marked).unwrap();
+    let read = |address: &str| super::goal::path_inputs(&route, &url::Url::parse(address).unwrap());
+    assert_eq!(read("https://www.cook.example/search/pasta-").get("search").map(String::as_str), Some("pasta"));
+    assert_eq!(read("https://www.cook.example/search/gluten-free-pancakes-").get("search").map(String::as_str), Some("gluten-free-pancakes"));
+    assert!(read("https://www.cook.example/search/pasta").is_empty(), "without the site's mark it is another address");
+    assert!(read("https://www.cook.example/recipes/pasta-").is_empty());
+}
+
+/// The walk that exposed it: a shop's search, learned and shown to hear its caller, asked for a name nobody sells.
+/// The site answered 404, the call was told it had failed, and the page was walked again to learn the call the node
+/// already had: no reply for a quarter of a minute, and on some sites a second route for the same call. Where the
+/// route still answers the value it was learned on, the caller is told at once that the site has nothing for this
+/// one, as a failure and never as an answer.
+#[test]
+fn no_answer_for_another_value_from_a_route_that_hears_is_told_at_once() {
+    use std::collections::HashMap;
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://www.shop.example/find?q={q}",
+        "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "lamps", "secret": false}]
+    }], "provisional": false}))
+    .unwrap();
+    let mut route = crate::store::Route::from_graph("r".into(), "search the shop".into(), "https://www.shop.example/find?q=lamps".into(), graph).unwrap();
+    route.write = false;
+    route.heard = crate::store::Heard { probed: true, ..Default::default() };
+    let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+    let refused = serde_json::json!({"ok": false, "error": "step 1 answered 404"});
+    let mut answers = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "lamps").then(|| serde_json::json!({"items": [{"name": "Lamp"}]}));
+    let mut never_asked = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
+    let told = super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut answers).expect("told at once");
+    assert_eq!(told["ok"], false);
+    assert!(told["error"].as_str().unwrap().contains("404") && told["data"].is_null());
+    // Any other failure may be the site walling new asks: it is healed and learned as before.
+    for other in ["the target answered, but not in the recorded shape", "step 1 (https://www.shop.example/find?q=zqxv) answered 403: Forbidden", "step 1 met the site's door: answered 200"] {
+        assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &serde_json::json!({"ok": false, "error": other}), &mut never_asked).is_none(), "{other}");
+    }
+    // A reply that holds an answer is not this: whether it is the right one is another reader's to say.
+    let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
+    assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &serde_json::json!({"ok": true, "data": {"items": [{"name": "x"}]}}), &mut never).is_none());
+    // The route's own value: its failure is the route's, and the page is learned again.
+    assert!(super::goal::nothing_for_this_value(&route, &said("lamps"), &refused, &mut never).is_none());
+    // A route the site never showed hears its caller may answer its walked request alone: it is learned again.
+    let mut unheard = route.clone();
+    unheard.heard = Default::default();
+    assert!(super::goal::nothing_for_this_value(&unheard, &said("zqxv"), &refused, &mut never).is_none());
+    // The site no longer answers the route's own value either: the route is gone, and the page is learned again.
+    let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+    assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut silent).is_none());
+    // A route that writes is never asked again to find out.
+    route.write = true;
+    assert!(super::goal::nothing_for_this_value(&route, &said("zqxv"), &refused, &mut never).is_none());
+}
+
+/// A search that found nothing has no price to show. An answer for another value that lacks what the goal asks of
+/// each result is the site's answer to that value where the route, asked again for the value it was learned on,
+/// still holds it: the answer is taken, and the page is not walked again to learn from a page with nothing on it
+/// (a walk that once kept the site's sponsored strip as the route and retired the one that answered).
+#[test]
+fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() {
+    use std::collections::HashMap;
+    let goal = "search products with names and prices";
+    let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+        "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://www.shop.example/s?k={k}",
+        "fields": [{"loc": {"in": "query", "key": "k"}, "class": "input", "name": "k", "default": "lamps", "secret": false}]
+    }], "provisional": false}))
+    .unwrap();
+    let mut route = crate::store::Route::from_graph("r".into(), goal.into(), "https://www.shop.example/s?k=lamps".into(), graph).unwrap();
+    route.write = false;
+    route.heard = crate::store::Heard { probed: true, ..Default::default() };
+    let said = |k: &str| HashMap::from([("k".to_string(), k.to_string())]);
+    let results = serde_json::json!({"title": "Shop : lamps", "state": null, "text": "1-48 of 341 results for \"lamps\"\nBrass lamp\n$41.00\nDesk lamp\n$18.50\nFloor lamp\n$62.00\nReading lamp\n$12.99\nClip lamp\n$9.00\n", "links": []});
+    let empty = serde_json::json!({"title": "Shop : zqxv", "state": null, "text": "No results for zqxv. Try checking your spelling or use more general terms", "links": []});
+    assert!(super::goal::holds_goal(&results, goal) && !super::goal::holds_goal(&empty, goal), "the fixture: one page holds prices, the other none");
+    // The reason the answer was set aside is the one this reads.
+    let given = said("zqxv");
+    let ask = super::goal::Asked { url: "https://www.shop.example/s?k=zqxv", goal, subject: &[], reworded: false, sibling: false, given: &given };
+    assert_eq!(super::goal::unanswered(&serde_json::json!({"ok": true, "data": empty}), &route, &ask), Some(serde_json::json!(super::goal::LACKS_THE_GOAL)));
+    // Asked again for its own value the site still shows prices: nothing was found for this one.
+    let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["k"] == "lamps").then(|| results.clone());
+    assert!(super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut lists));
+    // The route's own answer has lost its prices too: the route is at fault, and the page is learned again.
+    let mut bare = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(empty.clone());
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut bare));
+    // The site does not answer the route's own value either.
+    let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut silent));
+    // The route's own value, a route the site never showed hears, a deaf one and a write: the site is not asked.
+    let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again") };
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("lamps"), goal, &mut never));
+    let mut unheard = route.clone();
+    unheard.heard = Default::default();
+    assert!(!super::goal::found_nothing_of_the_goal(&unheard, &said("zqxv"), goal, &mut never));
+    let mut deaf = route.clone();
+    deaf.heard = crate::store::Heard { probed: true, deaf: vec!["k".into()], ..Default::default() };
+    assert!(!super::goal::found_nothing_of_the_goal(&deaf, &said("zqxv"), goal, &mut never));
+    route.write = true;
+    assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never));
+}
+

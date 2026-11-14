@@ -2109,10 +2109,11 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
             eprintln!("   [hears] {}: {} of the walked answer's {} lines are in the answer to a word nobody searches for ({} lines)", i.name, was.intersection(&now).count(), was.len(), now.len());
         }
-        match nothing_of_its_own(&was, &now) {
-            true => deaf.push(i.name.clone()),
-            // One word changes the answer: the route hears its caller.
-            false => return Hears::Yes,
+        // Every word is asked, whatever the one before it showed: a route that hears one of its inputs (a piece of the
+        // page's address) and not another (the word the page was asked) answers every caller of that word alike, and
+        // is deaf to it. Stopping at the first word that changed the answer forgot the ones that did not.
+        if nothing_of_its_own(&was, &now) {
+            deaf.push(i.name.clone());
         }
     }
     // Deaf only where a word that was answered left the answer as it was; where none answered, the site heard.
@@ -2394,9 +2395,10 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
     // Another walk of the page already in memory that made this call too is a second sighting of it (the walk for a
     // second word, made behind every learn): the builder settles from the two what one walk leaves unexplained. A
     // value the same on both is the site's constant; one that moved is traced to whatever handed it over each time.
-    let again = history.iter().map(|(t, _)| t).find(|t| {
-        t.exchanges.iter().any(|e| e.method == target.method && e.url.host_str() == target.url.host_str() && e.url.path() == target.url.path() && (200..300).contains(&e.status))
-    });
+    // Made this call: the same call by the one reader for that (`graph::the_same_call_there`), never just some call
+    // at its address. A walk that met a door made the page's other calls and not this one.
+    let here = trace.exchanges.iter().position(|e| e.method == target.method && e.url == target.url && e.request_body == target.request_body);
+    let again = history.iter().map(|(t, _)| t).find(|t| here.and_then(|i| unbrowse_learn::graph::the_same_call_there(trace, i, t, &[], None)).is_some_and(|j| (200..300).contains(&t.exchanges[j].status)));
     let sightings: Vec<Trace> = std::iter::once(trace.clone()).chain(again.cloned()).collect();
     if again.is_some() && std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
         eprintln!("   [route] built from two walks of the page: the second settles what the first left unexplained");
@@ -3465,6 +3467,14 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     }
     let fields = goal::fields(goal);
     let h = holding_of(e, &fields, asked);
+    // Another site's call whose answer lists nothing and holds none of what the goal asks for was told about the page
+    // (its address, its title, the word in it) and answers nothing: a route made of it hands every caller the same
+    // few lines. A search service the page uses on another site lists what it found, and is not this. A goal for one
+    // thing is left to the readers that judge one thing.
+    let elsewhere = url::Url::parse(page).ok().and_then(|p| p.host_str().map(site_of)).zip(e.url.host_str().map(site_of)).is_some_and(|(here, there)| here != there);
+    if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
+        return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
+    }
     if !h.has_shapes() {
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
@@ -3637,6 +3647,10 @@ fn holding_of(e: &Exchange, fields: &[goal::Field], asked: &[String]) -> goal::H
 /// when it carries every field the goal asks for that has a look of its own (a price, a link, a date), and either
 /// some of the goal's fields or the goal's words in its own name. The rule always has a best call; one that holds
 /// nothing of the goal is never kept for it, or it would be called for that goal from then on.
+/// How many of a page's own links, or of the records it embeds, must say what it was asked before the page is said to
+/// list its results itself.
+const LISTS_IT: usize = 5;
+
 fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String], scores: Vec<(f64, usize, bool, Vec<String>)>) -> Result<(usize, Vec<String>), String> {
     let fields = goal::fields(goal);
     let shown = page_shown(&trace.exchanges, &view.url, &[]);
@@ -3778,7 +3792,20 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let e = &trace.exchanges[i];
         if e.is_main_document() || markup(e) { 0 } else { query_values.iter().filter(|v| sends_value(e, v)).count() }
     };
-    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, usize, usize, usize) {
+    // Whether the page itself lists what it was asked: a page that renders its own results links to each of them, and
+    // several of those links say the word. A page that only mentions the word in its text (a heading, a paragraph)
+    // lists nothing, and the call that fills it is still the answer.
+    let page_says_it_back = held.iter().any(|(h, _, i, _)| {
+        let e = &trace.exchanges[*i];
+        // Its results may sit in the state the page embeds, as records that say the word back, or in its markup, as
+        // links that do.
+        e.is_main_document() && (h.echoes && h.records >= LISTS_IT) || e.is_main_document() && {
+            let read = unbrowse_learn::page::read(e.response_body.as_deref().unwrap_or_default(), &e.url);
+            let said = |text: &str| query_values.iter().any(|v| v.chars().count() >= 3 && text.to_lowercase().contains(&v.to_lowercase()));
+            read["links"].as_array().is_some_and(|links| links.iter().filter(|l| l["text"].as_str().is_some_and(said)).count() >= LISTS_IT)
+        }
+    });
+    let rank = |h: &goal::Holding, i: usize| -> (bool, bool, bool, bool, bool, bool, bool, usize, usize, usize) {
         let e = &trace.exchanges[i];
         let names = asks_for_itself(e, &subject);
         let itself = one && (names == Some(true) || says_its_name(e, &subject));
@@ -3788,7 +3815,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let page_or_data = e.is_main_document() || !markup(e);
         if one {
             // Then, of the rest, a data call over the page: it holds the thing's figures, the page its words about it.
-            (itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
+            (true, itself, itself && !e.is_main_document(), names != Some(false), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), 0)
         } else {
             // The site's data call before the page that renders it: HTML is the fallback, and a call that answers the
             // same question with records is the route. A call whose own address names the goal (`opname=…Availability`)
@@ -3798,7 +3825,12 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
             // (`h.echoes`), then the one holding most of it, and only then how many of its values the call repeats.
             // Trip.com's flight list says back the route and the day; the neighbouring-days calendar repeats the query
             // but answers other days, and holding none of the goal's fields.
-            (answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
+            // Before all of that: where the page lists what was asked itself and a call's records mostly do not say
+            // it, the call lists something else than what the page shows for the word (a strip of the site's own
+            // picks, beside the results). It took the word and answers with its records all the same, so it looked
+            // like the search; it is a list at the side of it, and the page is the answer.
+            let beside = page_says_it_back && !e.is_main_document() && !markup(e) && !h.echoes;
+            (!beside, answers(i) || (names_goal(i) && !e.is_main_document() && !markup(e)), !e.is_main_document() && !markup(e), names_goal(i), page_or_data, h.echoes, h.shaped > 0, h.shaped, h.covered.len(), carried(i))
         }
     };
     held.sort_by(|a, b| rank(&b.0, b.2).cmp(&rank(&a.0, a.2)).then(b.1.total_cmp(&a.1)));
@@ -3853,9 +3885,43 @@ fn asks_for_itself(e: &Exchange, values: &[String]) -> Option<bool> {
     found
 }
 
+/// What a call's answer was, where it is no answer but the way to the site's check: its JSON says a failure code,
+/// holds no record, and holds the address of another page of the site; or its JSON holds the address of a
+/// page of the site, the walk then went to that address, and what it met there is the check (a page that only waits
+/// on its own code, or one that asks for a person: `fails_goal` reads both). The site answered the call by sending
+/// it to be checked, in whatever words and under whatever key it names the address. None for any other answer.
+fn sent_to_a_check(e: &Exchange, trace: &Trace, page: &str, site: &str) -> Option<String> {
+    fn addresses(v: &serde_json::Value, out: &mut Vec<url::Url>) {
+        match v {
+            serde_json::Value::String(s) if s.starts_with("http") => out.extend(url::Url::parse(s).ok()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| addresses(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| addresses(x, out)),
+            _ => {}
+        }
+    }
+    let mut handed = Vec::new();
+    let answer = e.own_json()?;
+    addresses(&answer, &mut handed);
+    // A failure code, no record, and the address of another page of the site: the site said the call failed and where
+    // to go instead, whether or not the walk then went there.
+    if let Some(code) = unbrowse_learn::answer::failed_by_code(&answer) {
+        if handed.iter().any(|to| to.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site))) {
+            return Some(format!("it answered {code} and the address of another page of the site, not what was asked for"));
+        }
+    }
+    let at = trace.exchanges.iter().position(|x| std::ptr::eq(x, e))?;
+    let a_check = |d: &Exchange| fails_goal(d, "", page, &[], "", trace).is_some_and(|why| why.starts_with("the page asks for a person") || why.contains("a check in the call's way"));
+    handed
+        .iter()
+        .filter(|to| to.host_str().is_some_and(|h| unbrowse_learn::identity::on_site(h, site)))
+        .any(|to| trace.exchanges[at + 1..].iter().any(|d| d.url.host_str() == to.host_str() && d.url.path() == to.path() && a_check(d)))
+        .then(|| "it answered with the address of the site's check for a person, and the walk was sent there".to_string())
+}
+
 /// What the site said when it refused the page's own ask: a call on the page's site that sent a word of the page's
 /// address as a value of its own (`variables: {query: "surfing"}` for `/search/surfing/videos`) and was answered
-/// with a failure in the site's own words, or told it asked too often, while no call that sent that word was
+/// with a failure in the site's own words, or told it asked too often, or handed the address of a page of the site
+/// where the walk then met the site's check (`sent_to_a_check`), while no call that sent that word was
 /// answered. The page drew nothing for the word, so whatever else it fetched (a strip of featured items, its own
 /// title) is not the answer, and a route made of it would be a wrong answer kept. None when nothing was refused.
 fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<String> {
@@ -3888,7 +3954,7 @@ fn the_pages_ask_was_refused(trace: &Trace, url: &str, site: &str) -> Option<Str
             return Some("it was asked too often (429)".into());
         }
         // The answer's JSON in whatever the site wrapped it in: a widget's call is answered inside a callback.
-        e.own_json().as_ref().and_then(unbrowse_learn::answer::said_failure)
+        e.own_json().as_ref().and_then(unbrowse_learn::answer::said_failure).or_else(|| sent_to_a_check(e, trace, url, site))
     };
     for word in &words {
         let asked: Vec<&Exchange> = trace.exchanges.iter().filter(|e| ours(e) && sends_as_its_own(e, word)).collect();
@@ -4309,6 +4375,19 @@ pub fn verification_begins(url: &str) {
 /// Holds `first`, just learned from walk `id` of `url` and already answering, to the experiment: the page is walked
 /// for a second word and the pick is made again with both walks in hand (`pick_and_keep`). The first ask was
 /// answered after one walk; this runs behind it. A route that comes out another call takes `first`'s place.
+/// The site's word on whether a route hears its caller, after a second look at the same call. A route the site
+/// answered differently for two words hears: that was shown, and a later probe answered alike for every word does
+/// not unshow it. It says the site answered that probe with something other than the route's answer: a site asked a
+/// good deal by then gives every word the same page. Deaf stands where the first look never showed otherwise, and a
+/// second look that asked is otherwise the later word.
+fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
+    match (first.probed && first.deaf.is_empty(), second.deaf.is_empty()) {
+        (true, false) => first.clone(),
+        _ if second.probed => second.clone(),
+        _ => first.clone(),
+    }
+}
+
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
     // A second look walks the page again and asks the site several times more. On a site that has said it has few
     // asks left, those are the caller's: the route stands as first learned, already held to the site once.
@@ -4361,15 +4440,28 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let _ = store::save_route(&kept);
             eprintln!("   [verify] {} {} stands as first learned: plain, where the second look's trial was refused", first.method, first.site);
         }
-        Ok(_) => eprintln!("   [verify] {} {} stands", first.method, first.site),
+        Ok((route, _)) => {
+            // The same call, looked at twice: what the site showed of its hearing the first time is not unshown.
+            let heard = heard_after(&first.heard, &route.heard);
+            if heard != route.heard {
+                let mut kept = route.clone();
+                kept.heard = heard;
+                let _ = store::save_route(&kept);
+                eprintln!("   [verify] {} {} hears its caller, as the site showed when it was first learned: the second look's probe was answered alike for every word", first.method, first.site);
+            }
+            eprintln!("   [verify] {} {} stands", first.method, first.site)
+        }
         Err(e) => eprintln!("   [verify] {} {} stands, the second look settled nothing: {e}", first.method, first.site),
     }
     // The route that stands, where it is a chain or needs the page, is laid out for a proposer: which of its ties
     // are real is not in one walk, and the site verifies what is proposed (`links`).
     let walked = walks.0.locked().get(id).map(|w| w.trace.clone());
+    // The same page walked for another word, where the learn made that walk: what the two sent is measured.
+    let again = walks.0.locked().get(&format!("{id}c")).map(|w| w.trace.clone());
     if let (Some(route), Some(walked)) = (store::load_route(&standing), walked) {
         if !route.write {
-            links::with_proposed_links(route, &walked, url, goal);
+            let route = links::with_proposed_links(route, &walked, again.as_ref(), url, goal);
+            links::with_proposed_fields(route, &walked, again.as_ref(), goal);
         }
     }
     // With the switch on, the route that stands is put to the site: its four tests, then the smallest request it
@@ -4468,7 +4560,7 @@ pub fn hold_picked(walks: &Walks, walk: &str, id: &str, url: &str, goal: &str) {
     let walked = walks.0.locked().get(walk).map(|w| w.trace.clone());
     if let (Some(route), Some(walked)) = (store::load_route(id), walked) {
         if !route.write {
-            links::with_proposed_links(route, &walked, url, goal);
+            links::with_proposed_links(route, &walked, None, url, goal);
         }
     }
     if let Some(site) = url::Url::parse(url).ok().and_then(|u| u.host_str().map(site_of)) {
@@ -4731,10 +4823,11 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     // candidate while another call passes. When no other does, the pick is made among them all and stands marked deaf.
     // The pieces of the page's path that are the caller's, on the site's word (`trial::callers_own`): asked once,
     // before anything is probed with them, so no probe replaces a word of the address.
-    let callers_path = {
+    let read_path = || {
         let read = walks.0.locked().get(&view.walk).map(|w| path_inputs(url, goal, &w.trace));
         read.map(|(in_path, by)| (if node.is_some() { trial::callers_own(url, in_path) } else { in_path }, by))
     };
+    let mut callers_path = read_path();
     let (mut walk_deaf, deaf_names) = if second_walk() { deaf_on_a_second_walk(walks, &view, url, callers_path.as_ref().map(|(p, _)| p.as_slice()).unwrap_or_default(), id, who) } else { Default::default() };
     let mut stands_deaf = false;
     // The page walked for a second word, and the answer the two walks agree on: what a learn with a node is judged
@@ -4745,6 +4838,23 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         (Some((in_path, _)), Some(_)) if experiment => trial::second_walk(walks, &view.walk, url, goal, id, who, in_path),
         _ => None,
     };
+    // What the second walk showed of the page's address is the site's word (`note_address`): the path is read
+    // again without those pieces, so no route takes one for a value. And the value the word went in place of is
+    // called what a proposer said, where it was only named for its place.
+    if let Some(second) = &second {
+        if !second.address.is_empty() {
+            note_address(url, &second.address);
+            callers_path = read_path();
+        }
+        if let (Some((value, name)), Some((in_path, _))) = (&second.called, callers_path.as_mut()) {
+            if !in_path.iter().any(|(n, _)| n == name) && !walk_inputs(url, &[]).iter().any(|i| i.name == *name) {
+                for (n, v) in in_path.iter_mut().filter(|(n, v)| v == value && n.starts_with("part") && n[4..].chars().all(|c| c.is_ascii_digit())) {
+                    eprintln!("   [trial] \"{v}\" is called {name}, as the proposer says, where it was named {n} for its place");
+                    *n = name.clone();
+                }
+            }
+        }
+    }
     let mut agreed = second.as_ref().and_then(|second| trial::agreed(walks, &view, url, goal, second));
     // And the call a proposer names from the two walks laid out as one graph, when one is configured: which of the
     // calls that answer is the one a person came for is not in the traffic. It is held to the same tests as any pick.
@@ -5819,6 +5929,12 @@ fn learn_from_session(
         if let Some(why) = not_the_page(&flow, &page) {
             return Ok(Outcome::Nothing(why));
         }
+        // Nor does a page whose own ask the site refused while it was open: what it drew then is its frame, not its
+        // answer, and a walk of the same page is held to the same (`the_pages_ask_was_refused`). Kept as "the page,
+        // read", it would answer every value with a title, a header and a footer.
+        if let Some(why) = the_pages_ask_was_refused(&flow, &page, site) {
+            return Ok(Outcome::Nothing(why));
+        }
     }
     // What sent each typed value: the first request after it that carries it, or the first frame the page sent
     // over a socket with it, whichever went first.
@@ -6122,6 +6238,17 @@ mod corpus;
 mod sitegraph;
 mod links;
 
+/// A route as an agent wired it, held to the site (`links::wired_by_an_agent`): the route as kept, or why nothing
+/// was.
+pub fn wired_by_an_agent(walks: &Walks, route: Route, links: &[(usize, String, String)], word: Option<&str>) -> Result<Route, String> {
+    links::wired_by_an_agent(walks, route, links, word)
+}
+
+/// How a value's place in a request is named to whoever wires a route (`header:x-request-id`, `json:/variables/id`).
+pub fn place_of(loc: &unbrowse_learn::Loc) -> String {
+    links::place(loc)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -6267,6 +6394,12 @@ mod tests {
         let both = vec!["flask".to_string(), "shop".to_string()];
         let mut setting = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| (i["kind"] == "shop").then(|| list("popular lamp"));
         assert_eq!(hears_with(&two, &both, &mut setting), Hears::Deaf(vec!["q".to_string()]));
+        // The walk that exposed it: a stays search whose call takes the city and a piece of the page's address. Moving
+        // the piece changed the answer, so the route was said to hear, and the city, which changed nothing, was
+        // forgotten: three cities were then answered with the same page of settings. Each input is asked, and the
+        // ones the site showed deaf are kept, whatever another one showed.
+        let mut one_hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| Some(if i["kind"] == "shop" { list("popular lamp") } else { list("another thing") });
+        assert_eq!(hears_with(&two, &both, &mut one_hears), Hears::Deaf(vec!["q".to_string()]), "deaf to the word, though it hears the other input");
         // Not asked: the page makes the call, or the page was asked nothing the route takes.
         let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("a route that is not asked sends nothing") };
         assert!(matches!(hears_with(&route(true), &asked, &mut never), Hears::Unasked(_)));
@@ -6477,6 +6610,77 @@ mod tests {
         let mut again = walked("GET", "https://widget.example/element/v1?q=ingress&callback=api123", r#"api123({"error":{"code":429,"message":"unusual traffic"}});"#, false);
         again.resource_type = Some("Script".into());
         assert!(the_pages_ask_was_refused(&Trace { exchanges: vec![bare, code, again], inputs: vec![] }, "https://docs.example/search/?q=ingress", "docs.example").is_some());
+    }
+
+    /// The walk that exposed it: a stays search whose page tells an advertising service, on another site, that the
+    /// page was opened, with the page's title and the caller's word in the address of that call. On one walk nothing
+    /// better stood, the call was picked "by the rule" with the engine's own reason that it held none of the goal's
+    /// fields, and every caller was handed its three kilobytes of script as the search's answer. A call to another
+    /// site that lists nothing and holds nothing of what was asked for was told about the page. It answers nothing.
+    #[test]
+    fn another_sites_call_that_lists_nothing_was_told_about_the_page_and_answers_nothing() {
+        let page = "https://www.stay.example/s/lamps/homes?s=lamps";
+        let asked = vec!["lamps".to_string()];
+        let told = walked("GET", "https://ads.elsewhere.example/conversion/1/?s=lamps&title=Lamps%20%7C%20Stay", r#"{"ok":1,"id":"abc"}"#, false);
+        let trace = Trace { exchanges: vec![told.clone()], inputs: vec![] };
+        let why = fails_goal(&told, "search stays", page, &asked, "", &trace);
+        assert!(why.as_deref().is_some_and(|w| w.contains("another site's call")), "{why:?}");
+        // A search service on another site that lists what it found is the page's search, and stands.
+        let found = walked("GET", "https://search.elsewhere.example/v2?q=lamps", r#"{"results":[{"title":"Lamps by the sea","price":"$90","url":"https://www.stay.example/h/1"},{"title":"Lamps house","price":"$70","url":"https://www.stay.example/h/2"},{"title":"Old lamps loft","price":"$60","url":"https://www.stay.example/h/3"}]}"#, false);
+        let trace = Trace { exchanges: vec![found.clone()], inputs: vec![] };
+        let why = fails_goal(&found, "search stays", page, &asked, "", &trace);
+        assert!(!why.as_deref().is_some_and(|w| w.contains("another site's call")), "{why:?}");
+        // The page's own site answering with little is judged by the other readers, not this one.
+        let own = walked("GET", "https://www.stay.example/api/ping?s=lamps", r#"{"ok":1,"id":"abc"}"#, false);
+        let trace = Trace { exchanges: vec![own.clone()], inputs: vec![] };
+        assert!(!fails_goal(&own, "search stays", page, &asked, "", &trace).as_deref().is_some_and(|w| w.contains("another site's call")));
+    }
+
+    /// The walk that exposed it: a shop's search was learned and the site answered two words differently, so the
+    /// route heard its caller. The second look, minutes and many asks later, probed it again and got one short page
+    /// for both words. The route was marked deaf, no later word was sent to it, and each walked the page into the
+    /// site's check. What the site showed once is not unshown by a probe it answered alike.
+    #[test]
+    fn a_route_the_site_showed_hears_is_not_made_deaf_by_a_later_probe() {
+        let heard = store::Heard { probed: true, ..Default::default() };
+        let said_back = store::Heard { probed: true, said_back: Some("lamps".into()), ..Default::default() };
+        let deaf = store::Heard { probed: true, deaf: vec!["q".into()], ..Default::default() };
+        let unasked = store::Heard::default();
+        assert_eq!(heard_after(&heard, &deaf), heard);
+        assert_eq!(heard_after(&said_back, &deaf), said_back);
+        // Never shown to hear, and the second look finds it deaf: deaf.
+        assert_eq!(heard_after(&unasked, &deaf), deaf);
+        assert_eq!(heard_after(&deaf, &deaf), deaf);
+        // Deaf at first and heard on the second look: the later word, which is evidence of hearing.
+        assert_eq!(heard_after(&deaf, &said_back), said_back);
+        // A second look that did not ask leaves the first's word.
+        assert_eq!(heard_after(&said_back, &unasked), said_back);
+    }
+
+    /// The walk that exposed it: a shop whose page asks its own address for the results, and the site answered that
+    /// call with nothing but the address of its check, where the walk was then sent. The page drew its header and
+    /// footer, that shell was kept as the search, and every later search was handed it with `ok`. A call answered
+    /// with the way to the site's check was refused, in whatever words: the learn says the check stood in the way.
+    #[test]
+    fn a_page_whose_own_ask_was_sent_to_the_sites_check_teaches_nothing() {
+        let page = "https://www.shop.example/find/lamps/?q=lamps";
+        let ask = |body: &str| walked("GET", "https://www.shop.example/find/lamps/?data=true&q=lamps", body, false);
+        let sent = ask(r#"{"state":["HELD"],"data":{"go":"https://www.shop.example:443/find/lamps/hold/on?t=abc"}}"#);
+        let door = r#"<html><head><title>One moment</title><script src="/hold.js"></script></head><body><p>Please wait.</p></body></html>"#;
+        let check = walked("GET", "https://www.shop.example/find/lamps/hold/on?t=abc", door, false);
+        let refused = the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone(), check.clone()], inputs: vec![] }, page, "shop.example");
+        assert!(refused.is_some_and(|w| w.contains("lamps") && w.contains("check")));
+        // The same answer where the walk never went there, or went to a page of the site that is no check, refused nothing.
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone()], inputs: vec![] }, page, "shop.example"), None);
+        let plain = walked("GET", "https://www.shop.example/find/lamps/hold/on?t=abc", r#"<html><body><a href="/find/lamps/">Lamps</a><p>Forty lamps, sorted by price.</p></body></html>"#, false);
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent.clone(), plain], inputs: vec![] }, page, "shop.example"), None);
+        // The site said a failure code beside the address: refused, whether or not the walk went there.
+        let coded = ask(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example:443/find/lamps/hold/on?t=abc","size":{"w":"420"}},"size":{"w":"420"}}"#);
+        let refused = the_pages_ask_was_refused(&Trace { exchanges: vec![coded.clone()], inputs: vec![] }, page, "shop.example");
+        assert!(refused.is_some_and(|w| w.contains("lamps") && w.contains("FAIL_SYS_USER_VALIDATE")));
+        // Asked again and answered with results, the page was answered.
+        let answered = ask(r#"{"items":[{"name":"Lamp","price":"12.00"}]}"#);
+        assert_eq!(the_pages_ask_was_refused(&Trace { exchanges: vec![sent, check, answered], inputs: vec![] }, page, "shop.example"), None);
     }
 
     /// The walk that exposed it: a server search whose call carried an installation id from an earlier call's answer.
@@ -7240,6 +7444,37 @@ mod tests {
         let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
         let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
         assert_eq!(trace.exchanges[i].url.path(), "/api/search", "the call, not the page that renders it");
+    }
+
+    /// The walk that exposed it: a marketplace's search page renders its listings itself, each naming what was asked,
+    /// and beside them fetches a strip of the site's certified items. The strip's call takes the word and answers
+    /// with priced records, so it ranked as the search; its records are the same for every word of a kind, and three
+    /// words were answered alike. Where the page's own records say the word back and a call's mostly do not, the
+    /// call lists something else than the page shows for the word.
+    #[test]
+    fn a_list_beside_the_results_does_not_beat_the_page_that_shows_them() {
+        let url = "https://market.example/search/kettle/";
+        let listings: String = (0..24).map(|i| format!("<div class=\"card\"><a href=\"/p/{i}\">Steel kettle number {i}</a><span>${i}.00</span></div>")).collect();
+        let page = main_page(200, url, &format!("<html><head><title>kettle</title></head><body><main>{listings}</main></body></html>"));
+        let strip = Exchange {
+            method: "POST".into(),
+            url: "https://market.example/api/certified-search/".parse().unwrap(),
+            request_headers: vec![],
+            request_body: Some(r#"{"query":{"queryString":"kettle"}}"#.into()),
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(serde_json::json!({ "searched": "kettle", "results": (0..15).map(|i| serde_json::json!({ "id": format!("P{i}"), "name": format!("Certified phone {i}"), "price": format!("${i}99.00") })).collect::<Vec<_>>() }).to_string()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let trace = Trace { exchanges: vec![page, strip], inputs: vec![] };
+        let site = site_of("market.example");
+        let view = view_of("t", url, &site, &trace, 0);
+        let values = vec!["kettle".to_string()];
+        let scores = rule_scores(&trace, &view, "find listings for kettle", &values, &[]);
+        let (i, _) = rule_pick(&trace, &view, "find listings for kettle", &values, scores).expect("a pick");
+        assert!(trace.exchanges[i].is_main_document(), "the page that shows the results, not the strip beside them: {}", trace.exchanges[i].url.path());
     }
 
     /// A goal for one thing names one thing (`price of bitcoin`); a plural names a list of them (`flights from
