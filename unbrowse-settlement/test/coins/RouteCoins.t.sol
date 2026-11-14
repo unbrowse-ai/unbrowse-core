@@ -121,12 +121,13 @@ contract RouteCoinsTest is CoinsBase {
         assertEq(rc.snipeTaxBps(coin), SNIPE_START_BPS); // while a later buy now would pay the whole start
     }
 
-    function test_launch_by_the_bounty_contract() public {
+    /// A bounty never launches a coin (Amit, 14 Nov): the bounty contract has no launch right, only the contributor.
+    function test_the_bounty_contract_cannot_launch() public {
         _fund(bounties, 1000 ether);
         vm.prank(bounties);
-        (address coin, uint256 out) = rc.launch(ENTRY, 1000 ether, 0, _now(), bounties);
-        assertEq(IERC20(coin).balanceOf(bounties), out);
-        assertGt(out, 0);
+        vm.expectRevert(RouteCoins.NotLauncher.selector);
+        rc.launch(ENTRY, 1000 ether, 0, _now(), bounties);
+        assertEq(rc.coinOf(ENTRY), address(0));
     }
 
     function test_launch_refuses_anyone_else() public {
