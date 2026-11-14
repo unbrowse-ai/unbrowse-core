@@ -7,6 +7,13 @@
 //! - `UNBROWSE_NO_TRY`: the page tried again behind a route that needed it (`try_the_page_later`).
 //! - `UNBROWSE_NO_PAGING`: the trial that asks the site for a route's next page to learn how it reads on
 //!   (`read_on_by_trial_for`). Held, a route reads on only as its walk or the page's own next link says.
+//! - `UNBROWSE_NO_RECHECK`: the route asked again for the value it was learned on, at call time, to tell the site
+//!   finding nothing for the caller's value from the route gone (`run::still_answers_its_own`, `run::found_nothing`).
+//!   Held, the call's failure is its answer as the site said it, and nothing is asked again.
+//! - `UNBROWSE_NO_HEAL`: what a failed call does of its own to mend itself: the page fetched again for a fresh
+//!   session, a sign-in, a browser's walk of the page and the call made again on what it found
+//!   (`RouteClient::call_with_ledger`, told by `RouteClient::holding_the_heal`). Held, the call fails as it failed, and
+//!   the ask goes on to the browser as any failed call's does.
 //!
 //! Beside them, `UNBROWSE_CONFIRM_BY_USE` is the serving path arm B is measured on: a route learned from one sighting
 //! answers its first ask for a new value through the browser, the route called once beside it (`confirm`).
@@ -22,12 +29,14 @@ pub enum Ask {
     Shrink,
     Try,
     Paging,
+    Recheck,
+    Heal,
 }
 
 impl Ask {
     /// Every family a switch holds.
     #[cfg(test)]
-    pub const EVERY: [Ask; 5] = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try, Ask::Paging];
+    pub const EVERY: [Ask; 7] = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try, Ask::Paging, Ask::Recheck, Ask::Heal];
 
     /// The environment switch that holds this family.
     pub fn switch(self) -> &'static str {
@@ -37,6 +46,8 @@ impl Ask {
             Ask::Shrink => "UNBROWSE_NO_SHRINK",
             Ask::Try => "UNBROWSE_NO_TRY",
             Ask::Paging => "UNBROWSE_NO_PAGING",
+            Ask::Recheck => "UNBROWSE_NO_RECHECK",
+            Ask::Heal => "UNBROWSE_NO_HEAL",
         }
     }
 
@@ -48,6 +59,8 @@ impl Ask {
             Ask::Shrink => "shrink",
             Ask::Try => "try",
             Ask::Paging => "paging",
+            Ask::Recheck => "recheck",
+            Ask::Heal => "heal",
         }
     }
 }

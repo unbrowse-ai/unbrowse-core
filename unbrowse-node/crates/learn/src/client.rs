@@ -108,6 +108,9 @@ pub struct RouteClient {
     learn_again: bool,
     /// What the site answered that says it drifted, where a call learning again stopped for it.
     drifted: Option<String>,
+    /// A failed call is not mended by anything of the node's own: no session fetched again, no sign-in, no walk and no
+    /// retry (`holding_the_heal`).
+    heal_held: bool,
 }
 
 impl RouteClient {
@@ -115,7 +118,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, learn_again: false, drifted: None }
+        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, learn_again: false, drifted: None, heal_held: false }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -124,6 +127,16 @@ impl RouteClient {
     /// a sign-in, a door's credential earned, and a wall, a transport or a site out of asks reported as they are.
     pub fn learning_again(mut self) -> Self {
         self.learn_again = true;
+        self
+    }
+
+    /// A call that, failed, is not mended by anything the node does of its own: the route's page is not fetched again
+    /// for a fresh session, no one is signed in, no door's credential is earned, no browser walks the root and the
+    /// call is not made again. The call fails as it failed, said as the site said it, for whoever called to take on
+    /// (an A/B's arm that holds the node's own asks, `UNBROWSE_NO_HEAL` on the node). One line says so on the log
+    /// where a heal would have begun: `   [own-ask] held: heal at RouteClient::call_with_ledger`.
+    pub fn holding_the_heal(mut self) -> Self {
+        self.heal_held = true;
         self
     }
 
@@ -736,6 +749,11 @@ impl RouteClient {
                 Retry::Never => "confirmed",
                 _ => "unconfirmed",
             });
+            return (first, first_ledger);
+        }
+        // Held, nothing of the node's own mends the call: it fails as it failed (`holding_the_heal`).
+        if self.heal_held {
+            eprintln!("   [own-ask] held: heal at RouteClient::call_with_ledger");
             return (first, first_ledger);
         }
         // The call failed. If the site has drifted — a step now answers 422, a
@@ -3875,5 +3893,23 @@ mod tests {
         assert!(feed["text"].as_str().unwrap().contains("Seed round"));
         let text = call("/llms.txt").expect("a text file is an answer");
         assert!(text["text"].as_str().unwrap().contains("for agents"));
+    }
+
+    /// Held (`holding_the_heal`), a failed call fails as it failed: the site is asked the call once, and nothing of
+    /// the node's own follows it. Not held, the same refusal of a stale session has the route's page fetched again for
+    /// a fresh one before anything else is tried.
+    #[test]
+    fn a_held_heal_walks_nothing() {
+        let (port, hits) = site_counting(vec![("/api/search", 403, "application/json", r#"{"error":"no"}"#), ("/", 200, "text/html", "<html><body>Shop</body></html>")]);
+        let client = |held: bool| {
+            let c = RouteClient::new(one_read(&format!("http://127.0.0.1:{port}/api/search"))).with_root(&format!("http://127.0.0.1:{port}/"), "GET", "/api/search");
+            if held { c.holding_the_heal() } else { c }
+        };
+        let (answer, _) = client(true).call_with_ledger(&HashMap::new());
+        assert!(matches!(answer, Err(ReplayError::Failed { status: 403, .. })), "{answer:?}");
+        assert_eq!(std::mem::take(&mut *hits.lock().unwrap()), ["/api/search"], "the call alone, asked once");
+        let (answer, _) = client(false).call_with_ledger(&HashMap::new());
+        assert!(answer.is_err());
+        assert_eq!(*hits.lock().unwrap(), ["/api/search", "/"], "not held, the page is fetched again for a fresh session");
     }
 }
