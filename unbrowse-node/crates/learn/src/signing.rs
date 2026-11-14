@@ -654,6 +654,12 @@ pub fn fit_by_search(sightings: &[Sighting<'_>], own: &str) -> Option<Recipe> {
 /// coincidence of parts. `own` is the key the value itself sits under, which a page cannot have hashed. Search
 /// proposes; the walk's own values verify.
 pub fn fit_by_search_with(sightings: &[Sighting<'_>], own: &str, constants: &[String]) -> Option<Recipe> {
+    fit_by_search_by(sightings, own, constants, &|name, _| crate::slots::is_browser_header(name))
+}
+
+/// [`fit_by_search_with`], told which of the call's headers the browser wrote by itself (`browsers`, by name and
+/// value; a walk's own reading of it is `slots::BrowsersOwn::wrote`): those are never a part a signature is over.
+pub fn fit_by_search_by(sightings: &[Sighting<'_>], own: &str, constants: &[String], browsers: &dyn Fn(&str, &str) -> bool) -> Option<Recipe> {
     let (first, rest) = sightings.split_first()?;
     if rest.is_empty() || !first.value.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -685,7 +691,7 @@ pub fn fit_by_search_with(sightings: &[Sighting<'_>], own: &str, constants: &[St
     // A sibling header the same call carries: a page that signs over a clock reading (`x-ts`) sends that reading in a
     // header of its own and hashes it from there. Not a header the browser writes by itself (its shape is the
     // browser's, the same for every call and never what a signature is over), and not the joined cookie header.
-    for (name, value) in first.request.headers.iter().filter(|(k, v)| !k.eq_ignore_ascii_case("cookie") && !crate::slots::is_browser_header(k) && (1..=256).contains(&v.len())).take(24) {
+    for (name, value) in first.request.headers.iter().filter(|(k, v)| !k.eq_ignore_ascii_case("cookie") && !browsers(k, v) && (1..=256).contains(&v.len())).take(24) {
         held.push((Part::Header { name: name.clone() }, value.clone()));
     }
     // The constants the sending script holds, each as it is and split on the separators the search joins by: a page

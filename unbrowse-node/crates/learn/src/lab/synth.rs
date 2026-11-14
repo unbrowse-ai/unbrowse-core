@@ -24,7 +24,7 @@ use crate::graph::Wrap;
 use crate::lab::sighting::{axes, pairs, Axes, Walk};
 use crate::provenance::{a_plain_word, extract, find_origin_on, MIN_TRACEABLE};
 use crate::replay::Request;
-use crate::signing::{fit_by_search_with, Sighting};
+use crate::signing::Sighting;
 use crate::slots::{bound_by_key, slots, Loc, Slot};
 use crate::trace::Exchange;
 
@@ -661,7 +661,8 @@ impl<'a> Lab<'a> {
         // The constants of the script that sent this one call, when the lab read the recording and this is that
         // call: a value the site ships to everyone is a part its signature may be hashed over.
         let constants: &[String] = if self.target_at == Some(seen[0].at) { &self.literals } else { &[] };
-        fit_by_search_with(&sightings, own, constants).map(|recipe| crate::body::recipe_expr(&recipe))
+        let browsers = crate::slots::BrowsersOwn::of(self.walks[seen[0].walk].trace);
+        crate::signing::fit_by_search_by(&sightings, own, constants, &|name, value| browsers.wrote(name, value)).map(|recipe| crate::body::recipe_expr(&recipe))
     }
 
     /// The value is a header the page's own sending function set, which no standard operation and no digest search
@@ -762,6 +763,8 @@ impl<'a> Lab<'a> {
             Axes { word: all.word && made.iter().any(|w| w.asked != made[0].asked), session: all.session && made.iter().any(|w| w.session != made[0].session) }
         };
         let mut out = Vec::new();
+        // Which headers the first walk's browser wrote by itself, read from that walk (`slots::BrowsersOwn`).
+        let own = crate::slots::BrowsersOwn::of(self.walks[first.walk].trace);
         for slot in &first.slots {
             let sent: Vec<Option<String>> = (0..self.walks.len()).map(|walk| seen.iter().find(|s| s.walk == walk).and_then(|s| s.slots.iter().find(|t| t.loc == slot.loc)).map(|t| t.value.clone())).collect();
             let hole = |kind: Kind, ways: Vec<Way>, tied: Option<Expr>| Hole { at: slot.loc.clone(), sent: sent.clone(), kind, ways, tied, axes: seen_on };
@@ -772,7 +775,7 @@ impl<'a> Lab<'a> {
             }
             // A sighting that made the call without this place says the place is not always sent, and nothing more.
             let values: Option<Vec<&str>> = seen.iter().map(|s| s.slots.iter().find(|t| t.loc == slot.loc).map(|t| t.value.as_str())).collect();
-            let browsers = matches!(&slot.loc, Loc::Header(name) if crate::slots::is_browser_header(name));
+            let browsers = matches!(&slot.loc, Loc::Header(name) if own.wrote(name, &slot.value));
             let Some(values) = values else {
                 // A header the browser writes by itself is sent or not as the browser's own state has it.
                 out.push(if browsers { hole(Kind::Browsers, vec![way(Expr::text(slot.value.as_str()))], None) } else { hole(Kind::Open, Vec::new(), None) });
