@@ -3212,6 +3212,63 @@ async fn a_confirm_keeps_its_cap_when_the_price_is_pushed_on_a_local_chain() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Policy 1b on a devnet: the owner allows a confirmation before the entry has a coin, so no cap is kept from that yes.
+/// The coin then launches and trades past its snipe window, and the poster's line is claimed: the node's pass sends
+/// nothing, then or later, and tells the owner once that it needs a hand confirm or posting again with a limit. The
+/// owner's own `bounty confirm` still works, on the fresh quote.
+/// `cargo test -p unbrowse-node-app a_bounty_allowed_before_its_coin -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-hand", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let id = bounty_post(&chain, &poster, "news.example", 500.0, None, 2 * 86_400).await.expect("posted").id;
+
+    // The owner's yes, while the entry has no coin: nothing to fix a cap from.
+    crate::autobounty::allow(&chain, me, id, entry).await.unwrap();
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap without a coin");
+
+    // The coin launches and trades past its snipe window; the poster's line since the post is claimed.
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (1u64,)).await.unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    assert!(bounty_confirm_cap(&chain, id, entry).await.unwrap().is_some(), "the coin trades: a confirmation could run now");
+
+    // The node's passes send nothing and keep no cap; the owner is told once.
+    let told = |acts: &[store::Activity]| acts.iter().filter(|a| a.note.as_deref().is_some_and(|n| n.contains(NEEDS_HAND))).count();
+    let nonce = p.get_transaction_count(me).await.unwrap();
+    for _ in 0..2 {
+        crate::autobounty::tick(&chain, &poster, true).await.unwrap().expect("a board");
+    }
+    assert!(!bounty_show(&chain, &poster, id).await.unwrap().confirmed, "not confirmed by the node on its own");
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce, "nothing sent");
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap taken after the yes");
+    assert_eq!(told(&store::read_activity(200)), 1, "the owner is told once");
+
+    // The owner's own confirmation works as before: no kept cap, so the fresh quote.
+    bounty_confirm(&chain, &poster, id, entry, None).await.expect("confirmed by hand");
+    assert!(bounty_show(&chain, &poster, id).await.unwrap().confirmed);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A key the owner's wallet granted draws on that wallet's deposit, and a node's own key on the node's: what one payer's
 /// agents signed is no claim on the other's. `cargo test -p unbrowse-node-app a_deposit_answers_only`
 #[test]

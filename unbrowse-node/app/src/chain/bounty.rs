@@ -41,6 +41,10 @@ pub fn max_cost(budget: U256, quoted: U256) -> U256 {
 /// node's activity.
 pub const PRICE_MOVED: &str = "price moved, set a limit or wait";
 
+/// What the poster is told when the node won't confirm on its own: no cap was kept from the owner's yes, because the
+/// entry's coin wasn't trading then (policy 1b).
+pub const NEEDS_HAND: &str = "needs a hand confirm (`bounty confirm`), or post the bounty again with a limit";
+
 /// The most a confirmation of bounty `id` for `entry` would pay a coin if sent now (`max_cost` of the curve's quote for
 /// the whole bounty), or None while there is nothing to fix it from: no coin yet, a coin still in its snipe window
 /// (whose quote carries the tax), or a quote of nothing. The node fixes this once, when the owner allows the
