@@ -138,9 +138,11 @@ def run_step(run, key):
         if diff:
             run.log('xray.diff', key=key, new_breaks=diff['new_breaks'], lines=diff['lines'][-40:])
         rel = os.path.relpath(out, run.path)
-        line = O.line(o, key=key, case=step['case'], value=step['value'], arm=arm['name'], mode=mode,
+        fields = dict(ev)  # the harness's own fields win over a reader's evidence of the same name
+        fields.update(key=key, case=step['case'], value=step['value'], arm=arm['name'], mode=mode,
                       ms=int((time.time() - started) * 1000), xray=counts, new_breaks=diff['new_breaks'] if diff else None,
-                      ceiling=case.get('ceiling'), scope_left=swept['left'], log=rel, **ev)
+                      ceiling=case.get('ceiling'), scope_left=swept['left'], log=rel)
+        line = O.line(o, **fields)
         run.log('step.outcome', key=key, line=line)
         emit(line)
         return O.code(o)
