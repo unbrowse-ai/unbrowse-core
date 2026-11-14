@@ -85,7 +85,18 @@ impl route::World for Calling<'_> {
     /// given the request as it stands and the session's cookies, with what the page kept in its storage as the
     /// session holds it. None where it fails or no runtime is on the machine: the step is made a rung down.
     fn program(&mut self, source: &str, sent: &route::Built) -> Option<String> {
-        let request = crate::replay::Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
+        crate::generated::compute(source, &request_of(sent), &sent.cookies(), &self.environment())
+    }
+    /// A program whose reads of the page's world are fed (`Expr::ProgramReading`), run as the node's caller runs it:
+    /// it sees what its feeds came to and nothing else of the session.
+    fn program_reading(&mut self, source: &str, sent: &route::Built, fed: &[(route::Reach, Option<String>)]) -> Option<String> {
+        crate::generated::compute_reading(source, &request_of(sent), &[], &crate::generated::Environment::default(), fed)
+    }
+}
+
+impl Calling<'_> {
+    /// What the page's own code sees of the session: what the page kept in its storage, as the session holds it.
+    fn environment(&self) -> crate::generated::Environment {
         let mut storage = crate::sandbox::Storage::default();
         for (name, value) in self.jar {
             if let Some(key) = name.strip_prefix("localStorage:") {
@@ -94,9 +105,13 @@ impl route::World for Calling<'_> {
                 storage.session.insert(key.to_string(), value.clone());
             }
         }
-        let env = crate::generated::Environment { storage, ..Default::default() };
-        crate::generated::compute(source, &request, &sent.cookies(), &env)
+        crate::generated::Environment { storage, ..Default::default() }
     }
+}
+
+/// The request a program is given, as it stands: a binary body as its bytes (`route::wire::bytes_of`).
+fn request_of(sent: &route::Built) -> crate::replay::Request {
+    crate::replay::Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.as_deref().map(unbrowse_route::wire::bytes_of) }
 }
 
 /// What a call of a body came to: the answer step's reply, and where each step's reply sits in the recording
@@ -131,7 +146,14 @@ pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<
             Said::Refused(why) => return Err(Stopped::Refused(format!("step {}: {why}", step.id))),
         }
     }
-    let answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
+    let mut answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
+    // A reply only the site's own code unpacks is read as the node's caller reads it (`trace::decoded_answer`).
+    if let Some(d) = body.answer.decode.as_ref() {
+        if let Some(text) = crate::trace::decoded_answer(&d.source, answer.response_body.as_deref().unwrap_or_default(), &world.environment()) {
+            answer.response_body = Some(text);
+            answer.response_mime = "application/json".into();
+        }
+    }
     let step = body.step(&body.answer.step).expect("a body that is not refused has its answer's step");
     let asked = asked.ok_or_else(|| Stopped::Refused("the answer's step was never built".into()))?;
     if let Some(why) = not_the_answer(body, step, slots, &asked, &answer) {
@@ -452,6 +474,67 @@ mod tests {
         ];
         for (url, body) in changes {
             assert!(writes(url, body), "{url} {}", body("lamp"));
+        }
+    }
+
+    /// The learner's own caller runs every operation a body may hold, as the node's caller does: a date in the site's
+    /// format, a word turned into the site's code by its table, a searched-for count, a program of the site's own fed
+    /// the page's storage, a binary body written from its fields, and an answer only the site's own code unpacks. So
+    /// the four tests and shrinking ask such a body rather than saying they could not.
+    #[test]
+    fn the_learners_own_caller_runs_every_operation_a_body_holds() {
+        use route::{Expr, Feed, Fits, Form, Hole, Place, Reach, Step, Way};
+        let slot = |name: &str| Box::new(Expr::Slot { name: name.into(), or: None, optional: false });
+        let hole = |at: Place, expr: Expr| Hole { at, ways: vec![Way { rung: 0, expr }], over: false, open: false };
+        let stored = Expr::Stored { area: route::expr::Area::Local, key: "seed".into() };
+        let message = |word: &str| {
+            let mut b = vec![0x0a, word.len() as u8];
+            b.extend(word.as_bytes());
+            b.extend([0x10, 0x14]);
+            b
+        };
+        let mut template = route::wire::open(route::wire::Codec::Protobuf, &message("kettle")).expect("the walk's body opens");
+        template[0]["text"] = serde_json::Value::Null;
+        let runtime = crate::sandbox::available();
+        let mut holes = vec![
+            hole(Place::Json("/0/text".into()), *slot("q")),
+            hole(Place::Query("d".into()), Expr::Format { of: slot("when"), read: route::Pattern::Time { form: "{yyyy}-{mm}-{dd}".into() }, write: route::Pattern::Time { form: "{dd}/{mm}/{yyyy}".into() } }),
+            hole(Place::Query("code".into()), Expr::Lookup { rows: vec![serde_json::json!({ "name": "Lisbon", "code": "LIS" }), serde_json::json!({ "name": "Porto", "code": "OPO" })], fits: Fits::Equals { at: "/name".into(), is: slot("city") }, take: "/code".into() }),
+            hole(Place::Query("n".into()), Expr::Solve { algo: route::Algo::Sha256, before: Box::new(Expr::text("ch_1:")), after: Box::new(Expr::text("")), zeros: 2 }),
+        ];
+        if runtime {
+            holes.push(hole(Place::Header("x-sig".into()), Expr::ProgramReading { source: "function sign(ctx) { return 'sig:' + (localStorage.getItem('seed') || ''); }".into(), reads: vec![Feed { read: Reach::Local("seed".into()), from: stored }], evidence: None }));
+        }
+        let step = Step { id: "x0".into(), method: "POST".into(), url: "https://shop.example/api/search?d=x&code=x&n=0".into(), holes, body: Some(Form::Wire { codec: route::wire::Codec::Protobuf, template }), expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
+        let slots_of = ["q", "when", "city"].map(|name| route::Slot { name: name.into(), secret: false, example: None, choices: Vec::new() }).to_vec();
+        // The site's own code reverses its answer's text: no standard reader reads it.
+        let decode = runtime.then(|| route::Decode { source: "function sign(ctx) { return ctx.body.split('').reverse().join(''); }".into(), evidence: None });
+        let body = route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: slots_of, steps: vec![step], answer: route::Answer { step: "x0".into(), page: false, decode } };
+        assert_eq!(body.refused(), None);
+        struct Checks(Vec<route::Built>, bool);
+        impl Site for Checks {
+            fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+                self.0.push(built.clone());
+                let answer: String = r#"{"results":[{"title":"teapot one"},{"title":"teapot two"}]}"#.to_string();
+                let text = if self.1 { answer.chars().rev().collect() } else { answer };
+                let reply = Exchange { method: built.method.clone(), url: built.url.clone(), request_headers: vec![], request_body: None, status: 200, response_headers: vec![], response_body: Some(text), response_mime: "text/plain".into(), resource_type: Some("XHR".into()), main_frame: None };
+                Said::Reply { at: None, reply }
+            }
+        }
+        let mut site = Checks(Vec::new(), runtime);
+        let slots = HashMap::from([("q", "teapot"), ("when", "2026-11-07"), ("city", "Porto")].map(|(k, v)| (k.to_string(), v.to_string())));
+        let jar = HashMap::from([(route::expr::Area::Local.held_as("seed"), "sd-kept".to_string())]);
+        let called = call(&body, &slots, &jar, 0, &mut site).unwrap_or_else(|stopped| panic!("the body is not called: {stopped:?}"));
+        let sent = &site.0[0];
+        let query = |k: &str| sent.url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+        assert_eq!(query("d").as_deref(), Some("07/11/2026"), "the caller's date in the site's format");
+        assert_eq!(query("code").as_deref(), Some("OPO"), "the caller's word as the site's code");
+        let n = query("n").expect("a count");
+        assert!(route::Algo::Sha256.hash(&format!("ch_1:{n}")).starts_with("00"), "a count that meets the condition");
+        assert_eq!(sent.body.as_deref().map(route::wire::bytes_of), Some(message("teapot")), "the binary body with the caller's word in its place");
+        if runtime {
+            assert_eq!(sent.headers.iter().find(|(k, _)| k == "x-sig").map(|(_, v)| v.as_str()), Some("sig:sd-kept"), "the program fed the session's storage");
+            assert_eq!(called.answer.own_json().and_then(|v| v["results"][0]["title"].as_str().map(String::from)).as_deref(), Some("teapot one"), "the answer as the site's own code unpacks it");
         }
     }
 }
