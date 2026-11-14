@@ -4,9 +4,9 @@
 //! `route_coin.bounty_use_cap` of what those lines paid (`coin.bounty-by-use`). A release buys the entry's coin at once
 //! on its curve within the poster's limit price, fees and tax included (`coin.bounty-limit`, `-no-slicing`); half the
 //! coins are staked for the credited contributor and the rest for the poster. A bounty never launches a coin: a
-//! confirmation for an entry with no coin is refused, and a release by use gives such an entry's share to the poster.
-//! What doesn't fill, what nobody's use reserved, and the share of an entry with no coin, is the poster's to take back
-//! (`refund`).
+//! confirmation for an entry with no coin is refused, and a release by use gives the share of an entry that had no
+//! coin when the bounty was settled to the poster. What doesn't fill, what nobody's use reserved, and the share of an
+//! entry with no coin at settle, is the poster's to take back (`refund`).
 //!
 //! A bounty names its site by the hash Settlement's entries carry (`listing::domain_hash`, `open.coin-bounty-site`).
 //! The poster's confirmation needs the poster's own counting line on the entry, so a bounty the owner's key posts is
@@ -256,7 +256,7 @@ pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
     }
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
     let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE));
-    call.call().await.map_err(|e| format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched, and a fill within its limit): {e}"))?;
+    call.call().await.map_err(|e| format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched and past its snipe window, and a fill within its limit): {e}"))?;
     crate::rpc::once_allowed()?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let watch = (b, bt.bountyOf(U256::from(id)).calldata().clone());
@@ -285,7 +285,8 @@ pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
 /// Releases `entry`'s share of settled bounty `id` by use (`CoinBounties.releaseByUse`): anyone may. It buys only at a
 /// steady price (within the drift of the coin's mean and of its settled price, as a fetch's buy), so a call refused for
 /// that is one to make again later; and what the bounty's limit doesn't fill stays the entry's for a later call
-/// (`bounty_share_left`). The share of an entry with no coin goes to the poster instead: a bounty never launches one.
+/// (`bounty_share_left`). The share of an entry with no coin at settle goes to the poster instead: a bounty never
+/// launches one.
 pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
@@ -294,7 +295,7 @@ pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), 
     call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release buys only at a steady price and within the bounty's limit, and is tried again later): {e}"))?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let tx = send!(call, "releasing a bounty by use");
-    log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use is released: it bought the entry's coin, or, with no coin, went to the poster")));
+    log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use is released: it bought the entry's coin, or, with no coin at settle, went to the poster")));
     Ok(BountyDone { tx, id })
 }
 
