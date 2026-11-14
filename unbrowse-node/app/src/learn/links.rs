@@ -776,6 +776,7 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
         called.data.filter(|_| called.ok)
     };
     let id = route.id.clone();
+    let walked_chain = route.graph.clone();
     let before = (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed()));
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
     let stored: unbrowse_learn::sandbox::Storage = store::read_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), &host), &unbrowse_files::JAR);
@@ -788,6 +789,7 @@ pub(super) fn with_proposed_links(route: Route, walked: &Trace, again: Option<&T
     let route = proposed(route, walked, again, &stored, goal, &asked, &word, &mut propose, &mut answers);
     // A route no second word has yet been heard by is asked; one that already said a second word back is not.
     let route = if route.heard.said_back.is_none() { made_by_the_page(route, walked, &asked, &word, &mut answers) } else { route };
+    super::own_asks::say_left_out(&walked_chain, &route.graph);
     if (route.graph.steps.len(), route.graph.steps.iter().any(|s| s.is_page_signed())) != before && route.id == id {
         let _ = store::save_route(&route);
     }

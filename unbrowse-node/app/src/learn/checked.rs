@@ -171,6 +171,7 @@ pub(super) fn checked_with(route: &Route, offered: &[String], jar: &HashMap<Stri
             }
         }
         graph = shrink::left_out_of(&route.graph, &shrunk.tried);
+        super::own_asks::say_left_out(&route.graph, &graph);
     }
     checked.asks = counting.asks;
     let tests = if verdict.checks.iter().all(|(_, o)| o.held()) {

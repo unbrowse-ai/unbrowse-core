@@ -58,6 +58,55 @@ pub fn held_at(a: Ask, at: &str) -> bool {
     true
 }
 
+/// What shrinking left out of `before` to make `after`, as one line for the node's log, or None where it left out
+/// nothing: `   [shrink] left out <n> step(s), <h> header(s), <c> cookie(s): <kinds>`. A step is said by its method and
+/// its path with no host and no value (a piece holding a digit is `*`), a header or a cookie by its name alone:
+/// never a value, so the line can be counted across sites and kept.
+pub fn left_out(before: &unbrowse_learn::Graph, after: &unbrowse_learn::Graph) -> Option<String> {
+    use unbrowse_learn::Loc;
+    let named = |step: &unbrowse_learn::Step, cookie: bool| -> std::collections::BTreeSet<String> {
+        step.fields.iter().map(|f| &f.loc).chain(step.page_producers.iter().map(|p| &p.loc)).filter_map(|loc| match loc {
+            Loc::Header(name) if !cookie => Some(name.to_ascii_lowercase()),
+            Loc::Cookie(name) if cookie => Some(name.clone()),
+            _ => None,
+        }).collect()
+    };
+    let mut kinds: Vec<String> = Vec::new();
+    let (mut steps, mut headers, mut cookies) = (0, 0, 0);
+    for was in &before.steps {
+        let Some(now) = after.steps.iter().find(|s| s.exchange == was.exchange) else {
+            steps += 1;
+            kinds.push(format!("step {} {}", was.method.to_ascii_uppercase(), path_shape(&was.url)));
+            continue;
+        };
+        for name in named(was, false).difference(&named(now, false)) {
+            headers += 1;
+            kinds.push(format!("header {name}"));
+        }
+        for name in named(was, true).difference(&named(now, true)) {
+            cookies += 1;
+            kinds.push(format!("cookie {name}"));
+        }
+    }
+    (!kinds.is_empty()).then(|| format!("   [shrink] left out {steps} step(s), {headers} header(s), {cookies} cookie(s): {}", kinds.join(", ")))
+}
+
+/// Says on the node's log what shrinking left out of `before` to make `after` (`left_out`), where it left out anything.
+pub fn say_left_out(before: &unbrowse_learn::Graph, after: &unbrowse_learn::Graph) {
+    if let Some(line) = left_out(before, after) {
+        eprintln!("{line}");
+    }
+}
+
+/// An address's path with no host, no query and no value: a piece holding a digit is `*`, a hole the route fills is
+/// kept as the route writes it.
+fn path_shape(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let path = rest.find('/').map_or("/", |at| &rest[at..]);
+    let path = path.split(['?', '#']).next().unwrap_or("/");
+    path.split('/').map(|piece| if !piece.starts_with('{') && piece.chars().any(|c| c.is_ascii_digit()) { "*" } else { piece }).collect::<Vec<_>>().join("/")
+}
+
 // A test holds a family on its own thread, so tests that run side by side never see each other's switch.
 #[cfg(test)]
 thread_local! {
@@ -105,6 +154,26 @@ mod tests {
             // No switch held on this thread: the node asks as it does today.
             assert_eq!(held(a), held_by(std::env::var(a.switch()).ok().as_deref()));
         }
+    }
+
+    /// What shrinking left out is said by kind and name, never by value: the steps dropped by method and path shape,
+    /// the headers and cookies by name.
+    #[test]
+    fn what_shrinking_left_out_is_said_by_name_never_by_value() {
+        let graph = |steps: serde_json::Value| -> unbrowse_learn::Graph { serde_json::from_value(serde_json::json!({ "provisional": false, "steps": steps })).unwrap() };
+        let config = serde_json::json!({ "exchange": 0, "method": "get", "status": 200, "url": "https://shop.example/api/config/v2?session=abc123", "needs_browser": false, "fields": [] });
+        let search = |headers: &[(&str, &str)], cookies: &[&str]| {
+            let mut fields: Vec<serde_json::Value> = headers.iter().map(|(k, v)| serde_json::json!({ "loc": { "in": "header", "key": k }, "class": "constant", "value": v })).collect();
+            fields.extend(cookies.iter().map(|c| serde_json::json!({ "loc": { "in": "cookie", "key": c }, "class": "minted", "name": c })));
+            fields.push(serde_json::json!({ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp" }));
+            serde_json::json!({ "exchange": 1, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false, "fields": fields })
+        };
+        let before = graph(serde_json::json!([config, search(&[("X-Install-Id", "secret-value-1"), ("accept", "json")], &["sid", "ab"])]));
+        let after = graph(serde_json::json!([search(&[("accept", "json")], &["sid"])]));
+        let line = left_out(&before, &after).expect("something was left out");
+        assert_eq!(line, "   [shrink] left out 1 step(s), 1 header(s), 1 cookie(s): step GET /api/config/*, header x-install-id, cookie ab");
+        assert!(!line.contains("secret-value-1") && !line.contains("abc123") && !line.contains("shop.example"));
+        assert_eq!(left_out(&before, &before), None, "nothing left out says nothing");
     }
 
     #[test]

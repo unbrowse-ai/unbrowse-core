@@ -1241,7 +1241,10 @@ fn mint_if_the_site_answers(route: Route, walked: &Trace) -> Route {
             Err(_) => false,
         }
     };
-    mint_trial_as_walked(route, walked, &mut answers, &mut as_walked)
+    let before = route.graph.clone();
+    let tried = mint_trial_as_walked(route, walked, &mut answers, &mut as_walked);
+    own_asks::say_left_out(&before, &tried.graph);
+    tried
 }
 
 /// Whether a list the walk's answer filled is empty in this one, or gone to null: the same question, asked again,
