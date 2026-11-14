@@ -79,6 +79,8 @@ CATALOGUE = {
     'no-page': ('note', 'No page is kept to learn it again from', "A failed route cannot be learned again as itself."),
     'never-called': ('note', 'Never called since it was learned', ""),
     'long-chain': ('note', 'More than three steps', "Each is an ask of the site on every call."),
+    'fixed-cookie': ('risk', "A cookie is sent as the walk's fixed text",
+                     "A session's cookie is the jar's: earned by the call that set it (`Class::Derived`) or carried from the walk's browser (`Class::Minted`). Kept as text in the step, every caller sends the walk's own session, which the site ends or counts as one visitor."),
     'walked-header': ('note', "The caller's walked word rides in a header as walked", "Usually the page's own address sent along: harmless, and untidy."),
     # Said by the node's own log of the learn (xray_log).
     'picked-without-fields': ('risk', "The call picked as the answer holds none of the goal's fields", "The engine's own reason for its pick says so. On a page read that lists its records as text this is expected; with a second word unanswered beside it, the pick is a shell. Read the candidates it held back."),
@@ -171,6 +173,17 @@ def leaves(o, p=''):
     elif isinstance(o, list):
         for i, v in enumerate(o): yield from leaves(v, p + '/%d' % i)
     elif isinstance(o, str): yield p, o
+
+
+def a_setting(v):
+    """Whether a cookie's value reads as a setting the page wrote (a short word, a flag, a small number) rather than a
+    session's: a setting is the same for every caller, a session's value is not."""
+    return re.fullmatch(r'[A-Za-z_-]{0,12}|\d{1,3}|true|false', str(v if v is not None else '')) is not None
+
+
+def cookie_values(header):
+    """The values of a Cookie header's pairs."""
+    return [p.split('=', 1)[1].strip() if '=' in p else p.strip() for p in str(header or '').split(';') if p.strip()]
 
 
 def well_formed(origin):
@@ -277,6 +290,10 @@ def xray(route):
                 swapped = next((name for at_h, name in held if at_h == at), None)
                 if swapped: hole['src'] = ('caller', swapped)
                 if cls == 'unconfirmed' and where != 'cookie' and not swapped: flag('open', hole['shape'])
+                # A cookie written into the step as text, or a Cookie header kept whole: the jar never fills it.
+                if where == 'cookie' and not a_setting(v): flag('fixed-cookie', hole['shape'])
+                elif where == 'header' and str(loc.get('key') or '').lower() == 'cookie' and not all(a_setting(c) for c in cookie_values(v)):
+                    flag('fixed-cookie', '%d cookie(s) in one header' % len(cookie_values(v)))
                 if where != 'cookie':
                     when = time_of_walk(v, learned_at)
                     if when == 'whole': flag('frozen-clock', hole['shape'])

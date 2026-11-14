@@ -130,6 +130,8 @@ ROUTE_SEEDS = {
     'long-chain': _long_chain,
     'text-cut': _text_cut,
     'header-tie': _header_tie,
+    # A session's cookie written into the step as the walk's text, where the jar should fill it.
+    'fixed-cookie': lambda r: add(r, 'visitor', 'constant', 'v1.8f3a2c9e41d07b55', where='cookie'),
     'page-made': lambda r: add(r, 'sig', 'computed'),
     'needs-browser': lambda r: answer(r).update(needs_browser=True),
     'post-in-read': lambda r: answer(r).update(method='POST'),
@@ -310,6 +312,19 @@ class EachFaultRaisesItsFindingAlone(Seeded):
             with self.subTest(finding=name):
                 got = run_xray('--walks', self.file(name + '.jsonl', [line()]))['walks']
                 self.assertEqual([ids(x) for x in got], [self.wanted(name)])
+
+
+class ACookieAsFixedText(Seeded):
+    def test_a_cookie_header_kept_whole_is_a_fixed_cookie_and_settings_are_not(self):
+        header = lambda v: add(clean(rid='h%d' % len(v)), 'cookie', 'constant', v, where='header')
+        rs = [header('sid=Zk3Qm9Lx2Pv7Rt8Ws4Yb6Nc1; lang=en'), header('lang=en; cur=SGD; seen=1'),
+              add(clean(rid='setting'), 'currency', 'constant', 'SGD', where='cookie'),
+              add(clean(rid='jar'), 'visitor', 'minted', name='visitor', where='cookie')]
+        got = {x['id']: ids(x) for x in run_xray(self.routes(*rs))['routes']}
+        self.assertEqual(got[rs[0]['id']], {'fixed-cookie'}, "a session's value inside a Cookie header kept as text")
+        self.assertEqual(got[rs[1]['id']], set(), 'a Cookie header of settings only')
+        self.assertEqual(got['setting'], set(), 'a cookie that is a setting the page wrote')
+        self.assertEqual(got['jar'], set(), 'a cookie the jar fills')
 
 
 class AMalformedOriginIsAFindingNotACrash(Seeded):
