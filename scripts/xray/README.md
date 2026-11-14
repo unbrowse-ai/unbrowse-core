@@ -42,6 +42,14 @@ layer its value comes from: the caller, earlier answers, the session, page stora
 the page, or a person. Views: all routes; one route large, step by step in fill order; side by side (a route's graph
 against its body, or two groups matched by matrix row).
 
+The page stays light on a big home. It opens on `/overview`: one line a route (its last call, its calls, its holes by
+layer, its steps by rung, its flags and findings), listed worst first, 40 to a page. The counts at the top are worked
+out on the server over every hole, drawn or not. A route's holes are fetched from `/route` only when it is opened (▸,
+or by its name), and drawn 12 steps at a time. The page polls `/version`. It fetches the overview again only when a
+file moved, and an open route's detail only when that route's own `sig` moved. A route is read again on the server
+only when its file, its calls, its learn or its walk moved. On `~/.unbrowse` (280 routes) the page is drawn in about
+0.3 s from 0.3 MB, where the first version took 2 s and 10.7 MB.
+
 1. **Findings**, from `route-xray.py`'s catalogue (break, risk, note), asked of its code and never re-implemented.
    Each sits on the hole, step or route it is about, in the catalogue's words. A ring round a hole shows its worst
    finding, and the counts are at the top beside the flags. On a route kept as a body, a finding is found on the

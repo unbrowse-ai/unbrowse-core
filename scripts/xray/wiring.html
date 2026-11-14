@@ -21,6 +21,10 @@ button:focus-visible,select:focus-visible,input:focus-visible,.hole:focus-visibl
 .mark{display:inline-block;min-width:16px;height:16px;border-radius:4px;font-size:11px;font-weight:700;line-height:16px;text-align:center;color:#fff}
 .lv{display:inline-block;font-size:10.5px;font-weight:700;border-radius:9px;padding:0 6px;border:1px solid}.lv-break{color:var(--bad);border-color:var(--bad)}.lv-risk{color:var(--warn);border-color:var(--warn)}.lv-note{color:var(--mute);border-color:var(--mute)}
 .fd{cursor:pointer}.fd:hover{text-decoration:underline}.strip{display:inline-flex;gap:2px;vertical-align:middle}.strip i{display:inline-block;width:9px;height:12px;border-radius:2px;font-style:normal;font-size:8px;line-height:12px;text-align:center;color:#fff}
+.rrow{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;padding:3px 6px;border-bottom:1px solid var(--ple);font-size:13px}.rrow.on{background:var(--card)}.rrow .tog{padding:0 6px}
+.rname{font-weight:600;min-width:150px;color:var(--ink);text-decoration:none}.rsite{min-width:180px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lbar{display:inline-block;width:90px;height:8px;border-radius:4px;vertical-align:middle}.steps{display:inline-flex;gap:2px}.st1{font-size:10.5px;min-width:15px;text-align:center;border:1.5px solid var(--ple);border-radius:4px;padding:0 2px}
+.rdraw{padding:4px 0 10px 24px;border-bottom:1px solid var(--ple)}
 .fn{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}.fn .who{color:var(--mute)}.gone{color:var(--bad)}
 .m-fell{background:var(--bad)}.m-open{background:var(--bad)}.m-frozen{background:var(--storage)}.m-ceiling{background:var(--warn)}.m-browser{background:var(--page)}.m-under{background:var(--clock)}.m-unknown{background:var(--unknown)}
 main{padding:10px 18px 40px}
@@ -81,7 +85,13 @@ details summary{cursor:pointer;color:var(--mute)}
 "use strict";
 const LIVE = /*LIVE*/false;
 let S = /*STATE*/null;
-const UI = {view: 'all', group: null, route: null, sideMode: 'graph', sideA: null, sideB: null, filter: '', only: null, open: new Set(), sel: null};
+const UI = {view: 'all', group: null, route: null, sideMode: 'graph', sideA: null, sideB: null, filter: '', only: null, open: new Set(), sel: null, page: 0, expanded: new Set(), show: new Map()};
+// The page opens on the overview (one summary a route, the totals, the pick) and fetches a route's holes only when the
+// route is opened, and again only when that route's own `sig` moved. A poll asks /version and nothing else when
+// nothing changed.
+const D = new Map(), DSIG = new Map();   // route key -> its detail, and the sig it was fetched at
+let ENG = {tips: {}, kinds: {}, why: {}};
+const PAGE = 40, STEPS = 12;
 const PREV = new Map(), CHANGED = new Map();
 const E = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const $ = id => document.getElementById(id);
@@ -90,15 +100,42 @@ const FLAGMARK = {open: '?', frozen: '❄', ceiling: '▲', browser: 'B', fell: 
 const LVCOL = {break: 'var(--bad)', risk: 'var(--warn)', note: 'var(--mute)'};
 const RUNGCOL = r => r == null ? 'var(--fixed)' : ['var(--caller)', 'var(--answer)', 'var(--script)', 'var(--page)', 'var(--page)', 'var(--bad)'][Math.min(5, Math.max(0, r))];
 const worstOf = fs => { for (const lv of ['break', 'risk', 'note']) if ((fs || []).some(f => f.level === lv)) return lv; return null; };
+const callOf = c => Array.isArray(c) ? {ok: c[0], rung: c[1], browser: c[2], ms: c[3]} : c;
 function strip(r) {
-  const cs = r.calls || []; if (!cs.length) return '<span class="mute small">never called</span>';
+  const cs = (r.calls || []).map(callOf); if (!cs.length) return '<span class="mute small">never called</span>';
   return '<span class="strip" title="its last ' + cs.length + ' call(s), oldest first: rung, ✗ failed, B a browser ran">' + cs.map(c => `<i style="background:${c.browser ? 'var(--page)' : RUNGCOL(c.rung)};${c.ok ? '' : 'outline:2px solid var(--bad);outline-offset:-2px'}" title="${E((c.ok ? 'answered' : 'failed') + ' at rung ' + c.rung + (c.browser ? ', a browser ran' : '') + ', ' + c.ms + ' ms' + (c.steps ? '; steps at ' + c.steps.map(x => 'r' + x).join(' ') : ''))}">${c.browser ? 'B' : c.ok ? '' : '✗'}</i>`).join('') + '</span>';
 }
 const cut = (s, n) => (s = String(s || '')).length > n ? s.slice(0, n - 1) + '…' : s;
 
-function routesOf(g) { return (S && S.routes[g]) || []; }
-function allRoutes() { const out = []; for (const k in S.routes) for (const r of S.routes[k]) out.push(r); return out; }
-function routeByKey(k) { return allRoutes().find(r => r.key === k); }
+function routesOf(g) { return (S && S.summaries && S.summaries[g]) || []; }
+function allRoutes() { return [...D.values()]; }
+function routeByKey(k) { return D.get(k); }
+function summaryOf(k) { for (const g in S.summaries) { const x = S.summaries[g].find(r => r.key === k); if (x) return x; } return null; }
+let fetching = new Set();
+// Fetch the details of these routes that are missing or stale (their summary's sig moved); then draw again.
+async function need(keys) {
+  if (!LIVE) return false;
+  const todo = keys.filter(k => k && !fetching.has(k) && (!D.has(k) || ((summaryOf(k) || {}).sig && DSIG.get(k) !== summaryOf(k).sig)));
+  if (!todo.length) return false;
+  todo.forEach(k => fetching.add(k));
+  try {
+    await Promise.all(todo.map(async k => {
+      const d = await (await fetch('/route?key=' + encodeURIComponent(k))).json();
+      if (!d.route) return;
+      D.set(k, d.route); DSIG.set(k, (summaryOf(k) || {}).sig);
+      if (d.engine) { ENG.tips = d.engine.tips; Object.assign(ENG.kinds, d.engine.kinds); Object.assign(ENG.why, d.engine.why); }
+    }));
+  } finally { todo.forEach(k => fetching.delete(k)); }
+  return true;
+}
+// The routes whose holes the current view draws.
+function wanted() {
+  const rs = visible(routesOf(UI.group));
+  if (UI.view === 'one') return [UI.route && summaryOf(UI.route) ? UI.route : (rs[0] || {}).key];
+  if (UI.view === 'side' && UI.sideMode === 'graph') { const r = rs.filter(x => x.graph); return [(r.find(x => x.key === UI.route) || r[0] || {}).key]; }
+  if (UI.view === 'side') return sidePairs().slice(UI.page * 8, UI.page * 8 + 8).flat().map(r => r.key);
+  return worstFirst(rs).slice(UI.page * PAGE, UI.page * PAGE + PAGE).filter(r => UI.expanded.has(r.key)).map(r => r.key);
+}
 function label(r) { return r.row || cut(r.what || r.id, 26); }
 function visible(rs) {
   const f = UI.filter.toLowerCase();
@@ -130,7 +167,9 @@ function layersUsed(rs) {
 // One route as the items of its segment: holes, and a chip per step for the browser's own headers, folded.
 function segment(r) {
   const items = [];
+  const shown_ = UI.show.get(r.key) || STEPS;
   (r.steps || []).forEach((s, si) => {
+    if (si >= shown_) return;
     const openK = r.key + '|' + r.by + '|' + si, open = UI.open.has(openK);
     const folded = s.holes.filter(h => h.fold && !h.flags.length && !(h.findings || []).length);
     let shown = s.holes.map((h, hi) => ({h, hi})).filter(x => folded.indexOf(x.h) < 0);
@@ -255,7 +294,7 @@ function draw(rs, opts) {
       labels.push(`<line x1="${(first === null ? sg.x : first) - 12}" y1="${LABY + 108}" x2="${(lastX === null ? sg.x + sg.w : lastX) + 12}" y2="${LABY + 108}" class="bracket"/>`);
       labels.push(`<g class="rlab" tabindex="0" role="button" data-one="${E(r.key)}" style="cursor:pointer"><title>${E((r.site || '') + ' · ' + (r.what || '') + ' · ' + r.file + ' · drawn from its ' + r.by)}. Open it large.</title><text class="rl" x="${cx}" y="${ly}" text-anchor="middle">${E(text)}${r.by === 'graph' ? ' ◇' : ''}</text>` +
         `<text class="rr" x="${cx}" y="${ly + 14}" text-anchor="middle">${verdict}${ceil}</text>` + (fsum ? `<text class="rr" x="${cx}" y="${ly + 27}" text-anchor="middle">${fsum}</text>` : '') + '</g>');
-      const cs = (r.calls || []).slice(-12), sx0 = cx - cs.length * 5.5;
+      const cs = (r.calls || []).slice(-12).map(callOf), sx0 = cx - cs.length * 5.5;
       cs.forEach((c, i) => labels.push(`<rect x="${sx0 + i * 11}" y="${ly + 31}" width="9" height="9" rx="2" style="fill:${c.browser ? 'var(--page)' : RUNGCOL(c.rung)};${c.ok ? '' : 'stroke:var(--bad);stroke-width:2'}"><title>${E((c.ok ? 'answered' : 'failed') + ' at rung ' + c.rung + (c.browser ? ', a browser ran' : '') + ', ' + c.ms + ' ms')}</title></rect>`));
       maxLab = Math.max(maxLab, ly + 30);
       (r.flags || []).filter(f => f.on === 'route').forEach((f, i) => labels.push(`<g class="badge"><title>${E(f.why)}</title><rect x="${cx + tw / 2 - 4 + i * 15}" y="${ly - 11}" width="14" height="13" rx="3" style="fill:${f.kind === 'ceiling' ? 'var(--warn)' : f.kind === 'browser' ? 'var(--page)' : 'var(--clock)'}"/><text x="${cx + tw / 2 + 3 + i * 15}" y="${ly - 1}" text-anchor="middle">${FLAGMARK[f.kind]}</text></g>`));
@@ -267,9 +306,42 @@ function draw(rs, opts) {
 }
 
 // ---------------------------------------------------------------------------------------------- views
+function pager(n, per) {
+  const pages = Math.ceil(n / per); if (pages <= 1) return '';
+  UI.page = Math.min(UI.page, pages - 1);
+  return `<div class="bar">page ${[...Array(pages).keys()].map(i => `<button data-page="${i}" aria-pressed="${i === UI.page}">${i + 1}</button>`).join('')} <span class="mute small">${per} a page</span></div>`;
+}
+function layerBar(r) {
+  const L = r.layers || {}, tot = Object.values(L).reduce((a, b) => a + b, 0) || 1; let at = 0;
+  const stops = Object.entries(L).filter(([, v]) => v).map(([k, v]) => { const a = at; at += v / tot * 100; return `${k === 'open' ? 'var(--bad)' : COL(k)} ${a.toFixed(1)}% ${at.toFixed(1)}%`; });
+  return `<span class="lbar" title="${E(Object.entries(L).filter(([, v]) => v).map(([k, v]) => v + ' ' + k).join(', '))} (by each hole's first string; the browser's own folded)" style="background:linear-gradient(90deg,${stops.join(',') || 'var(--fixed) 0 100%'})"></span>`;
+}
+function rowHtml(r) {
+  const open = UI.expanded.has(r.key), m = r.made ? callOf(r.made) : null;
+  const flags = S.flags.filter(([k]) => (r.counts || {})[k]).map(([k, n]) => `<span class="mark m-${k}" title="${E(n)}: ${(r.counts || {})[k]}">${FLAGMARK[k]}</span>${(r.counts || {})[k] > 1 ? '<span class="small">' + r.counts[k] + '</span>' : ''}`).join(' ');
+  const found = ['break', 'risk', 'note'].filter(lv => (r.found || {})[lv]).map(lv => `<span class="lv lv-${lv}">${r.found[lv]} ${lv}</span>`).join(' ');
+  const steps = (r.steps || []).slice(0, 14).map(([n, mth, path, ran, worst, flagged]) => `<span class="st1" title="${E(n + '. ' + mth + ' ' + path + (ran != null ? ' · ran at rung ' + ran : '') + (worst ? ' · worst finding: ' + worst : '') + (flagged ? ' · ' + flagged + ' flagged hole(s)' : ''))}" style="${ran != null ? 'color:' + RUNGCOL(ran) + ';font-weight:700;' : ''}${worst ? 'border-color:' + LVCOL[worst] : ''}">${n}</span>`).join('') + ((r.steps || []).length > 14 ? `<span class="small mute"> +${r.steps.length - 14}</span>` : '');
+  let html = `<div class="rrow${open ? ' on' : ''}"><button class="tog" data-expand="${E(r.key)}" aria-expanded="${open}" title="${open ? 'fold' : 'draw its wiring'}">${open ? '▾' : '▸'}</button>` +
+    `<a href="#" data-one="${E(r.key)}" class="rname">${E(label(r))}${r.by === 'graph' ? ' ◇' : ''}</a><span class="mute small rsite">${E(r.row ? r.site || '' : (r.site || '') + ' · ' + (r.what || ''))}</span>` +
+    `<span class="small">${m ? `<span style="color:${m.ok ? 'var(--caller)' : 'var(--bad)'}">${m.ok ? '✓' : '✗'} r${m.rung}</span>` : '<span class="mute">never called</span>'}</span> ${(r.calls || []).length ? strip(r) : ''} ${layerBar(r)} <span class="small mute">${r.holes || 0} holes</span> <span class="steps">${steps}</span> ${flags} ${found}</div>`;
+  if (open) {
+    const d = D.get(r.key);
+    html += `<div class="rdraw">${d ? draw([d]) + moreSteps(d) : '<p class="mute small">reading its holes…</p>'}</div>`;
+  }
+  return html;
+}
+function moreSteps(r) {
+  const n = UI.show.get(r.key) || STEPS;
+  return r.steps.length > n ? `<p class="small mute">${n} of ${r.steps.length} steps drawn. <button data-more="${E(r.key)}">draw ${Math.min(STEPS, r.steps.length - n)} more</button></p>` : '';
+}
+// Worst first: breaks, then flagged holes and route flags, then risks; the order the files are in after that.
+const weight = r => [(r.found || {}).break || 0, Object.values(r.counts || {}).reduce((a, b) => a + b, 0), (r.found || {}).risk || 0];
+function worstFirst(rs) { return rs.map((r, i) => [r, i]).sort((x, y) => { const a = weight(x[0]), b = weight(y[0]); for (let k = 0; k < 3; k++) if (a[k] !== b[k]) return b[k] - a[k]; return x[1] - y[1]; }).map(x => x[0]); }
 function viewAll() {
-  const rs = visible(routesOf(UI.group));
-  return `<p class="sub">${rs.length} route(s) of <b>${E(groupTitle(UI.group))}</b>, one segment each; steps are split by a dotted line and numbered, ★ the answer's. ◇ under a route: drawn from the classifier's graph (it has no body). Click a hole for its ways; click a route's name to open it large.</p>` + draw(rs);
+  const rs = worstFirst(visible(routesOf(UI.group)));
+  const page = rs.slice(UI.page * PAGE, UI.page * PAGE + PAGE);
+  return `<p class="sub">${rs.length} route(s) of <b>${E(groupTitle(UI.group))}</b>, worst first (breaks, then flags, then risks), a line each: its last call, its calls (oldest first), its holes by where their values come from, its steps (coloured by the rung the last call ran each at, edged by the worst finding), its flags and findings. ▸ draws a route's wiring; its name opens it large. The counts at the top are of every route listed, drawn or not.</p>` +
+    pager(rs.length, PAGE) + (page.length ? page.map(rowHtml).join('') : '<p class="empty">No route here.</p>') + pager(rs.length, PAGE);
 }
 function fillOrder(s) {
   // A hole that reads another of the same request is filled after it.
@@ -282,9 +354,11 @@ function fillOrder(s) {
   return done;
 }
 function viewOne() {
-  const r = routeByKey(UI.route) || visible(routesOf(UI.group))[0];
-  if (!r) return '<p class="empty">No route.</p>';
-  UI.route = r.key;
+  const sm = summaryOf(UI.route) || visible(routesOf(UI.group))[0];
+  if (!sm) return '<p class="empty">No route.</p>';
+  UI.route = sm.key;
+  const r = routeByKey(sm.key);
+  if (!r) return `<p class="sub"><b>${E(label(sm))}</b> · reading its holes…</p>`;
   let html = `<p class="sub"><b>${E(label(r))}</b> · ${E(r.site || '')} · ${E(r.what || '')} · <span class="mute">${E(r.file)}, drawn from its ${r.by}</span>` +
     (r.made ? ` · last call ${r.made.ok ? 'answered' : 'failed'} at rung ${r.made.rung}${r.made.browser ? ', a browser ran' : ''}, ${r.made.ms} ms` : ' · never called') +
     (r.ceiling ? ` · row ceiling ${r.ceiling.value == null ? 'unknown (' + E(r.ceiling.from) + ')' : 'r' + r.ceiling.value}` : '') + ` · the body fills at rung ${r.floor} or above</p>`;
@@ -295,9 +369,10 @@ function viewOne() {
   if (r.slots && r.slots.length) html += `<p class="sub">Slots: ${r.slots.map(s => E(s.name) + (s.secret ? ' (secret)' : s.example ? ' = ' + E(s.example) : '')).join(', ')}</p>`;
   if (r.plan) html += `<p class="sub">Plan: ${E(r.plan.goal || '')} on ${E(r.plan.page || '')}; asked ${r.plan.asked.map(a => E(a.slot) + ' by ' + E(a.by)).join(', ')}</p>`;
   if (r.answer && r.answer.decode) html += `<p class="sub">The answer is decoded by a program (${r.answer.decode.bytes} bytes): ${E(r.answer.decode.evidence.join('; '))} ${srcButton(r, 'decode', 0, 0, 0)}</p>`;
-  html += draw([r], {scale: 1.5});
+  html += draw([r], {scale: 1.5}) + moreSteps(r);
   html += '<h2>Step by step, in fill order</h2>';
   r.steps.forEach((s, si) => {
+    if (si >= (UI.show.get(r.key) || STEPS)) return;
     const tags = [s.answer ? 'the answer' : '', s.page ? 'needs the page' : '', s.writes ? 'writes' : '', s.on_load ? 'on load' : '', s.sets_cookie ? 'sets a cookie' : '', s.body ? 'body ' + s.body : '', s.script ? 'sent by a script of ' + s.script : '', s.walks ? s.walks + ' walk(s) seen' : '', s.over_scripts ? 'checked against ' + s.over_scripts + ' script hash(es)' : ''].filter(Boolean);
     if (s.ran != null) tags.push('the last call ran it at rung ' + s.ran);
     html += `<div class="card step"><h3><span style="color:${s.ran != null ? RUNGCOL(s.ran) : 'inherit'}">${s.n}.</span> ${E(s.method)} ${E(s.host)}${E(s.path)} ${tags.map(t => `<span class="tag">${E(t)}</span>`).join('')}</h3>` +
@@ -335,13 +410,20 @@ function sideTable(rows, an, bn) {
   const cell = x => x ? `<code>${E(x.h.ways.length ? 'r' + x.h.rung + ' ' + x.h.ways[0].line : 'no way')}</code>` : '<span class="mute">not sent</span>';
   return `<table><tr><th>step · place</th><th>${E(an)}</th><th>${E(bn)}</th></tr>${rows.map(x => `<tr class="${x.differs ? 'differs' : ''}"><td>${x.differs ? '≠ ' : ''}${E(x.s.n + ' ' + x.s.method + ' ' + x.s.path)} · <code>${E(x.k.split(' ').slice(2).join(' '))}</code></td><td>${cell(x.a)}</td><td>${cell(x.b)}</td></tr>`).join('')}</table>`;
 }
+function sidePairs() {
+  const A = visible(routesOf(UI.sideA)), B = visible(routesOf(UI.sideB)), id = r => r.row || [r.site, r.what].join(' · '), out = [];
+  for (const a of A) { const b = B.find(x => id(x) === id(a)); if (b) out.push([a, b]); }
+  return out;
+}
 function viewSide() {
   let html = '';
   if (UI.sideMode === 'graph') {
     const withBoth = visible(routesOf(UI.group)).filter(r => r.graph);
-    const r = withBoth.find(x => x.key === UI.route) || withBoth[0];
-    if (!r) return '<p class="empty">No route of this group has both a body and a graph. Choose "two groups" to set a classifier run beside a by-example run.</p>';
-    UI.route = r.key;
+    const sm = withBoth.find(x => x.key === UI.route) || withBoth[0];
+    if (!sm) return '<p class="empty">No route of this group has both a body and a graph. Choose "two groups" to set a classifier run beside a by-example run.</p>';
+    UI.route = sm.key;
+    const r = routeByKey(sm.key);
+    if (!r) return '<p class="mute">reading its holes…</p>';
     const g = Object.assign({}, r.graph, {key: r.key, file: r.file, row: (r.row || label(r)) + ' · classifier', what: r.what, made: null, flags: [], ceiling: null});
     const b = Object.assign({}, r, {row: (r.row || label(r)) + ' · by example'});
     const rows = pairHoles(g, b), diff = new Set();
@@ -350,13 +432,13 @@ function viewSide() {
     html += draw([g, b], {diff}) + sideTable(rows, 'the classifier (graph)', 'by example (body)');
     return html;
   }
-  const A = visible(routesOf(UI.sideA)), B = visible(routesOf(UI.sideB));
-  if (!A.length || !B.length) return '<p class="empty">Choose two groups (the side-by-side selectors above). Loading if just chosen…</p>';
+  const all = sidePairs();
+  if (!routesOf(UI.sideA).length || !routesOf(UI.sideB).length) return '<p class="empty">Choose two groups (the side-by-side selectors above). Loading if just chosen…</p>';
   const id = r => r.row || [r.site, r.what].join(' · ');
-  const pairs = [];
-  for (const a of A) { const b = B.find(x => id(x) === id(a)); if (b) pairs.push([a, b]); }
-  html += `<p class="sub">${pairs.length} route(s) in both <b>${E(groupTitle(UI.sideA))}</b> and <b>${E(groupTitle(UI.sideB))}</b>, matched by matrix row, or by site and what it does. Holes that differ are ringed dashed amber.</p>`;
-  for (const [a, b] of pairs) {
+  html += `<p class="sub">${all.length} route(s) in both <b>${E(groupTitle(UI.sideA))}</b> and <b>${E(groupTitle(UI.sideB))}</b>, matched by matrix row, or by site and what it does. Holes that differ are ringed dashed amber.</p>` + pager(all.length, 8);
+  for (const [sa, sb] of all.slice(UI.page * 8, UI.page * 8 + 8)) {
+    const a = D.get(sa.key), b = D.get(sb.key);
+    if (!a || !b) { html += `<h2>${E(id(sa))}</h2><p class="mute">reading its holes…</p>`; continue; }
     const rows = pairHoles(a, b), diff = new Set();
     for (const x of rows) if (x.differs) for (const side of [x.a, x.b]) if (side) diff.add(holeKey(side.r, side.si, side.h));
     const ta = Object.assign({}, a, {row: id(a) + ' · A (' + a.by + ')'}), tb = Object.assign({}, b, {row: id(b) + ' · B (' + b.by + ')'});
@@ -391,7 +473,7 @@ function fnList(fs, most) {
     `<div class="fn">${E(f.file)}:${f.line} <b>${E(f.name)}</b> <span class="who">${f.lines} lines${Array.isArray(f.callers) ? ', called by ' + (f.callers.length ? E(f.callers.join(', ')) + (f.ncallers > f.callers.length ? ' +' + (f.ncallers - f.callers.length) : '') : 'nothing traced') : f.callers != null ? ', ' + f.callers + ' caller(s)' : ''}</span></div>`).join('') + (fs.length > (most || 8) ? `<div class="mute small">+${fs.length - (most || 8)} more</div>` : '');
 }
 function engineWhy(f) {
-  const E_ = S.engine; if (!E_) return '<p class="small mute">The engine was not read (wiring.py --no-engine).</p>';
+  const E_ = ENG; if (!Object.keys(E_.tips || {}).length) return '<p class="small mute">The engine was not read (wiring.py --no-engine), or this route is still being read.</p>';
   const w = E_.why[f.id + '|' + (f.classes || []).join(',')] || E_.why[f.id + '|'];
   if (!w) return '<p class="small mute">WHY names nothing for this finding.</p>';
   const rows = [['wrote it this way', w.wrote], ['would have strung it', w.missed], ['decides this seam', w.seam], ['the rebuild', w.rebuild]].filter(x => x[1] && x[1].length);
@@ -400,7 +482,7 @@ function engineWhy(f) {
     `<p class="small"><b>The tree:</b> ${w.tree != null ? '<code>' + E(w.tree) + '</code>' : 'cannot say it yet'}${w.gap ? '<br><span class="mute">' + E(w.gap) + '</span>' : ''}</p>`;
 }
 function engineKinds(kinds) {
-  const E_ = S.engine; if (!E_ || !kinds || !kinds.length) return '';
+  const E_ = ENG; if (!kinds || !kinds.length) return '';
   return '<h3 style="margin-top:10px">Its kind, in the engine</h3>' + kinds.map(k => {
     const row = E_.kinds[k] || {};
     const per = Object.entries(row).map(([eng, x]) => `<p class="small"><b>${E(eng)}</b>: written by ${x.writes_n}, branched on by ${x.reads_n}</p><div class="card"><b>writes ${E(k)}</b>${fnList(x.writes, 6)}</div><div class="card"><b>branches on ${E(k)}</b>${fnList(x.reads, 6)}</div>`).join('');
@@ -431,7 +513,7 @@ function openHole(el) {
   (h.findings || []).forEach((f, fi) => { html += `<div class="card"><span class="lv lv-${f.level}">${f.level}</span> <a href="#" class="fd" data-finding="${E(r.key + '|' + el.dataset.by + '|' + si + '|h' + hi + '|' + fi)}"><b>${E(f.title)}</b></a>${f.more ? ' <span class="mute">(' + E(f.more) + ')</span>' : ''}${f.also ? '<br><span class="small mute">also the ' + E(f.also) + '</span>' : ''}<p class="small mute">${E(f.points)}</p>${engineWhy(f)}</div>`; });
   if (!h.ways.length) html += '<p class="empty">No way: nothing makes this value.</p>';
   h.ways.forEach((w, wi) => {
-    html += `<div class="card"><b>way ${wi + 1}: rung ${w.rung}</b> <span class="mute">${E(S.rungs[w.rung] || '')}</span>${w.class ? ' <span class="tag">class ' + E(w.class) + '</span>' : ''}<pre>${E(w.tree)}</pre>`;
+    html += `<div class="card"><b>way ${wi + 1}: rung ${w.rung}</b> <span class="mute">${E(S.rungs[w.rung] || '')}</span>${w.class ? ' <span class="tag">class ' + E(w.class) + '</span>' : ''}<pre>${E(w.tree || w.line)}</pre>`;
     (w.programs || []).forEach((p, pi) => {
       html += `<p class="small">${E(p.op)}: ${p.bytes} bytes of source</p><ul class="small">${p.evidence.map(e => '<li>' + E(e) + '</li>').join('') || '<li>no evidence recorded</li>'}</ul>`;
       if (S.with_source && w._sources) html += `<details><summary>source (local only)</summary><pre>${E(w._sources[pi])}</pre></details>`;
@@ -460,12 +542,13 @@ document.addEventListener('toggle', ev => {
 // ---------------------------------------------------------------------------------------------- the frame
 function groupTitle(k) { const g = S.groups.find(g => g.key === k); return g ? g.title : k; }
 function counts() {
-  const rs = UI.view === 'side' && UI.sideMode === 'two' ? visible(routesOf(UI.sideA)).concat(visible(routesOf(UI.sideB))) : UI.view === 'one' ? [routeByKey(UI.route)].filter(Boolean) : visible(routesOf(UI.group));
+  const rs = UI.view === 'side' && UI.sideMode === 'two' ? visible(routesOf(UI.sideA)).concat(visible(routesOf(UI.sideB))) : UI.view === 'one' ? [summaryOf(UI.route)].filter(Boolean) : visible(routesOf(UI.group));
   const c = {}; for (const [k] of S.flags) c[k] = 0;
   for (const lv of S.levels || []) c[lv] = 0;
   for (const r of rs) { for (const k in r.counts || {}) c[k] = (c[k] || 0) + r.counts[k]; for (const k in r.found || {}) c[k] = (c[k] || 0) + r.found[k]; }
   return c;
 }
+function LEG() { return (S.legends && S.legends[UI.group]) || S.legend || {}; }
 function frame() {
   const c = counts();
   $('flags').innerHTML = '<span class="mute small">findings</span>' + (S.levels || []).map(lv => `<button class="flag" data-only="${lv}" aria-pressed="${UI.only === lv}" title="route-xray.py's findings at ${lv}. Click: only routes with one."><span class="lv lv-${lv}">${lv}</span> <b>${c[lv] || 0}</b></button>`).join('') +
@@ -478,15 +561,15 @@ function frame() {
   $('sideCtl').innerHTML = UI.view !== 'side' ? '' : `<label>compare <select id="sideMode"><option value="graph" ${UI.sideMode === 'graph' ? 'selected' : ''}>graph against body of one route</option><option value="two" ${UI.sideMode === 'two' ? 'selected' : ''}>two groups</option></select></label>` +
     (UI.sideMode === 'two' ? ` A <select id="sideA">${S.groups.map(g => `<option value="${E(g.key)}" ${g.key === UI.sideA ? 'selected' : ''}>${E(g.title)}</option>`).join('')}</select> B <select id="sideB">${S.groups.map(g => `<option value="${E(g.key)}" ${g.key === UI.sideB ? 'selected' : ''}>${E(g.title)}</option>`).join('')}</select>` : '');
   document.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', b.dataset.view === UI.view));
-  const legOpen = !$('legend').firstElementChild || $('legend').firstElementChild.open;
+  const legOpen = !!$('legend').firstElementChild && $('legend').firstElementChild.open;
   $('legend').innerHTML = `<details ${legOpen ? 'open' : ''}><summary>legend</summary>` + '<div class="leg">' + S.layers.map(([k, n]) => `<span><span class="sw" style="background:${COL(k)}"></span>${E(n)}</span>`).join('') +
     `<span><span class="chip" style="background:var(--fixed)"></span>sent as fixed text (no string)</span><span><span class="sw" style="background:var(--script);height:2px"></span>dotted arc: reads another hole of the same request</span>` +
     `<span>a number in a hole: how many ways it has; r<i>n</i>: its cheapest way's rung (0 walk values · 1 a standard operation · 2 the site's own function · 3 bundle · 4 kept page · 5 browser)</span>` +
     `<span>yellow halo: its way or rung changed since the last draw</span></div>` +
-    `<div class="leg"><span><b>The browser's own headers are folded</b> (+<i>n</i> chips), read in this order: a fixed-text hole whose sightings in the route's <code>tests</code> all say <code>browser</code> (<code>Kind::Browsers</code>); with the walk's capture in hand, a header the browser sent on what the document loads by itself, where no page code sets one (<code>slots::BrowsersOwn</code>'s property); only where neither says, the Fetch standard's browser-set names (${S.rule.map(E).join(', ')}); and a graph's fixed path pieces. A hole with a flag or a finding is never folded. Here: ${Object.entries((S.legend || {}).folds || {}).map(([k, v]) => v + ' by ' + E(FOLDWORD[k])).join(', ') || 'none folded'}.</span></div>` +
-    `<div class="leg"><span><b>A person</b>: ${(S.legend || {}).person ? (S.legend.person + ' hole(s) a route marks with a <code>person</code> or <code>door</code> field, or a sighting from one') : 'no route read here marks a person (<code>person</code> or <code>door</code> on a hole, or a sighting from one), so the layer stays empty'}.</span></div>` +
+    `<div class="leg"><span><b>The browser's own headers are folded</b> (+<i>n</i> chips), read in this order: a fixed-text hole whose sightings in the route's <code>tests</code> all say <code>browser</code> (<code>Kind::Browsers</code>); with the walk's capture in hand, a header the browser sent on what the document loads by itself, where no page code sets one (<code>slots::BrowsersOwn</code>'s property); only where neither says, the Fetch standard's browser-set names (${S.rule.map(E).join(', ')}); and a graph's fixed path pieces. A hole with a flag or a finding is never folded. Here: ${Object.entries(LEG().folds || {}).map(([k, v]) => v + ' by ' + E(FOLDWORD[k])).join(', ') || 'none folded'}.</span></div>` +
+    `<div class="leg"><span><b>A person</b>: ${LEG().person ? (LEG().person + ' hole(s) a route marks with a <code>person</code> or <code>door</code> field, or a sighting from one') : 'no route read here marks a person (<code>person</code> or <code>door</code> on a hole, or a sighting from one), so the layer stays empty'}.</span></div>` +
     `<div class="leg"><span><b>Findings</b> are route-xray.py's catalogue (break, risk, note), laid on the hole, step or route each is about; a ring round a hole is its worst. Where a finding and a flag say the same thing (open; a time of the walk sent as walked) the finding is kept and says the flag's evidence. A step's number takes the colour of the rung the last call ran it at (made.jsonl <code>steps</code>); the squares under a route are its last calls, oldest first (B a browser ran, a red edge a failure).</span></div>` +
-    `<div class="leg"><span>Flags: ${S.flags.map(([k, n, w]) => `<span class="mark m-${k}">${FLAGMARK[k]}</span> ${E(n)}: ${E(w)}`).join(' · ')}. Ops known: ${S.known_ops.length} (${E(S.known_ops.join(', '))}).</span></div><div class="leg"><span>In the overview a step's run of more than 8 fixed-text holes, and its holes past the first ${CAP}, fold into the same chip.</span></div></details>`;
+    `<div class="leg"><span>Flags: ${S.flags.map(([k, n, w]) => `<span class="mark m-${k}">${FLAGMARK[k]}</span> ${E(n)}: ${E(w)}`).join(' · ')}. Ops known: ${S.known_ops.length} (${E(S.known_ops.join(', '))}).</span></div><div class="leg"><span>In a drawing a step's run of more than 8 fixed-text holes, and its holes past the first ${CAP}, fold into the same chip; a route is drawn ${STEPS} steps at a time.</span></div></details>`;
 }
 function pickHtml() {
   if (!S.pick) return `<div class="empty">Why a call was or was not picked as the answer comes before any route exists, and lives in the pick log (the node's own log), not in a route file. Serve a scratch node (<code>xray.sh</code> with <code>UB_DIR</code>, or <code>--ub-dir</code>) or give its log with <code>--log &lt;node.log&gt;</code> (a node started with <code>SIGN_DEBUG=1</code>): each walk's candidates, the pick and its reasons show here, read by <code>xray_log.py</code>. A learn that kept no route shows here too.</div>`;
@@ -522,24 +605,23 @@ function render() {
 
 // ---------------------------------------------------------------------------------------------- live
 let VERS = {};
-async function load(keys) {
-  for (const k of keys) {
-    if (!k) continue;
-    const st = await (await fetch('/state?group=' + encodeURIComponent(k))).json();
-    if (st.error) { $('status').textContent = ' · ' + st.error; continue; }
-    const routes = Object.assign({}, S ? S.routes : {}, st.routes);
-    S = Object.assign(st, {routes});
-  }
+async function loadGroup(k) {
+  const ov = await (await fetch('/overview?group=' + encodeURIComponent(k))).json();
+  if (ov.error) { $('status').textContent = ' · ' + ov.error; return; }
+  const keep = S || {};
+  S = Object.assign(ov, {summaries: Object.assign({}, keep.summaries || {}, ov.summaries), totals: Object.assign({}, keep.totals || {}, ov.totals), legends: Object.assign({}, keep.legends || {}, {[ov.group]: ov.legend})});
+  if (ov.engine) { ENG.tips = ov.engine.tips; Object.assign(ENG.why, ov.engine.why); }
 }
 function needed() { return [...new Set([UI.group, ...(UI.view === 'side' && UI.sideMode === 'two' ? [UI.sideA, UI.sideB] : [])].filter(Boolean))]; }
 async function poll() {
   try {
     const v = await (await fetch('/version')).json();
-    const changed = needed().filter(k => !S || !S.routes[k] || VERS[k] !== v[k]);
-    const groupsMoved = S && Object.keys(v).length !== S.groups.length;
+    const changed = needed().filter(k => !S.summaries[k] || VERS[k] !== v[k]);
+    const groupsMoved = Object.keys(v).length !== S.groups.length;
     if (changed.length || groupsMoved) {
-      await load(changed.length ? changed : [UI.group]);
+      for (const k of (changed.length ? changed : [UI.group])) await loadGroup(k);
       for (const k of needed()) VERS[k] = v[k];
+      await need(wanted());  // only the open routes whose own sig moved are read again
       noteChanges(false); render();
     }
   } catch (e) { $('status').textContent = ' · not reaching the server (' + e.message + ')'; }
@@ -553,16 +635,19 @@ setInterval(() => { // let a lit hole go dark again
 
 // ---------------------------------------------------------------------------------------------- input
 document.addEventListener('click', ev => {
-  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],[data-finding],[data-stepf],[data-pickf],#close,#theme');
+  const t = ev.target.closest('[data-view],[data-hole],[data-fold],[data-one],[data-only],[data-finding],[data-stepf],[data-pickf],[data-page],[data-expand],[data-more],#close,#theme');
   if (!t) return;
   if (t.dataset.hole !== undefined) { ev.preventDefault(); return openHole(t); }
   if (t.dataset.finding) { ev.preventDefault(); return openFinding(t.dataset.finding); }
   if (t.dataset.stepf) { ev.preventDefault(); const [rk, by, si] = t.dataset.stepf.split('|'); return openFinding([rk, by, si, 's', 0].join('|')); }
   if (t.dataset.pickf) { ev.preventDefault(); const f = {id: t.dataset.pickf, classes: []}; const l = (S.pick || []).flatMap(x => x.findings).find(x => x.id === f.id) || {}; $('dbody').innerHTML = `<h3><span class="lv lv-${l.level}">${E(l.level)}</span> ${E(l.title)}</h3>` + engineWhy(f); $('drawer').classList.add('on'); return; }
-  if (t.dataset.view) { UI.view = t.dataset.view; return go(); }
+  if (t.dataset.view) { UI.view = t.dataset.view; UI.page = 0; return go(); }
+  if (t.dataset.page) { UI.page = +t.dataset.page; return go(); }
+  if (t.dataset.expand) { ev.preventDefault(); UI.expanded.has(t.dataset.expand) ? UI.expanded.delete(t.dataset.expand) : UI.expanded.add(t.dataset.expand); return go(); }
+  if (t.dataset.more) { UI.show.set(t.dataset.more, (UI.show.get(t.dataset.more) || STEPS) + STEPS); return render(); }
   if (t.dataset.fold) { UI.open.has(t.dataset.fold) ? UI.open.delete(t.dataset.fold) : UI.open.add(t.dataset.fold); return render(); }
-  if (t.dataset.one) { UI.view = 'one'; UI.route = t.dataset.one; return go(); }
-  if (t.dataset.only) { UI.only = UI.only === t.dataset.only ? null : t.dataset.only; return render(); }
+  if (t.dataset.one) { ev.preventDefault(); UI.view = 'one'; UI.route = t.dataset.one; return go(); }
+  if (t.dataset.only) { UI.only = UI.only === t.dataset.only ? null : t.dataset.only; UI.page = 0; return go(); }
   if (t.id === 'close') { $('drawer').classList.remove('on'); return; }
   if (t.id === 'theme') { const r = document.documentElement, dark = matchMedia('(prefers-color-scheme: dark)').matches; const now = r.dataset.theme || (dark ? 'dark' : 'light'); r.dataset.theme = now === 'dark' ? 'light' : 'dark'; }
 });
@@ -574,7 +659,7 @@ document.addEventListener('keydown', ev => {
 });
 document.addEventListener('change', ev => {
   const id = ev.target.id;
-  if (id === 'group') { UI.group = ev.target.value; UI.route = null; }
+  if (id === 'group') { UI.group = ev.target.value; UI.route = null; UI.page = 0; }
   else if (id === 'route') UI.route = ev.target.value;
   else if (id === 'sideMode') UI.sideMode = ev.target.value;
   else if (id === 'sideA') UI.sideA = ev.target.value;
@@ -582,11 +667,15 @@ document.addEventListener('change', ev => {
   else return;
   go();
 });
-$('filter').addEventListener('input', ev => { UI.filter = ev.target.value; render(); });
+$('filter').addEventListener('input', ev => { UI.filter = ev.target.value; UI.page = 0; go(); });
 let resizeT; window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(render, 200); });
 async function go() {
-  if (LIVE) { const miss = needed().filter(k => !S || !S.routes[k]); if (miss.length) { await load(miss); noteChanges(true); } }
   render();
+  if (!LIVE) return;
+  const miss = needed().filter(k => !S.summaries[k]);
+  for (const k of miss) await loadGroup(k);
+  if (miss.length) render();
+  if (await need(wanted())) { noteChanges(true); render(); }
 }
 function fromHash() {
   const q = new URLSearchParams(location.hash.slice(1));
@@ -599,12 +688,16 @@ function toHash() {
 (async () => {
   fromHash();
   if (LIVE) {
-    try { S = await (await fetch('/state')).json(); VERS = await (await fetch('/version')).json(); }
-    catch (e) { document.body.insertAdjacentHTML('afterbegin', '<p class="empty">Cannot read /state: ' + E(e.message) + '</p>'); return; }
-    if (UI.group && UI.group !== Object.keys(S.routes)[0]) await load([UI.group]);
-    noteChanges(true); render(); setTimeout(poll, 1200);
+    try { await loadGroup(UI.group || ''); VERS = await (await fetch('/version')).json(); }
+    catch (e) { document.body.insertAdjacentHTML('afterbegin', '<p class="empty">Cannot read /overview: ' + E(e.message) + '</p>'); return; }
+    if (!UI.group || !S.summaries[UI.group]) UI.group = S.group;
+    render(); setTimeout(poll, 1200);
+    if (await need(wanted())) { noteChanges(true); render(); }
+  } else {
+    for (const k in S.details || {}) D.set(k, S.details[k]);
+    if (S.engine) ENG = Object.assign({tips: {}, kinds: {}, why: {}}, S.engine);
+    noteChanges(true); render();
   }
-  else { noteChanges(true); render(); }
   if (UI.hole) { const el = [...document.querySelectorAll('[data-hole]')].find(x => x.dataset.hole === UI.hole); if (el) openHole(el); }
 })();
 </script>
