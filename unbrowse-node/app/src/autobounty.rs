@@ -12,7 +12,8 @@
 //! - **After a deadline**, with the steps on or off: the owner's own bounties are settled and what is the owner's is
 //!   taken back (`bounty_settle`, `bounty_refund`), its own UNB, so an owner who switched the steps off loses nothing to
 //!   waiting. With the steps on, the share of each settled bounty that the use of an entry this wallet lists earned is
-//!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet.
+//!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet. A bounty never
+//!   launches a coin: the share of an entry with no coin goes to the poster.
 //!
 //! - **A line to confirm by (`coin.bounty-confirm`)**, with the steps on or off: confirming needs the poster's own paid,
 //!   counting line on the entry since the bounty was posted (`CoinBounties.NotUsedByPoster`). A call to another
