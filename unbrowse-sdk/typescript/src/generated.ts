@@ -527,6 +527,7 @@ export type OwnerNodes = {
     name: string | null;
   }[];
 };
+export type OwnerReach = "watching" | "can_open" | "off";
 export type PageAnswer = {
   url: string;
   how: "called" | "learned" | "network" | "browse" | "error";
@@ -794,7 +795,14 @@ export type WalletGrant = {
   calls: { to: string; data: string; what: string }[];
 };
 export type WalletRenew = { url: string | null; opened: boolean; calls: { to: string; data: string; what: string }[] };
-export type Whoami = { agent: string; address: string; node: string; browser?: BrowserState; browser_fetch?: boolean };
+export type Whoami = {
+  agent: string;
+  address: string;
+  node: string;
+  browser?: BrowserState;
+  browser_fetch?: boolean;
+  owner?: OwnerReach;
+};
 export type WrongPage = { page: string; why: string };
 
 // ---- the agent API ----
@@ -923,7 +931,7 @@ export interface AgentPrimitives {
   };
   unbrowse_logins: {
     args: Record<string, never>;
-    result: { logins: Login[]; cards: Card[] };
+    result: { logins: Login[]; cards: Card[]; sign_up: string };
   };
   unbrowse_open: {
     args: {
