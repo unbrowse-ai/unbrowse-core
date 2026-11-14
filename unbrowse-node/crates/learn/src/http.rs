@@ -16,8 +16,11 @@ use crate::trace::Exchange;
 
 /// A `Fetch` with a Chrome TLS/HTTP2 profile and a tokio runtime to block on.
 pub struct ChromeFetch {
-    client: wreq::Client,
-    rt: tokio::runtime::Runtime,
+    /// The client and the runtime its connections live on, shared by every transport of the same rule and proxy
+    /// (`shared`): a call reuses the connection the last call to the site left open instead of paying DNS, TCP and TLS
+    /// again. The client holds no cookie and no identity (both go on each request), so the open connection is all one
+    /// call leaves another.
+    shared: std::sync::Arc<Shared>,
     user_agent: Option<String>,
     /// What the minting browser said about itself in `sec-ch-ua*`: Chrome sends these low-entropy hints on every
     /// request, so a call without them is a Chrome that isn't one. Read from the browser at mint, never guessed.
@@ -95,6 +98,12 @@ impl ChromeFetch {
     /// [`ChromeFetch::held_to`] through `proxy` when the call's site is pinned: the node's own local proxy, so the
     /// pin that carries the browser carries the call too and both leave from one public address.
     pub fn held_to_proxy(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Self, ReplayError> {
+        let shared = shared(egress, proxy)?;
+        Ok(Self { shared, user_agent: None, hints: None, egress })
+    }
+
+    /// A client and its runtime, built once for each rule and proxy (and the settings read when it is built).
+    fn build(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Shared, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         // The latest Chrome profile the crate ships, then aligned with the
         // browser actually minting our sessions: measured against the minting
@@ -178,9 +187,40 @@ impl ChromeFetch {
                 builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?
             }
         };
-        Ok(Self { client, rt, user_agent: None, hints: None, egress })
+        Ok(Shared { client, rt })
     }
 
+}
+
+/// A client and the runtime its connections run on.
+struct Shared {
+    client: wreq::Client,
+    rt: tokio::runtime::Runtime,
+}
+
+/// The transport for `egress` through `proxy`, built the first time it is asked for and shared after. Kept for the
+/// process's life: its runtime is never dropped inside another, and the client closes a connection idle past its pool's
+/// timeout by itself. Keyed also by what `build` reads from the environment, so a setting changed is a new client.
+fn shared(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<std::sync::Arc<Shared>, ReplayError> {
+    type Pool = std::sync::Mutex<Vec<(String, std::sync::Arc<Shared>)>>;
+    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+    let key = format!(
+        "{egress:?}|{proxy:?}|{}|{}",
+        std::env::var("UNBROWSE_ALPS_OLD").is_ok(),
+        std::env::var("UNBROWSE_TEST_EXTRA_ROOTS").unwrap_or_default()
+    );
+    let pool = POOL.get_or_init(Default::default);
+    if let Some((_, s)) = pool.lock().map_err(|_| ReplayError::BadUrl("the transport pool is poisoned".into()))?.iter().find(|(k, _)| *k == key) {
+        return Ok(s.clone());
+    }
+    let built = std::sync::Arc::new(ChromeFetch::build(egress, proxy)?);
+    let mut held = pool.lock().map_err(|_| ReplayError::BadUrl("the transport pool is poisoned".into()))?;
+    // Another thread may have built it meanwhile: the first one kept is everyone's.
+    if let Some((_, s)) = held.iter().find(|(k, _)| *k == key) {
+        return Ok(s.clone());
+    }
+    held.push((key, built.clone()));
+    Ok(built)
 }
 
 /// Test harness only (`antithesis/`, feature `test-roots`): the bundled Mozilla roots plus the PEM certificates in
@@ -389,7 +429,7 @@ impl ChromeFetch {
             "PATCH" => wreq::Method::PATCH,
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
-        let mut builder = self.client.request(method, req.url.as_str());
+        let mut builder = self.shared.client.request(method, req.url.as_str());
         // What the browser sends on every request, and this call's own headers win: a route learned under a shape
         // keeps that shape.
         let mut headers = req.headers.clone();
@@ -432,7 +472,7 @@ impl ChromeFetch {
             let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
-        let resp = self.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
+        let resp = self.shared.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
             // The resolver refused the address before a connection was made: nothing was sent.
             Some(why) => ReplayError::Refused(why),
             None => ReplayError::Transport(with_causes(&e)),
@@ -466,7 +506,7 @@ impl ChromeFetch {
         let binary = resp.headers().get(wreq::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).filter(|m| unbrowse_route::wire::named(m).is_some()).map(String::from);
         let response_body = if event_stream {
             // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
-            let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
+            let body = self.shared.rt.block_on(read_event_stream(resp.bytes_stream()));
             String::from_utf8_lossy(&body).into_owned()
         } else {
             match self.egress.answer_max() {
@@ -476,15 +516,15 @@ impl ChromeFetch {
                     return Err(ReplayError::Transport(format!("the answer is larger than {max} bytes: someone else's route gets no more than that")));
                 }
                 let read = crate::egress::read_stream_capped(Box::pin(resp.bytes_stream()), max);
-                unbrowse_route::wire::reply_read(binary.as_deref().unwrap_or_default(), &self.rt.block_on(read).map_err(ReplayError::Transport)?)
+                unbrowse_route::wire::reply_read(binary.as_deref().unwrap_or_default(), &self.shared.rt.block_on(read).map_err(ReplayError::Transport)?)
             }
             None => match binary {
                 // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
                 Some(mime) => {
-                    let bytes = self.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
+                    let bytes = self.shared.rt.block_on(resp.bytes()).map_err(|e| ReplayError::Transport(format!("{e}")))?;
                     unbrowse_route::wire::reply_read(&mime, &bytes)
                 }
-                None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+                None => self.shared.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
             },
             }
         };
@@ -1037,6 +1077,50 @@ mod tests {
         for name in ["x-session-token", "authorization", "cookie"] {
             assert!(!seen.contains(&format!("{name}:")), "{name} reached another origin: {seen}");
         }
+    }
+
+    /// Calls to one site, each through a transport of its own as the node makes them, go over the connection the first
+    /// one opened: one TCP connect (and one TLS handshake) for all of them, where each call opened its own and paid
+    /// DNS, TCP and TLS again (a warm call took 270 ms where the same request over a warm connection takes 40).
+    #[test]
+    fn calls_to_one_site_share_one_connection() {
+        use std::io::{BufRead, BufReader, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = site.local_addr().unwrap();
+        let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connects.clone();
+        std::thread::spawn(move || {
+            for s in site.incoming() {
+                let Ok(s) = s else { continue };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    let mut r = BufReader::new(s);
+                    loop {
+                        let mut line = String::new();
+                        // One request: its lines up to the blank one (a GET has no body).
+                        let mut any = false;
+                        while r.read_line(&mut line).unwrap_or(0) > 0 {
+                            any = true;
+                            if line == "\r\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                        if !any {
+                            return;
+                        }
+                        let _ = write!(w, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{{\"ok\":true}}");
+                    }
+                });
+            }
+        });
+        for n in 0..5 {
+            let mut chrome = ChromeFetch::new().unwrap();
+            let ex = Fetch::fetch(&mut chrome, &req("GET", &format!("http://{at}/search?q=w{n}"), None)).unwrap();
+            assert_eq!(ex.status, 200);
+        }
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1, "five calls, one connection");
     }
 
     /// Over the wire: a site that sets a cookie on a redirect back to the same page, and answers the page only to a
