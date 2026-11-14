@@ -59,6 +59,86 @@ pub(crate) fn is_browser_header(name: &str) -> bool {
     BROWSER_HEADERS.contains(&name) || name.starts_with("sec-")
 }
 
+/// The headers the transport writes on every request it sends, whatever the walk's browser did: its own framing
+/// (`host`, `content-length`, `connection`, `accept-encoding`), the identity it presents (`user-agent`, measured
+/// against the minting browser), and the session's cookie from the jar. This one rule stays a rule: it says what this
+/// node's transport does, which no walk can show. Everything else the browser wrote by itself rides with the call as
+/// the walk sent it.
+pub(crate) fn transport_writes(name: &str) -> bool {
+    matches!(name, "host" | "content-length" | "connection" | "accept-encoding" | "user-agent" | "cookie")
+}
+
+/// Whether a request of this kind is one no page code puts a header on: a navigation, or what the document loads by
+/// itself (a stylesheet, a script it names, a picture, a font). Every header it carries is the browser's own.
+fn sent_by_the_browser_alone(e: &Exchange) -> bool {
+    matches!(e.resource_type.as_deref(), Some("Document" | "Stylesheet" | "Script" | "Font" | "Image" | "Media" | "Manifest" | "Prefetch" | "TextTrack"))
+}
+
+/// The headers a walk's browser wrote by itself, read from the walk: every name it sent on a request no page code
+/// could put a header on ([`sent_by_the_browser_alone`]), and a header whose value is the walked page's own origin or
+/// address (where the call was asked from). Read from the walk, never a list of names: a client hint a site asked
+/// for, a browser's newer fetch metadata, a header Chrome adds under a name no list knows, are the browser's because
+/// the walk shows the browser sending them where no script could.
+///
+/// A walk that holds no such request (a trace cut to its calls, an old capture) cannot say: then the list the engine
+/// had before stands ([`is_browser_header`]), and the learn says so once.
+#[derive(Clone, Debug, Default)]
+pub struct BrowsersOwn {
+    names: Option<std::collections::HashSet<String>>,
+    pages: Vec<(String, String)>,
+}
+
+thread_local! {
+    /// The last walk the fallback was said for, so a learn says it once and not per header.
+    static SAID_FALLBACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl BrowsersOwn {
+    pub fn of(trace: &crate::trace::Trace) -> Self {
+        let mut names = std::collections::HashSet::new();
+        let mut any = false;
+        let mut pages = Vec::new();
+        for e in trace.exchanges.iter().filter(|e| sent_by_the_browser_alone(e) && !e.request_headers.is_empty()) {
+            any = true;
+            names.extend(e.request_headers.iter().map(|(k, _)| k.to_ascii_lowercase()).filter(|k| !k.starts_with(':')));
+            if e.is_main_document() {
+                pages.push((e.url.origin().ascii_serialization(), e.url.to_string()));
+            }
+        }
+        if !any {
+            let at = trace as *const _ as usize;
+            if SAID_FALLBACK.with(|said| said.replace(at)) != at && !cfg!(test) {
+                eprintln!("   [headers] the walk holds no request the browser sent by itself, so which headers are its own is read from the engine's list, not the walk");
+            }
+            return BrowsersOwn { names: None, pages };
+        }
+        BrowsersOwn { names: Some(names), pages }
+    }
+
+    /// Whether the walk read the browser's headers itself, rather than falling back to the list.
+    pub fn read(&self) -> bool {
+        self.names.is_some()
+    }
+
+    /// Whether the header `name`, sent as `value`, is one the browser wrote by itself.
+    pub fn wrote(&self, name: &str, value: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        match &self.names {
+            None => is_browser_header(&name),
+            Some(names) => transport_writes(&name) || names.contains(&name) || self.pages.iter().any(|(origin, address)| value == origin || value == address),
+        }
+    }
+
+    /// Whether the header is the browser's own shape, which rides with the call as walked: one it wrote by itself that
+    /// the transport does not write of its own ([`transport_writes`]).
+    pub fn carried(&self, name: &str, value: &str) -> bool {
+        match &self.names {
+            None => is_carried_browser_header(&name.to_ascii_lowercase()),
+            Some(_) => self.wrote(name, value) && !transport_writes(&name.to_ascii_lowercase()),
+        }
+    }
+}
+
 /// The browser's own shape that a call is judged by, kept on the route as the walk's own word: the client hints it sent
 /// (`sec-ch-ua*`, including the high-entropy ones a site asked for with `Accept-CH`), its fetch metadata, its priority,
 /// and the languages it accepted. A replay presents the shape the site was shown, never a guess.
@@ -316,5 +396,73 @@ mod tests {
         assert_eq!(headers, vec!["x-sign".to_string()], "only the headers the call carries");
         let all = slots(&ex);
         assert!(!all.iter().any(|s| matches!(&s.loc, Loc::Header(h) if h.starts_with(':'))), "no request-line pseudo-header is a field");
+    }
+}
+
+#[cfg(test)]
+mod browsers_own_tests {
+    use super::BrowsersOwn;
+    use crate::lab::sighting::tests::{call, trace};
+    use crate::trace::Exchange;
+
+    /// A walk that loaded its page and a stylesheet, then made a call from the page's script.
+    fn walked(call_headers: &[(&str, &str)]) -> crate::trace::Trace {
+        let browser = [("accept-language", "en-GB"), ("sec-ch-ua-platform", "\"macOS\""), ("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6"), ("user-agent", "Mozilla/5.0")];
+        let mut page = call("GET", "https://shop.example/search?q=lamp", &browser, None, "<html></html>");
+        page.resource_type = Some("Document".into());
+        let mut sheet = call("GET", "https://shop.example/s/app.css", &browser, None, "body{}");
+        sheet.resource_type = Some("Stylesheet".into());
+        let search: Exchange = call("GET", "https://shop.example/api/search?q=lamp", call_headers, None, r#"{"items":[]}"#);
+        trace(vec![page, sheet, search])
+    }
+
+    /// A header the walk's browser sent on a request no script could put a header on (its navigation, a stylesheet
+    /// the document loaded) is the browser's own, under whatever name: one no list knows included. A header only the
+    /// page's call sends is the page's, and a long one nothing explains is then the session's.
+    #[test]
+    fn a_header_the_browser_sent_where_no_script_could_is_its_own() {
+        let headers = [("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6"), ("x-api-key", "k_7d6c5b4a39281706f5e4"), ("accept-language", "en-GB")];
+        let t = walked(&headers);
+        let own = BrowsersOwn::of(&t);
+        assert!(own.read());
+        assert!(own.wrote("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6"), "the browser sent it on the navigation");
+        assert!(own.wrote("accept-language", "en-GB"));
+        assert!(!own.wrote("x-api-key", "k_7d6c5b4a39281706f5e4"), "only the page's call sends it");
+        assert!(!crate::graph::a_session_header(&t, 2, "x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6", Some("shop.example")), "the browser's, not the jar's");
+        assert!(crate::graph::a_session_header(&t, 2, "x-api-key", "k_7d6c5b4a39281706f5e4", Some("shop.example")), "the page's call alone sends it, and nothing explains it");
+    }
+
+    /// A header whose value is the walked page's own origin or address says where the call was asked from: the
+    /// browser's, whatever it is called.
+    #[test]
+    fn a_header_that_sends_the_walked_pages_own_address_is_the_browsers() {
+        let own = BrowsersOwn::of(&walked(&[]));
+        assert!(own.wrote("origin", "https://shop.example"));
+        assert!(own.wrote("referer", "https://shop.example/search?q=lamp"));
+        assert!(!own.wrote("x-return-to", "https://elsewhere.example/"));
+    }
+
+    /// Of the browser's own headers, those the transport writes itself (its framing, its identity, the jar's cookie)
+    /// are the transport's; the rest ride with the call as the walk sent them.
+    #[test]
+    fn the_browsers_own_shape_rides_as_walked_and_the_transports_own_does_not() {
+        let own = BrowsersOwn::of(&walked(&[]));
+        assert!(own.carried("accept-language", "en-GB"));
+        assert!(own.carried("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6"));
+        assert!(own.carried("referer", "https://shop.example/search?q=lamp"));
+        assert!(!own.carried("user-agent", "Mozilla/5.0"), "the identity the transport presents");
+        assert!(!own.carried("x-api-key", "k_7d6c5b4a39281706f5e4"), "the page's, not the browser's");
+    }
+
+    /// A walk that holds no request the browser sent by itself cannot say which headers are its own: the engine's
+    /// list stands, as it did before, and nothing is guessed.
+    #[test]
+    fn a_walk_with_no_request_the_browser_sent_alone_reads_the_list() {
+        let t = trace(vec![call("GET", "https://shop.example/api/search?q=lamp", &[("sec-ch-ua", "\"Chromium\""), ("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6")], None, "{}")]);
+        let own = BrowsersOwn::of(&t);
+        assert!(!own.read());
+        assert!(own.wrote("sec-ch-ua", "\"Chromium\""));
+        assert!(!own.wrote("x-browser-validation", "q1w2e3r4t5y6u7i8o9p0a1s2d3f4g5h6"), "the list does not know it, and the walk cannot say");
+        assert!(own.carried("accept-language", "en-GB") && !own.carried("user-agent", "Mozilla/5.0"));
     }
 }
