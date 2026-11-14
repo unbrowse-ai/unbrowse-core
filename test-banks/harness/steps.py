@@ -289,13 +289,14 @@ def matrix(run, step, case, scope, bins, arm, out, budget, started):
     os.makedirs(tmp)
     table = os.path.join(scope.dir, 'table.jsonl')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('UNBROWSE_', 'MATRIX_', 'AGENT_BROWSER_'))}
-    env.update({'TMPDIR': tmp, 'MATRIX_TABLE': table, 'MATRIX_ROWS': case['row'], 'UNBROWSE_SIGN_DEBUG': '1'})
+    sent = os.path.join(tmp, 'sent.jsonl')
+    env.update({'TMPDIR': tmp, 'MATRIX_TABLE': table, 'MATRIX_ROWS': case['row'], 'UNBROWSE_SIGN_DEBUG': '1', 'UNBROWSE_SENT_LOG': sent})
     if bins.get('signing'):
         env['SIGNING_PROGRAM'] = bins['signing']
         env['PATH'] = os.path.dirname(bins['signing']) + ':' + env.get('PATH', '')
     env.update(arm.get('matrix') or {})
     homes = os.path.join(tmp, 'unbrowse-test-matrix-*')
-    watch = Watch([homes], captures=os.path.join(tmp, 'unbrowse-node-walks'))
+    watch = Watch([homes], captures=os.path.join(tmp, 'unbrowse-node-walks'), sent=sent)
     log = os.path.join(out, 'matrix.log')
     with open(log, 'w') as f:
         p = scope.spawn([bins['tests']['pinned'], MATRIX_TEST, '--exact', '--ignored', '--nocapture', '--test-threads', '1'], env=env, stdout=f, stderr=subprocess.STDOUT)

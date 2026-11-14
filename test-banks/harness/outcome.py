@@ -120,7 +120,10 @@ def from_matrix(row_line, person=False):
     """The outcome of one matrix row, from its line of MATRIX_TABLE (primitives.rs one_row). The fixture site checks
     every value it is sent, so its verdict is the site's own; the words after `fail:` are primitives.rs's."""
     v = row_line.get('verdict') or ''
-    ev = {k: row_line.get(k) for k in ('rung', 'browser', 'made_steps', 'arm', 'walks', 'own', 'third', 'error')}
+    # 271acc3e: both arms' lines say the time of the three asks, the page loads (`walks`), the requests sent and how
+    # many were the node's own (`sent`, `sent_harness`, `own_n`), and the calls made (`made`).
+    ev = {k: row_line.get(k) for k in ('rung', 'browser', 'made_steps', 'arm', 'walks', 'own', 'third', 'error', 'ms_first',
+                                       'ms_second', 'ms_third', 'sent', 'sent_harness', 'own_n', 'made')}
     ev['ceiling'] = row_line.get('ceiling')
     ev['verdict'] = v[:300]
     if person:

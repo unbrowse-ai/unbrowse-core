@@ -1,13 +1,41 @@
 {
  "about": "The arms a run can be. `scratch` is what scratch-node.sh is started with (its own switch names); `matrix` is the environment of the matrix test binary (primitives.rs one_row, the engine's own variables). Every arm also gets SIGN_DEBUG (the x-ray's pick reads it) and SENT_LOG (one line per request the node sends). The arms are the A/B of the node's own asks (scratch-node.sh ARM_B, app/src/learn/own_asks.rs, /tmp/xray-loop/ab-matrix.sh).",
  "arms": {
-  "base": {"about": "the classifier, as the matrix has always run: no switch", "scratch": {}, "matrix": {}},
-  "A": {"about": "today: the learner by example, with the node's own asks (second look, the nonsense probe, leave-one-out shrinking, the try of the page's controls)",
-        "scratch": {"LEARN_BY_EXAMPLE": "1", "FILL_BODY": "1", "SECOND_WALK": "1"},
-        "matrix": {"UNBROWSE_LEARN_BY_EXAMPLE": "1", "UNBROWSE_FILL_BODY": "1"}},
-  "B": {"about": "the rule: none of the node's own asks; a route of one sighting is served by the browser for its first new value, the route called beside it and confirmed only where they agree",
-        "scratch": {"LEARN_BY_EXAMPLE": "1", "FILL_BODY": "1", "ARM_B": "1"},
-        "matrix": {"UNBROWSE_LEARN_BY_EXAMPLE": "1", "UNBROWSE_FILL_BODY": "1", "MATRIX_ARM": "b", "UNBROWSE_CONFIRM_BY_USE": "1",
-                   "UNBROWSE_NO_SECOND_LOOK": "1", "UNBROWSE_NO_NONSENSE": "1", "UNBROWSE_NO_SHRINK": "1", "UNBROWSE_NO_TRY": "1"}}
+  "base": {
+   "about": "the classifier, as the matrix has always run: no switch",
+   "scratch": {},
+   "matrix": {}
+  },
+  "A": {
+   "about": "today: the learner by example, with the node's own asks (second look, the nonsense probe, leave-one-out shrinking, the try of the page's controls)",
+   "scratch": {
+    "LEARN_BY_EXAMPLE": "1",
+    "FILL_BODY": "1",
+    "SECOND_WALK": "1"
+   },
+   "matrix": {
+    "UNBROWSE_LEARN_BY_EXAMPLE": "1",
+    "UNBROWSE_FILL_BODY": "1"
+   }
+  },
+  "B": {
+   "about": "the rule: none of the node's own asks (no second look, no nonsense probe, no shrinking, no try, no ask for a next page); a route of one sighting is served by the browser for its first new value, the route called beside it and confirmed only where they agree",
+   "scratch": {
+    "LEARN_BY_EXAMPLE": "1",
+    "FILL_BODY": "1",
+    "ARM_B": "1"
+   },
+   "matrix": {
+    "UNBROWSE_LEARN_BY_EXAMPLE": "1",
+    "UNBROWSE_FILL_BODY": "1",
+    "MATRIX_ARM": "b",
+    "UNBROWSE_CONFIRM_BY_USE": "1",
+    "UNBROWSE_NO_SECOND_LOOK": "1",
+    "UNBROWSE_NO_NONSENSE": "1",
+    "UNBROWSE_NO_SHRINK": "1",
+    "UNBROWSE_NO_TRY": "1",
+    "UNBROWSE_NO_PAGING": "1"
+   }
+  }
  }
 }
