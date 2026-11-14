@@ -3236,6 +3236,8 @@ fn sends_value(e: &Exchange, value: &str) -> bool {
         || e.url.query_pairs().any(|(_, q)| has(&q))
         || has(body)
         || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
+        // A binary body's fields, where a codec opens it: its bytes are no text to look in.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
         // An asked date, time or number the call sends in the site's own written form (`14/03/2026` for `2026-03-14`).
         || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }
@@ -3264,6 +3266,8 @@ fn asks_by_value(e: &Exchange, value: &str) -> bool {
         || e.url.query_pairs().any(|(_, q)| has(&q))
         || has(body)
         || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| has(&b))
+        // A binary body's fields, where a codec opens it.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
         // An asked date, time or number the call sends in the site's own written form asks by it all the same.
         || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }

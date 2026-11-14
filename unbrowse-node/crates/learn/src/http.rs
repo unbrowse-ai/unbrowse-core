@@ -362,7 +362,8 @@ impl ChromeFetch {
                         // instead is told apart by its address (`answer::detour`).
                         url: at.url.clone(),
                         request_headers: req.headers.clone(),
-                        request_body: req.text().map(String::from),
+                        // The bytes sent, carried as text where they are one and marked where not (`wire::carried`).
+                        request_body: req.body.as_deref().map(unbrowse_route::wire::carried),
                         status,
                         response_headers: set_on_the_way.into_iter().chain(headers).collect(),
                         response_body: (!body.is_empty()).then_some(body),

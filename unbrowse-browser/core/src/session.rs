@@ -100,6 +100,12 @@ mod tests {
         assert_eq!((line["body"].as_str(), line["encoding"].as_str()), (Some(packed.as_str()), Some("base64")));
         let past = "A".repeat((BYTES_BODY_CAP / 3 + 2) * 4);
         assert_eq!(bytes_kept(&past, true), Body::default(), "bytes past the cap are kept as no body");
+        // A request's body of bytes is kept as its bytes, from the parts Chrome gives, and one of text as its text.
+        let posted = serde_json::json!({ "postData": "\u{fffd}\u{fffd}", "postDataEntries": [{ "bytes": base64::engine::general_purpose::STANDARD.encode([0x0a, 0x80, 0x01]) }] });
+        assert_eq!(post_data(&posted), (serde_json::json!(base64::engine::general_purpose::STANDARD.encode([0x0a, 0x80, 0x01])), serde_json::json!("base64")));
+        let typed = serde_json::json!({ "postData": "{}", "postDataEntries": [{ "bytes": base64::engine::general_purpose::STANDARD.encode(b"{}") }] });
+        assert_eq!(post_data(&typed), (serde_json::json!("{}"), serde_json::Value::Null));
+        assert_eq!(post_data(&serde_json::json!({ "postData": "a=1" })), (serde_json::json!("a=1"), serde_json::Value::Null), "a request from before reads as it did");
         let text = body_line("2", &fetched, &Body { text: "{}".into(), base64: false });
         assert!(text.get("encoding").is_none());
         // The HAR the node reads says the body is base64, and a line from before says nothing.
@@ -2167,8 +2173,10 @@ async fn walk_tab(
                                 "method": req.get("method").cloned().unwrap_or_default(),
                                 "url": req.get("url").cloned().unwrap_or_default(),
                                 "headers": headers,
-                                // A POST's body: the route needs it to know what the call sends.
-                                "postData": req.get("postData").cloned().unwrap_or_default(),
+                                // A POST's body: the route needs it to know what the call sends. Its bytes where they are no
+                                // text, in base64, said by `postDataEncoding` (`post_data`).
+                                "postData": post_data(&req).0,
+                                "postDataEncoding": post_data(&req).1,
                                 // What Chrome says the request is, and which frame made it: measured, not
                                 // guessed from the answer's type. The walk's first document is the main frame.
                                 "resourceType": v.pointer("/params/type").cloned().unwrap_or_default(),
@@ -2782,6 +2790,24 @@ async fn storage_lines(client: &crate::cdp::client::CdpClient, session_id: &str,
     lines
 }
 
+/// A request's body as the walk keeps it, from what Chrome says it sent (`request.postData`, and the bytes of each
+/// part in `postDataEntries`): its text where its bytes are text, else the bytes in base64, with `base64` as the second.
+/// Chrome's `postData` of bytes that are no text is not those bytes, so the parts are read where Chrome gives them.
+fn post_data(req: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let parts: Option<Vec<u8>> = req.get("postDataEntries").and_then(|e| e.as_array()).filter(|e| !e.is_empty()).map(|entries| {
+        entries.iter().filter_map(|e| e.get("bytes").and_then(|b| b.as_str())).filter_map(|b| b64.decode(b).ok()).flatten().collect()
+    });
+    match parts {
+        Some(bytes) if !bytes.is_empty() => match String::from_utf8(bytes.clone()) {
+            Ok(text) if !text.contains('\0') => (serde_json::Value::String(text), serde_json::Value::Null),
+            _ => (serde_json::Value::String(b64.encode(&bytes)), serde_json::json!("base64")),
+        },
+        _ => (req.get("postData").cloned().unwrap_or_default(), serde_json::Value::Null),
+    }
+}
+
 /// A reply's body as the walk keeps it: its text, or, for bytes that are no text, those bytes in base64.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Body {
@@ -3009,10 +3035,18 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                         "method": req.get("method").cloned().unwrap_or_default(),
                         "url": url,
                         "headers": pairs(Some(&sent)),
-                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| serde_json::json!({
-                            "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
-                            "text": text,
-                        })),
+                        "postData": req.get("postData").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|text| {
+                            let mut post = serde_json::json!({
+                                "mimeType": req.pointer("/headers/Content-Type").or_else(|| req.pointer("/headers/content-type")).cloned().unwrap_or_default(),
+                                "text": text,
+                            });
+                            // Bytes that are no text, in base64: said as HAR says it of a reply. A line from before says
+                            // nothing, and reads as it did.
+                            if let Some(encoding) = req.get("postDataEncoding").and_then(|e| e.as_str()) {
+                                post["_encoding"] = serde_json::json!(encoding);
+                            }
+                            post
+                        }),
                     },
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),

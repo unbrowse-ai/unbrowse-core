@@ -746,7 +746,7 @@ impl HarEntry {
             method: self.request.method,
             url,
             request_headers: self.request.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            request_body: self.request.post_data.and_then(|p| p.text),
+            request_body: self.request.post_data.and_then(HarPostData::body),
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
             // The body stays exactly as recorded: text markers in a page need
@@ -810,6 +810,23 @@ struct HarRequest {
 #[derive(Deserialize)]
 struct HarPostData {
     text: Option<String>,
+    /// `base64`: `text` is the request's bytes, which are no text (`agent-browser-core`'s `post_data`).
+    #[serde(default, rename = "_encoding")]
+    encoding: Option<String>,
+}
+
+impl HarPostData {
+    /// The body as the engine carries one: its text, or bytes that are no text marked (`route::wire::carried`).
+    fn body(self) -> Option<String> {
+        match self.encoding.as_deref() {
+            Some(enc) if enc.eq_ignore_ascii_case("base64") => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(self.text?.trim()).ok()?;
+                Some(unbrowse_route::wire::carried(&bytes))
+            }
+            _ => self.text,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -838,6 +855,19 @@ struct HarHeader {
 #[cfg(test)]
 mod tests {
     use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// A request body recorded as bytes in base64 is carried as those bytes; one recorded as text is its text.
+    #[test]
+    fn a_request_body_recorded_as_bytes_is_those_bytes() {
+        use base64::Engine;
+        let bytes = [0x0a, 0x80, 0x01, 0x10, 0xac, 0x02];
+        let har = |post: &str| format!(r#"{{"log":{{"entries":[{{"request":{{"method":"POST","url":"https://shop.example/api/search","headers":[],"postData":{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{}}"}}}}}}]}}}}"#);
+        let as_bytes = har(&format!(r#"{{"mimeType":"application/x-protobuf","text":"{}","_encoding":"base64"}}"#, base64::engine::general_purpose::STANDARD.encode(bytes)));
+        let body = Trace::from_har(&as_bytes, Vec::new()).unwrap().exchanges[0].request_body.clone().unwrap();
+        assert_eq!(unbrowse_route::wire::bytes_of(&body), bytes);
+        let as_text = har(r#"{"mimeType":"application/json","text":"{\"q\":1}"}"#);
+        assert_eq!(Trace::from_har(&as_text, Vec::new()).unwrap().exchanges[0].request_body.as_deref(), Some(r#"{"q":1}"#));
+    }
 
     /// A reply recorded in base64 whose type names a codec the engine reads is the JSON it holds; one of any other
     /// type, or that does not open exactly, is no body at all, as before.
