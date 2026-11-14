@@ -83,6 +83,43 @@ mod tests {
     // session shape and the capture reader.
     use super::*;
 
+    /// A reply the page's script read whose bytes are no text is kept as those bytes, in base64, and the HAR says so;
+    /// bytes nobody's script read (an image) are kept as before, which is not at all, and so are bytes past the cap.
+    /// A line from before carries no encoding and reads as it did.
+    #[test]
+    fn a_binary_reply_the_pages_script_read_is_kept_as_its_bytes() {
+        use base64::Engine;
+        let packed = base64::engine::general_purpose::STANDARD.encode([0x81u8, 0xa1, b'q', 0xa6, b'k', b'e', b't', b't', b'l', b'e']);
+        let fetched = serde_json::json!({ "mimeType": "application/x-msgpack", "url": "https://x.example/api", "status": 200, "_resourceType": "Fetch" });
+        let image = serde_json::json!({ "mimeType": "image/png", "_resourceType": "Image" });
+        assert!(read_by_script(&fetched) && !read_by_script(&image));
+        let kept = bytes_kept(&packed, read_by_script(&fetched));
+        assert_eq!(kept, Body { text: packed.clone(), base64: true });
+        assert_eq!(bytes_kept(&packed, read_by_script(&image)), Body::default());
+        let line = body_line("1", &fetched, &kept);
+        assert_eq!((line["body"].as_str(), line["encoding"].as_str()), (Some(packed.as_str()), Some("base64")));
+        let past = "A".repeat((BYTES_BODY_CAP / 3 + 2) * 4);
+        assert_eq!(bytes_kept(&past, true), Body::default(), "bytes past the cap are kept as no body");
+        let text = body_line("2", &fetched, &Body { text: "{}".into(), base64: false });
+        assert!(text.get("encoding").is_none());
+        // The HAR the node reads says the body is base64, and a line from before says nothing.
+        let dir = std::env::temp_dir().join(format!("core-bytes-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            serde_json::json!({"type": "request", "requestId": "1", "method": "GET", "url": "https://x.example/api", "headers": {}}),
+            line,
+            serde_json::json!({"type": "request", "requestId": "2", "method": "GET", "url": "https://x.example/old", "headers": {}}),
+            serde_json::json!({"type": "response", "requestId": "2", "url": "https://x.example/old", "status": 200, "mimeType": "application/json", "headers": {}, "body": "{}"}),
+        ];
+        std::fs::write(capture_path(&dir, "b"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let har = walk_har(&dir, "b");
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["response"]["content"]["encoding"], "base64");
+        assert_eq!(entries[0]["response"]["content"]["text"], packed.as_str());
+        assert!(entries[1]["response"]["content"].get("encoding").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A JSON answer past a megabyte (a search API's page of results) is kept whole, so it still parses; a script that
     /// size is still cut, and a page keeps its own larger allowance.
     #[test]
@@ -2077,18 +2114,23 @@ async fn walk_tab(
                             request_sessions.insert(log_id.clone(), event_session.clone());
                         }
                         if method == "Network.responseReceived" {
-                            let resp = v.pointer("/params/response").cloned().unwrap_or_default();
+                            let mut resp = v.pointer("/params/response").cloned().unwrap_or_default();
+                            // Who asked for it, as Chrome names it: a reply the page's own script read is kept as its
+                            // bytes whatever its type (`response_body`).
+                            if let (Some(o), Some(kind)) = (resp.as_object_mut(), v.pointer("/params/type").cloned()) {
+                                o.insert("_resourceType".into(), kind);
+                            }
                             awaiting_body.insert(log_id.clone(), resp);
                         }
                         if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
                             if let Some(resp) = awaiting_body.remove(&log_id) {
                                 let from = request_sessions.get(&log_id).cloned().unwrap_or_else(|| session_id.clone());
                                 let body = if method == "Network.loadingFinished" {
-                                    response_body(&client, &from, &request_id).await
+                                    response_body(client, &from, &request_id, read_by_script(&resp)).await
                                 } else {
-                                    String::new()
+                                    Body::default()
                                 };
-                                log.write(response_line(&log_id, &resp, &body));
+                                log.write(body_line(&log_id, &resp, &body));
                             }
                         }
                         // The headers Chrome sent, which `requestWillBeSent` does not carry: a `Cookie` is added at
@@ -2163,8 +2205,8 @@ async fn walk_tab(
     // Responses still loading when the walk ends: read what Chrome has, so a slow call still pairs with its request.
     if let Some(log) = log.as_mut() {
         for (request_id, resp) in awaiting_body.drain() {
-            let body = response_body(&client, &session_id, &request_id).await;
-            log.write(response_line(&request_id, &resp, &body));
+            let body = response_body(client, session_id, &request_id, read_by_script(&resp)).await;
+            log.write(body_line(&request_id, &resp, &body));
         }
         // What the storage holds when the walk ends: what the page wrote while it ran.
         for line in storage_lines(client, session_id, "end").await {
@@ -2740,13 +2782,47 @@ async fn storage_lines(client: &crate::cdp::client::CdpClient, session_id: &str,
     lines
 }
 
-async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str) -> String {
-    client
-        .send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id))
-        .await
-        .ok()
-        .and_then(|b| body_text(b.get("body").and_then(|x| x.as_str())?, b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false)))
-        .unwrap_or_default()
+/// A reply's body as the walk keeps it: its text, or, for bytes that are no text, those bytes in base64.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Body {
+    text: String,
+    /// `text` is the reply's bytes in base64.
+    base64: bool,
+}
+
+/// Whether a reply is one the page's own script asked for and read (a `fetch`, an XHR), as Chrome named its resource
+/// type when it answered: its body is the page's data whatever its type says.
+fn read_by_script(resp: &serde_json::Value) -> bool {
+    matches!(resp.get("_resourceType").and_then(|t| t.as_str()), Some("Fetch" | "XHR"))
+}
+
+/// The most bytes of a binary reply the walk keeps. A binary answer is cut short into nothing a reader opens, so one
+/// past this is kept with no body at all, and the walk says so.
+const BYTES_BODY_CAP: usize = 4_000_000;
+
+/// A reply's body as Chrome holds it: text as text; bytes that are no text kept in base64 where the page's script read
+/// them (`keep_bytes`), up to [`BYTES_BODY_CAP`], and otherwise nothing, as before.
+async fn response_body(client: &crate::cdp::client::CdpClient, session_id: &str, request_id: &str, keep_bytes: bool) -> Body {
+    let Some(b) = client.send_command("Network.getResponseBody", Some(serde_json::json!({ "requestId": request_id })), Some(session_id)).await.ok() else { return Body::default() };
+    let raw = b.get("body").and_then(|x| x.as_str()).unwrap_or_default();
+    let encoded = b.get("base64Encoded").and_then(|x| x.as_bool()).unwrap_or(false);
+    if let Some(text) = body_text(raw, encoded) {
+        return Body { text, base64: false };
+    }
+    bytes_kept(raw, encoded && keep_bytes)
+}
+
+/// The base64 of a binary reply the walk keeps, within [`BYTES_BODY_CAP`]; one past the cap is kept as no body, said.
+fn bytes_kept(base64: &str, keep: bool) -> Body {
+    if !keep {
+        return Body::default();
+    }
+    let bytes = base64.len() / 4 * 3;
+    if bytes > BYTES_BODY_CAP {
+        eprintln!("   [mint] a reply the page's script read is {bytes} bytes, past the {BYTES_BODY_CAP} bytes the walk keeps of a binary reply: kept with no body");
+        return Body::default();
+    }
+    Body { text: base64.to_string(), base64: true }
 }
 
 /// A body as text: as it is when Chrome handed it over as text, and decoded when Chrome encoded it and its bytes are
@@ -2788,6 +2864,16 @@ fn is_data(mime: &str, body: &str) -> bool {
         let name = name.trim();
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')) && rest.trim_start().starts_with(['{', '['])
     })
+}
+
+fn body_line(request_id: &str, resp: &serde_json::Value, body: &Body) -> serde_json::Value {
+    let mut line = response_line(request_id, resp, &body.text);
+    // Bytes are kept whole or not at all (`bytes_kept`): base64 cut short opens as nothing.
+    if body.base64 {
+        line["body"] = serde_json::Value::String(body.text.clone());
+        line["encoding"] = serde_json::json!("base64");
+    }
+    line
 }
 
 fn response_line(request_id: &str, resp: &serde_json::Value, body: &str) -> serde_json::Value {
@@ -2931,7 +3017,12 @@ pub fn walk_har(capture_dir: &Path, session: &str) -> serde_json::Value {
                     "response": {
                         "status": v.get("status").cloned().unwrap_or(serde_json::json!(200)),
                         "headers": pairs(v.get("headers")),
-                        "content": { "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() },
+                        // A body kept as bytes is base64 in the recording, and says so as HAR does; a line from before
+                        // carries no encoding, and reads as it always did.
+                        "content": match v.get("encoding").and_then(|e| e.as_str()) {
+                            Some(encoding) => serde_json::json!({ "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default(), "encoding": encoding }),
+                            None => serde_json::json!({ "mimeType": mime, "text": v.get("body").cloned().unwrap_or_default() }),
+                        },
                     },
                 }));
             }
