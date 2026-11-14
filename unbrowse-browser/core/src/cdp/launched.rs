@@ -81,7 +81,19 @@ pub fn open_count() -> usize {
 /// Closes every browser this process launched and still has open, with its whole process group: for a process about
 /// to exit, whose walks in flight will never reach their own close. Answers how many it closed.
 pub fn close_all() -> usize {
-    let open: Vec<(u32, Option<PathBuf>)> = OPEN.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default();
+    close_these(|_| true)
+}
+
+/// Closes the open browsers `which` picks (by process id), and takes them off the list: [`close_all`] picks every one.
+fn close_these(which: impl Fn(u32) -> bool) -> usize {
+    let open: Vec<(u32, Option<PathBuf>)> = OPEN
+        .lock()
+        .map(|mut o| {
+            let (picked, kept) = std::mem::take(&mut *o).into_iter().partition(|(pid, _)| which(*pid));
+            *o = kept;
+            picked
+        })
+        .unwrap_or_default();
     for (pid, file) in &open {
         kill_group(*pid);
         if let Some(file) = file {
@@ -262,16 +274,19 @@ mod tests {
             assert_eq!(settle(*pid, 2), 2);
             opened(*pid, &dir.join(format!("p{i}")));
         }
-        let before = open_count();
-        assert!(before >= 2, "{before}");
-        assert!(close_all() >= 2);
+        // Only this test's: another test of this process may have a browser open (a fake Chrome mid-launch), and
+        // closing it would fail that test. `close_all` is these, with every browser picked.
+        let ours = |pid: u32| pids.contains(&pid);
+        let open_of_ours = || OPEN.lock().unwrap().iter().filter(|(p, _)| ours(*p)).count();
+        assert_eq!(open_of_ours(), 2);
+        assert_eq!(close_these(ours), 2);
         for b in &mut browsers {
             let _ = b.wait();
         }
         for pid in &pids {
             assert_eq!(settle(*pid, 0), 0, "group {pid} is gone");
         }
-        assert_eq!(open_count(), 0);
+        assert_eq!(open_of_ours(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
