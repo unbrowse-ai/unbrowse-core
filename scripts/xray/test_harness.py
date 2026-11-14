@@ -481,5 +481,90 @@ class TheFrontDoor(unittest.TestCase):
             b.gone()
 
 
+
+# ------------------------------------------------------------------------------------------------ a light page
+OVERVIEW_PER_ROUTE = 1500   # bytes: what the page opens on, a line a route, holds no hole
+CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+
+
+def a_big_home(n=300, steps=3, holes=40):
+    h = Home()
+    for i in range(n):
+        st = [body_step('x%d' % k, [hole(*Q[:2], Q[2])] + [hole('header', 'x-h%d' % j, (0, text('v%d' % j))) for j in range(holes)],
+                        url='https://www.shop.example/api/s%d?q={q}' % k) for k in range(steps)]
+        h.put(a_route(rid='r%03d' % i, body=a_body(st)))
+        for _ in range(12): h.made(route='r%03d' % i, ok=True, rung=0, browser=False)
+    return h
+
+
+class TheOverviewIsLight(unittest.TestCase):
+    def test_the_overview_of_a_big_home_stays_under_its_stated_size_and_counts_what_the_full_state_counts(self):
+        h = a_big_home()
+        try:
+            rd = W.Reader([h.dir])
+            ov = rd.overview()
+            size = len(json.dumps(ov, ensure_ascii=False).encode())
+            self.assertLess(size, OVERVIEW_PER_ROUTE * 300, 'the overview of 300 routes stays under %d bytes a route' % OVERVIEW_PER_ROUTE)
+            full = W.Reader([h.dir]).state(all_groups=True)
+            self.assertGreater(len(json.dumps(full)), 10 * size, 'every hole stays on the server until a route is opened')
+            sums = {}
+            for r in [r for rs in full['routes'].values() for r in rs]:
+                for k, v in list(r['counts'].items()) + list(r['found'].items()): sums[k] = sums.get(k, 0) + v
+            self.assertEqual(ov['totals'][ov['group']], sums, 'the counts at the top are every hole counted, drawn or not')
+            self.assertTrue(all(isinstance(x['holes'], int) for x in ov['summaries'][ov['group']]), 'a summary counts its holes and carries none')
+        finally: h.gone()
+
+    def test_an_unchanged_home_is_not_read_again_and_one_changed_route_is_read_alone(self):
+        h = a_big_home(n=20)
+        try:
+            rd = W.Reader([h.dir])
+            first = {x['key']: x['sig'] for x in rd.overview()['summaries']['home:' + h.dir]}
+            built = rd.built
+            again = {x['key']: x['sig'] for x in rd.overview()['summaries']['home:' + h.dir]}
+            self.assertEqual(rd.built, built, 'nothing moved: no route is read again')
+            self.assertEqual(first, again)
+            r = a_route(rid='r007', body=a_body([body_step('x0', [hole(*Q[:2], Q[2]), hole('query', 'z', (0, text('new')))])]))
+            h.put(r)
+            os.utime(os.path.join(h.dir, 'routes', 'r007.json'), (WALKED + 99, WALKED + 99))
+            moved = {x['key']: x['sig'] for x in rd.overview()['summaries']['home:' + h.dir]}
+            self.assertEqual(rd.built, built + 1, 'only the route that moved is read again')
+            self.assertEqual([k for k in moved if moved[k] != first[k]], [os.path.join(h.dir, 'routes', 'r007.json')])
+        finally: h.gone()
+
+    def test_a_routes_detail_is_served_on_its_own_without_empty_fields(self):
+        h = a_big_home(n=3)
+        try:
+            rd = W.Reader([h.dir])
+            key = rd.overview()['summaries']['home:' + h.dir][0]['key']
+            d = rd.detail(key)['route']
+            self.assertEqual(len(d['steps']), 3)
+            hl = d['steps'][0]['holes'][1]
+            self.assertNotIn('sightings', hl, 'an empty list is left out')
+            self.assertNotIn('tree', hl['ways'][0], "a way's tree that only says its line again is left out")
+        finally: h.gone()
+
+    @unittest.skipUnless(os.path.exists(CHROME), 'needs Chrome to load the live page')
+    def test_the_live_page_fetches_no_route_detail_while_nothing_changes(self):
+        import threading, http.server
+        h = a_big_home(n=60)
+        prof = tempfile.mkdtemp()
+        try:
+            W.Handler.reader, W.Handler.hits = W.Reader([h.dir]), {}
+            srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), W.Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            key = sorted(os.listdir(os.path.join(h.dir, 'routes')))[0]
+            url = 'http://127.0.0.1:%d/#view=one&route=%s' % (srv.server_address[1], os.path.join(h.dir, 'routes', key))
+            subprocess.run([CHROME, '--headless=new', '--disable-gpu', '--user-data-dir=' + prof, '--virtual-time-budget=9000', '--dump-dom', url], capture_output=True, timeout=120)
+            srv.shutdown()
+            hits = W.Handler.hits
+            self.assertEqual(hits.get('/overview'), 1, hits)
+            self.assertEqual(hits.get('/route'), 1, 'the open route is read once, and not again while it does not change: %s' % hits)
+            self.assertNotIn('/state', hits, 'the page never asks for every hole: %s' % hits)
+            self.assertGreaterEqual(hits.get('/version', 0), 3, 'it keeps polling: %s' % hits)
+        finally:
+            h.gone()
+            shutil.rmtree(prof, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

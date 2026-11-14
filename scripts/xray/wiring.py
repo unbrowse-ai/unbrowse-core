@@ -6,6 +6,9 @@
   wiring.py state  [same] [--json]                                                    the state the page draws, as JSON
   wiring.py diff   <home A> <home B> [--json]                                         what changed; exit 1 on a new break
 
+The live page reads `/overview` (a line a route, the totals, the pick) and `/route?key=` (one route's holes, when it is
+opened); `/version` says when either moved. `/state` is every hole of a group at once, for agents and snapshots.
+
 xray.sh is the front door: it fills in the scratch node ($UB_DIR), the checkout's engine and the rebuild's map. This is
 the x-ray harness: route-xray.py's findings sit on the holes they are about, engine-map.py says which functions write
 and branch on each kind, xray_why.py's WHY says which decide each finding, and xray_log.py reads the pick.
@@ -889,7 +892,7 @@ class Engine:
 
     def __init__(self, root=None, mapfile=None):
         self.root, self.mapfile, self.stamp, self.tree, self.lock = root or TOP, mapfile, None, None, threading.Lock()
-        self.rebuild = None
+        self.rebuild, self.checked = None, 0
         if mapfile:
             try:
                 with open(mapfile) as f: self.rebuild = json.load(f).get('rebuild')
@@ -903,9 +906,13 @@ class Engine:
                 out += [os.path.join(d, n) for n in names if n.endswith('.rs')]
         return sorted(out)
 
-    def running(self):
+    def running(self, at_most_every=0):
+        """The running engine's map, read again when a source file moved. `at_most_every`: seconds to trust the last
+        look (the page's poll asks every second or so; a read for a route always looks)."""
         with self.lock:
             if not os.path.isdir(os.path.join(self.root, 'unbrowse-node')): return None
+            if self.tree is not None and time.time() - self.checked < at_most_every: return self.tree
+            self.checked = time.time()
             st = sig(stamp_of(self.files()))
             if st != self.stamp:
                 tree = M.read_tree(self.root)
@@ -1076,9 +1083,9 @@ class Reader:
         self.homes, self.matrix, self.runs, self.log, self.tmp = list(homes), matrix, runs, log, tmp
         self.captures = captures or (os.path.join(os.path.dirname(os.path.abspath(log)), 'tmp', 'unbrowse-node-walks') if log else None)
         self.engine = engine
-        self.cache, self.lock = {}, threading.RLock()
+        self.cache, self.rcache, self.built, self.lock = {}, {}, 0, threading.RLock()
         self.rows = matrix_rows() if matrix else {}
-        self.log_cache, self.cap_cache = (None, None), {}
+        self.log_cache, self.cap_cache, self.made_cache = (None, None), {}, {}
 
     def groups(self):
         gs = []
@@ -1116,6 +1123,9 @@ class Reader:
     def made(self, home):
         """Each route's recent calls, oldest first: ok, rung, the rung of each step, a browser, ms."""
         p = os.path.join(home, 'made.jsonl')
+        st = stamp_of([p])[0]
+        hit = self.made_cache.get(p)
+        if hit and hit[0] == st: return hit[1]
         calls = {}
         try:
             with open(p, encoding='utf-8', errors='replace') as f:
@@ -1125,7 +1135,9 @@ class Reader:
                     if isinstance(m, dict) and m.get('route'):
                         calls.setdefault(m['route'], []).append({k: m.get(k) for k in ('ok', 'rung', 'steps', 'browser', 'ms', 'at', 'model_requests')})
         except OSError: pass
-        return {k: v[-12:] for k, v in calls.items()}
+        out = {k: v[-12:] for k, v in calls.items()}
+        self.made_cache[p] = (st, out)
+        return out
 
     def learns(self):
         """The node's log, read once per change."""
@@ -1187,12 +1199,42 @@ class Reader:
                 ceiling = self.rows.get(h['row']) if h.get('row') else None
                 if h.get('row') and not ceiling: ceiling = {'value': None, 'row': h['row'], 'from': 'no matrix.json read names this row'}
                 learned = {(l.get('saved') or {}).get('route'): l for l in log if l.get('saved')}
-                models = [self.route(p, h, calls, ceiling, learned) for p in route_files(h['routes'])]
-                xs = [x for _, x in models if x]
-                if log and xs: X.with_log(xs, log)
-                for model, x in models:
+                files = route_files(h['routes'])
+                # Each route is rebuilt only when what it is read from moved: its file, its calls, its learn and walk,
+                # its row's ceiling, and (with a log) the log and which routes are on the node.
+                logst = (sig(stamp_of([self.log])), sig(files)) if log else None
+                models, built = [], []
+                for p in files:
+                    st_p = stamp_of([p])[0]
+                    hit = self.rcache.get(p)
+                    rid = hit['rid'] if hit and hit['st'] == st_p else None
+                    learn = learned.get(rid) if rid else None
+                    cap = capture_files(self.captures, learn['walk']) if learn else []
+                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst])
+                    if hit and hit['st'] == st_p and hit['key'] == key:
+                        models.append((hit['model'], None))
+                        continue
+                    model, x = self.route(p, h, calls, ceiling, learned)
+                    rid = model.get('id')
+                    learn = learned.get(rid)
+                    cap = capture_files(self.captures, learn['walk']) if learn else []
+                    key = sig([st_p, calls.get(rid) if rid else None, learn['walk'] if learn else None, stamp_of(cap), ceiling, logst])
+                    model['sig'] = key
+                    self.rcache[p] = {'st': st_p, 'rid': rid, 'key': key, 'model': model}
+                    self.built += 1
+                    models.append((model, x))
+                    built.append((model, x))
+                xs = [x for _, x in built if x]
+                if log and xs:
+                    # The log's findings are laid on the routes rebuilt; the others stand in by id, so a route that
+                    # took the place of one no longer on the node is still told apart from one that is.
+                    stubs = [{'id': m.get('id'), 'findings': [], 'steps': []} for m, x in models if x is None]
+                    X.with_log(xs + stubs, log)
+                for model, x in built:
                     if x: attach(model, model['graph'] or model, x)
                     else: recount(model)
+                for gone in set(self.rcache) - set(files):
+                    if os.path.dirname(gone) == h['routes']: del self.rcache[gone]
                 rs = [m for m, _ in models]
                 self.cache[h['home']] = (st, rs)
                 out += rs
@@ -1237,7 +1279,7 @@ class Reader:
                         'findings': [{'id': f, 'level': X.CATALOGUE[f][0], 'title': X.CATALOGUE[f][1], 'more': more} for f, more in fs], 'text': G.text(l)})
         return out
 
-    def engine_for(self, routes):
+    def engine_for(self, routes, with_pick=True):
         """The engine's functions for each kind drawn and each finding raised, so a click on a hole is one step."""
         if not self.engine: return None
         kinds, why = set(), {}
@@ -1249,10 +1291,39 @@ class Reader:
                         for f in h.get('findings') or []: why.setdefault('%s|%s' % (f['id'], ','.join(f['classes'])), (f['id'], f['classes']))
                     for f in s_.get('findings') or []: why.setdefault('%s|' % f['id'], (f['id'], []))
                 for f in m.get('findings') or []: why.setdefault('%s|' % f['id'], (f['id'], []))
-        if self.log:
+        if self.log and with_pick:
             for l in self.pick() or []:
                 for f in l['findings']: why.setdefault('%s|' % f['id'], (f['id'], []))
         return {'tips': self.engine.tips(), 'kinds': {k: self.engine.kind(k) for k in sorted(kinds)}, 'why': {k: self.engine.why(*v) for k, v in why.items()}}
+
+    def overview(self, group_key=None):
+        """What the page needs to open: one summary a route, the group's totals, the pick and the legend. Every hole
+        stays on the server until its route is opened (`detail`)."""
+        gs = self.groups()
+        g = next((x for x in gs if x['key'] == group_key), None) or (gs[0] if gs else None)
+        rs = self.read(g) if g else []
+        pick = self.pick()
+        eng = None
+        if self.engine:
+            why = {}
+            for l in pick or []:
+                for f in l['findings']: why.setdefault(f['id'] + '|', self.engine.why(f['id'], []))
+            eng = {'tips': self.engine.tips(), 'kinds': {}, 'why': why}
+        sums = [summary(m, self.engine.stamp if self.engine else None) for m in rs]
+        totals = {}
+        for x in sums:
+            for k, v in list((x.get('counts') or {}).items()) + list((x.get('found') or {}).items()): totals[k] = totals.get(k, 0) + v
+        return {'now': time.time(), 'layers': LAYERS, 'rungs': RUNGS, 'flags': FLAGS, 'levels': list(X.LEVELS), 'rule': BROWSER_RULE, 'known_ops': sorted(known_ops()),
+                'groups': [{k: v for k, v in x.items() if k != 'homes'} | {'homes': len(x['homes']), 'version': self.version(x)} for x in gs], 'group': g['key'] if g else None,
+                'summaries': {g['key']: sums} if g else {}, 'totals': {g['key']: totals} if g else {}, 'pick': pick, 'with_source': False, 'log': self.log,
+                'captures': self.captures if self.captures and os.path.isdir(self.captures) else None, 'engine': eng, 'legend': legend_sources(rs)}
+
+    def detail(self, key, with_source=False):
+        """One route, every hole of it, and the engine's functions for its kinds and findings."""
+        with self.lock:
+            m = next((r['model'] for r in self.rcache.values() if r['model'].get('key') == key), None)
+        if m is None: return None
+        return {'route': compact(public([m], with_source)[0]), 'engine': self.engine_for([m], with_pick=False)}
 
     def state(self, group_key=None, all_groups=False, with_source=False):
         gs = self.groups()
@@ -1268,6 +1339,56 @@ class Reader:
         out['engine'] = self.engine_for(drawn)
         out['legend'] = legend_sources(drawn)
         return out
+
+
+def summary(m, engine_stamp=None):
+    """A route as one line: what the overview draws and counts, with no hole in it. `sig` moves when anything the
+    route's detail is read from moves, so the page fetches the detail again only then."""
+    if m.get('error'): return {k: m.get(k) for k in ('key', 'file', 'error')} | {'counts': {}, 'found': {}, 'flags': [], 'sig': sig([m.get('key'), m.get('error')])}
+    layers, holes, fixed = {}, 0, 0
+    for st in m['steps']:
+        for h in st['holes']:
+            holes += 1
+            if h.get('fold'): continue
+            if h['layers']:
+                for l in h['layers'][:1]: layers[l['layer']] = layers.get(l['layer'], 0) + 1
+            elif h['open']: layers['open'] = layers.get('open', 0) + 1
+            else: fixed += 1
+    layers['fixed'] = fixed
+
+    def worst(fs):
+        return next((lv for lv in X.LEVELS if any(f['level'] == lv for f in fs or [])), None)
+    return {'key': m['key'], 'file': m['file'], 'id': m.get('id'), 'site': m.get('site'), 'what': m.get('what'), 'row': m.get('row'), 'home': m.get('home'), 'by': m['by'],
+            'graph': bool(m.get('graph')), 'counts': m['counts'], 'found': m['found'], 'flags': [{k: f.get(k) for k in ('kind', 'on', 'n', 'why')} for f in m['flags']],
+            'made': m.get('made') and {k: m['made'].get(k) for k in ('ok', 'rung', 'browser', 'ms')},
+            'calls': [[c.get('ok'), c.get('rung'), c.get('browser'), c.get('ms')] for c in m.get('calls') or []],
+            'ceiling': m.get('ceiling') and {'value': m['ceiling'].get('value'), 'row': m['ceiling'].get('row')}, 'floor': m.get('floor'), 'holes': holes, 'layers': layers,
+            'steps': [[st['n'], st['method'], cut_words(st['path'], 48), st.get('ran'), worst((st.get('findings') or []) + [f for h in st['holes'] for f in h.get('findings') or []]),
+                       sum(1 for h in st['holes'] if h['flags'])] for st in m['steps']],
+            'sig': sig([m.get('sig'), engine_stamp])}
+
+
+def compact(route):
+    """A route's detail without what the page can do without: a way's tree that only says its line again, and empty
+    lists and false marks on a hole (the page reads a missing one as empty)."""
+    def hole(h):
+        for w in h.get('ways') or []:
+            if w.get('tree') == w.get('line'): w.pop('tree', None)
+            for k in ('unknown', 'programs', 'layers'):
+                if not w.get(k): w.pop(k, None)
+        for k in ('sent', 'reads', 'sightings', 'tied', 'findings', 'over'):
+            if not h.get(k): h.pop(k, None)
+        if h.get('fold') is None: h.pop('fold', None)
+        return h
+    for m in [route] + ([route['graph']] if route.get('graph') else []):
+        for st in m.get('steps') or []:
+            st['holes'] = [hole(h) for h in st['holes']]
+    return route
+
+
+def cut_words(s, n):
+    s = str(s or '')
+    return s if len(s) <= n else s[:n - 1] + '…'
 
 
 def fold_by_walk(model, cap):
@@ -1308,9 +1429,26 @@ def public(routes, with_source=False):
 
 
 # ------------------------------------------------------------------------------------------------ the page
+def as_page(state):
+    """A full state (every hole of every route, as `state` prints it) in the shape the page reads: an overview of one
+    summary a route, and every route's detail beside it (a snapshot has no server to ask)."""
+    if state is None or 'summaries' in state: return state
+    st = {k: v for k, v in state.items() if k != 'routes'}
+    routes = state.get('routes') or {}
+    st['summaries'] = {g: [summary(m) for m in rs] for g, rs in routes.items()}
+    st['totals'] = {}
+    for g, xs in st['summaries'].items():
+        t = st['totals'][g] = {}
+        for x in xs:
+            for k, v in list((x.get('counts') or {}).items()) + list((x.get('found') or {}).items()): t[k] = t.get(k, 0) + v
+    st['details'] = {m['key']: compact(json.loads(json.dumps(m))) for rs in routes.values() for m in rs if not m.get('error')}
+    st['group'] = next(iter(routes), None)
+    return st
+
+
 def page(state=None, live=True):
     with open(os.path.join(HERE, 'wiring.html'), encoding='utf-8') as f: tpl = f.read()
-    data = json.dumps(state, ensure_ascii=False).replace('</', '<\\/') if state is not None else 'null'
+    data = json.dumps(as_page(state), ensure_ascii=False).replace('</', '<\\/') if state is not None else 'null'
     return tpl.replace('/*STATE*/null', data).replace('/*LIVE*/false', 'true' if live else 'false')
 
 
@@ -1328,14 +1466,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    hits = {}  # path -> requests served: what the page asked for, read by the tests
+
     def do_GET(self):
         if self.client_address[0] not in ('127.0.0.1', '::1'): return self.send(403, 'local only', 'text/plain')
         u = U.urlsplit(self.path)
+        Handler.hits[u.path] = Handler.hits.get(u.path, 0) + 1
         q = dict(U.parse_qsl(u.query))
         try:
             if u.path == '/': return self.send(200, page(None, True), 'text/html')
             if u.path == '/state': return self.send(200, json.dumps(self.reader.state(q.get('group')), ensure_ascii=False))
+            if u.path == '/overview': return self.send(200, json.dumps(self.reader.overview(q.get('group')), ensure_ascii=False))
+            if u.path == '/route':
+                d = self.reader.detail(q.get('key'))
+                return self.send(200 if d else 404, json.dumps(d or {'error': 'no such route (read its group first)'}, ensure_ascii=False))
             if u.path == '/version':
+                if self.reader.engine: self.reader.engine.running(at_most_every=1)  # a few stats when nothing moved
                 return self.send(200, json.dumps({g['key']: self.reader.version(g) for g in self.reader.groups()}))
             if u.path == '/source':
                 s = self.reader.source(q.get('route'), q.get('step'), q.get('hole'), q.get('way'), q.get('n', 0))
@@ -1512,6 +1658,7 @@ def main(argv=None):
         else: sys.stdout.write(text)
         return 0
     Handler.reader = reader
+    reader.overview()  # read every route once before the address is printed, so the first page is served warm
     for port in (a.port, 0):
         try:
             srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
