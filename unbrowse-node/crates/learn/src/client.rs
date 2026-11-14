@@ -1028,11 +1028,9 @@ impl RouteClient {
             }
             return (Ok(answer), ledger);
         }
-        if let Some(v) = run.target.json_body_like(like) {
-            return (Ok(v), ledger);
-        }
-        // A target that serves its data as text (a feed, XML, Markdown, plain text): the text is the answer.
-        if let Some(v) = crate::answer::text_answer(&content_type, body) {
+        // Its data, or a target that serves its data as text (a feed, XML, Markdown, plain text): the one reading of a
+        // reply as the call's answer (`answer::data_of`), which a walk's record of the same call is read by too.
+        if let Some(v) = crate::answer::data_of(&run.target, like) {
             return (Ok(v), ledger);
         }
         let answer = serde_json::from_str(body).map_err(|_| {

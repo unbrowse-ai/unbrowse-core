@@ -88,11 +88,45 @@ fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
     trace.exchanges.iter().rposition(|e| (200..300).contains(&e.status) && same_call(step, &e.method, &e.url, e.request_body.as_deref()))
 }
 
+/// What the walk's record `e` of `route`'s call answered, read as the route's call reads its live answer, for a call
+/// asked `asked`: a reply only the site's own code unpacks is unpacked first by the route's decoder
+/// (`trace::decoded_answer`, as `replay::run` does at call time); then a page is read as the call reads its page
+/// (`page::answer_like`), and any other reply as its data or the text it serves as data (`answer::data_of`). So the
+/// route's answer and the walk's are compared by what each said: a reply of JSON lines, or one the page's script
+/// deciphers, reads as what it holds on both sides, never as nothing on the walk's.
+fn as_the_route_reads(route: &Route, e: &Exchange, asked: &[String]) -> Option<serde_json::Value> {
+    let mut e = e.clone();
+    if let Some(d) = route.body.as_ref().and_then(|b| b.answer.decode.as_ref()) {
+        if let Some(text) = unbrowse_learn::trace::decoded_answer(&d.source, e.response_body.as_deref().unwrap_or_default(), &unbrowse_learn::generated::Environment::default()) {
+            e.response_body = Some(text);
+            e.response_mime = "application/json".into();
+            e.response_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+        }
+    }
+    let last = route.graph.steps.last();
+    let like = last.and_then(|s| s.response_shape.as_ref());
+    let body = e.response_body.as_deref().unwrap_or_default();
+    let content_type = e.response_header("content-type").unwrap_or(&e.response_mime);
+    if unbrowse_learn::page::is_markup(content_type, body) && serde_json::from_str::<serde_json::Value>(body).is_err() {
+        // A page read for its text keeps its script's shape as a guard, never as the answer to read, as the call does.
+        let like = like.filter(|_| !last.is_some_and(|s| s.reads_page));
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        return Some(unbrowse_learn::page::answer_like(body, &e.url, like, &asked).0);
+    }
+    unbrowse_learn::answer::data_of(&e, like)
+}
+
+/// The values a call of `route` with `given` is asked: each input's given value, else the one it was learned on.
+fn asked_of(route: &Route, given: &HashMap<String, String>) -> Vec<String> {
+    route.inputs.iter().filter_map(|i| given.get(&i.name).or(i.default.as_ref()).cloned()).collect()
+}
+
 /// What the route's answer to the new value (`answer`, or why its call failed) says beside the browser's walk for it
 /// (`second`), and the first walk (`first`, where it is still in hand). Nothing here asks the site: both walks and the
 /// one answer are read. The same answer is all of:
 /// - the walk made the route's call (`graph::the_same_call_there` from the first walk's call, or the route's own
-///   call where the first walk is gone), and it answered;
+///   call where the first walk is gone), and it answered, read as the route's call reads its answer
+///   (`as_the_route_reads`);
 /// - the route's answer and the walk's answer to that call each hold no record the other lacks, a line or two by a
 ///   clock or an id aside (`nothing_of_its_own`, both ways). Where the call is the page, the page is read as shown;
 /// - the route's answer says the new value back on two lines or more, and is not the first walk's answer;
@@ -119,7 +153,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     let Some(j) = found.filter(|&j| (200..300).contains(&second.exchanges[j].status)) else {
         return differed("the browser's walk for the new value made no such call");
     };
-    let Some(walked) = experiment::answer_of(&second.exchanges[j]) else {
+    let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)) else {
         return differed("the walk's own answer to the call reads as nothing");
     };
     let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
@@ -135,7 +169,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         return differed("the route's answer never says the new value back");
     }
     if let Some((a, i)) = there {
-        if let Some(old) = experiment::answer_of(&a.exchanges[i]).map(|v| said_lines(&v, &[])) {
+        if let Some(old) = as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())).map(|v| said_lines(&v, &[])) {
             if !old.is_empty() && nothing_of_its_own(&ours, &old) {
                 return differed("the route answers what the first walk was answered, not the new value");
             }
@@ -306,5 +340,47 @@ mod tests {
         let mut write = once.clone();
         write.write = true;
         assert!(!served_by_the_browser(&write, &glass()), "a write is never asked twice");
+    }
+
+    /// The walk's own answer to the route's call is read as the route's call reads its answer: a reply of one record a
+    /// line is the text it serves as data on both sides, and a reply only the page's script deciphers is deciphered by
+    /// the route's own decoder on both sides. Read by the plain reader, each walk's answer is nothing, and a route
+    /// that answered what the browser got was said to differ.
+    #[test]
+    fn a_confirming_browse_reads_the_walks_answer_as_the_route_does() {
+        // One record a line: the site's own type for it, no one JSON document.
+        let lines = |word: &str| records(word)["results"].as_array().unwrap().iter().map(|r| format!("{r}\n")).collect::<String>();
+        let walk_of = |word: &str, body: String, mime: &str| {
+            let mut t = walk(word, false);
+            let mut e = call(&format!("https://shop.example/api/search?q={word}"), &body);
+            e.response_mime = mime.into();
+            e.response_headers = vec![("content-type".into(), mime.into())];
+            t.exchanges.push(e);
+            t
+        };
+        let (first, second) = (walk_of("brass", lines("brass"), "application/x-ndjson"), walk_of("glass", lines("glass"), "application/x-ndjson"));
+        assert!(experiment::answer_of(&second.exchanges[1]).is_none(), "the plain reader reads such a reply as nothing");
+        // What the route's call hands back for it (`answer::data_of`): the text, as data.
+        let answered = unbrowse_learn::answer::text_answer("application/x-ndjson", &lines("glass")).unwrap();
+        assert_eq!(compared(Some(&first), &route(), Ok(&answered), &second, &glass()), Confirmed::Agreed);
+
+        if !unbrowse_learn::sandbox::available() {
+            eprintln!("no runtime on this machine for the site's decoder: the ciphered half is skipped");
+            return;
+        }
+        use base64::Engine;
+        const SCRIPT: &str = "(function () {\n  function unpack(t) { var raw = atob(t), out = ''; for (var i = 0; i < raw.length; i++) out += String.fromCharCode(raw.charCodeAt(i) ^ 0x5a); return JSON.parse(out); }\n  window.searchCipher = function (q, done) {\n    fetch('/api/search?q=' + encodeURIComponent(q)).then(function (r) { return r.text(); }).then(function (t) { done(unpack(t)); });\n  };\n})();\n";
+        let ciphered = |word: &str| base64::engine::general_purpose::STANDARD.encode(records(word).to_string().bytes().map(|b| b ^ 0x5a).collect::<Vec<u8>>());
+        let (first, second) = (walk_of("brass", ciphered("brass"), "text/plain"), walk_of("glass", ciphered("glass"), "text/plain"));
+        let mut deciphers = route();
+        let mut body = unbrowse_learn::body::from_graph(&deciphers.graph, &deciphers.site);
+        let program = unbrowse_learn::slice::assemble_decoder(&[("https://shop.example/s/app.js", SCRIPT)]).expect("a decoder");
+        body.answer.decode = Some(unbrowse_learn::route::Decode { source: program, evidence: None });
+        deciphers.body = Some(body);
+        assert!(experiment::answer_of(&second.exchanges[1]).is_none(), "the plain reader reads a ciphered reply as nothing");
+        // The route's call deciphered its live reply (`replay::run`): its answer is the records.
+        assert_eq!(compared(Some(&first), &deciphers, Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
+        // A route that answered the first walk's records is still told apart, read the same way.
+        assert!(matches!(compared(Some(&first), &deciphers, Ok(&records("brass")), &second, &glass()), Confirmed::Differed { .. }));
     }
 }
