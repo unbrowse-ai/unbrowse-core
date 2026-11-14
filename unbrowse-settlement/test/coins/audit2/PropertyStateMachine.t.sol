@@ -273,7 +273,7 @@ contract PSMHandler is Test {
         uint256 id = ids[i % ids.length];
         ICoinBounties.Bounty memory b = bounties.bountyOf(id);
         vm.prank(b.poster);
-        try bounties.confirm(id, entries[e % 3], block.timestamp) {
+        try bounties.confirm(id, entries[e % 3], block.timestamp, type(uint256).max) {
             _hit("confirmed");
             _syncCoins();
         } catch {}

@@ -36,10 +36,10 @@ contract BountySameTimestampTest is StackBase {
 
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(later, ENTRY, _now());
+        bounties.confirm(later, ENTRY, _now(), type(uint256).max);
         // It is after the first, so it confirms that one.
         vm.prank(poster);
-        bounties.confirm(earlier, ENTRY, _now());
+        bounties.confirm(earlier, ENTRY, _now(), type(uint256).max);
         assertTrue(bounties.bountyOf(earlier).confirmed);
         assertFalse(bounties.bountyOf(later).confirmed);
     }

@@ -473,7 +473,7 @@ abstract contract QuintCoinsReplay is Test {
         address coinBefore = rc.coinOf(_entryId(e));
         uint256 before = coinBefore == address(0) ? 0 : _staked(coinBefore, lister) + _staked(coinBefore, poster);
         vm.prank(poster);
-        try bounties.confirm(id, _entryId(e), block.timestamp) {}
+        try bounties.confirm(id, _entryId(e), block.timestamp, type(uint256).max) {}
         catch (bytes memory reason) {
             if (bytes4(reason) == CoinBounties.NotUsedByPoster.selector && _usedOnlyBeforePost(id, e, poster)) {
                 _stop(i, F_SAME_MINUTE_USE, " (the poster's confirm: its counted line came before the post)");

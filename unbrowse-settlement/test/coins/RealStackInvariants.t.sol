@@ -219,7 +219,7 @@ contract RealStackHandler is Test {
         address who = bounties.bountyOf(b % n).poster;
         Snapshot memory s = _snap();
         vm.prank(who);
-        try bounties.confirm(b % n, entries[e % entries.length], block.timestamp) {} catch {}
+        try bounties.confirm(b % n, entries[e % entries.length], block.timestamp, type(uint256).max) {} catch {}
         _check(s, who, "confirm");
     }
 

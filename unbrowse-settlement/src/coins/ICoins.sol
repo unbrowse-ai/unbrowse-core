@@ -349,8 +349,11 @@ interface ICoinBounties {
     ///         confirmation never launches a coin) and is past its snipe window (reverts `Unsteady` inside it). Buys at market up to the limit, at once
     ///         (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
     ///         contributor and the rest for the poster. What does not fill is the poster's to take back. `deadline`
-    ///         bounds when the buy may run (CL-03); the limit is its least.
-    function confirm(uint256 id, bytes32 entryId, uint256 deadline) external;
+    ///         bounds when the buy may run (CL-03); the limit is its least. `maxCost` is the most this confirmation pays
+    ///         a coin, its average price fees and tax included, scaled by 1e18 as the limit is: above it the confirmation
+    ///         reverts `CostAboveMax` and moves nothing, so a price pushed ahead of it in its block can't fill it. The node
+    ///         sends the curve's quote with its trade slippage.
+    function confirm(uint256 id, bytes32 entryId, uint256 deadline, uint256 maxCost) external;
 
     /// @notice `coin.bounty-by-use`, R4.33: Settlement reports a counting line on `entryId`, paid by `payer`, of `usdc`.
     ///         Only lines whose payer is another identity than the entry's contributor (`controllerOf`) count.

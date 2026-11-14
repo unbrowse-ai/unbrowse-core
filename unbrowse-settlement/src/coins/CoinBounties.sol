@@ -95,6 +95,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error NoUse();
     error NothingFills();
     error NoCoin();
+    error CostAboveMax(uint256 cost, uint256 maxCost);
     error Unsteady();
     error LowGas();
     error NothingToRefund();
@@ -163,7 +164,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc ICoinBounties
-    function confirm(uint256 id, bytes32 entryId, uint256 deadline) external nonReentrant {
+    function confirm(uint256 id, bytes32 entryId, uint256 deadline, uint256 maxCost) external nonReentrant {
         if (block.timestamp > deadline) revert PastDeadline();
         Bounty storage b = _bounties[id];
         if (msg.sender != b.poster) revert NotPoster();
@@ -184,6 +185,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         (uint256 spent, uint256 got) = _buyFill(id, entryId, contributor, b.poster, budget, b.limitPrice);
         // A confirmation that buys nothing at the limit leaves the bounty open, as if it had not been made.
         if (got == 0) revert NothingFills();
+        // Nor does one whose price was pushed in its own block past what the poster sent it to pay (red L-2).
+        uint256 cost = Math.mulDiv(spent, PRICE_SCALE, got, Math.Rounding.Ceil);
+        if (cost > maxCost) revert CostAboveMax(cost, maxCost);
         _refundable[id] += budget - spent;
     }
 

@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {StackBase} from "../utils/StackBase.sol";
 import {ICoinFetch} from "../../../src/coins/ICoins.sol";
+import {CoinBounties} from "../../../src/coins/CoinBounties.sol";
 
 /// @notice Red team re-check, PR #549 fix round: `confirm` waits out the snipe window, but a market confirm (limit 0)
 ///         sent after it bought at whatever price the curve had in its own block, so anyone could sandwich it: buy just
@@ -51,8 +52,7 @@ contract ConfirmSandwichTest is StackBase {
 
     function _confirm(uint256 id, uint256 maxCost) private returns (bool ok, bytes memory ret) {
         vm.prank(poster);
-        (ok, ret) = address(bounties)
-            .call(abi.encodeWithSignature("confirm(uint256,bytes32,uint256,uint256)", id, E, _now(), maxCost));
+        (ok, ret) = address(bounties).call(abi.encodeCall(CoinBounties.confirm, (id, E, _now(), maxCost)));
     }
 
     function test_attack_a_market_confirm_after_the_snipe_window_can_be_sandwiched() public {
@@ -64,7 +64,7 @@ contract ConfirmSandwichTest is StackBase {
         (bool ok, bytes memory ret) = _confirm(id, maxCost);
         assertFalse(ok, "the front-run confirmation filled");
         assertGe(ret.length, 4);
-        assertEq(bytes4(ret), bytes4(keccak256("CostAboveMax(uint256,uint256)")), "refused for its cost");
+        assertEq(bytes4(ret), CoinBounties.CostAboveMax.selector, "refused for its cost");
         assertFalse(bounties.bountyOf(id).confirmed);
         assertEq(bounties.bountyOf(id).amount, AMOUNT, "nothing spent");
         uint256 back = _sellAll(mallory, coin);
@@ -81,7 +81,7 @@ contract ConfirmSandwichTest is StackBase {
         uint256 cost = Math.mulDiv(AMOUNT, 1e18, quoted, Math.Rounding.Ceil);
         (bool ok, bytes memory ret) = _confirm(id, cost - 1);
         assertFalse(ok);
-        assertEq(ret, abi.encodeWithSignature("CostAboveMax(uint256,uint256)", cost, cost - 1));
+        assertEq(ret, abi.encodeWithSelector(CoinBounties.CostAboveMax.selector, cost, cost - 1));
         (ok,) = _confirm(id, cost);
         assertTrue(ok, "at its cost it fills");
         assertTrue(bounties.bountyOf(id).confirmed);

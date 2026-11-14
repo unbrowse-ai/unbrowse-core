@@ -44,7 +44,7 @@ contract CoinBountiesTest is StackBase {
 
     function _confirm(uint256 id, bytes32 entryId) private {
         vm.prank(poster);
-        bounties.confirm(id, entryId, _now());
+        bounties.confirm(id, entryId, _now(), type(uint256).max);
     }
 
     // ─────────────────────────────────────────────────────────────── constructor, post
@@ -129,7 +129,7 @@ contract CoinBountiesTest is StackBase {
         uint256 held = unb.balanceOf(address(bounties));
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NoCoin.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         assertEq(rc.coinOf(E), address(0));
         assertEq(unb.balanceOf(address(bounties)), held);
         assertEq(unb.balanceOf(poster), 0);
@@ -155,12 +155,12 @@ contract CoinBountiesTest is StackBase {
         uint256 supply = unb.totalSupply();
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Unsteady.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         _warpBy(rc.SNIPE_WINDOW() - 1);
         assertGt(rc.snipeTaxBps(coin), 0);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Unsteady.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         _warpBy(1);
         assertEq(rc.snipeTaxBps(coin), 0);
         _confirm(id, E);
@@ -172,11 +172,11 @@ contract CoinBountiesTest is StackBase {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         _pay(E, alice, lister, 1); // someone else's line doesn't do
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
     }
 
     function test_a_line_before_posting_does_not_confirm() public {
@@ -186,7 +186,7 @@ contract CoinBountiesTest is StackBase {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
     }
 
     function test_confirm_refuses_bad_terms() public {
@@ -197,28 +197,28 @@ contract CoinBountiesTest is StackBase {
         _pay(E3, poster, lister, 1);
         vm.prank(mallory);
         vm.expectRevert(CoinBounties.NotPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         vm.startPrank(poster);
         vm.expectRevert(CoinBounties.PastDeadline.selector);
-        bounties.confirm(id, E, _now() - 1);
+        bounties.confirm(id, E, _now() - 1, type(uint256).max);
         vm.expectRevert(CoinBounties.WrongSite.selector);
-        bounties.confirm(id, E3, _now());
+        bounties.confirm(id, E3, _now(), type(uint256).max);
         vm.stopPrank();
         settlement.setEntry(E, lister, false);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotLive.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         settlement.setEntry(E, lister, true);
         _confirm(id, E);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Closed.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         uint256 id2 = _post(AMOUNT, 0);
         _pay(E, poster, lister, 1);
         _warpBy(TERM + 1);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Closed.selector);
-        bounties.confirm(id2, E, _now());
+        bounties.confirm(id2, E, _now(), type(uint256).max);
     }
 
     // ─────────────────────────────────────────────────────────────── the limit (item 19)
@@ -256,7 +256,7 @@ contract CoinBountiesTest is StackBase {
         _pay(E, poster, lister, 1);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NothingFills.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         assertEq(bounties.bountyOf(id).amount, AMOUNT);
     }
 
@@ -272,7 +272,7 @@ contract CoinBountiesTest is StackBase {
         uint256 before = _staked(coin, poster);
         uint256 snap = vm.snapshotState();
         vm.prank(poster);
-        try bounties.confirm(id, E, _now()) {}
+        try bounties.confirm(id, E, _now(), type(uint256).max) {}
         catch {
             return; // nothing filled: the next check is the unit test's
         }

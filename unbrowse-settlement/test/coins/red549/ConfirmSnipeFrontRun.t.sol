@@ -36,7 +36,7 @@ contract ConfirmSnipeFrontRunTest is StackBase {
         _launch(lister, E, 1 ether);
         uint256 supply = unb.totalSupply();
         vm.prank(poster);
-        try bounties.confirm(id, E, _now()) {} catch {}
+        try bounties.confirm(id, E, _now(), type(uint256).max) {} catch {}
 
         // A confirmation should not burn the poster's bounty as snipe tax: it should wait out the window (or revert).
         assertEq(supply - unb.totalSupply(), 0, "confirm burned UNB as snipe tax");

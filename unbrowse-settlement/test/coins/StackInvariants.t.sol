@@ -208,7 +208,7 @@ contract StackHandler is Test {
         address who = bounties.bountyOf(id).poster;
         Snapshot memory s = _snap();
         vm.prank(who);
-        try bounties.confirm(id, entries[e % entries.length], block.timestamp) {} catch {}
+        try bounties.confirm(id, entries[e % entries.length], block.timestamp, type(uint256).max) {} catch {}
         _check(s, who, "confirm");
     }
 
