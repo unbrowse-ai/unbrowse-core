@@ -442,13 +442,13 @@ contract StackInvariantsTest is StackBase {
         }
     }
 
-    /// The bounty contract holds exactly the UNB of every bounty's unspent amount and what posters may take back.
     /// A bounty never launches a coin (PR #549 review item 2): the entry no contributor launches stays coinless, however
     /// often it is confirmed or released by use.
     function invariant_a_bounty_never_launches_a_coin() public view {
         assertEq(rc.coinOf(_entries[2]), address(0), "a bounty launched a coin");
     }
 
+    /// The bounty contract holds exactly the UNB of every bounty's unspent amount and what posters may take back.
     function invariant_bounties_hold_exactly_what_they_owe() public view {
         uint256 owed;
         uint256 n = bounties.bountyCount();

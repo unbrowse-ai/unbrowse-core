@@ -61,7 +61,10 @@ contract BountyCoinAtSettleTest is StackBase {
     function test_a_launch_just_before_settle_keeps_the_share_for_the_entry() public {
         uint256 id = _usedPastDeadline();
         address coin = _launch(lister, E, 1 ether);
+        assertFalse(bounties.coinAtSettle(id, E), "not settled yet");
         bounties.settle(id);
+        assertTrue(bounties.coinAtSettle(id, E), "the coin was there at settle");
+        assertFalse(bounties.coinAtSettle(id, E2), "E2 has none");
         vm.expectRevert(CoinBounties.Unsteady.selector);
         bounties.releaseByUse(id, E);
         _quiet();
@@ -78,6 +81,7 @@ contract BountyCoinAtSettleTest is StackBase {
         uint256 id = _usedPastDeadline();
         bounties.settle(id);
         address coin = _launch(lister, E, 1 ether);
+        assertFalse(bounties.coinAtSettle(id, E), "launched after the settle, though the coin exists now");
         _quiet();
         uint256 refundable = bounties.refundableOf(id);
         uint256 held = unb.balanceOf(address(bounties));
@@ -102,6 +106,29 @@ contract BountyCoinAtSettleTest is StackBase {
         _quiet();
         assertEq(bounties.releaseByUse(id, E), 0, "launched after the settle: nothing bought");
         assertGt(bounties.refundableOf(id), 0, "the share is the poster's");
+    }
+
+    /// `RouteCoins` numbers its launches from 1, in the order they ran; any other address has none. A settle records the
+    /// count, and a bounty settled before any launch finds every entry coinless.
+    function test_launches_are_numbered_in_order_and_a_settle_records_the_count() public {
+        uint256 early = _usedPastDeadline();
+        assertEq(rc.launches(), 0);
+        bounties.settle(early); // before any launch
+        address c2 = _launch(lister2, E2, 1 ether);
+        address c1 = _launch(lister, E, 1 ether);
+        assertEq(rc.launches(), 2);
+        assertEq(rc.launchNumberOf(c2), 1);
+        assertEq(rc.launchNumberOf(c1), 2);
+        assertEq(rc.launchNumberOf(address(0xBEEF)), 0, "no coin, no number");
+        assertEq(rc.launchNumberOf(address(0)), 0);
+        assertFalse(bounties.coinAtSettle(early, E2), "settled before any launch");
+        assertFalse(bounties.coinAtSettle(early, E));
+
+        uint256 late = _usedPastDeadline();
+        bounties.settle(late);
+        assertTrue(bounties.coinAtSettle(late, E2));
+        assertTrue(bounties.coinAtSettle(late, E));
+        assertFalse(bounties.coinAtSettle(late, keccak256("never listed")));
     }
 
     /// The order of releases changes nothing: E (launched after settle) goes to the poster and E2 (launched before)
