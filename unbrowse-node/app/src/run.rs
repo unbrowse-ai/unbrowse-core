@@ -10,6 +10,7 @@ use unbrowse_learn::screencast::FrameSink;
 use serde::Serialize;
 use unbrowse_learn::RouteClient;
 
+use crate::learn::own_asks;
 use crate::store::{self, Activity};
 
 #[derive(Serialize)]
@@ -208,7 +209,16 @@ fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &
     }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
     let another = walked.iter().any(|(name, was)| values.get(name).is_some_and(|now| now != was));
-    another && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+    // Held, the node asks the site nothing of its own: the answer without its list fails as the site sent it.
+    another && !own_asks::held_at(own_asks::Ask::Recheck, "run::found_nothing") && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+}
+
+/// Whether a plain ask's failure (`e`) is the call's answer, with nothing asked again: the site said nothing is at the
+/// address this value made (`says_nothing_is_there`), and asked once more it still answers the route's own value
+/// (`still_answers_its_own`). Where that ask is held (`own_asks::Ask::Recheck`), the node asks the site nothing of its
+/// own: the site's "not found" is the call's answer as it said it, and the call is not made again.
+fn the_failure_stands(route: &store::Route, e: &unbrowse_learn::ReplayError, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    says_nothing_is_there(e) && (own_asks::held_at(own_asks::Ask::Recheck, "run::still_answers_its_own") || still_answers_its_own(route, asks))
 }
 
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
@@ -293,7 +303,9 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 Some(body) => client.with_body(body),
                 None => client,
             };
-            if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client }
+            let client = if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client };
+            // Held, a failed call fails as it failed: nothing of the node's own mends it (`own_asks::Ask::Heal`).
+            if own_asks::held(own_asks::Ask::Heal) { client.holding_the_heal() } else { client }
         };
         let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
@@ -353,8 +365,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                     plain_answered = Some(plain);
                     (Ok(v), ledger)
                 }
-                (Err(e), ledger) if says_nothing_is_there(&e) && still_answers_its_own(&route, &mut asked_plainly) => {
-                    eprintln!("   [call] the site says there is nothing at this value's address, and still answers the route's own: not healed");
+                (Err(e), ledger) if the_failure_stands(&route, &e, &mut asked_plainly) => {
+                    eprintln!("   [call] the site says there is nothing at this value's address, and its word stands: not healed");
                     plain_answered = Some(plain);
                     (Err(e), ledger)
                 }
@@ -682,6 +694,36 @@ mod found_nothing_tests {
         // A route that writes is never asked again to find out.
         route.write = true;
         assert!(!found_nothing(&route, &said("zqxv"), &mut never));
+    }
+
+    /// Held (`own_asks::Ask::Recheck`), a call asks the site nothing of its own to tell "nothing found" from a route
+    /// gone: a "not found" for the caller's value is the call's answer as the site said it, and an answer without its
+    /// list fails as it came, with the route's own value never asked again. Each says so on the node's log.
+    #[test]
+    fn a_held_recheck_asks_the_site_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search papers".into(), "https://papers.example/find?q=antenna".into(), graph).unwrap();
+        route.write = false;
+        route.fields = vec!["records[].title".to_string()];
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked the route's own value") };
+        let failed = |status: u16| unbrowse_learn::ReplayError::Failed { step: 1, url: "https://papers.example/find?q=zqxv".into(), status, body: String::new() };
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(404), &mut never));
+        assert!(stands, "the site's not found is the call's answer, and the call is not made again");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::still_answers_its_own".to_string()]);
+        let (nothing, held) = own_asks::holding(own_asks::Ask::Recheck, || found_nothing(&route, &said("zqxv"), &mut never));
+        assert!(!nothing, "an answer without its list fails as it came");
+        assert_eq!(held, vec!["   [own-ask] held: recheck at run::found_nothing".to_string()]);
+        // Only a not found is the site's word to stand on: anything else is not this family's, and nothing is said.
+        let (stands, held) = own_asks::holding(own_asks::Ask::Recheck, || the_failure_stands(&route, &failed(403), &mut never));
+        assert!(!stands && held.is_empty());
+        // Not held, the route's own value is asked, as before.
+        let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "antenna").then(|| serde_json::json!({"records": [{"title": "An antenna"}]}));
+        assert!(the_failure_stands(&route, &failed(404), &mut lists));
     }
 }
 
