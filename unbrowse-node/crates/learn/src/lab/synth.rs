@@ -918,11 +918,13 @@ impl<'a> Lab<'a> {
         if replies.iter().any(|(r, _)| already(r)) {
             return None;
         }
-        let scripts: Vec<(&str, &str)> = self.scripts.iter().map(|(u, b)| (u.as_str(), b.as_str())).collect();
         let env = crate::generated::Environment::default();
-        // Every script the page loaded is run and the function it exposes is fed the reply, the decoded answer read
-        // off the callback it hands it to (`slice::assemble_decoder`): the page's private decoder need not be named.
-        let program = crate::slice::assemble_decoder(&scripts)?;
+        // The one script that sent (and so read) the call is run, and the function it exposes is fed the reply, the
+        // decoded answer read off the callback it hands it to (`slice::assemble_decoder`): the page's private decoder
+        // need not be named. Only that script, not the page's whole bundle — a browser-internal script among the rest
+        // would throw and take the decoder with it.
+        let sender = self.scripts.iter().find(|(u, _)| *u == producer.script)?;
+        let program = crate::slice::assemble_decoder(&[(sender.0.as_str(), sender.1.as_str())])?;
         if !crate::generated::verify_decoder(&program, &replies, &already, &env) {
             return None;
         }

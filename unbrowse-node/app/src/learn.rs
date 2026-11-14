@@ -652,6 +652,41 @@ fn reports_an_event(e: &Exchange, site: &str) -> bool {
 /// A call that gates access (a puzzle, an interstitial) or that reports the page rather than answering it (an
 /// analytics beacon, a consent check) is not the page's data however much it answers with: the first is what the
 /// site asked the browser to solve, the second is about the page and not for the reader.
+/// The reading of the walk's ciphered or obfuscated replies: for each call of the walk's own site whose reply no
+/// standard reader reads (`own_json` is None) and whose sender the recording names (a script of the page read it),
+/// the raw reply body mapped to the JSON the page's own code unpacks it into (`slice::assemble_decoder`,
+/// `generated::decode`). A property of the walk: the call's own sender, run over the call's own reply. Empty when the
+/// walk kept no recording, no runtime is on the machine, or no reply needs it — a walk with none pays nothing beyond
+/// one `own_json` a call. The decoder is kept on the route only where two walks bear it out (`lab::Lab::decoder`);
+/// this reading is what lets recognition see the ciphered call as an answer at all, on one walk.
+fn decoded_overlay_of(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str) -> Vec<String> {
+    let mut programs: Vec<String> = Vec::new();
+    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return programs };
+    let mut seen_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in &trace.exchanges {
+        let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { continue };
+        if !unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site) {
+            continue;
+        }
+        // Only a reply no standard reader reads, that a page script sent (and so read): a page or a plain JSON answer
+        // is read as it stands, and a reply nothing in the page fetched is not the page's to decode.
+        if unbrowse_learn::trace::reads_by_a_standard_reader(body) || unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) {
+            continue;
+        }
+        let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { continue };
+        if !seen_scripts.insert(script.url.clone()) {
+            continue;
+        }
+        // The one script that sent (and so read) the call is run, not the page's whole bundle (a browser-internal
+        // script among the rest would throw and take the decoder with it): its own code holds the decoder.
+        let Some(body_js) = script.sha256.as_deref().and_then(|sha| rec.body(sha)) else { continue };
+        if let Some(prog) = unbrowse_learn::slice::assemble_decoder(&[(script.url.as_str(), &String::from_utf8_lossy(body_js))]) {
+            programs.push(prog);
+        }
+    }
+    programs
+}
+
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
     // A refusal, a redirect, nothing, or an error said in the site's words answers nothing (`answer::not_an_answer`).
@@ -1043,6 +1078,66 @@ fn history_of(walks: &HashMap<String, Walk>, id: &str, url: &str) -> Vec<(Trace,
     found.into_iter().map(|w| (w.trace.clone(), w.probes.clone())).collect()
 }
 
+/// Carries the site's own decoder for a reply no standard reader reads onto `route`, so a call reads the answer as the
+/// page did: the answer step's reply is the site's to decode when it is not JSON, a page, a stream or base64-of-JSON
+/// and the script that sent the call (which read the reply) turns it into JSON that says the walked word back. The
+/// decoder is cut from that one script (`slice::assemble_decoder`) and set on the route's body (`Answer::decode`,
+/// built from the graph where the route had none), with the script's SHA on the answer step's test. Does nothing
+/// when the walk kept no recording, no runtime is on the machine, or the reply reads as it stands — most routes.
+fn attach_a_decoder(route: &mut Route, trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>) {
+    let Some(rec) = recording.filter(|_| unbrowse_learn::sandbox::available()) else { return };
+    let Some(answer_step) = route.graph.steps.last() else { return };
+    // The answer step's exchange in this trace, by its call (the graph's own `exchange` indexes the lean trace the
+    // route was built from, not the walk's full trace): the last matching call the walk made, with a reply.
+    let want = url::Url::parse(&answer_step.url.split('?').next().unwrap_or_default()).ok();
+    let Some(e) = trace.exchanges.iter().rev().find(|e| {
+        e.method.eq_ignore_ascii_case(&answer_step.method)
+            && want.as_ref().is_some_and(|w| e.url.host_str() == w.host_str() && e.url.path() == w.path())
+            && e.response_body.as_deref().is_some_and(|b| !b.trim().is_empty())
+    }) else { return };
+    let Some(body) = e.response_body.as_deref().filter(|b| !b.trim().is_empty()) else { return };
+    // Read as it stands by some standard reader, or a page: not the site's to decode.
+    if unbrowse_learn::trace::reads_by_a_standard_reader(body) || unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) {
+        return;
+    }
+    let Some((script, _)) = rec.sent_by_value(&e.method, e.url.as_str()) else { return };
+    let Some(body_js) = script.sha256.as_deref().and_then(|sha| rec.body(sha)) else { return };
+    let Some(program) = unbrowse_learn::slice::assemble_decoder(&[(script.url.as_str(), &String::from_utf8_lossy(body_js))]) else { return };
+    let Some(out) = unbrowse_learn::generated::decode(&program, body, &unbrowse_learn::generated::Environment::default()) else { return };
+    // It must read as JSON, and say the walked word back (what the page showed): a decoder that answers nonsense or a
+    // constant is no reading of this reply.
+    let Ok(decoded) = serde_json::from_str::<serde_json::Value>(&out) else { return };
+    let walked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).filter(|d| d.chars().count() >= 3).collect();
+    let low = out.to_lowercase();
+    if walked.is_empty() || !walked.iter().all(|w| low.contains(&w.to_lowercase())) {
+        return;
+    }
+    let _ = decoded;
+    let evidence = unbrowse_learn::generated::Evidence {
+        header: String::new(),
+        sightings: 1,
+        producer: None,
+        proposed_by: "the reply's own script".into(),
+        evidence_hash: String::new(),
+        exact: true,
+        scripts: Vec::new(),
+    };
+    let decode = unbrowse_learn::route::Decode { source: program, evidence: serde_json::to_value(evidence).ok() };
+    let mut body = route.body.take().unwrap_or_else(|| unbrowse_learn::body::from_graph(&route.graph, &route.site));
+    // The decoder is a reason the body runs (a graph has none): `to_graph` refuses it, so the classifier graph stands
+    // beside the body and the body runs (`client::with_body`).
+    body.answer.decode = Some(decode);
+    if let Some(sha) = script.sha256.clone() {
+        if let Some(test) = body.tests.iter_mut().find(|t| t.step == body.answer.step) {
+            if !test.over_scripts.contains(&sha) {
+                test.over_scripts.push(sha);
+            }
+        }
+    }
+    route.body = Some(body);
+    eprintln!("   [route] the answer is one only the site's own code reads: a decoder cut from {} is carried on the route", script.url);
+}
+
 fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String, String)], who: &str, live: bool) -> Result<Route, String> {
     let guard = walks.0.locked();
     let w = guard.get(walk).ok_or("that walk has expired; walk the page again")?;
@@ -1054,6 +1149,11 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
     // for the route build, cleared after, so no other build reads a walk's recording that is not its own.
     let stored = stored_of_others(&guard, walk, &w.url);
     let mut route = with_the_recording(w.recording.clone(), || with_the_others_stored(stored, || route_of(&trace, index, what, &w.url, true, &w.probes, &history)))?;
+    // The answer is one only the site's own code reads (a ciphered or obfuscated reply): the decoder the page uses is
+    // cut from the script that read it and carried on the route, so the call reads the answer as the page did. Built
+    // from the one walk here (the site is the judge at call time); a second walk, where the learn gets one, holds it
+    // to every reply (`lab::Lab::decoder`).
+    attach_a_decoder(&mut route, &trace, w.recording.as_ref());
     // A cookie the walk's own later calls carried is the session's: put it in the jar and name it, so a one-time
     // bootstrap that set it need not run again. The later step then reads the jar, and the bootstrap is skippable.
     mint_walked_cookies(&mut route, &trace);
@@ -4429,6 +4529,16 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
         }
         return;
     }
+    // The reading that lets a ciphered answer read as what the page showed is held over the whole second look, so the
+    // four tests (`checked_by_the_site`, real calls whose replies are byte-identical to the walk's) read the answer as
+    // the page did (`trace::DecodedGuard`). Computed from the walk's recording; empty when no reply needs it.
+    let _decoded = {
+        let guard = walks.0.locked();
+        guard.get(id).map(|w| {
+            let site = url::Url::parse(&w.url).ok().and_then(|u| u.host_str().map(site_of)).unwrap_or_default();
+            unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &site))
+        })
+    };
     let verdict = pick_and_keep(walks, url, goal, who, id, &|_| {}, node, true);
     // Another call named in the first's place is held against it by what each lists. The first already answers,
     // plain, and whoever named the other read two walks and not how much each answer holds: a suggestions call
@@ -4796,6 +4906,20 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
         return Err(Unlearned::Unwalkable(why));
     }
     let mut view = if experiment { view(walks, id).ok_or(Unlearned::Loading)? } else { walk_as(walks, url, id, who, eye)? };
+    // One reading for this learn: a reply no standard reader reads, that the page's own code unpacked, reads as what
+    // it was turned into, everywhere recognition and the build ask `own_json` (`trace::DecodedGuard`). Computed once
+    // from the walk's recording; empty when no reply needs it.
+    let _decoded = {
+        let guard = walks.0.locked();
+        guard.get(&view.walk).map(|w| unbrowse_learn::trace::DecodedGuard::set(decoded_overlay_of(&w.trace, w.recording.as_ref(), &view.site)))
+    };
+    // The candidates were gathered before the reading was set (the walk had to run first to hold its recording): with
+    // the reading in hand, gather them again, so a call whose reply only the page's own code reads is a candidate.
+    if _decoded.as_ref().is_some_and(|g| !g.is_empty()) {
+        if let Some(again) = crate::learn::view(walks, &view.walk) {
+            view = WalkView { cookies: view.cookies, ..again };
+        }
+    }
     if by_loading(goal).is_err() {
         return Err(Unlearned::Loading);
     }

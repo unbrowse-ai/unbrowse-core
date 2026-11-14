@@ -142,7 +142,9 @@ impl RouteClient {
     pub fn with_body(mut self, stored: unbrowse_route::Route) -> Self {
         let laid = crate::body::overlay(&self.graph, Some(&stored));
         let body = laid.body;
-        let unrun = if laid.laid.is_empty() {
+        // The site's own code unpacks the reply: the body holds the decoder a graph cannot, so it runs even when its
+        // request holes are all the graph can say (`body::overlay` carried the decoder onto it).
+        let unrun = if laid.laid.is_empty() && body.answer.decode.is_none() {
             Some("nothing is left of it that the graph cannot say".to_string())
         } else {
             body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)))
