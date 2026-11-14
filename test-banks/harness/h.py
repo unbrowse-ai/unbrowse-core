@@ -274,8 +274,11 @@ def cmd_hold(a):
     try:
         if busy:
             raise R.Busy(busy)
+        command = a.command[1:] if a.command[:1] == ['--'] else a.command
+        if not command:
+            raise SystemExit('harness hold -- <command>')
         with R.Lock():
-            return subprocess.call(a.command)
+            return subprocess.call(command)
     except R.Busy as b:
         emit(O.line('machine_busy', why=str(b), load=round(os.getloadavg()[0], 1)))
         return O.code('machine_busy')
