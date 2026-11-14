@@ -49,6 +49,11 @@ impl Confirmed {
 pub struct Confirmation {
     pub verdict: Confirmed,
     pub standing: Route,
+    /// The requests sent while the one call beside the walk ran (`http::sent_so_far`): the comparison's own cost,
+    /// told apart from anything the learn of the walk sent. Counted across the process, so a node serving other
+    /// calls at the same time counts theirs too. Read by the matrix's arm B (`primitives`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub sent_beside: u64,
 }
 
 /// Whether `route` stands on one sighting: the site has not yet been seen to answer it for a second value (no word
@@ -169,7 +174,9 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     let earlier = first_walk(walks, &walk, url, &first);
     // The one call beside the walk: the route as it was first learned, for the new value, answered as it stands.
     let filled = crate::vault::Filled { values: given.clone(), secrets: Vec::new() };
+    let sent_before = unbrowse_learn::http::sent_so_far();
     let called = not_learning_again(|| crate::run::call_watched(first.clone(), &filled, who, None, &["*".to_string()], None));
+    let sent_beside = unbrowse_learn::http::sent_so_far().saturating_sub(sent_before);
     let answer: Result<serde_json::Value, String> = match called {
         Ok(c) if c.ok => c.data.ok_or_else(|| "the route's call answered nothing".to_string()),
         Ok(c) => Err(c.error.unwrap_or_else(|| "the route's call failed".into())),
@@ -190,7 +197,7 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         }
         _ => store::load_route(&standing.id).unwrap_or(standing),
     };
-    Ok(Confirmation { verdict, standing })
+    Ok(Confirmation { verdict, standing, sent_beside })
 }
 
 #[cfg(test)]
