@@ -34,7 +34,7 @@ Standard library only. It asks no site, prints no value, and never writes a rout
 """
 import hashlib, json, os, urllib.parse as U
 
-HARD = ('cookie', 'session', 'stored', 'door')   # an edge of these kinds is a dependency: the taker fails without it
+HARD = ('cookie', 'session', 'stored', 'door', 'setup')   # an edge of these kinds is a dependency: the taker fails without it
 SOFT = ('feeds',)                                 # an answer's field named as a caller's slot: a proposal, by name only
 LEVELS = ('break', 'risk', 'note')
 
@@ -327,7 +327,7 @@ def dedup(xs):
 
 
 # ------------------------------------------------------------------------------------------------ the graph
-def build(routes):
+def build(routes, setups=()):
     """The graph over `routes` (each `read_route`'s node). One index of what is given, by thing; one pass over takes."""
     nodes = {n['key']: n for n in routes}
     givers = {}  # thing -> [(route key, give)]
@@ -339,7 +339,19 @@ def build(routes):
             d['met_by'].append(n['key'])
             if n['door'].get('credential'): d['credential'].add(n['door']['credential'])
             if n['door'].get('earn'): d['earn'].add(json.dumps(n['door']['earn'], sort_keys=True) if not isinstance(n['door']['earn'], str) else n['door']['earn'])
+    # What a site needs done in its browser (`setups/<site>.json`, `unbrowse_learn::setup`): a sign-in gives the
+    # session; a choice gives the cookies it earned, by name. Each is a node of its own, as a door is.
+    for su in setups:
+        site = site_key(su.get('site'))
+        kind = su.get('kind') or 'choice'
+        key = 'setup:%s:%s' % (site, kind)
+        d = doors.setdefault('%s %s' % (site, kind), {'key': key, 'site': site, 'kind': 'setup', 'setup': kind, 'met_by': [], 'credential': set(), 'earn': set()})
+        for c in su.get('earns') or []: d['credential'].add(c)
+        if kind == 'sign_in': givers.setdefault(T('session', site), []).append((key, {'thing': T('session', site), 'step': None, 'why': 'the sign-in kept for the site, done in its browser'}))
     for site, d in doors.items():
+        if d['kind'] == 'setup':
+            for c in d['credential']: givers.setdefault(T('cookie', d['site'], c), []).append((d['key'], {'thing': T('cookie', d['site'], c), 'step': None, 'why': 'a choice kept for the site earns it, made again in its browser when the jar has lost it'}))
+            continue
         givers.setdefault(T('door', site), []).append((d['key'], {'thing': T('door', site), 'step': None, 'why': 'the browser passed the wall'}))
         for c in d['credential']: givers.setdefault(T('cookie', site, c), []).append((d['key'], {'thing': T('cookie', site, c), 'step': None, 'why': 'the wall issues it to a browser it lets through'}))
     edges = {}   # (from, to, kind) -> edge
@@ -358,7 +370,7 @@ def build(routes):
                 outside.setdefault(n['key'], []).append(t)
                 continue
             for gk, g in gs:
-                k = 'door' if gk.startswith('door:') else 'session' if kind == 'session' or session_step(nodes.get(gk), g) else kind
+                k = 'door' if gk.startswith('door:') else 'setup' if gk.startswith('setup:') else 'session' if kind == 'session' or session_step(nodes.get(gk), g) else kind
                 add_edge(edges, gk, n['key'], k, name or kind, g, t)
                 e = edges[(gk, n['key'], k)]
                 if 'same_jar' not in e and gk in nodes: e['same_jar'] = nodes[gk]['jar'] == n['jar']
@@ -519,12 +531,12 @@ def findings(g, nodes, givers):
         if e['kind'] in HARD: by_taker.setdefault(e['to'], {}).setdefault(tuple(e['names']), []).append(e['from'])
     for taker, needs in by_taker.items():
         for names, gs in needs.items():
-            states = [('door' if k.startswith('door:') else (nodes.get(k) or {}).get('state')) for k in gs]
+            states = [(k.split(':', 1)[0] if k.startswith(('door:', 'setup:')) else (nodes.get(k) or {}).get('state')) for k in gs]
             if states and all(s in ('failing', 'provisional') for s in states):
                 out.append({'id': 'giver-failing', 'route': taker, 'evidence': '%s from %s, each %s' % (', '.join(names), ', '.join(gs), '/'.join(sorted(set(states))))})
     for c in g['cycles']:
         for k in c:
-            if not k.startswith('door:'): out.append({'id': 'cycle', 'route': k, 'evidence': 'with %s' % ', '.join(x for x in c if x != k)})
+            if not k.startswith(('door:', 'setup:')): out.append({'id': 'cycle', 'route': k, 'evidence': 'with %s' % ', '.join(x for x in c if x != k)})
     for grp in g['same_step']:
         m, site, shape, places = grp['key']
         for k in grp['routes']: out.append({'id': 'step-duplicated', 'route': k, 'evidence': '%s %s%s, carried by %d routes' % (m, site, shape, grp['n'])})
@@ -692,6 +704,20 @@ def merge(parts):
     return g
 
 
+def read_setups(folder):
+    """The setups a node keeps, one file a site: kind and the cookie names a choice earned. Never a step's value."""
+    out = []
+    try: names = sorted(n for n in os.listdir(folder) if n.endswith('.json'))
+    except OSError: return out
+    for n in names:
+        try:
+            with open(os.path.join(folder, n), encoding='utf-8') as f: xs = json.load(f)
+        except (OSError, ValueError): continue
+        for x in xs if isinstance(xs, list) else []:
+            if isinstance(x, dict): out.append({'site': n[:-5], 'kind': x.get('kind'), 'earns': [c for c in x.get('earns') or [] if isinstance(c, str)]})
+    return out
+
+
 def call_times(path):
     """route id -> the times (seconds) of its calls, from the node's `made.jsonl` where the home keeps one."""
     out = {}
@@ -722,6 +748,6 @@ def read_home(rdir, stored_gives=None):
         nodes.append(read_route(r, p, (stored_gives or {}).get(r.get('id'), ())))
     times = call_times(os.path.join(os.path.dirname(os.path.abspath(rdir)), 'made.jsonl'))
     for n in nodes: n['times'] = times.get(n['id'], [])
-    g = build(nodes)
+    g = build(nodes, read_setups(os.path.join(os.path.dirname(os.path.abspath(rdir)), 'setups')))
     g['unread'] = unread
     return g
