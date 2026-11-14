@@ -73,7 +73,7 @@ static TABS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
 /// How long a session's tab may sit unused before the node closes it: a client that went away without closing its
 /// tab (an MCP session, an SDK client) leaves no page open for good.
-const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const TAB_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The most sessions' tabs one site's browser holds. A new session past it takes the place of the one that has gone
 /// longest without acting.
