@@ -3094,17 +3094,20 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     assert_eq!(p.get_transaction_count(b_addr).await.unwrap(), nonce + 1, "one write: the release of the entry with a coin");
     assert!(CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap() > staked_before, "the share bought the entry's coin");
     assert!(bounty_release_by_use(&chain, &lister, 1, entry).await.is_err(), "once per entry");
-    let refundable = cb.refundableOf(U256::from(1u8)).call().await.unwrap();
-    bounty_release_by_use(&chain, &lister, 1, coinless).await.expect("anyone releases the coinless entry's share");
-    assert_eq!(rc.coinOf(coinless).call().await.unwrap(), Address::ZERO, "a release never launches a coin");
-    assert!(cb.refundableOf(U256::from(1u8)).call().await.unwrap() > refundable, "the coinless entry's share is the poster's");
+    // The poster's own pass, steps on or off, releases its bounty's coinless entry, whose share is the poster's, and then
+    // takes back everything that is its own (red L-3): nothing waits for someone to release that share by hand.
     let unb = UNB::new(d.unb, &p);
     let before = unb.balanceOf(me).call().await.unwrap();
+    let held = unb.balanceOf(d.coins.coin_bounties).call().await.unwrap();
     assert!(bounty_show(&chain, &poster, 1).await.unwrap().refundable > 0.0, "what use didn't reserve is the poster's");
-    // In units, as the contract has it: the view's whole UNB is a float and rounds.
-    let back = coins::CoinBounties::new(d.coins.coin_bounties, &p).refundableOf(U256::from(1u8)).call().await.unwrap();
-    bounty_refund(&chain, &poster, 1).await.expect("taken back");
-    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, back, "exactly what was the poster's");
+    let (_, done) = crate::autobounty::tick(&chain, &poster, false).await.unwrap().expect("a board");
+    assert!(done.refunded.contains(&1), "taken back: {done:?}");
+    assert!(cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the poster's pass released the coinless entry");
+    assert_eq!(rc.coinOf(coinless).call().await.unwrap(), Address::ZERO, "a release never launches a coin");
+    // In units, as the contract has it: the views' whole UNB is a float and rounds.
+    let left = cb.shareLeftOf(U256::from(1u8), entry).call().await.unwrap();
+    assert_eq!(unb.balanceOf(d.coins.coin_bounties).call().await.unwrap(), left, "the bounties hold only what the entry with a coin may still fill");
+    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, held - left, "exactly what was the poster's");
     assert_eq!(unb.allowance(me, d.coins.coin_bounties).call().await.unwrap(), U256::ZERO, "no allowance outlives a post");
     let mine = bounty_list(&chain, &poster, true).await.unwrap();
     assert_eq!(mine.iter().map(|b| b.id).collect::<Vec<_>>(), vec![1, 0], "the owner's, newest first");
