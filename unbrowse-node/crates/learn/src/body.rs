@@ -1237,21 +1237,12 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
         crate::generated::compute_reading(source, &request, &[], &crate::generated::Environment::default(), fed)
     }
 
+    /// A value the page keeps in its storage, as the node holds it at call time: the storage the walk's page left,
+    /// kept beside the jar (`Fetch::stored`). The one path for a stored value at call time, whether a place sends it
+    /// whole (`Expr::Stored`) or a program of the site's own reads it (a feed of `Expr::ProgramReading`).
     fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
-        stored_at_call(self.fetch, area, key)
+        self.fetch.stored(area, key)
     }
-}
-
-/// A value the page keeps in its storage, as the node holds it at call time: the storage the walk's page left, kept
-/// beside the session (`Fetch::environment`). The one seam for a stored value at call time; the learners' own storage
-/// source (`Expr::Stored` at learn and call time) replaces it when it lands.
-pub(crate) fn stored_at_call<F: Fetch + ?Sized>(fetch: &F, area: route::expr::Area, key: &str) -> Option<String> {
-    let env = fetch.environment();
-    let store = match area {
-        route::expr::Area::Local => &env.storage.local,
-        route::expr::Area::Session => &env.storage.session,
-    };
-    store.get(key).cloned()
 }
 
 /// Whether a replay also builds each step's request the other way, and holds the two to each other: in this crate's
@@ -1557,6 +1548,41 @@ pub(crate) mod tests {
         }
         fn minted(&self, name: &str) -> Option<String> {
             self.jar.then(|| format!("held-{name}"))
+        }
+    }
+
+    /// A stored value at call time has one source, the node's storage beside the jar (`Fetch::stored`): a program of
+    /// the site's own that reads the page's storage (`signed-reads`' seed) is fed from it, as a place that sends the
+    /// stored value whole is, and never from the bare sandbox's environment.
+    #[test]
+    fn a_stored_value_at_call_time_is_read_from_the_nodes_storage_alone() {
+        struct Stores;
+        impl Fetch for Stores {
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Empty { jar: false }.fetch(req)
+            }
+            fn stored(&self, area: route::expr::Area, key: &str) -> Option<String> {
+                (area == route::expr::Area::Local && key == "seed").then(|| "sd-kept".to_string())
+            }
+            fn environment(&self) -> crate::generated::Environment {
+                let mut env = crate::generated::Environment::default();
+                env.storage.local.insert("seed".into(), "sd-environment".into());
+                env
+            }
+        }
+        let stored = || Expr::Stored { area: route::expr::Area::Local, key: "seed".into() };
+        let mut holes = vec![a_hole(Place::Header("x-seed".into()), stored())];
+        if crate::sandbox::runtime().is_some() {
+            let source = "function sign(ctx) { return 'sig:' + (localStorage.getItem('seed') || ''); }".to_string();
+            holes.push(a_hole(Place::Header("x-sig".into()), Expr::ProgramReading { source, reads: vec![route::Feed { read: route::Reach::Local("seed".into()), from: stored() }], evidence: None }));
+        }
+        let body = body_of(vec![script_step("x0", "/api/search", holes, &serde_json::json!({}))]);
+        let graph = skeleton(&body);
+        let built = filled_from(&body.steps[0], &graph, &asked("lamp"), &Stores, &HashMap::new(), &HashMap::new(), Reading::take()).expect("the step builds");
+        let header = |name: &str| built.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        assert_eq!(header("x-seed").as_deref(), Some("sd-kept"), "a place that sends the stored value whole");
+        if crate::sandbox::runtime().is_some() {
+            assert_eq!(header("x-sig").as_deref(), Some("sig:sd-kept"), "a program that reads the storage is fed the node's storage");
         }
     }
 
