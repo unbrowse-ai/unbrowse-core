@@ -648,15 +648,22 @@ mod tests {
         assert!(remembered.exists(), "a window in the remembered profile leaves it where it is");
     }
 
-    /// The walk never holds a worker or a frame back until it is ready for it (`learn.record`): a target held is a page
-    /// stalled whenever the walk is slow to let it go. Read from this file's own text: every command that attaches to
-    /// new targets says outright that they do not wait, and none says they do.
+    /// The walk holds a worker at its first line only until the worker's own network is on, and never a frame
+    /// (`learn.record`): a worker that called as it started called before its network was on, and the walk heard the
+    /// answer without the request (a matrix row, 2 runs in 10). The hold is the attaching task's, bounded, never the
+    /// walk loop's, so a walk slow to read its events never stalls the page; a frame held would (one took 14 s to turn
+    /// on). This changes the earlier rule that no target is ever held (e24bae06), whose test read this file the same way.
     #[test]
-    fn the_walk_never_holds_a_target_back() {
+    fn the_walk_holds_only_a_worker_and_only_until_its_network_is_on() {
+        assert!(is_a_worker("worker") && is_a_worker("shared_worker") && is_a_worker("service_worker"));
+        assert!(!is_a_worker("iframe") && !is_a_worker("page") && !is_a_worker("other"));
+        assert!(HOLD_A_WORKER <= std::time::Duration::from_secs(1), "a held worker's page never stalls long");
         let source = include_str!("session.rs");
-        let key = "waitForDebuggerOnStart";
-        assert!(source.contains(&format!("\"{key}\": false")), "the walk says outright that nothing waits");
-        assert!(!source.contains(&format!("\"{key}\": true")), "the walk holds a new target until it lets it go");
+        // The code, not this test's own text: the last place each is written.
+        let release = source.rfind("tokio::time::timeout(HOLD_A_WORKER, turn_on)").expect("the hold is bounded");
+        assert!(source[release..release + 120].contains("run().await"), "a held worker is let run once its network is on, or the bound is up");
+        let frame = source.rfind("if !held {").expect("a frame is told apart");
+        assert!(source[frame..frame + 80].contains("run().await"), "a frame is let run before anything else");
     }
 
     /// A context slow to turn on never holds up the next (`learn.record`). A frame of the tab's start page took 14 s
@@ -1906,9 +1913,14 @@ async fn walk_tab(
     //
     // A task of its own turns each one's network on the moment it starts. The walk's loop reads events one at a time
     // and waits on the browser between them, so a worker whose network were turned on from there would have made its
-    // first call before anyone was reading: the call a worker makes as it starts would not be in the walk. Nothing is
-    // held back for it (`waitForDebuggerOnStart` stays off): a worker or frame held until the walk lets it go stalls
-    // its page whenever the walk is slow to, and a stalled page is not the page an owner sees.
+    // first call before anyone was reading: the call a worker makes as it starts would not be in the walk.
+    //
+    // Even turned on at once, a worker that calls as it starts can call before its network is on: Chrome hears the
+    // answer and never the request, and the walk holds no call to learn (a matrix row failed 2 runs in 10 so, on a
+    // loaded machine). So a worker is held at its first line until its own network is on, then let run, by this task,
+    // never by the walk's loop, and for no longer than `HOLD_A_WORKER`, so a walk slow to read its events never stalls
+    // the page. A frame is never held: it is let run the moment it is announced, as before (a frame of a start page
+    // once took 14 s to turn on, and its page would have stalled that long). Once the walk ends, nothing new is held.
     //
     // Each context is turned on by itself ([`EachByItself`]): a frame whose network takes seconds to answer (a start
     // page's own frame did, 14 s) never holds up the worker announced after it, whose first call would go by unseen.
@@ -1929,22 +1941,33 @@ async fn walk_tab(
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.text) else { continue };
                 let Some(child) = v.pointer("/params/sessionId").and_then(|s| s.as_str()).map(String::from) else { continue };
                 let kind = v.pointer("/params/targetInfo/type").and_then(|t| t.as_str()).unwrap_or("other").to_string();
+                let held = is_a_worker(&kind);
                 if let Ok(mut known) = contexts.lock() {
                     known.insert(child.clone(), kind);
                 }
                 let client = client.clone();
                 each.start(async move {
                     let child = child.as_str();
-                    let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
-                    // Its code is read as the page's is (`learn.record`).
-                    read_the_pages_code(&client, child).await;
-                    // A worker Chrome held at its first line anyway is let run.
-                    let _ = client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child)).await;
-                    // A worker may start a worker.
+                    let run = || client.send_command("Runtime.runIfWaitingForDebugger", Some(serde_json::json!({})), Some(child));
+                    if !held {
+                        let _ = run().await;
+                    }
+                    let turn_on = async {
+                        let _ = client.send_command("Network.enable", Some(serde_json::json!({})), Some(child)).await;
+                        // Its code is read as the page's is (`learn.record`).
+                        read_the_pages_code(&client, child).await;
+                    };
+                    if held {
+                        let _ = tokio::time::timeout(HOLD_A_WORKER, turn_on).await;
+                        let _ = run().await;
+                    } else {
+                        turn_on.await;
+                    }
+                    // A worker may start a worker, held the same way.
                     let _ = client
                         .send_command(
                             "Target.setAutoAttach",
-                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+                            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
                             Some(child),
                         )
                         .await;
@@ -1956,7 +1979,7 @@ async fn walk_tab(
     if let Err(e) = client
         .send_command(
             "Target.setAutoAttach",
-            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })),
+            Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true })),
             Some(&session_id),
         )
         .await
@@ -2332,6 +2355,10 @@ async fn walk_tab(
             Err(_) => continue,
         }
     }
+    // The walk has ended: a worker the page starts from here on runs at once, as it would in a browser nobody walks.
+    let _ = client
+        .send_command("Target.setAutoAttach", Some(serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true })), Some(&session_id))
+        .await;
     if missed > 0 {
         eprintln!("   [mint] {missed} of the browser's events came faster than the walk read them and weren't seen");
     }
@@ -2709,6 +2736,16 @@ pub fn set_cookie_domain(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The longest a worker is held at its first line while its network is turned on: well past the few milliseconds that
+/// takes, and short enough that a browser slow to answer never stalls the page for long.
+const HOLD_A_WORKER: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Whether Chrome's kind of target is a worker: a context that runs the page's script with no document of its own, and
+/// can call as it starts. A frame (`iframe`, `page`) is not.
+fn is_a_worker(kind: &str) -> bool {
+    kind.ends_with("worker") || kind == "worklet"
 }
 
 /// The response's body while Chrome still holds it, as text. Chrome hands a body over encoded when the type the
