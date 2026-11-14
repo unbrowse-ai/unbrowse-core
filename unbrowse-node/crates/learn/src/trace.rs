@@ -462,6 +462,16 @@ pub fn reads_by_a_standard_reader(body: &str) -> bool {
             || encoded_json(body).is_some())
 }
 
+/// What the site's own decoder (`Answer::decode`) makes of the reply `raw` at call time: the JSON text it unpacks,
+/// None where a standard reader reads the reply as it stands (it never reaches a decoder) or the decoder makes no JSON.
+/// The one place a call's answer is decoded, for the node's caller (`replay::run`) and the learner's own (`lab::call`).
+pub fn decoded_answer(source: &str, raw: &str, env: &crate::generated::Environment) -> Option<String> {
+    if reads_by_a_standard_reader(raw) {
+        return None;
+    }
+    crate::generated::decode(source, raw, env).filter(|t| serde_json::from_str::<serde_json::Value>(t).is_ok())
+}
+
 pub fn encoded_json(body: &str) -> Option<serde_json::Value> {
     use base64::Engine;
     let text = body.trim();

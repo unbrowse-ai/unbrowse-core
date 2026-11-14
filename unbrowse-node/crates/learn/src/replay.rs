@@ -859,14 +859,12 @@ fn run(
     if let Requests::Body(body) = &requests {
         if let Some(d) = body.answer.decode.as_ref() {
             let raw = target.response_body.clone().unwrap_or_default();
-            if !crate::trace::reads_by_a_standard_reader(&raw) {
-                if let Some(text) = crate::generated::decode(&d.source, &raw, &fetch.environment()).filter(|t| serde_json::from_str::<Value>(t).is_ok()) {
-                    target.response_body = Some(text);
-                    target.response_mime = "application/json".into();
-                    target.response_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-                    if let Some(r) = rungs.last_mut() {
-                        *r = (*r).max(Rung::Function);
-                    }
+            if let Some(text) = crate::trace::decoded_answer(&d.source, &raw, &fetch.environment()) {
+                target.response_body = Some(text);
+                target.response_mime = "application/json".into();
+                target.response_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                if let Some(r) = rungs.last_mut() {
+                    *r = (*r).max(Rung::Function);
                 }
             }
         }
