@@ -471,7 +471,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         method: "GET",
         path: "/v1/routes/{id}/inspect",
         renamed: &[("id", "route_id")],
-        description: "Read a route's values before you call or change it: every step, every field's class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
+        description: "Read a route's values before you call or change it: every step, every field's place in the request (at, the name unbrowse_judge takes in links), its class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
         schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named." } }, "required": ["route_id"] }),
         returns: || json!({
             "type": "object",
@@ -504,6 +504,12 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "why": { "type": "string", "description": "What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url." },
                 "what": { "type": "string", "description": "What the route's answer really is, in plain words, when its name says something else." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields." },
+                "links": {
+                    "type": "array",
+                    "items": { "type": "object", "properties": { "step": { "type": "integer", "description": "The step, as unbrowse_inspect numbers it (from 1)." }, "at": { "type": "string", "description": "The value's place in that step's request, as unbrowse_inspect names it (at): e.g. header:x-request-id, json:/variables/id, query:token, path:2." }, "is": { "type": "string", "description": "What the value is: fixed, drop, session, keep, input:<name> or from:<step>:<json pointer>." } }, "required": ["step", "at", "is"] },
+                    "description": "How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."
+                },
+                "word": { "type": "string", "description": "With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used." },
                 "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." },
                 "intent": { "type": "string", "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)." },
                 "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes." },
@@ -518,6 +524,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             Box::pin(async move {
                 match crate::autobounty::is_answer(&args) {
                     true => crate::autobounty::answer(node, a, &args).await,
+                    false if args.get("links").is_some() => judge::do_wire(node, a, &args).await,
                     false => do_judge(a, &args),
                 }
             })

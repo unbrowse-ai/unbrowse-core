@@ -83,10 +83,19 @@ pub struct State {
     pub asks_a_person: bool,
 }
 
+/// The markup to decide a page from: the page as it came when it was sent whole, and its body when the reader's cap
+/// cut the document before it. A fragment that ends inside the head carries none of the page — no links, no frames,
+/// no words — and such a fragment is read as a document that is only a script and a check, so a page that had
+/// already served the caller its results would be a door asking for a person.
+pub fn page_or_body<'a>(html: &'a str, body: &'a str, cut: bool) -> &'a str {
+    if cut && !body.trim().is_empty() { body } else { html }
+}
+
 /// Whether a page asks for a person: a document that is only a script and a check (`page::a_door`), or one that shows
-/// a challenge widget — another site's frame, the site's own frame at an address whose path says what it is
-/// (`verify::challenge_response`), or a container carrying the widget's public key (`data-sitekey`, the attribute every
-/// widget mounts on, whatever its frame does). A property of the page, not a vendor's name.
+/// a challenge widget — another site's frame on a page that is nothing else, the site's own frame at an address whose
+/// path says what it is (`verify::challenge_response`), or a container carrying the widget's public key
+/// (`data-sitekey`, the attribute every widget mounts on, whatever its frame does). A property of the page, not a
+/// vendor's name.
 pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
     if crate::page::a_door(200, html, at) {
         return true;
@@ -118,7 +127,11 @@ pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
                 (Some(to), Some(here)) => !crate::identity::same_site(to, here),
                 _ => false,
             };
-            (elsewhere && !links_around) || crate::verify::challenge_response(&u, &serde_json::json!({}))
+            // Another site's frame is a check's widget only on a page that is nothing else; the address of a frame
+            // says what it is for the site's own frames, which is where the rule above reads an address. Another
+            // site's frame on a page that links around its own site is the page's advert, and a walk that had got
+            // through is not given up for it.
+            (elsewhere && !links_around) || (!elsewhere && crate::verify::challenge_response(&u, &serde_json::json!({})))
         })
 }
 
@@ -161,5 +174,48 @@ mod tests {
             "<html><body><form><input name=q></form><a href=/about>About</a><p>Welcome to the site</p></body></html>",
             &at
         ));
+    }
+
+    /// The walk that exposed it: a search page that links around its own site, has already served the caller its
+    /// results, and carries another site's frame whose address says captcha (the widget's own bootstrap, mounted on a
+    /// page that never gates on it) was read as a page asking for a person. The door then rested, the walk was given
+    /// up and the agent was sent to solve a check that was not there. The site's own frame still asks wherever it
+    /// sits, and another site's frame on a page that is nothing else still asks.
+    #[test]
+    fn another_sites_frame_on_a_page_of_the_site_is_not_a_check() {
+        let at = url::Url::parse("https://www.example.com/search?query=volcano").unwrap();
+        let links: String = (0..8).map(|n| format!("<a href=\"/topic/{n}\">Topic {n}</a>")).collect();
+        let widget = "https://widget.example/recaptcha/api2/aframe";
+        assert!(
+            !asks_a_person(&format!("<html><body><nav>{links}</nav><h1>Results</h1><iframe src=\"{widget}\"></iframe></body></html>"), &at),
+            "a page of its own site with another site's frame is a page, not a check"
+        );
+        assert!(
+            asks_a_person(&format!("<html><body><iframe src=\"{widget}\"></iframe></body></html>"), &at),
+            "another site's frame on a page that is nothing else still asks"
+        );
+        assert!(
+            asks_a_person(&format!("<html><body><nav>{links}</nav><iframe src=\"/recaptcha/api2/aframe\"></iframe></body></html>"), &at),
+            "the site's own frame says what it is by its address, wherever it sits"
+        );
+    }
+
+    /// The walk that exposed it: a page of 876 KB whose head ran to 810 KB was sent to the reader as the first 300 KB
+    /// of that head — no `<body>`, no link, no frame, no word — and `a_door` read the script-only fragment as a
+    /// check, so a page that had already served the caller its results asked for a person. When the cap cut the
+    /// document only the body may be decided on; and that body, which links around its own site and carries another
+    /// site's frame as an advert, is a page and not a check.
+    #[test]
+    fn a_document_cut_before_its_body_is_decided_from_its_body() {
+        let at = url::Url::parse("https://www.example.com/search?query=volcano").unwrap();
+        let head = "<html><head><script src=/app.js></script><style>.a{color:red}</style></head>";
+        let links: String = (0..8).map(|n| format!("<a href=\"/topic/{n}\">Topic {n}</a>")).collect();
+        let body = format!("<body><nav>{links}</nav><h1>Results</h1><iframe src=\"https://widget.example/recaptcha/api2/aframe\"></iframe></body></html>");
+        assert!(asks_a_person(head, &at), "the head's own fragment is only a script and a check: sent alone it reads as a door");
+        assert_eq!(page_or_body(head, &body, true), body.as_str(), "cut at the head, the body is what is decided on");
+        assert!(!asks_a_person(page_or_body(head, &body, true), &at), "the body links around its own site: a page, not a check");
+        assert_eq!(page_or_body(head, "", true), head, "with no body sent, the fragment is what there is");
+        let whole = "<html><head><title>Search</title></head><body><h1>Results</h1></body></html>";
+        assert_eq!(page_or_body(whole, "", false), whole, "sent whole, the page is not replaced by anything");
     }
 }

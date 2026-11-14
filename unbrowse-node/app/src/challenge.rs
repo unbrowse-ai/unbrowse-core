@@ -268,7 +268,7 @@ impl Page for CdpPage {
         let said = self.send(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify({url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:(document.documentElement&&document.documentElement.outerHTML||'').slice(0,300000),answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0)})",
+                "expression": "JSON.stringify((()=>{const f=(document.documentElement&&document.documentElement.outerHTML)||'';const cut=f.length>300000;return {url:location.href,title:document.title,text:(document.body&&document.body.innerText||'').slice(0,4000),html:f.slice(0,300000),body:cut?((document.body&&document.body.outerHTML)||'').slice(0,300000):'',cut:cut,answered:[...document.querySelectorAll('input,textarea')].some(e=>/-response$/i.test(e.name||'')&&String(e.value||'').length>0)}})())",
                 "returnByValue": true
             }),
         )?;
@@ -276,7 +276,12 @@ impl Page for CdpPage {
         let v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         self.url = v.get("url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
         self.title = v.get("title").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-        let html = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+        let html = {
+            let whole = v.get("html").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+            let body = v.get("body").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+            let cut = v.get("cut").and_then(|c| c.as_bool()).unwrap_or(false);
+            page_act::page_or_body(&whole, &body, cut).to_string()
+        };
         let text = v.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
         let at = url::Url::parse(&self.url).ok();
         // A widget that has answered (its `<widget>-response` field holds a token) is the site's own word that the check

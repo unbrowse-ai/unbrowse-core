@@ -163,6 +163,51 @@ pub fn call(id: &str, inputs: &HashMap<String, String>, who: &str) -> Result<Cal
 
 /// Calls the route, in the owner's own session: a node runs routes for its owner's agents only. Another contributor's
 /// route runs here too, made from its body (`recipe::into_route`), under this owner's session for the site.
+/// One plain ask of the site with `values`, reading only: what a learn-time probe makes (`learn::hears`).
+pub(crate) fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let mut client = RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
+    client.call_with_ledger(values).0.ok()
+}
+
+/// Whether a route can be asked with nothing but plain calls and its answer taken as the site's word: it only reads,
+/// no page makes its call, and the site has shown it hears its caller (two values, two answers), so it is not a
+/// route that answers its walked request alone.
+fn stands_by_itself(route: &store::Route) -> bool {
+    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty()
+}
+
+/// Whether a failed call is the site saying, in its plainest way, that nothing is at the address this value made: a
+/// step answered "not found" or "gone". A door, a refusal, an answer in another shape or no answer at all says
+/// something else, most often that the site will not answer this caller now.
+fn says_nothing_is_there(e: &unbrowse_learn::ReplayError) -> bool {
+    matches!(e, unbrowse_learn::ReplayError::Failed { status: 404 | 410, .. })
+}
+
+/// Whether `values` asks the route another value than the one it was learned on.
+fn another_value(route: &store::Route, values: &HashMap<String, String>) -> bool {
+    route.inputs.iter().any(|i| i.default.as_ref().is_some_and(|was| values.get(&i.name).is_some_and(|now| now != was)))
+}
+
+/// Whether the site still answers the route for the value it was learned on, asked once, plainly (`asks`): an answer
+/// that holds something, with its list where the route's fields sit under one.
+fn still_answers_its_own(route: &store::Route, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+    asks(&route.graph, &walked).is_some_and(|v| !v.is_null() && (route.fields.is_empty() || !unbrowse_learn::fields::frame_without_records(&v, &route.fields)))
+}
+
+/// Whether an answer that left its list out is the site finding nothing for the caller's value, and not the route's
+/// own answer gone: the route only reads, the caller asked a value other than the one it was learned on, and asked
+/// once more for the value it was learned on the site lists its records (`asks`). A route whose own page has lost its
+/// list answers that ask with the frame too, and the failure stands. One plain ask, made only when a list is missing.
+fn found_nothing(route: &store::Route, values: &HashMap<String, String>, asks: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> bool {
+    if route.write || route.socket.is_some() {
+        return false;
+    }
+    let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| Some((i.name.clone(), i.default.clone()?))).collect();
+    let another = walked.iter().any(|(name, was)| values.get(name).is_some_and(|now| now != was));
+    another && asks(&route.graph, &walked).is_some_and(|v| !unbrowse_learn::fields::frame_without_records(&v, &route.fields))
+}
+
 fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, frames: Option<FrameSink>, asked_for: &[String], node: Option<std::sync::Arc<crate::Node>>) -> Result<CallResult, String> {
     let socket_before = route.socket.as_ref().and_then(|s| serde_json::to_value(s).ok());
     // A host the owner excluded is one the node never learns from: no call goes there with its session, and no heal
@@ -237,14 +282,17 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         // A route learned before graphs said their page goes out from the page it was learned on all the same.
         let mut graph = route.graph.clone();
         graph.page_origin = graph.page_origin.or_else(|| unbrowse_learn::graph::origin_of(&route.root));
-        let client = RouteClient::new(graph).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded);
-        // The body the route was learned as by example runs in the graph's place, where the switch says so.
-        let client = match route.body.clone().filter(|_| calls_the_body()) {
-            Some(body) => client.with_body(body),
-            None => client,
+        // Every client this call makes is the route as it is called: the body it was learned as by example runs in the
+        // graph's place where the switch says so, and a route that carries the plan it was learned by is learned again
+        // where the site drifted, not healed. The first, plain ask below is made with the same.
+        let as_called = |client: RouteClient| {
+            let client = match route.body.clone().filter(|_| calls_the_body()) {
+                Some(body) => client.with_body(body),
+                None => client,
+            };
+            if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client }
         };
-        // A route that carries the plan it was learned by is learned again where the site drifted, not healed.
-        let client = if crate::learn::learns_again(&route, writes(&route)) { client.learning_again() } else { client };
+        let client = as_called(RouteClient::new(graph.clone()).with_chrome_transport().with_egress(egress).with_judged_write(route.judged.writes).with_excluded(store::load_settings().excluded));
         // A heal walks the route's root, in the root's own browser.
         let root_host = url::Url::parse(&route.root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| route.site.clone());
         let client = client.with_session_store(store::jars_dir()).with_shared_mint(store::load_settings().shared_mint);
@@ -279,7 +327,39 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
                 }
             }
         }
-        let (mut answer, mut ledger) = client.call_with_ledger(&values);
+        // A route that hears its caller, asked another value than its own, is first asked with no browser to heal
+        // it: "not found" for that value, while the site still answers the route's own, is the site's answer to it,
+        // and walking the page would only find the call the route already is. Any other failure (a door, an answer in
+        // another shape, a refusal) may be the site walling new asks, and where its own value fails too the route is
+        // what failed: the call is made again with the browser, as before.
+        // What the call cost and how it went are read from the client whose answer is the call's: the plain ask's,
+        // where its answer stood.
+        let mut plain_answered: Option<RouteClient> = None;
+        let (mut answer, mut ledger) = if own && !chose && stands_by_itself(&route) && another_value(&route, &values) {
+            let mut plain = as_called(
+                RouteClient::new(graph)
+                    .with_chrome_transport()
+                    .with_egress(egress)
+                    .with_judged_write(route.judged.writes)
+                    .with_excluded(store::load_settings().excluded)
+                    .with_session_store(store::jars_dir())
+                    .with_shared_mint(store::load_settings().shared_mint),
+            );
+            match plain.call_with_ledger(&values) {
+                (Ok(v), ledger) => {
+                    plain_answered = Some(plain);
+                    (Ok(v), ledger)
+                }
+                (Err(e), ledger) if says_nothing_is_there(&e) && still_answers_its_own(&route, &mut asked_plainly) => {
+                    eprintln!("   [call] the site says there is nothing at this value's address, and still answers the route's own: not healed");
+                    plain_answered = Some(plain);
+                    (Err(e), ledger)
+                }
+                _ => client.call_with_ledger(&values),
+            }
+        } else {
+            client.call_with_ledger(&values)
+        };
         // The site answered with the page that asks what the owner already chose: it is chosen again, and asked again.
         if let Some(choice) = answer.as_ref().ok().filter(|_| own && !route.write).and_then(|v| crate::setups::load(&site).into_iter().find(|s| s.asked_by(v))) {
             if let Some(jar) = crate::setups::earn(&choice, &root_host, &site, who, None) {
@@ -292,12 +372,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let asks_again = answer.as_ref().ok().is_some_and(|v| crate::setups::load(&site).iter().any(|s| s.asked_by(v)));
             crate::setups::judged_by_the_call(&site, who, answer.is_ok() && !asks_again);
         }
+        let answered_by = plain_answered.as_ref().unwrap_or(&client);
         if route.body.is_some() && calls_the_body() {
-            eprintln!("   [call] {}: ran {}", route.id, if client.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
+            eprintln!("   [call] {}: ran {}", route.id, if answered_by.ran_body() { "the body it was learned as by example" } else { "its graph, the body beside it" });
         }
-        browser_used = client.used_browser();
-        fell_back = client.fell_back();
-        made = client.made().clone();
+        browser_used = answered_by.used_browser();
+        fell_back = answered_by.fell_back();
+        made = answered_by.made().clone();
         // A choice made again on the page, or a sign-in, was the browser's work for this call.
         if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
             made.reach(unbrowse_learn::Rung::Browser);
@@ -346,16 +427,20 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // The frame of an answer with none of the records this route returns is not the answer: a page served without
     // the data its script would fetch says `200` and holds the request's key. A search that found nothing still has
     // its list, empty, and passes (`fields::frame_without_records`).
+    let frame_lacks = |v: &serde_json::Value| {
+        let read = match url::Url::parse(&route.root) {
+            Ok(base) => unbrowse_learn::fields::with_markup_read(v.clone(), &base),
+            Err(_) => v.clone(),
+        };
+        unbrowse_learn::fields::frame_without_records(&read, &route.fields)
+    };
     let answer = match answer {
         // Held against the answer as its fields were chosen from it: with the markup it carries read, since a
-        // route's fields may be that markup's links.
-        Ok(v) if !route.fields.is_empty() && {
-            let read = match url::Url::parse(&route.root) {
-                Ok(base) => unbrowse_learn::fields::with_markup_read(v.clone(), &base),
-                Err(_) => v.clone(),
-            };
-            unbrowse_learn::fields::frame_without_records(&read, &route.fields)
-        } => {
+        // route's fields may be that markup's links. Some sites leave the list out when they find nothing: where the
+        // caller asked another value than the route was learned on, and the site still lists its records for that
+        // one, the frame is its answer to this value.
+        Ok(v) if !route.fields.is_empty() && frame_lacks(&v) && found_nothing(&route, &values, &mut asked_plainly) => Ok(v),
+        Ok(v) if !route.fields.is_empty() && frame_lacks(&v) => {
             let told = "the site answered with the frame of its answer and none of the records this route returns: its list is not there at all".to_string();
             Err((told.clone(), told))
         }
@@ -522,6 +607,81 @@ pub fn log_made(m: &CallMade) {
 }
 
 /// Every line of `made.jsonl` in `dir` that reads, oldest first: what the census counts.
+#[cfg(test)]
+mod found_nothing_tests {
+    use super::*;
+
+    /// The walk that exposed it: a shop's search, shown to hear its caller, asked for a name nobody sells. The site
+    /// answered 404 and the call walked the route's page to heal it, a quarter of a minute to find the call it
+    /// already was. A route is asked without a browser first only where it reads, runs as plain calls, hears its
+    /// caller and is asked another value than its own; and a refusal stands only while its own value is answered.
+    #[test]
+    fn a_route_that_hears_is_not_healed_for_a_value_the_site_refuses_while_it_answers_its_own() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://www.shop.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "lamps", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search the shop".into(), "https://www.shop.example/find?q=lamps".into(), graph).unwrap();
+        route.write = false;
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        // Never shown to hear its caller: it may answer its walked request alone, and is healed as before.
+        assert!(!stands_by_itself(&route));
+        route.heard = store::Heard { probed: true, ..Default::default() };
+        assert!(stands_by_itself(&route));
+        assert!(another_value(&route, &said("zqxv")) && !another_value(&route, &said("lamps")) && !another_value(&route, &HashMap::new()));
+        let mut answers = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "lamps").then(|| serde_json::json!({"items": [{"name": "Lamp"}]}));
+        assert!(still_answers_its_own(&route, &mut answers));
+        let mut refuses = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+        assert!(!still_answers_its_own(&route, &mut refuses), "its own value is refused too: the route is what failed");
+        // Only "not found" is the site saying nothing is there: an answer in another shape, or a refusal, may be a wall.
+        let failed = |status: u16| unbrowse_learn::ReplayError::Failed { step: 1, url: "https://www.shop.example/find?q=zqxv".into(), status, body: String::new() };
+        assert!(says_nothing_is_there(&failed(404)) && says_nothing_is_there(&failed(410)));
+        assert!(!says_nothing_is_there(&failed(403)) && !says_nothing_is_there(&failed(429)) && !says_nothing_is_there(&failed(500)));
+        assert!(!says_nothing_is_there(&unbrowse_learn::ReplayError::ShapeMismatch { expected: serde_json::json!({}), got: serde_json::json!({}) }));
+        // Shown deaf, a write, or a route a page must make: none is asked this way.
+        let mut deaf = route.clone();
+        deaf.heard.deaf = vec!["q".into()];
+        assert!(!stands_by_itself(&deaf));
+        let mut writes = route.clone();
+        writes.write = true;
+        assert!(!stands_by_itself(&writes));
+        let mut paged = route.clone();
+        paged.browser_assisted = true;
+        assert!(!stands_by_itself(&paged));
+    }
+
+    /// The walk that exposed it: a papers search whose answer leaves its list of records out when it finds none. A
+    /// word nobody searches for was answered with the frame alone, the call was told it had failed, and the page was
+    /// walked again to learn what it already knew. Asked for the value it was learned on, the site still lists its
+    /// records: the route stands, and the frame is what the site says when it finds nothing.
+    #[test]
+    fn an_answer_without_its_list_for_another_value_is_a_search_that_found_nothing() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
+            "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
+            "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
+        }], "provisional": false}))
+        .unwrap();
+        let mut route = store::Route::from_graph("r".into(), "search papers".into(), "https://papers.example/find?q=antenna".into(), graph).unwrap();
+        route.write = false;
+        route.fields = vec!["records[].title".to_string()];
+        let said = |q: &str| HashMap::from([("q".to_string(), q.to_string())]);
+        let mut lists = |_: &unbrowse_learn::Graph, v: &HashMap<String, String>| (v["q"] == "antenna").then(|| serde_json::json!({"total": 2, "records": [{"title": "An antenna"}, {"title": "Another"}]}));
+        assert!(found_nothing(&route, &said("zqxv"), &mut lists));
+        // Asked for its own value and answered with the frame, the route's own answer is gone: nothing is asked again.
+        let mut never = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| -> Option<serde_json::Value> { panic!("the site is not asked again for the route's own value") };
+        assert!(!found_nothing(&route, &said("antenna"), &mut never));
+        // The site answers the route's own value with the frame too, or not at all: the route has lost its list.
+        let mut frame = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| Some(serde_json::json!({"total": 0}));
+        assert!(!found_nothing(&route, &said("zqxv"), &mut frame));
+        let mut silent = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| None;
+        assert!(!found_nothing(&route, &said("zqxv"), &mut silent));
+        // A route that writes is never asked again to find out.
+        route.write = true;
+        assert!(!found_nothing(&route, &said("zqxv"), &mut never));
+    }
+}
+
 #[cfg(test)]
 pub fn made_log_in(dir: &std::path::Path) -> Vec<CallMade> {
     let Ok(text) = std::fs::read_to_string(dir.join("made.jsonl")) else { return Vec::new() };
