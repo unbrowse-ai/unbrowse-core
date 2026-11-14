@@ -107,6 +107,23 @@ pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedByte
     })
 }
 
+/// The cap a yes keeps, as `answer` reads it before anything is kept. (Stub: the behaviour before blue B-3.)
+fn yes_cap(read: Result<Option<U256>, String>) -> Result<Option<U256>, Fail> {
+    Ok(read.ok().flatten())
+}
+
+/// The agent's word on `k` and, with a yes, the owner's approval and its cap, written to the memory together.
+fn keep_answer(m: &mut Memory, k: &str, said: Said, cap: Option<U256>) {
+    let does = said.does;
+    m.said.insert(k.to_string(), said);
+    if does {
+        m.approved.insert(k.to_string());
+        if let Some(c) = cap {
+            m.caps.entry(k.to_string()).or_insert_with(|| c.to_string());
+        }
+    }
+}
+
 /// The cap the owner's memory keeps for confirming bounty `id` for `entry`, for the owner's own `bounty confirm`.
 pub fn cap_of(me: Address, id: u64, entry: &FixedBytes<32>) -> Option<U256> {
     load(me).ok().and_then(|m| cap_in(&m, &key(id, entry)))
@@ -648,6 +665,26 @@ mod tests {
         // A line that counts for the first bounty doesn't for one posted after it.
         let two = Board { bounties: vec![posted(4, 10), posted(7, 30)] };
         assert_eq!(confirm_line_due(Some(&two), site, false, 50, |id| id == 4), Some(7));
+    }
+
+    /// Blue B-3: a cap that can't be read at the yes is a 503, with nothing kept; one that is read is kept with the word
+    /// and the approval, in one write.
+    #[test]
+    fn a_yes_keeps_its_word_approval_and_cap_together_or_nothing() {
+        let err = yes_cap(Err("the RPC timed out".into())).unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{}", err.1);
+        assert!(err.1.contains("nothing was kept"), "{}", err.1);
+        assert_eq!(yes_cap(Ok(None)).unwrap(), None, "no coin trading: no cap, but the yes stands");
+        let cap = U256::from(7u8);
+        assert_eq!(yes_cap(Ok(Some(cap))).unwrap(), Some(cap));
+
+        let mut m = Memory::default();
+        keep_answer(&mut m, "1 0x01", Said { does: true, by: "an agent".into(), at: 1 }, Some(cap));
+        assert!(m.said.contains_key("1 0x01") && m.approved.contains("1 0x01"));
+        assert_eq!(cap_in(&m, "1 0x01"), Some(cap));
+        let mut no = Memory::default();
+        keep_answer(&mut no, "2 0x02", Said { does: false, by: "an agent".into(), at: 1 }, None);
+        assert!(no.said.contains_key("2 0x02") && no.approved.is_empty() && no.caps.is_empty());
     }
 
     #[test]

@@ -62,6 +62,11 @@ pub async fn bounty_confirm_cap(chain: &Chain, id: u64, entry: FixedBytes<32>) -
     Ok(if quoted.is_zero() { None } else { Some(max_cost(amount, quoted)) })
 }
 
+/// What a confirmation refused for its price (`CostAboveMax`) says. (Stub: the text before blue B-2.)
+pub fn price_moved_error(id: u64, entry: &FixedBytes<32>, most: U256, _capped: bool) -> String {
+    format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay, a bound fixed when it was allowed and never raised for a retry)", unb_f(most))
+}
+
 /// What a confirmation sends as its `maxCost`: the cap fixed when it was allowed, or the fresh quote's bound if that is
 /// lower; never more than the cap, so a retry can't pay a price pushed since (red L-4).
 pub fn confirm_cost(cap: Option<U256>, fresh: U256) -> U256 {
@@ -310,7 +315,7 @@ pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
     call.call().await.map_err(|e| {
         use alloy::sol_types::SolError;
         if e.as_revert_data().is_some_and(|d| d.starts_with(&CoinBounties::CostAboveMax::SELECTOR)) {
-            format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay, a bound fixed when it was allowed and never raised for a retry)", unb_f(most))
+            price_moved_error(id, &entry, most, cap.is_some())
         } else {
             format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched and past its snipe window, and a fill within its limit): {e}")
         }
@@ -531,5 +536,18 @@ mod tests {
         assert_eq!(confirm_cost(Some(cap), pushed), cap, "a pushed quote doesn't lift the cap");
         assert_eq!(confirm_cost(Some(cap), fallen), fallen, "a price that fell is paid as it is");
         assert_eq!(confirm_cost(None, pushed), pushed, "with no cap kept, the fresh bound");
+    }
+
+    /// Blue B-2: a refusal for its price says the bound was fixed when the confirmation was allowed only when it was.
+    #[test]
+    fn a_price_refusal_names_the_kept_cap_only_when_there_is_one() {
+        let e = FixedBytes::repeat_byte(1);
+        let most = U256::from(1_000_000_000_000_000_000u128);
+        let capped = price_moved_error(3, &e, most, true);
+        assert!(capped.contains(PRICE_MOVED) && capped.contains("fixed when it was allowed"), "{capped}");
+        let fresh = price_moved_error(3, &e, most, false);
+        assert!(fresh.contains(PRICE_MOVED), "{fresh}");
+        assert!(!fresh.contains("fixed when it was allowed"), "no cap was kept: {fresh}");
+        assert!(fresh.contains("the quote when it was sent"), "{fresh}");
     }
 }
