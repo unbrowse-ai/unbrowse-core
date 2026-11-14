@@ -183,6 +183,22 @@ mod tests {
         assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
     }
 
+    /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
+    /// holds the walk past its settle time; the same requests made by the walked page do.
+    #[test]
+    fn the_browsers_own_pages_never_hold_the_walk() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0) = (asked_of(PAGE), tokio::time::Instant::now());
+        let past = std::time::Duration::from_secs(1);
+        let mut open = Open::default();
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc/GetData", "chrome-untrusted://new-tab-page/one-google-bar"), PAGE, &asked, t0);
+        open.note(&sent("og", "Script", "https://static.example/og.js", "chrome://new-tab-page/"), PAGE, &asked, t0);
+        assert!(!open.holds(past, t0), "the browser's own page asked: the walk does not wait");
+        open.note(&sent("x", "XHR", "https://bar.example/rpc/GetData", PAGE), PAGE, &asked, t0);
+        assert!(open.holds(past, t0), "the walked page asked: it waits, as before");
+    }
+
     /// A request the page's code made is kept with the stack that made it: the frames at the send, innermost first,
     /// then the frames that scheduled it. Code with no address names no script, and a request the parser made has
     /// no stack at all.
@@ -1522,7 +1538,12 @@ impl Open {
     /// Notes one of the browser's network events. `asked` is what the walked address holds (`asked_of`).
     fn note(&mut self, v: &serde_json::Value, page: &str, asked: &[String], now: tokio::time::Instant) {
         let id = v.pointer("/params/requestId").and_then(|r| r.as_str()).unwrap_or_default().to_string();
+        // A request one of the browser's own pages made (its new-tab page, at `chrome://` or `chrome-untrusted://`) is
+        // not the walked page's: the page's answer never waits on it. A new-tab page's bar asked for its data and its
+        // scripts and never heard back, and the walk sat out the whole grace for them, 6 s of a 15 s walk.
+        let by_the_browser = v.pointer("/params/documentURL").and_then(|d| d.as_str()).is_some_and(|d| !d.starts_with("http"));
         match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
+            "Network.requestWillBeSent" if by_the_browser => {}
             "Network.requestWillBeSent" => match v.pointer("/params/type").and_then(|t| t.as_str()) {
                 Some("XHR" | "Fetch") => {
                     let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
