@@ -3032,6 +3032,42 @@ mod tests {
         assert_contained(&serde_json::from_str(header("x-found")).expect("what the page found"));
     }
 
+    /// A page's line to the node carries its asks to its own site and to no other, whoever's route it is: a host
+    /// outside the page's registrable domain is refused before the node's transport hears of it, a name that only
+    /// ends in the site's text and an address on this machine included.
+    #[test]
+    fn a_pages_line_to_the_node_reaches_its_own_site_and_no_other() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (async function () {
+                var got = [];
+                for (var u of ['https://api.shop.example/a', 'https://elsewhere.example/b', 'https://shop.example.evil.example/c', 'http://127.0.0.1:7788/v1/health', 'http://localhost:9222/json']) {
+                    try { var r = await fetch(u); got.push(String(r.status)); } catch (e) { got.push('failed'); }
+                }
+                fetch('/api/search', { method: 'POST', headers: { 'x-got': got.join(' ') }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut net = |r: &Request| -> Result<crate::trace::Exchange, String> {
+            seen.borrow_mut().push(r.url.host_str().unwrap_or_default().to_string());
+            Ok(crate::trace::Exchange {
+                method: r.method.clone(), url: r.url.clone(), request_headers: vec![], request_body: None, status: 200,
+                response_headers: vec![("content-type".into(), "application/json".into())],
+                response_body: Some("{}".into()), response_mime: "application/json".into(), resource_type: None, main_frame: None,
+            })
+        };
+        let signed = sign_with(Some("node"), 12000, &bundle, "https://www.shop.example/search", &asked, "", &Storage::default(), "", &serde_json::Value::Null, Some(&mut net)).expect("the page's call");
+        let got = signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-got")).map(|(_, v)| v.clone()).unwrap_or_default();
+        let seen = seen.borrow();
+        assert!(seen.iter().any(|h| h == "api.shop.example"), "the page's own site answers: {seen:?}");
+        assert!(seen.iter().all(|h| crate::identity::same_site(h, "shop.example")), "the node was asked for another site's host: {seen:?}");
+        assert!(got.starts_with("200 ") && !got[4..].contains("200"), "the page got an answer from outside its site: {got}");
+    }
+
     /// A runtime that can't be denied anything runs nothing: no page is booted in it, and the call falls back to the
     /// browser. Here, one that refuses the permission flags as a release before them does, under a name that isn't
     /// Node's.
@@ -3170,7 +3206,6 @@ mod tests {
     /// the node, so the child gets `--allow-net`: a script out of its context opens any socket. Here it reaches a
     /// loopback service of the owner's (the node's API, a browser's DevTools port, anvil) and writes to it.
     #[test]
-    #[ignore = "bridge over pipe pending Lundy"]
     fn red_an_escaped_page_with_a_line_to_the_node_reaches_no_loopback_service() {
         if !available() {
             eprintln!("no signing runtime on this machine: the sandbox is skipped");
