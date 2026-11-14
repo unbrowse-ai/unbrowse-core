@@ -7,6 +7,7 @@ import {StackBase} from "./utils/StackBase.sol";
 import {MockUnbPool} from "./utils/StackMocks.sol";
 import {IUnbPoolMean} from "../../src/coins/IUnbPoolMean.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @notice Every function of `CoinBounties` and every revert; the limit fill; release by use and its cap (brief Part 3
 ///         items 19 and 20).
@@ -418,6 +419,51 @@ contract CoinBountiesTest is StackBase {
         assertEq(bounties.releaseByUse(id, E), 0);
         assertEq(bounties.refundableOf(id), AMOUNT);
         assertGt(reserved, 0);
+    }
+
+    /// A release by use never launches a coin either (Amit, 14 Nov, option B): an entry with no coin gives its share to
+    /// the poster, exactly, once. An entry of the same bounty whose coin trades releases as before.
+    function test_a_release_by_use_gives_the_share_of_an_entry_with_no_coin_to_the_poster() public {
+        address c2 = _launch(lister2, E2, 1_000_000 ether);
+        _warpBy(1 hours);
+        uint256 id = _post(0.1 ether, 0); // small enough that the 5% cap doesn't bind
+        _warpBy(1);
+        _pay(E, alice, lister, 2); // E has no coin
+        _pay(E2, bob, lister2, 1);
+        _warpBy(TERM);
+        bounties.settle(id);
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        assertEq(b.reserved, 0.1 ether);
+        assertEq(bounties.refundableOf(id), 0);
+
+        // E2 first, so E's share is the last one and takes the rounding.
+        bounties.releaseByUse(id, E2);
+        assertGt(_staked(c2, lister2), 0);
+        uint256 shareE = b.reserved - Math.mulDiv(b.reserved, bounties.useOf(id, E2), b.useUsdc);
+        uint256 left = bounties.shareLeftOf(id, E2);
+        uint256 held = unb.balanceOf(address(bounties));
+        uint256 curve = unb.balanceOf(address(rc));
+        uint256 owed = fetch.owedOf(lister);
+
+        vm.prank(mallory); // anyone
+        assertEq(bounties.releaseByUse(id, E), 0);
+        assertEq(rc.coinOf(E), address(0));
+        assertEq(unb.balanceOf(address(bounties)), held);
+        assertEq(unb.balanceOf(address(rc)), curve);
+        assertEq(fetch.owedOf(lister), owed);
+        assertEq(bounties.refundableOf(id), shareE);
+        assertEq(bounties.bountyOf(id).amount, left);
+        assertEq(bounties.shareLeftOf(id, E), 0);
+        vm.expectRevert(CoinBounties.AlreadyReleased.selector);
+        bounties.releaseByUse(id, E);
+
+        vm.prank(poster);
+        assertEq(bounties.refund(id), shareE);
+        assertEq(unb.balanceOf(poster), shareE);
+        assertEq(unb.balanceOf(address(bounties)), left); // nothing stuck: only what E2 may still fill
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.NothingToRefund.selector);
+        bounties.refund(id);
     }
 
     /// A dust share fills nothing and goes back: no dust fills.
