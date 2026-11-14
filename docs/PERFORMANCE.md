@@ -1,0 +1,81 @@
+# What the node costs, against what it cannot beat
+
+Every cost the node, its browser and an agent using them pay, measured; beside it the **floor**, the same work done
+by the plainest tool that does it (the same request by `curl`, the same page in a bare headless Chrome, an empty MCP
+round trip), and the **budget** we hold it to: the floor plus a stated allowance. The "industry standard minimum" is
+that floor plus allowance, and the practices any browser-automation stack is held to:
+
+- every browser, context and page is closed by whoever opened it, however that scope ends;
+- one browser per profile, reused; an idle one closed on a timer;
+- no browser outlives the process that launched it, and a process starting reaps what a dead one of its home left;
+- no work on the hot path that the reply does not need;
+- replies sized to what was asked: fields named by default, the rest on request.
+
+Measured on 14 November 2026, one MacBook (load 4 to 8), a scratch node from `test-banks/popular-sites/scratch-node.sh`
+on this branch's debug build. Sites are not named here (the x-ray rule): "a public search page" is one SPA whose
+search is one JSON POST to its search API, and the floors are taken against that same page and request. The scripts
+are in `~/.unbrowse-xray/audit/` (`ask.sh` times one `unbrowse_do` over MCP and counts the node's browser processes
+every half second; `mcp.sh` sends one MCP request). Rows marked *reported* are the owner's notes from earlier runs, not
+re-measured here. **awaits the A/B**: the cost is a probe the owner decides on (`own_asks`, `ARM_B=1`); it is
+measured here and left as it is.
+
+## Processes and memory
+
+| What | How measured | Today | Floor | Budget | Gap |
+|---|---|---|---|---|---|
+| Browsers left after a walk, a try, a second look | `ask.sh`, then `ps -A -o command= \| grep <home> \| grep -ci chrom` 20 s on | 0 | 0 | 0 | none |
+| Browsers left when the node is killed mid-walk (`kill -9`) | `ask.sh … &`, kill at 6 s, count, start the node again on the same home, count | before this branch: every one in flight, for good (292 under one scratch node's tries, 2 to 20 h old, 7 to 41 per route). Now: 12 at the kill, **0** once a node of the home starts (`closed 1 browsers a node of this home left`) | 0 | 0 after the next start | fixed (`cdp::launched`, 7f0f3c8f) |
+| Browsers left when the node is stopped (`SIGTERM`, `SIGINT`, `SIGHUP`) mid-walk | same, `kill -TERM` | before: every one in flight (`exit` runs no other thread's drop). Now **0** (`closed the 1 browsers its walks still had open`) | 0 | 0 | fixed (7f0f3c8f) |
+| Browser processes during one learn (peak) | `ask.sh` peak | 13 (one headless Chrome is 6 to 7 processes; the walk, then the second look and the try overlap) | 6 to 7 (one bare headless Chrome) | 7: one browser at a time per ask | 2× while background work overlaps the walk; awaits the A/B (second look, try) |
+| Browser launches per first ask | `chrome_headless_launch` lines in the run's `guard.log` | 3 (walk, second look, try of the page's controls) | 1 | 1, plus each probe the A/B keeps | 2 launches; awaits the A/B |
+| A timed-out walk holding the site's profile so the retry queues behind it | *reported* (an ask answered "timed out" while its walk ran on) | not re-measured: the walk is not cancelled when the ask that waited on it gives up | the retry starts at once | the walk ends with the ask, or the retry joins it | open (next) |
+| Browse sessions' idle close | `browse::TAB_IDLE` | 30 min a tab; a browser whose every tab is idle closes whole | — | stated, 30 min | none (stated) |
+| A person's handoff window | `cdp::chrome::HANDOFF_TTL` | closed at 10 min | — | stated, 10 min | none (stated) |
+| Node RSS, idle | `ps -o rss= -p $(cat node.pid)` after start | 32 MB | — | 50 MB | none |
+| Node RSS after 10 and 100 warm calls | 100 `unbrowse_do` calls of a learned route, 10 values | 50 MB after 10, 50 MB after 100: flat | — | flat (no growth per call) | none |
+| Node RSS after a learn | `ask.sh` | 117 to 133 MB (the walk's trace and its candidates in memory) | — | back to idle + 20 MB once the learn ends | not yet measured whether it comes back |
+| The page sandbox's isolates and their memory | not yet measured on this branch (needs a page-signed route) | — | 0 isolates between calls | 0 between calls | to measure |
+| Profiles on disk | `du -sh home/node/profiles` | 27 MB for 2 sites (13 MB a site); nothing prunes them | — | a cap per home, oldest unused first | no pruning |
+| Walk captures on disk | `du -sh tmp/unbrowse-node-walks` | 26 MB for 3 walks (8 MB a walk); kept, nothing prunes them | — | the last N walks a site, or a size cap | no pruning |
+| `scratch-node.sh` shells left behind | `ps -A -o command= \| grep scratch-node.sh` with a node running | before: one copy of the script per node started, alive as long as the node. Now 0 | 0 | 0 | fixed (9792ba08; `test_the_script_leaves_no_copy_of_itself_behind_the_node`) |
+| The x-ray server's state | `xray.sh state \| wc -c` on `~/.unbrowse` | *reported* 0.3 MB for 280 routes (was 10.7 MB) | — | 1 MB for 300 routes | to re-check |
+
+## Speed
+
+| What | How measured | Today | Floor | Budget | Gap |
+|---|---|---|---|---|---|
+| Time to first reply, page never seen | `ask.sh <port> <dir> '{"goal":…,"url":…}'` on a fresh home | 14.8 s (one public search page). *Reported* 15 to 54 s on others, one 190 s | 4.1 to 4.5 s: a bare headless Chrome launching, loading the page and settling (`Google Chrome --headless=new --dump-dom --virtual-time-budget=6000`) | floor + 3 s | ~7 s over budget: the walk's own settle (6 s), the pick, a first call. The second look, `hears`, `deaf_to` and relearn walks run before the reply on other pages (*reported*): awaits the A/B |
+| A later ask behind a background check | *reported*: waits up to 60 to 90 s on the second look (`api::goal::learn_page` waits for the first call, then `verify_learned`) | not re-measured | 0 | 0 (never waits on a check) | awaits the A/B |
+| Warm route call, a value not called before | the node's own `call … "ms"` in `node.log`, 10 new values | 221 to 312 ms (median 270) | 40 ms: `curl` of the same request on a warm connection; 330 ms on a cold one | floor + 30 ms on a warm connection | ~6×: each call builds a new transport (`ChromeFetch::held_to_proxy`: a tokio runtime and a client), so every call pays DNS, TCP and TLS again |
+| Warm route call, a value called before | same, 90 repeats | 37 ms median (the kept reply) | 0.6 ms (an empty MCP round trip) | floor + 50 ms | none |
+| The first calls right after a learn | `node.log` calls 2 and 3 | 745 to 776 ms | 40 ms | as above | the background second look and try share the machine and the site; awaits the A/B |
+| A browse action against the same action in a bare browser | *reported*: learning adds 1 to 6 s per click, fill or press | not re-measured | the action in the bare browser | floor + 0.5 s; the learning after the reply | to measure |
+| A heal that re-walks inside a call | not re-measured | — | the call | no walk inside a call (REBUILD §7: heals leave the call path) | to measure |
+| Cold browser launch against reattach | `Google Chrome --headless=new` start to first page | ~1 s launch inside the 4.1 s above; reattach not yet measured | reattach (a CDP connect) | — | to measure |
+| A sandbox-signed call | *reported*: 9 to 32 s on one site | not re-measured | the signed request by curl | floor + 1 s | to measure |
+| The node's start | `scratch-node.sh` start to first `/v1/health` | ≤ 2.1 s (the script polls every 2 s) | — | 1 s | to measure finer |
+| An empty MCP round trip | `mcp.sh … '{"method":"ping"}'` ×3 | 0.5 to 0.9 ms | — | 5 ms | none |
+| The learner on the corpus (pairing calls across walks, the wiring per hole, the digest search) | `docs/COMPLEXITY.md` (harness branch) | see that table | — | linear in the walk | there |
+
+## Requests and tool calls
+
+| What | How measured | Today | Floor | Budget | Gap |
+|---|---|---|---|---|---|
+| Page loads per first ask | `guard.log` launches, `node.log` walks | 3 on one page (walk, second look, try). *Reported*: about 4 an ask (of 96 loads on 19 sites: 25 an agent's, 45 a nonsense word, 15 a made-up second word, 11 re-walks); a matrix run made 86 asks of its own; shrinking removed nothing on any matrix row | 1 | 1, plus each probe the A/B keeps | awaits the A/B (`UNBROWSE_NO_SECOND_LOOK`, `_NO_NONSENSE`, `_NO_SHRINK`, `_NO_TRY`, `_NO_PAGING`, `UNBROWSE_CONFIRM_BY_USE`, `ARM_B=1`) |
+| Site requests per warm call | not counted by the node yet | — | 1 | 1 (+1 a page the route reads on) | to count (step 3) |
+| `tools/list` size, every session | `mcp.sh … tools/list`, bytes of `tools` | 30.9 KB, ~7.7k tokens, 15 tools; `unbrowse_do` alone 6.3 KB, `unbrowse_judge` 5.5 KB, `unbrowse_browse` 3.9 KB | name, one line and schema a tool: ~0.3 KB a tool, ~5 KB for 15 | 12 KB | 2.6× |
+| One `unbrowse_do` reply (a search, default fields) | `ask.sh`, bytes of the MCP reply | 19.9 KB; its text is pretty-printed JSON: 18,029 chars where compact is 10,037 (44% whitespace); the first reply of a learn 24.6 KB | the fields the goal named | compact JSON of the named fields | 44% of every reply is indentation (fix next) |
+| Calls per goal, at best | one `unbrowse_do` | 1 when the reply answers | 1 | 1 | — |
+| Calls per goal, reported | *reported*: a public read took an agent 15 calls and 174 s and got nothing; a sign-up 80 calls, 320 s, $2.68 | not re-measured | 1 | 3 | dead ends from replies that mislead (below) |
+| Replies that mislead | *reported*: a challenged walk reported as "The operation timed out"; `unbrowse_browse open` reporting success on a site's offline error page; `browser_missing` saying the browser is present; `ask_owner` failing only when called | not re-measured | — | each says what happened | to fix, each with a test of the reply |
+
+## Next, in order of cost
+
+1. Replies in compact JSON (44% of every reply's tokens).
+2. One transport reused across calls (a warm call 270 ms → ~50 ms): only where no state of one call (cookies, an
+   identity) can reach another's.
+3. The cost strip in the x-ray, and the smallest record the node lacks: site requests per call, own asks, launches,
+   reply bytes (step 3 of the brief).
+4. A walk cancelled with the ask that gave up on it.
+5. Pruning walk captures and profiles.
+6. Tool descriptions toward 12 KB.
