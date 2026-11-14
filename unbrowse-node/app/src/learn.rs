@@ -370,15 +370,13 @@ pub fn walk_as(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Resu
     // a value a call sends that the page held there is learned as the storage's (`lab::compile::page_storage`).
     if let (Some(rec), Ok(page)) = (recording.as_mut(), url::Url::parse(url)) {
         let origin = page.origin().ascii_serialization();
-        if !stored.local.is_empty() || !stored.session.is_empty() {
-            if rec.storage_at("end", &origin).is_none() {
-                rec.storage.push(unbrowse_learn::recording::StorageSnapshot {
-                    at: "end".into(),
-                    origin,
-                    local: stored.local.clone().into_iter().collect(),
-                    session: stored.session.clone().into_iter().collect(),
-                });
-            }
+        if (!stored.local.is_empty() || !stored.session.is_empty()) && rec.storage_at("end", &origin).is_none() {
+            rec.storage.push(unbrowse_learn::recording::StorageSnapshot {
+                at: "end".into(),
+                origin,
+                local: stored.local.clone().into_iter().collect(),
+                session: stored.session.clone().into_iter().collect(),
+            });
         }
     }
     let site = walked_site(&trace.exchanges, &host);
