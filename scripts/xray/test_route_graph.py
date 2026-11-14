@@ -180,6 +180,22 @@ class Doors(unittest.TestCase):
         self.assertEqual([d['key'] for d in g['doors']], ['door:shop.example'])
         self.assertEqual(sorted((e['from'], e['to'], e['kind']) for e in g['edges']), [('door:shop.example', 'a', 'door'), ('door:shop.example', 'b', 'door')])
 
+    def test_a_sign_in_or_a_choice_kept_for_the_site_gives_as_a_door_does(self):
+        g = RG.build([RG.read_route(bearer(), 'profile'), RG.read_route(search(), 'search')],
+                     [{'site': 'www.shop.example', 'kind': 'sign_in', 'earns': []}, {'site': 'www.shop.example', 'kind': 'choice', 'earns': ['visitor']}])
+        self.assertEqual(kinds(g), [('setup:shop.example:choice', 'search', 'setup'), ('setup:shop.example:sign_in', 'profile', 'setup')])
+        self.assertEqual([f for f in g['findings'] if f['id'] == 'session-ungiven'], [])
+
+    def test_a_homes_setups_folder_is_read_by_name_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            rdir = write_home(d, [search()])
+            os.makedirs(os.path.join(d, 'setups'))
+            with open(os.path.join(d, 'setups', 'www.shop.example.json'), 'w') as f:
+                json.dump([{'kind': 'choice', 'page': 'https://www.shop.example/', 'earns': ['visitor'], 'steps': [{'fill': {'at': '#zip', 'value': '90210'}}]}], f)
+            g = RG.read_home(rdir)
+            self.assertEqual([e['kind'] for e in g['edges']], ['setup'])
+            self.assertNotIn('90210', json.dumps(RG.public(g)))
+
 
 class Bodies(unittest.TestCase):
     def test_a_body_takes_its_cookies_and_stored_keys_and_not_what_its_own_step_set(self):

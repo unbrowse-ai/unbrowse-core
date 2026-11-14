@@ -636,13 +636,13 @@ function render() {
 // ---------------------------------------------------------------------------------------------- across routes
 // The graph across the routes of a home (route_graph.py). The overview carries its counts and a line a site; a site's
 // routes and edges are fetched from /graph only when the site is opened, and again only when the group's version moved.
-const GKIND = {cookie: 'var(--session)', session: 'var(--caller)', door: 'var(--bad)', stored: 'var(--storage)', feeds: 'var(--mute)'};
+const GKIND = {cookie: 'var(--session)', session: 'var(--caller)', door: 'var(--bad)', setup: 'var(--person)', stored: 'var(--storage)', feeds: 'var(--mute)'};
 const GSITE = new Map();  // group|site -> [version, graph]
 function GR() { return S.graph || {counts: {}, sites: []}; }
 function graphCounts() {
   const c = GR().counts || {}; if (!S.graph) return '';
   const cat = GR().catalogue || {};
-  return '<span class="mute small">across routes</span>' + ['cookie', 'session', 'door', 'stored', 'feeds'].map(k => `<span class="flag" title="edges of kind ${k}"><span class="chip" style="background:${GKIND[k]}"></span>${k} <b>${c['edges:' + k] || 0}</b></span>`).join('') +
+  return '<span class="mute small">across routes</span>' + ['cookie', 'session', 'door', 'setup', 'stored', 'feeds'].map(k => `<span class="flag" title="edges of kind ${k}"><span class="chip" style="background:${GKIND[k]}"></span>${k} <b>${c['edges:' + k] || 0}</b></span>`).join('') +
     `<span class="flag" title="one call carried by several routes">same step <b>${c.same_step_groups || 0}</b></span><span class="flag" title="routes naming one script's SHA">same script <b>${c.same_script_groups || 0}</b></span><span class="flag" title="cycles over the edges that are dependencies">cycles <b>${c.cycles || 0}</b></span>` +
     Object.keys(cat).map(k => `<span class="flag" title="${E(cat[k][2])}"><span class="lv lv-${cat[k][0]}">${E(k)}</span> <b>${c['finding:' + k] || 0}</b></span>`).join('');
 }
@@ -676,7 +676,7 @@ function siteHtml(site) {
   const at = {}; keys.forEach((k, i) => { const a = 2 * Math.PI * i / Math.max(1, N) - Math.PI / 2; at[k] = [cx + R * Math.cos(a), cy + R * Math.sin(a)]; });
   const lines = g.edges.map((e, i) => { const [x1, y1] = at[e.from], [x2, y2] = at[e.to]; return `<line data-gedge="${i}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${GKIND[e.kind] || 'var(--mute)'}" stroke-width="${e.kind === 'feeds' ? 1 : 2.5}" ${e.kind === 'feeds' ? 'stroke-dasharray="4 3"' : ''} marker-end="url(#ah)" style="cursor:pointer"><title>${E(e.kind + ': ' + e.names.join(', '))}</title></line>`; }).join('');
   const dots = keys.map(k => { const n = g.nodes.find(n => n.key === k), [x, y] = at[k]; const col = !n ? 'var(--bad)' : n.state === 'failing' ? 'var(--bad)' : n.state === 'provisional' ? 'var(--warn)' : 'var(--answer)';
-    return `<g data-gnode="${E(k)}" style="cursor:pointer"><circle cx="${x}" cy="${y}" r="7" fill="${col}"${n && n.findings.length ? ' stroke="var(--bad)" stroke-width="2"' : ''}></circle><text x="${x + 10}" y="${y + 4}" font-size="11" fill="currentColor">${E(n ? cut(n.what || n.id, 28) : 'the door')}</text></g>`; }).join('');
+    return `<g data-gnode="${E(k)}" style="cursor:pointer"><circle cx="${x}" cy="${y}" r="7" fill="${col}"${n && n.findings.length ? ' stroke="var(--bad)" stroke-width="2"' : ''}></circle><text x="${x + 10}" y="${y + 4}" font-size="11" fill="currentColor">${E(n ? cut(n.what || n.id, 28) : k.startsWith('setup:') ? 'kept ' + k.split(':')[2] : 'the door')}</text></g>`; }).join('');
   const svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px" role="img" aria-label="${E(site)}: routes and edges"><defs><marker id="ah" viewBox="0 0 10 10" refX="16" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--mute)"></path></marker></defs>${lines}${dots}</svg>`;
   const steps = g.same_step.map(x => `<li><code>${E(x.key.method)} ${E(x.key.site + x.key.shape)}</code> in ${x.n} routes: ${x.routes.map(r => `<a href="#" data-one="${E(r)}">${E(nodeName(g, r))}</a> #${x.steps[r]}`).join(', ')}</li>`).join('');
   const scripts = g.same_script.map(x => `<li>script <code>${E(x.key.sha256.slice(0, 12))}…</code> in ${x.n} routes: ${x.routes.map(r => `<a href="#" data-one="${E(r)}">${E(nodeName(g, r))}</a>`).join(', ')}</li>`).join('');
@@ -698,7 +698,7 @@ function openEdge(i) {
 }
 function openGNode(k) {
   const g = siteGraph(UI.site); if (!g) return; const n = g.nodes.find(n => n.key === k);
-  if (!n) { const d = (g.doors || []).find(d => d.key === k) || {}; $('dbody').innerHTML = `<h3>The door of ${E(d.site)}</h3><p>Met by ${(d.met_by || []).length} route(s); it issues ${E((d.credential || []).join(', ') || 'no named credential')}; earned by ${E((d.earn || []).join(', ') || 'the browser')}.</p>`; $('drawer').classList.add('on'); return; }
+  if (!n) { const d = (g.doors || []).find(d => d.key === k) || {}; $('dbody').innerHTML = d.kind === 'setup' ? `<h3>The ${E(d.setup === 'sign_in' ? 'sign-in' : 'choice')} kept for ${E(d.site)}</h3><p>Done in the site's browser; ${d.setup === 'sign_in' ? 'it gives the session' : 'it earns ' + E((d.credential || []).join(', ') || 'no named cookie')}.</p>` : `<h3>The door of ${E(d.site)}</h3><p>Met by ${(d.met_by || []).length} route(s); it issues ${E((d.credential || []).join(', ') || 'no named credential')}; earned by ${E((d.earn || []).join(', ') || 'the browser')}.</p>`; $('drawer').classList.add('on'); return; }
   $('dbody').innerHTML = `<h3>${E(n.what || n.id)} <span class="tag">${E(n.state)}</span></h3><p><a href="#" data-one="${E(n.key)}">open its holes</a></p>` +
     `<h4>Gives</h4><table>${n.gives.map(thingRow).join('') || '<tr><td class="mute">nothing a route records</td></tr>'}</table><h4>Takes</h4><table>${n.takes.filter(x => !x.outside).map(thingRow).join('') || '<tr><td class="mute">nothing another route gives</td></tr>'}</table>` +
     (n.takes.some(x => x.outside) ? `<h4>From outside the home</h4><p class="small mute">the jar, the mint or a person: nothing in the home gives these</p><table>${n.takes.filter(x => x.outside).map(thingRow).join('')}</table>` : '');

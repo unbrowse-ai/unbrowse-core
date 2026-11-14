@@ -151,11 +151,12 @@ scripts/xray/xray.sh needs <route>         # what must hold before it can be cal
 
 - **Gives**: cookies a step's reply set, by name (only where a later step of the route reads one: a step keeps just
   `sets_cookie`); the site's session, by the engine's rule (`graph.rs` `establishes_session`); a door's credential,
-  given by the door as a node of its own; storage keys the walk's page held (from its capture, where in hand); the
+  given by the door as a node of its own; a sign-in or a choice the node keeps for the site (`setups/<site>.json`: a
+  sign-in gives the session, a choice the cookies it `earns`), each a node of its own; storage keys the walk's page held (from its capture, where in hand); the
   answer's reply keys.
 - **Takes**: jar cookies (less those the route's own earlier step sets), a bearer `authorization` it does not make,
   stored keys, the caller's slots, script SHAs (`over_scripts`, a graph's kept scripts), the mint's headers, a door.
-- **Edges** `A -> B` where B takes what A gives on the same site: `cookie`, `session`, `door`, `stored` (dependencies),
+- **Edges** `A -> B` where B takes what A gives on the same site: `cookie`, `session`, `door`, `setup`, `stored` (dependencies),
   and `feeds` (an answer key named as a slot: a proposal by name, never required). Each says whether both routes share
   a jar (`client.rs` `jar_name`: a jar is the route's target host). A site is the registrable domain, read with a public
   suffix list given by `--suffixes`, else by a stated rule of shape.
