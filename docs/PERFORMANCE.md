@@ -46,7 +46,7 @@ measured here and left as it is.
 |---|---|---|---|---|---|
 | Time to first reply, page never seen | `ask.sh <port> <dir> '{"goal":…,"url":…}'` on a fresh home | 14.8 s (one public search page). *Reported* 15 to 54 s on others, one 190 s | 4.1 to 4.5 s: a bare headless Chrome launching, loading the page and settling (`Google Chrome --headless=new --dump-dom --virtual-time-budget=6000`) | floor + 3 s | ~7 s over budget: the walk's own settle (6 s), the pick, a first call. The second look, `hears`, `deaf_to` and relearn walks run before the reply on other pages (*reported*): awaits the A/B |
 | A later ask behind a background check | *reported*: waits up to 60 to 90 s on the second look (`api::goal::learn_page` waits for the first call, then `verify_learned`) | not re-measured | 0 | 0 (never waits on a check) | awaits the A/B |
-| Warm route call, a value not called before | the node's own `call … "ms"` in `node.log`, 10 new values | 221 to 312 ms (median 270) | 40 ms: `curl` of the same request on a warm connection; 330 ms on a cold one | floor + 30 ms on a warm connection | ~6×: each call builds a new transport (`ChromeFetch::held_to_proxy`: a tokio runtime and a client), so every call pays DNS, TCP and TLS again |
+| Warm route call, a value not called before | the node's own `call … "ms"` in `node.log`, 10 new values | was 221 to 312 ms (median 270): each call built a transport of its own and paid DNS, TCP and TLS again. Now 195 to 213 ms (median 201), the connection reused (9ebc00d1, `calls_to_one_site_share_one_connection`: five calls, one connect) | 40 ms: `curl` of the same request, a new process and connection each time (330 ms the first, DNS cold) | floor + 30 ms | ~4×, inside the node: one request goes out per call (`SENT_LOG=1`), so the rest is the node's own work on the answer, on a debug build; to measure on a release build and profile |
 | Warm route call, a value called before | same, 90 repeats | 37 ms median (the kept reply) | 0.6 ms (an empty MCP round trip) | floor + 50 ms | none |
 | The first calls right after a learn | `node.log` calls 2 and 3 | 745 to 776 ms | 40 ms | as above | the background second look and try share the machine and the site; awaits the A/B |
 | A browse action against the same action in a bare browser | *reported*: learning adds 1 to 6 s per click, fill or press | not re-measured | the action in the bare browser | floor + 0.5 s; the learning after the reply | to measure |
@@ -62,20 +62,37 @@ measured here and left as it is.
 | What | How measured | Today | Floor | Budget | Gap |
 |---|---|---|---|---|---|
 | Page loads per first ask | `guard.log` launches, `node.log` walks | 3 on one page (walk, second look, try). *Reported*: about 4 an ask (of 96 loads on 19 sites: 25 an agent's, 45 a nonsense word, 15 a made-up second word, 11 re-walks); a matrix run made 86 asks of its own; shrinking removed nothing on any matrix row | 1 | 1, plus each probe the A/B keeps | awaits the A/B (`UNBROWSE_NO_SECOND_LOOK`, `_NO_NONSENSE`, `_NO_SHRINK`, `_NO_TRY`, `_NO_PAGING`, `UNBROWSE_CONFIRM_BY_USE`, `ARM_B=1`) |
-| Site requests per warm call | not counted by the node yet | — | 1 | 1 (+1 a page the route reads on) | to count (step 3) |
+| Site requests per warm call | `SENT_LOG=1 scratch-node.sh …`, lines of `sent.jsonl` per call | 1 | 1 | 1 (+1 a page the route reads on) | none |
 | `tools/list` size, every session | `mcp.sh … tools/list`, bytes of `tools` | 30.9 KB, ~7.7k tokens, 15 tools; `unbrowse_do` alone 6.3 KB, `unbrowse_judge` 5.5 KB, `unbrowse_browse` 3.9 KB | name, one line and schema a tool: ~0.3 KB a tool, ~5 KB for 15 | 12 KB | 2.6× |
-| One `unbrowse_do` reply (a search, default fields) | `ask.sh`, bytes of the MCP reply | 19.9 KB; its text is pretty-printed JSON: 18,029 chars where compact is 10,037 (44% whitespace); the first reply of a learn 24.6 KB | the fields the goal named | compact JSON of the named fields | 44% of every reply is indentation (fix next) |
+| One `unbrowse_do` reply (a search, default fields) | `ask.sh`, bytes of the MCP reply | was 19.9 KB, pretty-printed (44% indentation); now 11.1 to 12.2 KB, compact (8cd219fb). The default fields still carry each record's highlight copy beside its title (`hits[]._highlightResult…`): about a third of the data | the fields the goal named | compact JSON of the named fields, ~6 KB here | ~2×: fields the goal did not name are returned by default |
 | Calls per goal, at best | one `unbrowse_do` | 1 when the reply answers | 1 | 1 | — |
 | Calls per goal, reported | *reported*: a public read took an agent 15 calls and 174 s and got nothing; a sign-up 80 calls, 320 s, $2.68 | not re-measured | 1 | 3 | dead ends from replies that mislead (below) |
 | Replies that mislead | *reported*: a challenged walk reported as "The operation timed out"; `unbrowse_browse open` reporting success on a site's offline error page; `browser_missing` saying the browser is present; `ask_owner` failing only when called | not re-measured | — | each says what happened | to fix, each with a test of the reply |
 
 ## Next, in order of cost
 
-1. Replies in compact JSON (44% of every reply's tokens).
-2. One transport reused across calls (a warm call 270 ms → ~50 ms): only where no state of one call (cookies, an
-   identity) can reach another's.
+1. ~~Replies in compact JSON~~ (8cd219fb). ~~One transport reused across calls~~ (9ebc00d1).
+2. The node's own time on a warm call (~160 ms over the request on a debug build): measure on release, then profile.
 3. The cost strip in the x-ray, and the smallest record the node lacks: site requests per call, own asks, launches,
    reply bytes (step 3 of the brief).
 4. A walk cancelled with the ask that gave up on it.
 5. Pruning walk captures and profiles.
 6. Tool descriptions toward 12 KB.
+
+## Budgets as score fields (for the harness branch)
+
+The harness reads each as a number per route and per home, with its budget beside it; a field over its budget is a
+flag. Names, counts, sizes and times only, never a value.
+
+| Field | What | Budget |
+|---|---|---|
+| `cost.browsers_left` | browser processes of the home alive 20 s after the run | 0 |
+| `cost.browser_launches` | browsers launched for one ask (`browsers-launched` records, `guard.log`) | 1 + each kept probe |
+| `cost.page_loads` | walks of the page for one ask: the agent's, the second look, the nonsense word, the second word, re-walks | 1 + each kept probe |
+| `cost.own_asks` | requests the node sent the site on its own account (probes), per ask | 0 + each kept probe |
+| `cost.site_requests_per_call` | `sent.jsonl` lines per warm call | 1 (+1 a page read on) |
+| `cost.ms_first_reply` / `cost.floor_ms_first_reply` | first reply of a page never seen, and a bare headless Chrome's load of it | floor + 3000 |
+| `cost.ms_call` / `cost.floor_ms_call` | a warm call of a new value, and curl of the same request | floor + 30 |
+| `cost.reply_bytes` | bytes of the MCP reply text | the named fields, compact |
+| `cost.tools_bytes` | `tools/list` bytes, per session | 12000 |
+| `cost.rss_mb_idle` / `cost.rss_mb_after_100` | node RSS idle and after 100 calls | 50 / no growth |
