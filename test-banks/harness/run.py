@@ -75,25 +75,43 @@ class Run:
 
     # ---------------------------------------------------------------- the state
     def state(self):
-        """Folded once over the events: each key's outcome line, the keys started and never finished, decisions, and
-        the windows whose timings are void (the machine was overloaded: counts and outcomes stand, times do not)."""
-        done, started, judged, decisions, void = {}, {}, {}, [], []
-        for e in self.events():
+        """The events folded: each key's outcome line, the keys started and never finished, decisions, and the windows
+        whose timings are void (the machine was overloaded: counts and outcomes stand, times do not).
+
+        The fold is kept between calls, with the byte offset it has read to: each call reads only what was appended
+        since (the log is append-only), so `resume` pays O(new events) a step, not O(events). A line not yet ended by a
+        newline (a write cut by a KILL) is left for the next read."""
+        f = self.__dict__.setdefault('_fold', {'at': 0, 'done': {}, 'started': {}, 'judged': {}, 'decisions': [], 'void': [], 'read': 0})
+        try:
+            with open(self.events_path, 'rb') as fh:
+                fh.seek(f['at'])
+                chunk = fh.read()
+        except OSError:
+            chunk = b''
+        cut = chunk.rfind(b'\n') + 1
+        f['at'] += cut
+        for raw in chunk[:cut].splitlines():
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue  # a torn line from a KILL, ended later by the next write: the step it belonged to reruns
+            f['read'] += 1
             k = e.get('key')
             if e['ev'] == 'step.started':
-                started[k] = e
+                f['started'][k] = e
             elif e['ev'] == 'step.outcome':
-                done[k] = dict(e['line'], t_end=e['line'].get('t_end', e['t']))
+                f['done'][k] = dict(e['line'], t_end=e['line'].get('t_end', e['t']))
             elif e['ev'] == 'step.judged':
-                judged[k] = {'read': e['read'], 'why': e.get('why')}
+                f['judged'][k] = {'read': e['read'], 'why': e.get('why')}
             elif e['ev'] == 'decision':
-                decisions.append(e)
+                f['decisions'].append(e)
             elif e['ev'] == 'timing.void':
-                void.append((e['from'], e['to']))
-        for k, line in done.items():
-            if any(a <= line.get('t_end', 0) <= b or a <= line.get('t_start', 0) <= b for a, b in void):
-                done[k] = dict(line, timing_void=True)
-        return {'done': done, 'started': started, 'judged': judged, 'decisions': decisions, 'void': void}
+                f['void'].append((e['from'], e['to']))
+        void = f['void']
+        done = {k: (dict(l, timing_void=True) if any(a <= l.get('t_end', 0) <= b or a <= l.get('t_start', 0) <= b for a, b in void) else l)
+                for k, l in f['done'].items()} if void else dict(f['done'])
+        return {'done': done, 'started': dict(f['started']), 'judged': dict(f['judged']), 'decisions': list(f['decisions']), 'void': list(void),
+                'events_read': f['read']}
 
     def plan(self):
         return self.meta['plan']
