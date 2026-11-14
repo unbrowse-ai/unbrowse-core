@@ -27,7 +27,42 @@ pub fn is_markup(content_type: &str, body: &str) -> bool {
 /// The page, read: `{ title, state, text, links }`. `state` is the largest JSON object the page embeds for its own
 /// scripts, or null when it embeds none or the one it embeds doesn't hold what the page shows (`holds_the_page`):
 /// then the page's answer is what it renders, its text and its links.
+///
+/// A page is read once: every question a learn asks of the walk's page (does it answer like the goal, does it fail
+/// one, what does the call's answer hold) reads the same body, and parsing a large page took most of the node's own
+/// time before its first reply (seven reads of one 350 KB page). The last few pages read are kept, by their bytes and
+/// address, so a second read of one is a copy.
 pub fn read(body: &str, base: &url::Url) -> Value {
+    use std::hash::{Hash, Hasher};
+    static READ: std::sync::Mutex<Vec<(u64, Value)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (body.len(), body, base.as_str()).hash(&mut h);
+    let key = h.finish();
+    if let Some((_, v)) = READ.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).cloned()) {
+        return v;
+    }
+    let v = read_once(body, base);
+    if let Ok(mut kept) = READ.lock() {
+        if kept.len() >= PAGES_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, v.clone()));
+    }
+    v
+}
+
+/// How many pages [`read`] keeps read: a learn's page, its second look's and a few the try opened.
+const PAGES_KEPT: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The pages this thread has parsed, for a test to count.
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_once(body: &str, base: &url::Url) -> Value {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let doc = Html::parse_document(body);
     let sel = |s: &str| Selector::parse(s).expect("static selector");
     let title = doc.select(&sel("title")).next().map(|t| squash(&t.text().collect::<String>())).unwrap_or_default();
@@ -266,6 +301,29 @@ pub fn a_door(status: u16, body: &str, at: &url::Url) -> bool {
     if !is_html(body) {
         return false;
     }
+    // Asked of the same answers again and again (the trace's door, each graph's steps, each call's check): a verdict
+    // is kept, by the answer's bytes and address, so a page is parsed for it once.
+    use std::hash::{Hash, Hasher};
+    static SAID: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (body.len(), body, at.as_str()).hash(&mut h);
+    let key = h.finish();
+    if let Some(said) = SAID.lock().ok().and_then(|kept| kept.iter().find(|(k, _)| *k == key).map(|(_, d)| *d)) {
+        return said;
+    }
+    let door = an_html_door(body, at);
+    if let Ok(mut kept) = SAID.lock() {
+        if kept.len() >= 64 {
+            kept.remove(0);
+        }
+        kept.push((key, door));
+    }
+    door
+}
+
+fn an_html_door(body: &str, at: &url::Url) -> bool {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let sel = |s: &str| Selector::parse(s).expect("static selector");
     let doc = Html::parse_document(body);
     let runs_code = doc.select(&sel("script")).next().is_some();
@@ -431,6 +489,27 @@ fn squash(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page asked about twice is parsed once, and the second answer is the first's; another page, or the same page at
+    /// another address, is read for itself.
+    #[test]
+    fn a_page_is_parsed_once_however_often_it_is_read() {
+        let base = url::Url::parse("https://shop.example/search?q=kettle").unwrap();
+        let body = format!("<html><title>Kettles {}</title><body><main><a href='/k/1'>Kettle one</a></main></body></html>", std::process::id());
+        let parses = || PARSES.with(|n| n.get());
+        let before = parses();
+        let first = read(&body, &base);
+        let second = read(&body, &base);
+        assert_eq!(first, second);
+        assert_eq!(parses() - before, 1, "the second read is a copy");
+        read(&body.replace("one", "two"), &base);
+        read(&body, &url::Url::parse("https://other.example/search?q=kettle").unwrap());
+        assert_eq!(parses() - before, 3, "another page, or another address, is read for itself");
+        let door = "<html><script>check()</script><body>One moment</body></html>";
+        let before = parses();
+        assert_eq!(a_door(200, door, &base), a_door(200, door, &base));
+        assert_eq!(parses() - before, 2, "a door's verdict is parsed for once (and its text read once)");
+    }
 
     /// A page's main region is the one that holds its content, whatever is named like one: a "skip to main content"
     /// link and a header called `navbar-main` come first in the document and read nothing, and the results below them
