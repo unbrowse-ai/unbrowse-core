@@ -1888,6 +1888,19 @@ class ScratchScriptRefusalTests(unittest.TestCase):
     def test_a_node_that_isnt_a_debug_build(self):
         self.assertIn("debug build", self.refused(NODE="/x/target/release/unbrowse-node"))
 
+    @unittest.skipIf(sys.platform.startswith("linux"), "on Linux a release build may be asked for")
+    def test_a_release_build_asked_for_off_linux(self):
+        said = self.refused(NODE="/x/target/release/unbrowse-node", RELEASE_BUILD="1")
+        self.assertIn("for Linux only", said)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux lets a release build through")
+    def test_a_release_build_asked_for_on_linux_passes_the_build_check_and_no_other(self):
+        # The owner's port is checked after the build: reaching that refusal shows the build was let through, and that
+        # asking for a release build loosens nothing else.
+        said = self.refused(NODE="/x/target/release/unbrowse-node", RELEASE_BUILD="1", PORT="7788")
+        self.assertIn("owner's port", said)
+        self.assertNotIn("debug build", said)
+
     def test_a_port_that_isnt_a_plain_number(self):
         for port in ("abc", "17810;x", "0", "07788", "17 810", "-1"):
             self.assertIn("PORT must be", self.refused(PORT=port), port)

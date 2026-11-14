@@ -13,7 +13,8 @@
 # sites"). A queue runs this once per goal, each with its own fresh node.
 #
 # NODE and BROWSER_PROGRAM name the builds under test (scratch-node.sh's own defaults otherwise); UG_DIR the node's
-# folder (short, under /tmp) and UG_PORT its port; ALLOW_HEADED=1 lets a walk open a window. UG_IDENTITY names the
+# folder (short, under /tmp) and UG_PORT its port; ALLOW_HEADED=1 lets a walk open a window; RELEASE_BUILD=1 lets NODE
+# be a release build, on Linux (scratch-node.sh). UG_IDENTITY names the
 # folder that keeps the test identity between runs: the scratch node's root key and its vault's index, so a login an
 # agent made by signing up (`vault:new:<site>:<account>`, a password derived from that key and never stored) still
 # signs in on a later run. It holds nothing of the owner's and is never inside a repository. UG_MODEL names the user
@@ -46,7 +47,8 @@ stop() {
 }
 # What the identity is: the debug node's root key, and the vault's index and sealed secrets. Never routes, sessions
 # or a browser profile: each run learns the site and signs in again, as a new install would.
-kept="devnet/root.key devnet/root.key.seed vault.json vault.sealed.json"
+# A debug build keeps its key under devnet/, a release build (RELEASE_BUILD=1, Linux) beside the vault.
+kept="devnet/root.key devnet/root.key.seed root.key root.key.seed vault.json vault.sealed.json"
 keep_identity() {
   for f in $kept; do
     [ -f "$dir/home/node/$f" ] || continue
