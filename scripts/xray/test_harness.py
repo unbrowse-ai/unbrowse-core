@@ -133,6 +133,31 @@ class FindingsSitOnTheirHoles(unittest.TestCase):
         finally: n.gone()
 
 
+class NoValueInAFinding(unittest.TestCase):
+    def test_a_word_the_site_was_deaf_to_is_said_by_its_input_never_written_out(self):
+        h = Home()
+        try:
+            r = learned(a_route(graph_steps=[graph_step(0, [Q_FIELD])]))
+            r['heard'] = {'probed': True, 'deaf': ['lamps']}
+            h.put(r)
+            m, = h.routes()
+            f, = [f for f in m['findings'] if f['id'] == 'deaf']
+            self.assertEqual(f['more'], '‹word›, the walked value of input q')
+            self.assertNotIn('lamps', f['more'])
+        finally: h.gone()
+
+
+    def test_the_callers_walked_word_is_written_as_a_word_never_as_itself(self):
+        h = Home()
+        try:
+            hl = hole('header', 'referer', (0, text('https://www.shop.example/find?q=lamps')))
+            h.put(a_route(body=a_body([body_step('x0', [hole(*Q[:2], Q[2]), hl])])))
+            st = everything(h.state())
+            self.assertNotIn('lamps', st)
+            self.assertIn('walked \\"‹word›\\"', st)
+        finally: h.gone()
+
+
 class FromAHoleToTheEngine(unittest.TestCase):
     def tree(self, top, fn='made_fresh'):
         src = os.path.join(top, 'unbrowse-node', 'crates', 'learn', 'src')

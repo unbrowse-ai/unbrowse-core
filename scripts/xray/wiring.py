@@ -151,9 +151,35 @@ def shape(s):
     return '%d chars' % n
 
 
+# The caller's words of the route being read (its slots' examples and choices, its inputs' walked values): a value of
+# the route, so written `‹word›` wherever it shows, as route-xray.py and xray_log.py write it.
+HUSH = set()
+
+
+def caller_words(route):
+    out = set()
+    body = route.get('body') if isinstance(route.get('body'), dict) else {}
+    vals = [s.get('example') for s in body.get('slots') or []] + [c for s in body.get('slots') or [] for c in s.get('choices') or []]
+    vals += [i.get('default') for i in route.get('inputs') or [] if isinstance(i, dict)]
+    for v in vals:
+        v = '' if v is None else str(v)
+        if len(v) >= 3 and not re.fullmatch(r'[\d.]+|true|false|null', v): out |= {v, U.quote(v), U.quote_plus(v)}
+    return out
+
+
+def hush(s):
+    for w in sorted(HUSH, key=len, reverse=True):
+        if w and w.lower() in s.lower(): s = re.sub(re.escape(w), '‹word›', s, flags=re.I)
+    return s
+
+
 def fixed(s):
-    """Fixed text as it may be shown: up to 40 characters and not shaped like a token, else its shape."""
+    """Fixed text as it may be shown: up to 40 characters and not shaped like a token, else its shape; a caller's word
+    in it is written ‹word›."""
     s = '' if s is None else str(s)
+    if HUSH:
+        h = hush(s)
+        if h != s: return json.dumps(h, ensure_ascii=False) if len(h) <= 60 and not tokenish(h.replace('‹word›', ' ')) else '‹%s, holding the caller\'s word›' % shape(s)
     # A number of six digits or more is a time, an id or a count of the walk: shown by its shape, like a token.
     if len(s) > 40 or tokenish(s) or re.search(r'\d{6,}', s): return '‹%s›' % shape(s)
     return json.dumps(s, ensure_ascii=False)
@@ -447,6 +473,8 @@ def sig(obj):
 
 
 def from_body(route, body):
+    HUSH.clear()
+    HUSH.update(caller_words(route))
     secrets = {s.get('name') for s in body.get('slots') or [] if s.get('secret')}
     steps_in = body.get('steps') or []
     step_n = {s.get('id'): i + 1 for i, s in enumerate(steps_in)}
@@ -510,6 +538,8 @@ def from_body(route, body):
 
 # ------------------------------------------------------------------------------------------------ a route, from graph
 def from_graph(route):
+    HUSH.clear()
+    HUSH.update(caller_words(route))
     g = route.get('graph') or {}
     steps_in = g.get('steps') or []
     by_exchange = {s.get('exchange'): i + 1 for i, s in enumerate(steps_in)}

@@ -314,7 +314,13 @@ def xray(route):
     if steps and not inputs: find('no-input')
     if route.get('provisional') or g.get('provisional'): find('provisional')
     heard = route.get('heard') or {}
-    for name in heard.get('deaf') or []: find('deaf', None, None, 'input %s' % name)
+    # `heard.deaf` holds what the site was deaf to: an input's name, or the word it was asked (never written out).
+    names = {i.get('name') for i in inputs}
+    for name in heard.get('deaf') or []:
+        if name in names: find('deaf', None, None, 'input %s' % name)
+        else:
+            own = [i['name'] for i in inputs if str(i.get('default')) == str(name)]
+            find('deaf', None, None, ('‹word›, the walked value of input %s' % own[0]) if own else '‹word›')
     if steps and not heard.get('said_back') and not heard.get('probed'): find('unheard')
     if steps and not route.get('fields'): find('no-fields')
     if steps and not g.get('page'): find('no-page')
