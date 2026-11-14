@@ -100,6 +100,10 @@ fn written_as(expr: Expr, hows: &[How]) -> Expr {
     hows.iter().fold(expr, |of, how| Expr::Written { of: Box::new(of), how: *how })
 }
 
+/// The most cookies a cut function's reading of `document.cookie` is shrunk over, one left out at a time: a jar past
+/// this is fed whole.
+const MOST_COOKIE_READS: usize = 16;
+
 /// How far a clock's reading in a request may be from the date its reply carries: the page's clock and the
 /// server's differ by a little, and a page reads its clock a while before it sends.
 const NEAR_MS: u64 = 300_000;
@@ -133,6 +137,13 @@ pub struct Lab<'a> {
     /// cut from these and run ([`Lab::program`]). None when the walk kept no recording.
     sender: Option<crate::signing::Producer>,
     scripts: Vec<(String, String)>,
+    /// What each walk's page kept in its storage when it made the call, by walk, where the walk's recording held it
+    /// ([`Lab::stored`]): what a cut function that reads the page's storage is held to. Read only through
+    /// [`Lab::storage_when_made`].
+    stores: Vec<Option<crate::sandbox::Storage>>,
+    /// The places a cut function was found for and refused, with why: the reads it makes that the node holds no source
+    /// for ([`Lab::refusals`]).
+    refused: RefCell<Vec<(Loc, String)>>,
 }
 
 /// One sighting as a world: what a way is worked out against to see whether it makes what that sighting sent.
@@ -279,7 +290,26 @@ fn way(expr: Expr) -> Way {
 
 impl<'a> Lab<'a> {
     pub fn new(walks: &'a [Walk<'a>]) -> Self {
-        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new() }
+        Lab { walks, paired: RefCell::new(HashMap::new()), json: RefCell::new(HashMap::new()), literals: Vec::new(), sender_sha: None, target_at: None, sender: None, scripts: Vec::new(), stores: Vec::new(), refused: RefCell::new(Vec::new()) }
+    }
+
+    /// The lab with what each walk's page kept in its storage when it made the call, by walk (None: that walk's
+    /// recording held none).
+    pub fn stored(mut self, stores: Vec<Option<crate::sandbox::Storage>>) -> Self {
+        self.stores = stores;
+        self
+    }
+
+    /// What walk `walk`'s page kept in its storage when it made the call. The one seam a cut function's storage reads
+    /// go through: the learners' own storage source (`Expr::Stored` at learn time) is to answer here when it lands.
+    fn storage_when_made(&self, walk: usize) -> Option<&crate::sandbox::Storage> {
+        self.stores.get(walk).and_then(Option::as_ref)
+    }
+
+    /// The places a function of the sending script was cut for and refused, each with the reads it made that no source
+    /// the node holds answers (or why else it was refused), in the order found.
+    pub fn refusals(&self) -> Vec<(Loc, String)> {
+        self.refused.borrow().clone()
     }
 
     /// The lab reading the recording of the walk for the call at `at`: `literals` are the sender script's string
@@ -659,25 +689,159 @@ impl<'a> Lab<'a> {
         let scripts: Vec<(&str, &str)> = self.scripts.iter().map(|(u, b)| (u.as_str(), b.as_str())).collect();
         let slice = crate::slice::of(&scripts, producer);
         let params = slice.call.as_ref().map(|c| c.params.len()).unwrap_or(3).clamp(1, 4);
-        let env = crate::generated::Environment::default();
+        let mut unsourced: Vec<String> = Vec::new();
         for word in &words {
             for arg in 0..params {
                 let Some(program) = crate::slice::assemble_sender(&slice, header, word, arg) else { continue };
-                if crate::generated::verify(&program, &samples, &env) == crate::generated::Verdict::Passed {
-                    let evidence = crate::generated::Evidence {
-                        header: header.clone(),
-                        sightings: samples.len(),
-                        producer: Some(producer.clone()),
-                        proposed_by: "the sending script".into(),
-                        evidence_hash: crate::generated::evidence_hash(header, &samples),
-                        exact: true,
-                        scripts: Vec::new(),
-                    };
-                    return Some(Expr::Program { source: program, evidence: serde_json::to_value(evidence).ok() });
+                // What the function reads of the page's world, run once in the world the first walk's page had: its
+                // storage, its cookies, the browser it said it was. Each read is strung to a source the node holds at
+                // call time ([`Lab::feeds`]); one with none is named.
+                let reads = crate::generated::reads_of(&program, &samples[0], &self.world_of(&seen[0], &samples[0]));
+                let (feeds, missing) = self.feeds(seen, &reads);
+                for m in missing {
+                    if !unsourced.contains(&m) {
+                        unsourced.push(m);
+                    }
                 }
+                let Some(mut feeds) = feeds else { continue };
+                let passes = |feeds: &[route::Feed]| {
+                    let (samples, envs) = self.fed_samples(seen, &samples, feeds);
+                    crate::generated::verify_each(&program, &samples, &envs) == crate::generated::Verdict::Passed
+                };
+                if !passes(&feeds) {
+                    continue;
+                }
+                // A cookie the page's jar listed that the value does not move with is no read of its: each is left out
+                // in turn, and stays out while the program still rebuilds every sighting.
+                let mut i = 0;
+                while i < feeds.len() {
+                    if matches!(feeds[i].read, route::Reach::Cookie(_)) && feeds.iter().filter(|f| matches!(f.read, route::Reach::Cookie(_))).count() <= MOST_COOKIE_READS {
+                        let mut fewer = feeds.clone();
+                        fewer.remove(i);
+                        if passes(&fewer) {
+                            feeds = fewer;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let evidence = crate::generated::Evidence {
+                    header: header.clone(),
+                    sightings: samples.len(),
+                    producer: Some(producer.clone()),
+                    proposed_by: "the sending script".into(),
+                    evidence_hash: crate::generated::evidence_hash(header, &samples),
+                    exact: true,
+                    scripts: Vec::new(),
+                };
+                let evidence = serde_json::to_value(evidence).ok();
+                return Some(if feeds.is_empty() { Expr::Program { source: program, evidence } } else { Expr::ProgramReading { source: program, reads: feeds, evidence } });
             }
         }
+        let why = if unsourced.is_empty() {
+            "the function cut from the sending script does not rebuild what every sighting sent".to_string()
+        } else {
+            format!("the function cut from the sending script reads {}, which no source the node holds answers", unsourced.join(", "))
+        };
+        let mut refused = self.refused.borrow_mut();
+        if !refused.iter().any(|(at, _)| at == loc) {
+            refused.push((loc.clone(), why));
+        }
         None
+    }
+
+    /// The world one sighting's page had, as the sandbox puts it in front of a program: the walk's storage, the
+    /// cookies its request carried, and the browser its request said it was (its name and languages). What a cut
+    /// function is first run in, to see what it reads.
+    fn world_of(&self, s: &Seen<'a>, sample: &crate::generated::Sample) -> crate::generated::Environment {
+        let mut env = crate::generated::Environment { storage: self.storage_when_made(s.walk).cloned().unwrap_or_default(), ..Default::default() };
+        let mut fp = serde_json::Map::new();
+        for (name, key) in [("user-agent", "ua"), ("accept-language", "lang")] {
+            if let Some((_, v)) = sample.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                let v = if key == "lang" { v.split(',').next().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_string() } else { v.clone() };
+                fp.insert(key.into(), serde_json::Value::String(v));
+            }
+        }
+        env.fingerprint = serde_json::Value::Object(fp);
+        env
+    }
+
+    /// Each read a cut function made (the sandbox's names for them, [`generated::reads_of`]), strung to a source the
+    /// node holds at call time: a stored key to the page's storage, `document.cookie` to each cookie of the jar the
+    /// sighting's request carried, the browser's name and languages to what the same request says of them. A read of
+    /// the clock needs none (the program runs at the time its request says). Every other read, and a stored key no
+    /// walk's recording held, has no source and is handed back by name; the feeds are then None when the function
+    /// cannot run without it.
+    fn feeds(&self, seen: &[Seen<'a>], reads: &[String]) -> (Option<Vec<route::Feed>>, Vec<String>) {
+        use route::{Feed, Reach};
+        let mut feeds: Vec<Feed> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let header_of = |name: &str| seen.iter().all(|s| s.exchange.request_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)));
+        let sent_header = |name: &str| Expr::Sent { part: route::Sent::Header(name.into()) };
+        for read in reads {
+            if read == "the clock" {
+                continue;
+            }
+            let stored = read.strip_prefix("localStorage ").map(|k| (route::expr::Area::Local, k)).or_else(|| read.strip_prefix("sessionStorage ").map(|k| (route::expr::Area::Session, k)));
+            if let Some((area, key)) = stored {
+                if !seen.iter().all(|s| self.storage_when_made(s.walk).is_some()) {
+                    missing.push(format!("{read} (the walk kept no storage)"));
+                    continue;
+                }
+                let reach = if area == route::expr::Area::Local { Reach::Local(key.into()) } else { Reach::Session(key.into()) };
+                feeds.push(Feed { read: reach, from: Expr::Stored { area, key: key.into() } });
+            } else if read == "document.cookie" {
+                for (name, _) in seen[0].exchange.cookies() {
+                    if !feeds.iter().any(|f| f.read == Reach::Cookie(name.clone())) {
+                        feeds.push(Feed { read: Reach::Cookie(name.clone()), from: Expr::Cookie { name, here: false } });
+                    }
+                }
+            } else if read == "navigator.userAgent" && header_of("user-agent") {
+                feeds.push(Feed { read: Reach::Navigator("userAgent".into()), from: sent_header("user-agent") });
+            } else if (read == "navigator.language" || read == "navigator.languages") && header_of("accept-language") {
+                let name = read.trim_start_matches("navigator.");
+                let from = if name == "language" { Expr::Piece { of: Box::new(Expr::Piece { of: Box::new(sent_header("accept-language")), split: ",".into(), index: 0 }), split: ";".into(), index: 0 } } else { sent_header("accept-language") };
+                feeds.push(Feed { read: Reach::Navigator(name.into()), from });
+            } else if read.starts_with("navigator.") {
+                // The sandbox answers the rest of the browser as a browser most often is; a value that moved with it
+                // does not rebuild, and the read is then named.
+                missing.push(read.clone());
+            } else {
+                missing.push(read.clone());
+            }
+        }
+        // A stored key no recording held stops the function; a read the sandbox answers by itself does not, until
+        // the program fails to rebuild without it.
+        let stops = missing.iter().any(|m| m.contains("the walk kept no storage"));
+        ((!stops).then_some(feeds), missing)
+    }
+
+    /// The samples and environments a fed program is held to, a sighting each: what each feed came to on that walk
+    /// (its storage, its request's cookies and headers), put where the page's code reads it ([`generated::fed`]). The
+    /// cookies a fed program sees are those its feeds hand it, and no others, as at call time.
+    fn fed_samples(&self, seen: &[Seen<'a>], samples: &[crate::generated::Sample], feeds: &[route::Feed]) -> (Vec<crate::generated::Sample>, Vec<crate::generated::Environment>) {
+        seen.iter()
+            .zip(samples)
+            .map(|(s, sample)| {
+                let fed: Vec<(route::Reach, Option<String>)> = feeds.iter().map(|f| (f.read.clone(), self.fed_on(s, &f.from))).collect();
+                let (env, cookies) = crate::generated::fed(&crate::generated::Environment::default(), &[], &fed);
+                (crate::generated::Sample { cookies, ..sample.clone() }, env)
+            })
+            .unzip()
+    }
+
+    /// What a feed's source came to on one sighting: the walk's stored key, its request's cookie or header.
+    fn fed_on(&self, s: &Seen<'a>, from: &Expr) -> Option<String> {
+        match from {
+            Expr::Stored { area, key } => {
+                let store = self.storage_when_made(s.walk)?;
+                (if *area == route::expr::Area::Local { &store.local } else { &store.session }).get(key).cloned()
+            }
+            Expr::Cookie { name, .. } => s.exchange.cookies().into_iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            Expr::Sent { part: route::Sent::Header(name) } => s.exchange.request_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()),
+            Expr::Piece { of, split, index } => self.fed_on(s, of)?.split(split.as_str()).nth(*index).map(String::from),
+            _ => None,
+        }
     }
 
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
@@ -1252,6 +1416,77 @@ pub(crate) mod tests {
         let holes = Lab::new(&walks).reading(0, Vec::new(), None, Some(producer), scripts).holes(0);
         let sig = at(&holes, &Loc::Header("x-sig".into()));
         assert_eq!((sig.kind, sig.ways.len()), (Kind::Open, 0), "a program that reads what the call does not carry is refused");
+    }
+
+    /// The frame a fixture's sending script calls `fetch` from, as the recording names it.
+    fn the_fetch_frame(script: &str) -> crate::signing::Producer {
+        let line = script.lines().position(|l| l.contains("fetch(")).expect("the fetch line") as u32;
+        let col = script.lines().nth(line as usize).unwrap().find("fetch(").unwrap() as u32;
+        crate::signing::Producer { script: "https://sign.example/s/app.js".into(), at: crate::slice::offset_at(script, line, col).expect("the frame sits in its script"), frame: true }
+    }
+
+    fn stored(local: &[(&str, &str)]) -> crate::sandbox::Storage {
+        crate::sandbox::Storage { local: local.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), session: Default::default() }
+    }
+
+    /// A function that reads the page's world — a cookie of the jar and a seed the page keeps in its storage, neither
+    /// of which the call carries as itself — is cut and kept with each read a hole of its own: the cookie from the
+    /// jar, the seed from the page's storage. Held to each walk with that walk's own seed, and rebuilt for a word and a
+    /// seed neither walk had, as a call feeds it. The site is a fixture here; the engine names none.
+    #[test]
+    fn a_function_that_reads_the_pages_cookie_and_storage_is_cut_with_each_read_a_hole() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  function vid() { var m = document.cookie.match(/(?:^|; )vid=([^;]*)/); return m ? m[1] : ''; }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    var seed = localStorage.getItem('seed') || '';\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + seed + '|' + vid()) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str, seed: &str| {
+            let sig = mix(&format!("{ts}|{q}|{seed}|v_42"));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig), ("cookie", "theme=dark; vid=v_42")], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120", "sd-one"), walked("desk", "1794398401877", "sd-two"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame(SCRIPT)), scripts).stored(vec![Some(stored(&[("seed", "sd-one")])), Some(stored(&[("seed", "sd-two")]))]);
+        let holes = lab.holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways.first().map(|w| w.rung)), (Kind::Function, Some(2)), "refused: {:?}", lab.refusals());
+        let Expr::ProgramReading { source, reads, .. } = the_way(sig) else { panic!("the cut header is not a program with reads: {:?}", the_way(sig)) };
+        let reached: Vec<&route::Reach> = reads.iter().map(|f| &f.read).collect();
+        assert_eq!(reached, [&route::Reach::Local("seed".into()), &route::Reach::Cookie("vid".into())], "the seed and the one cookie it reads, not the jar's other cookie");
+        assert_eq!(reads[0].from, Expr::Stored { area: route::expr::Area::Local, key: "seed".into() });
+        assert_eq!(reads[1].from, Expr::Cookie { name: "vid".into(), here: false });
+        // A call for another word, with the seed and the cookie the node holds now.
+        let ts = "1794398500000";
+        let req = crate::replay::Request { method: "GET".into(), url: url::Url::parse("https://sign.example/api/search?q=teapot").unwrap(), exchange: 0, headers: vec![("x-ts".into(), ts.into())], body: None };
+        let fed = [(route::Reach::Local("seed".into()), Some("sd-three".to_string())), (route::Reach::Cookie("vid".into()), Some("v_43".to_string()))];
+        let made = crate::generated::compute_reading(source, &req, &[], &crate::generated::Environment::default(), &fed).expect("the program runs for a new word");
+        assert_eq!(made, mix(&format!("{ts}|teapot|sd-three|v_43")));
+    }
+
+    /// A function that reads what no source the node holds answers (the page's own markup, here) is refused, and the
+    /// refusal names the read.
+    #[test]
+    fn a_function_that_reads_what_the_node_holds_no_source_for_is_refused_naming_the_read() {
+        if crate::sandbox::runtime().is_none() {
+            eprintln!("no signing runtime on this machine: the test is skipped");
+            return;
+        }
+        const SCRIPT: &str = "(function () {\n  function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n  window.searchSigned = function (q, done) {\n    var ts = String(Date.now());\n    var m = document.querySelector('meta[name=k]');\n    fetch('/api/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + (m ? m.content : 'none')) } }).then(function (r) { return r.json(); }).then(done);\n  };\n})();\n";
+        let walked = |q: &str, ts: &str| {
+            let sig = mix(&format!("{ts}|{q}|k-in-the-markup"));
+            trace(vec![call("GET", &format!("https://sign.example/api/search?q={q}"), &[("x-ts", ts), ("x-sig", &sig)], None, r#"{"results":[]}"#)])
+        };
+        let (first, second) = (walked("lamp", "1794398399120"), walked("desk", "1794398401877"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let scripts = vec![("https://sign.example/s/app.js".to_string(), SCRIPT.to_string())];
+        let lab = Lab::new(&walks).reading(0, Vec::new(), None, Some(the_fetch_frame(SCRIPT)), scripts);
+        let holes = lab.holes(0);
+        let sig = at(&holes, &Loc::Header("x-sig".into()));
+        assert_eq!((sig.kind, sig.ways.len()), (Kind::Open, 0));
+        let refusals = lab.refusals();
+        let (_, why) = refusals.iter().find(|(at, _)| *at == Loc::Header("x-sig".into())).expect("the refusal is said");
+        assert!(why.contains("document.querySelector meta[name=k]"), "it names the read: {why}");
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.

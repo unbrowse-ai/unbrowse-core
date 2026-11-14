@@ -216,6 +216,17 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             ))
             .into_response()
         }
+        // A header made by a function of the site's own that reads the page's world: a cookie the page was given, and
+        // a seed it asked for once and keeps in its storage. Neither is sent as itself; both are mixed in.
+        "signed-reads" => {
+            let visitor = cookie(&headers, "vid").filter(|v| db.lock().expect("the site's state").issued.contains(v)).unwrap_or_else(|| {
+                let v = new_id(&db, "v_");
+                db.lock().expect("the site's state").issued.insert(v.clone());
+                v
+            });
+            let body = page("Search items", "<script src=\"/s/signed-reads.js\"></script>", "searchReading(q, show);");
+            ([(header::SET_COOKIE, format!("vid={visitor}; Path=/"))], body).into_response()
+        }
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -230,6 +241,19 @@ async fn a_script(Path(name): Path<String>) -> Response {
              window.searchSigned = function (q, done) {\n\
                var ts = String(Date.now());\n\
                fetch('/api/signed-own/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q) + mix(q + '|' + ts) } }).then(function (r) { return r.json(); }).then(done);\n\
+             };\n\
+             })();\n"),
+        "signed-reads.js" => js("(function () {\n\
+             function mix(s) { var h = 0x811c9dc5; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; h ^= h >>> 13; } return ('0000000' + (h >>> 0).toString(16)).slice(-8); }\n\
+             function vid() { var m = document.cookie.match(/(?:^|; )vid=([^;]*)/); return m ? m[1] : ''; }\n\
+             function send(q, done) {\n\
+               var ts = String(Date.now());\n\
+               var seed = localStorage.getItem('seed') || '';\n\
+               fetch('/api/signed-reads/search?q=' + encodeURIComponent(q), { headers: { 'x-ts': ts, 'x-sig': mix(ts + '|' + q + '|' + seed + '|' + vid()) } }).then(function (r) { return r.json(); }).then(done);\n\
+             }\n\
+             window.searchReading = function (q, done) {\n\
+               if (localStorage.getItem('seed')) { send(q, done); return; }\n\
+               fetch('/api/signed-reads/seed', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (j) { localStorage.setItem('seed', j.seed); send(q, done); });\n\
              };\n\
              })();\n"),
         "worker.js" => js("onmessage = function (e) { fetch('/api/worker/search?q=' + encodeURIComponent(e.data)).then(function (r) { return r.json(); }).then(function (d) { postMessage(d); }); };\n"),
@@ -291,6 +315,21 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             }
             Json(results(&id, &q)).into_response()
         }
+        "signed-reads" => {
+            let (ts, sig) = (head(&headers, "x-ts").unwrap_or_default(), head(&headers, "x-sig").unwrap_or_default());
+            let visitor = cookie(&headers, "vid").unwrap_or_default();
+            if !site.issued.contains(&visitor) {
+                return refuse("no visitor the site gave a cookie to");
+            }
+            if !now_ish(&ts) {
+                return refuse("the clock reading is not the present");
+            }
+            // The seed is never sent: the signature is good only when it was mixed with a seed the site issued.
+            if !site.issued.iter().filter(|s| s.starts_with("sd_")).any(|seed| sig == mix(&format!("{ts}|{q}|{seed}|{visitor}"))) {
+                return refuse("the signature is not of this request");
+            }
+            Json(results(&id, &q)).into_response()
+        }
         "events" => {
             let body: String = records(&q).iter().map(|r| format!("data: {r}\n\n")).collect();
             ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
@@ -329,6 +368,11 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
             let sid = new_id(&db, "s_");
             db.lock().expect("the site's state").sessions.insert(sid.clone());
             ([(header::SET_COOKIE, format!("sid={sid}; Path=/; HttpOnly"))], Json(json!({ "started": true }))).into_response()
+        }
+        ("signed-reads", "seed") => {
+            let seed = new_id(&db, "sd_");
+            db.lock().expect("the site's state").issued.insert(seed.clone());
+            Json(json!({ "seed": seed })).into_response()
         }
         ("lookup", "suggest") => {
             let name = asked.get("q").cloned().unwrap_or_default();
@@ -532,6 +576,24 @@ mod tests {
         let signed = http.get(format!("{base}/api/signed-standard/search?q=kettle")).header("x-ts", &ts).header("x-sig", sig).send().unwrap();
         assert_eq!(signed.status(), 200);
         assert!(signed.text().unwrap().contains("kettle one"));
+    }
+
+    /// The rows of a value only the site's own code makes check what they are about: a search without it is refused,
+    /// and one made as the page makes it answers.
+    #[test]
+    fn the_site_refuses_a_search_its_own_code_did_not_make() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        // signed-reads: a visitor's cookie and a seed the site issued, mixed in as the page's function mixes them.
+        let page = http.get(format!("{base}/p/signed-reads?q=kettle")).send().unwrap();
+        let vid = page.headers().get("set-cookie").and_then(|v| v.to_str().ok()).and_then(|c| c.split(';').next()).and_then(|c| c.strip_prefix("vid=")).expect("the page gives a visitor cookie").to_string();
+        let seed: Value = http.post(format!("{base}/api/signed-reads/seed")).send().unwrap().json().unwrap();
+        let seed = seed["seed"].as_str().unwrap().to_string();
+        let ask = |sig: &str| http.get(format!("{base}/api/signed-reads/search?q=kettle")).header("cookie", format!("vid={vid}")).header("x-ts", &ts).header("x-sig", sig).send().unwrap().status();
+        assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|{vid}"))), 200, "signed as the page signs");
+        assert_eq!(ask(&mix(&format!("{ts}|kettle||{vid}"))), 403, "signed without the stored seed");
+        assert_eq!(ask(&mix(&format!("{ts}|kettle|{seed}|"))), 403, "signed without the cookie");
     }
 
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
