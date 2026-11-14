@@ -103,6 +103,69 @@ pub struct Exchange {
     pub main_frame: Option<bool>,
 }
 
+thread_local! {
+    /// A learn's decoders for replies no standard reader reads: the programs cut from the scripts that read them
+    /// (`app::learn` fills them from the walk's recording). The last resort of [`Exchange::own_json`] runs them over a
+    /// reply nothing else reads, so a ciphered or obfuscated answer reads as what the page showed — one reading, asked
+    /// by every place that judges a reply. Empty by default: a reply a standard reader reads, and every reply at call
+    /// time, never runs a decoder, so it changes nothing there.
+    static DECODERS: std::cell::RefCell<std::rc::Rc<Vec<String>>> = std::cell::RefCell::new(std::rc::Rc::new(Vec::new()));
+    /// What a decoder made of each reply body it was run over, so a reply read many times in one learn is decoded once.
+    static DECODED_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<serde_json::Value>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// What the page's own code turns `body` into, when a learn set its decoders (`DecodedGuard`): the first decoder whose
+/// output is JSON, cached by body. None when no decoder is set (call time, and every learn with no such reply) or none
+/// reads it. Only reached when every standard reader of `own_json` returned nothing, so a normal reply never runs one.
+fn decoded_overlay(body: &str) -> Option<serde_json::Value> {
+    let decoders = DECODERS.with(|d| d.borrow().clone());
+    if decoders.is_empty() {
+        return None;
+    }
+    if let Some(hit) = DECODED_CACHE.with(|c| c.borrow().get(body).cloned()) {
+        return hit;
+    }
+    let env = crate::generated::Environment::default();
+    let out = decoders.iter().find_map(|prog| {
+        let text = crate::generated::decode(prog, body, &env)?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()
+    });
+    DECODED_CACHE.with(|c| c.borrow_mut().insert(body.to_string(), out.clone()));
+    out
+}
+
+/// Sets `decoders` as the reading of replies no standard reader reads for its lifetime, restoring the previous reading
+/// on drop (and emptying the per-reply cache for the scope). A learn holds it over recognising and building a route,
+/// so every place that asks `own_json` reads a ciphered reply as what the page showed. Nested scopes restore. Empty at
+/// call time and for every normal reply, so it changes nothing there.
+#[must_use]
+pub struct DecodedGuard {
+    decoders: std::rc::Rc<Vec<String>>,
+    cache: std::collections::HashMap<String, Option<serde_json::Value>>,
+}
+
+impl DecodedGuard {
+    pub fn set(decoders: Vec<String>) -> Self {
+        let was = DecodedGuard {
+            decoders: DECODERS.with(|d| d.replace(std::rc::Rc::new(decoders))),
+            cache: DECODED_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        };
+        was
+    }
+
+    /// Whether no decoder was set: no reply of the walk needed the page's own code to read it.
+    pub fn is_empty(&self) -> bool {
+        DECODERS.with(|d| d.borrow().is_empty())
+    }
+}
+
+impl Drop for DecodedGuard {
+    fn drop(&mut self) {
+        DECODERS.with(|d| *d.borrow_mut() = std::mem::take(&mut self.decoders));
+        DECODED_CACHE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.cache));
+    }
+}
+
 impl Exchange {
     /// The response as JSON: the body itself when it is JSON, else the page's
     /// embedded state blob (`<script type="application/json">`). One stored
@@ -135,7 +198,7 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        guarded_json(body).or_else(|| event_stream_json(body)).or_else(|| encoded_json(body))
+        guarded_json(body).or_else(|| event_stream_json(body)).or_else(|| encoded_json(body)).or_else(|| decoded_overlay(body))
     }
 
     /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
@@ -388,6 +451,17 @@ pub fn embedded_json(body: &str) -> Option<String> {
 /// JSON object or list. A site sends an answer this way to keep it out of plain sight, and the page decodes it before
 /// it shows anything. Read from the body alone: it is one run of the encoding's own characters, long enough to hold
 /// something, and what it decodes to is JSON whole. A word, an id or a token decodes to no JSON and is left as it is.
+/// Whether a reply body reads as data by a standard reader as it stands — plain JSON, a guarded or padded answer, an
+/// event stream, or base64 of JSON — ignoring the learn-time decoded overlay. A reply that reads false here is the
+/// site's own to decode (`app::learn::attach_a_decoder`): the overlay must not mask it, so this never calls `own_json`.
+pub fn reads_by_a_standard_reader(body: &str) -> bool {
+    !body.trim().is_empty()
+        && (serde_json::from_str::<serde_json::Value>(body).is_ok()
+            || guarded_json(body).is_some()
+            || event_stream_json(body).is_some()
+            || encoded_json(body).is_some())
+}
+
 pub fn encoded_json(body: &str) -> Option<serde_json::Value> {
     use base64::Engine;
     let text = body.trim();
@@ -887,6 +961,28 @@ mod tests {
         assert_eq!(e.own_json(), Some(serde_json::json!({ "query": "kettle", "n": 2 })));
         assert_eq!(read("image/png", &encoded).response_body, None);
         assert_eq!(read("application/x-msgpack", "AAAA").response_body, None, "bytes that do not open are no body");
+    }
+
+    /// A reply a standard reader reads never reaches a decoder: with a learn's decoder set (one that would turn any
+    /// text into a fixed object), a plain JSON reply still reads as itself, and base64-of-JSON still reads as its
+    /// JSON — the decoded overlay is the last resort of `own_json`, reached only where every standard reader returned
+    /// nothing. A reply none of them read is the only one the decoder reads.
+    #[test]
+    fn a_reply_a_standard_reader_reads_never_reaches_a_decoder() {
+        use base64::Engine;
+        let ex = |body: &str| Exchange {
+            method: "GET".into(), url: "https://shop.example/x".parse().unwrap(), request_headers: vec![], request_body: None,
+            status: 200, response_headers: vec![], response_body: Some(body.into()), response_mime: "text/plain".into(), resource_type: Some("XHR".into()), main_frame: None,
+        };
+        let decoder = "function sign(ctx){ return JSON.stringify({ decoded: true }); }".to_string();
+        let plain = ex("{\"real\":1}");
+        let encoded = ex(&base64::engine::general_purpose::STANDARD.encode("{\"real\":2,\"and\":\"a longer body so it reads as encoded JSON\"}"));
+        let ciphered = ex("@@not-json-not-base64-%%");
+        let _guard = super::DecodedGuard::set(vec![decoder]);
+        let out = (plain.own_json(), encoded.own_json(), ciphered.own_json());
+        assert_eq!(out.0, Some(serde_json::json!({"real": 1})), "a plain JSON reply reads as itself, not the decoder's");
+        assert_eq!(out.1.as_ref().and_then(|v| v.get("real")), Some(&serde_json::json!(2)), "base64 of JSON reads as its JSON, not the decoder's");
+        assert_eq!(out.2, Some(serde_json::json!({"decoded": true})), "only a reply no standard reader reads reaches the decoder");
     }
 
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that

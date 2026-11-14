@@ -334,7 +334,7 @@ mod tests {
         use route::{Answer, Expr, Hole, Slot, Step, Way};
         let hole = Hole { at: route::Place::Query("q".into()), ways: vec![Way { rung: 0, expr: Expr::Slot { name: "q".into(), or: Some("lamp".into()), optional: false } }], over: false, open: false };
         let step = Step { id: "x0".into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes: vec![hole], body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
-        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false }, steps: vec![step] }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![Slot { name: "q".into(), secret: false, example: Some("lamp".into()), choices: Vec::new() }], answer: Answer { step: "x0".into(), page: false, decode: None }, steps: vec![step] }
     }
 
     fn asked(word: &str) -> HashMap<String, String> {

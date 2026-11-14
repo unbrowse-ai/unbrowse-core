@@ -239,7 +239,7 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         steps.insert(next, step);
     }
     let steps: Vec<route::Step> = steps.into_values().collect();
-    let tests: Vec<route::Test> = tests.into_values().collect();
+    let mut tests: Vec<route::Test> = tests.into_values().collect();
     let mut slots: Vec<route::Slot> = Vec::new();
     for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
         if let Expr::Slot { name, or, .. } = expr {
@@ -250,7 +250,17 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     }
     // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
     let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
-    let mut body = route::Route { v: route::VERSION, tests, plan: None, meaning: Default::default(), site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } };
+    // A reply the standard readers cannot read, that the site's own code unpacks: the decoder cut from the script
+    // that read it, run over the reply at call time. The sending script's hash is noted on the answer step's test.
+    let decode = (!page).then(|| lab.decoder(at)).flatten();
+    if let Some((_, Some(sha))) = &decode {
+        if let Some(test) = tests.iter_mut().find(|t| t.step == step_id(at)) {
+            if !test.over_scripts.contains(sha) {
+                test.over_scripts.push(sha.clone());
+            }
+        }
+    }
+    let mut body = route::Route { v: route::VERSION, tests, plan: None, meaning: Default::default(), site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page, decode: decode.map(|(d, _)| d) } };
     // What its values mean, read from what the search found before any proposer is asked: each slot's kind by what
     // its ways do with it (a slot a way reads as a date is a date; one looked up in the site's table takes the
     // table's words, its choices), and the answer's records, read from its reply on every walk that made it.
@@ -488,18 +498,43 @@ pub struct ByExample {
 /// body, whose string literals the digest search may hash a signature over (`slice::literals`). Err: why no body was
 /// written.
 pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool, recording: Option<&crate::recording::Recording>) -> Result<ByExample, String> {
+    body_by_example_stored(first, page, others, is_target, recording, &[])
+}
+
+/// What a walk's page kept in its storage for the page's own origin, as its recording holds it: what the page had
+/// when it settled, with what it stored by the end beside it (a key written after the page settled is still one its
+/// later call could read). None when the recording holds neither.
+pub fn storage_when_called(recording: &crate::recording::Recording, page: &str) -> Option<crate::sandbox::Storage> {
+    let origin = url::Url::parse(page).ok()?.origin().ascii_serialization();
+    let (settle, end) = (recording.storage_at("settle", &origin), recording.storage_at("end", &origin));
+    if settle.is_none() && end.is_none() {
+        return None;
+    }
+    let mut out = crate::sandbox::Storage::default();
+    for snap in [end, settle].into_iter().flatten() {
+        out.local.extend(snap.local.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out.session.extend(snap.session.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Some(out)
+}
+
+/// [`body_by_example`], with what each other walk's page kept in its storage (`others_stored`, in the order of
+/// `others`; a missing entry is a walk whose recording held none): a function of the sending script that reads the
+/// page's storage is held to each walk with its own.
+pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool, recording: Option<&crate::recording::Recording>, others_stored: &[Option<crate::sandbox::Storage>]) -> Result<ByExample, String> {
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
     let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
     // A walk with no page of its own was asked nothing that can be read, and is no sighting.
-    let again: Vec<(Trace, Vec<(String, String)>)> = others
+    let again: Vec<(Trace, Vec<(String, String)>, Option<crate::sandbox::Storage>)> = others
         .iter()
-        .map(|other| crate::graph::without_its_door(other, &is_target))
-        .filter_map(|other| {
+        .enumerate()
+        .map(|(n, other)| (crate::graph::without_its_door(other, &is_target), others_stored.get(n).cloned().flatten()))
+        .filter_map(|(other, stored)| {
             let page = other.exchanges.iter().find(|e| e.is_main_document())?.url.clone();
             let asked = crate::lab::sighting::asked_again(&walked, &asked, &page);
-            Some((other, asked))
+            Some((other, asked, stored))
         })
         .collect();
     // With no other walk, one sighting says what one walk can: the asked value's places are the caller's, a value an
@@ -507,7 +542,8 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
     // open (`synth::Lab::holes`), for a second sighting to settle. The first ask is answered from this body, and a door
     // that refuses the second walk leaves it standing.
     let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
-    walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
+    walks.extend(again.iter().map(|(trace, asked, _)| Walk { trace, asked: asked.clone(), session: 1 }));
+    let stores: Vec<Option<crate::sandbox::Storage>> = std::iter::once(recording.and_then(|r| storage_when_called(r, page))).chain(again.iter().map(|(_, _, stored)| stored.clone())).collect();
     let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
     // What the recording says of the target call, matched by what it sent (the lab's trace has its doors struck out,
     // so its indices are not the recording's): the script that sent it and its string literals (constants a digest
@@ -547,13 +583,14 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
             Some(crate::slice::tables(&String::from_utf8_lossy(rec.body(script.sha256.as_deref()?)?)))
         })
         .unwrap_or_default();
-    let mut lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured());
-    // What the first walk's page kept in its storage, as its recording holds it for the page's own origin: a value
-    // the call sends that the page held there is the storage's.
-    if let Some(storage) = recording.and_then(|rec| page_storage(rec, &walked)) {
-        lab = lab.storing(0, storage);
-    }
+    // What each walk's page kept in its storage when it made the call (`storage_when_called`): a value the call
+    // sends that the page held there is the storage's, and a cut function that reads the storage is held to it.
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
+    // A function cut from the sending script and refused says why, naming the read the node has no source for.
+    for (loc, why) in lab.refusals() {
+        eprintln!("   [route] {} left open: {why}", place_of(&loc));
+    }
     // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
     // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.
     // Say it once, naming the places, when a sender was in hand and a runtime would have been the only thing to try.
@@ -565,14 +602,6 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
     }
     let graph = crate::body::to_graph(&body);
     Ok(ByExample { body, graph })
-}
-
-/// What the page at `page` kept in its storage as its walk's recording holds it: the snapshot of the page's own
-/// origin taken last (at the walk's end, else when it settled). None when the recording kept none.
-pub fn page_storage(recording: &crate::recording::Recording, page: &url::Url) -> Option<crate::sandbox::Storage> {
-    let origin = page.origin().ascii_serialization();
-    let snapshot = recording.storage_at("end", &origin).or_else(|| recording.storage_at("settle", &origin))?;
-    Some(crate::sandbox::Storage { local: snapshot.local.clone().into_iter().collect(), session: snapshot.session.clone().into_iter().collect() })
 }
 
 /// The line a learn says when it has no JavaScript runtime and so searched the sending script neither for the

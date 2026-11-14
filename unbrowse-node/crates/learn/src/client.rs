@@ -142,7 +142,9 @@ impl RouteClient {
     pub fn with_body(mut self, stored: unbrowse_route::Route) -> Self {
         let laid = crate::body::overlay(&self.graph, Some(&stored));
         let body = laid.body;
-        let unrun = if laid.laid.is_empty() {
+        // The site's own code unpacks the reply: the body holds the decoder a graph cannot, so it runs even when its
+        // request holes are all the graph can say (`body::overlay` carried the decoder onto it).
+        let unrun = if laid.laid.is_empty() && body.answer.decode.is_none() {
             Some("nothing is left of it that the graph cannot say".to_string())
         } else {
             body.refused().or_else(|| (body.steps.last().map(|s| s.id.as_str()) != Some(body.answer.step.as_str())).then(|| format!("its answer {} is not its last step", body.answer.step)))
@@ -993,6 +995,8 @@ impl RouteClient {
             Err(e) => return (Err(e), ledger),
         };
         self.made.answered(run.rungs.clone());
+        // A reply the site's own code unpacks was turned into its answer by the replay (`replay::run`), which counts the
+        // decoder's rung on the answer's step: the target here is already what the page read.
         let body = run.target.response_body.as_deref().unwrap_or_default();
         let content_type = run.target.response_header("content-type").unwrap_or(&run.target.response_mime).to_string();
         // The route's target is the site's page, or a piece of one (its results are rendered into the HTML): answer

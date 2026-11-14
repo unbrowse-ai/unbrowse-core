@@ -118,6 +118,94 @@ pub enum Expr {
     /// step's test, so a deploy that changes it is seen. The first record that fits, in the table's order; none that
     /// fits stops the call, as a word the site does not list.
     Lookup { rows: Vec<serde_json::Value>, fits: Fits, take: String },
+    /// A program of the site's own whose reads of the page's world are holes of their own: each thing it read when it
+    /// ran in the page (a cookie, a stored key, the browser's name) is made by its own expression at call time from a
+    /// source the node holds, and handed to the program as the page would have had it. So the program reads what the
+    /// node's session holds, and a read the node cannot answer is known before the program runs. Private, as
+    /// [`Expr::Program`] is.
+    ProgramReading {
+        source: String,
+        reads: Vec<Feed>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<serde_json::Value>,
+    },
+
+    // Searches.
+    /// A value the page searched for rather than made (a proof of work): the least count from zero, in decimal, such
+    /// that the `algo` digest of `before`, the count and `after` starts with `zeros` zero hexadecimal digits. Any such
+    /// count is one the condition accepts, so the evaluator finds its own; the work is bounded ([`most_tries`]), and a
+    /// search past the bound needs the page's own code (rung 2).
+    Solve {
+        algo: Algo,
+        before: Box<Expr>,
+        #[serde(default = "nothing_text", skip_serializing_if = "is_nothing_text")]
+        after: Box<Expr>,
+        zeros: u32,
+    },
+}
+
+fn nothing_text() -> Box<Expr> {
+    Box::new(Expr::text(""))
+}
+
+fn is_nothing_text(e: &Expr) -> bool {
+    matches!(e, Expr::Text { is } if is.is_empty())
+}
+
+/// The most zeros a search is held to: past six hexadecimal digits the work is more than a call waits for.
+pub const MOST_ZEROS: u32 = 6;
+
+/// How many counts a search for `zeros` leading zeros tries before it stops: 64 times the number it takes on average,
+/// so a search fails by chance once in e^64.
+pub fn most_tries(zeros: u32) -> u64 {
+    16u64.saturating_pow(zeros.min(MOST_ZEROS)).saturating_mul(64)
+}
+
+/// How many zero hexadecimal digits `digest` opens with.
+pub fn leading_zeros(digest: &str) -> u32 {
+    digest.chars().take_while(|c| *c == '0').count() as u32
+}
+
+/// The least count from zero whose digest, between `before` and `after`, opens with `zeros` zeros, within
+/// [`most_tries`]. None past the bound, or for more zeros than [`MOST_ZEROS`].
+pub fn solve(algo: Algo, before: &str, after: &str, zeros: u32) -> Option<u64> {
+    if zeros > MOST_ZEROS {
+        return None;
+    }
+    (0..most_tries(zeros)).find(|n| leading_zeros(&algo.hash(&format!("{before}{n}{after}"))) >= zeros)
+}
+
+/// One read a program makes of the page's world, and the expression that answers it at call time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub read: Reach,
+    pub from: Expr,
+}
+
+/// What of the page's world a program reads. The list is closed: a read the evaluator does not know refuses the body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "of", content = "key", rename_all = "snake_case")]
+pub enum Reach {
+    /// A cookie of the page's, by name, as `document.cookie` lists it.
+    Cookie(String),
+    /// A key of the page's local storage.
+    Local(String),
+    /// A key of the page's session storage.
+    Session(String),
+    /// A property of the browser's `navigator`, by name.
+    Navigator(String),
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reach::Cookie(name) => write!(f, "the cookie {name}"),
+            Reach::Local(key) => write!(f, "localStorage {key}"),
+            Reach::Session(key) => write!(f, "sessionStorage {key}"),
+            Reach::Navigator(name) => write!(f, "navigator.{name}"),
+        }
+    }
 }
 
 /// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
@@ -458,6 +546,11 @@ pub trait World {
     fn program(&mut self, _source: &str, _sent: &Built) -> Option<String> {
         None
     }
+    /// The value a program makes for the request as it stands, given what each of its reads came to (None: the page
+    /// would have found nothing there). None from a world that runs no programs.
+    fn program_reading(&mut self, _source: &str, _sent: &Built, _fed: &[(Reach, Option<String>)]) -> Option<String> {
+        None
+    }
 }
 
 /// What an expression came to.
@@ -588,6 +681,12 @@ impl Expr {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
             }
+            Expr::Solve { before, after, .. } if into_digests => {
+                before.gather(into_digests, out);
+                after.gather(into_digests, out);
+            }
+            // What a program reads is handed to it, not sent.
+            Expr::ProgramReading { reads, .. } if into_digests => reads.iter().for_each(|f| f.from.gather(into_digests, out)),
             _ => {}
         }
     }
@@ -620,6 +719,11 @@ impl Expr {
                 key.rename_steps(rename);
                 of.rename_steps(rename);
             }
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_steps(rename)),
+            Expr::Solve { before, after, .. } => {
+                before.rename_steps(rename);
+                after.rename_steps(rename);
+            }
             _ => {}
         }
     }
@@ -649,12 +753,12 @@ impl Expr {
 
     /// Whether the expression reads the request it is part of, so it can only be worked out once the rest is built.
     pub fn reads_the_request(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Sent { .. } | Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Whether the expression holds a program.
     pub fn holds_code(&self) -> bool {
-        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. }))
+        self.all().into_iter().any(|e| matches!(e, Expr::Program { .. } | Expr::ProgramReading { .. }))
     }
 
     /// Works the expression out.
@@ -793,6 +897,22 @@ impl Expr {
             Expr::Format { of, read, write } => match of.eval(cx)? {
                 Is(v) => Is(crate::format::reformat(&v, read, write).ok_or_else(|| Why::Unread(v.chars().take(40).collect()))?),
                 other => other,
+            },
+            Expr::ProgramReading { source, reads, .. } => {
+                let sent = cx.sent.ok_or(Why::Unbuilt)?;
+                let mut fed = Vec::with_capacity(reads.len());
+                for feed in reads {
+                    let mut inner = Cx { world: &mut *cx.world, host: cx.host, sent: Some(sent) };
+                    fed.push((feed.read.clone(), match feed.from.eval(&mut inner)? {
+                        Is(v) => Some(v),
+                        Unset | Absent => None,
+                    }));
+                }
+                Is(cx.world.program_reading(source, sent, &fed).ok_or(Why::Needs(2))?)
+            }
+            Expr::Solve { algo, before, after, zeros } => match (before.eval(cx)?, after.eval(cx)?) {
+                (Is(b), Is(a)) => Is(solve(*algo, &b, &a, *zeros).ok_or(Why::Needs(2))?.to_string()),
+                (Is(_), other) | (other, _) => other,
             },
         })
     }

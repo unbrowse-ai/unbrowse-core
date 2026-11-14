@@ -250,7 +250,7 @@ mod tests {
         ];
         let holes = ways.into_iter().enumerate().map(|(i, w)| route::Hole { at: route::Place::Query(format!("k{i}")), ways: vec![w], over: false, open: false }).collect();
         let step = route::Step { id: "x0".into(), method: "GET".into(), url: "https://shop.example/api".into(), holes, body: None, expect: 200, script: None, page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: None };
-        let body = route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![slot("when", "2026-03-04"), slot("city", "Lisbon"), slot("q", "red lamp"), slot("at", "09:30"), slot("unused", "x")], steps: vec![step], answer: route::Answer { step: "x0".into(), page: false }, tests: Vec::new(), plan: None, meaning: Default::default() };
+        let body = route::Route { v: route::VERSION, site: "shop.example".into(), slots: vec![slot("when", "2026-03-04"), slot("city", "Lisbon"), slot("q", "red lamp"), slot("at", "09:30"), slot("unused", "x")], steps: vec![step], answer: route::Answer { step: "x0".into(), page: false, decode: None }, tests: Vec::new(), plan: None, meaning: Default::default() };
         let (kinds, choices) = kinds(&body);
         assert_eq!(kinds, BTreeMap::from([("when".into(), Kind::Date), ("city".into(), Kind::Listed), ("q".into(), Kind::Text), ("at".into(), Kind::Time)]));
         assert_eq!(choices["city"], vec!["Lisbon".to_string(), "Oslo".to_string()]);
