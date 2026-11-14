@@ -1756,6 +1756,10 @@ fn spaced_with(mut route: Route, walked: &str, answers: &mut impl FnMut(&unbrows
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
         return route;
     }
+    // Held, the route is left as learned, as it is when the site answers no writing.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::spaced_with") {
+        return route;
+    }
     let Some(step) = route.graph.steps.len().checked_sub(1) else { return route };
     // The route as it was learned: what comes back unless the site answers another writing.
     let learned = route.clone();
@@ -1847,6 +1851,10 @@ fn held_where_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_learn::G
     use unbrowse_learn::graph::{Class, Held, Written};
     use unbrowse_learn::Loc;
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return route;
+    }
+    // Held, nothing is proposed: the route is as it would be had the site not answered.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::held_where_with") {
         return route;
     }
     let Some(step) = route.graph.steps.len().checked_sub(1) else { return route };
@@ -2219,6 +2227,9 @@ fn hears_with(route: &Route, asked: &[String], answers: &mut impl FnMut(&unbrows
     if probed.is_empty() {
         return Hears::Unasked("none of its inputs is a word the page was asked");
     }
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::hears_with") {
+        return Hears::Unasked("the node asks no made-up value (UNBROWSE_NO_NONSENSE)");
+    }
     let walked: HashMap<String, String> = route.inputs.iter().filter_map(|i| i.default.clone().map(|d| (i.name.clone(), d))).collect();
     let Some(first) = answers(&route.graph, &walked) else { return Hears::Unasked("it did not answer as the walk asked it") };
     let walked_words: Vec<&str> = probed.iter().filter_map(|i| i.default.as_deref()).collect();
@@ -2274,6 +2285,10 @@ fn the_calls_address_with(mut route: Route, answers: &mut impl FnMut(&unbrowse_l
     use unbrowse_learn::graph::Class;
     use unbrowse_learn::Loc;
     if route.write || route.socket.is_some() || route.graph.steps.iter().any(|s| s.is_page_signed()) {
+        return route;
+    }
+    // Held, nothing is concluded: every piece stays the caller's, as when both fail or both answer.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::the_calls_address_with") {
         return route;
     }
     let Some(target) = route.graph.steps.last() else { return route };
@@ -10809,14 +10824,13 @@ mod own_ask_tests {
 
     /// A plain GET route on `site` that takes one word, `q`, in its query.
     fn a_route_on(site: &str) -> Route {
-        serde_json::from_value(serde_json::json!({
-            "id": "held", "site": site, "what": "w", "method": "GET", "path": "/api/search",
-            "root": format!("https://{site}/"), "inputs": [], "steps": 1, "browser_assisted": false,
-            "write": false, "provisional": false, "learned_at": 1,
-            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/search?q=rust"), "needs_browser": false,
-                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" }] }], "provisional": false }
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": format!("https://{site}/api/search?q={{q}}"), "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "rust" }] }]
         }))
-        .unwrap()
+        .unwrap();
+        Route::from_graph("held".into(), "search".into(), format!("https://{site}/search?q=rust"), graph).unwrap()
     }
 
     /// A second look that is held walks nothing and asks nothing, says so once, and leaves no site waiting for its
@@ -10830,5 +10844,36 @@ mod own_ask_tests {
         let ((), said) = holding(Ask::SecondLook, || verify_learned(&Walks::default(), url, "search", "You", "no-such-walk", &route, None));
         assert_eq!(said, vec!["   [own-ask] held: second-look at learn::verify_learned".to_string()]);
         assert!(!verifying(url), "no later ask waits for a verdict that never comes");
+    }
+
+    /// A held nonsense probe sends the site no made-up value, and each probe gives the answer it gives when it could
+    /// not tell: the route as learned, an unasked hearing, no piece of the address taken from the caller.
+    #[test]
+    fn a_held_nonsense_probe_asks_nothing_and_concludes_nothing() {
+        let route = a_route_on("nonsense-held.example");
+        let mut asked = 0;
+        let ((), said) = holding(Ask::Nonsense, || {
+            let mut answers = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                Some(serde_json::json!({ "items": ["one"] }))
+            };
+            assert!(matches!(hears_with(&route, &["rust".to_string()], &mut answers), Hears::Unasked(_)));
+            assert_eq!(serde_json::to_value(spaced_with(route.clone(), "", &mut answers)).unwrap(), serde_json::to_value(&route).unwrap());
+            assert_eq!(serde_json::to_value(held_where_with(route.clone(), &mut answers)).unwrap(), serde_json::to_value(&route).unwrap());
+            let mut answered = |_: &unbrowse_learn::Graph, _: &HashMap<String, String>| {
+                asked += 1;
+                true
+            };
+            assert_eq!(serde_json::to_value(the_calls_address_with(route.clone(), &mut answered)).unwrap(), serde_json::to_value(&route).unwrap());
+            let mut status_of = |_: &str| {
+                asked += 1;
+                Some(404)
+            };
+            let in_path = vec![("part1".to_string(), "search".to_string()), ("part2".to_string(), "rust".to_string())];
+            assert!(trial::of_the_address("https://nonsense-held.example/search/rust", &in_path, &[], &mut status_of).is_empty());
+        });
+        assert_eq!(asked, 0, "no made-up value reached the site");
+        let at: Vec<&str> = said.iter().filter_map(|l| l.strip_prefix("   [own-ask] held: nonsense at ")).collect();
+        assert_eq!(at, ["learn::hears_with", "learn::spaced_with", "learn::held_where_with", "learn::the_calls_address_with", "learn::trial::of_the_address"]);
     }
 }

@@ -2,6 +2,7 @@
 //! else: an A/B of those asks runs arm A with no switch set (today's node) and arm B with all of them held.
 //!
 //! - `UNBROWSE_NO_SECOND_LOOK`: the second walk a just-learned route is held to (`verify_learned`).
+//! - `UNBROWSE_NO_NONSENSE`: the probes that send the site a made-up value to see whether a call hears its caller.
 //!
 //! A switch set to anything but empty or `0` holds its family. A held ask is skipped where it would be made, and one
 //! line says so (`   [own-ask] held: <family> at <function>`) on the node's log, so the x-ray and the A/B can count it.
@@ -10,6 +11,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
     SecondLook,
+    Nonsense,
 }
 
 impl Ask {
@@ -17,6 +19,7 @@ impl Ask {
     pub fn switch(self) -> &'static str {
         match self {
             Ask::SecondLook => "UNBROWSE_NO_SECOND_LOOK",
+            Ask::Nonsense => "UNBROWSE_NO_NONSENSE",
         }
     }
 
@@ -24,6 +27,7 @@ impl Ask {
     pub fn family(self) -> &'static str {
         match self {
             Ask::SecondLook => "second-look",
+            Ask::Nonsense => "nonsense",
         }
     }
 }
@@ -82,7 +86,7 @@ mod tests {
     use super::*;
 
     /// Every family a switch holds.
-    const EVERY: &[Ask] = &[Ask::SecondLook];
+    const EVERY: &[Ask] = &[Ask::SecondLook, Ask::Nonsense];
 
     #[test]
     fn the_switch_is_off_unless_set() {
