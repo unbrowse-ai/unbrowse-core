@@ -1186,6 +1186,14 @@ class Reader:
         self.made_cache[p] = (st, out)
         return out
 
+    def cost(self, g):
+        """What the group's homes cost (`cost_of`), the log read once per change."""
+        st = stamp_of([self.log] if self.log else [])
+        hit = getattr(self, 'cost_cache', None)
+        if not hit or hit[0] != st:
+            self.cost_cache = hit = (st, cost_lines(self.log))
+        return [cost_of(h['home'], hit[1], self.made(h['home']), self.sent(h['home'])) | {'label': h['label']} for h in g['homes']]
+
     def learns(self):
         """The node's log, read once per change."""
         if not self.log: return []
@@ -1382,7 +1390,7 @@ class Reader:
             for k, v in list((x.get('counts') or {}).items()) + list((x.get('found') or {}).items()): totals[k] = totals.get(k, 0) + v
         return {'now': time.time(), 'layers': LAYERS, 'rungs': RUNGS, 'flags': FLAGS, 'levels': list(X.LEVELS), 'rule': BROWSER_RULE, 'known_ops': sorted(known_ops()),
                 'wire_kinds': {k: v[0] for k, v in XW.KINDS.items()}, 'groups': [{k: v for k, v in x.items() if k != 'homes'} | {'homes': len(x['homes']), 'version': self.version(x)} for x in gs], 'group': g['key'] if g else None,
-                'summaries': {g['key']: sums} if g else {}, 'totals': {g['key']: totals} if g else {}, 'pick': pick, 'with_source': False, 'log': self.log,
+                'summaries': {g['key']: sums} if g else {}, 'totals': {g['key']: totals} if g else {}, 'cost': {g['key']: self.cost(g)} if g else {}, 'pick': pick, 'with_source': False, 'log': self.log,
                 'captures': self.captures if self.captures and os.path.isdir(self.captures) else None, 'engine': eng, 'legend': legend_sources(rs)}
 
     def detail(self, key, with_source=False):
@@ -1405,7 +1413,62 @@ class Reader:
             out['routes'][g['key']] = public(rs, with_source)
         out['engine'] = self.engine_for(drawn)
         out['legend'] = legend_sources(drawn)
+        out['cost'] = {g['key']: self.cost(g) for g in chosen}
         return out
+
+
+# The budgets the cost strip holds a home to (docs/PERFORMANCE.md): each a count or a size, over which it is flagged.
+COST_BUDGETS = {
+    'browsers_left': (0, 'browsers a stopped node of this home left running (browsers-launched records whose launcher is gone)'),
+    'launches_per_walk': (1, 'browsers launched per walk of a page: the walk, plus each probe the A/B keeps'),
+    'sent_per_call': (1, 'requests sent to the site per call (sent.jsonl lines over made.jsonl calls)'),
+    'reply_bytes_max': (12000, 'the largest reply an agent was sent (bytes of its text)'),
+}
+
+
+def cost_lines(log):
+    """The node log's cost lines, counted: walks begun (`eye … started`), browsers launched (`browser {…}`) and each
+    reply's size by tool (`reply {…}`). Names and sizes only; the log holds no value here."""
+    out = {'walks': 0, 'launches': 0, 'replies': {}}
+    if not log: return out
+    try:
+        with open(log, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if line.startswith('eye ') and '"kind":"started"' in line: out['walks'] += 1
+                elif line.startswith('browser {') and '"launched"' in line: out['launches'] += 1
+                elif line.startswith('reply {'):
+                    try: r = json.loads(line[6:])
+                    except ValueError: continue
+                    out['replies'].setdefault(r.get('tool') or '?', []).append(int(r.get('bytes') or 0))
+    except OSError: pass
+    return out
+
+
+def _alive(pid):
+    try: os.kill(int(pid), 0); return True
+    except (OSError, ValueError, TypeError): return False
+
+
+def cost_of(home, lines, made, sent):
+    """One home's cost, against its budgets: page loads, launches, calls and what they sent, reply sizes, and browsers
+    a dead node left. Each over its budget is a flag."""
+    left = 0
+    rdir = os.path.join(home, 'browsers-launched')
+    for name in (os.listdir(rdir) if os.path.isdir(rdir) else []):
+        try:
+            with open(os.path.join(rdir, name), encoding='utf-8') as f: r = json.load(f)
+        except (OSError, ValueError): continue
+        if not _alive(r.get('owner')) and _alive(r.get('browser')): left += 1
+    calls = sum(len(v) for v in made.values())
+    replies = [b for v in lines['replies'].values() for b in v]
+    c = {'walks': lines['walks'], 'launches': lines['launches'], 'calls': calls, 'sent': len(sent), 'browsers_left': left,
+         'launches_per_walk': round(lines['launches'] / lines['walks'], 2) if lines['walks'] else 0,
+         'sent_per_call': round(len(sent) / calls, 2) if calls else 0,
+         'reply_bytes_max': max(replies) if replies else 0,
+         'reply_bytes_median': sorted(replies)[len(replies) // 2] if replies else 0,
+         'replies_by_tool': {k: {'n': len(v), 'max': max(v)} for k, v in lines['replies'].items()}}
+    c['over'] = [{'field': k, 'value': c[k], 'budget': b, 'why': why} for k, (b, why) in COST_BUDGETS.items() if c[k] > b]
+    return c
 
 
 def summary(m, engine_stamp=None):
@@ -1429,6 +1492,7 @@ def summary(m, engine_stamp=None):
             'graph': bool(m.get('graph')), 'counts': m['counts'], 'found': m['found'], 'flags': [{k: f.get(k) for k in ('kind', 'on', 'n', 'why')} for f in m['flags']],
             'made': m.get('made') and {k: m['made'].get(k) for k in ('ok', 'rung', 'browser', 'ms')},
             'calls': [[c.get('ok'), c.get('rung'), c.get('browser'), c.get('ms')] for c in m.get('calls') or []],
+            'ms_median': (lambda ms: sorted(ms)[len(ms) // 2] if ms else None)([c['ms'] for c in m.get('calls') or [] if isinstance(c.get('ms'), (int, float))]),
             'ceiling': m.get('ceiling') and {'value': m['ceiling'].get('value'), 'row': m['ceiling'].get('row')}, 'floor': m.get('floor'), 'holes': holes, 'layers': layers,
             'steps': [[st['n'], st['method'], cut_words(st['path'], 48), st.get('ran'), worst((st.get('findings') or []) + [f for h in st['holes'] for f in h.get('findings') or []]),
                        sum(1 for h in st['holes'] if h['flags'])] for st in m['steps']],
