@@ -173,7 +173,10 @@ pub(crate) fn asked_plainly(graph: &unbrowse_learn::Graph, values: &HashMap<Stri
 /// no page makes its call, and the site has shown it hears its caller (two values, two answers), so it is not a
 /// route that answers its walked request alone.
 fn stands_by_itself(route: &store::Route) -> bool {
-    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty()
+    // A route whose answer only the site's own code reads (a decoder on its body) cannot be asked plainly: a plain
+    // client has no body, so it would read the raw ciphered reply. Such a route is run with its body.
+    let decodes = route.body.as_ref().is_some_and(|b| b.answer.decode.is_some());
+    !route.write && route.socket.is_none() && !route.browser_assisted && !route.graph.steps.iter().any(|s| s.is_page_signed()) && route.heard.probed && route.heard.deaf.is_empty() && !decodes
 }
 
 /// Whether a failed call is the site saying, in its plainest way, that nothing is at the address this value made: a

@@ -877,6 +877,9 @@ pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
     let mut body = from_graph(graph, stored.map_or("", |b| b.site.as_str()));
     let (mut laid, mut dropped) = (Vec::new(), Vec::new());
     let Some(stored) = stored else { return Overlaid { body, laid, dropped } };
+    // The site's own code unpacks the reply: the decoder is the body's, not the graph's (a graph has no decoder), so
+    // it is carried onto the rebuilt body and is a reason the body runs (`with_body`), whatever its request holes are.
+    body.answer.decode = stored.answer.decode.clone();
     // Each stored step is the graph's step that is the same call: the two learners number one walk's calls otherwise
     // (the classifier counts only the calls it keeps), so a step is known by what it asks, in the walk's order.
     let mut taken: Vec<usize> = Vec::new();

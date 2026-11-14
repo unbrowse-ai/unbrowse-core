@@ -851,8 +851,15 @@ fn run(
         }
     }
     if let Some(expected) = last.response_shape.as_ref().filter(|_| !found_nothing) {
-        // Read as the recording was: a page's answer is the data embedded in its HTML.
-        let got = target.json_body_like(Some(expected)).map(|v| shape(&v));
+        // Read as the recording was: a page's answer is the data embedded in its HTML, and a reply the site's own
+        // code unpacks (`Answer::decode`) is read as what it was turned into — the shape was recorded of that.
+        let decoded = match requests {
+            Requests::Body(body) => body.answer.decode.as_ref().and_then(|d| {
+                crate::generated::decode(&d.source, target.response_body.as_deref().unwrap_or_default(), &fetch.environment()).and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            }),
+            _ => None,
+        };
+        let got = decoded.map(|v| shape(&v)).or_else(|| target.json_body_like(Some(expected)).map(|v| shape(&v)));
         if !got.as_ref().is_some_and(|g| answers_like(expected, g)) {
             return Err(ReplayError::ShapeMismatch { expected: expected.clone(), got: got.unwrap_or(Value::Null) });
         }
