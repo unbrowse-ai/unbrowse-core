@@ -45,6 +45,11 @@ class H(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get('content-length') or 0)) or b'{}')
         q = urllib.parse.urlsplit(body.get('url', '')).query
         value = (urllib.parse.parse_qsl(q) or [('', '')])[0][1]
+        # A background try of the page, as the node starts one behind a learn: its own browser, its own profile under
+        # the node's temp folder, in a session of its own (it outlives the node unless something stops it).
+        tries = os.path.join(os.environ.get('TMPDIR', HOME), 'unbrowse-node-tries', 'try1', 'profile')
+        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(900)', '--user-data-dir=' + tries], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             ctl = json.load(open(CONTROL))
         except (OSError, ValueError, TypeError):

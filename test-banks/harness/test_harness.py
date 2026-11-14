@@ -41,7 +41,7 @@ class Fake(unittest.TestCase):
         write(self.signing, '#!/bin/sh\nexit 0\n')
         os.chmod(self.signing, 0o755)
         self.control({})
-        self.env = dict(os.environ, HARNESS_ROOT=self.root, CHROME='/usr/bin/true', HARNESS_QUIET_S='1', HARNESS_SETTLE_S='3')
+        self.env = dict(os.environ, HARNESS_NO_HEAVY='1', HARNESS_MAX_LOAD='1000', HARNESS_ROOT=self.root, CHROME='/usr/bin/true', HARNESS_QUIET_S='1', HARNESS_SETTLE_S='3')
 
     def tearDown(self):
         for p in scoped.naming(self.tmp):
@@ -67,12 +67,12 @@ class Fake(unittest.TestCase):
     def scope_dirs(self, path):
         return [e['dir'] for e in self.events(path) if e['ev'] == 'scope.started']
 
-    def wait_started(self, path, key, timeout=120):
+    def wait_started(self, path, key, timeout=120, browsers=0):
         end = time.time() + timeout
         while time.time() < end:
             if any(e['ev'] == 'step.started' and e['key'] == key for e in self.events(path)):
                 dirs = self.scope_dirs(path)
-                if dirs and len(scoped.naming(dirs[-1] + '/home')) >= 2:  # the node and its browsers are up
+                if dirs and len(scoped.naming(dirs[-1] + '/home')) >= 2 and len(scoped.browsers_under(dirs[-1])) >= browsers:  # the node and its browsers are up
                     return dirs[-1]
             time.sleep(0.5)
         self.fail('%s never started' % key)
@@ -84,8 +84,7 @@ class Fake(unittest.TestCase):
         rid, path = self.new()
         self.control({'stall_on': 'flask', 'stall_s': 120})  # pypi.org's second value
         p = subprocess.Popen([HARNESS, 'resume', rid], env=self.env, stdout=subprocess.PIPE, text=True)
-        d = self.wait_started(path, 'bank:pypi.org/second')
-        time.sleep(1)
+        d = self.wait_started(path, 'bank:pypi.org/second', browsers=3)  # the node's two, and the try the ask started
         p.send_signal(signal.SIGTERM)
         out, _ = p.communicate(timeout=60)
         self.assertEqual(p.returncode, 30)
@@ -97,6 +96,11 @@ class Fake(unittest.TestCase):
         stopped = [e for e in self.events(path) if e['ev'] == 'scope.stopped' and e['key'] == 'bank:pypi.org/second']
         self.assertEqual((stopped[0]['left'], stopped[0]['removed']), (0, True))
         self.assertGreaterEqual(stopped[0]['stopped'], 3)  # the node, its child browser and the detached one
+        # No orphaned browser, counted by profile: the node's, the detached one and the background try's under
+        # tmp/unbrowse-node-tries/*/profile were all there at the close, and none is left.
+        self.assertGreaterEqual(stopped[0]['browsers_before'], 3)
+        self.assertEqual(stopped[0]['browsers_left'], 0)
+        self.assertEqual(scoped.browsers_under(d), [])
         code, st, _ = self.h('status', rid)
         self.assertEqual(st[0]['interrupted'], ['bank:pypi.org/second'])
         self.assertEqual(st[0]['next'], 'bank:pypi.org/second')
@@ -137,6 +141,35 @@ class Fake(unittest.TestCase):
         self.assertEqual((lines[0]['outcome'], lines[0].get('which'), code), ('budget_spent', 'wall_s', 18), (lines, err))
         self.assertEqual(lines[0]['scope_left'], 0)
 
+    def test_a_finished_step_leaves_no_browser_of_its_own_tries(self):
+        rid, path = self.new()
+        code, lines, err = self.h('step', rid, 'bank:pypi.org/first')
+        self.assertEqual(lines[0]['outcome'], 'answered', err)
+        self.assertEqual(lines[0]['browsers_left'], 0)
+        d = self.scope_dirs(path)[-1]
+        stopped = [e for e in self.events(path) if e['ev'] == 'scope.stopped'][-1]
+        self.assertGreaterEqual(stopped['browsers_before'], 3)
+        self.assertEqual(scoped.browsers_under(d), [])
+
+    def test_a_loaded_machine_is_machine_busy_and_the_step_stays_unfinished(self):
+        rid, path = self.new()
+        self.env['HARNESS_MAX_LOAD'] = '0'
+        code, lines, _ = self.h('resume', rid)
+        self.assertEqual((lines[0]['outcome'], code), ('machine_busy', 21))
+        self.assertIn('load average', lines[0]['why'])
+        self.assertFalse(any(e['ev'] == 'scope.started' for e in self.events(path)))
+        del self.env['HARNESS_MAX_LOAD']
+        code, st, _ = self.h('status', rid)
+        self.assertEqual((st[0]['done'], st[0]['next']), (0, 'bank:pypi.org/first'))
+
+    def test_timings_in_a_void_window_are_left_out_of_the_score(self):
+        rid, path = self.new()
+        self.h('step', rid, 'bank:pypi.org/first')
+        code, v, _ = self.h('void', rid, '--why', 'the machine was overloaded')
+        self.assertEqual(v[0]['steps'], ['bank:pypi.org/first'])
+        code, sc, _ = self.h('score', rid)
+        self.assertEqual((sc[0]['score']['timing_void'], sc[0]['score']['first_reply_ms']), (1, 0))
+
     def test_a_held_goal_and_one_after_an_unrun_sign_up_wait(self):
         rid, path = self.new('user:signed-in-account-email,user:register-news-site')
         code, st, _ = self.h('status', rid)
@@ -144,6 +177,24 @@ class Fake(unittest.TestCase):
         self.assertIn('after user:register-package-index/goal', w['user:signed-in-account-email/goal'])
         self.assertTrue(w['user:register-news-site/goal'].startswith('held:'))
         self.assertEqual(st[0]['next'], 'user:register-package-index/goal')
+
+
+class Boot(unittest.TestCase):
+    def test_a_lease_from_another_boot_is_reaped_though_its_pid_lives(self):
+        root = tempfile.mkdtemp(prefix='uhb-')
+        try:
+            old, scoped.ROOT = scoped.ROOT, root
+            os.makedirs(os.path.join(root, 'leases'))
+            d = tempfile.mkdtemp(prefix='uh-', dir='/tmp')
+            with open(os.path.join(root, 'leases', os.path.basename(d) + '.json'), 'w') as f:
+                json.dump({'pid': os.getpid(), 'boot': (scoped.boot_time() or 0) - 3600, 'dir': d, 'key': 'k'}, f)  # alive, but of an earlier boot
+            got = scoped.reap()
+            self.assertEqual([g['why'] for g in got], ['its owner ran before this machine last started'])
+            self.assertFalse(os.path.exists(d))
+            self.assertEqual(os.listdir(os.path.join(root, 'leases')), [])
+        finally:
+            scoped.ROOT = old
+            shutil.rmtree(root, ignore_errors=True)
 
 
 class Rule(unittest.TestCase):

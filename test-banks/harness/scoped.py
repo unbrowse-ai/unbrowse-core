@@ -32,6 +32,20 @@ class Stopped(BaseException):
         self.signame = signame
 
 
+def boot_time():
+    """When this machine last started (`kern.boottime`, or /proc's btime): a lease from another boot is dead whatever
+    its pid says, since a pid is reused after a restart and the folder it named in /tmp is gone."""
+    try:
+        out = subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.boottime'], capture_output=True, text=True, timeout=5).stdout
+        return int(out.split('sec =')[1].split(',')[0])
+    except (OSError, IndexError, ValueError, subprocess.TimeoutExpired):
+        pass
+    try:
+        return int(next(l.split()[1] for l in open('/proc/stat') if l.startswith('btime')))
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
 def on_signals():
     """Turns TERM, INT and HUP into `Stopped`, so `finally` blocks run and the scope closes."""
     def raise_stopped(n, _frame):
@@ -134,8 +148,22 @@ def stop_all(pids, grace=5.0):
     return len(pids), killed
 
 
+def browsers_under(folder):
+    """The browsers whose profile is inside `folder` (`--user-data-dir=<folder>/...`): the node's own, a walk's, and the
+    background tries' (`tmp/unbrowse-node-tries/*/profile`), which outlive the node that started them if nobody stops
+    them."""
+    try:
+        out = subprocess.run(['/bin/ps', '-axww', '-o', 'pid=,command='], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    mark = '--user-data-dir=' + folder.rstrip('/') + '/'
+    return [int(r.split(None, 1)[0]) for r in out.splitlines() if mark in r and r.split(None, 1)[0].isdigit()]
+
+
 def sweep(folder, roots=()):
-    """Stops every process of a scope: the trees under `roots`, then whatever still names the folder."""
+    """Stops every process of a scope: the trees under `roots`, then whatever still names the folder. Says how many
+    browsers had their profile inside the folder before, and how many are left after (0, or it says so)."""
+    before = len(browsers_under(folder))
     pids = []
     for r in roots:
         if r and alive(r):
@@ -148,7 +176,8 @@ def sweep(folder, roots=()):
         s2, k2 = stop_all(late, grace=2.0)
         stopped, killed = stopped + s2, killed + k2
     time.sleep(0.2)
-    return {'stopped': stopped, 'killed': killed, 'left': len([p for p in naming(folder) if alive(p)])}
+    return {'stopped': stopped, 'killed': killed, 'left': len([p for p in naming(folder) if alive(p)]),
+            'browsers_before': before, 'browsers_left': len([p for p in browsers_under(folder) if alive(p)])}
 
 
 class Scope:
@@ -163,7 +192,7 @@ class Scope:
         self.closed = None
         self.lease = os.path.join(ROOT, 'leases', os.path.basename(self.dir) + '.json')
         with open(self.lease, 'w') as f:
-            json.dump({'pid': os.getpid(), 'dir': self.dir, 'run': run_dir, 'key': key, 'at': time.time()}, f)
+            json.dump({'pid': os.getpid(), 'boot': boot_time(), 'dir': self.dir, 'run': run_dir, 'key': key, 'at': time.time()}, f)
         self.log('scope.started', key=key, dir=self.dir)
 
     def spawn(self, argv, env=None, cwd=None, stdout=None, stderr=None):
@@ -232,14 +261,17 @@ def reap(log_for=None):
             lease = json.load(open(path))
         except (OSError, ValueError):
             continue
-        if alive(lease.get('pid', 0)):
+        boot = boot_time()
+        other_boot = lease.get('boot') is not None and boot is not None and lease['boot'] != boot
+        if alive(lease.get('pid', 0)) and not other_boot:
             continue
         d = lease.get('dir') or ''
         if not d.startswith('/tmp/uh-'):
             continue
         swept = sweep(d)
         shutil.rmtree(d, ignore_errors=True)
-        swept.update({'dir': d, 'key': lease.get('key'), 'removed': not os.path.exists(d), 'owner': lease.get('pid')})
+        swept.update({'dir': d, 'key': lease.get('key'), 'removed': not os.path.exists(d), 'owner': lease.get('pid'),
+                      'why': 'its owner ran before this machine last started' if other_boot else 'its owner is gone'})
         try:
             os.remove(path)
         except OSError:
@@ -248,3 +280,35 @@ def reap(log_for=None):
             log_for(lease['run'])('scope.reaped', **swept)
         out.append(swept)
     return out
+
+
+# ------------------------------------------------------------------------------------------------ the machine
+# Another run that drives real browsers flakes this one and is flaked by it: a matrix test binary running its rows,
+# or another harness step. Read from the process table by what the run is doing, not by who started it.
+HEAVY_SIGNS = ('the_matrix_through_the_learner_the_switch_names', 'lab::corpus::')
+
+
+def machine_busy(max_load=None, me=None):
+    """Why the machine cannot take a browser-heavy step now, or None: the load average above `max_load` (default the
+    number of cores, HARNESS_MAX_LOAD), or another heavy run on it."""
+    me = me or os.getpid()
+    cores = os.cpu_count() or 1
+    limit = float(max_load if max_load is not None else os.environ.get('HARNESS_MAX_LOAD') or cores)
+    load = os.getloadavg()[0]
+    if load > limit:
+        return 'the load average is %.1f, over %.0f (%d cores): a step timed now is not comparable, and its browsers flake' % (load, limit, cores)
+    try:
+        out = subprocess.run(['/bin/ps', '-axww', '-o', 'pid=,command='], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ''
+    for row in out.splitlines():
+        pid, _, cmd = row.strip().partition(' ')
+        if pid.isdigit() and int(pid) != me and any(sign in cmd for sign in HEAVY_SIGNS) and '/tmp/uh-' not in cmd:
+            return 'another run drives browsers on this machine (pid %s: %s)' % (pid, next(sg for sg in HEAVY_SIGNS if sg in cmd))
+    return None
+
+
+def heavy_prefix():
+    """`agentgrid heavy --` where the machine has it: a heavy job waits for a free slot machine-wide."""
+    import shutil as sh
+    return ['agentgrid', 'heavy', '--'] if sh.which('agentgrid') and not os.environ.get('HARNESS_NO_HEAVY') else []

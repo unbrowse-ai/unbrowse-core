@@ -75,19 +75,25 @@ class Run:
 
     # ---------------------------------------------------------------- the state
     def state(self):
-        """Folded once over the events: each key's outcome line, the keys started and never finished, decisions."""
-        done, started, judged, decisions = {}, {}, {}, []
+        """Folded once over the events: each key's outcome line, the keys started and never finished, decisions, and
+        the windows whose timings are void (the machine was overloaded: counts and outcomes stand, times do not)."""
+        done, started, judged, decisions, void = {}, {}, {}, [], []
         for e in self.events():
             k = e.get('key')
             if e['ev'] == 'step.started':
                 started[k] = e
             elif e['ev'] == 'step.outcome':
-                done[k] = e['line']
+                done[k] = dict(e['line'], t_end=e['line'].get('t_end', e['t']))
             elif e['ev'] == 'step.judged':
                 judged[k] = {'read': e['read'], 'why': e.get('why')}
             elif e['ev'] == 'decision':
                 decisions.append(e)
-        return {'done': done, 'started': started, 'judged': judged, 'decisions': decisions}
+            elif e['ev'] == 'timing.void':
+                void.append((e['from'], e['to']))
+        for k, line in done.items():
+            if any(a <= line.get('t_end', 0) <= b or a <= line.get('t_start', 0) <= b for a, b in void):
+                done[k] = dict(line, timing_void=True)
+        return {'done': done, 'started': started, 'judged': judged, 'decisions': decisions, 'void': void}
 
     def plan(self):
         return self.meta['plan']
@@ -164,8 +170,13 @@ def create(meta):
     return r
 
 
+class Busy(Exception):
+    """The machine is taken: a step does not start, and stays unfinished."""
+
+
 class Lock:
-    """One step at a time on this machine, across sessions: a held lock names its holder."""
+    """One heavy run at a time on this machine, across sessions: a held lock names its holder. Any runner that drives
+    real browsers (the matrix, a scratch node's drives) can take the same lock with `harness hold -- <command>`."""
 
     def __init__(self):
         os.makedirs(scoped.ROOT, exist_ok=True)
@@ -177,7 +188,9 @@ class Lock:
             fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.f.seek(0)
-            raise SystemExit('another harness step holds %s (%s): one scratch node at a time' % (self.path, self.f.read().strip()))
+            held = self.f.read().strip()
+            self.f.close()
+            raise Busy('another heavy run holds %s (%s): one at a time on this machine' % (self.path, held))
         self.f.seek(0)
         self.f.truncate()
         self.f.write('pid %d since %s\n' % (os.getpid(), time.strftime('%H:%M:%S')))

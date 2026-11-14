@@ -12,6 +12,8 @@
   harness compare <run A> <run B>                                  one typed verdict under the rule
   harness affected <A..B> [--run R]                                the goals worth re-running for an engine diff
   harness reap                                                     closes scopes whose owner was killed
+  harness hold -- <command>                                        runs a heavy command holding the machine's lock
+  harness void <run> [--from T] [--to T] --why TEXT                marks a window's timings void (an overloaded machine)
 """
 import argparse
 import json
@@ -32,6 +34,26 @@ import steps as S  # noqa: E402
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + '\n')
     sys.stdout.flush()
+
+
+def lock_state():
+    """The machine's lock: an flock, which the kernel lets go when its holder dies or the machine restarts. Only the
+    holder's note in the file can be stale: where nobody holds the lock, the note is cleared and said."""
+    import fcntl
+    path = os.path.join(scoped.ROOT, 'lock')
+    if not os.path.exists(path):
+        return {'lock': 'free'}
+    with open(path, 'a+') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.seek(0)
+            return {'lock': 'held', 'by': f.read().strip()}
+        f.seek(0)
+        note = f.read().strip()
+        f.truncate(0)
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return {'lock': 'free', 'cleared': note or None}
 
 
 def reap():
@@ -98,16 +120,32 @@ def run_step(run, key):
     arm, bins, mode = run.meta['arm'], dict(run.meta['binaries']), run.meta['mode']
     bins['signing'] = run.meta.get('signing')
     out = run.step_dir(key)
-    if os.path.isdir(out):
-        R_backup = out + '.interrupted-%d' % int(time.time())
-        os.rename(out, R_backup)  # what an interrupted try left is kept beside, never mixed in
-    os.makedirs(out)
     prev = run.previous_in_case(key)
     prev_after = os.path.join(run.step_dir(prev['key']), 'after') if prev else None
     first_hash = None
     if step['value'] not in ('first', 'row', 'goal', 'recorded'):
         first_hash = (st['done'].get(step['case'] + '/first') or {}).get('answer')
-    with R.Lock():
+    heavy = mode == 'live' or step['kind'] == 'bank'
+    busy = scoped.machine_busy() if heavy else None
+    try:
+        if busy:
+            raise R.Busy(busy)
+        lock = R.Lock().__enter__()
+    except R.Busy as b:
+        run.log('step.busy', key=key, why=str(b), load=round(os.getloadavg()[0], 1))
+        emit(O.line('machine_busy', key=key, case=step['case'], value=step['value'], why=str(b), load=round(os.getloadavg()[0], 1)))
+        return O.code('machine_busy')
+    try:
+        return _run_locked(run, key, step, case, budget, arm, bins, mode, out, prev_after, first_hash)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _run_locked(run, key, step, case, budget, arm, bins, mode, out, prev_after, first_hash):
+    if os.path.isdir(out):
+        os.rename(out, out + '.interrupted-%d' % int(time.time()))  # what an interrupted try left is kept beside, never mixed in
+    os.makedirs(out)
+    if True:
         started = time.time()
         run.log('step.started', key=key, case=step['case'], value=step['value'], arm=arm['name'], mode=mode, budget=budget)
         scoped.on_signals()
@@ -141,7 +179,8 @@ def run_step(run, key):
         fields = dict(ev)  # the harness's own fields win over a reader's evidence of the same name
         fields.update(key=key, case=step['case'], value=step['value'], arm=arm['name'], mode=mode,
                       ms=int((time.time() - started) * 1000), xray=counts, new_breaks=diff['new_breaks'] if diff else None,
-                      ceiling=case.get('ceiling'), scope_left=swept['left'], log=rel)
+                      ceiling=case.get('ceiling'), scope_left=swept['left'], browsers_left=swept.get('browsers_left'),
+                      t_start=round(started, 1), t_end=round(time.time(), 1), load=round(os.getloadavg()[0], 1), log=rel)
         line = O.line(o, **fields)
         run.log('step.outcome', key=key, line=line)
         emit(line)
@@ -164,7 +203,7 @@ def cmd_resume(a):
             break
         code = run_step(run, todo[0]['key'])
         ran += 1
-        if code == O.INTERRUPTED_EXIT or a.one:
+        if code in (O.INTERRUPTED_EXIT, O.code('machine_busy')) or a.one:
             break
     if not ran:
         emit(status(run))
@@ -225,8 +264,36 @@ def cmd_affected(a):
     return 0
 
 
+def cmd_hold(a):
+    """Runs a command holding the machine's lock, as a step does: another heavy run (a matrix A/B, a scratch node's
+    drive) started this way and a harness step never run at once. Refused, as `machine_busy`, when the machine is
+    loaded or taken."""
+    import subprocess
+    reap()
+    busy = scoped.machine_busy()
+    try:
+        if busy:
+            raise R.Busy(busy)
+        with R.Lock():
+            return subprocess.call(a.command)
+    except R.Busy as b:
+        emit(O.line('machine_busy', why=str(b), load=round(os.getloadavg()[0], 1)))
+        return O.code('machine_busy')
+
+
+def cmd_void(a):
+    """Marks a window of a run's timings void: the machine was overloaded. Outcomes and counts stand; `score` and
+    `compare` leave the void steps' times out and say so."""
+    run = R.open_run(a.run)
+    t0 = time.mktime(time.strptime(a.start, '%Y-%m-%d %H:%M')) if a.start else 0
+    t1 = time.mktime(time.strptime(a.end, '%Y-%m-%d %H:%M')) if a.end else time.time()
+    run.log('timing.void', **{'from': t0, 'to': t1, 'why': a.why})
+    emit({'run': run.id, 'void': [t0, t1], 'steps': sorted(k for k, l in run.state()['done'].items() if l.get('timing_void'))})
+    return 0
+
+
 def cmd_reap(a):
-    emit({'reaped': reap()})
+    emit({'reaped': reap(), **lock_state()})
     return 0
 
 
@@ -263,6 +330,13 @@ def main(argv=None):
     f.add_argument('range')
     f.add_argument('--run')
     sub.add_parser('reap')
+    hd = sub.add_parser('hold')
+    hd.add_argument('command', nargs=argparse.REMAINDER)
+    vd = sub.add_parser('void')
+    vd.add_argument('run')
+    vd.add_argument('--from', dest='start', help='YYYY-MM-DD HH:MM (default: the run\'s start)')
+    vd.add_argument('--to', dest='end', help='YYYY-MM-DD HH:MM (default: now)')
+    vd.add_argument('--why', required=True)
     a = ap.parse_args(argv)
     return globals()['cmd_' + a.cmd](a)
 

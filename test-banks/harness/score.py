@@ -45,9 +45,13 @@ def metrics(run, keys=None):
         m['site_requests'] += (l.get('sent') if l.get('sent') is not None else (l.get('site_requests') or 0)) + (l.get('browser_requests') or 0)
         if l.get('how') == 'learned' or l['value'] == 'row' or (l['value'] == 'first' and l['outcome'] != 'node_failed'):
             m['learns'] += 1
-        if l['value'] in ('first', 'row'):
+        if l.get('timing_void'):
+            m['timing_void'] = m.get('timing_void', 0) + 1
+        elif l['value'] in ('first', 'row'):
             m['first_reply_ms'] += l.get('ms_first') or l.get('reply_ms') or l.get('ms') or 0
-        if l['value'] == 'second' or (l['value'] == 'row' and l.get('ms_second')):
+        if l.get('timing_void'):
+            pass
+        elif l['value'] == 'second' or (l['value'] == 'row' and l.get('ms_second')):
             m['second_reply_ms'] += l.get('ms_second') or l.get('reply_ms') or l.get('ms') or 0
         m['usd'] += l.get('usd') or 0
     learns = max(m['learns'], 1)
@@ -101,7 +105,11 @@ def compare(a, b):
     mb, _ = metrics(b, set(keys))
     ahead, behind = [], []
     tol = rule.get('tolerance') or {}
+    # A time from a window marked void on either side is no measure: the times are left out of the verdict.
+    void = sorted(k for k in keys if da[k].get('timing_void') or db[k].get('timing_void'))
     for name, spec in rule['score'].items():
+        if void and name.endswith('_ms'):
+            continue
         x, y = ma.get(name), mb.get(name)
         if x is None or y is None or x == y:
             continue
@@ -121,4 +129,4 @@ def compare(a, b):
     else:
         verdict = 'same'
     return dict(base, verdict=verdict, over=len(keys), only_a=sorted(set(da) - set(db)), only_b=sorted(set(db) - set(da)),
-                blocks=blocks, recheck=recheck, ahead=ahead, behind=behind, a_score=ma, b_score=mb, rule=a.meta.get('rule_sha'))
+                blocks=blocks, recheck=recheck, timing_void=void, ahead=ahead, behind=behind, a_score=ma, b_score=mb, rule=a.meta.get('rule_sha'))
