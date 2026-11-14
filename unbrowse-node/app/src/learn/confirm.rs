@@ -229,9 +229,41 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
             .flatten()
             .unwrap_or(standing)
         }
-        _ => store::load_route(&standing.id).unwrap_or(standing),
+        _ => {
+            gives_way(&verdict, &first, &standing);
+            store::load_route(&standing.id).unwrap_or(standing)
+        }
     };
     Ok(Confirmation { verdict, standing, sent_beside })
+}
+
+/// Whether `route` was learned from two sightings of its call: the body it was learned as holds two walks' calls of
+/// its answer's step (`Test::sightings`). The route a confirming browse learns from the first walk and its own is one.
+fn of_two_sightings(route: &Route) -> bool {
+    route.body.as_ref().is_some_and(|b| b.tests.iter().any(|t| t.step == b.answer.step && t.sightings.len() >= 2))
+}
+
+/// Where a confirming browse did not agree (`verdict`), the route it learned from two sightings (`standing`) takes the
+/// place of the route of one sighting it was compared beside (`first`), when it is another call: `first` is retired
+/// for it (`store::retire_route_for`), so an id handed out for `first` is answered by the route that stands, and the
+/// route of one sighting is no longer kept, failing, beside the route of two. The same call learned again is written
+/// under its own id and replaces nothing, and a route that stands on a record (`Route::stands`) is never retired.
+/// Whether `first` gave way.
+fn gives_way(verdict: &Confirmed, first: &Route, standing: &Route) -> bool {
+    if *verdict == Confirmed::Agreed || standing.id == first.id || !of_two_sightings(standing) || of_two_sightings(first) {
+        return false;
+    }
+    match store::retire_route_for(&first.id, &standing.id) {
+        Ok(true) => {
+            eprintln!("   [confirm] {}: gives way to {}, learned from two sightings", first.id, standing.id);
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            eprintln!("   [confirm] {}: could not give way to {}: {e}", first.id, standing.id);
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +414,37 @@ mod tests {
         assert_eq!(compared(Some(&first), &deciphers, Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
         // A route that answered the first walk's records is still told apart, read the same way.
         assert!(matches!(compared(Some(&first), &deciphers, Ok(&records("brass")), &second, &glass()), Confirmed::Differed { .. }));
+    }
+
+    /// The route of `id` learned as a body whose answer's step was seen on `sightings` walks.
+    fn sighted(id: &str, sightings: usize) -> Route {
+        let mut r = route();
+        r.id = id.into();
+        let mut body = unbrowse_learn::body::from_graph(&r.graph, &r.site);
+        let step = body.answer.step.clone();
+        body.tests = vec![unbrowse_learn::route::Test { step, sightings: vec![unbrowse_learn::route::Sighting { seen: Vec::new() }; sightings], over_scripts: Vec::new() }];
+        r.body = Some(body);
+        r
+    }
+
+    /// A confirming browse that did not agree learned another call from the first walk and its own: the route of one
+    /// sighting gives way to it, and its id is answered by the route of two. A route of one sighting beside it, the
+    /// same call learned again, or a browse that agreed replaces nothing.
+    #[test]
+    fn a_route_the_second_sighting_replaced_is_no_longer_kept() {
+        let home = store::scratch_home("confirm-gives-way");
+        store::use_home(&home);
+        let (once, twice, other_once) = (sighted("once", 1), sighted("twice", 2), sighted("other-once", 1));
+        for r in [&once, &twice, &other_once] {
+            store::save_route(r).unwrap();
+        }
+        let differed = Confirmed::Differed { why: "the route's answer and the browser's hold different records".into() };
+        assert!(!gives_way(&Confirmed::Agreed, &once, &twice), "a browse that agreed confirms the route");
+        assert!(!gives_way(&differed, &once, &other_once), "a route of one sighting takes no one's place");
+        assert!(!gives_way(&differed, &once, &once), "the same call learned again is written under its own id");
+        assert!(store::load_route("once").is_some());
+        assert!(gives_way(&Confirmed::Failed { why: "403".into() }, &once, &twice));
+        assert!(store::load_route("once").is_none(), "the route of one sighting is no longer kept");
+        assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
     }
 }
