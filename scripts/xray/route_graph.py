@@ -222,7 +222,7 @@ def read_graph(r, site):
             if at == n: gives.append({'thing': T('cookie', site, name), 'step': n, 'why': "step #%d's reply set it" % n})
         host, shape = path_shape(s.get('url'), holes_at, walked_words(r))
         out_steps.append({'n': n, 'method': method, 'site': site_of(host, site), 'shape': shape, 'places': sorted(set(places)), 'answer': i == len(steps) - 1,
-                          'writes': False, 'sets_cookie': bool(s.get('sets_cookie'))})
+                          'writes': False, 'sets_cookie': bool(s.get('sets_cookie')), 'caller': any(f.get('class') == 'input' for f in fields)})
     if steps and isinstance(steps[-1].get('response_shape'), (dict, list)):
         for k in leaf_keys(steps[-1]['response_shape']): gives.append({'thing': T('field', site, k), 'step': len(steps), 'why': "the answer's reply holds it"})
     door = g.get('door') if isinstance(g.get('door'), dict) else None
@@ -285,7 +285,8 @@ def read_body(r, b, site):
             if at_n == n: gives.append({'thing': T('cookie', site, name), 'step': n, 'why': "step #%d's reply set it" % n})
         host, shape = path_shape(s.get('url'), {int(k) if isinstance(k, int) or str(k).isdigit() else k for k in holes_at}, walked_words(r))
         out_steps.append({'n': n, 'method': method, 'site': site_of(host, site), 'shape': shape, 'places': sorted(set(places)), 'answer': s.get('id') == (b.get('answer') or {}).get('step'),
-                          'writes': bool(s.get('writes')), 'sets_cookie': bool(s.get('sets_cookie'))})
+                          'writes': bool(s.get('writes')), 'sets_cookie': bool(s.get('sets_cookie')), 'lifetime': s.get('lifetime'),
+                          'caller': any(e.get('op') in ('slot', 'given') for _, src in per for e in src)})
         if s.get('id') == (b.get('answer') or {}).get('step') and isinstance(s.get('shape'), (dict, list)):
             for k in leaf_keys(s['shape']): gives.append({'thing': T('field', site, k), 'step': n, 'why': "the answer's reply holds it"})
     for t in b.get('tests') or []:
@@ -309,7 +310,9 @@ def read_route(r, key, stored_gives=()):
         gives.append({'thing': T('stored', site, area_key), 'step': None, 'why': "the walk's page wrote it (its capture)"})
     gsteps = (r.get('graph') or {}).get('steps') or []
     jar = (U.urlsplit(gsteps[-1].get('url') or '').hostname or '').lower() if gsteps else ''
-    return {'key': key, 'id': r.get('id'), 'site': site, 'host': (r.get('site') or '').lower(), 'jar': jar, 'what': r.get('what'), 'by': 'body' if b else 'graph', 'state': state_of(r), 'write': bool(r.get('write')),
+    st = r.get('stats') or {}
+    return {'calls': st.get('calls') or 0, 'pass_days': st.get('pass_days') or 0, 'times': [],
+            'key': key, 'id': r.get('id'), 'site': site, 'host': (r.get('site') or '').lower(), 'jar': jar, 'what': r.get('what'), 'by': 'body' if b else 'graph', 'state': state_of(r), 'write': bool(r.get('write')),
             'gives': dedup(gives), 'takes': dedup(takes), 'steps': steps, 'door': ({'kind': door.get('kind'), 'credential': door.get('credential'), 'earn': door.get('earn')} if door else None)}
 
 
@@ -366,8 +369,78 @@ def build(routes):
     cycles = sccs([n['key'] for n in routes] + [d['key'] for d in doors.values()], [e for e in E if e['kind'] in HARD])
     g = {'nodes': routes, 'doors': list(doors.values()), 'edges': E, 'same_step': same_step, 'same_script': same_script, 'cycles': cycles, 'outside': outside}
     g['findings'] = findings(g, nodes, givers)
+    g['costs'] = costs(g, nodes)
     g['counts'] = counts(g)
     return g
+
+
+def sends_once_per(times, lifetime):
+    """How many sends a step needs over calls at `times` (seconds) if its reply is kept `lifetime` seconds: a send
+    opens a window, and a call inside it is answered from what was kept."""
+    n, until = 0, None
+    for t in sorted(times):
+        if until is None or t >= until:
+            n += 1
+            until = t + lifetime
+    return n
+
+
+def step_cost(carriers, nodes, lifetime, writes, caller=False):
+    """What one step costs today, sent by each carrier on each of its calls, against once per lifetime shared by all
+    of them. Counts from the routes: their `stats.calls`, and the call times in `made.jsonl` where the home keeps it."""
+    calls = {k: (nodes.get(k) or {}).get('calls', 0) for k in carriers}
+    today = sum(calls.values())
+    out = {'carriers': len(carriers), 'calls': today, 'today': today}
+    if caller:
+        out.update({'once_per_lifetime': None, 'saved': 0, 'caller': True,
+                    'why': "it sends the caller's value: a kept reply answers only a call with the same values (learn.lifetime), and the routes keep no values to say how often they repeat"})
+        return out
+    if writes:
+        out.update({'once_per_lifetime': today, 'saved': 0, 'why': 'it writes: a step that writes is never skipped (learn.lifetime)'})
+        return out
+    times = [t for k in carriers for t in (nodes.get(k) or {}).get('times') or []]
+    if lifetime and times and len(times) >= today:
+        once = sends_once_per(times, lifetime)
+        out.update({'once_per_lifetime': once, 'saved': today - once, 'why': 'from %d call times and a lifetime of %ds' % (len(times), lifetime)})
+    else:
+        least = 1 if today else 0
+        days = sum((nodes.get(k) or {}).get('pass_days', 0) for k in carriers)
+        out.update({'once_per_lifetime': None, 'at_least': least, 'saved_at_most': today - least,
+                    'if_a_day': min(today, days) if days else None,
+                    'why': ('no lifetime is recorded for the step' if not lifetime else 'the home keeps no call times (made.jsonl)') +
+                           ': once per lifetime is between %d and %d sends; with a lifetime of a day it is at most the days the carriers passed on (%d)' % (least, today, days)})
+    return out
+
+
+def costs(g, nodes):
+    """Where requests are sent more often than needed: each step several routes carry, and each giver with two or more
+    takers that carry a copy of the giving step."""
+    out = {'same_step': [], 'givers': []}
+    for grp in g['same_step']:
+        items = list(grp['items'].values())
+        life = min([x.get('lifetime') for x in items if x.get('lifetime')] or [0]) or None
+        c = step_cost(grp['routes'], nodes, life, any(x.get('writes') or x.get('method') not in ('GET', 'HEAD') and x.get('sets_cookie') for x in items), any(x.get('caller') for x in items))
+        out['same_step'].append(dict(c, key=grp['key']))
+    takers = {}
+    for e in g['edges']:
+        if e['kind'] in HARD and e['from'] in nodes: takers.setdefault(e['from'], set()).add(e['to'])
+    by_step = {}
+    for grp in g['same_step']:
+        for k, item in grp['items'].items(): by_step[(k, item.get('n'))] = grp
+    for giver, ts in takers.items():
+        if len(ts) < 2: continue
+        steps = sorted({x.get('step') for x in nodes[giver]['gives'] if x.get('step') and x['thing'][0] in ('cookie', 'session')})
+        copies = set()
+        for n in steps:
+            grp = by_step.get((giver, n))
+            if grp: copies |= set(grp['routes']) & ts
+        carriers = [giver] + sorted(copies)
+        c = step_cost(carriers, nodes, None, False)
+        out['givers'].append(dict(c, giver=giver, takers=len(ts), takers_with_a_copy=len(copies), steps=steps,
+                                  jar_only=len(ts - copies)))
+    out['same_step'].sort(key=lambda x: -x['today'])
+    out['givers'].sort(key=lambda x: (-x['takers'], -x['today']))
+    return out
 
 
 def session_step(node, give):
@@ -467,6 +540,11 @@ def counts(g):
     for f in g['findings']: c['finding:' + f['id']] = c.get('finding:' + f['id'], 0) + 1
     for f in FINDINGS: c.setdefault('finding:' + f, 0)
     c['edges:other_jar'] = sum(1 for e in g['edges'] if e.get('same_jar') is False)
+    cs = (g.get('costs') or {}).get('same_step') or []
+    c['shared_step_sends_today'] = sum(x['today'] for x in cs)
+    c['shared_step_sends_today_callers'] = sum(x['today'] for x in cs if x.get('caller'))
+    c['shared_steps_with_no_caller_value'] = sum(1 for x in cs if not x.get('caller'))
+    c['shared_step_sends_saved_at_most'] = sum(x.get('saved', x.get('saved_at_most', 0)) for x in cs)
     return c
 
 
@@ -544,6 +622,9 @@ def public(g, site=None):
             'same_step': groups(g['same_step'], lambda k: {'method': k[0], 'site': k[1], 'shape': k[2], 'places': list(k[3])}),
             'same_script': groups(g['same_script'], lambda k: {'sha256': k}),
             'cycles': [c for c in g['cycles'] if all(k in keep for k in c)],
+            'costs': {'same_step': [dict(x, key={'method': x['key'][0], 'site': x['key'][1], 'shape': x['key'][2], 'places': list(x['key'][3])}) for x in (g.get('costs') or {}).get('same_step') or []
+                                    if site is None or x['key'][1] == site or any(r in keep for grp in g['same_step'] if grp['key'] == x['key'] for r in grp['routes'])],
+                      'givers': [x for x in (g.get('costs') or {}).get('givers') or [] if x['giver'] in keep]},
             'not_recorded': ["which cookies a step set, unless a later step of the same route reads one: a step keeps only `sets_cookie`, so a cookie edge is drawn only where a giver names it",
                              "whether a given cookie reaches its taker: a call keeps what it was set in the jar of its route's target host (`client.rs` `jar_name`), so an edge between two routes of other target hosts says `same_jar: false`",
                              "storage keys a page writes: no route file records them; they are read from a walk's capture where one is in hand"]}
@@ -552,6 +633,7 @@ def public(g, site=None):
 def counts_of_site(g, keep):
     sub = {'nodes': [n for n in g['nodes'] if n['key'] in keep], 'doors': [d for d in g['doors'] if d['key'] in keep], 'edges': [e for e in g['edges'] if e['from'] in keep and e['to'] in keep],
            'cycles': [c for c in g['cycles'] if all(k in keep for k in c)], 'findings': [f for f in g['findings'] if f['route'] in keep],
+           'costs': {'same_step': [x for x in (g.get('costs') or {}).get('same_step') or [] if any(grp['key'] == x['key'] and len([r for r in grp['routes'] if r in keep]) >= 2 for grp in g['same_step'])]},
            'same_step': [x for x in g['same_step'] if len([r for r in x['routes'] if r in keep]) >= 2], 'same_script': [x for x in g['same_script'] if len([r for r in x['routes'] if r in keep]) >= 2]}
     return counts(sub)
 
@@ -585,8 +667,23 @@ def merge(parts):
     if len(parts) == 1: return parts[0]
     g = {k: [x for p in parts for x in p[k]] for k in ('nodes', 'doors', 'edges', 'same_step', 'same_script', 'cycles', 'findings', 'unread')}
     g['outside'] = {k: v for p in parts for k, v in p['outside'].items()}
+    g['costs'] = {k: [x for p in parts for x in (p.get('costs') or {}).get(k, [])] for k in ('same_step', 'givers')}
     g['counts'] = counts(g)
     return g
+
+
+def call_times(path):
+    """route id -> the times (seconds) of its calls, from the node's `made.jsonl` where the home keeps one."""
+    out = {}
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try: m = json.loads(line)
+                except ValueError: continue
+                if isinstance(m, dict) and m.get('route') and isinstance(m.get('at'), (int, float)):
+                    out.setdefault(m['route'], []).append(m['at'] / 1000 if m['at'] > 1e11 else m['at'])
+    except OSError: pass
+    return out
 
 
 def read_home(rdir, stored_gives=None):
@@ -603,6 +700,8 @@ def read_home(rdir, stored_gives=None):
         if not isinstance(r, dict) or not isinstance(r.get('graph'), dict):
             unread.append({'file': name, 'why': 'not a route'}); continue
         nodes.append(read_route(r, p, (stored_gives or {}).get(r.get('id'), ())))
+    times = call_times(os.path.join(os.path.dirname(os.path.abspath(rdir)), 'made.jsonl'))
+    for n in nodes: n['times'] = times.get(n['id'], [])
     g = build(nodes)
     g['unread'] = unread
     return g

@@ -246,5 +246,49 @@ class Live(unittest.TestCase):
             self.assertEqual(json.loads(buf.getvalue())['groups'][0]['counts']['edges'], 1)
 
 
+class Costs(unittest.TestCase):
+    def token(self, rid, calls):
+        """A route whose first step fetches a token with no value of the caller's, then asks with it."""
+        r = route(rid, [step(0, 'GET', 'https://www.shop.example/api/token', []),
+                        step(1, 'GET', 'https://www.shop.example/api/%s' % rid, [field('header', 'x-token', 'derived', origin={'exchange': 0, 'url': '', 'at': {'from': 'json', 'pointer': '/t'}}),
+                                                                                    field('query', 'q', 'input', name='q')])])
+        r['stats'] = {'calls': calls, 'passed': calls, 'pass_days': 1}
+        return r
+
+    def test_a_step_several_routes_carry_is_sent_once_per_carrier_per_call_today(self):
+        g = graph([self.token('a', 5), self.token('b', 3)])
+        c = g['costs']['same_step'][0]
+        self.assertEqual((c['carriers'], c['today'], c['at_least'], c['saved_at_most']), (2, 8, 1, 7))
+        self.assertIsNone(c['once_per_lifetime'], 'no lifetime and no call times: a range, never a guess')
+
+    def test_with_call_times_and_a_lifetime_the_sends_are_counted_exactly(self):
+        a, b = self.token('a', 3), self.token('b', 2)
+        nodes = [RG.read_route(a, 'a'), RG.read_route(b, 'b')]
+        nodes[0]['times'], nodes[1]['times'] = [0, 10, 700], [20, 800]
+        by = {n['key']: n for n in nodes}
+        c = RG.step_cost(['a', 'b'], by, 600, False)
+        self.assertEqual((c['today'], c['once_per_lifetime'], c['saved']), (5, 2, 3))
+
+    def test_a_step_that_sends_the_callers_value_saves_nothing(self):
+        a, b = search('a'), search('b')
+        a['stats'] = b['stats'] = {'calls': 4, 'passed': 4}
+        c = graph([a, b])['costs']['same_step'][0]
+        self.assertEqual((c['today'], c['saved'], c['caller']), (8, 0, True))
+
+    def test_a_step_that_writes_is_never_counted_as_saved(self):
+        self.assertEqual(RG.step_cost(['a'], {'a': {'calls': 4}}, 600, True)['saved'], 0)
+
+    def test_a_giver_whose_takers_carry_a_copy_of_its_step_says_so(self):
+        def copy(rid):
+            r = orders()
+            r['id'] = rid
+            r['graph']['steps'] = sign_in()['graph']['steps'][:1] + r['graph']['steps']
+            r['graph']['steps'][1]['fields'][0] = field('cookie', 'sid', 'minted', name='sid')
+            return r
+        g = graph([sign_in(), copy('x'), orders()])
+        giv = [x for x in g['costs']['givers'] if x['giver'] == 'signin']
+        self.assertEqual([(x['takers'], x['takers_with_a_copy'], x['jar_only']) for x in giv], [(2, 1, 1)])
+
+
 if __name__ == '__main__':
     unittest.main()
