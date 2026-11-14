@@ -1548,7 +1548,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_auto">>("bounty_auto", { on });
   }
 
-  /** Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it launches or buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, with nothing spent. Never sent twice. */
+  /** Confirms one of the owner's bounties for an entry of its site (`entry`), once the owner's own paid call on that entry passed and was claimed as a counting line since posting: it buys the entry's coin at once within the bounty's limit, half staked for the contributor and half for the owner. Refused before then, and for an entry whose coin isn't launched yet (a bounty never launches one), with nothing spent. Never sent twice. */
   bountyConfirm(id: number, entry: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_confirm">>("bounty_confirm", { id, entry });
   }
@@ -1558,7 +1558,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_list">>("bounty_list", { mine });
   }
 
-  /** Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which launches or buys that entry's coin, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land. */
+  /** Posts `amount` of the wallet's UNB for `site` (example.com), with the most it pays a coin, fees and tax included (`limit`, UNB; null buys at market), open for `days` (null: 30). The owner releases it by confirming an entry of the site once its own paid call on that entry passed and was claimed (bounty_confirm), which buys that entry's coin once it trades, half staked for its contributor and half for the owner; after the deadline the site's use by others releases at most 5% of the USDC their lines paid, and the rest is the owner's to take back (bounty_refund). Never sent twice while one may still land. */
   bountyPost(site: string, amount: number, limit?: number | null, days?: number | null): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_post">>("bounty_post", { site, amount, limit, days });
   }
@@ -1568,7 +1568,7 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"bounty_refund">>("bounty_refund", { id });
   }
 
-  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release: it is never the poster's. Anyone may. */
+  /** Releases an entry's share of a settled bounty by use (`entry`), in proportion to the USDC its lines paid while it was open: it buys the entry's coin within the bounty's limit, and only while the coin's price is steady (within 1% of its 15-minute mean and of its settled price), else it is refused and can be sent again later. What the limit doesn't fill stays the entry's, for a later release. The share of an entry with no coin goes to the poster to take back (bounty_refund): a bounty never launches a coin. Anyone may. */
   bountyRelease(id: number, entry: string): Promise<BountyDone> {
     return this.command<OwnerResult<"bounty_release">>("bounty_release", { id, entry });
   }
