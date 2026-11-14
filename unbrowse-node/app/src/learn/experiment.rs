@@ -29,12 +29,19 @@ pub(super) fn asked_apart(first: &str, second: &str) -> (Vec<String>, Vec<String
 
 /// The page's address asked for `word` in place of each word it was asked (`values`): in the query under the same
 /// key, and in the path at the same place. A flag, a number or a single letter is no word and stays: a guest count
-/// asked as a nonsense word is another page, not another search. None when the address holds no word to replace.
+/// asked as a nonsense word is another page, not another search. A date asked another date written the same way is
+/// moved as a word is. None when the address holds no word to replace.
 /// A path piece that is an asked word inside marks of the site's own is that word's place too: one walk reads the
 /// word out of `chicken-`, and a second walk has to put another back in the same way.
 pub(super) fn for_another_word(url: &str, values: &[String], word: &str) -> Option<String> {
     let mut u = url::Url::parse(url).ok()?;
-    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2 && values.iter().any(|x| x == v);
+    // A value of a kind the word is too (a date put in place of a date written the same way) is moved as a word is:
+    // the page for it is the same page asked another value, not another page.
+    let same_kind = |v: &str| {
+        let theirs = unbrowse_learn::lab::forms::time_reads(word);
+        unbrowse_learn::lab::forms::time_reads(v).iter().any(|form| theirs.contains(form))
+    };
+    let a_word = |v: &str| (v.chars().any(char::is_alphabetic) || same_kind(v)) && !unbrowse_learn::slots::is_flag(v) && v.chars().count() >= 2 && values.iter().any(|x| x == v);
     let mut replaced = false;
     let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     if pairs.iter().any(|(_, v)| a_word(v)) {

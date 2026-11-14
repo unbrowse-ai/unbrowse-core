@@ -304,13 +304,31 @@ pub(super) fn the_address_left(in_path: &[(String, String)], moved: &[String], n
 pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id: &str, who: &str, in_path: &[(String, String)]) -> Option<Second> {
     let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
     let walked = walks.0.locked().get(first)?.trace.clone();
+    // Where a call of the walk sends an asked value in a format of the site's (a date written another way), the walk
+    // says what to ask next: a value of the same kind, chosen so that the readings one walk leaves standing part on it
+    // (a day above twelve, where the day and the month could each be the other). The page then says which; nothing is
+    // guessed, and no proposer is asked for a word where the walk already names the value.
+    let pairs: Vec<(String, String)> = asked.iter().map(|v| ("asked".to_string(), v.clone())).collect();
+    if let Some((was, next)) = unbrowse_learn::lab::forms::next_value(&walked.exchanges, &pairs) {
+        eprintln!("   [trial] a call sends \"{was}\" in a form of the site's: the page is walked for \"{next}\", which tells its readings apart");
+        if let Some(found) = walk_for(walks, &walked, url, id, who, in_path, &asked, next, Some(was), None) {
+            return Some(found);
+        }
+    }
     let offered: Vec<String> = another_word(&walked, url, &asked).into_iter().collect();
     let (word, named, called) = proposed_word_and_place(url, goal, &asked, &offered).or_else(|| offered.first().cloned().map(|w| (w, None, None)))?;
+    walk_for(walks, &walked, url, id, who, in_path, &asked, word, named, called)
+}
+
+/// The page of `url` walked for `word` in place of each reading of which asked value it replaces (`named` first, at
+/// most two), the first walk that asked the same page kept as the second.
+#[allow(clippy::too_many_arguments)]
+fn walk_for(walks: &Walks, walked: &Trace, url: &str, id: &str, who: &str, in_path: &[(String, String)], asked: &[String], word: String, named: Option<String>, called: Option<String>) -> Option<Second> {
     let mut elsewhere = false;
     // Which of the asked values is the word is not in one walk: each reading is walked, at most two, and kept only
     // where the page it led to made a call of the first's.
     let mut tried: Vec<String> = Vec::new();
-    for moved in places_to_move(url, &asked, named.as_ref()) {
+    for moved in places_to_move(url, asked, named.as_ref()) {
         let Some(other) = experiment::for_another_word(url, &moved, &word) else { continue };
         if tried.contains(&other) || tried.len() == 2 {
             continue;
@@ -318,7 +336,7 @@ pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id:
         tried.push(other.clone());
         match walk_as(walks, &other, &format!("{id}c"), who, &|_| {}) {
             Ok(view) => {
-                let same = walks.0.locked().get(&view.walk).is_some_and(|w| asked_the_same_page(&walked, &w.trace, &moved, &word));
+                let same = walks.0.locked().get(&view.walk).is_some_and(|w| asked_the_same_page(walked, &w.trace, &moved, &word));
                 if same {
                     let by_name = named.as_ref().is_some_and(|n| moved.len() == 1 && moved[0] == *n);
                     let address = the_address_left(in_path, &moved, by_name, elsewhere && moved.len() < asked.len());
@@ -332,7 +350,7 @@ pub(super) fn second_walk(walks: &Walks, first: &str, url: &str, goal: &str, id:
                 eprintln!("   [trial] walked for \"{word}\" in place of {moved:?}: the page made none of the calls that carried them, so it is another page");
             }
             Err(why) => {
-                eprintln!("   [trial] the page was not walked for \"{word}\": {why}");
+                eprintln!("   [trial] the page was not walked for \"{word}\" ({other}): {why}");
                 return None;
             }
         }

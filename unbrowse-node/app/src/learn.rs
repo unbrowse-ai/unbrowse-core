@@ -126,7 +126,7 @@ fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
         "gate"
     } else if reports || status == 204 {
         "noise"
-    } else if mime.contains("json") {
+    } else if mime.contains("json") || unbrowse_learn::route::wire::named(mime).is_some() {
         "data"
     } else if mime.contains("html") {
         "page"
@@ -1359,6 +1359,21 @@ fn mint_trial_as_walked(
                     _ => None,
                 };
                 produced.push((n, f.loc.clone(), value));
+            }
+        }
+    }
+    // With the switch on, a call runs the graph with the stored body laid over it (`body::overlay`). Where the body
+    // makes plainly each value the graph leaves to the page (the caller's date in the site's format, which no class of
+    // a graph says), the call is plain by the body: it is not handed to the browser, and the site's four tests put to
+    // the body (`checked`) are its trial.
+    if learns_by_example() && !produced.is_empty() {
+        if let Some(body) = route.body.as_ref() {
+            let laid = unbrowse_learn::body::overlay(&route.graph, Some(body));
+            let plain = laid.body.steps.iter().all(|s| !s.page && s.holes.iter().all(|h| h.ways.first().is_some_and(|w| w.rung < 3)));
+            if plain && !laid.laid.is_empty() {
+                eprintln!("   [route] the body learned by example makes the {} value(s) the graph leaves to the page: the call is plain by the body", produced.len());
+                route.browser_assisted = false;
+                return route;
             }
         }
     }
@@ -3236,6 +3251,10 @@ fn sends_value(e: &Exchange, value: &str) -> bool {
         || e.url.query_pairs().any(|(_, q)| has(&q))
         || has(body)
         || url::form_urlencoded::parse(body.as_bytes()).any(|(k, b)| has(&k) || has(&b))
+        // A binary body's fields, where a codec opens it: its bytes are no text to look in.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
+        // An asked date, time or number the call sends in the site's own written form (`14/03/2026` for `2026-03-14`).
+        || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }
 
 /// Whether a call sends `value` as an ask of its own, never counting what the page's own address brings with it. A
@@ -3258,7 +3277,14 @@ fn asks_by_value(e: &Exchange, value: &str) -> bool {
     let has = |t: &str| t.to_lowercase().contains(&v);
     let body = e.request_body.as_deref().unwrap_or_default();
     let last = e.url.path_segments().and_then(|mut p| p.rfind(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_lowercase()));
-    last.as_deref() == Some(v.as_str()) || e.url.query_pairs().any(|(_, q)| has(&q)) || has(body) || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| has(&b))
+    last.as_deref() == Some(v.as_str())
+        || e.url.query_pairs().any(|(_, q)| has(&q))
+        || has(body)
+        || url::form_urlencoded::parse(body.as_bytes()).any(|(_, b)| has(&b))
+        // A binary body's fields, where a codec opens it.
+        || unbrowse_learn::slots::wire_texts(e).iter().any(|t| has(t))
+        // An asked date, time or number the call sends in the site's own written form asks by it all the same.
+        || unbrowse_learn::lab::forms::sent_in_a_format(e, value)
 }
 
 /// Whether a call's answer says `value` back.
@@ -3462,11 +3488,9 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
         if carries_page && !sends_as_its_own(e, v) {
             return false;
         }
-        if list {
-            asks_by_value(e, v)
-        } else {
-            sends_value(e, v)
-        }
+        (if list { asks_by_value(e, v) } else { sends_value(e, v) })
+        // The page turned the caller's word into the site's code by a table its own script ships: the call sends it.
+        || unbrowse_learn::slice::sent_by_a_shipped_table(trace, e, v)
     };
     if !asked.is_empty() && !e.is_main_document() && !asked.iter().any(sends) {
         // A goal for one thing may be answered by a list that holds it (every coin, for one coin's page): such a call
@@ -4487,7 +4511,11 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let (agent, offered) = match walks.0.locked().get(id) {
                 Some(w) => {
                     let asked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).collect();
-                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), trial::offered_words(&w.trace, url, &asked))
+                    // A slot whose kind the body says (a date, one of the site's listed words) is asked another value
+                    // of that kind first: the page's own words are words, and a date slot takes none of them.
+                    let of_its_kind = route.body.as_ref().map(unbrowse_learn::lab::meaning::other_values).unwrap_or_default();
+                    let offered: Vec<String> = of_its_kind.into_iter().chain(trial::offered_words(&w.trace, url, &asked)).collect();
+                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), offered)
                 }
                 None => (None, Vec::new()),
             };
@@ -4593,7 +4621,16 @@ fn walked_text(walks: &Walks, walk: &str, site: &str) -> String {
 
 /// Whether a route runs only with the page: a step of it is the page's own to make.
 fn needs_the_page(route: &Route) -> bool {
-    route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed())
+    let graph_needs = route.browser_assisted || route.graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed());
+    if !graph_needs || route.browser_assisted || !learns_by_example() {
+        return graph_needs;
+    }
+    // What a call runs with the switch on is the graph with the stored body laid over it (`body::overlay`): where the
+    // body makes plainly every value the graph left to the page (the caller's date in the site's format, which no
+    // class of a graph says), no step of it needs the page.
+    let Some(body) = route.body.as_ref() else { return true };
+    let laid = unbrowse_learn::body::overlay(&route.graph, Some(body)).body;
+    laid.steps.iter().any(|s| s.page || s.holes.iter().any(|h| h.ways.first().is_none_or(|w| w.rung >= 3)))
 }
 
 fn learn_goal_from(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>, id: &str) -> Result<(Route, &'static str), Unlearned> {

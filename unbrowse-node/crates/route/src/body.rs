@@ -34,6 +34,9 @@ pub struct Route {
     /// What is needed to learn it again ([`Plan`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    /// What its values mean, where the learner found it (`meaning`): each slot's kind, and the answer's records.
+    #[serde(default, skip_serializing_if = "crate::meaning::Meaning::is_empty")]
+    pub meaning: crate::meaning::Meaning,
 }
 
 /// A value the caller writes.
@@ -198,6 +201,11 @@ pub enum Form {
     },
     /// A body that is none of these. A step with one cannot be built.
     Other,
+    /// A binary body opened into fields with no schema (`wire`): `template` is what the walk sent as the codec's
+    /// reader opens it, each hole's leaf `null`, and its holes sit at `Place::Json` pointers into it. Written by
+    /// filling the leaves and encoding the tree again. Kept only where the walk's own bytes open and write back as
+    /// they were. An older node does not read a body that holds one, and the route stands as its graph.
+    Wire { codec: crate::wire::Codec, template: Value },
 }
 
 /// One part of a multipart body.

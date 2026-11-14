@@ -267,7 +267,7 @@ pub fn from_graph(graph: &Graph, site: &str) -> route::Route {
     }
     let last = graph.steps.last();
     route::Route {
-        v: route::VERSION, tests: Vec::new(), plan: None,
+        v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(),
         site: site.to_string(),
         slots,
         steps: graph.steps.iter().map(|s| step_of(graph, s)).collect(),
@@ -673,6 +673,7 @@ fn graph_step(body: &route::Route, step: &route::Step) -> Result<(Step, Vec<bool
             content_type: content_type.clone(),
         }),
         Some(route::Form::Other) => Some(Body::Other),
+        Some(route::Form::Wire { .. }) => return Err(here(None, "a graph holds no binary body's fields", String::new())),
     };
     // The address as `graph::build` writes it: the path's made pieces as holes, and the query's values in their order,
     // each one made for the call as a hole of its key.
@@ -874,6 +875,8 @@ pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
     let mut body = from_graph(graph, stored.map_or("", |b| b.site.as_str()));
     let (mut laid, mut dropped) = (Vec::new(), Vec::new());
     let Some(stored) = stored else { return Overlaid { body, laid, dropped } };
+    // What the stored body found its values to mean is the body's to keep: its slots' kinds and its answer's records.
+    body.meaning = stored.meaning.clone();
     // Each stored step is the graph's step that is the same call: the two learners number one walk's calls otherwise
     // (the classifier counts only the calls it keeps), so a step is known by what it asks, in the walk's order.
     let mut taken: Vec<usize> = Vec::new();
@@ -882,6 +885,19 @@ pub fn overlay(graph: &Graph, stored: Option<&route::Route>) -> Overlaid {
         if let Some(n) = (0..body.steps.len()).find(|n| !taken.contains(n) && the_same_call(step, &body.steps[*n])) {
             taken.push(n);
             names.insert(step.id.clone(), body.steps[n].id.clone());
+        }
+    }
+    // A binary body the graph's step cannot open (its body is opaque to a graph) is the stored step's own: its form,
+    // and each hole in its fields, which the graph's step has no place for, are taken whole.
+    for step in &stored.steps {
+        let (Some(route::Form::Wire { .. }), Some(id)) = (&step.body, names.get(&step.id)) else { continue };
+        let Some(theirs) = body.steps.iter_mut().find(|s| s.id == *id).filter(|s| matches!(s.body, Some(route::Form::Other))) else { continue };
+        theirs.body = step.body.clone();
+        for hole in step.holes.iter().filter(|h| matches!(h.at, Place::Json(_)) && h.ways.iter().all(|w| w.expr.reads().is_empty())) {
+            if !theirs.holes.iter().any(|h| h.at == hole.at) {
+                theirs.holes.push(hole.clone());
+                laid.push((id.clone(), hole.at.clone()));
+            }
         }
     }
     for step in &stored.steps {
@@ -1050,7 +1066,7 @@ pub fn skeleton(body: &route::Route) -> Graph {
                 Ok(protocol) => Body::Upload { input: slot.clone(), protocol, content_type: content_type.clone() },
                 Err(_) => Body::Other,
             },
-            route::Form::Other => Body::Other,
+            route::Form::Other | route::Form::Wire { .. } => Body::Other,
         });
         let mut skeleton = Step {
             exchange: number[step.id.as_str()],
@@ -1208,7 +1224,7 @@ impl<F: Fetch + ?Sized> route::World for Replaying<'_, F> {
     }
 
     fn program(&mut self, source: &str, sent: &route::Built) -> Option<String> {
-        let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.clone().map(String::into_bytes) };
+        let request = Request { method: sent.method.clone(), url: sent.url.clone(), exchange: 0, headers: sent.headers.clone(), body: sent.body.as_deref().map(unbrowse_route::wire::bytes_of) };
         crate::generated::compute(source, &request, &sent.cookies(), &self.fetch.environment())
     }
 }
@@ -1282,6 +1298,11 @@ pub(crate) fn refusal_of(stuck: &route::Stuck, n: usize, step: &Step, built: Opt
         Why::Breaks { part } => (ReplayError::BreaksBody { step: n, url: url(), part: part.clone() }, false),
         Why::BadUrl(why) => (ReplayError::BadUrl(why.clone()), false),
         Why::OtherOrigin { own, to } => (ReplayError::Transport(format!("an earlier answer handed {own} over to {to}, another origin: the node doesn't send it there")), false),
+        // The caller's value is not a date, a time or a number in the form the route reads: nothing is sent, as the
+        // site would be asked for another value than the caller's.
+        Why::Unread(_) => (ReplayError::Refused(stuck.to_string()), false),
+        // The caller's word is none the site's own table lists: no code to send, so nothing is sent.
+        Why::NotListed(_) => (ReplayError::Refused(stuck.to_string()), false),
     }
 }
 
@@ -1526,7 +1547,7 @@ pub(crate) mod tests {
     /// A body of these steps whose answer is the last, with the slot `q`.
     fn body_of(steps: Vec<route::Step>) -> route::Route {
         let slot = route::Slot { name: "q".into(), secret: false, example: None, choices: Vec::new() };
-        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps }
+        route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![slot], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps }
     }
 
     fn asked(q: &str) -> HashMap<String, String> {
@@ -2012,7 +2033,7 @@ pub(crate) mod tests {
             lifetime: None,
             shape: Some(serde_json::json!({ "results": [{ "name": "string" }] })),
         };
-        let body = route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "stays.example".into(), slots: vec![], steps: vec![page], answer: route::Answer { step: "x0".into(), page: false } };
+        let body = route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "stays.example".into(), slots: vec![], steps: vec![page], answer: route::Answer { step: "x0".into(), page: false } };
         let graph = to_graph(&body).unwrap_or_else(|unsaid| panic!("{unsaid}"));
         assert_eq!(graph.visited, [0]);
         assert!(graph.asks_as_a_page(&graph.steps[0]));
@@ -2063,7 +2084,7 @@ pub(crate) mod tests {
         let slot = |or: &str| Expr::Slot { name: "q".into(), or: Some(or.into()), optional: false };
         let hole = |at: Place, ways: Vec<Expr>| route::Hole { at, ways: ways.into_iter().map(|expr| Way { rung: 0, expr }).collect(), over: false, open: false };
         let step = |id: &str, holes: Vec<route::Hole>| route::Step { id: id.into(), method: "GET".into(), url: "https://shop.example/api/search".into(), holes, body: None, expect: 200, script: Some(route::Caller { origin: None }), page: false, writes: false, on_load: false, sets_cookie: false, lifetime: None, shape: Some(serde_json::json!({"items": "array"})) };
-        let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, tests: Vec::new(), plan: None, site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
+        let body = |steps: Vec<route::Step>| route::Route { v: route::VERSION, tests: Vec::new(), plan: None, meaning: Default::default(), site: "shop.example".into(), slots: vec![], answer: route::Answer { step: steps.last().map(|s| s.id.clone()).unwrap_or_default(), page: false }, steps };
         let why = |b: route::Route| to_graph(&b).map(|_| ()).unwrap_err();
         let at = |e: Unsaid| (e.at, e.why);
         let q = || Place::Query("q".into());
