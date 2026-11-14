@@ -250,7 +250,24 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     }
     // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
     let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
-    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+    let mut body = route::Route { v: route::VERSION, tests, plan: None, meaning: Default::default(), site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } };
+    // What its values mean, read from what the search found before any proposer is asked: each slot's kind by what
+    // its ways do with it (a slot a way reads as a date is a date; one looked up in the site's table takes the
+    // table's words, its choices), and the answer's records, read from its reply on every walk that made it.
+    let (kinds, choices) = crate::lab::meaning::kinds(&body);
+    for slot in body.slots.iter_mut() {
+        if let Some(listed) = choices.get(&slot.name).filter(|_| slot.choices.is_empty()) {
+            slot.choices = listed.clone();
+        }
+    }
+    let replies: Vec<(Value, Vec<(String, String)>)> = lab
+        .sightings(at)
+        .iter()
+        .enumerate()
+        .filter_map(|(walk, i)| Some((lab.walks[walk].trace.exchanges.get((*i)?)?.own_json()?, lab.walks[walk].asked.clone())))
+        .collect();
+    body.meaning = route::meaning::Meaning { kinds, records: crate::lab::meaning::records(&replies) };
+    Some(body)
 }
 
 /// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),

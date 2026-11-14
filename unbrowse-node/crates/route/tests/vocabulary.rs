@@ -105,3 +105,19 @@ fn a_binary_body_is_written_from_its_fields_with_the_callers_value_in_its_place(
     assert_eq!(said["kind"], "wire");
     assert_eq!(serde_json::from_value::<Form>(said).unwrap(), step.body.unwrap());
 }
+
+/// What a route's values mean is kept with the body and read back as written: a slot's kind, and the answer's
+/// records as pointers into its reply. An empty one is left out, so a body with none is written as it always was.
+#[test]
+fn a_routes_meaning_reads_back_and_an_empty_one_is_left_out() {
+    use unbrowse_route::meaning::{Field, Kind, Meaning, Records};
+    let meaning = Meaning {
+        kinds: [("when".to_string(), Kind::Date), ("city".to_string(), Kind::Listed)].into(),
+        records: Some(Records { list: "/results".into(), fields: vec![Field { name: "title".into(), at: "/title".into(), says: Some("q".into()) }] }),
+    };
+    let said = serde_json::to_value(&meaning).unwrap();
+    assert_eq!(said["kinds"]["when"], "date");
+    assert_eq!(serde_json::from_value::<Meaning>(said).unwrap(), meaning);
+    assert!(Meaning::default().is_empty());
+    assert!(serde_json::from_value::<Meaning>(serde_json::json!({ "kinds": { "when": "weekday" } })).is_err(), "a kind this node does not know does not read");
+}

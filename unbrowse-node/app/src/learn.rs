@@ -4492,7 +4492,11 @@ pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str,
             let (agent, offered) = match walks.0.locked().get(id) {
                 Some(w) => {
                     let asked: Vec<String> = route.inputs.iter().filter_map(|i| i.default.clone()).collect();
-                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), trial::offered_words(&w.trace, url, &asked))
+                    // A slot whose kind the body says (a date, one of the site's listed words) is asked another value
+                    // of that kind first: the page's own words are words, and a date slot takes none of them.
+                    let of_its_kind = route.body.as_ref().map(unbrowse_learn::lab::meaning::other_values).unwrap_or_default();
+                    let offered: Vec<String> = of_its_kind.into_iter().chain(trial::offered_words(&w.trace, url, &asked)).collect();
+                    (w.trace.exchanges.iter().find_map(|e| e.request_header("user-agent").map(String::from)), offered)
                 }
                 None => (None, Vec::new()),
             };
