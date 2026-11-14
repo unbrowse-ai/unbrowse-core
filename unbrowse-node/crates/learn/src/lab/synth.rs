@@ -100,6 +100,11 @@ fn written_as(expr: Expr, hows: &[How]) -> Expr {
     hows.iter().fold(expr, |of, how| Expr::Written { of: Box::new(of), how: *how })
 }
 
+/// The fewest zeros a searched-for count's digest must open with on every sighting to be read as a search: three
+/// hexadecimal digits each, which chance gives one candidate in 4096 a sighting, and two sightings in some sixteen
+/// million.
+const MIN_ZEROS: u32 = 3;
+
 /// The most cookies a cut function's reading of `document.cookie` is shrunk over, one left out at a time: a jar past
 /// this is fed whole.
 const MOST_COOKIE_READS: usize = 16;
@@ -750,6 +755,47 @@ impl<'a> Lab<'a> {
         None
     }
 
+    /// The value is a count the page searched for (a proof of work): on every sighting, the digest of another part of
+    /// the same request (the challenge it was handed) joined with the count opens with more zeros than chance gives.
+    /// Said as a search ([`Expr::Solve`]) for that condition: which digest, which part, the join, and the fewest zeros
+    /// any sighting's digest opened with, all read from the sightings. The site checks the condition, not which count
+    /// the page found, so the node's own count is one it accepts; the site's answer is the judge. A count is decimal
+    /// digits; a part is a value of the query or a header of the same request (a challenge handed back in the
+    /// request), never a cookie's or the browser's own. Two sightings at least, and [`MIN_ZEROS`] zeros on each.
+    fn solved(&self, seen: &[Seen<'a>], loc: &Loc, values: &[&str]) -> Option<Expr> {
+        if seen.len() < 2 || !values.iter().all(|v| !v.is_empty() && v.len() <= 12 && v.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let built: Vec<route::Built> = seen.iter().map(|s| sent_but(s.exchange, loc)).collect();
+        let mut parts: Vec<route::Sent> = built[0].url.query_pairs().map(|(k, _)| route::Sent::Query(k.into_owned())).collect();
+        parts.extend(built[0].headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !crate::slots::is_browser_header(k)).map(|(k, _)| route::Sent::Header(k.to_ascii_lowercase())));
+        parts.dedup();
+        let algos = [route::Algo::Sha256, route::Algo::Sha1, route::Algo::Md5];
+        for part in &parts {
+            let Some(challenges) = built.iter().map(|b| b.part(part).filter(|c| !c.is_empty())).collect::<Option<Vec<String>>>() else { continue };
+            for algo in algos {
+                for sep in ["", ":", "|", "-", ".", "+", "/"] {
+                    for challenge_first in [true, false] {
+                        let joined = |challenge: &str, count: &str| if challenge_first { format!("{challenge}{sep}{count}") } else { format!("{count}{sep}{challenge}") };
+                        let zeros = challenges.iter().zip(values).map(|(c, v)| route::expr::leading_zeros(&algo.hash(&joined(c, v)))).min()?;
+                        if zeros < MIN_ZEROS {
+                            continue;
+                        }
+                        let zeros = zeros.min(route::expr::MOST_ZEROS);
+                        let sent = Expr::Sent { part: part.clone() };
+                        let (before, after) = if challenge_first {
+                            (if sep.is_empty() { sent } else { Expr::Join { parts: vec![sent, Expr::text(sep)], with: String::new() } }, Expr::text(""))
+                        } else {
+                            (Expr::text(""), if sep.is_empty() { sent } else { Expr::Join { parts: vec![Expr::text(sep), sent], with: String::new() } })
+                        };
+                        return Some(Expr::Solve { algo, before: Box::new(before), after: Box::new(after), zeros });
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// The world one sighting's page had, as the sandbox puts it in front of a program: the walk's storage, the
     /// cookies its request carried, and the browser its request said it was (its name and languages). What a cut
     /// function is first run in, to see what it reads.
@@ -844,6 +890,7 @@ impl<'a> Lab<'a> {
         }
     }
 
+
     /// Each walk's sighting of the call the first walk made at `at`, with what it sent: the first walk's first.
     fn seen(&self, at: usize) -> Vec<Seen<'a>> {
         self.sightings(at)
@@ -920,6 +967,10 @@ impl<'a> Lab<'a> {
                 out.push(hole(Kind::Fixed, vec![way(Expr::text(values[0]))], None));
             } else if let Some(expr) = kept(self.digest(&seen, &slot.loc, &values).into_iter().collect()) {
                 // An expression of standard operations over the request: rung 1 (`learn.rung`).
+                out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
+            } else if let Some(expr) = self.solved(&seen, &slot.loc, &values) {
+                // A count the page searched for, the condition it met read from every sighting: a standard search
+                // over a digest, rung 1 (`learn.rung`).
                 out.push(hole(Kind::Digest, vec![Way { rung: 1, expr }], None));
             } else if let Some(expr) = kept(self.pick(&seen, &slot.loc, &values)) {
                 out.push(hole(Kind::Pick, vec![way(expr)], None));
@@ -1487,6 +1538,42 @@ pub(crate) mod tests {
         let refusals = lab.refusals();
         let (_, why) = refusals.iter().find(|(at, _)| *at == Loc::Header("x-sig".into())).expect("the refusal is said");
         assert!(why.contains("document.querySelector meta[name=k]"), "it names the read: {why}");
+    }
+
+    /// The least count whose SHA-256 after `challenge` and a colon opens with `zeros` zeros, as a page's solver finds it.
+    fn work(challenge: &str, zeros: u32) -> String {
+        route::expr::solve(route::Algo::Sha256, &format!("{challenge}:"), "", zeros).expect("a count within the bound").to_string()
+    }
+
+    /// A count the page searched for, so that the digest of the challenge it was handed and the count opens with
+    /// zeros, is read as that search: the digest, the part of the request that is the challenge, the join and the
+    /// zeros, from the sightings alone. The node's own search then finds a count the condition accepts for a challenge
+    /// neither walk was handed.
+    #[test]
+    fn a_count_the_page_searched_for_is_read_as_the_search_and_the_condition_it_met() {
+        let walked = |q: &str, c: &str| trace(vec![call("GET", &format!("https://work.example/api/search?q={q}&c={c}&n={}", work(c, 3)), &[], None, r#"{"results":[]}"#)]);
+        let (first, second) = (walked("lamp", "ch-81f2"), walked("desk", "ch-07aa"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(0);
+        let n = at(&holes, &query("n"));
+        assert_eq!((n.kind, n.ways[0].rung), (Kind::Digest, 1));
+        let Expr::Solve { algo, before, after, zeros } = the_way(n) else { panic!("the count is not a search: {:?}", the_way(n)) };
+        assert_eq!((*algo, *zeros), (route::Algo::Sha256, 3));
+        assert_eq!(**before, Expr::Join { parts: vec![Expr::Sent { part: route::Sent::Query("c".into()) }, Expr::text(":")], with: String::new() });
+        assert_eq!(**after, Expr::text(""));
+        let found = route::expr::solve(*algo, "ch-new1:", "", *zeros).expect("the node finds a count");
+        assert!(route::Algo::Sha256.hash(&format!("ch-new1:{found}")).starts_with("000"));
+    }
+
+    /// A number that moves with nothing, whose digest with the request's other parts opens with no more zeros than
+    /// chance gives, is no search: it stays open.
+    #[test]
+    fn a_number_no_digest_of_the_request_meets_a_condition_for_is_no_search() {
+        let walked = |q: &str, c: &str, n: &str| trace(vec![call("GET", &format!("https://work.example/api/search?q={q}&c={c}&n={n}"), &[], None, r#"{"results":[]}"#)]);
+        let (first, second) = (walked("lamp", "ch-81f2", "48213"), walked("desk", "ch-07aa", "90377"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "desk")])];
+        let holes = Lab::new(&walks).holes(0);
+        assert_eq!(at(&holes, &query("n")).kind, Kind::Open);
     }
 
     /// A walk that never made the call says nothing of it: its places are read from the walks that did.
