@@ -183,6 +183,34 @@ mod tests {
         assert!(carries_what_was_asked("https://air.example/s?q=tiny%20house", &["tiny house".to_string()]));
     }
 
+    /// A nudge the page answers with nothing, in any of its contexts, ends the walk's browsing; one it answers with a
+    /// call, a script or a new document does not, nor does one whose answer is still arriving or just arrived. What the
+    /// page fetches to show (an image) is not the page reading on, and what the browser's own pages ask is not the page.
+    #[test]
+    fn a_nudge_the_page_does_nothing_with_ends_the_browsing() {
+        let sent = |id: &str, kind: &str, url: &str, doc: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": doc, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0, ms) = (asked_of(PAGE), tokio::time::Instant::now(), std::time::Duration::from_millis);
+        let mut open = Open::default();
+        open.note(&sent("list", "Fetch", "https://shop.example/api/search?q=router", PAGE), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "list"), PAGE, &asked, t0 + ms(200));
+        let nudged = t0 + ms(1500);
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "the page was answered before the nudge and sent nothing after");
+        open.note(&sent("img", "Image", "https://img.example/a.jpg", PAGE), PAGE, &asked, nudged + ms(100));
+        open.note(&sent("bar", "XHR", "https://bar.example/rpc", "chrome://new-tab-page/"), PAGE, &asked, nudged + ms(100));
+        assert!(open.did_nothing_since(nudged, nudged + ms(1500)), "an image, and the browser's own page, are not the page reading on");
+        let mut worker = open.clone();
+        worker.note(&sent("w:more", "Fetch", "https://shop.example/api/search?q=router&page=2", PAGE), PAGE, &asked, nudged + ms(300));
+        assert!(!worker.did_nothing_since(nudged, nudged + ms(1500)), "a call after the nudge: the page read on");
+        worker.note(&said("Network.loadingFinished", "w:more"), PAGE, &asked, nudged + ms(1400));
+        assert!(!worker.did_nothing_since(nudged + ms(1500), nudged + ms(1600)), "just answered: the page is acting on it");
+        assert!(worker.did_nothing_since(nudged + ms(1500), nudged + ms(3000)), "the next nudge brought nothing");
+        let mut script = open.clone();
+        script.note(&sent("chunk", "Script", "https://shop.example/chunk.js", PAGE), PAGE, &asked, nudged + ms(100));
+        assert!(!script.did_nothing_since(nudged, nudged + ms(1500)), "a script still arriving");
+    }
+
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
     /// holds the walk past its settle time; the same requests made by the walked page do.
     #[test]
@@ -1519,7 +1547,7 @@ const ACT_ON_IT: std::time::Duration = std::time::Duration::from_millis(1_200);
 /// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
 /// ends on its clock alone learns from the page's shell on a slow load: the call that answers was sent and not yet
 /// answered, or its scripts had not all arrived and it was never sent.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Open {
     /// Every data call sent and not yet finished.
     calls: std::collections::HashSet<String>,
@@ -1532,6 +1560,9 @@ struct Open {
     scripts: std::collections::HashSet<String>,
     /// When the last of those ended.
     last_done: Option<tokio::time::Instant>,
+    /// When the page, in any of its contexts (its frames, its workers), last sent something that can carry or fetch
+    /// data: a call, a script, a document. What it fetches to show (an image, a font) is not the page reading on.
+    last_sent: Option<tokio::time::Instant>,
 }
 
 impl Open {
@@ -1544,19 +1575,13 @@ impl Open {
         let by_the_browser = v.pointer("/params/documentURL").and_then(|d| d.as_str()).is_some_and(|d| !d.starts_with("http"));
         match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
             "Network.requestWillBeSent" if by_the_browser => {}
-            "Network.requestWillBeSent" => match v.pointer("/params/type").and_then(|t| t.as_str()) {
-                Some("XHR" | "Fetch") => {
-                    let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
-                    if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
-                        self.asking.insert(id.clone());
-                    }
-                    self.calls.insert(id);
+            "Network.requestWillBeSent" => {
+                let kind = v.pointer("/params/type").and_then(|t| t.as_str());
+                if matches!(kind, Some("XHR" | "Fetch" | "Script" | "Document" | "EventSource" | "WebSocket")) {
+                    self.last_sent = Some(now);
                 }
-                Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
-                    self.scripts.insert(id);
-                }
-                _ => {}
-            },
+                self.note_sent(v, kind, id, page, asked);
+            }
             // An answer that has begun: until it ends, it is arriving.
             "Network.responseReceived" if self.calls.contains(&id) => {
                 self.asking.insert(id);
@@ -1569,6 +1594,30 @@ impl Open {
             }
             _ => {}
         }
+    }
+
+    /// Notes a request the walked page sent, of Chrome's `kind`.
+    fn note_sent(&mut self, v: &serde_json::Value, kind: Option<&str>, id: String, page: &str, asked: &[String]) {
+        match kind {
+            Some("XHR" | "Fetch") => {
+                let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+                if carries_what_was_asked(&sent, asked) && !reports_the_page(&sent, page) {
+                    self.asking.insert(id.clone());
+                }
+                self.calls.insert(id);
+            }
+            Some("Script") if v.pointer("/params/request/url").and_then(|u| u.as_str()).is_some_and(|u| u.starts_with("http")) => {
+                self.scripts.insert(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
+    /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
+    fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        self.last_sent.is_none_or(|at| at < nudged) && self.asking.is_empty() && self.scripts.is_empty() && !acting
     }
 
     /// Whether the walk waits on, `past` its settle time: for what the page is still asking, and a moment after each
@@ -2069,6 +2118,8 @@ async fn walk_tab(
     let nudge_every = std::time::Duration::from_millis(1_500);
     let mut next_nudge = tokio::time::Instant::now() + nudge_every;
     let mut nudges = 0;
+    // When the last nudge was made: browsing ends at the next nudge's turn when that one made the page do nothing.
+    let mut nudged_at: Option<tokio::time::Instant> = None;
     // Trying the page's controls, once browsing is done: what has been tried, the one to put back, and the page's path.
     let (mut tried, mut undo, mut home): (Vec<String>, Option<String>, Option<String>) = (Vec::new(), None, None);
     let (mut tries, mut trying) = (0, opts.try_controls);
@@ -2088,7 +2139,20 @@ async fn walk_tab(
             }
             break;
         }
+        if opts.browse && nudges < 4 && now >= next_nudge && nudged_at.is_some_and(|at| open.did_nothing_since(at, now)) {
+            // The last nudge made the page do nothing, in any of its contexts, and nothing it asked is still open: it
+            // has no more to give, and the walk ends here rather than at its fixed settle time and three nudges more.
+            if let Some(log) = log.as_mut() {
+                log.write(serde_json::json!({ "type": "walk_end", "t": now_secs(), "why": "the last nudge made the page do nothing" }));
+            }
+            nudges = 4;
+            if !trying {
+                deadline = now;
+            }
+            continue;
+        }
         if opts.browse && nudges < 4 && now >= next_nudge {
+            nudged_at = Some(now);
             let did = client
                 .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(NUDGE), "returnByValue": true })), Some(&session_id))
                 .await
