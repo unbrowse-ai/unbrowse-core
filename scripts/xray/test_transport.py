@@ -109,6 +109,21 @@ class TheThreeColumns(unittest.TestCase):
         r, w = self.n.wire()
         self.assertEqual(w['steps'][0]['call']['from'], 'sent.jsonl')
 
+    def test_a_body_step_named_by_the_walks_call_matches_the_line_of_the_graphs_step_that_ran(self):
+        # The body names its step by the walk's call (x3); the call ran the graph, whose step numbers the lean trace (0),
+        # and the engine's sent line carries that number.
+        r = self.n.route([header('accept')])
+        r['body'] = {'v': 2, 'site': 'www.shop.example', 'slots': [{'name': 'q', 'example': 'lamps'}], 'answer': {'step': 'x3'},
+                     'steps': [{'id': 'x3', 'method': 'GET', 'url': 'https://www.shop.example/api/find', 'expect': 200,
+                                'holes': [{'at': {'in': 'query', 'key': 'q'}, 'ways': [{'rung': 0, 'expr': {'op': 'slot', 'name': 'q'}}]}]}]}
+        self.n.put(r)
+        self.n.learn()
+        self.n.capture('w1', walk_lines(WIRE))
+        self.n.called()
+        self.n.sent(exchange=0, headers=['accept'], lens=[3], cookies=[], body=0, proto='h2', status=200)
+        _, w = self.n.wire()
+        self.assertEqual(w['steps'][0]['call']['from'], 'sent.jsonl')
+
     def test_a_header_the_browser_sent_that_the_call_did_not_is_a_difference(self):
         self.common()
         self.n.called()

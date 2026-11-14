@@ -1232,6 +1232,11 @@ class Reader:
         jar_host = host_path(r.get('root'))[0] or (model['steps'][-1]['host'] if model['steps'] else '')
         jar, fp = XW.read_jar(home['home'], jar_host)
         if jar is None and model['steps']: jar, fp = XW.read_jar(home['home'], model['steps'][-1]['host'])
+        # A body names a step by the walk's call; the call runs the graph, whose steps number the lean trace: the engine's
+        # sent line carries the graph's. Each body step is given the number of the graph's step for the same call too.
+        for s_ in model['steps']:
+            s_['_also'] = [g['exchange'] for g in ((graph or {}).get('steps') or []) if body and g.get('exchange') is not None
+                           and str(g.get('method')).upper() == str(s_.get('method')).upper() and g.get('host') == s_.get('host') and XW.path_fits(s_.get('_path') or s_.get('path'), g.get('path'))]
         model['wire'] = XW.transport(model, cap, m, blocks.get(r.get('id')), self.sent(home['home']), jar, fp, refused, build, tls)
         for f in model['wire']['flags']: model['route_flags'].append(dict(f))
         for s_ in model['steps']:
