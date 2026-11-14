@@ -49,7 +49,7 @@ function answer(req, body) {
   }
   switch (route) {
     case "GET /v1/whoami":
-      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false }];
+      return [200, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browser_fetch: false, owner: "off" }];
     case "GET /v1/routes":
       if (url.searchParams.get("q") === "nothing here") return [200, { routes: [] }];
       if (url.searchParams.get("q") === "flights") {
@@ -169,7 +169,7 @@ test("reads the token and address from the environment", async () => {
   process.env.UNBROWSE_AGENT_TOKEN = TOKEN;
   try {
     const who = await new UnbrowseNode().whoami();
-    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+    assert.deepEqual(who, { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false, owner: "off" });
     assert.equal(last().headers.authorization, `Bearer ${TOKEN}`);
   } finally {
     delete process.env.UNBROWSE_NODE;
@@ -346,7 +346,7 @@ test("logins are references only", async () => {
 });
 
 test("whoami says whether the node has its browser; capabilities reads it, and an older node's as unknown", async () => {
-  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false });
+  assert.deepEqual(await node().whoami(), { agent: "claude", address: "0xabc", node: "lewis-mac", browser: "missing", browserFetch: false, owner: "off" });
   assert.deepEqual(await node().capabilities(), { browser: "missing", fetchesBrowser: false, browserOption: true });
   const old = new UnbrowseNode({ token: OLD_TOKEN, baseUrl: base });
   assert.deepEqual(await old.whoami(), { agent: "claude", address: "0xabc", node: "old-mac" });

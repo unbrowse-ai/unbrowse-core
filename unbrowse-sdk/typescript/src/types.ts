@@ -394,6 +394,12 @@ export type Whoami = {
   browser?: BrowserState;
   /** Whether the node fetches its browser itself the first time a goal needs it. Absent from an older node. */
   browserFetch?: boolean;
+  /**
+   * Whether the owner can be asked on a page (browse's `ask_owner`): `watching` (a window of theirs is open),
+   * `can_open` (none is, and the node opens one at the ask) or `off` (the owner keeps windows off this node, and an
+   * ask is refused at once). Absent from an older node.
+   */
+  owner?: "watching" | "can_open" | "off";
 };
 
 /** What the node can do now (`capabilities()`). */
