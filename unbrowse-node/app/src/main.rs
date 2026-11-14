@@ -221,8 +221,13 @@ fn root_in_file() -> bool {
         // asked, or when the file is already there.
         let the_owners = takes_keychain_key(&store::home(), &account_home());
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
-        let has_file = store::home().join("root.key").exists();
-        root_goes_in_a_file(DEV, the_owners, asked, has_file, || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE))
+        let file = store::home().join("root.key");
+        let has_file = file.exists();
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
+            eprintln!("unbrowse-node: {warning}");
+        }
+        in_file
     })
 }
 
@@ -231,8 +236,13 @@ fn root_in_file() -> bool {
 /// a release build's key is in the system's keystore, where another process of this user can't simply read it, except
 /// on a machine with no keystore to keep it (`no_keystore`) and in a folder of the node's own whose owner asked for a
 /// file (`asked`).
-fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, _linux: bool, no_keystore: impl FnOnce() -> bool) -> bool {
     dev || has_file || (!the_owners && asked) || no_keystore()
+}
+
+/// What the node says of a root key's file it passes over.
+fn ignored_key_file(_dev: bool, _the_owners: bool, _has_file: bool, _in_file: bool, _file: &std::path::Path) -> Option<String> {
+    None
 }
 
 /// The keystore account a node in `home` keeps its root key under. The owner's own folder (`~/.unbrowse`) keeps the
@@ -4534,24 +4544,46 @@ mod tests {
     #[test]
     fn a_release_node_keeps_its_root_key_in_the_keystore_unless_asked() {
         let kept = || false;
-        assert!(!root_goes_in_a_file(false, false, false, false, kept), "a folder of its own, not asked");
-        assert!(root_goes_in_a_file(false, false, true, false, kept), "a folder of its own, asked");
-        assert!(!root_goes_in_a_file(false, true, false, false, kept), "the owner's folder");
-        assert!(!root_goes_in_a_file(false, true, true, false, kept), "the owner's folder, asked");
-        assert!(root_goes_in_a_file(false, true, false, false, || true), "no keystore to keep it");
+        assert!(!root_goes_in_a_file(false, false, false, false, false, kept), "a folder of its own, not asked");
+        assert!(root_goes_in_a_file(false, false, true, false, false, kept), "a folder of its own, asked");
+        assert!(!root_goes_in_a_file(false, true, false, false, false, kept), "the owner's folder");
+        assert!(!root_goes_in_a_file(false, true, true, false, false, kept), "the owner's folder, asked");
+        assert!(root_goes_in_a_file(false, true, false, false, true, || true), "no keystore to keep it");
         // A dev build is as it was: a file, wherever it runs and whatever was asked.
         for (the_owners, asked) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert!(root_goes_in_a_file(true, the_owners, asked, false, kept));
+            assert!(root_goes_in_a_file(true, the_owners, asked, false, false, kept));
         }
     }
 
-    /// A root key's file already in the node's folder is the key, on every system and in any folder: a node that
-    /// turned to the keystore instead would come up as another identity with its key still on disk, and say nothing.
+    /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any
+    /// program of this user can write that file, with no prompt, and a node that read it would run as whoever wrote
+    /// it. The file is passed over out loud, by its path, so a key an earlier build left there is not lost quietly.
+    /// On Linux the file is the key there too, as it always was: that is where a machine with no keystore keeps it.
     #[test]
-    fn a_root_key_file_already_there_is_always_the_key() {
+    fn in_the_owners_folder_the_keystore_wins_over_a_key_file_and_says_so() {
         let kept = || false;
-        assert!(root_goes_in_a_file(false, false, false, true, kept), "a folder of its own");
-        assert!(root_goes_in_a_file(false, true, false, true, kept), "the owner's folder");
+        let file = std::path::Path::new("/Users/someone/.unbrowse/root.key");
+        let in_file = root_goes_in_a_file(false, true, false, true, false, kept);
+        assert!(!in_file, "a file in the owner's folder took the keystore's place");
+        let said = ignored_key_file(false, true, true, in_file, file).expect("the file is passed over out loud");
+        assert!(said.contains("/Users/someone/.unbrowse/root.key"), "{said}");
+        // Nothing to say where no file is passed over: none there, or the file is the key.
+        assert_eq!(ignored_key_file(false, true, false, false, file), None);
+        assert!(root_goes_in_a_file(false, true, false, true, true, kept), "the owner's folder on Linux");
+        assert_eq!(ignored_key_file(false, true, true, true, file), None);
+        assert_eq!(ignored_key_file(true, true, true, true, file), None, "a dev build's key is another file");
+    }
+
+    /// In a folder of the node's own a root key's file already there is the key, asked for or not, on every system: a
+    /// node that turned from it to the keystore would come up as someone else with its key still on disk.
+    #[test]
+    fn in_a_folder_of_its_own_a_key_file_already_there_is_the_key() {
+        let kept = || false;
+        for linux in [false, true] {
+            let in_file = root_goes_in_a_file(false, false, false, true, linux, kept);
+            assert!(in_file, "a folder of its own with its key's file (linux: {linux})");
+            assert_eq!(ignored_key_file(false, false, true, in_file, std::path::Path::new("/tmp/scratch-a/root.key")), None);
+        }
     }
 
     /// The system's keystore holds one item per account, not per folder. The owner's own folder keeps the account it
