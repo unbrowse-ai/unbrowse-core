@@ -38,13 +38,14 @@ def metrics(run, keys=None):
             m['over_ceiling'] += 1
         m['new_breaks'] += l.get('new_breaks') or 0
         m['page_loads'] += l.get('page_loads') or 0
-        m['site_requests'] += (l.get('site_requests') or 0) + (l.get('browser_requests') or 0)
+        # A matrix line's own count of requests sent (271acc3e), else the node's sent.jsonl; and what the browser made.
+        m['site_requests'] += (l.get('sent') if l.get('sent') is not None else (l.get('site_requests') or 0)) + (l.get('browser_requests') or 0)
         if l.get('how') == 'learned' or l['value'] == 'row' or (l['value'] == 'first' and l['outcome'] != 'node_failed'):
             m['learns'] += 1
         if l['value'] in ('first', 'row'):
-            m['first_reply_ms'] += l.get('reply_ms') or l.get('ms') or 0
-        if l['value'] == 'second':
-            m['second_reply_ms'] += l.get('reply_ms') or l.get('ms') or 0
+            m['first_reply_ms'] += l.get('ms_first') or l.get('reply_ms') or l.get('ms') or 0
+        if l['value'] == 'second' or (l['value'] == 'row' and l.get('ms_second')):
+            m['second_reply_ms'] += l.get('ms_second') or l.get('reply_ms') or l.get('ms') or 0
         m['usd'] += l.get('usd') or 0
     learns = max(m['learns'], 1)
     m['page_loads_per_learn'] = round(m['page_loads'] / learns, 2)
