@@ -12,7 +12,9 @@
   harness compare <run A> <run B>                                  one typed verdict under the rule
   harness affected <A..B> [--run R]                                the goals worth re-running for an engine diff
   harness reap                                                     closes scopes whose owner was killed
-  harness prune-bins [--dry-run]                                   removes pinned binaries no run names
+  harness prune [--cap MB] [--dry-run] | prune --run R [--whole]    holds runs and pins under the cap (prune.py)
+  harness prune-bins [--dry-run]                                   removes the pins no run with a step left names
+  harness keep <run> --why TEXT                                    a run never pruned
   harness hold -- <command>                                        runs a heavy command holding the machine's lock
   harness void <run> [--from T] [--to T] --why TEXT                marks a window's timings void (an overloaded machine)
 """
@@ -71,6 +73,10 @@ def default_bin(name):
 
 
 def cmd_new(a):
+    import prune
+    capped = prune.prune()
+    if capped['pruned']:
+        sys.stderr.write('harness: over the cap, pruned %s\n' % json.dumps(capped['pruned']))
     arms = json.load(open(os.path.join(HERE, 'arms.json')))['arms']
     if a.arm not in arms:
         raise SystemExit('no arm %s; there are %s' % (a.arm, ', '.join(arms)))
@@ -211,6 +217,10 @@ def cmd_resume(a):
             break
     if not ran:
         emit(status(run))
+    import prune
+    capped = prune.prune()
+    if capped['pruned']:
+        sys.stderr.write('harness: over the cap, pruned %s\n' % json.dumps(capped['pruned']))
     return code
 
 
@@ -299,36 +309,28 @@ def cmd_void(a):
     return 0
 
 
+def cmd_prune(a):
+    """Holds runs/ and bin/ under the cap (prune.py says what may go, and what never does); or prunes one run."""
+    import prune
+    if a.run:
+        emit(prune.prune_one(a.run, whole=a.whole, why=a.why, dry_run=a.dry_run))
+    else:
+        emit(prune.prune(cap=a.cap, dry_run=a.dry_run))
+    return 0
+
+
 def cmd_prune_bins(a):
-    """Removes the pinned binaries no run names. A pin is a hard link: it costs disk only once its build output was
-    replaced, so what each removal frees is said (the file's size where it was the last link, else 0)."""
-    import shutil
-    named = set()
-    root = R.runs_root()
-    for n in os.listdir(root) if os.path.isdir(root) else []:
-        try:
-            meta = json.load(open(os.path.join(root, n, 'run.json')))
-        except (OSError, ValueError):
-            continue
-        for b in (meta.get('binaries') or {}).values():
-            if b and b.get('pinned'):
-                named.add(os.path.realpath(os.path.dirname(os.path.dirname(b['pinned']))))
-    removed, kept = [], []
-    folder = os.path.join(scoped.ROOT, 'bin')
-    for h in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-        d = os.path.realpath(os.path.join(folder, h))
-        if d in named:
-            kept.append(h)
-            continue
-        freed = 0
-        for dirpath, _, files in os.walk(d):
-            for f in files:
-                st = os.stat(os.path.join(dirpath, f))
-                freed += st.st_size if st.st_nlink == 1 else 0
-        if not a.dry_run:
-            shutil.rmtree(d)
-        removed.append({'pin': h, 'freed_bytes': freed})
-    emit({'kept': kept, 'removed': removed, 'dry_run': a.dry_run})
+    """The pins no run with a step left names, removed whatever the cap."""
+    import prune
+    emit(prune.prune(dry_run=a.dry_run, only_pins=True))
+    return 0
+
+
+def cmd_keep(a):
+    """Marks a run to keep: its steps are never pruned and it is never deleted, until a `decide` says otherwise."""
+    run = R.open_run(a.run)
+    run.log('decision', text='keep: ' + a.why)
+    emit({'run': run.id, 'keep': a.why})
     return 0
 
 
@@ -370,6 +372,15 @@ def main(argv=None):
     f.add_argument('range')
     f.add_argument('--run')
     sub.add_parser('reap')
+    pr = sub.add_parser('prune')
+    pr.add_argument('--run')
+    pr.add_argument('--whole', action='store_true')
+    pr.add_argument('--why')
+    pr.add_argument('--cap', type=float)
+    pr.add_argument('--dry-run', action='store_true')
+    kp = sub.add_parser('keep')
+    kp.add_argument('run')
+    kp.add_argument('--why', required=True)
     pb = sub.add_parser('prune-bins')
     pb.add_argument('--dry-run', action='store_true')
     hd = sub.add_parser('hold')

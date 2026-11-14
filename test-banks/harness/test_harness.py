@@ -211,6 +211,53 @@ class Busy(unittest.TestCase):
             p.wait()
 
 
+class Prune(unittest.TestCase):
+    def test_the_cap_prunes_oldest_first_and_never_what_a_resume_or_a_keep_names(self):
+        import prune, run as R
+        root = tempfile.mkdtemp(prefix='uhp-')
+        old_root = scoped.ROOT
+        try:
+            scoped.ROOT = root
+            os.environ['HARNESS_ROOT'] = root
+            cs = {c['id']: c for c in C.load()['cases'] if c['id'] == 'matrix:plain'}
+            pins = {}
+            for name in ('needed', 'stale'):
+                d = os.path.join(root, 'bin', name, 'debug')
+                os.makedirs(d)
+                write(os.path.join(d, 'bin'), 'x' * 300000)
+                pins[name] = os.path.join(d, 'bin')
+
+            def make(pin, finished, mb):
+                r = R.create({'mode': 'live', 'arm': {'name': 'A'}, 'rule': {}, 'rule_sha': 'x', 'cases': cs, 'plan': C.plan(list(cs.values()), 'live'),
+                              'binaries': {'tests': {'pinned': pins[pin]}}})
+                os.makedirs(os.path.join(r.path, 'steps', 'matrix:plain.row'))
+                write(os.path.join(r.path, 'steps', 'matrix:plain.row', 'home'), 'y' * int(mb * 1e6))
+                if finished:
+                    r.log('step.outcome', key='matrix:plain/row', line={'outcome': 'answered', 'case': 'matrix:plain', 'value': 'row', 'key': 'matrix:plain/row'})
+                time.sleep(1.1)
+                return r
+            oldest = make('stale', True, 0.5)
+            kept = make('stale', True, 0.5)
+            kept.log('decision', text='keep: a baseline')
+            unfinished = make('needed', False, 0.5)
+            newest = make('stale', True, 0.5)
+            got = prune.prune(cap=0.1)
+            gone = [d.get('pin') or d.get('run') for d in got['pruned']]
+            self.assertEqual(gone, ['stale', oldest.id])  # the stale pin, then the oldest finished run: nothing more can go
+            self.assertTrue(os.path.exists(pins['needed']))  # a run with a step left names it
+            for r in (kept, unfinished, newest):
+                self.assertTrue(os.path.isdir(os.path.join(r.path, 'steps')), r.id)
+            self.assertFalse(os.path.isdir(os.path.join(oldest.path, 'steps')))
+            self.assertEqual(R.open_run(oldest.path).state()['done']['matrix:plain/row']['outcome'], 'answered')  # the log stays
+            oldest.log('decision', text='compared', verdict='same', a=oldest.id, b=newest.id)
+            self.assertIn('refused', prune.prune_one(oldest.id, whole=True))
+            self.assertIn('refused', prune.prune_one(unfinished.id))
+        finally:
+            scoped.ROOT = old_root
+            os.environ.pop('HARNESS_ROOT', None)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 class Boot(unittest.TestCase):
     def test_a_lease_from_another_boot_is_reaped_though_its_pid_lives(self):
         root = tempfile.mkdtemp(prefix='uhb-')

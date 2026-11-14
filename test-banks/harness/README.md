@@ -18,7 +18,10 @@ $H score <run>                      # the run's score
 $H compare <run A> <run B>          # one verdict under rule.json
 $H affected <A>..<B> [--run R]      # the goals an engine diff is worth re-running, and why
 $H reap                             # closes scopes whose owner was killed (every command does this first)
-$H prune-bins [--dry-run]           # removes the pinned binaries no run names, saying what each frees
+$H prune [--cap MB] [--dry-run]     # holds runs/ and bin/ under the cap, oldest first (new and resume do it too)
+$H prune --run <id> [--whole]       # one run's step folders, or the run itself where nothing still names it
+$H prune-bins [--dry-run]           # the pins no run with a step left names, whatever the cap
+$H keep <run> --why "..."           # a run never pruned (a baseline a later run is compared against)
 $H hold -- <command>                # runs another heavy command holding the machine's lock (a matrix A/B)
 $H void <run> --from T --to T --why "..."   # a window whose timings are void (an overloaded machine)
 ```
@@ -50,7 +53,11 @@ Every step prints exactly one JSON line. `outcome` is one of a closed set, and t
 | `machine_busy` | 21 | the step did not start: the load average is over the cores (`HARNESS_MAX_LOAD`), the machine's lock is held, or another run drives browsers (a matrix test binary, a lab corpus test). Nothing was opened; the step stays unfinished and `resume` stops there |
 
 An interrupted step has no outcome: it prints `{"interrupted": "SIGTERM", "scope": {...}}`, exits 30, and stays
-unfinished. Beside `outcome` the line carries its evidence: `key`, `case`, `value`, `arm`, `mode`, `route`, `how`,
+unfinished. Every line also carries `cost`: the resource audit's budget fields (`cost.browsers_left`, `cost.browser_launches`,
+`cost.page_loads`, `cost.own_asks`, `cost.site_requests_per_call`, `cost.ms_first_reply`, `cost.ms_call`,
+`cost.reply_bytes`, and the floors, `cost.tools_bytes` and RSS), with `cost_unread` naming each one the harness could
+not read and why; their budgets are in `rule.json` (`budgets`), and the score counts the steps over each. Beside
+`outcome` the line carries its evidence: `key`, `case`, `value`, `arm`, `mode`, `route`, `how`,
 `ms` (the step), `reply_ms` (to the node's reply), `rung`, `ceiling`, `browser` (the reply's) and `browser_ran` (any
 call of the step), `calls`, `page_loads`, `site_requests`, `browser_requests`, `model_requests`, `usd`, `answer` (a
 fingerprint of the data, never the data), `xray` (routes, breaks, risks, notes, flags of the home the step left),
@@ -70,6 +77,15 @@ that started them unless something stops them. A KILL cannot be caught: each sco
 every command first reaps the scopes whose owner is gone or ran before the machine last started (`scope.reaped`: a pid
 is reused after a restart, so a lease of another boot is dead whatever its pid says). The lock is an `flock`: the
 kernel lets it go when its holder dies or the machine restarts; `reap` clears a dead holder's note.
+
+## Its own disk (`prune.py`)
+
+`~/.unbrowse-harness/` (runs and pinned binaries) is held under `HARNESS_CAP_MB` (default 2048). `new` and the end of
+`resume` prune to the cap by themselves, oldest first: first a pin no run with a step left names, then the step
+folders of a finished run, never of a run with a step left, one marked `keep`, or the newest run. Pruning a run keeps
+its `run.json` and `events.jsonl` (`status`, `score` and `compare` read only those) and writes its score into the log
+first (`run.pruned`). A run is deleted whole only when asked, and never while a resume, a keep or a compare names it.
+Disk is counted by blocks, each file once; a pin that shares its file with a build output frees nothing, and says so.
 
 ## The machine
 

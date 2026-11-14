@@ -61,6 +61,11 @@ A run is its folder: `$H status <run>` says what is done, what is next, what was
 is a no-op that prints its recorded line. A run killed with KILL is reaped by the next command: its Chrome is stopped
 and its folder removed (`scope.reaped` in the log).
 
+## Its disk
+
+The harness holds `~/.unbrowse-harness/` under `HARNESS_CAP_MB` by itself (`new` and `resume` prune oldest first). Mark
+a baseline a later run will be compared against with `$H keep <run> --why ...`; never delete a run by hand.
+
 ## A release candidate
 
 Re-run what `affected` lists against the last shipped release's run, the rest recorded, and a full run before the
