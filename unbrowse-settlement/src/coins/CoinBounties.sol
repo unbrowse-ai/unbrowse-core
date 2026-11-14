@@ -21,8 +21,8 @@ import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 ///         released by use: every counting line on an entry of the site while it was open, from a payer that is not
 ///         the entry's contributor's party, releases a share to that entry in proportion to the USDC it paid, and all
 ///         of them together at most `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for
-///         the entry's credited contributor and the rest for the poster. What nothing fills or uses is the poster's to
-///         take back.
+///         the entry's credited contributor and the rest for the poster. What nothing fills or uses, and the share of
+///         an entry with no coin, is the poster's to take back.
 /// @dev Use is counted in checkpoints per (site, entry) and per site, only while some bounty for the site is open, so a
 ///      line costs the same few writes however many bounties are open, and nothing loops over bounties or entries. A
 ///      checkpoint's key is its line's place in time: the second, then how many bounties were posted earlier in that
@@ -208,7 +208,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     ///      set for the call: the coin's price must be steady as a fetch's buy needs it (`ICoinFetch.steadyPrice`: within
     ///      the drift of the window's mean and of the settled price), else it reverts `Unsteady` and is tried later. A
     ///      coin younger than a window has no mean, so no release runs inside its snipe window. A share that use earned
-    ///      is never the poster's while its entry can still take it: what a call doesn't fill stays the entry's
+    ///      is never the poster's while its entry's coin can still take it: what a call doesn't fill stays the entry's
     ///      (`shareLeftOf`) and a later call fills more, and a call that fills nothing reverts `NothingFills`.
     function releaseByUse(uint256 id, bytes32 entryId) external nonReentrant returns (uint256 coins) {
         Bounty storage b = _bounties[id];
@@ -229,18 +229,18 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
             _releasedUsdc[id] = before + used;
             share = Math.mulDiv(b.reserved, before + used, b.useUsdc) - Math.mulDiv(b.reserved, before, b.useUsdc);
         }
-        (address contributor, bytes32 site, bool live) = _entry(entryId);
+        (address contributor, bytes32 site,) = _entry(entryId);
         address coin = COINS.coinOf(entryId);
-        // An entry that left the site, lost its contributor, or can't launch any more gives its share to the poster.
-        if (site != b.site || contributor == address(0) || !(live || coin != address(0))) {
+        // An entry that left the site, lost its contributor, or has no coin gives its share to the poster: a bounty
+        // never launches a coin (PR #549 review item 2).
+        if (site != b.site || contributor == address(0) || coin == address(0)) {
             shareLeftOf[id][entryId] = 0;
             b.amount -= share;
             _refundable[id] += share;
             return 0;
         }
-        // A coin that exists is bought only at a steady price. One not launched yet has no price to push: the release
-        // launches it, untaxed, at the curve's opening price.
-        if (coin != address(0) && !SETTLEMENT.fetch().steadyPrice(coin)) revert Unsteady();
+        // The coin is bought only at a steady price.
+        if (!SETTLEMENT.fetch().steadyPrice(coin)) revert Unsteady();
         uint256 spent;
         (spent, coins) = _buyFill(id, entryId, contributor, b.poster, share, b.limitPrice);
         if (spent == 0) revert NothingFills();
@@ -373,7 +373,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         (contributor, site,, live) = SETTLEMENT.entry(entryId);
     }
 
-    /// @dev Buys what fills at or under the limit with at most `budget` UNB (launching the coin when it has none), and
+    /// @dev Buys what fills at or under the limit with at most `budget` UNB on the entry's coin, which trades, and
     ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought.
     function _buyFill(uint256 id, bytes32 entryId, address contributor, address poster, uint256 budget, uint256 limit)
         private

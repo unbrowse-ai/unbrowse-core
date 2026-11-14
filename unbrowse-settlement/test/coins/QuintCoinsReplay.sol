@@ -96,9 +96,10 @@ abstract contract QuintCoinsReplay is Test {
     ///      (`ICoinFetch.steadyPrice`) and is tried again later; the model has no price window for a release. The trace
     ///      stops when a release has to wait.
     string internal constant D_RELEASE_WAITS = "release by use waits for a steady price";
-    /// @dev README departure 16 (PR #549 review item 2): a confirmation never launches a coin; it reverts `NoCoin`. The
-    ///      model's `approve` launches it. The trace stops at that approve.
-    string internal constant D_NO_COIN = "a confirmation never launches a coin";
+    /// @dev README departure 16 (PR #549 review item 2): a bounty never launches a coin. A confirmation reverts `NoCoin`
+    ///      and a release by use gives the entry's share to the poster; the model's `approve` and `settle` launch it.
+    ///      The trace stops at that step.
+    string internal constant D_NO_COIN = "a bounty never launches a coin";
     /// @dev FINDING (the model): its clock is minutes, and it counts a bounty's use as every counted line at or after
     ///      the posting minute (`bountyUsdc`: `r.t >= b.postedAt`) and lets a poster confirm on a passed line at or
     ///      after it (`lastPassAt >= postedAt`). So a line claimed earlier in the same minute as the post counts. The
@@ -514,8 +515,17 @@ abstract contract QuintCoinsReplay is Test {
         if (!bounties.bountyOf(id).settled) bounties.settle(id);
         for (uint256 j = 2; j < s.args.length; ++j) {
             bytes32 e = _entryId(uint256(s.args[j]));
+            // Where the model's release would launch the coin: a live entry of the bounty's site with no coin yet.
+            (address lister, bytes32 site,, bool live) = settlement.entry(e);
+            bool coinless =
+                rc.coinOf(e) == address(0) && live && lister != address(0) && site == bounties.bountyOf(id).site;
             try bounties.releaseByUse(id, e) returns (uint256 coins) {
                 if (coins > 0) released[id] = true;
+                // There the contracts give the entry's share to the poster.
+                if (coinless && bounties.releasedFor(id, e)) {
+                    _stop(i, D_NO_COIN);
+                    return;
+                }
             } catch (bytes memory reason) {
                 // The contracts buy only at a steady price; the model has no price window for a release.
                 if (bytes4(reason) == CoinBounties.Unsteady.selector) {

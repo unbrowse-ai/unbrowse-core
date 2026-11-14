@@ -191,7 +191,7 @@ park, so a fetch never pays the snipe tax. Events: `LinePaid`, `BuyParked`, `Buy
 | `confirm(uint256 id, bytes32 entryId, uint256 deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed after the post (ordered within the second), buys at once (`coin.bounty-no-slicing`) on the curve of the entry's coin the most coins whose average is within the limit. It never launches a coin: an entry with no coin yet reverts `NoCoin`, moves nothing and leaves the bounty open. `LISTER_SHARE_BPS` of the coins to the contributor, the rest to the poster, both through `stakeFor`. A confirmation that would buy nothing reverts and leaves the bounty open. |
 | `onCountingLine(bytes32 entryId, address payer, uint256 usdc)` | `SETTLEMENT` | `coin.bounty-by-use`: counts the line's USDC per (site, entry) and per site while a bounty for the site is open, unless the payer is the contributor's own party (one function, `_countsForUse`) |
 | `settle(uint256 id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid while it was open, in UNB at the lower of the pool's steady quote and its mean (`IUnbPoolMean`), never more than the bounty; the rest becomes the poster's. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) Each pool quote gets `QUOTE_GAS` or the call reverts `LowGas`; a pool that can't answer one leaves the cap valued at its mean |
-| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor or can no longer launch (audit round 3) |
+| `releaseByUse(uint256 id, bytes32 entryId) → coins` | anyone, after `settle`, at any later time | the entry's share, in proportion to the USDC its lines paid on the bounty's site (shares add up exactly to the reserve). It buys only at a steady price (`CoinFetch.steadyPrice`: within the drift of the coin's mean over the window and of its settled price), else `Unsteady`, to be sent again later; a coin with no mean yet waits, so no release runs in a snipe window. What the limit doesn't fill stays the entry's (`shareLeftOf`) for a later call, and a call that fills nothing reverts `NothingFills`. A share is the poster's only when its entry left the site, lost its contributor (audit round 3) or has no coin: a release never launches one |
 | `refund(uint256 id) → amount` | the poster | takes back what is its own (settling first if due); never a share use earned |
 | `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | anyone | |
 
@@ -326,10 +326,11 @@ hostile fee recipients (`test_a_refusing_fee_recipient_blocks_no_trade`,
 14. **A line its contributor's own party paid counts for nothing** (Settlement's counting rule, R6.38): it checks nobody,
     moves no flag, adds no bounty use and opens no credit window. The model's `payLines` counts a line whenever its
     server isn't its payer.
-16. **A confirmation never launches a coin** (PR #549 review item 2, Lewis): `confirm` on an entry with no coin reverts
-    `NoCoin`, so only the contributor takes its coin's untaxed first buy and, until it launches, the route share in
-    USDC (`coin.split`). The spec's `coin.bounty-launch` and the model's `approve` launch it. Replay: `D_NO_COIN`.
-    Release by use still launches an entry's coin when it has none.
+16. **A bounty never launches a coin** (PR #549 review item 2: Lewis for `confirm`, Amit on 14 Nov for release by use).
+    `confirm` on an entry with no coin reverts `NoCoin` and leaves the bounty open; a release by use gives such an
+    entry's share to the poster, as refundable. So only the contributor takes its coin's untaxed first buy and, until
+    it launches, the route share in USDC (`coin.split`). The spec's `coin.bounty-launch` and the model's `approve` and
+    `settle` launch it. Replay: `D_NO_COIN`.
 
 ## Open points
 

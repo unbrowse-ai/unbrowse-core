@@ -359,7 +359,8 @@ interface ICoinBounties {
     /// @notice `coin.bounty-by-use`: after `settle`, anyone releases `entryId`'s share of bounty `id`, in proportion to
     ///         the USDC its counting lines paid while the bounty was open. It buys only at a steady price
     ///         (`ICoinFetch.steadyPrice`), else reverts and is tried later. What a call does not fill at the limit stays
-    ///         the entry's, for a later call; a share is the poster's only when its entry can no longer take it.
+    ///         the entry's, for a later call. A share is the poster's when its entry left the site, lost its
+    ///         contributor or has no coin: a release never launches one.
     function releaseByUse(uint256 id, bytes32 entryId) external returns (uint256 coins);
 
     /// @notice The poster takes back what is its own: what a confirmation did not fill, and after settlement what

@@ -78,14 +78,16 @@ contract QuintTraceBountyRefundedTest is QuintTrace {
     }
 }
 
-/// @notice `bounty_released_by_use` (27 steps, replayed to the end): pick, feedback, post, pay, tick, list, transfer,
-///         seed, equivocate, swap, falseFail, scheduleBreak, settle.
+/// @notice `bounty_released_by_use` (27 steps, replayed to step 26): pick, feedback, post, pay, tick, list, transfer,
+///         seed, equivocate, swap, falseFail, scheduleBreak, settle. It stops at the model's settle, whose release
+///         launches an entry's coin; the contracts give that entry's share to the poster.
 contract QuintTraceBountyReleasedByUseTest is QuintTrace {
     function test_replay_bounty_released_by_use() public {
-        string[] memory d = new string[](2);
+        string[] memory d = new string[](3);
         d[0] = D_LATEST_PASSED;
         d[1] = D_PULL;
-        _check(QuintFixtures.bounty_released_by_use(), 27, "", d);
+        d[2] = D_NO_COIN;
+        _check(QuintFixtures.bounty_released_by_use(), 26, string.concat(D_NO_COIN, " at step 26"), d);
     }
 }
 
