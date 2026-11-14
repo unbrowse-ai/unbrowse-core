@@ -316,6 +316,8 @@ def machine_busy(max_load=None, me=None):
     load = os.getloadavg()[0]
     if load > limit:
         return 'the load average is %.1f, over %.0f (%d cores): a step timed now is not comparable, and its browsers flake' % (load, limit, cores)
+    if os.environ.get('HARNESS_OTHERS') == 'ignore':  # the harness's own tests, on a stand-in node that drives no browser
+        return None
     try:
         out = subprocess.run(['/bin/ps', '-axww', '-o', 'pid=,command='], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):

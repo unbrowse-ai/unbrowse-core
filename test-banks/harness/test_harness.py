@@ -41,7 +41,7 @@ class Fake(unittest.TestCase):
         write(self.signing, '#!/bin/sh\nexit 0\n')
         os.chmod(self.signing, 0o755)
         self.control({})
-        self.env = dict(os.environ, HARNESS_NO_HEAVY='1', HARNESS_MAX_LOAD='1000', HARNESS_ROOT=self.root, CHROME='/usr/bin/true', HARNESS_QUIET_S='1', HARNESS_SETTLE_S='3')
+        self.env = dict(os.environ, HARNESS_NO_HEAVY='1', HARNESS_MAX_LOAD='1000', HARNESS_OTHERS='ignore', HARNESS_ROOT=self.root, CHROME='/usr/bin/true', HARNESS_QUIET_S='1', HARNESS_SETTLE_S='3')
 
     def tearDown(self):
         for p in scoped.naming(self.tmp):
@@ -169,6 +169,12 @@ class Fake(unittest.TestCase):
         self.assertEqual(v[0]['steps'], ['bank:pypi.org/first'])
         code, sc, _ = self.h('score', rid)
         self.assertEqual((sc[0]['score']['timing_void'], sc[0]['score']['first_reply_ms']), (1, 0))
+
+    def test_hold_runs_its_command_holding_the_lock(self):
+        mark = os.path.join(self.tmp, 'held')
+        code, lines, err = self.h('hold', '--', 'sh', '-c', 'cat %s > %s' % (os.path.join(self.root, 'lock'), mark))
+        self.assertEqual(code, 0, err)
+        self.assertIn('pid', open(mark).read())  # the lock named its holder while the command ran
 
     def test_a_held_goal_and_one_after_an_unrun_sign_up_wait(self):
         rid, path = self.new('user:signed-in-account-email,user:register-news-site')
