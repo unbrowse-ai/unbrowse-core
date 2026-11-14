@@ -24,25 +24,23 @@ pub const LITERAL_MAX: usize = 64;
 
 /// The string literals of one script, read with the engine's own parser (the vendored acorn, tokenized through the
 /// node runtime the signing bridge uses): distinct values of 1 to [`LITERAL_MAX`] characters, in first-seen order.
-/// Empty when no runtime is on the machine or the script does not tokenize — the caller then offers no constant, and
-/// the search is as it was. A template literal is not a string here: a hashed constant is a plain string.
+/// Empty when no runtime that can be held is on the machine or the script does not tokenize — the caller then offers
+/// no constant, and the search is as it was. A template literal is not a string here: a hashed constant is a plain
+/// string.
 pub fn literals(body: &str) -> Vec<String> {
     let runtime = match crate::sandbox::runtime() {
         Some(r) => r,
         None => return Vec::new(),
     };
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-literals-{}-{n}", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() {
-        return Vec::new();
-    }
+    // A folder of the node's own (0700, a name nobody can guess), as the parser helper's is (`parsed`).
+    let Ok(dir) = crate::sandbox::scratch_dir("literals") else { return Vec::new() };
     let out = (|| -> Option<Vec<String>> {
         std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
         std::fs::write(dir.join("slice_literals.js"), LITERALS_HELPER).ok()?;
         let spec = serde_json::json!({ "body": body, "max": LITERAL_MAX });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        let out = std::process::Command::new(&runtime)
+        // The helper reads a site's script: it is held as the sandbox's children are, reading its own folder alone.
+        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
             .arg(dir.join("slice_literals.js"))
             .arg(dir.join("spec.json"))
             .current_dir(&dir)

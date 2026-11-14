@@ -1197,7 +1197,7 @@ pub(crate) mod tests {
     /// walk sent. The site is a fixture here; the engine names none.
     #[test]
     fn a_header_a_function_of_the_sending_script_makes_is_cut_and_run() {
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             eprintln!("no signing runtime on this machine: the sender-program test is skipped");
             return;
         }
@@ -1233,7 +1233,7 @@ pub(crate) mod tests {
     /// never sends) makes a value the sandbox cannot reproduce: the program is refused, and the place stays open.
     #[test]
     fn a_function_that_reads_a_value_the_call_does_not_carry_is_refused() {
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             eprintln!("no signing runtime on this machine: the refusal test is skipped");
             return;
         }
