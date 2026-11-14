@@ -276,7 +276,7 @@ class UnbrowseNode:
         """Which agent key this client holds, and the node it's live on. A cheap way to check the setup."""
         r: wire.Whoami = self._primitive("unbrowse_whoami", {})
         fetch = r.get("browser_fetch")
-        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None)
+        return Whoami(agent=r.get("agent", ""), address=r.get("address", ""), node=r.get("node", ""), browser=r.get("browser"), browser_fetch=fetch if isinstance(fetch, bool) else None, owner=r.get("owner"))
 
     def capabilities(self) -> Capabilities:
         """What the node can do now: whether it has its browser (``present``, ``missing``, ``installing``, or
