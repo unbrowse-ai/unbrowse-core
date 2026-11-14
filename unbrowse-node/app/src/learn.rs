@@ -126,7 +126,7 @@ fn sort_of(gate: bool, mime: &str, status: u16, reports: bool) -> &'static str {
         "gate"
     } else if reports || status == 204 {
         "noise"
-    } else if mime.contains("json") {
+    } else if mime.contains("json") || unbrowse_learn::route::wire::named(mime).is_some() {
         "data"
     } else if mime.contains("html") {
         "page"
