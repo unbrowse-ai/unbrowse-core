@@ -1301,8 +1301,11 @@ mod one_row {
         };
         line["verdict"] = json!(match (&ran.confirm, &third, &quiet) {
             (learn::confirm::Confirmed::Agreed, Ok(()), Ok(())) => "pass".to_string(),
-            (learn::confirm::Confirmed::Agreed, Ok(()), Err(why)) => format!("fail: {why}"),
-            (learn::confirm::Confirmed::Agreed, Err(why), _) => format!("fail: the third value: {why}"),
+            // The walks could not tell two writings of the value apart: the route stands unconfirmed, and is not counted
+            // wrong. Its third value, where that parts the writings, still says whether the route answers.
+            (learn::confirm::Confirmed::CannotTell { why }, Ok(()), Ok(())) => format!("unconfirmed: {why}"),
+            (learn::confirm::Confirmed::Agreed | learn::confirm::Confirmed::CannotTell { .. }, Ok(()), Err(why)) => format!("fail: {why}"),
+            (learn::confirm::Confirmed::Agreed | learn::confirm::Confirmed::CannotTell { .. }, Err(why), _) => format!("fail: the third value: {why}"),
             (other, _, _) => format!("fail: the confirming browse {}", other.said()),
         });
         line["confirm"] = json!({ "verdict": ran.confirm.word(), "why": ran.confirm.why() });
