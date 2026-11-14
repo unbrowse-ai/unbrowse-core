@@ -204,6 +204,10 @@ pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_q
     if in_path.is_empty() || in_path.len() + asked_in_query.len().min(1) < 2 {
         return Vec::new();
     }
+    // Held, nothing is concluded: every piece stays the caller's.
+    if own_asks::held_at(own_asks::Ask::Nonsense, "learn::trial::of_the_address") {
+        return Vec::new();
+    }
     let mut gone_at = |value: &String| experiment::for_another_word(url, std::slice::from_ref(value), NOBODYS_WORD).and_then(|other| status_of(&other)).map(|status| matches!(status, 404 | 410));
     let gone: Vec<(String, Option<bool>)> = in_path.iter().map(|(_, value)| (value.clone(), gone_at(value))).collect();
     // The page for another value in its query, asked only when the path's own pieces do not already show one staying.
