@@ -50,7 +50,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     uint256 public immutable USE_CAP_BPS;
     // The curve's numbers, read once from `RouteCoins`.
     uint256 private immutable _VIRTUAL_UNB;
-    uint256 private immutable _SUPPLY;
     uint256 private immutable _FEE_BPS;
 
     Bounty[] private _bounties;
@@ -131,7 +130,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         LISTER_SHARE_BPS = listerShareBps;
         USE_CAP_BPS = useCapBps;
         _VIRTUAL_UNB = coins.VIRTUAL_UNB();
-        _SUPPLY = coins.SUPPLY();
         _FEE_BPS = coins.TRADE_FEE_BPS();
     }
 
@@ -393,8 +391,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     {
         uint256 before = UNB.balanceOf(address(this));
         UNB.forceApprove(address(COINS), unbIn);
-        if (coin == address(0)) (coin, got) = COINS.launch(entryId, unbIn, least, block.timestamp, address(this));
-        else got = COINS.buy(coin, unbIn, least, block.timestamp, address(this));
+        got = COINS.buy(coin, unbIn, least, block.timestamp, address(this));
         UNB.forceApprove(address(COINS), 0);
         spent = before - UNB.balanceOf(address(this));
         uint256 toLister = got * LISTER_SHARE_BPS / BPS;
@@ -439,9 +436,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return (0, 0);
     }
 
-    /// @dev A coin with none yet launches at the opening reserves, free of the snipe tax (`coin.launch`).
     function _terms(address coin) private view returns (Terms memory k) {
-        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY, 0);
         (,, uint256 u, uint256 c) = COINS.curveOf(coin);
         return Terms(u + _VIRTUAL_UNB, c, COINS.snipeTaxBps(coin));
     }
