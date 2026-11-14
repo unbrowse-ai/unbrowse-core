@@ -34,6 +34,24 @@ pub struct Row {
     pub ceiling: u8,
     /// Only a person can pass it: the node asks its owner, and never runs it headless.
     pub person: bool,
+    /// The value the row's page is walked with, and the one its route is then called for, where the row is about a
+    /// kind of value a word is not (a date): `kettle` and `teapot` otherwise.
+    #[serde(default)]
+    pub walked: Option<String>,
+    #[serde(default)]
+    pub called: Option<String>,
+}
+
+impl Row {
+    /// The value the row is walked with.
+    pub fn walked(&self) -> &str {
+        self.walked.as_deref().unwrap_or(WALKED)
+    }
+
+    /// The value the row's route is called for.
+    pub fn called(&self) -> &str {
+        self.called.as_deref().unwrap_or(CALLED)
+    }
 }
 
 /// The families every matrix has rows of.
@@ -102,6 +120,109 @@ fn mix(s: &str) -> String {
         h ^= h >> 13;
     }
     format!("{h:08x}")
+}
+
+/// The word a posted protobuf message searches for: field 1, a text, beside field 2, the count 20. Read field by field,
+/// as the wire format writes them; anything else is no message the page sends.
+fn searched_for(b: &[u8]) -> Option<String> {
+    let varint = |at: &mut usize| -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *b.get(*at)?;
+            *at += 1;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let (mut at, mut word, mut count) = (0, None, None);
+    while at < b.len() {
+        let key = varint(&mut at)?;
+        match (key >> 3, key & 7) {
+            (1, 2) => {
+                let len = varint(&mut at)? as usize;
+                word = Some(String::from_utf8(b.get(at..at + len)?.to_vec()).ok()?);
+                at += len;
+            }
+            (2, 0) => count = Some(varint(&mut at)?),
+            _ => return None,
+        }
+    }
+    (count == Some(20)).then_some(word).flatten()
+}
+
+/// The word a long posted message searches for: field 1 the word, field 2 the count 300, field 3 a note of 150 `n`s,
+/// read by its wire format.
+fn searched_for_long(b: &[u8]) -> Option<String> {
+    let mut word = vec![0x0a];
+    let at = 2 + *b.get(1)? as usize;
+    word.extend(b.get(1..at)?);
+    let tail: Vec<u8> = [0x10, 0xac, 0x02, 0x1a, 0x96, 0x01].into_iter().chain(std::iter::repeat_n(b'n', 150)).collect();
+    (b.get(at..)? == tail.as_slice()).then(|| String::from_utf8(b.get(2..at)?.to_vec()).ok()).flatten()
+}
+
+/// A search's answer as MessagePack: maps, lists, texts and small counts, each in its narrowest form.
+fn packed(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    fn go(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                out.push(0x80 | m.len() as u8);
+                for (k, v) in m {
+                    go(&Value::String(k.clone()), out);
+                    go(v, out);
+                }
+            }
+            Value::Array(a) => {
+                out.push(0x90 | a.len() as u8);
+                a.iter().for_each(|v| go(v, out));
+            }
+            Value::String(s) if s.len() < 32 => {
+                out.push(0xa0 | s.len() as u8);
+                out.extend(s.as_bytes());
+            }
+            Value::String(s) => {
+                out.extend([0xd9, s.len() as u8]);
+                out.extend(s.as_bytes());
+            }
+            Value::Number(n) => match n.as_u64().unwrap_or_default() {
+                small @ 0..=0x7f => out.push(small as u8),
+                byte => out.extend([0xcc, byte as u8]),
+            },
+            _ => out.push(0xc0),
+        }
+    }
+    go(v, &mut out);
+    out
+}
+
+/// The places the `place-code` page's script ships, each with the code its search sends.
+fn place_table() -> Vec<Value> {
+    [("Lisbon", "LIS", "PT"), ("Oslo", "OSL", "NO"), ("Porto", "OPO", "PT"), ("Kettleby", "KTB", "GB"), ("Teapot Dome", "TPD", "US")]
+        .iter()
+        .map(|(name, code, country)| json!({ "name": name, "code": code, "country": country }))
+        .collect()
+}
+
+/// A date written `dd/mm/yyyy`, as `yyyy-mm-dd`: None where it is not a real day written so.
+fn dated(d: &str) -> Option<String> {
+    let parts: Vec<&str> = d.split('/').collect();
+    let [day, month, year] = parts[..] else { return None };
+    if day.len() != 2 || month.len() != 2 || year.len() != 4 {
+        return None;
+    }
+    let (day, month, year): (u32, u32, i32) = (day.parse().ok()?, month.parse().ok()?, year.parse().ok()?);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    (1..=days).contains(&day).then(|| format!("{year:04}-{month:02}-{day:02}"))
 }
 
 /// Whether a clock reading a request carries (milliseconds) is the present, give or take ten minutes.
@@ -216,6 +337,41 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             ))
             .into_response()
         }
+        // The caller's date, sent in the site's own written form: the page is asked `2026-03-04`, its call sends the day,
+        // the month and the year with slashes.
+        "date-format" => simple("Search dates", "var p = q.split('-');\nfetch('/api/date-format/search?d=' + enc(p[2] + '/' + p[1] + '/' + p[0])).then(json).then(show);"),
+        // The caller's word turned into the site's code by a table the page's script ships: no call looks it up. The page
+        // links to its other places, as a page of destinations does.
+        "place-code" => page(
+            "Search places",
+            "<p>Also: <a href=\"/p/place-code?q=Oslo\">Oslo</a> <a href=\"/p/place-code?q=Porto\">Porto</a></p>",
+            &format!("var PLACES = {};\nvar p = PLACES.find(function (r) {{ return r.name.toLowerCase() === q.toLowerCase(); }});\nif (p) {{ fetch('/api/place-code/search?place=' + enc(p.code)).then(json).then(show); }}", serde_json::to_string(&place_table()).unwrap_or_default()),
+        )
+        .into_response(),
+        // The search is posted as a protobuf message with no schema the page names: field 1 the word, field 2 a count.
+        "protobuf-search" => simple(
+            "Search items",
+            "var w = new TextEncoder().encode(q); var b = new Uint8Array(4 + w.length); b[0] = 0x0a; b[1] = w.length; b.set(w, 2); b[2 + w.length] = 0x10; b[3 + w.length] = 0x14;\n\
+             fetch('/api/protobuf-search/search', { method: 'POST', headers: { 'content-type': 'application/x-protobuf' }, body: b }).then(json).then(show);",
+        ),
+        // The same, as most messages are: a count of 300 and a note of 150 bytes, each written with bytes past 127, so the
+        // body is no text.
+        "protobuf-long" => simple(
+            "Search items",
+            "var w = new TextEncoder().encode(q), note = new TextEncoder().encode(new Array(151).join('n'));\n\
+             var b = new Uint8Array(2 + w.length + 3 + 3 + note.length); var i = 0; b[i++] = 0x0a; b[i++] = w.length; b.set(w, i); i += w.length;\n\
+             b[i++] = 0x10; b[i++] = 0xac; b[i++] = 0x02; b[i++] = 0x1a; b[i++] = 0x96; b[i++] = 0x01; b.set(note, i);\n\
+             fetch('/api/protobuf-long/search', { method: 'POST', headers: { 'content-type': 'application/x-protobuf' }, body: b }).then(json).then(show);",
+        ),
+        // The answer is MessagePack, which the page's own script unpacks.
+        "msgpack-answer" => simple(
+            "Search items",
+            "function unpack(b) { var i = 0; var text = function (l) { var s = new TextDecoder().decode(b.subarray(i, i + l)); i += l; return s; };\n\
+               function r() { var t = b[i++], n, o, a; if (t < 0x80) return t; if (t < 0x90) { o = {}; for (n = t & 15; n--;) { var k = r(); o[k] = r(); } return o; }\n\
+                 if (t < 0xa0) { a = []; for (n = t & 15; n--;) a.push(r()); return a; } if (t < 0xc0) return text(t & 31); if (t === 0xd9) return text(b[i++]); if (t === 0xcc) return b[i++]; throw new Error('tag ' + t); }\n\
+               return r(); }\n\
+             fetch('/api/msgpack-answer/search?q=' + enc(q)).then(function (r) { return r.arrayBuffer(); }).then(function (buf) { show(unpack(new Uint8Array(buf))); });",
+        ),
         // The control: a page whose search answers for the walk's value whatever it is asked.
         "lies" => simple("Search items", "fetch('/api/lies/search?q=' + enc(q)).then(json).then(show);"),
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -304,6 +460,17 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             Some(sid) if site.sessions.contains(&sid) => Json(results(&id, &q)).into_response(),
             _ => refuse("no session the site started"),
         },
+        // The date read as the page writes it, day first: a date written otherwise is another date, or none.
+        "date-format" => match dated(&get("d")) {
+            Some(iso) => Json(results(&id, &iso)).into_response(),
+            None => refuse("d is not a day written day/month/year"),
+        },
+        // The code the page's table gives a place, answered as that place.
+        "place-code" => match place_table().into_iter().find(|r| r["code"] == get("place")) {
+            Some(r) => Json(results(&id, r["name"].as_str().unwrap_or_default())).into_response(),
+            None => refuse("place is not a code of the site's"),
+        },
+        "msgpack-answer" => ([(header::CONTENT_TYPE, "application/x-msgpack")], packed(&results(&id, &q))).into_response(),
         "person-check" => match head(&headers, "x-pass") {
             Some(p) if site.issued.contains(&p) => Json(results(&id, &q)).into_response(),
             _ => refuse("nobody pressed the button"),
@@ -341,8 +508,20 @@ async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Qu
 }
 
 /// The one search that is posted: its value is in a JSON body.
-async fn posted_search(Path(id): Path<String>, body: String) -> Response {
-    match (id.as_str(), serde_json::from_str::<Value>(&body)) {
+async fn posted_search(Path(id): Path<String>, body: axum::body::Bytes) -> Response {
+    if id == "protobuf-long" {
+        return match searched_for_long(&body) {
+            Some(q) => Json(results(&id, &q)).into_response(),
+            None => refuse("the body is not the message the page sends"),
+        };
+    }
+    if id == "protobuf-search" {
+        return match searched_for(&body) {
+            Some(q) => Json(results(&id, &q)).into_response(),
+            None => refuse("the body is not the message the page sends"),
+        };
+    }
+    match (id.as_str(), serde_json::from_slice::<Value>(&body)) {
         ("post-json", Ok(v)) if v["query"].is_string() => Json(results(&id, v["query"].as_str().unwrap_or_default())).into_response(),
         ("post-json", _) => refuse("the body is not the JSON the page sends"),
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
@@ -475,7 +654,7 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
         };
     }
-    learn_then_call(base, row, WALKED, CALLED)?.passes(row, CALLED)
+    learn_then_call(base, row, row.walked(), row.called())?.passes(row, row.called())
 }
 
 /// Every row of `family`, run: the rows that did not pass, each with why.
@@ -534,6 +713,48 @@ mod tests {
         assert!(signed.text().unwrap().contains("kettle one"));
     }
 
+    /// The date row's site answers only a day written day first, and answers it as the date it names: the date as
+    /// the caller wrote it, or with the day and the month the other way round, is refused or is another date.
+    #[test]
+    fn the_site_answers_a_date_only_as_the_page_writes_it() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let ask = |d: &str| http.get(format!("{base}/api/date-format/search?d={d}")).send().unwrap();
+        assert_eq!(ask("2026-03-04").status(), 403);
+        assert_eq!(ask("03%2F25%2F2026").status(), 403, "no twenty-fifth month");
+        assert!(ask("04%2F03%2F2026").text().unwrap().contains("2026-03-04 two"));
+        assert!(ask("03%2F04%2F2026").text().unwrap().contains("2026-04-03 two"), "the other way round is another date");
+    }
+
+    /// The place row's site answers a code of its own table, as that place, and refuses a place's name.
+    #[test]
+    fn the_site_answers_a_place_only_by_its_code() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        assert_eq!(http.get(format!("{base}/api/place-code/search?place=Oslo")).send().unwrap().status(), 403);
+        assert!(http.get(format!("{base}/api/place-code/search?place=OSL")).send().unwrap().text().unwrap().contains("Oslo two"));
+    }
+
+    /// The binary rows' site reads a posted message only as the page writes it, and answers MessagePack.
+    #[test]
+    fn the_binary_rows_site_reads_and_writes_its_bytes() {
+        let base = site();
+        let http = reqwest::blocking::Client::new();
+        let post = |b: Vec<u8>| http.post(format!("{base}/api/protobuf-search/search")).header("content-type", "application/x-protobuf").body(b).send().unwrap();
+        let mut message = vec![0x0a, 6];
+        message.extend(b"kettle");
+        message.extend([0x10, 0x14]);
+        assert!(post(message.clone()).text().unwrap().contains("kettle two"));
+        let last = message.len() - 1;
+        message[last] = 0x15;
+        assert_eq!(post(message).status(), 403, "another count is another message");
+        let answer = http.get(format!("{base}/api/msgpack-answer/search?q=kettle")).send().unwrap();
+        assert_eq!(answer.headers()["content-type"], "application/x-msgpack");
+        let bytes = answer.bytes().unwrap();
+        assert_eq!(bytes[0], 0x83, "a map of three");
+        assert!(bytes.windows(10).any(|w| w == b"kettle two"));
+    }
+
     /// The plainest row: the caller's value goes straight into the call's address. Learned from one walk of the page,
     /// the route answers for another value with no browser, at the first rung.
     #[test]
@@ -575,7 +796,7 @@ mod tests {
     fn a_row_whose_page_lies_fails_the_matrix() {
         store::scratch_home("matrix-lies");
         let base = site();
-        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false };
+        let lies = Row { id: "lies".into(), family: "sources".into(), page: "/p/lies".into(), ceiling: 0, person: false, walked: None, called: None };
         let ran = learn_then_call(&base, &lies, WALKED, CALLED).unwrap_or_else(|e| panic!("the lying page is still learned and called: {e}"));
         assert!(ran.ok, "the lying page's call answers: {ran:?}");
         let verdict = ran.passes(&lies, CALLED);
@@ -671,10 +892,10 @@ mod one_row {
             } else {
                 store::scratch_home(&format!("matrix-{}", r.id));
                 let node = second_look.then(|| crate::testchain::node("matrix"));
-                match learn_then_call_with(&base, &r, WALKED, CALLED, node.as_deref()) {
+                match learn_then_call_with(&base, &r, r.walked(), r.called(), node.as_deref()) {
                     Err(why) => json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": format!("fail: {why}") }),
                     Ok((ran, route)) => {
-                        let verdict = match ran.passes(&r, CALLED) {
+                        let verdict = match ran.passes(&r, r.called()) {
                             Ok(()) => "pass".to_string(),
                             Err(why) => format!("fail: {why}"),
                         };

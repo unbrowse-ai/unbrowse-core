@@ -257,6 +257,11 @@ impl Fetch for HttpFetch {
         } else {
             match self.egress.answer_max() {
                 Some(max) => String::from_utf8_lossy(&crate::egress::read_capped(res, max).map_err(ReplayError::Transport)?).into_owned(),
+                // A binary answer of a codec the engine reads is read as the JSON it holds, as a walk records it.
+                None if unbrowse_route::wire::named(&response_mime).is_some() => {
+                    let bytes = res.bytes()?;
+                    unbrowse_route::wire::answer_as_json(&response_mime, &bytes).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
+                }
                 None => res.text()?,
             }
         };
@@ -675,7 +680,7 @@ fn run(
         let sent = |filled: Result<unbrowse_route::Built, (unbrowse_route::Stuck, Option<unbrowse_route::Built>)>| match filled {
             Ok(built) => {
                 let rung = crate::body::rung_of(&built);
-                let req = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(String::into_bytes) };
+                let req = Request { method: built.method, url: built.url, exchange: step.exchange, headers: built.headers, body: built.body.map(|b| unbrowse_route::wire::bytes_of(&b)) };
                 Ok(if uploads { Made::Upload(req) } else { Made::Sent(req, rung) })
             }
             Err((stuck, built)) => Err(crate::body::refusal_of(&stuck, n, step, built.as_ref())),
@@ -786,7 +791,7 @@ fn run(
                 method: req.method.clone(),
                 url: req.url.clone(),
                 request_headers: req.headers.clone(),
-                request_body: req.body.as_deref().filter(|b| !b.is_empty()).map(|b| String::from_utf8_lossy(b).into_owned()),
+                request_body: req.body.as_deref().filter(|b| !b.is_empty()).map(unbrowse_route::wire::carried),
                 status: step.status,
                 response_headers: Vec::new(),
                 response_body: Some(html),

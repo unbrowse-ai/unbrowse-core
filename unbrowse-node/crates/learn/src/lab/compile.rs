@@ -73,6 +73,8 @@ pub fn writes(step: &route::Step) -> bool {
                 }
             }
         }
+        // A binary body's fields, read as a JSON body's leaves are: the rule reads what the request says it asks.
+        Some(route::Form::Wire { template, .. }) => body.extend(unbrowse_route::wire::leaves(template).into_iter().map(|(pointer, leaf)| (Loc::Json(pointer), Cow::Owned(leaf)))),
         Some(route::Form::Upload { .. } | route::Form::Other) | None => {}
     }
     let mut query: Vec<Cow<'_, str>> = Vec::new();
@@ -129,7 +131,13 @@ fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
     let e = lab.walks.first()?.trace.exchanges.get(at)?;
     let fixed = |hole: &Hole| hole.kind == Kind::Fixed && matches!(hole.ways.as_slice(), [Way { expr: Expr::Text { .. }, .. }]);
     let made_pieces: BTreeSet<usize> = holes.iter().filter(|h| !fixed(h)).filter_map(|h| if let Loc::Path(i) = h.at { Some(i) } else { None }).collect();
-    let json: Option<Value> = (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten();
+    // A binary body opened into fields (`slots::wire_body`) is written as JSON's is: its tree the template, each made
+    // leaf emptied there.
+    let wire = crate::slots::wire_body(e);
+    let json: Option<Value> = match &wire {
+        Some((_, tree)) => Some(tree.clone()),
+        None => (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten(),
+    };
     let mut template = json.clone();
     let mut types: BTreeMap<String, String> = BTreeMap::new();
     let mut fields: Vec<(String, Option<String>)> = Vec::new();
@@ -173,7 +181,11 @@ fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
         BodyKind::Json => template.map(|template| route::Form::Json { template, types, follows: Vec::new() }),
         BodyKind::Form => Some(route::Form::Fields { fields }),
         // A multipart body, and one that is neither JSON nor a form, are not written by this learner yet.
-        BodyKind::Multipart | BodyKind::Other => Some(route::Form::Other),
+        BodyKind::Other => match (wire, template) {
+            (Some((codec, _)), Some(template)) => Some(route::Form::Wire { codec, template }),
+            _ => Some(route::Form::Other),
+        },
+        BodyKind::Multipart => Some(route::Form::Other),
     };
     // A call a page's script made goes out from that page; a page is asked for as a page.
     let page = e.resource_type.as_deref() == Some("Document");
@@ -217,7 +229,9 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         // Where this step hashed a constant of the script that sent it, or ran that script's own function as a
         // program, the script's hash is kept on its test, so a deploy that changes the script (and may change the
         // constant or the function) is seen when the body is checked again.
-        let runs_its_script = hashes_a_constant(&step) || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
+        // A table the script ships, kept on the route, is the script's data as a constant is.
+        let looks_up = step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.all().iter().any(|e| matches!(e, Expr::Lookup { .. })));
+        let runs_its_script = hashes_a_constant(&step) || looks_up || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
         if runs_its_script {
             test.over_scripts = lab.sender_sha_for(next).map(|sha| vec![sha.to_string()]).unwrap_or_default();
         }
@@ -236,7 +250,34 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     }
     // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
     let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
-    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+    let mut body = route::Route { v: route::VERSION, tests, plan: None, meaning: Default::default(), site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } };
+    // What its values mean, read from what the search found before any proposer is asked: each slot's kind by what
+    // its ways do with it (a slot a way reads as a date is a date; one looked up in the site's table takes the
+    // table's words, its choices), and the answer's records, read from its reply on every walk that made it.
+    let (mut kinds, choices) = crate::lab::meaning::kinds(&body);
+    // A slot the ways say only is free text is shown to the proposer, where there is one, with every walk's value of
+    // it; a place it names is kept only where every one of those values is a place's name (`propose::kind_of`).
+    if let Some(proposer) = lab.proposer() {
+        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text) {
+            let values: Vec<String> = lab.walks.iter().filter_map(|w| w.asked.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect();
+            if let Some(proposed) = crate::lab::propose::kind_of(proposer, name, &values) {
+                *kind = proposed;
+            }
+        }
+    }
+    for slot in body.slots.iter_mut() {
+        if let Some(listed) = choices.get(&slot.name).filter(|_| slot.choices.is_empty()) {
+            slot.choices = listed.clone();
+        }
+    }
+    let replies: Vec<(Value, Vec<(String, String)>)> = lab
+        .sightings(at)
+        .iter()
+        .enumerate()
+        .filter_map(|(walk, i)| Some((lab.walks[walk].trace.exchanges.get((*i)?)?.own_json()?, lab.walks[walk].asked.clone())))
+        .collect();
+    body.meaning = route::meaning::Meaning { kinds, records: crate::lab::meaning::records(&replies) };
+    Some(body)
 }
 
 /// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
@@ -497,7 +538,16 @@ pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: 
         }
     }
     let saw_sender = sender.is_some();
-    let mut lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
+    // The tables the sending script ships, read by the same parser: the site's data a caller's word may be turned into
+    // its code by (`Lab::listed`).
+    let tables = recording
+        .zip(target)
+        .and_then(|(rec, target)| {
+            let (script, _) = rec.sent_by_value(&target.method, target.url.as_str())?;
+            Some(crate::slice::tables(&String::from_utf8_lossy(rec.body(script.sha256.as_deref()?)?)))
+        })
+        .unwrap_or_default();
+    let mut lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured());
     // What the first walk's page kept in its storage, as its recording holds it for the page's own origin: a value
     // the call sends that the page held there is the storage's.
     if let Some(storage) = recording.and_then(|rec| page_storage(rec, &walked)) {

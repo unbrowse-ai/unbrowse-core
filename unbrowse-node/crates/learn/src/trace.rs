@@ -746,14 +746,26 @@ impl HarEntry {
             method: self.request.method,
             url,
             request_headers: self.request.headers.into_iter().map(|h| (h.name, h.value)).collect(),
-            request_body: self.request.post_data.and_then(|p| p.text),
+            request_body: self.request.post_data.and_then(HarPostData::body),
             status: self.response.status,
             response_headers: self.response.headers.into_iter().map(|h| (h.name, h.value)).collect(),
             // The body stays exactly as recorded: text markers in a page need
             // the raw HTML (their escaped quotes only exist there), while JSON
             // readers fall back to the page's embedded state blob through
             // `json_body`.
-            response_body: self.response.content.text.filter(|_| self.response.content.encoding.is_none()),
+            //
+            // A body recorded in base64 is bytes: kept only where its content type names a codec the engine reads and
+            // it opens exactly (`route::wire::answer_as_json`), as the JSON it holds, which every reader of an answer
+            // reads as it reads any JSON. A call of the route reads the live answer the same way (`http`, `replay`).
+            response_body: match self.response.content.encoding.as_deref() {
+                None => self.response.content.text,
+                Some(enc) if enc.eq_ignore_ascii_case("base64") => self.response.content.text.as_deref().and_then(|t| {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(t.trim()).ok()?;
+                    unbrowse_route::wire::answer_as_json(self.response.content.mime_type.as_deref().unwrap_or_default(), &bytes)
+                }),
+                Some(_) => None,
+            },
             response_mime: self.response.content.mime_type.unwrap_or_default(),
             resource_type: self.resource_type,
             main_frame: self.main_frame,
@@ -798,6 +810,23 @@ struct HarRequest {
 #[derive(Deserialize)]
 struct HarPostData {
     text: Option<String>,
+    /// `base64`: `text` is the request's bytes, which are no text (`agent-browser-core`'s `post_data`).
+    #[serde(default, rename = "_encoding")]
+    encoding: Option<String>,
+}
+
+impl HarPostData {
+    /// The body as the engine carries one: its text, or bytes that are no text marked (`route::wire::carried`).
+    fn body(self) -> Option<String> {
+        match self.encoding.as_deref() {
+            Some(enc) if enc.eq_ignore_ascii_case("base64") => {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(self.text?.trim()).ok()?;
+                Some(unbrowse_route::wire::carried(&bytes))
+            }
+            _ => self.text,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -826,6 +855,39 @@ struct HarHeader {
 #[cfg(test)]
 mod tests {
     use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// A request body recorded as bytes in base64 is carried as those bytes; one recorded as text is its text.
+    #[test]
+    fn a_request_body_recorded_as_bytes_is_those_bytes() {
+        use base64::Engine;
+        let bytes = [0x0a, 0x80, 0x01, 0x10, 0xac, 0x02];
+        let har = |post: &str| format!(r#"{{"log":{{"entries":[{{"request":{{"method":"POST","url":"https://shop.example/api/search","headers":[],"postData":{post}}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"application/json","text":"{{}}"}}}}}}]}}}}"#);
+        let as_bytes = har(&format!(r#"{{"mimeType":"application/x-protobuf","text":"{}","_encoding":"base64"}}"#, base64::engine::general_purpose::STANDARD.encode(bytes)));
+        let body = Trace::from_har(&as_bytes, Vec::new()).unwrap().exchanges[0].request_body.clone().unwrap();
+        assert_eq!(unbrowse_route::wire::bytes_of(&body), bytes);
+        let as_text = har(r#"{"mimeType":"application/json","text":"{\"q\":1}"}"#);
+        assert_eq!(Trace::from_har(&as_text, Vec::new()).unwrap().exchanges[0].request_body.as_deref(), Some(r#"{"q":1}"#));
+    }
+
+    /// A reply recorded in base64 whose type names a codec the engine reads is the JSON it holds; one of any other
+    /// type, or that does not open exactly, is no body at all, as before.
+    #[test]
+    fn a_binary_answer_recorded_in_base64_is_the_json_it_holds() {
+        use base64::Engine;
+        // {"query": "kettle", "n": 2}
+        let mut packed = vec![0x82, 0xa5];
+        packed.extend(b"query");
+        packed.push(0xa6);
+        packed.extend(b"kettle");
+        packed.extend([0xa1, b'n', 0x02]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&packed);
+        let har = |mime: &str, text: &str| format!(r#"{{"log":{{"entries":[{{"request":{{"method":"GET","url":"https://shop.example/api/search?q=kettle","headers":[]}},"response":{{"status":200,"headers":[],"content":{{"mimeType":"{mime}","text":"{text}","encoding":"base64"}}}}}}]}}}}"#);
+        let read = |mime: &str, text: &str| Trace::from_har(&har(mime, text), Vec::new()).unwrap().exchanges[0].clone();
+        let e = read("application/x-msgpack", &encoded);
+        assert_eq!(e.own_json(), Some(serde_json::json!({ "query": "kettle", "n": 2 })));
+        assert_eq!(read("image/png", &encoded).response_body, None);
+        assert_eq!(read("application/x-msgpack", "AAAA").response_body, None, "bytes that do not open are no body");
+    }
 
     /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
     /// holds a bracket is still text.

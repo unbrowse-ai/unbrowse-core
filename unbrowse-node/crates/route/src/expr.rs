@@ -105,6 +105,19 @@ pub enum Expr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<serde_json::Value>,
     },
+
+    // Operations added after the first list. An older node does not read a body that holds one, and the route stands
+    // as its graph there (`store::Route::body`).
+    /// The value read as a date, a time or a number written one way (`read`), and written another (`write`): the
+    /// caller's value in the site's format (`format`). A value that does not read so stops the call: the site would
+    /// be sent another date than the caller's.
+    Format { of: Box<Expr>, read: crate::format::Pattern, write: crate::format::Pattern },
+    /// A place in the record of a table the site's own script ships that fits, as [`Expr::Pick`] takes an item of a
+    /// reply's list: the caller says a city, and the request sends its code. `rows` is the table as the script holds
+    /// it, kept as fixed data (the site ships it to everyone, as a digest's constant), and the script's hash is on the
+    /// step's test, so a deploy that changes it is seen. The first record that fits, in the table's order; none that
+    /// fits stops the call, as a word the site does not list.
+    Lookup { rows: Vec<serde_json::Value>, fits: Fits, take: String },
 }
 
 /// What an item of a list must hold to be picked. The list is closed: a condition this evaluator does not know
@@ -487,6 +500,10 @@ pub enum Why {
     OtherOrigin { own: String, to: String },
     /// A value the request holds in a list could not be made: a list with a gap is another request.
     Gap,
+    /// The value does not read as the date, the time or the number its way reads.
+    Unread(String),
+    /// No record of the table the site ships fits the value.
+    NotListed(String),
 }
 
 /// A hole that could not be filled, and why.
@@ -516,6 +533,8 @@ impl std::fmt::Display for Stuck {
             Why::BadUrl(why) => write!(f, "the address does not read: {why}"),
             Why::OtherOrigin { own, to } => write!(f, "an earlier reply handed {own} over to {to}, another origin: the node does not send it there"),
             Why::Gap => write!(f, "a value in a list could not be made, and a list with a gap is another request"),
+            Why::NotListed(value) => write!(f, "the site's own table lists nothing that fits {value:?}"),
+            Why::Unread(value) => write!(f, "{value:?} does not read as the date, the time or the number the way reads"),
         }
     }
 }
@@ -557,14 +576,14 @@ impl Expr {
         out.push(self);
         match self {
             Expr::Join { parts, .. } => parts.iter().for_each(|p| p.gather(into_digests, out)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } => of.gather(into_digests, out),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Format { of, .. } => of.gather(into_digests, out),
             Expr::Swap { within, now, .. } => {
                 within.gather(into_digests, out);
                 now.gather(into_digests, out);
             }
             Expr::Hash { of, .. } if into_digests => of.gather(into_digests, out),
             // What an item is held to is no part of what is sent.
-            Expr::Pick { fits, .. } if into_digests => fits.is().gather(into_digests, out),
+            Expr::Pick { fits, .. } | Expr::Lookup { fits, .. } if into_digests => fits.is().gather(into_digests, out),
             Expr::Hmac { key, of, .. } if into_digests => {
                 key.gather(into_digests, out);
                 of.gather(into_digests, out);
@@ -590,8 +609,9 @@ impl Expr {
                     Fits::Equals { is, .. } | Fits::Holds { is, .. } => is.rename_steps(rename),
                 }
             }
+            Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.rename_steps(rename),
             Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_steps(rename)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } => of.rename_steps(rename),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_steps(rename),
             Expr::Swap { within, now, .. } => {
                 within.rename_steps(rename);
                 now.rename_steps(rename);
@@ -761,6 +781,19 @@ impl Expr {
                 let sent = cx.sent.ok_or(Why::Unbuilt)?;
                 Is(cx.world.program(source, sent).ok_or(Why::Needs(2))?)
             }
+            Expr::Lookup { rows, fits, take } => {
+                let wanted = match fits.is().eval(cx)? {
+                    Is(v) => v,
+                    other => return Ok(other),
+                };
+                let row = rows.iter().find(|row| fits.fits(row, &wanted)).ok_or_else(|| Why::NotListed(wanted.chars().take(40).collect()))?;
+                let taken = if take.is_empty() { Some(row) } else { row.pointer(take) };
+                Is(taken.and_then(text_of).ok_or(Why::Short)?)
+            }
+            Expr::Format { of, read, write } => match of.eval(cx)? {
+                Is(v) => Is(crate::format::reformat(&v, read, write).ok_or_else(|| Why::Unread(v.chars().take(40).collect()))?),
+                other => other,
+            },
         })
     }
 }

@@ -360,6 +360,35 @@ pub fn json_leaves(value: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// A binary body opened into fields with no schema (`route::wire`), where its content type or its own framing says
+/// which codec writes it, and the reading writes back the walk's very bytes: the codec and what it read. None for a
+/// body that is text of a kind the other readers know, or that no codec opens exactly. A body is carried as text, so
+/// only bytes that are one reach here.
+pub fn wire_body(ex: &Exchange) -> Option<(unbrowse_route::wire::Codec, Value)> {
+    let body = ex.request_body.as_deref().filter(|b| !b.is_empty())?;
+    if body_kind(ex) != BodyKind::Other {
+        return None;
+    }
+    unbrowse_route::wire::opened(ex.request_header("content-type"), &unbrowse_route::wire::bytes_of(body))
+}
+
+/// The texts a binary body's fields hold ([`wire_body`]), where a codec opens it: what a reader that looks for a value
+/// in a request's body reads of one that is no text. Empty for any other body.
+pub fn wire_texts(ex: &Exchange) -> Vec<String> {
+    wire_body(ex).map(|(_, tree)| unbrowse_route::wire::leaves(&tree).into_iter().map(|(_, v)| v).collect()).unwrap_or_default()
+}
+
+/// Every place of a request, as [`slots`] reads them, and each field of a binary body [`wire_body`] opens, as a leaf by
+/// pointer into what it read (`Loc::Json`): the learner by example's reading, where each field is a place like any
+/// other.
+pub fn slots_with_wire(ex: &Exchange) -> Vec<Slot> {
+    let mut out = slots(ex);
+    if let Some((_, tree)) = wire_body(ex) {
+        out.extend(unbrowse_route::wire::leaves(&tree).into_iter().map(|(pointer, value)| Slot { loc: Loc::Json(pointer), value }));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

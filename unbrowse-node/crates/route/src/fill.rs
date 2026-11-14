@@ -326,6 +326,19 @@ fn body(step: &Step, values: &[(Place, String)], unset: &[&Place]) -> Result<Opt
             }
             Ok(Some(body.to_string()))
         }
+        Some(Form::Wire { codec, template }) => {
+            let mut tree = template.clone();
+            for (place, v) in values {
+                if let Place::Json(p) = place {
+                    if let Some(leaf) = tree.pointer_mut(p) {
+                        *leaf = Value::String(v.clone());
+                    }
+                }
+            }
+            // Bytes that are no text are carried marked (`wire::carried`), and each transport sends the bytes.
+            let bytes = crate::wire::close(*codec, &tree).ok_or(Stuck { at: None, why: Why::Body })?;
+            Ok(Some(crate::wire::carried(&bytes)))
+        }
         Some(Form::Multipart { boundary, parts }) => {
             let mut out = String::new();
             for part in parts {

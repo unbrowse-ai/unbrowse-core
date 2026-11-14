@@ -2033,8 +2033,12 @@ impl DaemonState {
                     // The challenge platform smuggles its per-session payloads
                     // as image bytes; those are data, not decoration, so they
                     // are fetched even in text mode.
+                    // A reply the page's own script read (a fetch, an XHR) is the page's data whatever its type: a
+                    // binary answer (MessagePack, protobuf) is kept as its bytes, in base64, within the same caps.
                     HarContentMode::Text => {
-                        har_mime_is_text(&entry.mime_type) || is_challenge_channel(&entry.url)
+                        har_mime_is_text(&entry.mime_type)
+                            || is_challenge_channel(&entry.url)
+                            || read_by_script(&entry.resource_type)
                     }
                     HarContentMode::All => true,
                 };
@@ -12842,6 +12846,12 @@ fn har_extract_headers(headers_val: Option<&Value>) -> Vec<(String, String)> {
 /// `/cdn-cgi/challenge-platform/…/ci/`. Small, and their bytes are the data.
 fn is_challenge_channel(url: &str) -> bool {
     url.contains("/cdn-cgi/challenge-platform/") && url.contains("/ci/")
+}
+
+/// Whether a request is one the page's own script made and read the reply of: a `fetch` or an XHR, as Chrome names
+/// its resource type.
+fn read_by_script(resource_type: &str) -> bool {
+    matches!(resource_type, "Fetch" | "XHR")
 }
 
 fn har_mime_is_text(mime: &str) -> bool {
