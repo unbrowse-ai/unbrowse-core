@@ -173,7 +173,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     if ours.is_empty() {
         return differed("the route's answer says nothing");
     }
-    if !(nothing_of_its_own(&ours, &theirs) && nothing_of_its_own(&theirs, &ours)) {
+    if !(the_same_records(&ours, &theirs) && the_same_records(&theirs, &ours)) {
         return differed("the route's answer and the browser's hold different records");
     }
     // The two agree on nothing found: an empty list says the new value back as readily as any call that carries it,
@@ -213,6 +213,14 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
+/// tenth of its lines are its own. A site ranks a page of results afresh for each ask, so two asks of one word may
+/// fill the page's last places with other records; an answer for another word, or another call's, shares little
+/// beyond the page's frame. (Two walks of the page asked two words are held apart by `nothing_of_its_own`.)
+fn the_same_records(was: &std::collections::BTreeSet<String>, now: &std::collections::BTreeSet<String>) -> bool {
+    was.len() - was.intersection(now).count() <= (was.len() / 10).max(2)
 }
 
 /// The browser's walk's (`second`) call of `route` for the new value (`given`), answered: the first walk's call made
@@ -819,4 +827,23 @@ mod tests {
         assert_eq!(store::took_the_place_of("by-counts").map(|r| r.id), Some("two".to_string()));
     }
 
+
+    /// The search answered `n` records for `word`, the first `shared` of them the same as `of`'s (a page of results
+    /// whose last places another ask of the same word fills with others).
+    fn ranked(word: &str, n: usize, shared: usize) -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = (0..n).map(|k| if k < shared { serde_json::json!({ "id": k, "title": format!("{word} item kept at place {k}") }) } else { serde_json::json!({ "id": 1000 + k, "title": format!("{word} other item moved in at {k}") }) }).collect();
+        serde_json::json!({ "query": word, "results": rows })
+    }
+
+    /// Two asks of the same word fill a page's last places with other records (the site ranks them afresh each time):
+    /// the route and the browser still hold the same records, and agree. An answer that shares less than nine in ten
+    /// of its records differs.
+    #[test]
+    fn a_page_of_results_whose_last_places_moved_still_agrees() {
+        let first = walk("brass", true);
+        let mut second = walk("glass", false);
+        second.exchanges.push(call("https://shop.example/api/search?q=glass", &ranked("glass", 40, 40).to_string()));
+        assert_eq!(compared(Some(&first), &route(), Ok(&ranked("glass", 40, 37)), &second, &glass()), Confirmed::Agreed);
+        assert!(matches!(compared(Some(&first), &route(), Ok(&ranked("glass", 40, 20)), &second, &glass()), Confirmed::Differed { .. }));
+    }
 }
