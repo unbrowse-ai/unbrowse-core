@@ -274,6 +274,19 @@ pub(super) fn says_back(route: &Route, asked: &[String], word: &str, answers: &m
     Some(said_lines(&answer, &[]).iter().filter(|line| line.contains(&said)).count() >= 2)
 }
 
+/// `says_back` where it asks the site for the second walk's word (`with_another_word`): that is the second look's
+/// made-up second word, held with it (`UNBROWSE_NO_SECOND_LOOK`). Held, the site is asked nothing and nothing is
+/// concluded (None). The pure comparison a confirming browse makes is not this: it reads an answer already in hand.
+pub(super) fn says_the_second_word_back(route: &Route, asked: &[String], word: &str, answers: &mut impl FnMut(&unbrowse_learn::Graph, &HashMap<String, String>) -> Option<serde_json::Value>) -> Option<bool> {
+    let mut held_or_asked = |g: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+        if own_asks::held_at(own_asks::Ask::SecondLook, "learn::trial::with_another_word") {
+            return None;
+        }
+        answers(g, i)
+    };
+    says_back(route, asked, word, &mut held_or_asked)
+}
+
 /// The site's answer to a route, over plain HTTP with the session the walk left.
 pub(super) fn asks_the_site(graph: &unbrowse_learn::Graph, inputs: &HashMap<String, String>) -> Option<serde_json::Value> {
     let mut client = unbrowse_learn::RouteClient::new(graph.clone()).with_chrome_transport().with_session_store(store::jars_dir());
@@ -411,7 +424,7 @@ pub(super) fn with_another_word(walks: &Walks, mut route: Route, url: &str, goal
     let asked: Vec<String> = walk_inputs(url, in_path).into_iter().map(|i| i.value).collect();
     let Some(second) = second else { return (route, false) };
     let word = second.word.clone();
-    match says_back(&route, &asked, &word, &mut asks_the_site) {
+    match says_the_second_word_back(&route, &asked, &word, &mut asks_the_site) {
         None => (route, false),
         Some(true) => {
             eprintln!("   [trial] {} {} answers \"{word}\" too", route.method, route.site);
@@ -717,6 +730,33 @@ mod tests {
         assert_eq!(answer_in(r#"{"answer": "b:9"}"#), None, "a call of the second walk is not one the learn can keep");
         assert_eq!(answer_in(r#"{"answer": "GET shop.example/api"}"#), None);
         assert_eq!(answer_in("the search call"), None);
+    }
+
+    /// The second look held, the route is not asked the second walk's word: the site hears nothing, nothing is
+    /// concluded, and the hold is said once.
+    #[test]
+    fn a_held_second_look_sends_no_made_up_word() {
+        let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
+            "provisional": false,
+            "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
+                "fields": [{ "loc": { "in": "query", "key": "q" }, "class": "input", "name": "q", "secret": false, "default": "lamp", "optional": false }] }]
+        }))
+        .unwrap();
+        let route = Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), graph).unwrap();
+        let asked = vec!["lamp".to_string()];
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut hears = |_: &unbrowse_learn::Graph, i: &HashMap<String, String>| {
+            let word = i.get("q").cloned().unwrap_or_default();
+            sent.borrow_mut().push(word.clone());
+            Some(serde_json::json!({ "results": [{ "title": format!("Brass {word} one") }, { "title": format!("Glass {word} two") }] }))
+        };
+        assert_eq!(says_the_second_word_back(&route, &asked, "kettle", &mut hears), Some(true), "unheld, the site is asked the word");
+        assert_eq!(*sent.borrow(), ["kettle"]);
+        sent.borrow_mut().clear();
+        let (heard, said) = own_asks::holding(own_asks::Ask::SecondLook, || says_the_second_word_back(&route, &asked, "kettle", &mut hears));
+        assert_eq!(heard, None, "held, nothing is concluded");
+        assert!(sent.borrow().is_empty(), "held, the site is sent no made-up word");
+        assert_eq!(said, vec!["   [own-ask] held: second-look at learn::trial::with_another_word".to_string()]);
     }
 
     /// A route answers a word when its answer says the word back; a strip that answers the same for any word does
