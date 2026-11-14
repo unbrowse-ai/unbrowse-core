@@ -70,6 +70,8 @@ CATALOGUE = {
     'text-cut': ('note', 'A value is cut from text between two markers', "It breaks when the page's text around it moves."),
     'header-tie': ('note', 'A header is read from an earlier answer', "Often a tracing or request id that the site does not check."),
     'place-name': ('note', 'An input is named for its place', "An address piece taken for a caller's value, or a value nobody named (`trial::the_address_left`; a proposer's `called`)."),
+    'redirected-piece': ('risk', "A piece the site's redirect put in the page's address is kept as fixed text",
+                         "The step reads the page at the address the walk landed on, not the one it asked: a piece the asked address did not have (an item's name after its id, a setting the site added) is fixed, so a call for another value sends this one's piece. Ask the page at its own address and follow the redirect, as a plain page read does (`learn_plain`), or make the piece the caller's."),
     'off-site-step': ('note', 'A step goes to another site', "Check that the answer needs it."),
     'post-in-read': ('note', 'A step that is not a GET, in a route not marked as a write', "It is sent again on every call: right for a search that posts, wrong for anything that changes the site."),
     'no-shape': ('note', 'The answer has no recorded shape', "A call's answer cannot be held to what the walk's was."),
@@ -232,6 +234,27 @@ def beside_the_item(route, inputs, last):
     return None
 
 
+def redirected(route, s, inputs):
+    """The places of a step that reads the page where the page's address, as the walk asked it, did not have that
+    fixed text: a path piece after or in place of the asked one's (beside the caller's values, which stay in their
+    holes), or a query key the asked address did not send. The site put them there when it moved the page."""
+    if not s.get('reads_page'): return []
+    asked_url = U.urlsplit(str(route.get('root') or ''))
+    url = str(s.get('url') or '')
+    if not asked_url.hostname or site_of(host_of(url)) != site_of(asked_url.hostname): return []
+    sent_url = U.urlsplit(url.replace('{', '%7B').replace('}', '%7D'))
+    asked = [U.unquote(p) for p in asked_url.path.split('/') if p]
+    sent = [U.unquote(p) for p in sent_url.path.split('/') if p]
+    callers = {str(i['default']) for i in inputs if i.get('default') is not None}
+    hole = lambda p: re.fullmatch(r'\{[^}]*\}', p) is not None
+    # The caller's values sit in holes where the asked address had them; anything else that moved is the site's.
+    if any(hole(p) and not (n < len(asked) and asked[n] in callers) for n, p in enumerate(sent)): return []
+    out = ['path piece %d' % n for n, p in enumerate(sent) if not hole(p) and not (n < len(asked) and p.lower() == asked[n].lower())]
+    asked_keys = {k for k, _ in U.parse_qsl(asked_url.query, keep_blank_values=True)}
+    out += ['query:%s' % k for k, v in U.parse_qsl(sent_url.query, keep_blank_values=True) if k not in asked_keys and not hole(v)]
+    return out
+
+
 def well_formed(origin):
     """Whether a derived value's origin is one the reader can follow: a record whose step is a number and whose place,
     if given, is a record too. Absent pieces are read as missing (a step the route lacks), not as malformed."""
@@ -378,6 +401,10 @@ def xray(route):
                     find('baked-word', n + 1, hole['at'], 'input %s' % name)
                     holes.append(hole)
                     break
+        for piece in redirected(route, s, inputs):
+            hole = {'at': piece, 'in': 'template', 'class': 'template', 'src': ('fixed',), 'comp': None, 'shape': 'fixed text', 'findings': ['redirected-piece']}
+            find('redirected-piece', n + 1, piece)
+            holes.append(hole)
         last = n == len(steps) - 1
         off = site_of(host_of(s.get('url') or '')) != home
         marks = []
