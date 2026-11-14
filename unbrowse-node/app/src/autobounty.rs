@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use alloy::primitives::{Address, FixedBytes};
+use alloy::primitives::{Address, FixedBytes, U256};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,6 +67,44 @@ pub struct Memory {
     /// Releases by use the node sent for this wallet's entries, by the same key.
     #[serde(default)]
     pub released: BTreeSet<String>,
+    /// The most each allowed confirmation pays a coin (`chain::bounty_confirm_cap`, UNB a coin scaled by 1e18, as a
+    /// decimal), fixed when the owner allowed it, or at the first quote after if its coin wasn't trading then. No retry
+    /// pays more: a price pushed since makes every try fail (red L-4). By the same key, kept with `approved`.
+    #[serde(default)]
+    pub caps: BTreeMap<String, String>,
+    /// The allowed confirmations whose last try was refused for its price, so the owner is told once, not every pass.
+    #[serde(default)]
+    pub moved: BTreeSet<String>,
+}
+
+/// The cap kept for `key`, if any.
+fn cap_in(m: &Memory, key: &str) -> Option<U256> {
+    m.caps.get(key).and_then(|c| c.parse().ok())
+}
+
+/// Lets go of an allowed confirmation and everything kept with it.
+fn forget(m: &mut Memory, k: &str) {
+    m.approved.remove(k);
+    m.caps.remove(k);
+    m.moved.remove(k);
+}
+
+/// Keeps the owner's yes to confirming bounty `id` for `entry`, with the most it may pay a coin, read now from the curve:
+/// before the poster's line on the entry is claimed, so before anyone can see a confirmation is coming.
+pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedBytes<32>) -> Result<(), String> {
+    let cap = chain::bounty_confirm_cap(chain_, id, entry).await.ok().flatten();
+    let k = key(id, &entry);
+    edit(me, |m| {
+        m.approved.insert(k.clone());
+        if let Some(c) = cap {
+            m.caps.entry(k.clone()).or_insert_with(|| c.to_string());
+        }
+    })
+}
+
+/// The cap the owner's memory keeps for confirming bounty `id` for `entry`, for the owner's own `bounty confirm`.
+pub fn cap_of(me: Address, id: u64, entry: &FixedBytes<32>) -> Option<U256> {
+    load(me).ok().and_then(|m| cap_in(&m, &key(id, entry)))
 }
 
 fn key(id: u64, entry: &FixedBytes<32>) -> String {
@@ -171,11 +209,22 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
         let Some((id, entry)) = unkey(k) else { continue };
         let Some(b) = board.bounties.iter().find(|b| b.id == id) else { continue };
         if b.state != "open" || !b.mine {
-            edit(me, |m| m.approved.remove(k))?;
+            edit(me, |m| forget(m, k))?;
             continue;
         }
-        if chain::bounty_confirm(chain_, keys, id, entry).await.is_ok() {
-            edit(me, |m| m.approved.remove(k))?;
+        // The most it pays a coin is fixed once, never quoted again higher on a retry (red L-4).
+        let cap = match cap_in(&memory, k) {
+            Some(c) => Some(c),
+            None => match chain::bounty_confirm_cap(chain_, id, entry).await {
+                Ok(Some(c)) => {
+                    edit(me, |m| m.caps.insert(k.clone(), c.to_string()))?;
+                    Some(c)
+                }
+                _ => None,
+            },
+        };
+        if chain::bounty_confirm(chain_, keys, id, entry, cap).await.is_ok() {
+            edit(me, |m| forget(m, k))?;
             done.confirmed.push(id);
         }
     }
@@ -468,11 +517,11 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     let k = key(id, &entry);
     edit(me, |m| {
         m.said.insert(k.clone(), Said { does, by: a.name.clone(), at: store::now() });
-        if does {
-            m.approved.insert(k.clone());
-        }
     })
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if does {
+        allow(&node.chain, me, id, entry).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
     store::log_activity(&store::Activity {
         at: store::now(),
         who: a.name.clone(),
