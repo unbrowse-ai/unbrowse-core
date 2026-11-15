@@ -3134,6 +3134,140 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// ── The #563 `WrongSite` subdomain gap. Both tests are kept #[ignore]d and assert the INTENDED
+//    behaviour — a bounty for a site whose routes live on a subdomain can be confirmed and released like any other —
+//    so they FAIL today and will pass once the canonical form of an on-chain site name (the route's full host vs its
+//    registrable domain) is decided. No fix is made here until it is decided. The root cause: a listing is keyed on
+//    chain by `listing::domain_hash` of its full host (`www.news.example`), but `bounty_post` keys the bounty by
+//    `identity::site_of` (the registrable `news.example`). `confirm` then reverts `WrongSite` (0x1245c5f7) and
+//    `onCountingLine` records no use, so `releaseByUse` reverts `NoUse`. The `eprintln!`s show today's behaviour and
+//    that no UNB is locked (the poster refunds the whole bounty); the `expect`s are what should hold. (Pre-existing on
+//    #563 head ac2972ad, not caused by the merge.)
+
+/// A bounty for a subdomain site should confirm once the poster's paid call is claimed and the entry's coin is live,
+/// exactly as `a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_chain` does for a registrable-domain
+/// site. It fails today: `confirm` reverts `WrongSite` because the entry's full-host key never equals the bounty's
+/// registrable key. No UNB is locked — the poster refunds the whole bounty (shown below) — but the bounty can never pay.
+/// Fails until the on-chain site name is decided; no fix here.
+/// `cargo test -p unbrowse-node-app a_bounty_for_a_subdomain_site_confirms -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil; FAILS until the WrongSite subdomain site-name gap is decided"]
+async fn a_bounty_for_a_subdomain_site_confirms_once_its_name_is_decided_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-subdomain-confirm", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+
+    // The entry's routes live on a subdomain, so its on-chain key is the full host; the bounty for the same site is
+    // keyed by the registrable domain (`site_of`). This mismatch is the gap.
+    list_entry(&chain, &lister, "route-b", "www.news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    let e = entry_by_hash(&chain, entry).await.unwrap().expect("listed").1;
+    assert_eq!(e.domain_hash, domain_hash("www.news.example"), "the entry is keyed by its full subdomain host");
+    let posted = bounty_post(&chain, &poster, "https://www.news.example/", 500.0, None, 2 * 86_400).await.expect("posted");
+    let id = posted.id;
+    assert_eq!(bounty_show(&chain, &poster, id).await.unwrap().site, format!("{:#x}", domain_hash("news.example")), "the bounty is keyed by the registrable domain");
+
+    // The poster's own paid call on the entry is claimed, the lister launches the coin, and the snipe window passes:
+    // everything a confirmation needs but the site match.
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+
+    // Today's behaviour, for the report: confirm reverts WrongSite (0x1245c5f7) on the site check, and no UNB is lost
+    // — the poster can refund the whole bounty after the deadline.
+    use alloy::sol_types::SolError;
+    let cb = coins::CoinBounties::new(d.coins.coin_bounties, &p);
+    let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.unwrap().unwrap().header.timestamp;
+    if let Some(data) = cb.confirm(U256::from(id), entry, U256::from(now + 600), U256::MAX).from(me).call().await.err().and_then(|e| e.as_revert_data()) {
+        eprintln!("TODAY: confirm reverts 0x{} (WrongSite selector 0x{})", hex::encode(&data[..4.min(data.len())]), hex::encode(coins::CoinBounties::WrongSite::SELECTOR));
+    }
+
+    // What should hold once the site name is decided: the poster confirms, and half the bounty's coin is staked for
+    // each of the poster and the lister. FAILS today at WrongSite.
+    bounty_confirm(&chain, &poster, id, entry, None).await.expect("a subdomain site's bounty should confirm once its on-chain name is decided");
+    for (who, keys) in [("poster", &poster), ("lister", &lister)] {
+        let h = coins::holdings(&chain, keys).await.unwrap();
+        let x = h.coins.iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap_or_else(|| panic!("the {who} holds the coin"));
+        assert!(x.lots.iter().map(|l| l.earning + l.pending).sum::<f64>() > 0.0, "staked for the {who}: {x:?}");
+    }
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The same gap on the release-by-use path: another wallet's paid call on a subdomain entry should count as use, so the
+/// settled bounty releases a share by use. It fails today because `onCountingLine` keys use by the entry's full-host
+/// site while the bounty opened the registrable key, so the line is never counted, the settle reserves nothing, and
+/// `releaseByUse` reverts `NoUse`. No UNB is locked — the whole bounty is refundable (shown below). Fails until the
+/// on-chain site name is decided; no fix here.
+/// `cargo test -p unbrowse-node-app a_subdomain_sites_use_releases -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil; FAILS until the WrongSite subdomain site-name gap is decided"]
+async fn a_subdomain_sites_use_releases_a_bounty_once_its_name_is_decided_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-subdomain-use", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    list_entry(&chain, &lister, "route-b", "www.news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    // The entry's coin, so a release by use has a coin to buy (as the registrable-domain test does for its first entry).
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+
+    // A bounty for the subdomain site, open an hour, keyed by the registrable domain.
+    let id = bounty_post(&chain, &poster, "https://www.news.example/", 300.0, None, 3_600).await.expect("posted").id;
+
+    // Another wallet pays a counting line on the subdomain entry.
+    let other = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&other).unwrap();
+    let o_addr = owner_address(&other).unwrap();
+    faucet(&chain, &other, 1_000.0).await.unwrap();
+    deposit(&chain, &other, 100.0).await.unwrap();
+    authorize(&chain, &other, 1, 100.0, 0).await.unwrap();
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(1, epoch, entry, Some(b_addr), 0.01, true, 0.01, 100.0, 100.0).unwrap();
+    claim(&chain, &other, 1, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+
+    // Today's behaviour, for the report: the line is uncounted, so the settle reserves nothing and release-by-use reverts.
+    advance_day(&chain).await.unwrap();
+    bounty_settle(&chain, &poster, id).await.expect("settled after its deadline");
+    let settled = bounty_show(&chain, &poster, id).await.unwrap();
+    eprintln!("TODAY: last_counted={}, settled.use_usdc={}, reserved={}, refundable={}", bounty_last_counted(&chain, entry, o_addr).await.unwrap(), settled.use_usdc, settled.reserved, settled.refundable);
+    if let Err(why) = bounty_release_by_use(&chain, &lister, id, entry).await {
+        eprintln!("TODAY: release-by-use reverts: {why}");
+    }
+    // No UNB is locked: the poster refunds the whole bounty.
+    let unb = UNB::new(d.unb, &p);
+    let before = unb.balanceOf(me).call().await.unwrap();
+    bounty_refund(&chain, &poster, id).await.expect("refunded");
+    eprintln!("TODAY: refund returned {} UNB of 300 (nothing stuck)", unb_f(unb.balanceOf(me).call().await.unwrap() - before));
+
+    // What should hold once the site name is decided: the subdomain entry's paid call counts as use. FAILS today (0).
+    assert_ne!(bounty_last_counted(&chain, entry, o_addr).await.unwrap(), 0, "a subdomain entry's paid call should count as use once its on-chain name is decided");
+    assert!(settled.use_usdc > 0.0, "the settled bounty should reserve the subdomain site's use");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Red L-4 on a devnet: the most a confirmation pays a coin is fixed when the owner allows it, before the poster's line
 /// on the entry is claimed. A wallet that buys the coin up after that, a block or more before the node's pass, can't
 /// lift it: the confirmation fails for its price on that pass and the next, the cap kept as it was and nothing sent,
