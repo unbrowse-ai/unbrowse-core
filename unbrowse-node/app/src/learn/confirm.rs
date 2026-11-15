@@ -179,11 +179,16 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     let Some(j) = walks_call(first, route, second, given) else {
         return differed("the browser's walk for the new value made no such call");
     };
-    let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)) else {
+    let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)).map(|v| as_records(&v)) else {
         return differed("the walk's own answer to the call reads as nothing");
     };
+    let answer = &as_records(answer);
     let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
     if ours.is_empty() {
+        // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
+        if found_nothing(&second.exchanges[j], answer) && found_nothing(&second.exchanges[j], &walked) {
+            return Confirmed::CannotTell { why: NO_RECORDS.into() };
+        }
         return differed("the route's answer says nothing");
     }
     if !(the_same_records(&ours, &theirs) && the_same_records(&theirs, &ours)) {
@@ -228,6 +233,70 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     Confirmed::Agreed
 }
 
+/// An answer as its records, for comparing: text a site serves as markup data (a feed, an XML list, often one line) is
+/// read as its repeated elements (`answer::markup_records`), so its items are lines that say the value back and records
+/// two answers share; any other answer as it is.
+fn as_records(v: &serde_json::Value) -> serde_json::Value {
+    let text = v.as_object().filter(|o| o.len() == 2 && o.contains_key("content_type")).and_then(|o| o.get("text")).and_then(serde_json::Value::as_str);
+    text.and_then(unbrowse_learn::answer::markup_records).unwrap_or_else(|| v.clone())
+}
+
+/// A key by its name: the part before anything a site writes into it (`search({"input":…})` is `search`), so the
+/// place of an answer's records reads the same whatever value the answer is for.
+fn key_name(k: &str) -> &str {
+    k.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).next().unwrap_or(k)
+}
+
+/// Where `v`, an answer for `words`, holds its records: the list of objects that names a word on the most of its
+/// objects (two at least), said as its keys by name (`key_name`) joined by `/`, `[]` for a list on the way. None where
+/// no list of objects names a word twice: an answer with no records of its own has no place to keep.
+pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<String> {
+    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).filter(|w| w.chars().count() >= 2).collect();
+    let mut best: Option<(usize, String)> = None;
+    fn walk(v: &serde_json::Value, at: &mut Vec<String>, words: &[String], best: &mut Option<(usize, String)>) {
+        match v {
+            serde_json::Value::Array(a) => {
+                let naming = a.iter().filter(|x| x.is_object() && words.iter().any(|w| x.to_string().to_lowercase().contains(w.as_str()))).count();
+                if naming >= 2 && best.as_ref().is_none_or(|(n, _)| naming > *n) {
+                    *best = Some((naming, at.join("/")));
+                }
+                at.push("[]".into());
+                for x in a {
+                    walk(x, at, words, best);
+                }
+                at.pop();
+            }
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    at.push(key_name(k).to_string());
+                    walk(x, at, words, best);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, &mut Vec::new(), &words, &mut best);
+    best.map(|(_, place)| place)
+}
+
+/// Whether `data`, an answer of `route`, lacks the place its records were seen at (`Heard::records_at`): no list there,
+/// down the keys by name. An empty list there is the site saying it found nothing, and is an answer; an answer without
+/// the place (the page's title, its chrome, the session's earlier searches) holds no records for the value asked.
+pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool {
+    let Some(place) = route.heard.records_at.as_deref() else { return false };
+    fn there(v: &serde_json::Value, path: &[&str]) -> bool {
+        match (path.split_first(), v) {
+            (None, v) => v.is_array(),
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().any(|x| there(x, rest)),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().any(|(k, x)| key_name(k) == *name && there(x, rest)),
+            _ => false,
+        }
+    }
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    !there(data, &path)
+}
+
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
 /// tenth of its lines are its own. A site ranks a page of results afresh for each ask, so two asks of one word may
 /// fill the page's last places with other records; an answer for another word, or another call's, shares little
@@ -249,6 +318,18 @@ fn walks_call(first: Option<&Trace>, route: &Route, second: &Trace, given: &Hash
         None => its_call(route, second),
     };
     found.filter(|&j| (200..300).contains(&second.exchanges[j].status))
+}
+
+/// What a confirming browse would say of `route`, learned from the walk `first`, where the browser's walk for the new
+/// value (`given`) is `second`, read offline: the route's call answered as `second` recorded it (a recording answers
+/// only what the walk asked: a call it does not hold is one the walk made no such call of). For the corpus.
+#[cfg(test)]
+pub(crate) fn as_a_kept_walk_says(first: &Trace, route: &Route, second: &Trace, given: &HashMap<String, String>) -> Confirmed {
+    let answer = walks_call(Some(first), route, second, given).and_then(|j| as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)));
+    match answer {
+        Some(a) => compared(Some(first), route, Ok(&a), second, given),
+        None => compared(Some(first), route, Err("the recording holds no such call"), second, given),
+    }
 }
 
 /// Whether the browser's walk for the new value (`second`) found nothing: it made `route`'s call (`walks_call`), and
@@ -338,9 +419,13 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         _ if nothing && standing.id != first.id => first_stands(&first, &standing),
         Confirmed::Agreed => {
             let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
+            let place = browsers.as_ref().and_then(|v| records_place(v, &word.iter().cloned().collect::<Vec<_>>()));
             let confirmed = store::update_route(&standing.id, |r| {
                 r.provisional = false;
                 r.heard.said_back = word.clone();
+                if place.is_some() {
+                    r.heard.records_at = place.clone();
+                }
             })
             .ok()
             .flatten()
@@ -1006,5 +1091,56 @@ mod tests {
         page.graph.steps[0].exchange = 0;
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
         assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &page, &second, &asked), Some(nothing_found(word)));
+    }
+
+    /// A feed served as one line of XML: the route's answer and the browser's are its items, which say the new value
+    /// back one an item, so the two agree; held as one line of text they never said it back twice.
+    #[test]
+    fn a_feed_of_one_line_is_compared_by_its_items() {
+        let feed = |w: &str, kinds: [&str; 4]| {
+            let items: String = (0..6).map(|n| format!("<item><title>{w} {} {n}</title><link>https://news.example/{w}/{n}</link></item>", kinds[n % 4])).collect();
+            format!("<?xml version=\"1.0\"?><rss><channel><title>{w} - News</title>{items}</channel></rss>")
+        };
+        let xml = |w: &str, kinds| {
+            let mut e = call(&format!("https://shop.example/api/search?q={w}"), &feed(w, kinds));
+            e.response_mime = "application/rss+xml".into();
+            Trace { exchanges: vec![e], inputs: Vec::new() }
+        };
+        let (first, second) = (xml("brass", ["lamp news", "knocker story", "holder report", "frame review"]), xml("glass", ["bowl news", "jar story", "vase report", "carafe review"]));
+        let mut r = route();
+        r.graph.steps[0].exchange = 0;
+        let answer = unbrowse_learn::answer::data_of(&second.exchanges[0], None).unwrap();
+        assert_eq!(compared(Some(&first), &r, Ok(&answer), &second, &glass()), Confirmed::Agreed);
+    }
+
+    /// A confirming browse saw the records of a results page's state under a key the site writes the search into:
+    /// the place is kept by the keys' names, so another value's answer holds it (an empty list there is the site
+    /// finding nothing), and an answer that holds only the page's title, or the session's earlier searches, lacks it.
+    #[test]
+    fn an_answer_without_the_place_its_records_were_seen_at_holds_none() {
+        let results = |w: &str, n: usize| serde_json::json!({ "STATE": { format!("search({{\"input\":{{\"text\":\"{w}\"}}}})"): { "results": (0..n).map(|k| serde_json::json!({ "name": format!("{w} stay {k}") })).collect::<Vec<_>>() }, "meta": { "title": format!("Stays in {w}") } } });
+        let place = records_place(&results("osaka", 6), &["osaka".into()]).expect("a place");
+        assert_eq!(place, "STATE/search/results");
+        let mut r = route();
+        assert!(!lacks_its_records(&r, &serde_json::json!({})), "a route with no place seen lacks nothing");
+        r.heard.records_at = Some(place);
+        assert!(!lacks_its_records(&r, &results("tokyo", 6)));
+        assert!(!lacks_its_records(&r, &results("zqxv", 0)), "an empty list there is the site finding nothing");
+        assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "meta": { "title": "Stays in tokyo" } } })), "only the title");
+        assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "earlier": [{ "name": "osaka" }, { "name": "tokyo" }] } })), "the session's earlier searches");
+        assert_eq!(records_place(&serde_json::json!({ "title": "osaka" }), &["osaka".into()]), None, "no records, no place");
+    }
+
+    /// The route and the browser both answered a word nobody searches for with empty lists and not one line of their
+    /// own: that is no difference, and the verdict cannot tell. An empty answer beside the browser's records differs.
+    #[test]
+    fn an_empty_answer_beside_an_empty_walk_cannot_tell() {
+        let word = "qzxvorb";
+        let empty = serde_json::json!({ "accounts": [], "statuses": [], "hashtags": [] });
+        let mut second = walk(word, false);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &empty.to_string()));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert_eq!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        assert!(matches!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &walk("glass", true), &glass()), Confirmed::Differed { .. }));
     }
 }

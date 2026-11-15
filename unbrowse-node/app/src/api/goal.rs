@@ -187,7 +187,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
         let asked = inputs.clone();
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-        if came_back_empty(&called, &route, &url) {
+        if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
         let this = match called {
@@ -372,7 +372,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 let given = inputs.clone();
                 let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
                 let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-                if came_back_empty(&called, &route, &url) {
+                if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
                     called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
                 }
                 match called {
@@ -630,6 +630,11 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     }
     // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
     // site's status says: some value of the walk's rode along where no input reaches it.
+    // A route a confirming browse saw answer with records at a place answers without that place: no records for the
+    // value asked (the page's title, its chrome, the session's earlier searches), whatever else it says.
+    if ok && page && learn::confirm::lacks_its_records(route, data) {
+        return Some(json!("its answer holds no records where the browser saw this route's records"));
+    }
     if ok && page && answers_the_walk(route, ask.given, data) {
         return Some(json!("it answered what the walk asked, not what this page asks"));
     }
@@ -1061,6 +1066,9 @@ pub(super) fn deaf_to_the_goal(route: &store::Route, goal: &str) -> Option<Strin
 /// a value the site reads as a setting (a locale) changes nothing either way. A call that fails says nothing: a site may
 /// refuse a value that isn't one of its own.
 async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>, url: &str) -> Option<String> {
+    if learn::own_asks::held_at(learn::own_asks::Ask::PageValues, "api::goal::deaf_to") {
+        return None;
+    }
     let tries = second_values(route, given, &page_values(url));
     if tries.is_empty() {
         return None;
