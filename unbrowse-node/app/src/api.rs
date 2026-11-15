@@ -851,7 +851,7 @@ pub(crate) struct DoBody {
 
 /// What every logins reply says of making a login, so an agent shown none (or none for the site it is on) knows its
 /// next step is not the owner's.
-pub(super) const SIGN_UP: &str = "To make a new account, fill the sign-up page's password box with vault:new:<site>:<account> (unbrowse_browse: fill <ref> vault:new:<site>:<account>; account is the username or email you sign up with). The node makes the password, types it and keeps the login, listed here afterwards. A login for an account that already exists is the owner's to add.";
+pub(super) const SIGN_UP: &str = "To make a new account, fill the sign-up page's password box with vault:new:<site>:<account> (unbrowse_browse: fill <ref> vault:new:<site>:<account>; account is the username or email you sign up with). The node makes the password and types it; it keeps the login, listed here, once the site accepts the sign-up. A login for an account that already exists is the owner's to add.";
 
 /// login's password and its one-time code are typed by the node, never told, and so is a card.
 fn logins_view() -> Value {

@@ -786,14 +786,15 @@ pub fn secret_for(keep: &Keep, keys: &dyn KeyStore, r: &Ref) -> Result<String, S
 /// and how; only a login for an account that already exists is the owner's to add.
 fn missing(r: &Ref) -> String {
     format!(
-        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it and keeps the login. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
+        "{name} isn't in the vault. To make this account new, on its sign-up page fill the password box with vault:new:{site}:{account}: the node makes the password, types it, and keeps the login once the site accepts the sign-up. If the account already exists, its login is the owner's to add, in the Unbrowse app (Vault).",
         name = r.name(),
         site = r.site,
         account = r.account
     )
 }
 
-/// Keeps the login a `vault:new:` reference made, once its password was typed: a fill that failed leaves nothing.
+/// Keeps the login a `vault:new:` reference made, once the site accepted the sign-up (`browse::sign_ups_accepted`):
+/// a fill that failed, or a sign-up the site never accepted, leaves nothing.
 pub fn keep_new(keep: &Keep, r: &Ref, who: &str) -> Result<(), String> {
     if r.new && !list().iter().any(|l| l.site == r.site && l.account == r.account) {
         add(keep, &r.site, &r.account, "derived", None, who)?;
