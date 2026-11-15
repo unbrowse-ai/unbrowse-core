@@ -1,4 +1,6 @@
-//! MCP over Streamable HTTP, answered as plain JSON: the same primitives as tools.
+//! MCP over Streamable HTTP: the same primitives as tools, answered as plain JSON, or, for a tool call that asks to
+//! hear its progress (`_meta.progressToken`), as an event stream: a progress event every `PROGRESS_EVERY` with what
+//! the ask is doing, then the answer.
 
 use super::*;
 
@@ -41,12 +43,77 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     use axum::response::IntoResponse;
     // Every client gets its own session at `initialize`, and its browsing runs in a tab of its own (`in_mcp_session`).
     let fresh = msg.get("method").and_then(|m| m.as_str()) == Some("initialize") && msg.get("id").is_some();
+    // A client that says what it accepts and leaves out event streams is answered in JSON, progress token or not.
+    let streams = headers.get("accept").and_then(|v| v.to_str().ok()).is_none_or(|a| a.contains("text/event-stream") || a.contains("*/*"));
+    if let Some(token) = progress_token(&msg).filter(|_| streams) {
+        return progress_stream(node, headers, msg, token).into_response();
+    }
     let answer = mcp_answer(node, &headers, msg).await;
     if fresh {
         let sid = new_mcp_session();
         return ([(axum::http::HeaderName::from_static("mcp-session-id"), sid)], answer).into_response();
     }
     answer.into_response()
+}
+
+/// How often a tool call that asked to hear its progress is told it: well under any client's reset window, one small
+/// event each time.
+const PROGRESS_EVERY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(40) } else { std::time::Duration::from_secs(5) };
+
+/// The progress token a tool call carries (`params._meta.progressToken`), when it asks to hear its progress.
+fn progress_token(msg: &Value) -> Option<Value> {
+    let call = msg.get("method").and_then(Value::as_str) == Some("tools/call") && msg.get("id").is_some();
+    msg.pointer("/params/_meta/progressToken").filter(|t| call && (t.is_string() || t.is_number())).cloned()
+}
+
+/// Aborts its tasks when dropped: a client that hangs up drops the stream, and the call it made is dropped unanswered,
+/// so its ask's stop flag is set (`StopsUnlessAnswered`).
+struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(tokio::task::AbortHandle::abort);
+    }
+}
+
+/// A tool call answered as an event stream (Streamable HTTP lets a POST's reply be one): `notifications/progress` every
+/// `PROGRESS_EVERY` with the call's progress token, a count that grows, and what its ask is doing (`asks::Ask::phase`),
+/// then the JSON-RPC answer as the last event.
+fn progress_stream(node: Arc<Node>, headers: HeaderMap, msg: Value, token: Value) -> axum::response::Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use axum::response::IntoResponse;
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let key = ask_key(&headers, &id);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(8);
+    let call = tokio::spawn(async move { mcp_answer(node, &headers, msg).await.1 .0 });
+    let aborts = call.abort_handle();
+    let teller = tokio::spawn(async move {
+        let mut call = call;
+        let mut tick = tokio::time::interval(PROGRESS_EVERY);
+        tick.tick().await;
+        let mut progress = 0u64;
+        loop {
+            tokio::select! {
+                answer = &mut call => {
+                    let answer = answer.unwrap_or_else(|e| json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": format!("the call stopped: {e}") } }));
+                    let _ = tx.send(Event::default().data(answer.to_string())).await;
+                    return;
+                }
+                _ = tick.tick() => {
+                    progress += 1;
+                    let stop = ASKS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(k, _)| *k == key).map(|(_, s)| s.clone());
+                    let phase = stop.and_then(|s| super::asks::by_stop(&s)).map(|a| a.phase_now()).unwrap_or("working");
+                    let note = json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progressToken": token, "progress": progress, "message": phase } });
+                    if tx.send(Event::default().data(note.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let guard = AbortOnDrop(vec![aborts, teller.abort_handle()]);
+    let events = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move { rx.recv().await.map(|e| (Ok::<_, std::convert::Infallible>(e), (rx, guard))) });
+    Sse::new(events).keep_alive(KeepAlive::default()).into_response()
 }
 
 /// The tool calls being answered, by the client's session and the call's id, with their stop flags: what a
@@ -205,5 +272,70 @@ mod stop_tests {
         StopsUnlessAnswered(Some(answered.clone())).answered();
         assert!(!answered.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!ask_stop().load(std::sync::atomic::Ordering::Relaxed), "outside a call, a flag nobody sets");
+    }
+
+    /// A tool call whose params carry a progress token is answered as an event stream: progress events, each with the
+    /// token, a growing count and what its ask is doing, before the JSON-RPC answer as the last event. Without a token
+    /// the answer is plain JSON. The handler is driven in-process, its tool a learn made slow by a test (`goal::slow`).
+    #[test]
+    fn a_call_with_a_progress_token_hears_progress_before_its_answer() {
+        let home = crate::store::scratch_home("progress-stream");
+        let h = home.clone();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || crate::store::use_home(&h)).build().unwrap();
+        crate::store::use_home(&home);
+        crate::store::save_settings(&crate::store::Settings { fetch_browser: false, ..crate::store::Settings::default() }).unwrap();
+        let keys = unbrowse_core::MemoryStore::default();
+        let id = unbrowse_core::load_or_create(&keys).unwrap();
+        let (a, _) = crate::agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+        let token = crate::agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+        let node = Arc::new(Node {
+            keys: Box::new(keys),
+            identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+            info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+            walks: crate::learn::Walks::default(),
+            chain: crate::chain::Chain::default(),
+            chain_error: std::sync::Mutex::new(None),
+            events: Events::default(),
+            net: std::sync::OnceLock::new(),
+            share: crate::share::Share::default(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers.insert("mcp-session-id", "progress-test".parse().unwrap());
+        let page = "https://slow.example/items?case=progress";
+        super::super::goal::slow::make(page, Some(std::time::Duration::from_millis(400)));
+        let ask = |id: u64, meta: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "unbrowse_do", "arguments": { "goal": "list the items", "url": page, "wait_ms": 5000 }, "_meta": meta } });
+        let answered = |n: &Arc<Node>, h: &HeaderMap, msg: Value| {
+            let (n, h) = (n.clone(), h.clone());
+            rt.block_on(async move {
+                let r = mcp(State(n), h, Json(msg)).await;
+                let kind = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let body = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+                (kind, String::from_utf8(body.to_vec()).unwrap())
+            })
+        };
+        let (kind, body) = answered(&node, &headers, ask(7, json!({ "progressToken": "tok-1" })));
+        assert!(kind.starts_with("text/event-stream"), "{kind}");
+        let events: Vec<Value> = body.split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")).and_then(|d| serde_json::from_str(d).ok())).collect();
+        let (last, progress) = events.split_last().expect("events");
+        assert!(progress.len() >= 2, "progress before the answer: {body}");
+        for (n, p) in progress.iter().enumerate() {
+            assert_eq!((p["method"].as_str(), p["params"]["progressToken"].as_str(), p["params"]["progress"].as_u64()), (Some("notifications/progress"), Some("tok-1"), Some(n as u64 + 1)), "{p}");
+        }
+        assert!(progress.iter().any(|p| p["params"]["message"] == "walk"), "it says what the ask is doing: {body}");
+        assert_eq!(last["id"], 7, "the answer last: {last}");
+        let said: Value = serde_json::from_str(last["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(said["outcome"], "answered", "{said}");
+        // Without a token: plain JSON, as always; and so for a client that accepts no event stream.
+        let (kind, body) = answered(&node, &headers, ask(8, json!({})));
+        assert!(kind.starts_with("application/json"), "{kind}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["id"], 8);
+        let mut json_only = headers.clone();
+        json_only.insert("accept", "application/json".parse().unwrap());
+        let (kind, _) = answered(&node, &json_only, ask(9, json!({ "progressToken": 2 })));
+        assert!(kind.starts_with("application/json"), "{kind}");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

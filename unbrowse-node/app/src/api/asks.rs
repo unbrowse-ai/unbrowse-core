@@ -149,6 +149,11 @@ impl Ask {
         *self.phase.locked() = phase;
     }
 
+    /// What its work is doing now.
+    pub(crate) fn phase_now(&self) -> &'static str {
+        *self.phase.locked()
+    }
+
     /// Its caller is to be answered now, still working, for the reason `from` names.
     pub(crate) fn hurry(&self, from: &'static str) {
         self.hurry.send_replace(Some(from));
