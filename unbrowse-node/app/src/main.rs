@@ -4093,6 +4093,10 @@ fn main() {
     if reaped > 0 {
         eprintln!("unbrowse-node: closed {reaped} browsers a node of this home left running when it stopped");
     }
+    let reaped = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if reaped > 0 {
+        eprintln!("unbrowse-node: closed {reaped} browser program sessions a node of this home left running when it stopped");
+    }
     // The browsers outlive a restart, and so do the pages that hold a secret and the tabs scripts ran in.
     browse::restore_holds();
     browse::find_browsers();
@@ -4259,6 +4263,11 @@ fn close_own_browsers() {
     let closed = agent_browser_core::cdp::launched::close_all();
     if closed > 0 {
         eprintln!("unbrowse-node: closed the {closed} browsers its walks still had open");
+    }
+    // And the browser program's daemons its commands started, which outlive a command by design.
+    let closed = unbrowse_learn::mint::close_program_sessions(&store::home());
+    if closed > 0 {
+        eprintln!("unbrowse-node: closed the {closed} browser program sessions it had started");
     }
 }
 

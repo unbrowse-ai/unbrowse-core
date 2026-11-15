@@ -184,9 +184,13 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     };
     let answer = &as_records(answer);
     let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
+    // The first walk's answer to the call, as the route reads it: what a page for the new value is held beside, its
+    // links that both carry being the page's frame (`answer::lists_nothing_beside`).
+    let old_read = there.and_then(|(a, i)| as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())));
+    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref());
     if ours.is_empty() {
         // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
-        if found_nothing(&second.exchanges[j], answer) && found_nothing(&second.exchanges[j], &walked) {
+        if nothing(answer) && nothing(&walked) {
             return Confirmed::CannotTell { why: NO_RECORDS.into() };
         }
         return differed("the route's answer says nothing");
@@ -196,7 +200,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     }
     // The two agree on nothing found: an empty list says the new value back as readily as any call that carries it,
     // and the route that answers it may be another call than the one that lists the records.
-    if found_nothing(&second.exchanges[j], &walked) || found_nothing(&second.exchanges[j], answer) {
+    if nothing(&walked) || nothing(answer) {
         return Confirmed::CannotTell { why: NO_RECORDS.into() };
     }
     // Two writings of the caller's value fit both walks and write the new one alike: the route sent what the browser's
@@ -338,20 +342,30 @@ pub(crate) fn as_a_kept_walk_says(first: &Trace, route: &Route, second: &Trace, 
 /// records on any of the first walk's makings of it (a frame of counts) answers so whatever is found: its empty answer says nothing of the
 /// walk, and the sighting is not one that found nothing.
 fn sighting_found_nothing(first: Option<&Trace>, route: &Route, second: &Trace, given: &HashMap<String, String>) -> bool {
-    let held = |a: &Trace, i: usize| as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())).is_some_and(|read| !found_nothing(&a.exchanges[i], &read));
+    let learned_on = asked_of(route, &HashMap::new());
+    let held = |a: &Trace, i: usize| as_the_route_reads(route, &a.exchanges[i], &learned_on).is_some_and(|read| !found_nothing(&a.exchanges[i], &read, &learned_on, None));
     let held_none = first.is_some_and(|a| !its_calls(route, a).is_empty() && !its_calls(route, a).into_iter().any(|i| held(a, i)));
+    // The first walk's answer that held records, for a page of the new value to be held beside.
+    let beside = first.and_then(|a| its_calls(route, a).into_iter().find(|&i| held(a, i)).and_then(|i| as_the_route_reads(route, &a.exchanges[i], &learned_on)));
+    let asked = asked_of(route, given);
     !held_none
-        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)).is_some_and(|read| found_nothing(&second.exchanges[j], &read)))
+        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked).is_some_and(|read| found_nothing(&second.exchanges[j], &read, &asked, beside.as_ref())))
 }
 
 /// Why an answer that found nothing leaves the route unconfirmed.
 const NO_RECORDS: &str = "an answer with no records confirms nothing";
 
-/// Whether `read`, what the walk's call `e` (or the route's call beside it) answered, found nothing: a reply read as
-/// data that holds no list of records (`learn::holds_records`), an empty list or a frame of counts. A page, or text a
-/// site serves as data (`answer::text_answer`: its type and its text, nothing else), is read for its text and says
-/// what it found as text does: it is not judged here.
-fn found_nothing(e: &Exchange, read: &serde_json::Value) -> bool {
+/// Whether `read`, what the walk's call `e` (or the route's call beside it) answered for `asked`, found nothing: it
+/// lists nothing (`answer::lists_nothing_beside`, the one reader of an empty answer, the agent's `answered_empty`
+/// too), a page beside the same page for another value (`beside`) included; or, read as data, it holds no list of
+/// records (`learn::holds_records`: an empty list, a frame of counts), which confirms nothing either. Text a site
+/// serves as data (`answer::text_answer`: its type and its text) is read for its text and says what it found as text
+/// does: it is not judged here.
+fn found_nothing(e: &Exchange, read: &serde_json::Value, asked: &[String], beside: Option<&serde_json::Value>) -> bool {
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    if unbrowse_learn::answer::lists_nothing_beside(read, &asked, beside) {
+        return true;
+    }
     let body = e.response_body.as_deref().unwrap_or_default();
     let markup = unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body) && serde_json::from_str::<serde_json::Value>(body).is_err();
     let text = read.as_object().is_some_and(|o| o.len() == 2 && o.get("text").is_some_and(serde_json::Value::is_string) && o.get("content_type").is_some_and(serde_json::Value::is_string));
@@ -468,7 +482,7 @@ fn the_browsers_answer(earlier: Option<&Trace>, first: &Route, learned: &Route, 
     let now: Vec<String> = moved(first, given).iter().map(|(_, _, now)| now.to_lowercase()).collect();
     let sends = |j: usize| now.is_empty() || unbrowse_learn::slots::slots(&second.exchanges[j]).iter().any(|s| now.iter().any(|v| s.value.to_lowercase().contains(v.as_str())));
     read.iter()
-        .find(|(j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v))
+        .find(|(j, v)| sends(*j) && !found_nothing(&second.exchanges[*j], v, &asked_of(learned, given), None))
         .or_else(|| read.iter().find(|(j, _)| sends(*j)))
         .or(read.first())
         .map(|(_, v)| v.clone())
@@ -929,6 +943,30 @@ mod tests {
         assert_eq!(compared(Some(&nothing), &page_route(), Ok(&page_answer(&glass, "glass")), &glass, &q("glass")), Confirmed::Agreed);
         // Two pages that found records for two words still agree, and a route answering the first walk's page differs.
         assert_eq!(compared(Some(&found), &page_route(), Ok(&page_answer(&glass, "glass")), &glass, &q("glass")), Confirmed::Agreed);
+    }
+
+    /// A page that says nothing was found without saying the value back ("No results."), whose only links are the site's menus (outside any `nav`) that the first walk's page carries too, lists nothing
+    /// (`answer::lists_nothing_beside`): the made-up value confirms nothing, and the route is not set aside. The
+    /// page with a result of its own for another value still agrees.
+    #[test]
+    fn a_page_that_says_it_found_nothing_with_only_its_menus_cannot_tell() {
+        let menus = ["/import", "/groups", "/help"].iter().map(|u| format!("<a href=\"{u}\">Menu {u}</a>")).collect::<String>();
+        let page = |word: &str, found: bool| {
+            // Other books for another word, not the same names with the word swapped.
+            let kinds = if word == "brass" { ["band marches", "instrument care", "fittings at home"] } else { ["blowing for beginners", "stained windows", "kilns and colour"] };
+            let results = if found { (0..6).map(|n| format!("<li><a href=\"/book/{word}-{n}\">{word}: {} {n}</a></li>", kinds[n % 3])).collect::<String>() } else { "<p>No results.</p><p>Looking for a book? Check the spelling.</p>".to_string() };
+            let body = format!("<html><head><title>Book search results</title></head><body><div class=menu>{menus}</div><ul>{results}</ul></body></html>");
+            let mut e = call(&format!("https://index.example/search/?q={word}"), &body);
+            e.response_mime = "text/html".into();
+            e.resource_type = Some("Document".into());
+            Trace { exchanges: vec![e], inputs: Vec::new() }
+        };
+        let word = "qzxvorb";
+        let (found, nothing) = (page("brass", true), page(word, false));
+        assert_eq!(compared(Some(&found), &page_route(), Ok(&page_answer(&nothing, word)), &nothing, &q(word)), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        let glass = page("glass", true);
+        assert_eq!(compared(Some(&found), &page_route(), Ok(&page_answer(&glass, "glass")), &glass, &q("glass")), Confirmed::Agreed);
+        assert!(sighting_found_nothing(Some(&found), &page_route(), &nothing, &q(word)), "the browser's walk for the made-up value found nothing");
     }
 
     /// A call whose answer held no records on the walk the route was learned from (a frame of counts) finds nothing
