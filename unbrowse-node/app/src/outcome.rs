@@ -228,7 +228,8 @@ pub(crate) fn outcome_of(tool: &str, v: &Value) -> Said {
             Some("browse") => Said::new(Outcome::NeedsHands, "unread"),
             Some("pages") => of_pages(v),
             _ => match Outcome::of(&v["result"]) {
-                Some(outcome) => Said::new(outcome, "result.outcome"),
+                // The reader the call's own reply named, where it is one a do repeats by name (the sandbox's).
+                Some(outcome) => Said::new(outcome, repeated_from(&v["result"]).unwrap_or("result.outcome")),
                 None => of_call(&v["result"], "result.ok", "result.truncated"),
             },
         },
@@ -244,6 +245,43 @@ pub(crate) fn outcome_of(tool: &str, v: &Value) -> Said {
         },
         _ => Said::new(Outcome::Answered, "unread"),
     }
+}
+
+/// The sandbox's reader (`sandbox::unheld`) as a reply names it in `outcome_from`.
+pub(crate) fn unheld_from(u: unbrowse_learn::sandbox::Unheld) -> &'static str {
+    match u {
+        unbrowse_learn::sandbox::Unheld::NoRuntime => "sandbox.no_runtime",
+        unbrowse_learn::sandbox::Unheld::TooOld => "sandbox.too_old",
+    }
+}
+
+/// A reply's `outcome_from` a do says again as its own: the readers a call's reply names that a do's place can't.
+fn repeated_from(result: &Value) -> Option<&'static str> {
+    use unbrowse_learn::sandbox::Unheld;
+    let said = result["outcome_from"].as_str()?;
+    [Unheld::NoRuntime, Unheld::TooOld].into_iter().map(unheld_from).find(|f| *f == said)
+}
+
+/// What a call's reply says when the sandbox ran none of the page's code (`sandbox::unheld`): which reader said so,
+/// the fact as the sandbox says it, what the owner can do, and what answers meanwhile. A call that failed for it
+/// names it as its outcome's reader too (`unheld_said`).
+pub(crate) fn held_back(u: unbrowse_learn::sandbox::Unheld) -> Value {
+    use unbrowse_learn::sandbox::Unheld;
+    let owner_can = match u {
+        Unheld::NoRuntime => "install Node 25 or later on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
+        Unheld::TooOld => "install Node 25 or later and put it first on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
+    };
+    json!({
+        "outcome_from": unheld_from(u),
+        "fact": u.said(),
+        "owner_can": owner_can,
+        "meanwhile": "the browser runs what the page's code would: unbrowse_do on the page with browser \"auto\" answers through it, slower",
+    })
+}
+
+/// A call that failed where the sandbox ran none of the page's code: a failed call, the sandbox's reader its cause.
+pub(crate) fn unheld_said(u: unbrowse_learn::sandbox::Unheld) -> Said {
+    Said::new(Outcome::CallFailed, unheld_from(u))
 }
 
 /// A call's answer: `ok`, cut where it says so, and empty where its data lists nothing (`lists_nothing`, with no
@@ -390,5 +428,56 @@ mod tests {
             assert_eq!(serde_json::from_value::<Outcome>(json!(o.word())).unwrap(), o);
         }
         assert!(serde_json::from_value::<Outcome>(json!("timed_out")).is_err(), "nothing outside the set");
+    }
+}
+
+#[cfg(test)]
+mod unheld_tests {
+    use super::*;
+    use unbrowse_learn::sandbox::Unheld;
+
+    fn reply_of(u: Unheld, ok: bool) -> Value {
+        let mut out = json!({ "ok": ok, "data": null });
+        out["held_back"] = held_back(u);
+        if !ok {
+            unheld_said(u).put(&mut out);
+        }
+        stamp_ok(&mut out);
+        out
+    }
+
+    fn stamp_ok(v: &mut Value) {
+        let mut r: Result<Value, Failed> = Ok(v.take());
+        stamp("unbrowse_call", &mut r);
+        *v = r.ok().unwrap();
+    }
+
+    /// No runtime on the machine: the reply names the sandbox's reader, says the fact in the reader's own words, and
+    /// says what the owner can do and what answers meanwhile. A call that failed for it says so as its outcome's cause;
+    /// a do that carried the call says the same reader.
+    #[test]
+    fn no_runtime_is_said_as_the_sandboxs_reader_with_its_next_steps() {
+        let failed = reply_of(Unheld::NoRuntime, false);
+        assert_eq!((failed["outcome"].as_str(), failed["outcome_from"].as_str()), (Some("call_failed"), Some("sandbox.no_runtime")), "{failed}");
+        let held = &failed["held_back"];
+        assert_eq!(held["outcome_from"], "sandbox.no_runtime");
+        assert_eq!(held["fact"], Unheld::NoRuntime.said());
+        assert!(held["owner_can"].as_str().unwrap().contains("Node 25 or later"), "{held}");
+        assert!(held["meanwhile"].as_str().unwrap().contains("browser"), "{held}");
+        let done = outcome_of("unbrowse_do", &json!({ "how": "called", "result": failed }));
+        assert_eq!((done.outcome, done.from), (Outcome::CallFailed, "sandbox.no_runtime"));
+    }
+
+    /// A runtime too old to be held (rung 2 needs Node 25 or later): told apart from none, never "no runtime". A call
+    /// that still answered (the browser did the page's code) is answered, and says the fact beside it.
+    #[test]
+    fn a_runtime_too_old_is_said_apart_from_none_and_an_answer_still_stands() {
+        let failed = reply_of(Unheld::TooOld, false);
+        assert_eq!(failed["outcome_from"], "sandbox.too_old", "{failed}");
+        assert!(!failed["held_back"]["fact"].as_str().unwrap().contains("no JavaScript runtime"));
+        assert!(failed["held_back"]["owner_can"].as_str().unwrap().contains("first on the node's PATH"));
+        let answered = reply_of(Unheld::TooOld, true);
+        assert_eq!(answered["outcome"], "answered", "{answered}");
+        assert_eq!(answered["held_back"]["outcome_from"], "sandbox.too_old");
     }
 }

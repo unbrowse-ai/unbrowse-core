@@ -53,6 +53,10 @@ pub struct CallResult {
     /// that answers only through a fallback says so each time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fell_back: Vec<String>,
+    /// Why the sandbox ran no page's code for this call, where that is why it was skipped (`RouteClient::unheld`):
+    /// the reply names it as the sandbox's reader said it (`outcome::held_back`).
+    #[serde(skip)]
+    pub unheld: Option<unbrowse_learn::sandbox::Unheld>,
     /// The route the call was answered by, where the route it was made of found the site drifted and was learned
     /// again from its plan, as a new route that took its place (`learn::learned_again`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +488,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     let mut made = unbrowse_learn::Made::default();
     let model_before = unbrowse_learn::judge::requests_made();
     let mut fell_back: Vec<String> = Vec::new();
+    let mut unheld = None;
     // A failure comes back twice: as the caller is told it, and whole, for the owner's log; and a third time as its
     // variant and status alone (`failure_variant`), the only words of it a bug report may carry.
     let mut refused = None;
@@ -616,6 +621,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
         }
         browser_used = answered_by.used_browser();
         fell_back = answered_by.fell_back();
+        unheld = answered_by.unheld();
         made = answered_by.made().clone();
         // A choice made again on the page, or a sign-in, was the browser's work for this call.
         if chose || signed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -769,7 +775,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             }
         }
     }
-    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, learned_again: None })
+    Ok(CallResult { ok, ms, data, error, possible_commit, retry, truncated, refused, fields: shown, more, browser: browser_used, fell_back, unheld, learned_again: None })
 }
 
 /// What one call cost the owner's machine (`learn.rung`), a line of `made.jsonl`: the highest rung it reached, the
@@ -1430,7 +1436,7 @@ mod tests {
         let a = CallEvent::start(&r, "Claude", Some(0));
         let b = CallEvent::start(&r, "Claude", Some(0));
         assert_ne!(a.id, b.id);
-        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), learned_again: None };
+        let res = CallResult { ok: true, ms: 412, data: None, error: None, possible_commit: false, retry: Some(unbrowse_learn::Retry::AsIs), truncated: None, refused: None, fields: None, more: None, browser: false, fell_back: Vec::new(), unheld: None, learned_again: None };
         let end = b.end(&res, None);
         assert_eq!((end.id, end.phase, end.ok, end.ms), (b.id, "end", Some(true), Some(412)));
         assert!(end.at_ms >= b.at_ms);

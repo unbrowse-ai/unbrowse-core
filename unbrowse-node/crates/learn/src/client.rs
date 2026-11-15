@@ -70,6 +70,9 @@ pub struct RouteClient {
     /// page walked again. A fallback that still answers is otherwise silent, and a route that only ever answers through
     /// one looks healthy. The caller hands these back with the answer.
     fell_back: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Why the sandbox ran no page's code for this call, where that is why it was skipped (`sandbox::unheld`): the
+    /// reader's own answer, for a reply to name, never its words to parse.
+    unheld: std::sync::Arc<std::sync::Mutex<Option<crate::sandbox::Unheld>>>,
     /// Chrome-shaped transport for the plain side of every call.
     chrome: bool,
     /// The page where the flow starts. When a call fails because the site has
@@ -118,7 +121,7 @@ impl RouteClient {
         let writes = route_writes(&graph);
         // A step made from someone else's body says so: such a route is held to their rule unless a caller says otherwise.
         let egress = if graph.steps.iter().any(|s| s.foreign) { crate::egress::Egress::Foreign } else { Default::default() };
-        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, learn_again: false, drifted: None, heal_held: false }
+        Self { cdp: None, frames: None, sign_in: None, body: None, ran_body: false, graph, store: None, browser: None, jar: HashMap::new(), loaded: None, jar_domains: HashMap::new(), loaded_scope: None, cookie_meta: HashMap::new(), loaded_meta: None, storage: Default::default(), fingerprint: serde_json::Value::Null, shared_mint: false, used_browser: Default::default(), made: Default::default(), fell_back: Default::default(), unheld: Default::default(), chrome: false, root: None, target: None, writes, judged_write: false, egress, excluded: Vec::new(), healed: None, learn_again: false, drifted: None, heal_held: false }
     }
 
     /// A call that, where the site drifted (`a_drift`), does not heal the route in place: no browser re-walks the
@@ -272,6 +275,11 @@ impl RouteClient {
     /// What this call fell back on and why, in order (`fell_back`). Empty for a call that ran as the route says.
     pub fn fell_back(&self) -> Vec<String> {
         self.fell_back.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+
+    /// Why the sandbox ran no page's code for this call, when it was skipped for that (`sandbox::unheld`).
+    pub fn unheld(&self) -> Option<crate::sandbox::Unheld> {
+        self.unheld.lock().ok().and_then(|u| *u)
     }
 
     pub fn used_browser(&self) -> bool {
@@ -971,6 +979,7 @@ impl RouteClient {
             used_browser: self.used_browser.clone(),
             reached: Default::default(),
             fell_back: self.fell_back.clone(),
+            unheld: self.unheld.clone(),
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),
             sandbox_off: std::cell::Cell::new(false),
@@ -1131,6 +1140,9 @@ struct Runner {
     reached: std::cell::Cell<crate::rung::Rung>,
     /// Shared with the client: what the call fell back on, and why.
     fell_back: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Why the sandbox ran no page's code for this call, where that is why it was skipped (`sandbox::unheld`): the
+    /// reader's own answer, for a reply to name, never its words to parse.
+    unheld: std::sync::Arc<std::sync::Mutex<Option<crate::sandbox::Unheld>>>,
     /// The requests the page's own code made, by `METHOD path`: read once per run, from the page opened with the
     /// caller's values (the browser bridge), and reused for every signed step after it.
     signed: std::cell::RefCell<HashMap<String, crate::sandbox::Signed>>,
@@ -1354,6 +1366,9 @@ impl Fetch for Runner {
         if let Some(why) = crate::sandbox::unheld().filter(|_| !self.scripts.is_empty() && !self.sandbox_off.get()) {
             eprintln!("   [sign] {}: the sandbox is skipped", why.said());
             said(&self.fell_back, format!("{}, so the sandbox was skipped", why.said()));
+            if let Ok(mut u) = self.unheld.lock() {
+                *u = Some(why);
+            }
             self.sandbox_off.set(true);
         }
         // The walk's page carries what the walked page was asked, written into its document (a search the server
@@ -2707,6 +2722,7 @@ mod tests {
             used_browser: Default::default(),
             reached: Default::default(),
             fell_back: Default::default(),
+            unheld: Default::default(),
             fingerprint: serde_json::Value::Null,
             signed: std::cell::RefCell::new(HashMap::new()),
             page_read: std::cell::Cell::new(false),

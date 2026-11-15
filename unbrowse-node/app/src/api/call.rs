@@ -587,6 +587,14 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     if !notes.is_empty() {
         out["notes"] = json!(notes);
     }
+    // The sandbox ran none of the page's code: the reply names its reader, the fact and the next steps, typed; a call
+    // that failed for it says it as its outcome's cause.
+    if let Some(u) = r.unheld {
+        out["held_back"] = crate::outcome::held_back(u);
+        if !r.ok {
+            crate::outcome::unheld_said(u).put(&mut out);
+        }
+    }
     if let Some(f) = &route.fetched {
         out["network"] = json!({
             "entry_id": f.entry_id,
