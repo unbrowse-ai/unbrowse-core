@@ -13,6 +13,9 @@ use crate::trace::Exchange;
 /// scripts fill in (or a refusal): what it shows reaches the walk only once the agent reads the page.
 pub const LEAST_WORDS: usize = 60;
 
+/// How many places a value must stand at in what a page showed for the page to list records of it (`Shown::lists`).
+pub const RECORDS: usize = 3;
+
 /// The most values of one answer looked for in the page: a big answer says what it shares with the page early.
 const MOST_VALUES: usize = 4000;
 
@@ -92,6 +95,13 @@ impl Shown {
         spelled_first && spelled_rest && ids.iter().all(|i| self.served.contains(i))
     }
 
+    /// Whether the page's own document lists records of a value it was asked (`asked`): the value stands whole in what
+    /// it showed at [`RECORDS`] places or more, as a list of results or releases names it on each line. A page that is
+    /// a shell names it in a heading at most, and its records come from elsewhere.
+    pub fn lists(&self, asked: &[String]) -> bool {
+        asked.iter().map(|v| v.to_lowercase()).filter(|v| v.chars().count() >= 3).any(|v| whole_count(&self.text, &v) >= RECORDS)
+    }
+
     /// Whether the page showed enough to judge a call by.
     pub fn judges(&self) -> bool {
         self.words >= LEAST_WORDS
@@ -105,9 +115,13 @@ impl Shown {
     /// `search`) turns up in a vendor's settings and in a page's tabs alike; and a value that is only the site's name
     /// is on every page.
     pub fn says(&self, e: &Exchange) -> bool {
-        let Some(answer) = e.json_body() else { return false };
+        e.json_body().is_some_and(|answer| self.says_of(&answer))
+    }
+
+    /// [`Shown::says`], of an answer in hand: whether one of its values is one the page showed.
+    pub fn says_of(&self, answer: &Value) -> bool {
         let mut values = Vec::new();
-        said(&answer, &mut values);
+        said(answer, &mut values);
         values.into_iter().take(MOST_VALUES).any(|v| {
             let telling = match &v {
                 Said::Figure(_) => true,
@@ -197,6 +211,17 @@ fn squash(s: &str) -> String {
 }
 
 /// Whether `text` holds `value` whole: not as part of a longer word or number.
+/// How many places `value` stands whole at in `text`.
+fn whole_count(text: &str, value: &str) -> usize {
+    text.match_indices(value)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + value.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+        .count()
+}
+
 fn whole_in(text: &str, value: &str) -> bool {
     text.match_indices(value).any(|(at, _)| {
         let before = text[..at].chars().next_back();

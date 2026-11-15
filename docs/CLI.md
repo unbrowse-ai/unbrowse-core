@@ -82,6 +82,18 @@ node's own; a held ask says `   [own-ask] held: <family> at <function>`.
 - `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier alone; `UNBROWSE_FILL_BODY=0` builds a call's request the
   old way.
 
+### The runtime a page's code runs in: Node 25 or later
+
+A route at rung 2 (a function cut from the site's script, a decoder of its answer, a stored value a program reads),
+and a digest at rung 1 made over a constant of the page's script, run the page's code in the node's sandbox. The
+sandbox holds that code only in a runtime that can be denied child processes, the network and its own SQLite: Node 25
+or later (`sandbox::permits`; `SIGNING_PROGRAM` names one, else `node` on the path). On an older Node, or none, no
+page's code is run at all: the learn says why (`sandbox::Unheld`: "this machine's JavaScript runtime can't be held to
+the page's code (no child process, no network): running a page's code needs Node 25 or later", or that there is no
+runtime), such a route's call falls to the browser or fails, and no answer is made up. Measured on the matrix with
+Node 22: the three signed rows fall to the browser and `cipher-answer` is not learned; no row answers wrongly, and no
+page's code runs (`docs/PERFORMANCE.md`).
+
 ---
 
 ## 2. `unbrowse-node` commands

@@ -3278,6 +3278,8 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
         query_values.iter().any(|v| !v.is_empty() && said.contains(&v.to_lowercase()))
     };
     let data_asks = view.candidates.iter().any(|c| !c.page && query_values.iter().any(|v| sends_its_own_ask(&trace.exchanges[c.index], v, page.as_deref())));
+    // What the page showed the person (`unbrowse_learn::shown`): the judge of whether an answer holds what was asked.
+    let shown = page_shown(&trace.exchanges, &view.url, &read);
     let mut out = Vec::new();
     for c in &view.candidates {
         let e = &trace.exchanges[c.index];
@@ -3319,7 +3321,10 @@ fn rule_scores(trace: &Trace, view: &WalkView, goal: &str, query_values: &[Strin
                 score += 3.0;
                 in_path.push(w.clone());
             }
-            if keys.iter().any(|k| k.starts_with(w.as_str())) {
+            // A key named for a goal word is the answer's when the answer says what the page showed: a name alone is
+            // a word match (an address template under `<word>_url`), not data of that kind. Where the page shows too
+            // little to judge by, the name counts as before.
+            if keys.iter().any(|k| k.starts_with(w.as_str())) && (!shown.judges() || shown.says(e)) {
                 score += 2.0;
                 in_keys.push(w.clone());
             }
@@ -3691,14 +3696,19 @@ fn shows_nothing(e: &Exchange, shown: &unbrowse_learn::shown::Shown, site: &str,
         }
     });
     // A call the page's own script spells (`Shown::asks_for`) is the page filling itself: what it showed as served is
-    // its frame, not the answer.
-    if sends_asked || shown.says(e) || (own && shown.asks_for(e)) {
+    // its frame, not the answer. A page whose own document lists records of the value asked (`Shown::lists`) showed
+    // its answer: a call to another site that sends that value asks that site about the page's subject (its
+    // repository, its ads for it), did not make what the page showed, and answers only by saying it. A page that is a
+    // shell lists none, its records come from elsewhere, and a call that sends its value may be what fills it.
+    let foreign = !own && !crate::sitepolicy::declares(site, &e.url);
+    let answered_by_the_page = foreign && shown.lists(asked);
+    if (sends_asked && !answered_by_the_page) || shown.says(e) || (own && shown.asks_for(e)) {
         return None;
     }
     if shown.judges() {
         return Some("its answer says none of what the page showed".into());
     }
-    if !own && !crate::sitepolicy::declares(site, &e.url) {
+    if foreign {
         return Some(format!("it goes to {host}, a host the page's site doesn't own or declare, and its answer says none of what the page showed"));
     }
     None
@@ -4539,6 +4549,9 @@ pub enum Unlearned {
     /// The site turned the value asked away to another page (`page_turned_away`): it has nothing for that value, and
     /// what that page loads is no answer to it.
     Elsewhere(String),
+    /// The walk's answer lists nothing for the value the page was asked (`the_walk_found_nothing`, by the one reader of
+    /// an empty answer): the site answered and has nothing for it. No route is kept from a walk that saw no record.
+    Nothing(String),
     /// The page's answer is read only by the page's own code, and this machine runs none (`sandbox::Unheld`: no runtime,
     /// or one too old to hold it): what a newer runtime would read, the browser still can.
     Runtime(String),
@@ -4550,6 +4563,7 @@ impl std::fmt::Display for Unlearned {
             Unlearned::Loading => NEEDS_HANDS,
             Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) => why,
             Unlearned::Door(why, _) | Unlearned::SignIn(why, _) | Unlearned::Check(why, _) => why,
+            Unlearned::Nothing(why) => why,
         })
     }
 }
@@ -4568,6 +4582,8 @@ impl Unlearned {
             Unlearned::Gone(_) => (Outcome::Gone, "learn.gone"),
             // The site turned the value away: an answer, of nothing for that value.
             Unlearned::Elsewhere(_) => (Outcome::AnsweredEmpty, "learn.elsewhere"),
+            // The walk's own answer lists nothing for the value: the site answered, with nothing for it.
+            Unlearned::Nothing(_) => (Outcome::AnsweredEmpty, "learn.nothing"),
             // Only the page's own code reads the answer, and this machine runs none: the sandbox's reader says which
             // (no runtime, or one too old), asked again rather than read back from the words.
             Unlearned::Runtime(_) => (Outcome::NoRoute, unbrowse_learn::sandbox::unheld().map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld")),
@@ -4589,7 +4605,7 @@ impl Unlearned {
 
     /// Whether it is a page someone on it may get further on: what hands, a person or a check are for.
     pub fn for_hands(&self) -> bool {
-        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_) | Unlearned::Runtime(_))
+        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_) | Unlearned::Nothing(_) | Unlearned::Runtime(_))
     }
 }
 
@@ -4680,6 +4696,8 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink,
 pub fn learn_goal_walked(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str, String), Unlearned> {
     let id = walk_id(url);
     let r = learn_goal_from(walks, url, goal, who, eye, node, &id);
+    // The site's page was loaded in the browser now, for the values its address holds: what a call made after it reads.
+    sighted::page_loaded(url);
     r.map(|(route, by)| (route, by, id))
 }
 
@@ -5455,6 +5473,14 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
             eye(Eye::Picked { walk: id.to_string(), index, method: c.method.clone(), host: c.host.clone(), path: bare(&c.path), by, reasons });
         }
         let mut route = keep_as(walks, &view.walk, index, goal, &in_path, who, node.is_some())?;
+        // The site has nothing for the value the page was asked: the walk's answer lists nothing, judged by the walk's
+        // own page. A walk that saw no record teaches no route.
+        let nothing = walks.0.locked().get(&view.walk).and_then(|w| the_walk_found_nothing(&w.trace, index, &route, url, &query_values));
+        if let Some(why) = nothing {
+            eprintln!("   [learn] {why}");
+            let _ = store::delete_route(&route.id);
+            return Err(Unlearned::Nothing(why));
+        }
         // The pick is a proposal read from one walk; the site says whether it hears the caller (`hears`). A call that
         // answers the same for a word nobody searches for gives way to the next, twice at most, and when none hears, the
         // first stands marked deaf: it answers this page, and an ask for another value walks that page.
@@ -5533,6 +5559,24 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
     };
     try_the_page_later(&route, "learn::pick_and_keep");
     Ok((route, by))
+}
+
+/// Why the walk's answer to its call `index`, kept as `route`, lists nothing for the values the page `url` was asked
+/// (`asked`): read as the route reads it, by the one reader of an empty answer, with what the walk holds to judge it by
+/// alone (`answer::Walked`: what the request sent, what the page showed, the page's own document). None where the
+/// page was asked no value: an answer for nothing in particular is not judged empty here.
+pub(crate) fn the_walk_found_nothing(trace: &Trace, index: usize, route: &Route, url: &str, asked: &[String]) -> Option<String> {
+    if asked.is_empty() {
+        return None;
+    }
+    let e = trace.exchanges.get(index)?;
+    let read = confirm::as_the_route_reads(route, e, asked)?;
+    let shown = page_shown(&trace.exchanges, url, &[]);
+    let values: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let walked = unbrowse_learn::answer::Walked::of(e, Some(&shown));
+    unbrowse_learn::answer::lists_nothing_walked(&read, &values, None, Some(&walked)).then(|| {
+        format!("the site answered the page's ask for {} and lists nothing for it: a walk that saw no record teaches no route", values.iter().map(|v| format!("\"{v}\"")).collect::<Vec<_>>().join(", "))
+    })
 }
 
 /// Whether loading a page can do `goal`. A walk only loads the page, and loading changes nothing, so a goal that opens
@@ -6749,6 +6793,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 mod checked;
 pub(crate) mod confirm;
+pub(crate) mod sighted;
 mod experiment;
 pub(crate) mod own_asks;
 mod trial;
@@ -8341,6 +8386,40 @@ mod tests {
         assert!(route.path.starts_with("/Reviews/"), "the page, not {}", route.path);
     }
 
+    /// A package's page asked for its release history. The page's own document lists every release; the page also
+    /// calls another site's API about the package's code, sending the package's name, and that answer names releases
+    /// only in a key (`releases_url`, an address template). Sending the page's subject to another site asks that site
+    /// about it: it is held to what the page showed, and says none of it. A call to another site that does say what
+    /// the page showed (a search service the page draws its list from) still answers.
+    #[test]
+    fn a_call_to_another_site_about_the_pages_subject_is_not_the_pages_answer() {
+        let call = |url: &str, document: bool, answer: &str| Exchange {
+            method: "GET".into(),
+            url: url::Url::parse(url).unwrap(),
+            request_headers: Vec::new(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some(answer.into()),
+            response_mime: if document { "text/html" } else { "application/json" }.into(),
+            resource_type: Some(if document { "Document" } else { "XHR" }.into()),
+            main_frame: Some(true),
+        };
+        let rows: String = (0..24).map(|n| format!("<li><a href=\"/project/widget/3.{n}.0/\">widget 3.{n}.0 released on day {n} of the month</a></li>")).collect();
+        let page = call("https://pkgs.example/project/widget/", true, &format!("<html><body><h1>widget</h1><h2>Release history</h2><ul>{rows}</ul></body></html>"));
+        let shown = page_shown([&page], page.url.as_str(), &[]);
+        assert!(shown.judges(), "the fixture's page shows enough to judge by");
+        let asked = vec!["widget".to_string()];
+        assert!(shown.lists(&asked), "the page's own document lists the releases");
+        let goal = "release history of this package";
+        let repo = call("https://api.code.example/repos/acme/widget", false, r#"{"id":41,"full_name":"acme/widget","releases_url":"https://api.code.example/repos/acme/widget/releases{/id}","forks_url":"https://api.code.example/repos/acme/widget/forks","stargazers_count":5100}"#);
+        assert!(shows_nothing(&repo, &shown, "pkgs.example", &asked, goal).is_some(), "another site's record about the subject");
+        assert_eq!(shows_nothing(&page, &shown, "pkgs.example", &asked, goal), None, "the page itself");
+        let listed: Vec<serde_json::Value> = (0..24).map(|n| serde_json::json!({ "version": format!("3.{n}.0"), "note": format!("widget 3.{n}.0 released on day {n} of the month") })).collect();
+        let search = call("https://search-service.example/q?pkg=widget", false, &serde_json::json!({ "hits": listed }).to_string());
+        assert_eq!(shows_nothing(&search, &shown, "pkgs.example", &asked, goal), None, "another site that says what the page showed");
+    }
+
     /// The walk that exposed it: a company's site searched for "5G". The page's search call posts the word as one
     /// field of its body and answers with articles the served page never showed (its script draws them). Two letters
     /// are too few to find in an address by chance, so the call was held as saying nothing of the page and the empty
@@ -8788,6 +8867,53 @@ mod tests {
             resource_type: Some(if doc { "Document" } else { "XHR" }.into()),
             main_frame: Some(true),
         }
+    }
+
+    /// The walks that exposed it, each the first ask on a fresh node, made up: a value the site has nothing for. A
+    /// library's search page, a shell, whose own call answered its envelope alone (the ask said back, the cache's
+    /// bookkeeping, no records place), and a shop's search page rendered on the server that said under its headings
+    /// it found nothing and linked only from its frame. Each was learned into a route and its answer said as
+    /// answered. A walk that saw no record teaches no route, and says the site has nothing for the value; the same
+    /// walks for a value with records learn their call.
+    #[test]
+    fn a_first_walk_of_a_value_the_site_has_nothing_for_keeps_no_route() {
+        store::scratch_home("first-walk-nothing");
+        let goal = "items matching this search";
+        let shell = "<!doctype html><html><head><title>Search</title><script src=\"/app.js\"></script></head><body><app-root></app-root></body></html>";
+        let search = |q: &str, hits: serde_json::Value| {
+            let page = format!("https://lib.example/search?query={q}");
+            let mut answer = serde_json::json!({ "request": { "client_request_parameters": { "client_url": page, "user_query": q } },
+                "caching": { "search": { "name": "PX-1x7o:XX-T:sr-Q:9ad9ba12+CS:some", "acceptable_names": ["PX-1x7o:XX-T:std-Q:9ad9ba12+CS:some"], "statsd_bucket": "search.cache.metadata.search_results" } } });
+            if !hits.is_null() {
+                answer["response"] = serde_json::json!({ "body": { "hits": { "hits": hits } } });
+            }
+            let call = format!("https://lib.example/services/search/page?user_query={q}&hits_per_page=50&client_url=https%3A%2F%2Flib.example%2Fsearch%3Fquery%3D{q}");
+            let trace = Trace { exchanges: vec![walked("GET", &page, shell, true), walked("GET", &call, &answer.to_string(), false)], inputs: walk_inputs(&page, &[]) };
+            corpus::read(&page, goal, trace, &[])
+        };
+        let none = search("qzxvkjw", serde_json::Value::Null);
+        assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the envelope alone: {none:?}");
+        let hits: Vec<serde_json::Value> = ["The road goes ever on", "Letters from the hills", "Maps of the far west"].iter().map(|t| serde_json::json!({ "title": format!("Tolkien: {t}"), "identifier": t.replace(' ', "-") })).collect();
+        let found = search("tolkien", serde_json::json!(hits));
+        assert!(found.call.contains("/services/search/page"), "with records: {found:?}");
+
+        let rendered = |q: &str, found: &str| {
+            let page = format!("https://shop.example/search/?q={q}");
+            let body = format!(
+                "<!doctype html><html><head><title>Search</title></head><body><a href=\"#content\">Skip to main content</a><header><nav><a href=\"/\">Home</a><a href=\"/help/\">Help</a></nav></header>\
+                 <main id=\"content\"><div><h2>Filter by <a href=\"/categories/\">category</a></h2><form><ul><li><input type=\"checkbox\" id=\"c1\"><label for=\"c1\">Lamps</label></li></ul></form></div>\
+                 <div><h2>Search results</h2><p><strong>{n}</strong> items for \"{q}\"</p>{found}</div></main><footer><a href=\"/about/\">About</a></footer>\
+                 <div><a href=\"https://sponsor-one.example/\">Sponsor One, gold sponsor</a><a href=\"https://sponsor-two.example/\">Sponsor Two, silver sponsor</a><a href=\"/sitemap/\">Site map</a></div></body></html>",
+                n = if found.contains("card") { 3 } else { 0 }
+            );
+            let trace = Trace { exchanges: vec![walked("GET", &page, &body, true)], inputs: walk_inputs(&page, &[]) };
+            corpus::read(&page, goal, trace, &[])
+        };
+        let none = rendered("qzxvkjw", "<div><p>There was nothing for 'qzxvkjw'</p></div>");
+        assert!(none.call.is_empty() && none.none.as_deref().is_some_and(|w| w.contains("lists nothing")), "the page's frame alone: {none:?}");
+        let cards: String = ["brass", "desk", "floor"].iter().map(|k| format!("<a class=\"card\" href=\"/item/{k}-lamp/\"><h3>{k} lamp</h3><p>A {k} lamp for the reading corner, in three finishes.</p></a>")).collect();
+        let found = rendered("lamp", &cards);
+        assert!(found.call.contains("/search/"), "with results, the page: {found:?}");
     }
 
     /// Two walks of a shop's search for two words, as a learn has them: the page, an earlier call, and the search.

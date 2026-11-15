@@ -3415,6 +3415,21 @@ fn a_value_the_site_sent_elsewhere_is_told_apart_from_an_empty_list() {
     assert_eq!((empty["outcome"].as_str(), empty["outcome_from"].as_str()), (Some("answered_empty"), Some("call.data")), "an empty list is read by its own reader: {empty}");
 }
 
+/// A first walk of a value the site has nothing for keeps no route (`Unlearned::Nothing`): the reply says the site's
+/// answer, nothing for it, as `answered_empty` from `learn.nothing`, with its ask, and carries no records.
+#[test]
+fn a_learn_that_found_nothing_replies_answered_empty_with_its_ask_and_no_records() {
+    let (home, rt, node, headers) = node_with_a_token("learn-found-nothing");
+    let page = "https://slow.example/search?q=zqxvkjwpf";
+    goal::slow::finds_nothing(page, "the walk's answer lists nothing for zqxvkjwpf: the site has nothing for that value");
+    let (v, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "items matching this search", "url": page, "wait_ms": 3000 }));
+    assert_eq!((v["outcome"].as_str(), v["outcome_from"].as_str(), v["how"].as_str()), (Some("answered_empty"), Some("learn.nothing"), Some("nothing")), "{v}");
+    assert!(v["ask"].as_str().is_some_and(|a| a.starts_with("ask_")), "{v}");
+    assert!(v.get("result").is_none() && v.get("route").is_none(), "no records, no route: {v}");
+    assert!(!crate::learn::Unlearned::Nothing(String::new()).for_hands(), "nothing for the value is no page for hands");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A learn whose only reader of the answer is the page's own code, on a machine with no runtime: no route, said as the
 /// sandbox's reader (`sandbox.no_runtime`), with the owner's step and the page in the browser as what answers meanwhile.
 #[test]

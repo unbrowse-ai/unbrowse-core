@@ -156,6 +156,14 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     v["route"] = route_json(&route);
                     return Ok(v);
                 }
+                // The browser's walk for this value found nothing: the site answered and has nothing for it. The route
+                // stands as it was.
+                Ok(Err(Unlearned::Nothing(why))) => {
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    let mut v = nothing(&why);
+                    v["route"] = route_json(&route);
+                    return Ok(v);
+                }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
@@ -446,6 +454,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
         Err(Unlearned::Elsewhere(why)) => elsewhere(&why),
+        // The site answered the page's ask and has nothing for the value: no route is kept from a walk that saw no
+        // record.
+        Err(Unlearned::Nothing(why)) => nothing(&why),
         // Only the page's own code reads the answer, and this machine runs none: no route, said as the sandbox's reader.
         Err(Unlearned::Runtime(why)) => unheld(&why, &url),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
@@ -1658,6 +1669,15 @@ pub(super) fn elsewhere(why: &str) -> Value {
     v
 }
 
+/// The reply to a walk whose own answer lists nothing for the value (`Unlearned::Nothing`): the site answered, with
+/// nothing for it, and no route was kept. `answered_empty`, from `learn.nothing`.
+pub(super) fn nothing(why: &str) -> Value {
+    let mut v = json!({ "how": "nothing", "why": why });
+    let (outcome, from) = Unlearned::Nothing(why.to_string()).outcome();
+    Said::new(outcome, from).put(&mut v);
+    v
+}
+
 /// Pages a test makes slow, as a walk is: a do of one of them works for as long as it is told (or, told no time, until
 /// its ask's stop flag is set), saying it walks, and answers as a learned route would. Nothing is walked or opened.
 #[cfg(test)]
@@ -1668,6 +1688,8 @@ pub(crate) mod slow {
     #[derive(Default)]
     pub(crate) struct Slow {
         takes: Option<std::time::Duration>,
+        /// What the walk found, when it found nothing for the value (`Unlearned::Nothing`): the reply is that.
+        nothing: Option<String>,
         /// How many dos of the page started.
         pub(crate) started: AtomicUsize,
         /// Whether one saw its ask's stop flag set.
@@ -1685,6 +1707,13 @@ pub(crate) mod slow {
         slow
     }
 
+    /// Makes a do of `url` a walk that finds nothing for its value, said `why`.
+    pub(crate) fn finds_nothing(url: &str, why: &str) -> Arc<Slow> {
+        let slow = Arc::new(Slow { takes: Some(std::time::Duration::ZERO), nothing: Some(why.to_string()), ..Slow::default() });
+        PAGES.locked().push((url.to_string(), slow.clone()));
+        slow
+    }
+
     pub(super) async fn run(url: &str) -> Option<Result<Value, Failed>> {
         let slow = PAGES.locked().iter().find(|(u, _)| u == url).map(|(_, s)| s.clone())?;
         slow.started.fetch_add(1, Ordering::SeqCst);
@@ -1698,6 +1727,9 @@ pub(crate) mod slow {
                 return Some(Err(Failed::new(StatusCode::REQUEST_TIMEOUT, "the walk stopped: its ask gave up", Said::new(Outcome::Stopped, "ask.stop"))));
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if let Some(why) = &slow.nothing {
+            return Some(Ok(super::nothing(why)));
         }
         Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))
     }
