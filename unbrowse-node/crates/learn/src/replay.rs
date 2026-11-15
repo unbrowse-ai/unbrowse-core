@@ -903,6 +903,15 @@ pub(crate) fn answers_like(expected: &Value, got: &Value) -> bool {
     };
     match (expected, got) {
         (Value::Object(a), Value::Object(b)) => {
+            // An answer whose only content is an error list, where the recording had none, is the call failing in the
+            // site's words (a refused operation beside an empty `data`), not another shape of the answer. Which
+            // operation a shared endpoint answered is settled by the request, never by the answer's keys: a search may
+            // answer in another card shape.
+            let empty = |v: &Value| v.is_null() || v == "null" || v.as_object().is_some_and(|o| o.values().all(|x| x.is_null() || x == "null"));
+            let errors = b.get("errors").is_some_and(|e| e.as_array().is_some_and(|l| !l.is_empty()) || e.is_string());
+            if errors && !a.contains_key("errors") && b.iter().filter(|(k, _)| k.as_str() != "errors").all(|(_, v)| empty(v)) {
+                return false;
+            }
             let shared = a.keys().filter(|k| b.contains_key(k.as_str())).count();
             shared * 2 >= a.len()
                 && a.iter().all(|(k, va)| b.get(k).is_none_or(|vb| va == "null" || vb == "null" || kind(va) == kind(vb)))
@@ -1432,6 +1441,22 @@ fn request_body(n: usize, step: &Step, values: &[(Loc, String)]) -> Result<Optio
             out.push_str(&format!("--{boundary}--\r\n"));
             Ok(Some(out))
         }
+    }
+}
+
+#[cfg(test)]
+mod wrapped_answer_tests {
+    use super::*;
+
+    /// An answer whose only content is an error list, beside an empty `data`, where the recording had none, is a
+    /// failed call; the same answer with its data, or with an error beside data it holds, is an answer.
+    #[test]
+    fn an_error_list_beside_nothing_is_a_failed_call() {
+        let expected = serde_json::json!({ "data": { "getReviews": { "edges": "array", "totalCount": "number" } } });
+        assert!(answers_like(&expected, &serde_json::json!({ "data": { "getReviews": { "edges": "array", "totalCount": "number" } } })));
+        assert!(!answers_like(&expected, &serde_json::json!({ "data": { "getReviews": "null" }, "errors": [{ "errorType": "string" }] })));
+        assert!(!answers_like(&expected, &serde_json::json!({ "data": "null", "errors": [{ "message": "string" }] })));
+        assert!(answers_like(&expected, &serde_json::json!({ "data": { "getReviews": { "edges": "array" } }, "errors": [{ "message": "string" }] })));
     }
 }
 

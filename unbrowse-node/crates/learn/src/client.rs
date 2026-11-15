@@ -1344,7 +1344,7 @@ impl Fetch for Runner {
         // its own query), and handing it back would have the page's code sign the walked value again. Ask the site for
         // what this page reads instead (trip.com's flight list answered the walked city for every value before this).
         let for_another_value = page != walked_page;
-        let key = page_call_key(&req.method, req.url.as_str());
+        let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
         if let Some(found) = the_pages_call(&self.signed.borrow(), &key) {
             return Some(found.clone());
         }
@@ -1433,7 +1433,7 @@ impl Fetch for Runner {
                         // One boot signs every step its page makes: keep them all, keyed as the route keys a step.
                         let mut made: HashMap<String, crate::sandbox::Signed> = HashMap::new();
                         for c in calls {
-                            made.insert(page_call_key(&c.method, &c.url), c);
+                            made.insert(page_call_key(&c.method, &c.url, c.body.as_deref()), c);
                         }
                         let found = the_pages_call(&made, &key).cloned();
                         made_last = Some(made);
@@ -1490,7 +1490,7 @@ impl Fetch for Runner {
             return None;
         }
         // The browser keys a call by its method and path alone; here each is keyed as a step is, by its operation too.
-        let made: HashMap<String, crate::sandbox::Signed> = made.into_iter().map(|(_, c)| (page_call_key(&c.method, &c.url), c)).collect();
+        let made: HashMap<String, crate::sandbox::Signed> = made.into_iter().map(|(_, c)| (page_call_key(&c.method, &c.url, c.body.as_deref()), c)).collect();
         eprintln!("   [sign] the page made {} calls; {} one for {}", made.len(), if the_pages_call(&made, &key).is_some() { "including" } else { "none" }, key);
         *self.signed.borrow_mut() = made;
         the_pages_call(&self.signed.borrow(), &key).cloned()
@@ -1535,14 +1535,14 @@ impl Fetch for Runner {
         let allowed = self.on_the_routes_site(req.url.as_str());
         // A request the page itself made in the node's browser this run, refused as a copy: the page was answered,
         // and its answer is the call's. Nothing is sent again.
-        let key = page_call_key(&req.method, req.url.as_str());
+        let key = page_call_key(&req.method, req.url.as_str(), req.body.as_deref());
         let the_pages_own = the_pages_call(&self.signed.borrow(), &key).is_some();
         let Some(mint) = self.browser.as_mut() else { return Ok(plain) };
         if !allowed {
             return Ok(plain);
         }
         if the_pages_own {
-            if let Some(answered) = mint.answered_on_page(&|method, url| page_call_key(method, url) == key) {
+            if let Some(answered) = mint.answered_on_page(&|method, url, body| page_call_key(method, url, body.map(str::as_bytes)) == key) {
                 self.used_browser.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.reached.set(crate::rung::Rung::Browser);
                 said(&self.fell_back, format!("{} refused a copy of the page's own request, so the answer the page got in the node's browser is the call's", req.url.path()));
@@ -1985,9 +1985,16 @@ fn with_the_callers_values(page: &str, route: &Graph) -> String {
 /// How one of the page's own calls is named, to find the call a step stands for among them: its method, its path,
 /// and the values its query fixes that read as names (letters only: `operationName=SearchQuery`). A page that asks
 /// one address for two operations makes two calls, and by method and path alone the step took whichever came last.
-fn page_call_key(method: &str, address: &str) -> String {
+fn page_call_key(method: &str, address: &str, body: Option<&[u8]>) -> String {
     let Ok(u) = url::Url::parse(address) else { return format!("{} {address}", method.to_uppercase()) };
-    let mut names: Vec<String> = u.query_pairs().filter(|(_, v)| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.')).map(|(k, v)| format!("{k}={v}")).collect();
+    let names_like = |v: &str| v.chars().count() >= 3 && v.chars().all(|c| c.is_alphabetic() || c == '_' || c == '.');
+    let mut names: Vec<String> = u.query_pairs().filter(|(_, v)| names_like(v)).map(|(k, v)| format!("{k}={v}")).collect();
+    // On an endpoint many operations share, the operation is named in the body: a value at its top that reads as a
+    // name (`"operationName":"getReviews"`), as one in the query does. Two calls at one address that name two
+    // operations are two calls.
+    if let Some(serde_json::Value::Object(top)) = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) {
+        names.extend(top.iter().filter_map(|(k, v)| v.as_str().filter(|v| names_like(v)).map(|v| format!("{k}={v}"))));
+    }
     names.sort();
     match names.is_empty() {
         true => format!("{} {}", method.to_uppercase(), u.path()),
@@ -2120,6 +2127,32 @@ fn carry_inputs(old: &Graph, new: &mut Graph) -> bool {
 }
 
 #[cfg(test)]
+mod page_call_tests {
+    use super::*;
+
+    fn signed(body: &str) -> crate::sandbox::Signed {
+        crate::sandbox::Signed { method: "POST".into(), url: "https://api.shop.example/graphql".into(), headers: Vec::new(), body: Some(body.as_bytes().to_vec()), modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Bundle }
+    }
+
+    /// The page posts two operations to one endpoint: its ads and its reviews. Each is its own call, by the operation
+    /// its body names: the step for the reviews takes the page's reviews call, never whichever came last, and a step
+    /// whose operation the page did not make takes none of two others.
+    #[test]
+    fn on_an_endpoint_many_operations_share_a_call_is_told_by_its_body() {
+        let made: HashMap<String, crate::sandbox::Signed> = [r#"{"operationName":"getAdsTargeting","query":"query getAdsTargeting { tags }"}"#, r#"{"operationName":"getReviews","query":"query getReviews($id: ID) { edges }"}"#]
+            .into_iter()
+            .map(|b| { let c = signed(b); (page_call_key(&c.method, &c.url, c.body.as_deref()), c) })
+            .collect();
+        assert_eq!(made.len(), 2, "two operations, two calls");
+        let want = page_call_key("POST", "https://api.shop.example/graphql", Some(br#"{"operationName":"getReviews","variables":{"id":"9"}}"#));
+        let got = the_pages_call(&made, &want).and_then(|c| c.body.clone()).map(|b| String::from_utf8(b).unwrap());
+        assert!(got.is_some_and(|b| b.contains("getReviews")));
+        let neither = page_call_key("POST", "https://api.shop.example/graphql", Some(br#"{"operationName":"getBasicGenres"}"#));
+        assert!(the_pages_call(&made, &neither).is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::build;
@@ -2242,12 +2275,12 @@ mod tests {
     #[test]
     fn a_step_takes_the_pages_call_of_its_own_operation() {
         let signed = |url: &str| crate::sandbox::Signed { method: "GET".into(), url: url.into(), headers: Vec::new(), body: None, modules: Vec::new(), values: Vec::new(), by: crate::rung::Rung::Bundle };
-        let made = |urls: &[&str]| urls.iter().map(|u| (page_call_key("GET", u), signed(u))).collect::<HashMap<_, _>>();
+        let made = |urls: &[&str]| urls.iter().map(|u| (page_call_key("GET", u, None), signed(u))).collect::<HashMap<_, _>>();
         let (search, ticker) = ("https://news.example/graphql?operationName=SearchQuery&variables=%7B%7D", "https://news.example/graphql?operationName=TickerQuery&variables=%7B%7D");
-        let key = page_call_key("GET", search);
+        let key = page_call_key("GET", search, None);
         assert_eq!(the_pages_call(&made(&[ticker, search]), &key).map(|c| c.url.as_str()), Some(search));
         assert!(the_pages_call(&made(&[ticker, "https://news.example/graphql?operationName=OtherQuery"]), &key).is_none(), "two others: nothing to choose by");
-        assert_eq!(the_pages_call(&made(&["https://shop.example/api/list?sort=newest"]), &page_call_key("GET", "https://shop.example/api/list?sort=price")).map(|c| c.url.as_str()), Some("https://shop.example/api/list?sort=newest"));
+        assert_eq!(the_pages_call(&made(&["https://shop.example/api/list?sort=newest"]), &page_call_key("GET", "https://shop.example/api/list?sort=price", None)).map(|c| c.url.as_str()), Some("https://shop.example/api/list?sort=newest"));
     }
 
     /// The walk that exposed it: a news search at an address its page also asks for a ticker, each named in one query
