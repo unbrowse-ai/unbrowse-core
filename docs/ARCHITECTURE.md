@@ -262,6 +262,13 @@ has always done. It also means the vault moves with the folder: the folder plus 
 encrypted backup) brings back every stored password on another machine, where before the keystore items stayed
 behind.
 
+| Platform | Before | After |
+|---|---|---|
+| macOS Keychain | one item per secret, each granted per binary: a prompt per secret per unsigned build | the root key's item only: one prompt per build, none with a stable signature (see [SIGNING.md](SIGNING.md)) |
+| Windows Credential Manager | one credential per secret; no prompt, readable by any program of the user | the root key's credential only; the same protection, since any program of the user could read either |
+| Linux Secret Service | one item per secret in the login collection, unlocked with the session; readable by any program in the session | the root key's item only; the same protection, for the same reason |
+| Root key in a file (dev build, Linux with no keyring) | sealed in `vault.sealed.json` | unchanged |
+
 *What was already in the keystore moves lazily.* Nothing is read that the request in hand does not need. The first
 time a request needs a secret that isn't sealed yet, the node reads its old item (this build's name, then the other
 build's; the system may ask the owner, once, for that one item), seals it, and reads it sealed from then on. The move
