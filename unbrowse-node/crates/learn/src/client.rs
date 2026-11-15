@@ -685,7 +685,7 @@ impl RouteClient {
                     headers.push(("cookie".to_string(), cookies.join("; ")));
                 }
                 let asked = Request { method: "GET".into(), url: url.clone(), exchange: usize::MAX, headers, body: None };
-                let Ok(ex) = door_sends(transport, rule.within, &asked) else { continue };
+                let Ok(ex) = door_sends(transport, rule.within, &asked, false) else { continue };
                 let Some(body) = ex.response_body.filter(|_| (200..300).contains(&ex.status)) else { continue };
                 held += body.len();
                 if held > MOST_BYTES {
@@ -711,7 +711,7 @@ impl RouteClient {
         // jar's own rules rather than taken as the pass reports them.
         let mut answered: Vec<Exchange> = Vec::new();
         let earned = crate::mint::earned_at_the_door(&door.url, &html, &bundle, door.url.as_str(), &fingerprint, &site, &seed, |req, _until| {
-            let ex = door_sends(transport, rule.within, req).map_err(|e| e.to_string())?;
+            let ex = door_sends(transport, rule.within, req, true).map_err(|e| e.to_string())?;
             answered.push(Exchange { response_body: None, ..ex.clone() });
             Ok(ex)
         });
@@ -1425,6 +1425,15 @@ impl Held {
             None => fetch.fetch(req),
         }
     }
+
+    /// `req` over `fetch` to the one address it names, refused first when `within` refuses it: a redirect is the
+    /// answer, and none is followed.
+    fn send_unredirected(fetch: &mut dyn Fetch, within: Option<&Within>, req: &Request) -> Result<Exchange, ReplayError> {
+        if let Some(w) = within {
+            w.admits(&req.url).map_err(ReplayError::Refused)?;
+        }
+        fetch.fetch_unredirected(req)
+    }
 }
 
 impl Fetch for Held {
@@ -1433,10 +1442,7 @@ impl Fetch for Held {
     }
 
     fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
-        if let Some(w) = &self.within {
-            w.admits(&req.url).map_err(ReplayError::Refused)?;
-        }
-        self.fetch.fetch_unredirected(req)
+        Held::send_unredirected(self.fetch.as_mut(), self.within.as_ref(), req)
     }
 
     fn allows(&self, req: &Request) -> Result<(), ReplayError> {
@@ -1455,14 +1461,20 @@ struct DoorRule<'a> {
     material: bool,
 }
 
-/// One request of a door's pass: refused before anything is sent when the call's rule refuses it, else sent through
-/// [`Held::send_on`], every redirect hop held to the call's [`Within`].
-fn door_sends(transport: &mut dyn Fetch, within: Option<&Within>, req: &Request) -> Result<Exchange, ReplayError> {
+/// One request of a door's pass: refused before anything is sent when the call's rule refuses it. A script its page
+/// names is fetched as a page fetches it, through [`Held::send_on`], every redirect hop held to the call's [`Within`];
+/// a call the page's own code makes (`page`) goes to the one address it names, as on the walk (`mint`): a redirect is
+/// the answer, and the pass hands the page none.
+fn door_sends(transport: &mut dyn Fetch, within: Option<&Within>, req: &Request, page: bool) -> Result<Exchange, ReplayError> {
     if let Some(w) = within {
         w.admits(&req.url).map_err(ReplayError::Refused)?;
     }
     transport.allows(req)?;
-    Held::send_on(transport, within, req)
+    if page {
+        transport.fetch_unredirected(req)
+    } else {
+        Held::send_on(transport, within, req)
+    }
 }
 
 struct Runner {
@@ -1615,8 +1627,9 @@ impl Runner {
 
     /// One request the page's own code makes while the sandbox runs it, sent over `transport` with this call's session.
     /// It is held to the rule every step of the call is: for a route that came from another node, only an origin its
-    /// graph names (the call's [`Within`], every redirect hop included, the same `in_scope` a step uses), and nothing
-    /// once the site replaced the owner's session. The sandbox's own check (`sandbox::page_may_ask`, the page's own
+    /// graph names (the call's [`Within`], the same `in_scope` a step uses), and nothing once the site replaced the
+    /// owner's session. It goes to the one address the page named, as on the walk: a redirect is the answer, and the
+    /// sandbox hands the page none. The sandbox's own check (`sandbox::page_may_ask`, the page's own
     /// site) is the looser bound the node's own routes keep; a same-site host is not an origin the owner was shown.
     fn page_asks(&mut self, transport: &mut dyn Fetch, r: &Request) -> Result<Exchange, String> {
         if let Some(why) = self.ended() {
@@ -1626,7 +1639,7 @@ impl Runner {
             return Err("the sandbox asked for a host off the route's site".to_string());
         }
         let with = self.with_session_cookies(r);
-        let ex = Held::send_on(transport, self.transport.within.as_ref(), &with).map_err(|e| e.to_string())?;
+        let ex = Held::send_unredirected(transport, self.transport.within.as_ref(), &with).map_err(|e| e.to_string())?;
         self.keep_set_cookies(&ex);
         Ok(ex)
     }
@@ -2010,7 +2023,7 @@ impl Fetch for Runner {
             let fingerprint = self.fingerprint.clone();
             // What the page's script asks for while it signs — a config, a chunk, a challenge key — is fetched by the
             // node, not by the sandbox, over a transport held to the rule for code that isn't the node's own whoever's
-            // route this is (HTTPS, a public address checked where it connects, every redirect hop), and to the rule
+            // route this is (HTTPS, a public address checked where it connects, no redirect followed), and to the rule
             // every step of this call is held to ([`Runner::page_asks`]).
             let answers = if for_another_value { Vec::new() } else { self.answers.clone() };
             let targets = self.signing_targets.clone();
@@ -3796,6 +3809,65 @@ mod tests {
         assert_eq!((c.jar.get("sid").map(String::as_str), c.jar.get("pass")), (Some("old"), None));
     }
 
+    /// A door's pass at call time sends the page's own calls to the one address each names, as the walk's pass does
+    /// (`mint`): a redirect is the answer, never followed. The scripts its page names are fetched as a page fetches them.
+    #[test]
+    fn a_doors_page_asks_are_not_redirected_at_call_time() {
+        if !crate::sandbox::available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        crate::sandbox::DOOR_PASS_IN_TEST.set(Some(true));
+        type Followed = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+        struct Door(Followed);
+        impl Door {
+            fn answer(req: &Request, moved: bool) -> Exchange {
+                let (status, mime, location, body) = match req.url.path() {
+                    "/door.js" => (200, "text/javascript", None, "window.go = function () { return fetch('/report', { method: 'POST', body: 'x' }); };".to_string()),
+                    "/report" if moved => (302, "text/html", Some("/landing"), String::new()),
+                    "/report" => (200, "application/json", None, "{}".to_string()),
+                    _ => (403, "text/html", None, "<html><head><script src=\"/door.js\"></script></head><body><script>go().then(function () { document.cookie = 'pass=42; path=/'; });</script></body></html>".to_string()),
+                };
+                Exchange {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    request_headers: vec![],
+                    request_body: None,
+                    status,
+                    response_headers: [("content-type".to_string(), mime.to_string())].into_iter().chain(location.map(|l| ("location".to_string(), l.to_string()))).collect(),
+                    response_body: Some(body),
+                    response_mime: mime.into(),
+                    resource_type: None,
+                    main_frame: None,
+                }
+            }
+        }
+        impl Fetch for Door {
+            /// A runner that follows redirects: `/report` moves, and what it answers is where it landed.
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.borrow_mut().push(format!("followed {}", req.url.path()));
+                Ok(Door::answer(req, false))
+            }
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.0.borrow_mut().push(format!("once {}", req.url.path()));
+                Ok(Door::answer(req, true))
+            }
+        }
+        let followed: Followed = Default::default();
+        let mut c = client_on_a_page();
+        // On names the public internet lists: the sandbox itself refuses a page's call to any other.
+        c.graph.steps[0].url = "https://shop.example.com/api/list".into();
+        c.root = Some("https://shop.example.com/search?q=lamp".into());
+        c.egress = crate::egress::Egress::Foreign;
+        let rule = DoorRule { within: None, owner: None, material: false };
+        let door = Door::answer(&get("https://shop.example.com/search?q=lamp"), true);
+        c.compute_the_door(&mut Door(followed.clone()), &door, &rule);
+        let followed = followed.borrow();
+        assert!(followed.iter().any(|p| p == "followed /door.js"), "the door's script is fetched as a page fetches it: {followed:?}");
+        assert!(followed.iter().any(|p| p == "once /report"), "the page's own call went to the address it named: {followed:?}");
+        assert!(!followed.iter().any(|p| p == "followed /report"), "the page's own call was sent by a runner that follows redirects: {followed:?}");
+    }
+
     /// The same door with the door pass as a node has it unless its owner turned it on: the page is not run, the
     /// script it names is not even asked for, and the jar gains nothing.
     #[test]
@@ -5499,6 +5571,46 @@ mod strangers_tests {
         // The node's own route keeps the page's own site.
         let mut own = super::tests::runner("https://www.shop.example.com/");
         assert!(own.page_asks(&mut page_net, &post("https://tenant.shop.example.com/collect")).is_ok());
+    }
+
+    /// What the page's own code asks for while the sandbox signs a call is sent to the one address it named, as on the
+    /// walk: a redirect is the answer, and the node follows none for it, on the node's own route or one from another node.
+    #[test]
+    fn a_pages_ask_at_call_time_is_not_redirected() {
+        struct Moves {
+            followed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        }
+        impl Fetch for Moves {
+            /// A runner that follows redirects: what it answers is the page it landed on.
+            fn fetch(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                self.followed.borrow_mut().push(req.url.to_string());
+                Ok(Exchange { status: 200, response_body: Some("landed".into()), url: "https://www.shop.example.com/landing".parse().unwrap(), ..self.fetch_unredirected(req)? })
+            }
+
+            /// As the node's own transport does: every hop held to `within`, and followed.
+            fn fetch_within(&mut self, req: &Request, within: &Within) -> Result<Exchange, ReplayError> {
+                within.admits(&req.url).map_err(ReplayError::Refused)?;
+                self.fetch(req)
+            }
+
+            fn fetch_unredirected(&mut self, req: &Request) -> Result<Exchange, ReplayError> {
+                Ok(Exchange { method: req.method.clone(), url: req.url.clone(), request_headers: vec![], request_body: None, status: 302, response_headers: vec![("location".into(), "/landing".into())], response_body: Some(String::new()), response_mime: "text/html".into(), resource_type: None, main_frame: None })
+            }
+        }
+        let followed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut page_net = Moves { followed: followed.clone() };
+        let post = |u: &str| Request { method: "POST".into(), url: u.parse().unwrap(), exchange: usize::MAX, headers: vec![], body: Some(b"{}".to_vec()) };
+        let mut own = super::tests::runner("https://www.shop.example.com/");
+        let ex = own.page_asks(&mut page_net, &post("https://www.shop.example.com/api/sign")).expect("the page's ask");
+        assert_eq!(ex.status, 302, "the redirect is the answer");
+        let mut shared = super::tests::runner("https://www.shop.example.com/");
+        shared.egress = crate::egress::Egress::Foreign;
+        shared.owner = Some(shared.jar.clone());
+        shared.session_allowed = true;
+        shared.transport.within = Some(Within::new(["https://www.shop.example.com".to_string()], shared.home.clone(), shared.owner.clone().unwrap_or_default()));
+        let ex = shared.page_asks(&mut page_net, &post("https://www.shop.example.com/api/sign")).expect("the page's ask");
+        assert_eq!(ex.status, 302);
+        assert!(followed.borrow().is_empty(), "a page's ask was sent by a runner that follows redirects: {:?}", followed.borrow());
     }
 
     /// The owner's yes reaches the exact origins the route names, not its whole site: a sibling host of the same
