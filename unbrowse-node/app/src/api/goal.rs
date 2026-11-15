@@ -3,18 +3,32 @@
 
 use super::*;
 use crate::learn::Unlearned;
+use crate::outcome::{Outcome, Said};
 
 /// What an agent wants, done the fastest way there is: the route that does it, called; else the call the page makes
 /// for it, learned from one walk of the page and called; else the page itself, open in the node's browser for the
 /// agent to drive (`unbrowse_browse`), which learns from every step. A write that fails is answered as it failed and
-/// never tried again another way: it may have landed.
+/// never tried again another way: it may have landed. Every reply, answered or failed, names its outcome
+/// (`outcome::stamp`): what was read where it was made, else what its own fields or its status say.
+pub(crate) async fn do_goal_said(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
+    let mut r = do_goal_unsaid(node, a, body).await;
+    crate::outcome::stamp("unbrowse_do", &mut r);
+    r
+}
+
+/// The same, its failure as a status and words alone.
+#[cfg(test)]
 pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Fail> {
+    do_goal_said(node, a, body).await.map_err(Failed::plain)
+}
+
+async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner", Said::new(Outcome::Paused, "settings.paused")));
     }
     let goal = body.goal.trim().to_string();
     if goal.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'".into()));
+        return Err(Failed::new(StatusCode::BAD_REQUEST, "say what you want in goal, e.g. 'search Hacker News stories'", Said::new(Outcome::BadRequest, "args")));
     }
     let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let url = body.url.trim().to_string();
@@ -63,7 +77,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
     let sites: std::collections::BTreeSet<String> = found.iter().map(|r| route_origin_site(r)).collect();
     if sites.len() > 1 {
         let sites: Vec<String> = sites.into_iter().collect();
-        return Err((StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", "))));
+        return Err(Failed::new(StatusCode::CONFLICT, format!("routes on {} do that: give url, a page of the site you mean", sites.join(", ")), Said::new(Outcome::BadRequest, "args")));
     }
     // A read that failed even after its page was walked again is learned afresh below; the route that failed is said.
     // So is a route an agent judged wrong for this page (`unbrowse_judge`): it is passed over, and the page learned
@@ -219,13 +233,14 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             Err((StatusCode::GONE, e)) if route.fetched.is_some() => fail(json!(e)),
             // So does a kept copy whose call its rule refused: it was set aside, and nothing was sent.
             Err((StatusCode::FORBIDDEN, e)) if route.fetched.is_some() => fail(json!(e)),
-            Err(e) if ends_the_goal(&route, &url) => return Err(e),
+            Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
             Err((_, e)) => fail(json!(e)),
         };
         failed = failed.or(this);
     }
     if url.is_empty() {
-        return Err((StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it".into()));
+        let said = Said::new(Outcome::NoRoute, "routes").then("unbrowse_do", json!({ "goal": goal, "url": "<a page that does it>" }));
+        return Err(Failed::new(StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it", said));
     }
     // Other contributors' routes for the page's site come before the browser (R3.1). The node pays their fee itself,
     // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
@@ -253,13 +268,13 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         if let Some(u) = &unpaid {
             why = format!("{why}. {}", u["why"].as_str().unwrap_or_default());
         }
-        return Err((StatusCode::FORBIDDEN, why));
+        return Err(Failed::new(StatusCode::FORBIDDEN, why, Said::new(Outcome::NoRoute, "settings.map_while_browsing")));
     }
     // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
     // said it, and one the browser can't change ends here.
     let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
         learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
-        learn::Plain::Refused(why) => return Err((StatusCode::BAD_GATEWAY, why)),
+        learn::Plain::Refused(why) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Refused, "plain.refused"))),
         learn::Plain::Page(refusal) => (None, refusal),
     };
     let learned = match plain {
@@ -355,7 +370,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                             Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {said}")))
                         }
                     },
-                    Err(e) if ends_the_goal(&route, &url) => return Err(e),
+                    Err(e) if ends_the_goal(&route, &url) => return Err(Failed::of_call(e)),
                     Err((_, e)) => {
                         failed = failed.or(Some(json!({ "route_id": route.id, "error": e })));
                         Err(Unlearned::Hands(format!("the call the walk found doesn't answer on its own: {e}")))
@@ -396,16 +411,20 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             json!({ "how": "learned", "picked_by": by, "route": route_json(&route), "result": own_records(r, &subject, &body.fields) })
         }
         // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
-        Err(Unlearned::Unwalkable(why)) => return Err((StatusCode::BAD_REQUEST, why)),
-        Err(Unlearned::Gone(why)) => return Err((StatusCode::BAD_GATEWAY, why)),
+        Err(Unlearned::Unwalkable(why)) => return Err(Failed::new(StatusCode::BAD_REQUEST, why, Said::new(Outcome::NotAllowed, "learn.unwalkable"))),
+        Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(_) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => {
-            return Err((StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED.to_string()))
+            return Err(Failed::new(StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED, Said::new(Outcome::Stopped, "ask.stop")))
         }
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
         // here, in the node's browser, and every step it takes is learned from.
-        Err(why) if body.many => json!({ "how": "browse", "why": why.to_string(),
-            "next": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." }),
+        Err(why) if body.many => {
+            let mut reply = json!({ "how": "browse", "why": why.to_string(),
+                "note": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." });
+            Said::new(Outcome::NeedsHands, "unread").then("unbrowse_do", json!({ "goal": goal, "url": url })).put(&mut reply);
+            reply
+        }
         Err(why) => {
             let why = why.to_string();
             // A browser that can't open the page either says so beside why it was opened, which is the part that helps.
@@ -414,8 +433,10 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             let opened = do_browse(node, a, vec!["open".into(), url.clone()], String::new(), goal.clone(), &body.session).await.map_err(said)?;
             let site = opened["site"].as_str().unwrap_or_default().to_string();
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
-            json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
-                    "next": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." })
+            let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
+                    "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
+            Said::new(Outcome::NeedsHands, "unread").then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })).put(&mut reply);
+            reply
         }
     };
     // A first answer comes from one walk, and one walk ranks the page's calls by what they carry: it can land on a

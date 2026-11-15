@@ -66,6 +66,7 @@ mod tests;
 
 type Reply = (StatusCode, Json<Value>);
 type Fail = (StatusCode, String);
+use crate::outcome::Failed;
 
 /// The status a primitive fails with, inside the node, when what it needed was the browser (`browsers::Missing`): it
 /// goes to agents as 422 with `"code": "browser_missing"` and what the browser lacked (`answer_of`), never as itself.
@@ -78,24 +79,29 @@ fn browser_missing(m: crate::browsers::Missing) -> Fail {
 
 /// What an agent is answered for a failure: `{"error": why}` with its status, and for the browser missing, 422 with its
 /// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was.
-fn answer_of(status: StatusCode, msg: &str) -> (StatusCode, Value) {
-    if status == BROWSER_MISSING {
+/// A tool that names its outcomes keeps them on a failure too (`outcome::Failed`): over HTTP and over MCP alike.
+fn answer_of(f: &Failed) -> (StatusCode, Value) {
+    let said = f.said.as_ref();
+    if f.status == BROWSER_MISSING {
         let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
-        body["error"] = json!(msg);
-        return (StatusCode::UNPROCESSABLE_ENTITY, body);
+        body["error"] = json!(f.error);
+        return (StatusCode::UNPROCESSABLE_ENTITY, crate::outcome::failure_body(body, said));
     }
-    (status, json!({ "error": msg }))
+    (f.status, crate::outcome::failure_body(json!({ "error": f.error }), said))
 }
 
 fn refuse(status: StatusCode, msg: &str) -> Reply {
-    let (status, body) = answer_of(status, msg);
+    let (status, body) = answer_of(&Failed::from((status, msg.to_string())));
     (status, Json(body))
 }
 
-fn reply(r: Result<Value, Fail>) -> Reply {
+fn reply(r: Result<Value, Failed>) -> Reply {
     match r {
         Ok(v) => (StatusCode::OK, Json(v)),
-        Err((s, m)) => refuse(s, &m),
+        Err(f) => {
+            let (status, body) = answer_of(&f);
+            (status, Json(body))
+        }
     }
 }
 
@@ -193,7 +199,12 @@ impl Events {
 // ---- the agent API: every primitive, once ----
 
 /// A primitive's run, for whichever surface asked.
-type Running<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, Fail>> + Send + 'a>>;
+type Running<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, Failed>> + Send + 'a>>;
+
+/// A primitive whose failures say nothing more than their status: read from it as they leave (`outcome::stamp`).
+fn plainly<'a>(f: impl std::future::Future<Output = Result<Value, Fail>> + Send + 'a) -> Running<'a> {
+    Box::pin(async move { f.await.map_err(Failed::from) })
+}
 
 /// One thing an agent can do. Its HTTP route and its MCP tool are both made from this entry, so neither surface has a
 /// primitive the other lacks, and both run the same code with the same checks. `agent-api.json` is written from this
@@ -231,7 +242,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || json!({ "type": "object", "properties": { "routes": list(r("Route")), "checked": { "type": "boolean" } }, "required": ["routes"], "additionalProperties": false }),
         sdk: &["search"],
         cli: "search",
-        run: |node, _, args| Box::pin(async move { Ok(do_search(node, &text_arg(&args, "query")).await) }),
+        run: |node, _, args| plainly(async move { Ok(do_search(node, &text_arg(&args, "query")).await) }),
     },
     Primitive {
         tool: "unbrowse_do",
@@ -259,11 +270,11 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             Box::pin(async move {
                 let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false };
                 match pages_arg(&args) {
-                    pages if !pages.is_empty() => do_pages(node, a, body, pages).await,
+                    pages if !pages.is_empty() => do_pages(node, a, body, pages).await.map_err(Failed::from),
                     // Pages were asked for and none could be read: answering the goal's route instead would answer a
                     // page nobody named.
-                    _ if pages_unread(&args) => Err((StatusCode::BAD_REQUEST, "pages: a list of urls, or of {url, goal, inputs}; none here is one".into())),
-                    _ => do_goal(node, a, body).await,
+                    _ if pages_unread(&args) => Err(Failed::from((StatusCode::BAD_REQUEST, "pages: a list of urls, or of {url, goal, inputs}; none here is one".to_string()))),
+                    _ => do_goal_said(node, a, body).await,
                 }
             })
         },
@@ -310,7 +321,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         }),
         sdk: &["walk"],
         cli: "walk",
-        run: |node, a, args| Box::pin(async move {
+        run: |node, a, args| plainly(async move {
             do_walk(node, a, text_arg(&args, "url"), text_arg(&args, "goal"), args.get("pick").and_then(|v| v.as_u64()), text_arg(&args, "what"), text_arg(&args, "session")).await
         }),
     },
@@ -334,7 +345,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["browser", "browse"],
         cli: "browse",
         run: |node, a, args| {
-            Box::pin(async move {
+            plainly(async move {
                 let steps: Vec<String> = args
                     .get("do")
                     .and_then(|d| d.as_array())
@@ -370,7 +381,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("ChallengeReply"),
         sdk: &["challenge"],
         cli: "challenge",
-        run: |node, a, args| Box::pin(async move {
+        run: |node, a, args| plainly(async move {
             do_challenge(
                 node, a, text_arg(&args, "action"), text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "url"),
                 args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64),
@@ -418,7 +429,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         }),
         sdk: &["observe"],
         cli: "observe",
-        run: |node, a, args| Box::pin(async move {
+        run: |node, a, args| plainly(async move {
             do_observe(node, a, text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "goal")).await
         }),
     },
@@ -432,7 +443,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || json!({ "type": "object", "properties": { "logins": list(r("Login")), "cards": list(r("Card")), "sign_up": { "type": "string" } }, "required": ["logins", "cards", "sign_up"], "additionalProperties": false }),
         sdk: &["logins", "cards"],
         cli: "logins",
-        run: |_, _, _| Box::pin(async { Ok(logins_view()) }),
+        run: |_, _, _| plainly(async { Ok(logins_view()) }),
     },
     Primitive {
         tool: "unbrowse_open",
@@ -444,7 +455,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("LinkPreview"),
         sdk: &["open"],
         cli: "open",
-        run: |node, _, args| Box::pin(async move { open::do_open(node, &text_arg(&args, "link")).await }),
+        run: |node, _, args| plainly(async move { open::do_open(node, &text_arg(&args, "link")).await }),
     },
     Primitive {
         tool: "unbrowse_call",
@@ -464,7 +475,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| Box::pin(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| plainly(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
     },
     Primitive {
         tool: "unbrowse_inspect",
@@ -487,7 +498,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         }),
         sdk: &["inspect"],
         cli: "inspect",
-        run: |_, _, args| Box::pin(async move { do_inspect(text_arg(&args, "route_id")) }),
+        run: |_, _, args| plainly(async move { do_inspect(text_arg(&args, "route_id")) }),
     },
     Primitive {
         tool: "unbrowse_judge",
@@ -521,7 +532,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["judge"],
         cli: "judge",
         run: |node, a, args| {
-            Box::pin(async move {
+            plainly(async move {
                 match crate::autobounty::is_answer(&args) {
                     true => crate::autobounty::answer(node, a, &args).await,
                     false if args.get("links").is_some() => judge::do_wire(node, a, &args).await,
@@ -540,7 +551,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("Candidates"),
         sdk: &["candidates"],
         cli: "verify-candidates",
-        run: |node, _, _| Box::pin(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
+        run: |node, _, _| plainly(async move { crate::autostake::candidates(node).await.map(|c| json!(c)).map_err(|e| (StatusCode::BAD_GATEWAY, e)) }),
     },
     Primitive {
         tool: "unbrowse_verify",
@@ -560,7 +571,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("Verified"),
         sdk: &["verify"],
         cli: "verify",
-        run: |node, _, args| Box::pin(async move {
+        run: |node, _, args| plainly(async move {
             let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
             crate::autostake::verify(node, &text_arg(&args, "route"), &text_arg(&args, "entry"), amount).await.map(|v| json!(v)).map_err(|e| (StatusCode::BAD_REQUEST, e))
         }),
@@ -576,7 +587,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["whoami"],
         cli: "whoami",
         run: |node, a, _| {
-            Box::pin(async move {
+            plainly(async move {
                 let browser = tokio::task::spawn_blocking(crate::browsers::state).await.unwrap_or("missing");
                 let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only());
                 Ok(json!({ "agent": a.name, "address": a.address, "node": node.info.name, "browser": browser, "browser_fetch": crate::browsers::fetch_allowed(), "owner": owner }))
@@ -607,7 +618,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("ReportResult"),
         sdk: &["report"],
         cli: "report",
-        run: |node, a, args| Box::pin(async move { report::from_agent(node, &a.address, &args).await }),
+        run: |node, a, args| plainly(async move { report::from_agent(node, &a.address, &args).await }),
     },
 ];
 
@@ -642,12 +653,18 @@ fn missing_arg(p: &Primitive, args: &Value) -> Option<String> {
 
 /// Runs a primitive for an agent, whichever surface asked, and counts it under `counted_as` when telemetry knows that
 /// name (an MCP tool, or an HTTP route template).
-async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str) -> Result<Value, Fail> {
+async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str) -> Result<Value, Failed> {
     if let Some(k) = missing_arg(p, &args) {
-        return Err((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool)));
+        let mut r = Err(Failed::from((StatusCode::BAD_REQUEST, format!("{} needs {k}", p.tool))));
+        crate::outcome::stamp(p.tool, &mut r);
+        return r;
     }
     let started = std::time::Instant::now();
-    let mut r = (p.run)(node, a, args.clone()).await;
+    // What a failure came to rides beside it, past what reads only the status.
+    let (mut r, said) = match (p.run)(node, a, args.clone()).await {
+        Ok(v) => (Ok(v), None),
+        Err(f) => (Err((f.status, f.error)), f.said),
+    };
     // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
     if let Ok(v) = &mut r {
         crate::autobounty::attach(p.tool, &args, a.index, v);
@@ -662,6 +679,9 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
             report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
         }
     }
+    let mut r = r.map_err(|(status, error)| Failed { status, error, said });
+    // One place for both surfaces: every reply of a tool that names outcomes leaves with one.
+    crate::outcome::stamp(p.tool, &mut r);
     r
 }
 

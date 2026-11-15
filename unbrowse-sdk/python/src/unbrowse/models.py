@@ -505,6 +505,14 @@ class LearnedRoute:
         return cls(route_id=d.get("route_id", ""), what=d.get("what", ""), inputs=list(d.get("inputs") or []), write=d.get("write") is True)
 
 
+def _browse_command(nxt: object) -> Optional[List[str]]:
+    """The browse command a reply's ``next`` names (``{"tool": "unbrowse_browse", "args": {"do": [...]}}``); a node
+    from before ``next`` was a call sent the command bare."""
+    if isinstance(nxt, dict):
+        nxt = (nxt.get("args") or {}).get("do") if nxt.get("tool") == "unbrowse_browse" else None
+    return [x for x in nxt or [] if isinstance(x, str)] or None
+
+
 @dataclass
 class BrowseReply:
     site: str
@@ -537,7 +545,7 @@ class BrowseReply:
             owner=d.get("owner") if d.get("owner") in ("done", "declined", "no_answer") else None,
             url=d.get("url") if isinstance(d.get("url"), str) else None,
             needs_owner=d.get("needs_owner") is True,
-            next=[x for x in d.get("next") or [] if isinstance(x, str)] or None,
+            next=_browse_command(d.get("next")),
         )
 
 

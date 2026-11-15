@@ -102,6 +102,8 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
         if reply["ok"].as_bool() == Some(true) && a_check {
             reply["ok"] = json!(false);
             reply["error"] = json!("the site answered with a page that asks for a person, not the page asked for");
+            let page = json!({ "action": "look", "site": route.site, "url": route.root });
+            crate::outcome::Said::new(crate::outcome::Outcome::Challenge, "call.asks_a_person").then("unbrowse_challenge", page).put(reply);
         } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");

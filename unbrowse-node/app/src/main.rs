@@ -48,6 +48,7 @@ mod setups;
 mod share;
 mod socket;
 mod challenge;
+mod outcome;
 mod store;
 mod telemetry;
 mod terms;

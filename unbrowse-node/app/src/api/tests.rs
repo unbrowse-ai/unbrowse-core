@@ -2321,3 +2321,166 @@ fn an_answer_without_a_price_for_another_value_is_a_search_that_found_nothing() 
     assert!(!super::goal::found_nothing_of_the_goal(&route, &said("zqxv"), goal, &mut never));
 }
 
+
+/// A node with an agent and its token, for a tool asked over MCP or HTTP.
+fn node_with_a_token(name: &str) -> (std::path::PathBuf, tokio::runtime::Runtime, Arc<Node>, HeaderMap) {
+    let home = store::scratch_home(name);
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    store::save_settings(&store::Settings { fetch_browser: false, ..store::Settings::default() }).unwrap();
+    let keys = unbrowse_core::MemoryStore::default();
+    let id = unbrowse_core::load_or_create(&keys).unwrap();
+    let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
+    let token = agents::token_of(&unbrowse_core::RootKey::load(&keys).unwrap(), &a);
+    let node = Arc::new(Node {
+        keys: Box::new(keys),
+        identity: std::sync::RwLock::new(Some(Ok(crate::IdentityView { address: id.address.to_checksum(), created: true }))),
+        info: crate::NodeInfo { name: "test".into(), version: "test".into(), api_port: 0, dev: true },
+        walks: crate::learn::Walks::default(),
+        chain: chain::Chain::default(),
+        chain_error: std::sync::Mutex::new(None),
+        events: Events::default(),
+        net: std::sync::OnceLock::new(),
+        share: crate::share::Share::default(),
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    (home, rt, node, headers)
+}
+
+/// The outcome a reply names, held to the closed set: one word of it, the reader that decided it, and a next that is
+/// a call (`{tool, args}`) or absent, never a sentence.
+fn names_one_outcome(v: &Value) -> crate::outcome::Outcome {
+    let words: Vec<&str> = crate::outcome::Outcome::ALL.iter().map(|o| o.word()).collect();
+    assert!(v["outcome"].as_str().is_some_and(|w| words.contains(&w)), "an outcome of the set: {v}");
+    assert!(v["outcome_from"].as_str().is_some_and(|f| !f.is_empty()), "and its reader: {v}");
+    if let Some(next) = v.get("next") {
+        assert!(next["tool"].as_str().is_some_and(|t| crate::outcome::TOOLS.contains(&t)) && next["args"].is_object(), "next is a call: {v}");
+    }
+    crate::outcome::Outcome::of(v).unwrap()
+}
+
+/// Every reply unbrowse_do makes names one outcome of the closed set: each shape it builds (a route called, learned,
+/// from the network, cut, failed; a page that needs hands; several pages; each failure it answers with), and what a
+/// goal run through `do_goal` answers, answered or failed.
+#[test]
+fn every_do_reply_names_one_outcome() {
+    use crate::outcome::{stamp, Failed, Outcome};
+    let types = crate::apischema::types();
+    let route = json!({ "id": "r", "site": "shop.example", "what": "search the shop", "method": "GET", "path": "/api/items", "write": false, "listed": false, "yours": true, "inputs": [] });
+    let result = |ok: bool, truncated: Value| json!({ "ok": ok, "ms": 3, "data": if ok { json!([{ "name": "desk lamp" }]) } else { Value::Null },
+        "error": if ok { Value::Null } else { json!("the site answered 500") }, "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": truncated });
+    let cut = json!({ "kept_bytes": 10, "total_bytes": 90, "cuts": [], "whole": null, "note": "cut" });
+    let entry = json!({ "id": "0xe", "contributor": "0xc", "fee": 0.01, "listed_as": { "site": "shop.example", "what": "search" }, "reputation": { "default": true, "unverified": false, "counted_uses": 1, "pass_rate": 1.0, "unavailable": false, "version": 1 } });
+    let shapes = [
+        (json!({ "how": "called", "route": route, "result": result(true, Value::Null) }), Outcome::Answered),
+        (json!({ "how": "learned", "picked_by": "the walk", "route": route, "result": result(true, cut.clone()) }), Outcome::AnsweredCut),
+        (json!({ "how": "called", "route": route, "result": result(false, Value::Null) }), Outcome::CallFailed),
+        (json!({ "how": "network", "entry": entry, "result": result(true, Value::Null) }), Outcome::Answered),
+        (json!({ "how": "pages", "ms": 5, "count": { "called": 1 }, "pages": [{ "url": "https://shop.example/?q=lamp", "how": "called", "ms": 4, "ok": true, "outcome": "answered", "outcome_from": "result.ok" }], "fields": {} }), Outcome::Answered),
+    ];
+    for (shape, want) in shapes {
+        let mut r = Ok(shape);
+        stamp("unbrowse_do", &mut r);
+        let r = r.unwrap();
+        assert_eq!(names_one_outcome(&r), want, "{r}");
+        crate::apischema::check(&crate::apischema::r("DoResult"), &r, &types).unwrap_or_else(|e| panic!("{r}: {e}"));
+    }
+    // Each status a do fails with names one too, over either surface (`answer_of`).
+    for status in [400, 402, 403, 404, 408, 409, 410, 422, 424, 500, 502, 503] {
+        let mut r: Result<Value, Failed> = Err(Failed::from((StatusCode::from_u16(status).unwrap(), "words".to_string())));
+        stamp("unbrowse_do", &mut r);
+        let (_, body) = answer_of(&r.unwrap_err());
+        names_one_outcome(&body);
+        assert_eq!(body["error"], "words", "the words stay: {body}");
+    }
+
+    // What a goal run through do_goal answers: a route called; a learned call that fails, said among several pages
+    // as one that needs hands, with the call that opens it; nothing to do it and no page; no goal; no such browser.
+    let (home, rt, node, a, port) = node_and_site("every-do-reply", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=lamp");
+    let crate::learn::Plain::Route(_) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let ask = |goal: &str, url: &str, browser: &str, many: bool| {
+        let (n, a) = (node.clone(), a.clone());
+        let body = DoBody { goal: goal.into(), url: url.into(), inputs: HashMap::new(), session: String::new(), browser: browser.into(), fields: Vec::new(), many };
+        rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal_said(&n, &a, body)).await.expect("answered") })
+    };
+    let called = ask("search the items", &url, "never", false).expect("the route answers");
+    assert_eq!((called["how"].as_str(), names_one_outcome(&called)), (Some("called"), Outcome::Answered), "{called}");
+    let failed = |r: Result<Value, Failed>| {
+        let f = r.expect_err("a failure");
+        let (_, body) = answer_of(&f);
+        (names_one_outcome(&body), body)
+    };
+    let (none, body) = failed(ask("book a table", "", "never", false));
+    assert_eq!(none, Outcome::NoRoute, "{body}");
+    assert_eq!(body["next"]["tool"], "unbrowse_do", "{body}");
+    assert_eq!(failed(ask("  ", &url, "never", false)).0, Outcome::BadRequest);
+    assert_eq!(failed(ask("search the items", &url, "sometimes", false)).0, Outcome::BadRequest);
+    let _ = std::fs::remove_dir_all(&home);
+
+    let (home, rt, node, a, port) = node_and_site("every-do-reply-hands", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#), (500, r#"{"error":"the shelf is down"}"#)]);
+    let page = format!("http://127.0.0.1:{port}/api/items");
+    let body = DoBody { goal: "list the items".into(), url: page.clone(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: true };
+    let hands = rt.block_on(async move { tokio::time::timeout(std::time::Duration::from_secs(60), do_goal_said(&node, &a, body)).await.expect("answered") }).unwrap();
+    assert_eq!((hands["how"].as_str(), names_one_outcome(&hands)), (Some("browse"), Outcome::NeedsHands), "{hands}");
+    assert_eq!(hands["next"], json!({ "tool": "unbrowse_do", "args": { "goal": "list the items", "url": page } }), "the call that opens it: {hands}");
+    assert!(hands["why"].as_str().unwrap().contains("doesn't answer"), "the prose stays in why: {hands}");
+    let one = page_answer(&page, std::time::Duration::from_millis(1), Ok(hands));
+    assert_eq!(names_one_outcome(&one), Outcome::NeedsHands, "a page among several says it too: {one}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Over MCP a failure is the text of an error, and keeps what it came to beside its words: the outcome, its reader and
+/// the next call, as HTTP gives them with the status.
+#[test]
+fn an_error_over_mcp_keeps_its_outcome() {
+    let (home, rt, node, headers) = node_with_a_token("error-keeps-outcome");
+    let (n, h) = (node.clone(), headers.clone());
+    let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "unbrowse_do", "arguments": { "goal": "book a table" } } });
+    let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+    assert_eq!(m["result"]["isError"], true, "{m}");
+    let said: Value = serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(said["error"].as_str().unwrap().starts_with("no route does that yet"), "the words stay: {said}");
+    assert_eq!((said["outcome"].as_str(), said["outcome_from"].as_str()), (Some("no_route"), Some("routes")), "{said}");
+    assert_eq!(said["next"]["tool"], "unbrowse_do", "{said}");
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    let (n, h) = (node.clone(), headers.clone());
+    let (status, Json(over_http)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), br#"{"goal":"book a table"}"#).await });
+    assert_eq!((status, over_http), (StatusCode::NOT_FOUND, said), "HTTP says the same, with its status");
+    // A tool whose failure nothing read more of names it by its status.
+    let (n, h) = (node.clone(), headers.clone());
+    let msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "unbrowse_call", "arguments": { "route_id": "nothing-by-this-id" } } });
+    let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+    let said: Value = serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((said["outcome"].as_str(), said["outcome_from"].as_str()), (Some("no_route"), Some("status")), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A warm call's outcome is its own answer's: `ok`, and whether it was cut. Nothing else is read, and nothing is
+/// asked of the site to say it.
+#[test]
+fn a_warm_call_reads_its_outcome_from_its_own_answer() {
+    use crate::outcome::{outcome_of, Outcome};
+    let answered = json!({ "ok": true, "ms": 2, "data": [{ "name": "desk lamp" }], "error": null, "truncated": null });
+    let said = outcome_of("unbrowse_call", &answered);
+    assert_eq!((said.outcome, said.from, said.next), (Outcome::Answered, "call.ok", None));
+    let cut = json!({ "ok": true, "data": [], "truncated": { "kept_bytes": 1, "total_bytes": 2 } });
+    assert_eq!(outcome_of("unbrowse_call", &cut).outcome, Outcome::AnsweredCut);
+    let failed = json!({ "ok": false, "data": null, "error": "the site answered 500", "retry": "as_is" });
+    assert_eq!(outcome_of("unbrowse_call", &failed).outcome, Outcome::CallFailed);
+
+    // And the call as an agent makes it: the route's answer, and its outcome beside it.
+    let (home, rt, node, a, port) = node_and_site("warm-call-outcome", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
+    let url = format!("http://127.0.0.1:{port}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
+    let args = json!({ "route_id": route.id, "inputs": { "q": "lamp" } });
+    let r = rt.block_on(async move { run_primitive(p, &node, &a, args, "unbrowse_call").await }).expect("the call ran");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("answered"), Some("call.ok")), "{r}");
+    assert!(r.get("next").is_none(), "nothing to do next: {r}");
+    crate::apischema::check(&crate::apischema::r("CallResult"), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
+    let _ = std::fs::remove_dir_all(&home);
+}
