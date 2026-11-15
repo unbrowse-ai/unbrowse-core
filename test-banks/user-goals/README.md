@@ -33,7 +33,8 @@ against a release candidate; that check waits for his yes and never fails a rele
 ## Accounts
 
 Goals that need an account use ones the agent makes itself, at the test inbox's address (`ug-<site>@…`): test
-accounts only, never a person's. A signed-in goal names the register goal its login comes from (`after`). A `register` goal has the agent sign up with a login
+accounts only, never a person's, and only on sandboxes and sites built for test accounts, never on a live service
+(Lewis, 15 November 2026). A signed-in goal names the register goal its login comes from (`after`). A `register` goal has the agent sign up with a login
 the vault makes (`vault:new:<site>:<account>`: the password is derived from the node's root key and never stored);
 the `signed-in` goals of that site then sign in with it. No password of the owner's is ever given to a test node.
 

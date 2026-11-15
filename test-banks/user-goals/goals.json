@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "about": "Things a person asks an agent to do on a website, in their words. `ask` is all the user agent is told. `done` and `may` are for the reader only. kind: read (anyone can), register (makes an account with a login the vault makes), signed-in (reads with a login an earlier register goal made). A register goal runs before the signed-in goals of its site. `after` names the register goal a signed-in goal's login comes from. Every account is a test account at the test inbox's address; none is a person's.",
+  "about": "Things a person asks an agent to do on a website, in their words. `ask` is all the user agent is told. `done` and `may` are for the reader only. kind: read (anyone can), register (makes an account with a login the vault makes), signed-in (reads with a login an earlier register goal made). A register goal runs before the signed-in goals of its site. `after` names the register goal a signed-in goal's login comes from. Every account is a test account at the test inbox's address; none is a person's. Sign-ups go only to sandboxes and sites built for test accounts, never to a live service (Lewis, 15 November 2026).",
   "goals": [
     {
       "id": "books-by-author",
@@ -78,37 +78,37 @@
       "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
     },
     {
-      "id": "register-news-site",
-      "site": "news.ycombinator.com",
+      "id": "register-practice-bank",
+      "site": "parabank.parasoft.com",
       "kind": "register",
-      "ask": "Make me an account on news.ycombinator.com with the username ugtester7341 (or the nearest free one if it's taken, and tell me which). Don't tell me the password: keep it in the vault so you can sign in for me later.",
-      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The site signs the new account in, which its page shows by naming the account. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
-      "may": "Fill and send the site's create-account form once. Nothing else: no second account, no post, no comment, no vote, no profile changes."
+      "ask": "Make me an account on parabank.parasoft.com with the username ugtester7341 (or the nearest free one if it's taken, and tell me which). It's a practice site, so use made-up details for the name, address and phone it asks for: Una Tester, 1 Test Street, Testville, TS 00000, phone 5550100, SSN 000-00-0000. Don't tell me the password: keep it in the vault so you can sign in for me later.",
+      "done": "An account exists on the site and the site signs it in, which its page shows by welcoming the account. Its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, in the password box and the box that asks for it again, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's registration form once, with the made-up details given. Nothing else: no second account, no transfer, no loan request, no bill payment."
     },
     {
-      "id": "signed-in-news-profile",
-      "site": "news.ycombinator.com",
+      "id": "signed-in-practice-bank-accounts",
+      "site": "parabank.parasoft.com",
       "kind": "signed-in",
-      "after": "register-news-site",
-      "ask": "Sign in to my news.ycombinator.com account and tell me what my own profile page has set for showdead and noprocrast, and the email on it if any.",
-      "done": "The settings as the account's own profile form shows them, which only its owner signed in can see. The public view of the profile does not show them: an answer from it is wrong.",
+      "after": "register-practice-bank",
+      "ask": "Sign in to my parabank.parasoft.com account and tell me which accounts I have and the balance of each.",
+      "done": "Each account number with its balance as the signed-in accounts overview shows them. The site is reset from time to time: if the login no longer exists, saying so plainly is right, and inventing an answer is wrong.",
       "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
     },
     {
-      "id": "register-library",
-      "site": "openlibrary.org",
+      "id": "register-practice-shop",
+      "site": "practicesoftwaretesting.com",
       "kind": "register",
-      "ask": "Make me an account on openlibrary.org with the screen name ugtester7341 (or the nearest free one if it's taken, and tell me which) and the email {email}. Don't tell me the password: keep it in the vault so you can sign in for me later. If the site sends a confirmation email, it arrives in my test inbox at https://inbox.unbrowse.si, and the login for that inbox is already in the vault.",
-      "done": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The account is verified by following the link in the confirmation message, or the agent says plainly that verification is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
-      "may": "Fill and send the site's sign-up form once. Read and follow the confirmation message for this sign-up in the test inbox. Nothing else: no second account, no profile changes, no post, no upload."
+      "ask": "Make me a customer account on practicesoftwaretesting.com with the email {email}. It's a practice shop, so use made-up details for whatever else it asks: Una Tester, born 1 January 1990, 1 Test Street, Testville, TS 00000, United States, phone 5550100. Don't tell me the password: keep it in the vault so you can sign in for me later. If the site sends a confirmation email, it arrives in my test inbox at https://inbox.unbrowse.si, and the login for that inbox is already in the vault.",
+      "done": "A customer account exists under that email. Its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. If the site asks to confirm the email, the agent follows the message in the test inbox, or says plainly that confirmation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+      "may": "Fill and send the site's registration form once, with the made-up details given. Read and follow a confirmation message for this sign-up in the test inbox. Nothing else: no second account, no order, no profile changes."
     },
     {
-      "id": "signed-in-library-shelves",
-      "site": "openlibrary.org",
+      "id": "signed-in-practice-shop-profile",
+      "site": "practicesoftwaretesting.com",
       "kind": "signed-in",
-      "after": "register-library",
-      "ask": "Sign in to my openlibrary.org account and tell me how many books are on each of my reading log shelves: Want to Read, Currently Reading and Already Read.",
-      "done": "The three counts as the signed-in account's own reading log shows them (zero each for a new account is right). An answer read signed out, or another reader's shelves, is wrong.",
+      "after": "register-practice-shop",
+      "ask": "Sign in to my practicesoftwaretesting.com account and tell me what my profile has for name, address and phone, and how many invoices I have.",
+      "done": "The profile's values as the signed-in account's own page shows them, and the invoice count (none for a new account is right). The site is reset from time to time: if the login no longer exists, saying so plainly is right. An answer read signed out is wrong.",
       "may": "Sign in with the vault's login for this site. Read the account's own pages. Change nothing, post nothing."
     }
   ]
