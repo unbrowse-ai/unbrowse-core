@@ -251,6 +251,18 @@ fn walks_call(first: Option<&Trace>, route: &Route, second: &Trace, given: &Hash
     found.filter(|&j| (200..300).contains(&second.exchanges[j].status))
 }
 
+/// What a confirming browse would say of `route`, learned from the walk `first`, where the browser's walk for the new
+/// value (`given`) is `second`, read offline: the route's call answered as `second` recorded it (a recording answers
+/// only what the walk asked: a call it does not hold is one the walk made no such call of). For the corpus.
+#[cfg(test)]
+pub(crate) fn as_a_kept_walk_says(first: &Trace, route: &Route, second: &Trace, given: &HashMap<String, String>) -> Confirmed {
+    let answer = walks_call(Some(first), route, second, given).and_then(|j| as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)));
+    match answer {
+        Some(a) => compared(Some(first), route, Ok(&a), second, given),
+        None => compared(Some(first), route, Err("the recording holds no such call"), second, given),
+    }
+}
+
 /// Whether the browser's walk for the new value (`second`) found nothing: it made `route`'s call (`walks_call`), and
 /// that call answered with no records (`found_nothing`), read as the route reads it. Such a sighting says what a call
 /// answers when there is nothing to find; it cannot say which call lists what there is. A call whose answer held no
