@@ -1804,6 +1804,12 @@
               "items": {
                 "type": "string"
               }
+            },
+            "amount": {
+              "type": "number"
+            },
+            "over": {
+              "type": "string"
             }
           },
           "required": [
@@ -3184,6 +3190,26 @@
         "on",
         "never",
         "passkeys"
+      ],
+      "additionalProperties": false
+    },
+    "PaymentApprover": {
+      "title": "PaymentApprover",
+      "type": "object",
+      "properties": {
+        "approver": {
+          "type": "string",
+          "enum": [
+            "dialog",
+            "sdk"
+          ]
+        },
+        "since": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "approver"
       ],
       "additionalProperties": false
     },
@@ -5144,7 +5170,7 @@
     },
     {
       "tool": "unbrowse_browse",
-      "description": "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill every other field of the checkout first, then the card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it): the first card fill on a checkout page waits for the owner to approve paying with that card there, one yes covers that card's fields on that page, and you never see the card. From the moment the owner is asked about the card until they say the checkout is finished or dismissed, the site and every host its checkout names are theirs: only get url, get title and close go there (every other command, a snapshot, a scroll and a wait included, is refused, since each can set off the page's own code), no route call reaches them, and closing the tab doesn't end it. While any checkout waits for the owner, nothing else runs anywhere: on every site only get url, get title and close go (a read of a page runs the page's own code, which can send a request), no route of any method runs (a GET can commit an order too), and the other pages you have open are paused until the owner is done. So ask_owner \"submit the payment\": the owner checks the order on the live page and pays, typing a security code the vault doesn't keep, and their Done gives the site back. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+      "description": "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill every other field of the checkout first, then the card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it): the first card fill on a checkout page waits for the owner to approve paying with that card there, one yes covers that card's fields on that page, and you never see the card. From the moment the owner is asked about the card until they say the checkout is finished or dismissed, the site and every host its checkout names are theirs: only get url, get title and close go there (every other command, a snapshot, a scroll and a wait included, is refused, since each can set off the page's own code), no route call reaches them, and closing the tab doesn't end it. While any checkout waits for the owner, nothing else runs anywhere: on every site only get url, get title and close go (a read of a page runs the page's own code, which can send a request), no route of any method runs (a GET can commit an order too), and the other pages you have open are paused until the owner is done. So ask_owner \"submit the payment\": the owner checks the order on the live page and pays, typing a security code the vault doesn't keep, and their Done gives the site back. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
       "method": "POST",
       "path": "/v1/browse",
       "renamed": [],
@@ -5506,7 +5532,7 @@
     },
     {
       "tool": "unbrowse_inspect",
-      "description": "Read a route's values before you call or change it: every step, every field's class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
+      "description": "Read a route's values before you call or change it: every step, every field's place in the request (at, the name unbrowse_judge takes in links), its class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
       "method": "GET",
       "path": "/v1/routes/{id}/inspect",
       "renamed": [
@@ -5597,11 +5623,13 @@
         "bounty",
         "entry",
         "fields",
+        "links",
         "route_id",
         "url",
         "verdict",
         "what",
         "why",
+        "word",
         "writes"
       ],
       "required": [
@@ -5645,6 +5673,36 @@
               "type": "string"
             },
             "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "step": {
+                  "type": "integer",
+                  "description": "The step, as unbrowse_inspect numbers it (from 1)."
+                },
+                "at": {
+                  "type": "string",
+                  "description": "The value's place in that step's request, as unbrowse_inspect names it (at): e.g. header:x-request-id, json:/variables/id, query:token, path:2."
+                },
+                "is": {
+                  "type": "string",
+                  "description": "What the value is: fixed, drop, session, keep, input:<name> or from:<step>:<json pointer>."
+                }
+              },
+              "required": [
+                "step",
+                "at",
+                "is"
+              ]
+            },
+            "description": "How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."
+          },
+          "word": {
+            "type": "string",
+            "description": "With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used."
           },
           "writes": {
             "type": "boolean",
@@ -7130,7 +7188,7 @@
     },
     {
       "command": "hands_give_back",
-      "description": "Gives a page back to the agents, telling the one that asked whether the owner did what it needed.",
+      "description": "Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered (\"Telegram\"), for the activity they read.",
       "input": {
         "type": "object",
         "properties": {
@@ -7140,6 +7198,18 @@
           "done": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "ask": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "via": {
+            "type": [
+              "string",
               "null"
             ]
           }
@@ -7676,6 +7746,34 @@
       "sdk": {
         "ts": "passkeys",
         "py": "passkeys"
+      }
+    },
+    {
+      "command": "payment_approver",
+      "description": "Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "approver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "dialog",
+              "sdk",
+              null
+            ]
+          }
+        },
+        "required": []
+      },
+      "returns": {
+        "$ref": "#/types/PaymentApprover"
+      },
+      "sdk": {
+        "ts": "paymentApprover",
+        "py": "payment_approver"
       }
     },
     {

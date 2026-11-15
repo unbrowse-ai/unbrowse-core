@@ -52,14 +52,19 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
 /// The picture a tool's reply carries, as bytes for an MCP image block: only the reply of the tool that takes pictures
 /// (`unbrowse_challenge`, whose `image` is the file it just wrote for this agent's own session), and only a file that
 /// tool took (`challenge::picture`). Any other reply carries none, whatever its `image` says: a field a site's answer
-/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer.
+/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer. Once
+/// handed over the picture is removed: it shows a signed-in page and has no use after this.
 fn picture_of(tool: &str, v: &Value) -> Option<Vec<u8>> {
     if tool != "unbrowse_challenge" {
         return None;
     }
-    v.get("image").and_then(|i| i.as_str()).and_then(crate::challenge::picture)
+    let path = v.get("image")?.as_str()?;
+    let bytes = crate::challenge::picture(path)?;
+    if let Ok(real) = std::fs::canonicalize(path) {
+        let _ = std::fs::remove_file(real);
+    }
+    Some(bytes)
 }
-
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
@@ -126,9 +131,39 @@ mod tests {
         let shot = dir.join("challenge-1-a-1.png");
         std::fs::write(&shot, b"png").unwrap();
         let reply = json!({ "image": shot.to_string_lossy(), "mime": "image/png" });
-        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
         for tool in PRIMITIVES.iter().map(|p| p.tool).filter(|t| *t != "unbrowse_challenge") {
             assert!(picture_of(tool, &reply).is_none(), "{tool} carried a picture");
         }
+        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
+    }
+
+    /// A reply's `image` is a file's path, and a reply may be what a site said. Only the challenge tool's reply names
+    /// a picture, only one the node wrote under its own `shots` folder, and it is gone once it has been handed over.
+    #[test]
+    fn only_a_challenges_own_picture_is_read_and_then_it_is_gone() {
+        let _home = crate::store::scratch_home("mcp-shot");
+        let home = crate::store::home();
+        let shots = home.join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let shot = shots.join("challenge-s-1.png");
+        std::fs::write(&shot, b"png").unwrap();
+        let secret = home.join("root.key");
+        std::fs::write(&secret, b"key").unwrap();
+        let names = |p: &std::path::Path| json!({ "image": p.to_string_lossy() });
+        // Another tool's reply is a site's answer: whatever path it names is not read.
+        assert_eq!(picture_of("unbrowse_do", &names(&shot)), None);
+        assert!(shot.exists());
+        // The challenge tool's reply names only what is under the node's shots, however the path is written.
+        assert_eq!(picture_of("unbrowse_challenge", &names(&secret)), None);
+        assert_eq!(picture_of("unbrowse_challenge", &names(&shots.join("..").join("root.key"))), None);
+        #[cfg(unix)]
+        {
+            let link = shots.join("challenge-link.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert_eq!(picture_of("unbrowse_challenge", &names(&link)), None);
+        }
+        assert!(secret.exists());
+        assert_eq!(picture_of("unbrowse_challenge", &names(&shot)).as_deref(), Some(&b"png"[..]));
+        assert!(!shot.exists(), "the picture is still there after it was handed over");
     }
 }

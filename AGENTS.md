@@ -119,6 +119,7 @@ so nothing showed until someone timed a call or read an answer.
   | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
   | Did a value from the address's fragment act as a credential? | `trace::fragment_credential` (sent where a credential goes, or sent and never said back) |
   | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
+  | Is this the same call on another walk? | `graph::the_same_call_there` (`align`): each is the other's best match, and a path piece that differs is one the walk can source; a step against a request is `same_call` in the node |
   | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
   | Is this step a value of the caller's? | `Action::gives_a_value` (text typed, an option selected, a radio or box chosen by a click) |
   | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
@@ -199,6 +200,34 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
 
+## Testing against sites: one at a time, driven by the agent
+
+Lewis, 13 November 2026: test "one by one not all at one shot", and "you must always drive it as claude not with some
+weird deterministic code".
+
+- **One site at a time.** Take one site, learn it, ask it a second and a third value, read what came back, and say
+  what you found before the next. No batch over a list of sites, no bank run started to see what falls out, no two
+  nodes working through sites side by side.
+- **The agent is the caller.** Call the node's own tools (`unbrowse_do`, `unbrowse_call`, `unbrowse_walk`,
+  `unbrowse_browse`, `unbrowse_observe`, `unbrowse_challenge`, `unbrowse_inspect`) one call at a time, as a calling
+  agent would, and decide the next call from the last answer. A script that loops over sites and scores answers by
+  counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
+- **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
+  verdict. Say what you read.
+- **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
+  node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
+  difference is checked again by hand before it is called a regression: a site's door moves between two asks.
+- **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
+  sites is not.
+- **A route is never fixed by hand.** Lewis, 13 November 2026: "fixing the route by hand or fixing the general engine
+  by hand to solve the route??", and of the second: "keep that as your deterministic rule". When a site fails, change
+  the engine so every learn does what was missing, naming no site. Never edit a route, and never use a tool that
+  changes one route on one node (`unbrowse_judge` with links or fields) to make a site pass: those are for a caller
+  to say what it knows. The proof is a fresh learn on a fresh node where the agent types only the ask and the calls
+  that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
+  and judges a result; it never closes one.
+
 ## Branching rules (mandatory)
 
 - Never push directly to main, staging, or release/*. Always open a PR.
@@ -240,3 +269,5 @@ The papers repo's `AGENTS.md` says the same.
   smaller copy of it (see "One question, one reader").
 - Letting a fallback answer without saying it was one.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
+- Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
+  reading what it answers.

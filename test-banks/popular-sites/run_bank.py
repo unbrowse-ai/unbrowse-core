@@ -15,6 +15,7 @@ It runs against a scratch node only: it refuses the owner's port, and any addres
     python3 run_bank.py run --cases search-cases.json --sites etsy.com --out run.json --samples /private/dir --after-judge
     python3 run_bank.py report --out run.json --reads reads.json --result mcp-runs/<date>.json
     python3 run_bank.py compare --out run.json
+    python3 run_bank.py census --node-home <scratch>/home/node --out run.json --census census.json
 """
 import argparse
 import hashlib
@@ -61,7 +62,7 @@ LONG_PAGE_LINES = 20
 MIN_RECORDS = 3  # one record is a config object, not a list
 MIN_PRICES = 3  # a page's frame can name a price or two ("free delivery over $50"); a list of offers names one each
 FINDING_OUTCOMES = ("pass", "fail", "blocked", "not_run")
-FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless")  # per site, from the Eden report
+FINDINGS = ("warm_speed", "data_route", "correct", "keeps_pick", "sse", "short_values", "inputs", "browserless", "reads_on", "follows_a_link")  # per site, from the Eden report; reads_on is scenarios.json's public.pagination, follows_a_link its public.navigation
 
 SITE_OUTCOMES = (
     "pass",  # every check right on the first ask
@@ -1102,6 +1103,91 @@ def browserless_finding(warm_checks):
     return {"outcome": "pass", "why": None}
 
 
+def reads_on_finding(offered, asked, ok, first_lines, next_lines, browser=None):
+    """Whether a search reads on to its next page (`public.pagination` in scenarios.json): the route's answer offered
+    a way on, the call for it answered, and what it lists is not the first page again.
+
+    A route that offers no way on is not run: a search may fit on one page, and the bank's words don't say which do.
+    A next page that is the first one over again is the repeated-page loop the scenario names, and fails; so does one
+    that lists nothing, or that only the node's browser could fetch. The first page again is told by how few lines
+    of its own the next one has, not by how much the two share."""
+    if not offered:
+        return {"outcome": "not_run", "why": "the_route_offered_no_next_page"}
+    if not asked:
+        return {"outcome": "not_run", "why": "the_site_stopped_before_it_was_asked"}
+    if not ok:
+        return {"outcome": "fail", "why": "the_call_for_the_next_page_failed"}
+    if not next_lines:
+        return {"outcome": "fail", "why": "the_next_page_lists_nothing"}
+    # A page's frame is the same on every page of it (a results page may carry hundreds of lines of filters), so how
+    # much the two share says little. A next page has lines of its own; the first page over again has almost none.
+    own = set(next_lines) - set(first_lines)
+    if first_lines and len(own) < max(3, len(set(next_lines)) // 50):
+        return {"outcome": "fail", "why": "the_next_page_is_the_first_again"}
+    if browser is True:
+        return {"outcome": "fail", "why": "the_browser_ran_the_next_page"}
+    return {"outcome": "pass", "why": None}
+
+
+NOT_PAGES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".ico", ".pdf", ".zip", ".mp4", ".woff", ".woff2")
+
+
+def link_to_follow(data, site, asked_url):
+    """One link of an answer to follow (`public.navigation`): the first address it holds on the site's own hosts that
+    is a page and not the page that was asked. An answer's links are what a reader of it would go to next: a result,
+    a document, a product. None when the answer holds no such address."""
+    core = site.lower().removeprefix("www.")
+    asked = urllib.parse.urlsplit(asked_url)
+    found = []
+
+    def walk(value, depth=0):
+        if depth > 8 or len(found) >= 40:
+            return
+        if isinstance(value, dict):
+            for v in value.values():
+                walk(v, depth + 1)
+        elif isinstance(value, list):
+            for v in value[:60]:
+                walk(v, depth + 1)
+        elif isinstance(value, str) and value.startswith(("http://", "https://")) and " " not in value and len(value) < 400:
+            found.append(value)
+
+    walk(data)
+    for link in found:
+        parts = urllib.parse.urlsplit(link)
+        host = (parts.hostname or "").lower()
+        if not (host == core or host.endswith("." + core)):
+            continue
+        if parts.path in ("", "/") or parts.path.lower().endswith(NOT_PAGES) or parts.path == asked.path:
+            continue
+        return link
+    return None
+
+
+def follows_a_link_finding(link, asked, status, ok, lines, route_host, site, error=""):
+    """Whether one link of the site's own, found in an answer, could be followed (`public.navigation` in
+    scenarios.json): it resolved to something readable, on the site.
+
+    An answer with no link of the site's own is not run. A link that leads off the site, or to nothing readable,
+    fails; one the site meets with a wall is blocked, classified and not held against the route."""
+    if not link:
+        return {"outcome": "not_run", "why": "the_answer_held_no_link_of_the_sites_own"}
+    if not asked:
+        return {"outcome": "not_run", "why": "the_site_stopped_before_it_was_asked"}
+    said = (error or "").lower()
+    if any(w in said for w in ("asks for a person", "wall", "challenge", "refused the page", "403", "429")):
+        return {"outcome": "blocked", "why": "the_site_met_the_link_with_a_wall"}
+    if not ok:
+        return {"outcome": "fail", "why": "the_link_did_not_resolve"}
+    core = site.lower().removeprefix("www.")
+    host = (route_host or "").lower()
+    if host and not (host == core or host.endswith("." + core) or core.endswith("." + host)):
+        return {"outcome": "fail", "why": "the_link_left_the_site"}
+    if not lines:
+        return {"outcome": "fail", "why": "the_link_led_to_nothing_readable"}
+    return {"outcome": "pass", "why": None}
+
+
 def record_step(step, value, status, reply, route, kept):
     """One check's metadata. A do's reply holds a call's result under `result`; a call's reply is the result."""
     result = reply.get("result") if isinstance(reply.get("result"), dict) else (reply if "ok" in reply else {})
@@ -1246,6 +1332,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
     }
     route = None
     stop = None
+    offered_next = None
+    link = None
     for step, value in (("first", values[0]), ("replay", values[1])):
         status, reply, got, check = do(step, value)
         route = got or route
@@ -1296,6 +1384,10 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             check = record_step(step, value, status, reply, route, kept)
             check["ms"] = int((time.monotonic() - started) * 1000)
             errors[step] = str(reply.get("error") or "")
+            if step == "call_unrelated" and isinstance(reply.get("more"), dict) and reply.get("ok") is True:
+                offered_next = dict(reply["more"])  # the way on this answer offers: public.pagination follows it
+            if step == "call_unrelated" and reply.get("ok") is True:
+                link = link_to_follow(reply.get("data"), site, url_for(case, value))  # public.navigation follows it
             said = files.node_log_lines()[log_before:]
             check["healed"] = any("[heal]" in l for l in said)
             checks.append(check)
@@ -1314,6 +1406,37 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
                 stop = "blocked"  # nothing is retried past a block
                 break
             time.sleep(gap)
+
+    # public.pagination: the next page of the last real search, by the way on its own answer offered. One call, kept
+    # apart from the search's own checks: a search is right or wrong whether or not it reads on.
+    next_page = {"offered": offered_next, "asked": False}
+    if route and not stop and input_name and offered_next and calls[0] < MAX_CALLS_PER_SITE:
+        time.sleep(gap)
+        started = time.monotonic()
+        status, reply = node.call(route["id"], {input_name: as_sent(case, values[2]), **offered_next})
+        calls[0] += 1
+        beside = {}
+        record_step("next_page", values[2], status, reply, route, beside)
+        next_page.update({"asked": True, "ok": reply.get("ok") is True, "ms": int((time.monotonic() - started) * 1000), "browser": reply.get("browser"),
+                          "lines": beside["next_page"][1]["lines"], "error": shorten_error(str(reply.get("error") or "")) or None})
+    reads_on = reads_on_finding(next_page["offered"], next_page["asked"], next_page.get("ok"), kept["call_unrelated"][1]["lines"] if "call_unrelated" in kept else [], next_page.get("lines") or [], next_page.get("browser"))
+    site_result["next_page"] = {k: v for k, v in next_page.items() if k != "lines"} | {"listed": len(next_page.get("lines") or [])}
+
+    # public.navigation: one link of the site's own from the last real search's answer, asked for once as a page to
+    # read. Kept apart from the search's checks, as the next page is.
+    followed = {"link": link, "asked": False}
+    if route and not stop and link and calls[0] < MAX_CALLS_PER_SITE:
+        time.sleep(gap)
+        started = time.monotonic()
+        status, reply = node.do("read this page", link)
+        calls[0] += 1
+        went = reply.get("route") if isinstance(reply.get("route"), dict) else None
+        beside = {}
+        landed = record_step("follow_link", link, status, reply, went, beside)
+        followed.update({"asked": True, "status": status, "ok": landed["result_ok"] is True, "ms": int((time.monotonic() - started) * 1000), "how": reply.get("how"),
+                         "route_host": landed["route_host"], "lines": beside["follow_link"][1]["lines"], "error": landed["error"] or shorten_error(str(reply.get("why") or "")) or None})
+    follows = follows_a_link_finding(followed["link"], followed["asked"], followed.get("status"), followed.get("ok"), followed.get("lines") or [], followed.get("route_host"), site, followed.get("error") or "")
+    site_result["followed_link"] = {k: v for k, v in followed.items() if k != "lines"} | {"listed": len(followed.get("lines") or [])}
 
     answers = {s: kept[s] for s in kept if s != "recheck"}
     compared = compare(answers, aliases)
@@ -1451,6 +1574,8 @@ def run_site(node, case, nonsense, files, samples=None, after_judge=False, gap=G
             "short_values": short_values_finding(route, url_for(case, values[0])),
             "inputs": inputs_finding(route, input_name, added),
             "browserless": browserless_finding(warm_checks),
+            "reads_on": reads_on,
+            "follows_a_link": follows,
         }
     site_result["findings"] = findings
     site_result["model"] = {
@@ -1540,6 +1665,28 @@ def one_ask_refusal(node_log, guard_log):
     return None
 
 
+# The flags and the trial of sandbox.rs (`HELD`, `TRIED`) and scratch-node.sh, held to them by a test in sandbox.rs: under
+# the permission model, no child process, no network, and no SQLite of the runtime's own.
+RUNTIME_FLAGS = ["--permission", "--no-experimental-sqlite"]
+RUNTIME_HOLDS = 'if(!process.permission||process.permission.has("child")||process.getBuiltinModule("node:sqlite"))process.exit(1);var denied=function(e){process.exit(e&&e.code==="ERR_ACCESS_DENIED"?0:1)};try{require("net").connect(9,"127.0.0.1").on("error",denied).on("connect",function(){process.exit(1)})}catch(e){denied(e)}'
+
+
+def runtime_refusal(program=None):
+    """Why the bank can't run with this signing runtime, or None. The node runs a page's code only in a runtime it can hold
+    (no child process, no network), and with any other every page-signed route goes to the browser: a run would measure
+    nothing of the sandbox. The runtime is the one scratch-node.sh gives the node: SIGNING_PROGRAM, else `node` on the path."""
+    program = program or os.environ.get("SIGNING_PROGRAM") or shutil.which("node")
+    if not program:
+        return "no runtime to sign a page's calls in: the bank needs Node 25 or later on the path, or SIGNING_PROGRAM naming one"
+    try:
+        holds = subprocess.run([program, *RUNTIME_FLAGS, "-e", RUNTIME_HOLDS], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        holds = False
+    if holds:
+        return None
+    return f"{program} can't hold a page's code: the bank needs Node 25 or later, whose permission model denies child processes and the network (22.13 to 24 leave the network open, older ones have no such model)"
+
+
 def private_node_refusal(cases, node_home, token_file):
     """Why these cases can't run on this node, or None. A node with `private_network` on is for a test's stub site: a public
     page there could send a route at this machine's own services. Settings are read from the node's home, else the scratch
@@ -1573,7 +1720,7 @@ def command_run(args):
     wanted = args.sites.split(",")
     if len(wanted) > MAX_BATCH:
         raise SystemExit(f"a batch is at most {MAX_BATCH} sites")
-    refusal = (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
+    refusal = runtime_refusal() or (one_ask_refusal(args.node_log, args.guard_log) if args.one_ask else None) or private_node_refusal([cases[name] for name in wanted], args.node_home, args.token_file)
     if refusal:
         raise SystemExit(refusal)
     node = Node(args.node, Path(args.token_file).read_text().strip())
@@ -1852,6 +1999,93 @@ def keep_walks(log_lines, walks_dir, corpus):
     return [name for name in kept if name]
 
 
+# What binds a call to the browser, read from what the run saw of its site: a challenge or a denial is a door, a login
+# wall wants a person. Anything else that still needed a browser is not yet placed. A line that says so itself wins.
+BOUND_BY = ("person", "entropy", "door", "unplaced")
+# The outcomes of a site whose answers were right: only its calls count as answered. A no-results answer the node
+# counted as an error is still a right answer.
+RIGHT = ("pass", "pass_after_retry", "pass_after_judge", "pass_after_hands", "false_failure")
+
+
+def outcome_of(site, outcomes):
+    """What the run decided of the site a call went to. A route's site is a host of the site the run names
+    (`www.shop.example`, `api.shop.example` for `shop.example`), so the longest name it sits at or under decides."""
+    site = (site or "").lower()
+    under = [name for name in outcomes if site == name or site.endswith("." + name)]
+    return outcomes[max(under, key=len)] if under else None
+
+
+def bound_by(line, outcome):
+    said = line.get("bound_by")
+    if said in BOUND_BY:
+        return said
+    return {"blocked": "door", "requires_account": "person"}.get(outcome, "unplaced")
+
+
+def census(lines, outcomes=None, routes=None):
+    """Counts a run's calls by the highest rung each reached (made.jsonl: one line per call, `learn.rung`), and how
+    many answered with no browser process: coverage without a browser is browserless_answered / calls. `outcomes`
+    maps a site to what the run decided of it, and `routes` a route to the same for the site whose checks called it;
+    only a call of a site whose answers the run found right answered, whatever the call said of itself. The route
+    decides first: a site that sends its visitors to another host (a country's own) is still the site the run
+    asked. A call the run says nothing of, by route or by site, is taken at its word."""
+    outcomes = outcomes or {}
+    routes = routes or {}
+    by_rung = {str(r): 0 for r in range(6)}
+    answered = browserless_answered = model_calls = 0
+    browser_calls = []
+    for line in lines:
+        rung = line["rung"]
+        if not isinstance(rung, int) or not 0 <= rung <= 5:
+            raise ValueError(f"a call's rung is 0 to 5, not {rung!r}")
+        outcome = routes.get(line.get("route")) or outcome_of(line.get("site"), outcomes)
+        ok = bool(line.get("ok")) and (outcome is None or outcome in RIGHT)
+        by_rung[str(rung)] += 1
+        answered += ok
+        model_calls += int(line.get("model_requests", 0))
+        if rung <= 3:
+            browserless_answered += ok
+        else:
+            browser_calls.append({"case": line.get("site"), "route": line.get("route"), "rung": rung, "ok": ok, "bound_by": bound_by(line, outcome)})
+    return {
+        "calls": len(lines),
+        "answered": answered,
+        "browserless_answered": browserless_answered,
+        "by_rung": by_rung,
+        "browser_calls": browser_calls,
+        "model_calls": model_calls,
+    }
+
+
+def made_lines(home):
+    path = Path(home) / "made.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def command_census(args):
+    """One census over one run or several: each scratch node's calls, and what each run decided of its sites."""
+    lines = [line for home in args.node_home for line in made_lines(home)]
+    if not lines:
+        print(f"no calls in {', '.join(str(Path(h) / 'made.jsonl') for h in args.node_home)}", file=sys.stderr)
+        return 1
+    outcomes, routes = {}, {}
+    for out in args.out or []:
+        for s in load(out, {"sites": []})["sites"]:
+            outcomes[s["site"]] = judge_site(s.get("checks", []), retried=bool(s.get("retried_timeout")))
+            for check in s.get("checks", []):
+                if check.get("route_id"):
+                    routes[check["route_id"]] = outcomes[s["site"]]
+    result = census(lines, outcomes, routes)
+    result["from"] = {"node_home": [str(h) for h in args.node_home], "run": args.out, "commit": args.commit}
+    result["sites"] = outcomes
+    Path(args.census).write_text(json.dumps(result, indent=1) + "\n")
+    share = result["browserless_answered"] / result["calls"]
+    print(f"{result['calls']} calls, {result['browserless_answered']} answered with no browser ({share:.1%}); by rung {result['by_rung']}")
+    return 0
+
+
 def command_walks(args):
     lines = Path(args.node_log).read_text(errors="replace").splitlines()
     kept = keep_walks(lines, args.walks, args.corpus)
@@ -1915,6 +2149,13 @@ def main(argv=None):
     compared.add_argument("--out", required=True)
     compared.add_argument("--summary")
     compared.set_defaults(func=command_compare)
+
+    counted = commands.add_parser("census")
+    counted.add_argument("--node-home", required=True, action="append", help="a scratch node's home: its made.jsonl is what is counted (repeat for several runs)")
+    counted.add_argument("--out", action="append", help="a run's results, so only the calls of sites it found right count as answered (repeat for several runs)")
+    counted.add_argument("--commit", help="the commit the node was built from")
+    counted.add_argument("--census", required=True, help="where the counts are written")
+    counted.set_defaults(func=command_census)
 
     walks = commands.add_parser("walks", help="keep a run's walks as a corpus the learner reads again offline")
     walks.add_argument("--node-log", required=True)

@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(time_it_carries("https://a.example/api", Some(r#"{"ts":1794402610}"#), &[]), Some(1_794_402_610_000));
         assert_eq!(time_it_carries("https://a.example/api?t=1794402610160&u=1794402699999", None, &[]), None, "two times say nothing");
         assert_eq!(time_it_carries("https://a.example/api?id=17944026101601&v=3.14", None, &[]), None, "an id is no time");
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             return;
         }
         let program = "function sign(ctx) { var tk = (document.cookie.match(/tk=([^;]+)/) || [])[1]; return md5(tk + '&' + Date.now() + '&' + ctx.body); }";
@@ -484,7 +484,7 @@ mod tests {
     /// the document. A read nothing answered is named, and a program that then fails says so in its error.
     #[test]
     fn a_program_says_what_it_read_and_what_nothing_answered() {
-        if crate::sandbox::runtime().is_none() {
+        if !crate::sandbox::available() {
             return;
         }
         let storage: crate::sandbox::Storage = serde_json::from_value(serde_json::json!({ "local": { "deviceId": "d-7f3a" } })).unwrap_or_default();
