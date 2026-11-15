@@ -1133,8 +1133,9 @@ fn try_launch_chrome(chrome_path: &Path, options: &LaunchOptions) -> Result<Chro
     if profile_held(&user_data_dir) {
         cleanup_temp_dir(&temp_user_data_dir);
         return Err(format!(
-            "the profile at {} is already open in a running browser: close that browser, or connect to it",
-            user_data_dir.display()
+            "the profile at {} is already open in a running browser{}: close that browser, or connect to it",
+            user_data_dir.display(),
+            lock_holder(&user_data_dir).map(|h| format!(" ({h})")).unwrap_or_default()
         ));
     }
 
@@ -1318,7 +1319,7 @@ fn wait_for_devtools(
                 remember_devtools(user_data_dir, &url);
                 return Ok(url);
             }
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e)) => return Err(said_of_lock(user_data_dir, e)),
             Err(_) => {}
         }
         if let Some((port, ws_path)) = read_devtools_active_port(user_data_dir)
@@ -1329,7 +1330,7 @@ fn wait_for_devtools(
         if let Ok(Some(status)) = child.try_wait() {
             // The reader may still hold Chrome's last words.
             if let Ok(Err(e)) = heard.recv_timeout(Duration::from_millis(200)) {
-                return Err(e);
+                return Err(said_of_lock(user_data_dir, e));
             }
             let code = status
                 .code()
@@ -1354,6 +1355,79 @@ fn remember_devtools(user_data_dir: &Path, ws_url: &str) {
         user_data_dir.join("DevToolsActivePort"),
         format!("{port}\n/{path}\n"),
     );
+}
+
+/// Who Chrome's lock on a profile names, as the lock's link says it (`<host>-<pid>`): the process on this machine and
+/// what it is now, or the other machine. `None` when the profile has no lock.
+#[cfg(unix)]
+fn lock_holder(user_data_dir: &Path) -> Option<String> {
+    let link = std::fs::read_link(user_data_dir.join("SingletonLock")).ok()?;
+    let link = link.to_string_lossy().into_owned();
+    let (host, pid) = link.rsplit_once('-')?;
+    let pid: u32 = pid.parse().ok()?;
+    Some(holder_said(host, pid, &this_host(), process_name(pid)))
+}
+
+#[cfg(not(unix))]
+fn lock_holder(_user_data_dir: &Path) -> Option<String> {
+    None
+}
+
+/// This machine's name, as Chrome writes it into a profile's lock.
+#[cfg(unix)]
+fn this_host() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .or_else(|_| {
+            std::process::Command::new("uname").arg("-n").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The program process `pid` runs, while it runs. `None` once it has gone, or where the system won't say.
+#[cfg(unix)]
+fn process_name(pid: u32) -> Option<String> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let program = cmdline.split(|b| *b == 0).next().filter(|p| !p.is_empty())?;
+    let program = String::from_utf8_lossy(program).into_owned();
+    Some(Path::new(&program).file_name().map_or(program.clone(), |n| n.to_string_lossy().into_owned()))
+}
+
+/// The holder of a lock made by process `pid` on `host`, said from this machine, `here`, where that process now runs
+/// `name` (none once it has gone).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn holder_said(host: &str, pid: u32, here: &str, name: Option<String>) -> String {
+    if !here.is_empty() && host != here {
+        return format!("locked by process {pid} on another machine, {host}; this one is {here}");
+    }
+    match name {
+        Some(name) => format!("locked by process {pid}, {name}"),
+        None => format!("locked by process {pid}, which has stopped"),
+    }
+}
+
+/// A launch Chrome refused because its profile is locked, said as which folder and which process: Chrome's own words
+/// name a lock file deep in its log, or a process number with no word of what it is. Another error goes as it came.
+fn said_of_lock(user_data_dir: &Path, error: String) -> String {
+    let lower = error.to_lowercase();
+    if !(lower.contains("singletonlock") || lower.contains("processsingleton") || lower.contains("profile appears to be in use")) {
+        return error;
+    }
+    let holder = lock_holder(user_data_dir);
+    let next = match holder.as_deref() {
+        Some(h) if h.contains("another machine") => format!(
+            "if no browser runs there on this profile, remove {} and try again",
+            user_data_dir.join("SingletonLock").display()
+        ),
+        Some(h) if h.ends_with("has stopped") => "the lock is what a browser that stopped left: try again".to_string(),
+        Some(_) => "another browser started on this profile, at the same moment or before: close it, or wait for it to finish, and try again".to_string(),
+        None => "the lock is gone now: try again".to_string(),
+    };
+    format!(
+        "the browser profile at {} is {}: {next}\n{error}",
+        user_data_dir.display(),
+        holder.unwrap_or_else(|| "locked by another browser".to_string()),
+    )
 }
 
 fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
@@ -2363,6 +2437,30 @@ mod reattach_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// UNB-145: a launch refused for a locked profile says which folder, and which process holds it, from the lock's
+    /// link: a process on this machine by its program, one that stopped, or another machine.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_profile_names_its_folder_and_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = this_host();
+        let chrome = "Chrome exited before providing DevTools URL\nChrome stderr:\n  [1:1:ERROR:chrome/browser/process_singleton_posix.cc:349] Failed to create /p/SingletonLock: File exists (17)";
+        let lock = dir.path().join("SingletonLock");
+        std::os::unix::fs::symlink(format!("{here}-{}", std::process::id()), &lock).unwrap();
+        let said = said_of_lock(dir.path(), chrome.to_string());
+        let me = process_name(std::process::id()).unwrap();
+        assert!(said.starts_with(&format!("the browser profile at {} is locked by process {}, {me}:", dir.path().display(), std::process::id())), "{said}");
+        assert!(said.contains("another browser started on this profile") && said.ends_with(chrome), "{said}");
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(format!("{here}-999999999"), &lock).unwrap();
+        assert!(said_of_lock(dir.path(), chrome.into()).contains("locked by process 999999999, which has stopped: the lock is what a browser that stopped left"));
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("otherbox-4242", &lock).unwrap();
+        let said = said_of_lock(dir.path(), "The profile appears to be in use by another Chromium process (4242) on another computer (otherbox).".into());
+        assert!(said.contains("locked by process 4242 on another machine, otherbox") && said.contains(&format!("remove {}", lock.display())), "{said}");
+        assert_eq!(said_of_lock(dir.path(), "Missing X server or $DISPLAY".into()), "Missing X server or $DISPLAY", "another failure goes as it came");
+    }
     /// A new profile starts with the prompts off, an old one has them turned off with everything else it held left alone,
     /// and preferences that don't read are left to Chrome.
     #[test]
