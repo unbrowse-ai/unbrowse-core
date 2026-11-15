@@ -286,8 +286,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
     };
     // A walk that failed says what the site said to a plain request for the page, when it refused it.
-    let learned = learned.map_err(|why| match (&why, &refusal) {
-        (Unlearned::Hands(_) | Unlearned::Loading, Some(said)) => Unlearned::Hands(format!("{why}; {said}")),
+    let learned = learned.map_err(|why| match &refusal {
+        Some(said) if why.for_hands() => why.and(said),
         _ => why,
     });
     // A read-only goal that could only learn a write (e.g. a background admin POST) is not answered by it: the write
@@ -414,19 +414,19 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Unwalkable(why)) => return Err(Failed::new(StatusCode::BAD_REQUEST, why, Said::new(Outcome::NotAllowed, "learn.unwalkable"))),
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
-        Err(_) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => {
-            return Err(Failed::new(StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED, Said::new(Outcome::Stopped, "ask.stop")))
-        }
-        // Loading the page doesn't answer the goal by itself: it needs clicks or typing. The agent drives it from
-        // here, in the node's browser, and every step it takes is learned from.
+        Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
+        // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in
+        // the way, or the site's door held (`learn::stood_in_the_way`). The agent drives it from here, in the node's
+        // browser, and every step it takes is learned from.
         Err(why) if body.many => {
+            let said = hands_said(&why, &goal, &url, None, false);
             let mut reply = json!({ "how": "browse", "why": why.to_string(),
                 "note": "This page needs clicks or typing: ask unbrowse_do for it alone, with its url, and it opens in the node's browser." });
-            Said::new(Outcome::NeedsHands, "unread").then("unbrowse_do", json!({ "goal": goal, "url": url })).put(&mut reply);
+            said.put(&mut reply);
             reply
         }
-        Err(why) => {
-            let why = why.to_string();
+        Err(unlearned) => {
+            let why = unlearned.to_string();
             // A browser that can't open the page either says so beside why it was opened, which is the part that helps.
             let said = |(status, e): Fail| (status, format!("{why}; and the page couldn't be opened: {e}"));
             ready(node, crate::browsers::Need::Hands, browser).await?;
@@ -435,7 +435,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             let page = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), String::new(), &body.session).await?;
             let mut reply = json!({ "how": "browse", "site": site, "page": page["output"], "why": why,
                     "note": "The page is open in the node's browser. Drive it with unbrowse_browse (click, fill, press): the call your steps send becomes a route, named in the reply's learned, and next time unbrowse_do calls it." });
-            Said::new(Outcome::NeedsHands, "unread").then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })).put(&mut reply);
+            let owner = crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
+            hands_said(&unlearned, &goal, &url, Some(&site), owner).put(&mut reply);
             reply
         }
     };
@@ -459,6 +460,44 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         reply["payment_refused"] = u;
     }
     Ok(reply)
+}
+
+/// What a page that wasn't answered by loading it came to, and the call to make next: the page itself, open in the
+/// node's browser (`site`) or to be asked for alone; the site's check, for the agent's own eyes; the owner's sign-in,
+/// where the owner can be asked (`owner`, as `unbrowse_whoami` says it); a door that held, nothing.
+pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&str>, owner: bool) -> Said {
+    let (outcome, from) = why.outcome();
+    let said = Said::new(outcome, from);
+    match (outcome, site) {
+        (Outcome::Challenge, _) => {
+            let mut look = json!({ "action": "look", "url": url });
+            if let Some(site) = site {
+                look["site"] = json!(site);
+            }
+            said.then("unbrowse_challenge", look)
+        }
+        (Outcome::Refused, _) => said,
+        (Outcome::NeedsPerson, Some(site)) if owner => {
+            said.then("unbrowse_browse", json!({ "do": ["ask_owner", format!("sign in to {site}: it sent the page to its sign-in")], "site": site }))
+        }
+        (Outcome::NeedsPerson, Some(_)) => said,
+        (_, Some(site)) => said.then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
+        (_, None) => said.then("unbrowse_do", json!({ "goal": goal, "url": url })),
+    }
+}
+
+/// What an ask its agent gave up on answers: stopped, unless the walk had already read what stood in its way (a
+/// check, a sign-in, a door), which is said as itself. Either way what the walk met stays in `why`, and nothing more
+/// is opened for it.
+pub(super) fn stopped(why: &Unlearned, url: &str) -> Failed {
+    let stop = agent_browser_core::session::STOPPED;
+    let said = match why {
+        Unlearned::Door(..) | Unlearned::SignIn(..) | Unlearned::Check(..) => hands_said(why, "", url, None, false),
+        _ => Said::new(Outcome::Stopped, "ask.stop"),
+    };
+    let mut failed = Failed::new(StatusCode::REQUEST_TIMEOUT, stop, said);
+    failed.why = Some(why.to_string()).filter(|w| !w.ends_with(stop));
+    failed
 }
 
 /// What one ask of the ladder is: what a route's answer is read against.

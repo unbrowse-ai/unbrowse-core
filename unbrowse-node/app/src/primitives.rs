@@ -875,7 +875,7 @@ pub fn run_row(base: &str, row: &Row) -> Result<(), String> {
         store::save_settings(&settings)?;
         a_rows_browser();
         return match learn::learn_goal(&walks, &format!("{base}{}?q={WALKED}", row.page), "search items") {
-            Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_)) => Ok(()),
+            Err(learn::Unlearned::Loading | learn::Unlearned::Hands(_) | learn::Unlearned::Door(..) | learn::Unlearned::SignIn(..) | learn::Unlearned::Check(..)) => Ok(()),
             Err(other) => Err(format!("it was refused for another reason: {other}")),
             Ok((route, _)) => Err(format!("the node kept a route ({} {}) for a page only a person passes", route.method, route.path)),
         };

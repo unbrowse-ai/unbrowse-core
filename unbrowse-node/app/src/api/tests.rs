@@ -2484,3 +2484,26 @@ fn a_warm_call_reads_its_outcome_from_its_own_answer() {
     crate::apischema::check(&crate::apischema::r("CallResult"), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// An ask stopped while its walk stood at a check is said as the check: the walk's capture shows the page it was on,
+/// and the reply names a challenge with the call that meets it, the check in `why`, never only "stopped".
+#[test]
+fn a_walk_stopped_on_a_challenge_is_said_as_the_check_not_a_timeout() {
+    let url = "https://shop.example/items?q=lamp";
+    let page = |body: &str| unbrowse_learn::trace::Exchange {
+        method: "GET".into(), url: url::Url::parse(url).unwrap(), request_headers: Vec::new(), request_body: None, status: 200, response_headers: Vec::new(),
+        response_body: Some(body.into()), response_mime: "text/html".into(), resource_type: Some("Document".into()), main_frame: Some(true),
+    };
+    let check = unbrowse_learn::trace::Trace { exchanges: vec![page("<html><head><script src=\"/check.js\"></script></head><body><p>One moment.</p></body></html>")], inputs: Vec::new() };
+    let stop = agent_browser_core::session::STOPPED;
+    let met = crate::learn::walk_failed(stop, format!("the walk failed: {stop}"), Some(&check), url);
+    let (_, body) = answer_of(&goal::stopped(&met, url));
+    assert_eq!((body["outcome"].as_str(), body["outcome_from"].as_str()), (Some("challenge"), Some("challenge.asks_a_person")), "{body}");
+    assert_eq!(body["next"], json!({ "tool": "unbrowse_challenge", "args": { "action": "look", "url": url } }), "{body}");
+    assert!(body["why"].as_str().unwrap().contains("asks for a person"), "the check stays in why: {body}");
+    // A walk stopped with nothing read is stopped, and says no more.
+    let plain = unbrowse_learn::trace::Trace { exchanges: vec![page("<html><body><h1>Lamps</h1><a href=\"/a\">a</a><p>Four lamps</p></body></html>")], inputs: Vec::new() };
+    let cut = crate::learn::walk_failed(stop, format!("the walk failed: {stop}"), Some(&plain), url);
+    let (status, body) = answer_of(&goal::stopped(&cut, url));
+    assert_eq!((status, body["outcome"].as_str(), body.get("why")), (StatusCode::REQUEST_TIMEOUT, Some("stopped"), None), "{body}");
+}
