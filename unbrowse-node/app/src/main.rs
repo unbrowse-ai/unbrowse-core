@@ -271,22 +271,18 @@ fn replaced_account(account: &str, previous: &str) -> String {
     format!("{account}.replaced.{previous}")
 }
 
-/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
-/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
+/// Where the vault keeps logins' secrets: sealed under the root key in the node's home (`vault::Keep`), wherever the root
+/// key is kept, so the system's keystore holds one item of the node's, the root key. A node still waiting on the
+/// Keychain for its key keeps nothing until it has it.
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
-    if root_in_file() {
-        return vault::Keep::sealed(DEV, keys?, &store::home());
-    }
-    Ok(vault::Keep::keychain(DEV))
+    vault::Keep::sealed(DEV, keys?, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    if root_in_file() {
-        open_identity(keys.as_ref())?;
-    }
+    open_identity(keys.as_ref())?;
     vault_keep(Ok(keys.as_ref()))
 }
 
@@ -3188,6 +3184,11 @@ fn listening_here(port: u16) -> bool {
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
 ///   unbrowse-node vault import <export | ->             a browser's or password manager's export: passwords from a
 ///                                                       CSV or JSON, and passkeys from a JSON that holds them
+///   unbrowse-node vault move <site> | card <label> | --all
+///                                                       seals what an earlier node kept in the system's keystore,
+///                                                       one item per secret: the system may ask once for each
+///   unbrowse-node vault tidy [--yes]                    lists, then with --yes removes, the keystore items whose
+///                                                       secret is sealed now and matches
 ///
 /// A site's cookies are `unbrowse-node session …`.
 fn vault_cli(args: &[String]) -> i32 {
@@ -3218,8 +3219,8 @@ fn vault_cli(args: &[String]) -> i32 {
             let mut password = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut password) {
                 Ok(_) => cli_vault_keep()
-                    .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You").map(|l| (l, k.is_sealed())))
-                    .map(|(l, sealed)| println!("added vault:{}:{} ({})", l.site, l.account, kept_where(sealed))),
+                    .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You"))
+                    .map(|l| println!("added vault:{}:{} ({KEPT_WHERE})", l.site, l.account)),
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
@@ -3233,8 +3234,12 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
+        ("move", 2) if a(1) == "--all" => vault_move_cli(vault::Which::All),
+        ("move", 3) if a(1) == "card" => vault_move_cli(vault::Which::Card(a(2))),
+        ("move", 2) => vault_move_cli(vault::Which::Site(a(1))),
+        ("tidy", 1 | 2) => vault_tidy_cli(args.get(1).map(String::as_str) == Some("--yes")),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) | move <site> | move card <label> | move --all (seal secrets an earlier node kept in the system's keystore: it may ask once for each) | tidy [--yes] (remove keystore items whose secret is sealed now and matches) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3288,7 +3293,7 @@ fn card_add_cli(label: &str) -> Result<(), String> {
     let keep = cli_vault_keep()?;
     let c = vault::add_card(&keep, label, &card, codes, "You")?;
     let code = if c.code { "and :cvv, and each checkout asks you first" } else { "and each checkout asks you first; the vault keeps no security code, so you type it on the page (`unbrowse-node vault card codes` says how to keep them)" };
-    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, KEPT_WHERE, c.label);
     Ok(())
 }
 
@@ -3341,8 +3346,61 @@ fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
 }
 
 /// Where a stored password went, as the owner is told.
-fn kept_where(sealed: bool) -> &'static str {
-    if sealed { "sealed in the vault under this node's key" } else { "stored in the system's keystore" }
+const KEPT_WHERE: &str = "sealed in the vault under this node's key";
+
+/// `vault move`: seals what `which` names that an earlier node kept in the system's keystore, and says what it did by
+/// name, never a secret.
+fn vault_move_cli(which: vault::Which) -> Result<(), String> {
+    let keep = cli_vault_keep()?;
+    let r = vault::move_into_sealed(&keep, which);
+    for n in &r.moved {
+        println!("moved {n}: sealed in the vault now");
+    }
+    for n in &r.sealed {
+        println!("{n} was sealed already");
+    }
+    for n in &r.none {
+        println!("{n} is in neither the vault nor the system's keystore");
+    }
+    for (n, why) in &r.unread {
+        println!("{n} didn't move: {why}");
+    }
+    if r.moved.is_empty() && r.sealed.is_empty() && r.none.is_empty() && r.unread.is_empty() {
+        println!("the vault has nothing of that to move");
+    }
+    if !r.moved.is_empty() {
+        println!("the system's keystore still holds what moved: `unbrowse-node vault tidy` lists those items, and `vault tidy --yes` removes them");
+    }
+    if r.unread.is_empty() { Ok(()) } else { Err(format!("{} didn't move", r.unread.len())) }
+}
+
+/// `vault tidy`: lists the keystore items it would remove; with `--yes`, removes each whose secret is sealed now and
+/// matches it, and leaves the rest.
+fn vault_tidy_cli(yes: bool) -> Result<(), String> {
+    let keep = cli_vault_keep()?;
+    if !yes {
+        let list = vault::tidy_list(&keep);
+        if list.is_empty() {
+            println!("nothing to tidy: no secret of the vault is sealed yet");
+            return Ok(());
+        }
+        println!("these secrets are sealed in the vault; `vault tidy --yes` removes the item each may still have in the system's keystore, under either build's name, once it has checked the item holds the same secret (the system may ask for each):");
+        for n in &list {
+            println!("  {n}");
+        }
+        return Ok(());
+    }
+    let t = vault::tidy(&keep);
+    for n in &t.removed {
+        println!("removed the keystore item of {n}");
+    }
+    for n in &t.none {
+        println!("{n} has no item in the system's keystore");
+    }
+    for (n, why) in &t.left {
+        println!("left the keystore item of {n}: {why}");
+    }
+    Ok(())
 }
 
 /// A file's text, or stdin's for `-`. Held in memory that is wiped when it is dropped: an export is every password.
@@ -3379,7 +3437,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
         println!(
             "imported {} logins ({}; {} with a one-time code key); {} already in the vault",
             logins.added,
-            kept_where(keep.is_sealed()),
+            KEPT_WHERE,
             logins.codes,
             logins.known
         );

@@ -26,7 +26,8 @@ Many routes need the node to be **signed in** to a site. The vault holds what th
 - **Sessions**: a site's cookies, kept per host. The first call to a site walks it once and keeps the session; after
   that, calls run signed in.
 - **Logins**: a site's username and password. A **derived** password is made from the vault key, the site and a
-  counter, and is never stored; a **stored** password lives in the keystore. A login can keep a site's **two-step code
+  counter, and is never stored; a **stored** password is sealed under the root key in the node's folder,
+so the system's keystore holds one item, the root key ([ARCHITECTURE.md §6](../ARCHITECTURE.md#6-keys-and-the-vault)). A login can keep a site's **two-step code
   key**, so an agent fills the one-time code by reference too.
 - **Passkeys**: when the node signs in with a vault login and the site offers a passkey, the node keeps it, sealed under
   the root key, and answers the prompt itself.
