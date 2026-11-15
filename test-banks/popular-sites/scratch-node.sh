@@ -33,7 +33,9 @@
 # can't turn off, each hold logged as HELD_: asking a site again in a clean browser after it refused (`Next::Clean`), the
 # background try that clicks a learned page's controls (`try_the_page`), and every command to the browser program but
 # `close`, which is how a walk falls back after a refusal and how a failed walk hands its page over (`browse_<site>`). For
-# a run that takes a wall as a fail. CLEF_OPT_IN=1 lets a node without MODEL_BASE look for the owner's Clef key in the
+# a run that takes a wall as a fail. RELEASE_BUILD=1 lets NODE be a release build, on Linux only, for checking the programs
+# a release candidate ships: the node is told to keep its root key in a file in its own folder (`UNBROWSE_ROOT_KEY_FILE`),
+# so it asks the system's keystore for nothing. On macOS a release build stays refused. CLEF_OPT_IN=1 lets a node without MODEL_BASE look for the owner's Clef key in the
 # Keychain; without it the node gets a placeholder key and a model address where nothing listens, and the rule decides.
 set -eu
 
@@ -51,9 +53,14 @@ port=${PORT:-17810}
 headed=${ALLOW_HEADED:-0}
 
 # Nothing below may reach the owner's node or their keys, so all of it is checked before anything is written.
+release=
 case "$node" in
   */debug/*) ;;
-  *) refuse "NODE must be a debug build: a macOS release build takes the owner's Keychain root key ($node)" ;;
+  *)
+    [ "${RELEASE_BUILD:-}" = 1 ] || refuse "NODE must be a debug build: a macOS release build takes the owner's Keychain root key ($node)"
+    [ "$(uname -s)" = Linux ] || refuse "RELEASE_BUILD=1 is for Linux only: a macOS release build takes the owner's Keychain root key ($node)"
+    release=1
+    ;;
 esac
 case "$port" in
   *[!0-9]* | 0*) refuse "PORT must be a number with no leading zero, not $port" ;;
@@ -115,7 +122,7 @@ done
 in_scratch() {
   ${in_place:+exec} env -i HOME="$dir/home" UNBROWSE_HOME="$home" TMPDIR="$dir/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     UNBROWSE_BROWSER="$dir/guard-browser" UNBROWSE_DEVNET_PORT=$((port + 1)) UNBROWSE_DEVNET_FORK=none \
-    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$home/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_A:+UNBROWSE_ARM_A=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1 UNBROWSE_NO_RECHECK=1 UNBROWSE_NO_HEAL=1 UNBROWSE_NO_AGAIN=1 UNBROWSE_NO_PAGE_VALUES=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
+    UNBROWSE_TELEMETRY=0 UNBROWSE_REPORTS=0 ${release:+UNBROWSE_ROOT_KEY_FILE=1} ${signing:+SIGNING_PROGRAM="$signing"} ${dom:+UNBROWSE_DOM_MODULE="$dom"} ${SIGN_DEBUG:+UNBROWSE_SIGN_DEBUG=1} ${SENT_LOG:+UNBROWSE_SENT_LOG="$home/sent.jsonl"} ${SECOND_WALK:+UNBROWSE_SECOND_WALK=1} ${LEARN_BY_EXAMPLE:+UNBROWSE_LEARN_BY_EXAMPLE=1} ${FILL_BODY:+UNBROWSE_FILL_BODY=1} ${FILL_SHADOW:+UNBROWSE_FILL_SHADOW=1} ${ARM_A:+UNBROWSE_ARM_A=1} ${ARM_B:+UNBROWSE_CONFIRM_BY_USE=1 UNBROWSE_NO_SECOND_LOOK=1 UNBROWSE_NO_NONSENSE=1 UNBROWSE_NO_SHRINK=1 UNBROWSE_NO_TRY=1 UNBROWSE_NO_PAGING=1 UNBROWSE_NO_RECHECK=1 UNBROWSE_NO_HEAL=1 UNBROWSE_NO_AGAIN=1 UNBROWSE_NO_PAGE_VALUES=1} ${PROPOSE_PROGRAM:+UNBROWSE_PROPOSE_PROGRAM="$PROPOSE_PROGRAM"} ${headed:+"UNBROWSE_HEADLESS=$([ "$headed" = 1 ] && echo 0 || echo 1)"} ${model_base:+TYPESAFE_API_BASE="$model_base" TYPESAFE_API_KEY=placeholder TYPESAFE_MODEL=placeholder} "$@"
 }
 
 settings() {
