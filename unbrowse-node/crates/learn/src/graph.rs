@@ -174,6 +174,64 @@ pub struct Held {
     /// Its text in the recorded value.
     pub sits: String,
     pub written: Written,
+    /// The longer value is that text encoded again (`learn.derivation`): the caller's value sits in what it decodes
+    /// to, and a call encodes it back the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<Wrap>,
+}
+
+/// How a page encoded a text before sending it: base64 in either alphabet, padded or not. A page packs a search into
+/// JSON and sends that encoded, so the caller's word is in no value the request shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wrap {
+    Base64,
+    Base64NoPad,
+    Base64Url,
+    Base64UrlNoPad,
+}
+
+impl Wrap {
+    /// In the order a value is tried. One value cannot always say which it is (a text whose length needs no padding
+    /// reads the same padded or not), so the commoner way of each alphabet comes first: the browser's own encoder
+    /// pads, and the address-safe alphabet is mostly sent bare.
+    const ALL: [Wrap; 4] = [Wrap::Base64, Wrap::Base64UrlNoPad, Wrap::Base64NoPad, Wrap::Base64Url];
+
+    fn engine(self) -> base64::engine::GeneralPurpose {
+        use base64::engine::general_purpose as b64;
+        match self {
+            Wrap::Base64 => b64::STANDARD,
+            Wrap::Base64NoPad => b64::STANDARD_NO_PAD,
+            Wrap::Base64Url => b64::URL_SAFE,
+            Wrap::Base64UrlNoPad => b64::URL_SAFE_NO_PAD,
+        }
+    }
+
+    /// The text `value` holds, when it is that text encoded this way.
+    pub fn open(self, value: &str) -> Option<String> {
+        use base64::Engine;
+        String::from_utf8(self.engine().decode(value).ok()?).ok()
+    }
+
+    /// `text` encoded this way.
+    pub fn close(self, text: &str) -> String {
+        use base64::Engine;
+        self.engine().encode(text)
+    }
+
+    /// The encoding a value is in, and the text it holds: read from the value alone. It is long enough to hold
+    /// something, decodes to text a person could read (no control characters), and encodes back to itself exactly, so
+    /// a word or an id that merely fits the alphabet is not taken for one.
+    pub fn of(value: &str) -> Option<(Wrap, String)> {
+        if value.len() < 16 {
+            return None;
+        }
+        Wrap::ALL.into_iter().find_map(|w| {
+            let text = w.open(value)?;
+            let readable = !text.is_empty() && text.chars().all(|c| !c.is_control() || c.is_whitespace());
+            (readable && w.close(&text) == value).then_some((w, text))
+        })
+    }
 }
 
 /// How a value is written where it sits, so a new one goes in the same way.
@@ -287,12 +345,27 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
             .filter(|i| !i.secret && i.value != slot.value && i.value.chars().count() >= 2 && i.value.eq_ignore_ascii_case(core))
             .take(1)
             // As it is: a piece of an address is escaped when the address is written.
-            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Plain })
+            .map(|i| Held { loc: slot.loc.clone(), input: i.name.clone(), sits: core.to_string(), written: Written::Plain, inside: None })
             .collect();
     }
     if !matches!(slot.loc, Loc::Query(_) | Loc::Form(_) | Loc::Json(_) | Loc::Header(_)) {
         return Vec::new();
     }
+    let held = held_in_text(&slot.loc, &slot.value, inputs, None);
+    if !held.is_empty() {
+        return held;
+    }
+    // Nothing of the caller's shows in the value as sent: it may be a text encoded again, with their word inside it.
+    match Wrap::of(&slot.value) {
+        Some((wrap, text)) => held_in_text(&slot.loc, &text, inputs, Some(wrap)),
+        None => Vec::new(),
+    }
+}
+
+/// The caller's values in `value`, the text of the slot at `loc` (as sent, or as what it decodes to: `inside`).
+fn held_in_text(loc: &Loc, value: &str, inputs: &[crate::trace::Input], inside: Option<Wrap>) -> Vec<Held> {
+    let slot = Slot { loc: loc.clone(), value: value.to_string() };
+    let slot = &slot;
     let json = serde_json::from_str::<Value>(&slot.value).is_ok_and(|v| v.is_object() || v.is_array());
     let address = slot.value.starts_with('/') || slot.value.contains("://") || slot.value.contains('=');
     let mut out = Vec::new();
@@ -315,7 +388,7 @@ fn held_in(slot: &Slot, inputs: &[crate::trace::Input]) -> Vec<Held> {
         forms.dedup_by(|a, b| a.0 == b.0);
         for (sits, written) in forms {
             if !stands_in(&slot.value, &sits).is_empty() && !out.iter().any(|h: &Held| h.sits == sits) {
-                out.push(Held { loc: slot.loc.clone(), input: i.name.clone(), sits, written });
+                out.push(Held { loc: slot.loc.clone(), input: i.name.clone(), sits, written, inside });
             }
         }
     }
@@ -392,6 +465,11 @@ pub struct Graph {
     /// refusal as the site drifting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<Door>,
+    /// The steps, by their exchange, that are pages the browser went to, answered by the state they embed: each is
+    /// asked for as a page, though its reply holds JSON. The classifier marks none; a body said as a graph does
+    /// (`body::to_graph`), for a step the body asks for as a page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visited: Vec<usize>,
 }
 
 /// The origin (scheme and host, and a port that isn't the scheme's) of `page`, if it is a web address.
@@ -623,7 +701,9 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
         exchanges: kept.iter().filter_map(|&i| t.exchanges.get(i).cloned()).collect(),
         inputs: t.inputs.clone(),
     };
-    let cleaned: Vec<Trace> = cleaned.iter().map(reduce).collect();
+    // The first walk is cut to the calls a route may hold. A second walk is another visit, its calls in their own
+    // order and number: it is read as it stands, and each call of the first finds its own there (`align`).
+    let cleaned: Vec<Trace> = cleaned.iter().enumerate().map(|(n, t)| if n == 0 { reduce(t) } else { t.clone() }).collect();
     let traces = cleaned.as_slice();
     // From here the traces are fixed until the graph is built: each response's values are read once.
     let _memo = crate::provenance::Memo::start();
@@ -833,7 +913,7 @@ pub fn build(traces: &[Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<
 /// when that state holds what the page shows (`page::answer`). A page whose state is a scrap of config (search
 /// parameters, a phrasebook) answers with the page read, as the learner judged it, and keeps no shape: kept, the scrap's
 /// would make every call answer with the scrap.
-fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> {
+pub(crate) fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> {
     let body = ex.response_body.as_deref()?;
     let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
     if crate::page::is_markup(content_type, body) && serde_json::from_str::<Value>(body).is_err() {
@@ -849,7 +929,7 @@ fn answer_shape(ex: &Exchange, inputs: &[crate::trace::Input]) -> Option<Value> 
 }
 
 /// Whether a route that targets `ex` answers with the page read rather than a state it embeds (`page::answer_asked`).
-fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
+pub(crate) fn reads_page(ex: &Exchange, inputs: &[crate::trace::Input]) -> bool {
     let Some(body) = ex.response_body.as_deref() else { return false };
     let content_type = ex.response_header("content-type").unwrap_or(&ex.response_mime);
     let asked: Vec<&str> = inputs.iter().filter(|i| !i.secret).map(|i| i.value.as_str()).collect();
@@ -931,7 +1011,7 @@ fn pages_read(t: &Trace, goal: usize) -> BTreeSet<usize> {
 
 /// The trace without its front door, read against the site the walk landed on. The goal always stays: a door
 /// that would swallow it is no door of this route's.
-fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
+pub(crate) fn without_its_door(t: &Trace, is_target: &impl Fn(&Exchange) -> bool) -> Trace {
     let Some(site) = crate::walk::landed_site(t) else { return t.clone() };
     let door = t.door(&site);
     match t.exchanges.iter().rposition(is_target) {
@@ -1052,11 +1132,18 @@ fn handed_over(a: &Trace, i: usize) -> Option<Origin> {
 /// Whether the walk's browser held a cookie of this name with this value by exchange `i`: the session's own value, which
 /// the jar carries from the walk and a call sends, rather than one the page's code makes.
 fn held_under(a: &Trace, i: usize, name: &str, value: &str) -> bool {
-    a.exchanges.iter().take(i + 1).rev().any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
+    // Only a cookie the browser sent this call's own host: the jar a route runs with is that host's, and a cookie
+    // the page's site keeps for another of its hosts is not in it. The page read such a value in its own code and
+    // wrote it into the call; named as the session's, it would be looked for in a jar that never held it and the
+    // call would go out without it.
+    let host = a.exchanges.get(i).and_then(|e| e.url.host_str());
+    a.exchanges.iter().take(i + 1).rev().filter(|e| e.url.host_str() == host).any(|e| e.cookies().iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value))
 }
 
 fn classify(a: &Trace, b: Option<&Trace>, i: usize, j: Option<usize>, host: Option<&str>, walk: &Walk) -> Vec<Field> {
-    let b_slots: Option<Vec<Slot>> = b.map(|b| j.map(|j| slots(&b.exchanges[j])).unwrap_or_default());
+    // A call the second walk never made is seen once: nothing there says its values moved, and reading every one of
+    // them as missing would call each a thing the page computes.
+    let b_slots: Option<Vec<Slot>> = b.and_then(|b| j.map(|j| slots(&b.exchanges[j])));
     let all = slots(&a.exchanges[i]);
     let mut fields: Vec<Field> = all
         .iter()
@@ -1213,6 +1300,15 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
     }
     let Some(in_b) = in_b else { return classify_single(a, i, value, host) };
     let same = in_b == Some(value);
+    if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() && value.len() >= 20 {
+        eprintln!("   [class] {} | there {:?} | origin {:?} | static {:?}", value.chars().take(40).collect::<String>(), in_b.map(|v| v.chars().take(40).collect::<String>()), find_origin_on(a, i, value, host).map(|o| o.url), find_in_static(a, i, value).map(|o| o.url));
+    }
+    // A second walk for another word moves every value that holds the word (a referer, the page's own address sent
+    // along): that is the caller's value moving, not the page computing. Such a value is read as one sighting reads
+    // it, and the word inside it is written where it sits.
+    if !same && holds_an_input(a, value) {
+        return classify_single(a, i, value, host);
+    }
     match find_origin_on(a, i, value, host) {
         Some(origin) if same && one_of_a_list(a, &origin, value) => Class::Constant { value: value.into(), origin: Some(origin) },
         // A value from an API response is re-fetched at call time even if it didn't change.
@@ -1230,11 +1326,31 @@ fn classify_value(a: &Trace, i: usize, value: &str, in_b: Option<Option<&str>>, 
             }
             if same || value.len() < MIN_TRACEABLE {
                 Class::Constant { value: value.into(), origin: find_in_static(a, i, value) }
+            } else if crate::fresh::a_random_id(value) && in_b.is_some_and(crate::fresh::a_random_id) {
+                // An id drawn at random on each visit, that no answer handed over: the page makes one up for the
+                // call (a session of searching, a request's own name), and a route makes up its own. One sighting
+                // cannot tell it from an id the site issued once; two show it move with nothing behind it.
+                Class::Fresh { value: value.into(), id: value.into(), clock: crate::fresh::Clock::Random }
+            } else if let Some(origin) = find_in_static(a, i, value) {
+                // It moved between the two visits, and a script the page loaded spells it out: that script was
+                // written for the visit, and is asked again for each call. One sighting cannot tell it from a
+                // bundle's own text, which is why one sighting never reads a value from a script.
+                Class::Derived { origin }
             } else {
                 minted_or_computed(a, i, value)
             }
         }
     }
+}
+
+/// Whether `value` holds one of the caller's values inside it, as sent or as an address writes it.
+fn holds_an_input(a: &Trace, value: &str) -> bool {
+    let low = value.to_lowercase();
+    a.inputs.iter().filter(|inp| inp.value.chars().count() >= 3).any(|inp| {
+        let word = inp.value.to_lowercase();
+        let percent = percent_encoding::utf8_percent_encode(&word, percent_encoding::NON_ALPHANUMERIC).to_string().to_lowercase();
+        low != word && (low.contains(&word) || low.contains(&percent) || low.contains(&word.replace(' ', "+")) || low.contains(&word.replace(' ', "%20")) || low.contains(&word.replace(' ', "-")))
+    })
 }
 
 /// A value with no source that differs between sightings: either the page's code made it
@@ -1406,27 +1522,48 @@ pub fn walked_cookies(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)>
 /// A value shorter than this is found in some answer by chance, and says nothing of where it came from.
 const MIN_ISSUED: usize = 16;
 
+/// A value a call handed the page during this very visit (a challenge's answer, in the response that issued it): it
+/// was made for the visit, not kept from before it, and sent again later it is refused. It is the page's to make, so
+/// the step needs the page, and the jar never holds it.
+fn issued_this_visit(trace: &Trace, value: &str) -> bool {
+    value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)))
+}
+
+/// Whether the walk kept the header `name` at `value` across its requests: it sent the header once, or some request
+/// repeated a value (session state: a token the session keeps, rotated now and then). One different on every request
+/// is the page's to compute, per call (a signature), and stays for a producer or a recipe to be fitted to.
+fn held_across(trace: &Trace, name: &str, value: &str) -> bool {
+    let (mut sent, mut values) = (0usize, std::collections::HashSet::new());
+    for s in trace.exchanges.iter().flat_map(slots) {
+        if matches!(&s.loc, Loc::Header(n) if n.eq_ignore_ascii_case(name)) {
+            sent += 1;
+            values.insert(s.value);
+        }
+    }
+    (sent == 1 || values.len() < sent) && values.contains(value)
+}
+
+/// Whether the header `name`, which the call at `i` of `trace` sends as `value`, is the session's: the jar keeps it,
+/// and a route only names it. As [`session_headers`] decides it of a graph's field: a value one sighting cannot source
+/// (no earlier answer, no script of the page, no piece of what the caller sent, not a word or a value too short to
+/// trace), or the session's own anti-forgery header; that no answer handed the page during this visit; and that the
+/// walk sent once or kept across its requests. A header the browser writes by itself is the browser's.
+pub(crate) fn a_session_header(trace: &Trace, i: usize, name: &str, value: &str, host: Option<&str>) -> bool {
+    if crate::slots::is_browser_header(name) {
+        return false;
+    }
+    match classify_single(trace, i, value, host) {
+        Class::Minted { name: minted } => minted.eq_ignore_ascii_case(name),
+        Class::Unconfirmed { .. } => !issued_this_visit(trace, value) && held_across(trace, name, value),
+        _ => false,
+    }
+}
+
 pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)> {
     // What the walk sent for each header, across every request it made: a name whose value held is the session's (a
     // bearer token, an API key it kept); one whose value changed per call is the page's to compute — a signature —
     // and stays in the graph for a producer or a recipe to be fitted to.
-    // How many times the walk sent each header, and how many different values it had: a value some request repeated
-    // is session state (a token the session keeps, rotated now and then); one that is different on every request is
-    // the page's to compute, per call (a signature).
-    let mut in_walk: HashMap<String, (usize, std::collections::HashSet<String>)> = HashMap::new();
-    for ex in &trace.exchanges {
-        for s in slots(ex) {
-            if let Loc::Header(name) = s.loc {
-                let held = in_walk.entry(name.to_ascii_lowercase()).or_default();
-                held.0 += 1;
-                held.1.insert(s.value.clone());
-            }
-        }
-    }
-    // A value a call handed the page during this very visit (a challenge's answer, in the response that issued it)
-    // was made for the visit, not kept from before it: sent again later it is refused. It is the page's to make, so
-    // the step needs the page, and the jar never holds it.
-    let issued = |value: &str| value.chars().count() >= MIN_ISSUED && trace.exchanges.iter().any(|e| e.response_body.as_deref().is_some_and(|b| b.contains(value)));
+    let issued = |value: &str| issued_this_visit(trace, value);
     for step in graph.steps.iter_mut() {
         let mut made = false;
         for f in step.fields.iter_mut() {
@@ -1454,7 +1591,7 @@ pub fn session_headers(graph: &mut Graph, trace: &Trace) -> Vec<(String, String)
             let v = v?;
             // One request only, or a value the walk repeated: the session's. Every request a different value: the
             // page's, kept for a producer or a recipe.
-            in_walk.get(&k).is_some_and(|(n, vals)| (*n == 1 || vals.len() < *n) && vals.contains(&v)).then_some((k, v))
+            held_across(trace, &k, &v).then_some((k, v))
         })
         .collect();
     for f in graph.steps.iter_mut().flat_map(|s| s.fields.iter_mut()) {
@@ -1625,29 +1762,97 @@ mod session_header_tests {
 /// Pairs each exchange in `a` with the same request in `b`: same method, host and
 /// number of path segments, most segments equal, at least one. Each `b` exchange
 /// pairs at most once, so requests that arrive in a different order still pair.
+///
+/// A pair holds only where each is the other's best: the request of `b` that `a`'s call is most like must itself
+/// be most like that call, among all of `a`. Several calls may share an address (the operations of one endpoint),
+/// and a walk may never have made one of them: the best of what it did make is then some other call, which is
+/// more like its own twin in `a` than like this one. That is no pair, and a call the other walk never made is a
+/// call seen once. And a path that differs at a piece the walk cannot source (`find_origin_on`, or what the page
+/// was asked) is another address: only a value moves. This is the one reader for "the same call on another walk" (`the_same_call_there`).
 fn align(a: &Trace, b: &Trace) -> HashMap<usize, usize> {
+    align_asked(a, b, &[], None)
+}
+
+/// [`align`] for the learner by example (`lab::sighting`), over whole walks: what `a`'s walk was asked is given
+/// (`asked`, the lab keeps no typed inputs), and which calls were answered with something (`answered`). The same
+/// reader as `align`, asked with more of what it reads.
+pub(crate) fn align_by(a: &Trace, b: &Trace, asked: &[&str], answered: impl Fn(&Exchange) -> bool) -> HashMap<usize, usize> {
+    let asked: Vec<String> = asked.iter().map(|v| v.to_string()).collect();
+    align_with(a, b, &asked, None, answered)
+}
+
+/// `align`, knowing more of what `a` was asked than its typed inputs say (`asked`: the values its page's address
+/// carried, which a walk reached by address never typed), and what stands in their place on `b` where that is known
+/// (`now`): a piece that is an asked value moved only where `b`'s piece is the value it moved to.
+fn align_asked(a: &Trace, b: &Trace, asked: &[String], now: Option<&str>) -> HashMap<usize, usize> {
+    align_with(a, b, asked, now, |_| true)
+}
+
+/// The one reader of "the same call on another walk", whoever asks it.
+///
+/// A walk often asks one call twice and is answered the second time (a page held back, then served): the two copies
+/// send the same, and the copy that answered nothing would take the other walk's one copy from the copy that
+/// answered. So a call that was answered (`answered`) is paired before one that was not, and of two candidates alike
+/// in every other way the answered one is taken. Nothing is left out: a copy that answered nothing still pairs with
+/// what is left. Where every call counts as answered (the classifier, which cuts its walk to its chain first), this is
+/// the pairing as it always was.
+fn align_with(a: &Trace, b: &Trace, asked: &[String], now: Option<&str>, answered: impl Fn(&Exchange) -> bool) -> HashMap<usize, usize> {
+    // What each request sends, read once: the pieces of its path, and its values with their places.
+    let sent = |e: &Exchange| -> Vec<Slot> { slots(e).into_iter().filter(|s| !matches!(s.loc, Loc::Header(_) | Loc::Cookie(_) | Loc::Path(_))).collect() };
+    let pieces = |e: &Exchange| -> Vec<String> { e.url.path_segments().map(|s| s.map(String::from).collect()).unwrap_or_default() };
+    let (sa, sb): (Vec<Vec<Slot>>, Vec<Vec<Slot>>) = (a.exchanges.iter().map(sent).collect(), b.exchanges.iter().map(sent).collect());
+    let (pa, pb): (Vec<Vec<String>>, Vec<Vec<String>>) = (a.exchanges.iter().map(pieces).collect(), b.exchanges.iter().map(pieces).collect());
+    // How alike two requests are, when they can be the same request at all: mostly by the pieces of the path they
+    // share, then by the values they send alike in the same places (an operation's name, a query's text).
+    let alike = |i: usize, j: usize| -> Option<usize> {
+        let (ea, eb) = (&a.exchanges[i], &b.exchanges[j]);
+        let comparable = ea.method == eb.method && ea.url.host() == eb.url.host() && pa[i].len() == pb[j].len();
+        let score = pa[i].iter().zip(&pb[j]).filter(|(x, y)| x == y).count();
+        if !(comparable && score >= 1) {
+            return None;
+        }
+        let sent_alike = sa[i].iter().filter(|x| sb[j].iter().any(|y| y.loc == x.loc && y.value == x.value)).count();
+        Some((score * 10_000 + sent_alike.min(9_999)) * 2 + usize::from(answered(eb)))
+    };
     let mut pairs = HashMap::new();
     let mut used = vec![false; b.exchanges.len()];
-    for (i, ea) in a.exchanges.iter().enumerate() {
-        let sa: Vec<&str> = ea.url.path_segments().map(|s| s.collect()).unwrap_or_default();
-        let best = b.exchanges.iter().enumerate().filter(|(j, _)| !used[*j]).filter_map(|(j, eb)| {
-            let sb: Vec<&str> = eb.url.path_segments().map(|s| s.collect()).unwrap_or_default();
-            let comparable = ea.method == eb.method
-                && ea.url.host() == eb.url.host()
-                && sa.len() == sb.len();
-            let score = sa.iter().zip(&sb).filter(|(x, y)| x == y).count();
-            (comparable && score >= 1).then_some((score, j))
-        });
+    let order: Vec<usize> = (0..a.exchanges.len()).filter(|&i| answered(&a.exchanges[i])).chain((0..a.exchanges.len()).filter(|&i| !answered(&a.exchanges[i]))).collect();
+    for i in order {
         // Highest score, and the earliest unused among equals.
-        if let Some((_, j)) = best.fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
+        let best = (0..b.exchanges.len()).filter(|j| !used[*j]).filter_map(|j| alike(i, j).map(|score| (score, j))).fold(None, |acc: Option<(usize, usize)>, (score, j)| match acc {
             Some((s, _)) if s >= score => acc,
             _ => Some((score, j)),
-        }) {
+        });
+        let Some((score, j)) = best else { continue };
+        // A piece of the path that differs is a value only where the walk says whose: what the page was asked, or
+        // something an earlier answer handed over. One with no such source is the address itself, and two addresses
+        // are two calls (`/resource/Search/get/` beside `/resource/Topic/get/`). Asked of the one pair chosen: where
+        // a value came from is read from every answer before it.
+        let is = |piece: &str, value: &str| {
+            let plain = percent_encoding::percent_decode_str(piece).decode_utf8_lossy().replace('+', " ");
+            value.chars().count() >= 2 && (plain.eq_ignore_ascii_case(value) || plain.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(value))
+        };
+        let a_value = |x: &str, y: &str| {
+            let moved = a.inputs.iter().map(|inp| &inp.value).chain(asked).any(|v| is(x, v)) && now.is_none_or(|w| is(y, w));
+            moved || find_origin_on(a, i, x, None).is_some()
+        };
+        if !pa[i].iter().zip(&pb[j]).all(|(x, y)| x == y || a_value(x, y)) {
+            continue;
+        }
+        // Its best must hold it as dear: no call of `a` is more like that request than this one is.
+        if (0..a.exchanges.len()).filter_map(|k| alike(k, j)).all(|other| other <= score) {
             pairs.insert(i, j);
             used[j] = true;
         }
     }
     pairs
+}
+
+/// The request of `b` that is the same call as `a`'s `i`th, if `b` made it: the one reader for "the same call on
+/// another walk" (`align`), for whoever asks it of one call. `asked` is what `a`'s page was asked beyond what was
+/// typed in it, and `now` what `b`'s was asked in its place, where the caller knows.
+pub fn the_same_call_there(a: &Trace, i: usize, b: &Trace, asked: &[String], now: Option<&str>) -> Option<usize> {
+    align_asked(a, b, asked, now).get(&i).copied()
 }
 
 fn url_template(ex: &Exchange, fields: &[Field]) -> String {
@@ -1795,6 +2000,13 @@ fn merge_shapes(a: Value, b: &Value) -> Value {
 }
 
 impl Graph {
+    /// Whether `step` is asked for as a page, and not as a call a page's script made: its answer is the page read, or
+    /// its reply holds no JSON, or it is a page the browser went to (`visited`). One answer for every caller that
+    /// asks it: the request replay builds (`replay::script_shape`) and the body a graph says (`body::step_of`).
+    pub fn asks_as_a_page(&self, step: &Step) -> bool {
+        step.reads_page || step.response_shape.is_none() || self.visited.contains(&step.exchange)
+    }
+
     /// Whether a step after `n` needs a value from step `n`'s answer. A call whose answer nothing later needs is the
     /// page's own: a route that can't make it can go on without it, as a browser that never made that call would.
     ///
@@ -2302,7 +2514,7 @@ mod tests {
         let g = build(&[trace], |e| e.url.path().starts_with("/search/")).unwrap();
         let step = g.steps.last().unwrap();
         assert_eq!(step.url, "https://www.recipes.example/search/{path[1]}");
-        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Plain }]);
+        assert_eq!(step.held, [Held { loc: Loc::Path(1), input: "search".into(), sits: "chicken".into(), written: Written::Plain, inside: None }]);
     }
 
     /// A step that takes what the caller typed is the caller's, not the door's: the session it opens is replayed.
@@ -2450,6 +2662,93 @@ mod header_minted_tests {
 #[cfg(test)]
 mod page_read_tests {
     use super::*;
+
+    /// The walk that exposed it: a shop whose page keeps a visitor id in a cookie for its own host and writes it into
+    /// a call to another of its hosts. Named as the session's, the id was looked for in that host's jar, which never
+    /// held the cookie, and the call went out without it: "required argument not specified", one learn in five. A
+    /// value is the session's by a cookie only where the browser sends that cookie to the call's own host.
+    #[test]
+    fn a_cookie_another_host_keeps_does_not_name_a_calls_value_as_the_sessions() {
+        let visit = |cookie_on_the_calls_host: bool| {
+            let mut page = ex("GET", "https://www.shop.example/s?q=lamp", "text/html", "<html><body><div id=app></div></body></html>", None);
+            page.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            let mut call = ex("GET", "https://api.shop.example/v1/search?q=lamp&visitor_id=01A1D3A1CAD102009F00CFE6234A6754", "application/json", r#"{"products":[{"title":"brass lamp"},{"title":"desk lamp"}]}"#, None);
+            if cookie_on_the_calls_host {
+                call.request_headers = vec![("cookie".into(), "visitor_id=01A1D3A1CAD102009F00CFE6234A6754".into())];
+            }
+            Trace { exchanges: vec![page, call], inputs: vec![crate::trace::Input::new("q", "lamp")] }
+        };
+        let class_of = |t: &Trace| build(std::slice::from_ref(t), |e: &Exchange| e.url.path() == "/v1/search").unwrap().steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query("visitor_id".into())).map(|f| f.class.clone()).unwrap();
+        assert!(!matches!(class_of(&visit(false)), Class::Minted { .. }), "kept as the walk sent it: {:?}", class_of(&visit(false)));
+        assert!(matches!(class_of(&visit(true)), Class::Minted { .. }), "sent to this host, it is the jar's: {:?}", class_of(&visit(true)));
+    }
+
+    /// The walk that exposed it: a games site whose search call carries a `sessionId` the page draws at random on
+    /// each visit. Two walks showed it move with nothing behind it, the call was read as needing the page, and the
+    /// first route stood with the walked id frozen in it. An id written as a random one is, moved between two visits
+    /// and handed over by no answer, is made up afresh for each call.
+    #[test]
+    fn an_id_drawn_at_random_each_visit_is_made_up_afresh() {
+        let visit = |word: &str, session: &str| {
+            let call = ex("GET", &format!("https://api.games.example/search?q={word}&sessionId={session}&pageType=all"), "application/json", r#"{"results":[{"name":"a"},{"name":"b"}]}"#, None);
+            Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("q", word)] }
+        };
+        let (first, second) = (visit("racing", "080dbce1-3f6b-4a45-b181-2c6c26f285ca"), visit("obby", "3a034e78-8a0a-4fec-86e2-4100927d74e0"));
+        let two = build(&[first.clone(), second], |e: &Exchange| e.url.path() == "/search").unwrap();
+        let class = two.steps[0].fields.iter().find(|f| f.loc == Loc::Query("sessionId".into())).map(|f| f.class.clone()).unwrap();
+        assert!(matches!(class, Class::Fresh { clock: crate::fresh::Clock::Random, .. }), "{class:?}");
+        let made = crate::fresh::make(crate::fresh::Clock::Random, 0);
+        assert!(crate::fresh::a_random_id(&made) && made != crate::fresh::make(crate::fresh::Clock::Random, 0), "{made}");
+        assert!(!crate::fresh::a_random_id("9f36aeafbe60771e321a7cc95a78140772ab3e96"));
+    }
+
+    /// The walk that exposed it: a site whose search is an embedded widget. The widget's loader script carries the
+    /// token every search call must send, a new one on each visit. One walk left the token as the walk sent it, and
+    /// the route would stop when it aged out. The second walk of the page, for another word, is a second sighting:
+    /// the token moved between the two, a script the page loaded spells it out on each, so the route asks that
+    /// script again for every call. A value the same on both visits is the site's constant, a value holding the
+    /// caller's word is written from what they send, and a second walk whose calls come in another order and number
+    /// still pairs each call with its own.
+    #[test]
+    fn two_walks_of_a_page_settle_what_one_left_unexplained() {
+        let visit = |word: &str, token: &str, extra: bool| {
+            let mut loader = ex("GET", "https://widget.example/loader.js?cx=0132", "text/javascript", &format!(r#"(function(){{var o={{"cx":"0132","token": "{token}","lib":"dc6f600a0d4404e5"}};}})();"#), None);
+            loader.resource_type = Some("Script".into());
+            let other = ex("GET", &format!("https://widget.example/element/v1?kind=promos&from=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3D{word}"), "application/json", r#"{"promos":[]}"#, None);
+            let call = ex("GET", &format!("https://widget.example/element/v1?kind=search&lib=dc6f600a0d4404e5&q={word}&tok={token}&from=https%3A%2F%2Fdocs.example%2Fsearch%2F%3Fq%3D{word}"), "application/json", &format!(r#"{{"results":[{{"title":"{word} one"}},{{"title":"{word} two"}}]}}"#), None);
+            let page = ex("GET", &format!("https://docs.example/search/?q={word}"), "text/html", "<html><body><div id=results></div></body></html>", None);
+            // The second visit makes its calls in another order, with one more among them.
+            let exchanges = if extra { vec![page, other, loader, call] } else { vec![page, loader, call, other] };
+            Trace { exchanges, inputs: vec![crate::trace::Input::new("q", word)] }
+        };
+        let first = visit("ingress", "AHbIdTiMTvxowd-mjvSAMgVkzSHk:1794561167236", false);
+        let second = visit("volumes", "AHbIdTgQ9pLr3xYt7mNw2KcVbZsE:1794561199871", true);
+        let is_target = |e: &Exchange| e.url.query_pairs().any(|(k, v)| k == "kind" && v == "search");
+        let class_of = |g: &Graph, key: &str| g.steps.last().unwrap().fields.iter().find(|f| f.loc == Loc::Query(key.into())).map(|f| f.class.clone()).unwrap();
+
+        let one = build(std::slice::from_ref(&first), is_target).unwrap();
+        assert!(!matches!(class_of(&one, "tok"), Class::Derived { .. }), "one sighting cannot tell it from a bundle's own text: {:?}", class_of(&one, "tok"));
+        assert_eq!(one.steps.len(), 1);
+
+        let two = build(&[first.clone(), second], is_target).unwrap();
+        let Class::Derived { origin } = class_of(&two, "tok") else { panic!("the token is read from its source: {:?}", class_of(&two, "tok")) };
+        assert!(origin.url.contains("loader.js"), "{origin:?}");
+        assert_eq!(two.steps.len(), 2, "the loader, then the call");
+        assert!(two.steps[0].url.contains("loader.js"));
+        assert!(matches!(class_of(&two, "lib"), Class::Constant { .. }), "the same on both visits: {:?}", class_of(&two, "lib"));
+        assert!(matches!(class_of(&two, "q"), Class::Input { .. }));
+        assert!(!matches!(class_of(&two, "from"), Class::Computed | Class::Script { .. }), "a value holding the caller's word is not the page computing: {:?}", class_of(&two, "from"));
+        // Another operation under the same prefix is another call: a second walk that never made this one settles
+        // nothing about it, and its address stays its address.
+        let op = |name: &str, word: &str| {
+            let call = ex("POST", &format!("https://fly.example/restapi/27015/{name}"), "application/json", r#"{"list":[{"price":1},{"price":2}]}"#, Some(&format!(r#"{{"from":"{word}"}}"#)));
+            Trace { exchanges: vec![call], inputs: vec![crate::trace::Input::new("from", word)] }
+        };
+        let alone = build(&[op("FlightListSearch", "bkk"), op("FlightCalendar", "kul")], |e: &Exchange| e.url.path().ends_with("FlightListSearch")).unwrap();
+        let last = alone.steps.last().unwrap();
+        assert!(last.url.ends_with("/restapi/27015/FlightListSearch"), "{}", last.url);
+        assert!(last.fields.iter().filter(|f| matches!(f.loc, Loc::Path(_))).all(|f| matches!(f.class, Class::Constant { .. })), "{:?}", last.fields);
+    }
 
     fn ex(method: &str, url: &str, mime: &str, body: &str, sent: Option<&str>) -> Exchange {
         Exchange {
@@ -2613,6 +2912,20 @@ mod held_tests {
     #[test]
     fn only_a_value_standing_whole_is_the_callers() {
         assert!(held_in(&slot(Loc::Query("x".into()), "an address of dresses"), &asked("dress")).is_empty());
+        // A search packed into JSON and sent encoded: the word is in no value the request shows, and is found in what
+        // the value decodes to, with how it was encoded kept so a call packs its own word the same way.
+        use base64::Engine;
+        let packed = base64::engine::general_purpose::STANDARD.encode(r#"{"query":"tiny house","first":3}"#);
+        let inner = held_in(&slot(Loc::Query("v".into()), &packed), &asked("tiny house"));
+        assert_eq!(inner.len(), 1, "{inner:?}");
+        assert_eq!((inner[0].sits.as_str(), inner[0].written, inner[0].inside), ("tiny house", Written::Json, Some(Wrap::Base64)));
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"query":"tiny house?","first":3}"#);
+        assert_eq!(held_in(&slot(Loc::Query("v".into()), &url_safe), &asked("tiny house?"))[0].inside, Some(Wrap::Base64UrlNoPad));
+        // An encoded value that holds none of the caller's words holds nothing of theirs, and a word that merely fits
+        // the alphabet is no encoding.
+        assert!(held_in(&slot(Loc::Query("v".into()), &packed), &asked("garden shed")).is_empty());
+        assert_eq!(Wrap::of("tinyhousetinyhouse"), None);
+        assert_eq!(Wrap::of("deadbeefdeadbeefdeadbeef"), None);
         assert!(held_in(&slot(Loc::Query("q".into()), "dress"), &asked("dress")).is_empty(), "the slot is the value: an input, not held");
         assert!(held_in(&slot(Loc::Query("x".into()), "a 10 b"), &asked("10")).is_empty());
         assert!(held_in(&slot(Loc::Query("x".into()), "true or not"), &asked("true")).is_empty());
@@ -2695,7 +3008,7 @@ mod held_tests {
         assert!(reaches_the_answer(&graph(vec![step(0, "GET", vec![input()]), step(1, "GET", vec![from(0)])]), "q"), "the call reads the step");
         assert!(reaches_the_answer(&graph(vec![step(0, "POST", vec![input()]), step(1, "GET", vec![])]), "q"), "a POST may keep it in the session");
         let mut rides = step(0, "GET", vec![]);
-        rides.held.push(Held { loc: Loc::Query("data".into()), input: "q".into(), sits: "a".into(), written: Written::Json });
+        rides.held.push(Held { loc: Loc::Query("data".into()), input: "q".into(), sits: "a".into(), written: Written::Json, inside: None });
         assert!(reaches_the_answer(&graph(vec![rides]), "q"), "inside a longer value");
         assert!(!reaches_the_answer(&graph(vec![step(0, "GET", vec![input()])]), "another"));
     }
@@ -2856,5 +3169,33 @@ mod held_tests {
         let trace = Trace { exchanges: vec![page], inputs: vec![crate::trace::Input::new("search", "coffee shops")] };
         let g = build(std::slice::from_ref(&trace), |e| e.url.path().starts_with("/maps/search/")).unwrap();
         assert!(g.steps[0].fields.iter().any(|f| f.loc == Loc::Path(2) && matches!(&f.class, Class::Input { name, .. } if name == "search")), "{:?}", g.steps[0].fields);
+    }
+    /// The walk that exposed it: a news site's search and its breaking-news ticker are two operations at one
+    /// address. A second walk that met the site's door made only the ticker, and the builder paired the search with
+    /// it as "the same request": the operation's name read as a value that moves, and the route then asked for the
+    /// ticker. A walk that never made the call pairs nothing, and the call is read as seen once.
+    #[test]
+    fn a_call_pairs_only_with_the_same_call_on_the_other_walk() {
+        let call = |url: &str| crate::trace::Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let search = |word: &str| call(&format!("https://news.example/graphql?operationName=SearchQuery&variables=%7B%22query%22%3A%22{word}%22%2C%22start%22%3A1%7D"));
+        let ticker = || call("https://news.example/graphql?operationName=BreakingTicker&variables=%7B%7D");
+        let first = Trace { exchanges: vec![ticker(), search("climate")], inputs: vec![crate::trace::Input::new("search", "climate")] };
+        let behind_a_door = Trace { exchanges: vec![ticker(), ticker()], inputs: vec![] };
+        let pairs = align(&first, &behind_a_door);
+        assert_eq!(pairs.get(&0), Some(&0), "the ticker is the ticker");
+        assert_eq!(pairs.get(&1), None, "the search was never made there");
+        let again = Trace { exchanges: vec![search("election"), ticker()], inputs: vec![] };
+        assert_eq!(align(&first, &again).get(&1), Some(&0), "the same search for another word");
     }
 }

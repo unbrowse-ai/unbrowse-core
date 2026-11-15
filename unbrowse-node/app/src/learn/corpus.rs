@@ -165,6 +165,145 @@ fn what_a_second_walk_says_of_each_sites_calls() {
     }
 }
 
+/// Where the trial finds no second word today (the page's own links and the answers' longer wordings offer none),
+/// what the first answer's records share (`lab::answer::shared_words`, `trial::offered_words`' third source), over
+/// each site's two walks. For each such site that now gets a word, whether the route says it back: offline, over the
+/// second walk's recording where the second walk was asked one of those words, and otherwise it cannot tell. Prints.
+#[test]
+fn what_the_records_offer_where_the_trial_finds_no_word() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-shared-words");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        by_site.entry(said("site")).or_default().push((said("url"), said("goal"), trace));
+    }
+    let asked_of = |url: &str, goal: &str, trace: &Trace| -> Vec<String> { walk_inputs(url, &path_inputs(url, goal, trace).0).into_iter().map(|i| i.value).collect() };
+    let (mut sites, mut none_today, mut now_one, mut said_back, mut not_said_back, mut cannot_tell) = (0usize, 0usize, 0usize, Vec::new(), Vec::new(), 0usize);
+    for (site, walks) in &by_site {
+        let [(url, goal, first), (other_url, other_goal, second), ..] = &walks[..] else { continue };
+        sites += 1;
+        let asked = asked_of(url, goal, first);
+        if !super::trial::offered_without_records(first, url, &asked).is_empty() {
+            continue;
+        }
+        none_today += 1;
+        let words = unbrowse_learn::lab::answer::shared_words(first, url, &asked);
+        if words.is_empty() {
+            println!("{site}: asked {asked:?}; the records share no word either");
+            continue;
+        }
+        now_one += 1;
+        let second_asked = asked_of(other_url, other_goal, second);
+        let tellable = words.iter().find(|w| second_asked.iter().any(|a| a.eq_ignore_ascii_case(w)));
+        let verdict = match tellable {
+            Some(word) => {
+                let lines = (0..second.exchanges.len()).map(|i| unbrowse_learn::lab::answer::says_back(second, i, std::slice::from_ref(word))).max().unwrap_or(0);
+                if lines >= 2 {
+                    said_back.push(site.clone());
+                    format!("the second walk was asked {word:?}, and its answer says it back on {lines} lines")
+                } else {
+                    not_said_back.push(site.clone());
+                    format!("the second walk was asked {word:?}, and its answer says it on {lines} line(s)")
+                }
+            }
+            None => {
+                cannot_tell += 1;
+                format!("cannot tell: the second walk was asked {second_asked:?}")
+            }
+        };
+        println!("{site}: asked {asked:?}; the records share {:?}; {verdict}", words.iter().take(8).collect::<Vec<_>>());
+    }
+    println!("\n{sites} sites walked twice; the trial finds no word today on {none_today}; the records now offer one on {now_one}: said back on {} {said_back:?}, not on {} {not_said_back:?}, cannot tell on {cannot_tell}", said_back.len(), not_said_back.len());
+}
+
+/// The plan a body keeps, over each site's two walks: the body the lab learns from them, and its plan written two
+/// ways: from the first walk alone (one walk's reading of what its address was asked, as the node read it before),
+/// and from what the two walks' first main-frame documents differ by (`compile::plan_of` with the other walk, as the
+/// node now writes it). For each, the page the plan writes for the second walk's word, set beside the page the second
+/// walk went to; the one-walk plan beside the trial's page too (`experiment::for_another_word`). The first walk's page
+/// is its own address, the second's its first main-frame document, as the node holds them. Offline: the path's
+/// values are read as the walk reads them, where the node first asks the site which pieces are the caller's
+/// (`trial::callers_own`). Prints.
+#[test]
+fn the_page_a_bodys_plan_writes_for_the_second_word() {
+    use unbrowse_learn::lab::{compile, kept, sighting::Walk, synth::Lab};
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-plans");
+    let (mut sites, mut bodies, mut as_the_trial) = (0usize, 0usize, 0usize);
+    let (mut before, mut after, mut before_bytes, mut after_bytes, mut by_two) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // The goal each walk was asked for, by its page: the node reads the path's values with it (`path_inputs`).
+    let goals: std::collections::HashMap<String, String> = std::fs::read_dir(&corpus)
+        .expect("the corpus folder")
+        .flatten()
+        .filter_map(|f| std::fs::read_to_string(f.path().join("case.json")).ok())
+        .filter_map(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .filter_map(|c| Some((c.get("url")?.as_str()?.to_string(), c.get("goal")?.as_str()?.to_string())))
+        .collect();
+    // Two addresses are the same page where they read the same: host, path pieces, query and fragment pairs, each
+    // decoded (`%20` and `+` are one space).
+    let read = |at: &str| {
+        url::Url::parse(at).ok().map(|u| {
+            let pieces: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+            let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let fragment: Vec<(String, String)> = url::form_urlencoded::parse(u.fragment().unwrap_or_default().as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            (u.host_str().map(String::from), pieces, pairs, fragment)
+        })
+    };
+    for (site, cases) in kept::by_site(&corpus) {
+        let [first, second, ..] = &cases[..] else { continue };
+        sites += 1;
+        let Some(at) = kept::kept_call(first) else { continue };
+        // What the node asks the page, as `route_of_by` takes it: the address's own values and the path's.
+        let asked_of = |case: &kept::Case| -> Vec<(String, String)> {
+            let goal = goals.get(&case.url).cloned().unwrap_or_default();
+            walk_inputs(&case.url, &path_inputs(&case.url, &goal, &case.trace).0).into_iter().map(|i| (i.name, i.value)).collect()
+        };
+        let asked = asked_of(first);
+        let goal = goals.get(&first.url).cloned().unwrap_or_default();
+        let walks = [Walk { trace: &first.trace, asked: asked.clone(), session: 1 }, Walk { trace: &second.trace, asked: asked_of(second), session: 1 }];
+        if compile::route(&Lab::new(&walks), at, &site).is_none() {
+            continue;
+        }
+        bodies += 1;
+        // The page each walk went to, as the node reads it: its first main-frame document on the page's own site.
+        let went_to = |case: &kept::Case| -> String {
+            let host = url::Url::parse(&case.url).ok().and_then(|u| u.host_str().map(String::from));
+            case.trace.exchanges.iter().find(|e| e.is_main_document() && e.url.host_str().map(String::from) == host).map(|e| e.url.to_string()).unwrap_or_else(|| case.url.clone())
+        };
+        let (Some(one), Some(two)) = (compile::plan_of(&first.url, &[], &goal, &asked, &[], Vec::new()), compile::plan_of(&first.url, &[&went_to(second)], &goal, &asked, &[], Vec::new())) else { continue };
+        let values: Vec<String> = asked.iter().map(|(_, v)| v.clone()).collect();
+        let (ours_one, ours_two) = (compile::page_for_another_word(&one, &second.value), compile::page_for_another_word(&two, &second.value));
+        as_the_trial += usize::from(ours_one == super::experiment::for_another_word(&first.url, &values, &second.value));
+        let is_the_page = |ours: &Option<String>| ours.as_deref().and_then(read).is_some_and(|o| Some(o) == read(&second.url));
+        let (was, is) = (is_the_page(&ours_one), is_the_page(&ours_two));
+        before += usize::from(was);
+        after += usize::from(is);
+        before_bytes += usize::from(ours_one.as_deref() == Some(second.url.as_str()));
+        after_bytes += usize::from(ours_two.as_deref() == Some(second.url.as_str()));
+        by_two += usize::from(two.asked.iter().any(|a| a.by == unbrowse_learn::route::AskedBy::TwoWalks));
+        let mark = |b: bool| if b { "the page" } else { "NOT the page" };
+        println!(
+            "{site}: one walk {} ({}), two walks {} ({}, asked {:?}); for {:?} the two-walk plan writes {:?}; the second walk went to {}",
+            mark(was),
+            one.page,
+            mark(is),
+            two.page,
+            two.asked.iter().map(|a| format!("{} by {:?}", a.slot, a.by)).collect::<Vec<_>>(),
+            second.value,
+            ours_two,
+            second.url
+        );
+    }
+    println!("\n{sites} sites walked twice; {bodies} bodies learned; {by_two} plans from two walks; the one-walk plan as the trial builds it on {as_the_trial} of {bodies}");
+    println!("the page the second walk went to, read decoded: one walk {before} of {bodies}, two walks {after} of {bodies}; byte for byte: one walk {before_bytes}, two walks {after_bytes}");
+}
+
 /// How long the routes of the kept walks are, and how many the least chain would shorten (`the_least_chain`): the
 /// target and the reads on its own site that fill its address and body, nothing else. Offline: no site is asked, so
 /// this counts what would be tried shorter, not what a site then bears out. Prints; it judges nothing.

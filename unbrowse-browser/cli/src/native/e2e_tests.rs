@@ -16112,3 +16112,200 @@ async fn e2e_a_network_idle_wait_counts_what_was_already_on_its_way() {
     assert_success(&execute_command(&json!({ "id": "6", "action": "close" }), &mut state).await);
     server.abort();
 }
+
+/// UNB-119. A checkout whose card fields sit in a frame of another site, as a payment provider's hosted fields do:
+/// the page is on 127.0.0.1 and the frame on localhost, so Chrome gives the frame a process of its own, and the frame
+/// is marked `role="presentation"` with a title, as hosted payment frames mark theirs. Confirm enables only when the
+/// frame reports every field valid, the way a hosted form tells its page. `/note-only` holds a frame of the other
+/// site with nothing marked for a card in it.
+async fn start_hosted_card_server() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = match path.as_str() {
+                    "/frame" => r#"<!doctype html><html><body style="margin:0">
+<input name="number" autocomplete="cc-number" inputmode="numeric" placeholder="1234 1234 1234 1234" aria-label="Card number">
+<input name="expiry" autocomplete="cc-exp" placeholder="MM / YY" aria-label="Expiration date">
+<input name="cvc" autocomplete="cc-csc" placeholder="CVC" aria-label="Security code">
+<input name="note" aria-label="Note">
+<script>
+function luhn(d){let s=0,a=false;for(let i=d.length-1;i>=0;i--){let n=+d[i];if(a){n*=2;if(n>9)n-=9}s+=n;a=!a}return d.length>=12&&s%10==0}
+function check(){const v=n=>document.querySelector('[name='+n+']').value.replace(/\D/g,'');
+ parent.postMessage({complete: luhn(v('number')) && v('expiry').length==4 && v('cvc').length>=3},'*')}
+document.querySelectorAll('input').forEach(i=>i.addEventListener('input',check));
+</script></body></html>"#
+                        .to_string(),
+                    "/note-only" => r#"<!doctype html><html><body><input name="note" aria-label="Note"></body></html>"#.to_string(),
+                    other => {
+                        let src = if other == "/unmarked" { "note-only" } else { "frame" };
+                        format!(
+                            r#"<!doctype html><html><head><title>Order summary</title></head><body>
+<h1>Order summary</h1>
+<iframe title="Secure payment input frame" role="presentation" src="http://localhost:{port}/{src}" style="width:700px;height:60px;border:0"></iframe>
+<button id="confirm" disabled>Confirm</button>
+<script>addEventListener('message', e => {{ document.getElementById('confirm').disabled = !e.data.complete; }});</script>
+</body></html>"#
+                        )
+                    }
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Opens the hosted card checkout at `path` and waits for its frame's own session to attach.
+async fn open_hosted_checkout(state: &mut DaemonState, port: u16, path: &str) {
+    assert_success(&execute_command(&json!({ "id": "1", "action": "launch", "headless": true }), state).await);
+    assert_success(&execute_command(&json!({ "id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}{path}") }), state).await);
+    for _ in 0..40 {
+        if !state.iframe_sessions.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = execute_command(&json!({ "id": "w", "action": "url" }), state).await;
+    }
+    assert!(!state.iframe_sessions.is_empty(), "the card frame must be another site's, in a process of its own");
+}
+
+/// The ref a snapshot gave the element named `name`.
+fn ref_named(snapshot: &Value, name: &str) -> String {
+    get_data(snapshot)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, entry)| entry["name"] == name)
+        .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+        .0
+        .clone()
+}
+
+/// UNB-119. A snapshot goes into a frame Chrome calls presentational (a hosted card form's): the frame's fields get
+/// refs, and filling them by ref completes the form, so the page's Confirm enables.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_card_form_in_another_sites_frame_is_filled_by_its_refs() {
+    let port = start_hosted_card_server().await;
+    let mut state = DaemonState::new();
+    open_hosted_checkout(&mut state, port, "/").await;
+    let snapshot = execute_command(&json!({ "id": "3", "action": "snapshot", "interactive": true }), &mut state).await;
+    assert_success(&snapshot);
+    let text = get_data(&snapshot)["snapshot"].as_str().unwrap_or_default().to_string();
+    assert!(text.contains("Secure payment input frame"), "{text}");
+    for (name, value) in [("Card number", "4242424242424242"), ("Expiration date", "1234"), ("Security code", "123")] {
+        let r = ref_named(&snapshot, name);
+        assert_success(&execute_command(&json!({ "id": "4", "action": "fill", "selector": format!("@{r}"), "value": value }), &mut state).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_evaluate(&mut state, "5", "document.getElementById('confirm').disabled", json!(false)).await;
+    let _ = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
+}
+
+/// UNB-119. `frame <selector>` finds another site's frame by its element and points selectors into it: fill, type,
+/// click and press all act in the frame. What the page is stays the top page's: its address, its document (which the
+/// node holds secrets and script marks to), so nothing the node keeps on a page moves with the frame.
+#[tokio::test]
+#[ignore]
+async fn e2e_frame_selection_leaves_the_page_the_top_ones() {
+    let port = start_hosted_card_server().await;
+    let mut state = DaemonState::new();
+    open_hosted_checkout(&mut state, port, "/").await;
+    let before = execute_command(&json!({ "id": "3", "action": "document" }), &mut state).await;
+    assert_success(&before);
+    let frame = execute_command(&json!({ "id": "4", "action": "frame", "selector": "iframe[title=\"Secure payment input frame\"]" }), &mut state).await;
+    assert_success(&frame);
+    assert_success(&execute_command(&json!({ "id": "5", "action": "fill", "selector": "input[name=number]", "value": "4242424242424242" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "6", "action": "click", "selector": "input[name=expiry]" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "7", "action": "type", "selector": "input[name=expiry]", "text": "1234" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "8", "action": "type", "selector": "input[name=cvc]", "text": "12" }), &mut state).await);
+    assert_success(&execute_command(&json!({ "id": "9", "action": "press", "key": "3" }), &mut state).await);
+    // A script given now still runs in the top page, never in the other site's frame: what the frame holds is out of
+    // its reach, and the node's script marks, kept on the tab, cover it either way.
+    assert_evaluate(&mut state, "10", "location.origin", json!(format!("http://127.0.0.1:{port}"))).await;
+    assert_eq!(frame_value(&state, "number").await, "4242424242424242");
+    assert_eq!(frame_value(&state, "expiry").await, "1234");
+    assert_eq!(frame_value(&state, "cvc").await, "123", "typed, then a key pressed");
+    let url = execute_command(&json!({ "id": "11", "action": "url" }), &mut state).await;
+    assert_eq!(get_data(&url)["url"], json!(format!("http://127.0.0.1:{port}/")), "{url}");
+    let during = execute_command(&json!({ "id": "12", "action": "document" }), &mut state).await;
+    assert_eq!(get_data(&during)["document"], get_data(&before)["document"], "the page's document, not the frame's");
+    assert_success(&execute_command(&json!({ "id": "13", "action": "mainframe" }), &mut state).await);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_evaluate(&mut state, "14", "document.getElementById('confirm').disabled", json!(false)).await;
+    let _ = execute_command(&json!({ "id": "15", "action": "close" }), &mut state).await;
+}
+
+/// UNB-119. A card bound to the checkout's site (as the node fills one from the vault) goes into a field of another
+/// site's frame only when the checkout page holds that frame and the field is marked for a card; the browser says
+/// which frame it went into. A login never leaves its own site's documents, and an unmarked field in such a frame
+/// takes no card.
+#[tokio::test]
+#[ignore]
+async fn e2e_a_card_goes_into_a_hosted_field_the_checkout_holds_and_nowhere_else() {
+    let port = start_hosted_card_server().await;
+    let mut state = DaemonState::new();
+    open_hosted_checkout(&mut state, port, "/").await;
+    let snapshot = execute_command(&json!({ "id": "3", "action": "snapshot", "interactive": true }), &mut state).await;
+    assert_success(&snapshot);
+    let number = ref_named(&snapshot, "Card number");
+    let note = ref_named(&snapshot, "Note");
+    let card = |selector: &str, value: &str, field: &str| {
+        json!({ "id": "4", "action": "fill", "selector": selector, "value": value, "site": "127.0.0.1", "field": field, "as": "vault:card:test:number" })
+    };
+    let resp = execute_command(&card(&format!("@{number}"), "4242424242424242", "card"), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["field_checked"], json!(true));
+    assert_eq!(get_data(&resp)["frame_origin"], json!(format!("http://localhost:{port}")), "{resp}");
+    let resp = execute_command(&card(&format!("@{note}"), "4242424242424242", "card"), &mut state).await;
+    assert_eq!(resp["success"], json!(false), "an unmarked field: {resp}");
+    assert!(resp["error"].as_str().unwrap_or_default().contains("marked for a card"), "{resp}");
+    let resp = execute_command(&card(&format!("@{number}"), "hunter2-login", "password"), &mut state).await;
+    assert_eq!(resp["success"], json!(false), "a login stays on its own site: {resp}");
+    // The same through `frame` and a selector.
+    assert_success(&execute_command(&json!({ "id": "5", "action": "frame", "selector": "iframe" }), &mut state).await);
+    let resp = execute_command(&card("input[name=cvc]", "123", "card"), &mut state).await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["frame_origin"], json!(format!("http://localhost:{port}")));
+    assert_success(&execute_command(&json!({ "id": "6", "action": "mainframe" }), &mut state).await);
+    // A card bound to another site gets nothing here: the checkout holding the frame is not on it.
+    let resp = execute_command(&json!({ "id": "7", "action": "fill", "selector": format!("@{number}"), "value": "4242424242424242", "site": "shop.example", "field": "card" }), &mut state).await;
+    assert_eq!(resp["success"], json!(false), "{resp}");
+    let _ = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
+}
+
+/// UNB-119. A frame of another site with nothing marked for a card takes no card, whatever the page around it.
+#[tokio::test]
+#[ignore]
+async fn e2e_an_unmarked_frame_of_another_site_takes_no_card() {
+    let port = start_hosted_card_server().await;
+    let mut state = DaemonState::new();
+    open_hosted_checkout(&mut state, port, "/unmarked").await;
+    assert_success(&execute_command(&json!({ "id": "3", "action": "frame", "selector": "iframe" }), &mut state).await);
+    let resp = execute_command(&json!({ "id": "4", "action": "fill", "selector": "input[name=note]", "value": "4242424242424242", "site": "127.0.0.1", "field": "card" }), &mut state).await;
+    assert_eq!(resp["success"], json!(false), "{resp}");
+    assert_eq!(frame_value(&state, "note").await, "");
+    let _ = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
+}
+
+/// The value of the field named `name` in the checkout's card frame, read through the frame's own session.
+async fn frame_value(state: &DaemonState, name: &str) -> String {
+    let frame_session = state.iframe_sessions.values().next().expect("the card frame's session").clone();
+    let said = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .client
+        .send_command("Runtime.evaluate", Some(json!({ "expression": format!("document.querySelector('[name={name}]').value"), "returnByValue": true })), Some(&frame_session))
+        .await
+        .unwrap();
+    said["result"]["value"].as_str().unwrap_or_default().to_string()
+}

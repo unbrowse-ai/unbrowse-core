@@ -52,14 +52,17 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
 /// The picture a tool's reply carries, as bytes for an MCP image block: only the reply of the tool that takes pictures
 /// (`unbrowse_challenge`, whose `image` is the file it just wrote for this agent's own session), and only a file that
 /// tool took (`challenge::picture`). Any other reply carries none, whatever its `image` says: a field a site's answer
-/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer.
+/// or a listing could fill never reads a file, another agent's picture included, into this agent's answer. The picture
+/// shows a signed-in page and has no use once handed over, so it is removed then.
 fn picture_of(tool: &str, v: &Value) -> Option<Vec<u8>> {
     if tool != "unbrowse_challenge" {
         return None;
     }
-    v.get("image").and_then(|i| i.as_str()).and_then(crate::challenge::picture)
+    let path = v.get("image").and_then(|i| i.as_str())?;
+    let bytes = crate::challenge::picture(path)?;
+    let _ = std::fs::remove_file(path);
+    Some(bytes)
 }
-
 pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value) -> (StatusCode, Json<Value>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or_default();
@@ -126,9 +129,11 @@ mod tests {
         let shot = dir.join("challenge-1-a-1.png");
         std::fs::write(&shot, b"png").unwrap();
         let reply = json!({ "image": shot.to_string_lossy(), "mime": "image/png" });
-        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
         for tool in PRIMITIVES.iter().map(|p| p.tool).filter(|t| *t != "unbrowse_challenge") {
             assert!(picture_of(tool, &reply).is_none(), "{tool} carried a picture");
         }
+        assert!(shot.exists(), "another tool's reply removes nothing");
+        assert_eq!(picture_of("unbrowse_challenge", &reply).as_deref(), Some(&b"png"[..]));
+        assert!(!shot.exists(), "the picture is still there after it was handed over");
     }
 }
