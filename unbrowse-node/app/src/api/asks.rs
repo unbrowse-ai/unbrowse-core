@@ -365,7 +365,10 @@ pub(crate) struct Enlisted {
 pub(crate) fn enlist(agent: &str, key: String, ask: impl FnOnce() -> Arc<Ask>) -> Enlisted {
     forget_kept(std::time::Instant::now());
     let mut doing = DOING.locked();
-    if let Some(d) = doing.iter().find(|d| d.agent == agent && d.key == key && (d.ended.is_none() || !d.had)) {
+    // An ask whose stop flag is set (its caller hung up or cancelled, or its work ran its wall) is no answer for a new
+    // caller: joining it hands that caller another's stop. Its work is left to end; the new caller's starts afresh.
+    let joinable = |d: &&Doing| d.agent == agent && d.key == key && (d.ended.is_none() || !d.had) && !d.ask.stop.load(Ordering::Relaxed);
+    if let Some(d) = doing.iter().find(joinable) {
         return Enlisted { ask: d.ask.clone(), done: d.done.subscribe(), starter: None };
     }
     let ask = ask();
@@ -525,6 +528,25 @@ pub(crate) mod tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| v["ask"] == id)
             .collect()
+    }
+
+    /// The run that exposed it: a caller hung up on its ask at 5 s, the walk stopped, and the next caller with the same
+    /// arguments was handed "stopped: whoever waited on this walk gave up on it" under the first one's ask, in 2 ms. An
+    /// ask whose stop flag is set is never joined; the new caller's ask starts its own work.
+    #[test]
+    fn a_new_caller_never_joins_an_ask_whose_caller_gave_up() {
+        let home = crate::store::scratch_home("asks-gave-up");
+        crate::store::use_home(&home);
+        let key = "do|https://shop.example/items|list the items".to_string();
+        let first = enlist("agent-a", key.clone(), || Ask::begin("unbrowse_do"));
+        assert!(first.starter.is_some());
+        let joined = enlist("agent-a", key.clone(), || Ask::begin("unbrowse_do"));
+        assert_eq!(joined.ask.id, first.ask.id, "a running ask is joined");
+        assert!(joined.starter.is_none());
+        first.ask.stop.store(true, Ordering::Relaxed);
+        let fresh = enlist("agent-a", key, || Ask::begin("unbrowse_do"));
+        assert_ne!(fresh.ask.id, first.ask.id, "the given-up ask is not handed on");
+        assert!(fresh.starter.is_some(), "the new caller's work starts");
     }
 
     /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,
