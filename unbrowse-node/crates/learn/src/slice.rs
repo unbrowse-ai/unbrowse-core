@@ -24,25 +24,23 @@ pub const LITERAL_MAX: usize = 64;
 
 /// The string literals of one script, read with the engine's own parser (the vendored acorn, tokenized through the
 /// node runtime the signing bridge uses): distinct values of 1 to [`LITERAL_MAX`] characters, in first-seen order.
-/// Empty when no runtime is on the machine or the script does not tokenize — the caller then offers no constant, and
-/// the search is as it was. A template literal is not a string here: a hashed constant is a plain string.
+/// Empty when no runtime that can be held is on the machine or the script does not tokenize — the caller then offers
+/// no constant, and the search is as it was. A template literal is not a string here: a hashed constant is a plain
+/// string.
 pub fn literals(body: &str) -> Vec<String> {
     let runtime = match crate::sandbox::runtime() {
         Some(r) => r,
         None => return Vec::new(),
     };
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-literals-{}-{n}", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() {
-        return Vec::new();
-    }
+    // A folder of the node's own (0700, a name nobody can guess), as the parser helper's is (`parsed`).
+    let Ok(dir) = crate::sandbox::scratch_dir("literals") else { return Vec::new() };
     let out = (|| -> Option<Vec<String>> {
         std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
         std::fs::write(dir.join("slice_literals.js"), LITERALS_HELPER).ok()?;
         let spec = serde_json::json!({ "body": body, "max": LITERAL_MAX });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        let out = std::process::Command::new(&runtime)
+        // The helper reads a site's script: it is held as the sandbox's children are, reading its own folder alone.
+        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
             .arg(dir.join("slice_literals.js"))
             .arg(dir.join("spec.json"))
             .current_dir(&dir)
@@ -194,10 +192,7 @@ pub fn of(scripts: &[(&str, &str)], producer: &Producer) -> Slice {
 /// definitions. None when no runtime is on the machine or the helper can't answer, and the scanner below carries on.
 fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
     let runtime = crate::sandbox::runtime()?;
-    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = crate::sandbox::scratch_dir("slice").ok()?;
     let answer = (|| -> Option<Slice> {
         std::fs::write(dir.join("acorn.js"), ACORN).ok()?;
         std::fs::write(dir.join("helper.js"), AST_HELPER).ok()?;
@@ -208,7 +203,8 @@ fn parsed(scripts: &[(&str, &str)], producer: &Producer) -> Option<Slice> {
             "frame": producer.frame,
         });
         std::fs::write(dir.join("spec.json"), spec.to_string()).ok()?;
-        let out = std::process::Command::new(&runtime)
+        // The helper reads a site's scripts: it is held as the sandbox's children are, reading its own folder alone.
+        let out = crate::sandbox::contained(&runtime, std::slice::from_ref(&dir))?
             .arg(dir.join("helper.js"))
             .arg(dir.join("spec.json"))
             .current_dir(&dir)
@@ -788,7 +784,8 @@ mod tests {
     /// call it is made with is known.
     #[test]
     fn a_module_is_parsed_as_a_module() {
-        if crate::sandbox::runtime().is_none() {
+        // The parser helper runs only in a runtime that can be held (`sandbox::contained`).
+        if !crate::sandbox::available() {
             return;
         }
         let module = r#"import { md5 } from "./hash.js";
@@ -969,6 +966,55 @@ export const sign = (req, ctx) => { req.headers["x-sig"] = md5(req.body + ctx.sa
         let scripts = vec![("https://cdn.example/app.js", "window.c_sign.toString(md5(body))"), ("https://cdn.example/big.js", big.as_str())];
         let slice = of(&scripts, &producer("https://cdn.example/app.js", 0));
         assert!(slice.bytes <= CAP, "{}", slice.bytes);
+    }
+
+    /// RED-4 (variant of the run-folder race the PR 542 fix closed in `sandbox::scratch_dir`). The parser helper's
+    /// folder is `$TMPDIR/unbrowse-slice-<pid>-<n>`: guessable, made with `create_dir_all` (an existing one is taken as
+    /// is) and written into. On a machine whose temporary folder is shared (Linux `/tmp`), another user makes it first
+    /// (here: a link to a folder they choose) and the node writes its helper there and then runs it, uncontained and
+    /// with the node's whole environment.
+    #[cfg(unix)]
+    #[test]
+    fn red_the_slice_helpers_folder_is_not_one_someone_else_made_first() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let theirs = std::env::temp_dir().join(format!("red-slice-theirs-{}", std::process::id()));
+        std::fs::create_dir_all(&theirs).unwrap();
+        let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-slice-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
+        let body = "var t=function(){return 1};fetch('/x',{headers:{'x-sig':t()}});";
+        let _ = parsed(&[("https://cdn.example/app.js", body)], &producer("https://cdn.example/app.js", body.find("x-sig").unwrap()));
+        let wrote = theirs.join("helper.js").exists();
+        for p in &planted {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&theirs);
+        assert!(!wrote, "the node wrote its helper into a folder another user made first");
+    }
+
+    /// The same race for the helper that lists a script's string literals (`literals`): its folder was
+    /// `$TMPDIR/unbrowse-literals-<pid>-<n>`, guessable and taken as it was found, so another user who made it first
+    /// (here: a link to a folder they choose) had the node write its helper there and then run it. The literals are
+    /// still read where the runtime can be held.
+    #[cfg(unix)]
+    #[test]
+    fn red_the_literals_helpers_folder_is_not_one_someone_else_made_first() {
+        if crate::sandbox::runtime().is_none() {
+            return;
+        }
+        let theirs = std::env::temp_dir().join(format!("red-literals-theirs-{}", std::process::id()));
+        std::fs::create_dir_all(&theirs).unwrap();
+        let planted: Vec<_> = (0..256).map(|n| std::env::temp_dir().join(format!("unbrowse-literals-{}-{n}", std::process::id()))).filter(|p| std::os::unix::fs::symlink(&theirs, p).is_ok()).collect();
+        let found = literals("var salt = 'k-7f3a'; send(md5(body + salt));");
+        let wrote = theirs.join("slice_literals.js").exists() || theirs.join("acorn.js").exists() || theirs.join("spec.json").exists();
+        for p in &planted {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&theirs);
+        assert!(!wrote, "the node wrote its helper into a folder another user made first");
+        if crate::sandbox::available() {
+            assert_eq!(found, vec!["k-7f3a".to_string()], "the script's literals are still read");
+        }
     }
 }
 
