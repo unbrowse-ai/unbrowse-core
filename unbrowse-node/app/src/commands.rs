@@ -1411,12 +1411,12 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         sdk_ts: "handsAnswer",
         sdk_py: "hands_answer",
         run: |node, a| Box::pin(async move {
+            let (site, ask, text) = (arg::<String>(a, "site")?, arg::<String>(a, "ask")?, arg::<String>(a, "text")?);
+            let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
+            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or(true);
             if !crate::owner_dialog::remote_answers(node.key().ok().map(|k| k as &dyn unbrowse_core::KeyStore)).on {
                 return Err(OwnerError::Failed("answering asks from another device is off: the owner turns it on at the machine (`remote_answers` on, which asks in the dialog). Nothing was typed".into()));
             }
-            let via = arg::<Option<String>>(a, "via")?.map(|v| crate::owner_dialog::plain(&v).replace('\n', " ").trim().chars().take(40).collect::<String>()).filter(|v| !v.is_empty());
-            let submit = arg::<Option<bool>>(a, "submit")?.unwrap_or(true);
-            let (site, ask, text) = (arg::<String>(a, "site")?, arg::<String>(a, "ask")?, arg::<String>(a, "text")?);
             out(hands::answer_code(&site, &ask, &text, submit, via.as_deref().unwrap_or("another device"), &node.events).await?)
         }),
     },
@@ -1745,6 +1745,7 @@ mod tests {
     #[test]
     fn what_each_command_answers_is_what_its_schema_says() {
         const UNEXERCISED: &[(&str, &str)] = &[
+            ("hands_answer", "types into a live page: needs a waiting ask and a browser; a_code_from_another_device_answers_only_a_waiting_sign_in_ask covers its refusals"),
             ("card_limit", "needs a card in the vault; vault.rs tests it"),
             ("report_send", "needs a report waiting and a relay: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
             ("report_discard", "needs a report waiting: report.rs tests it (an_agent_report_waits_for_the_owner_before_it_is_sent)"),
@@ -1886,6 +1887,8 @@ mod tests {
             ("keep_card_codes", json!({ "on": null })),
             ("payment_approver", json!({ "approver": null })),
             ("payment_approver", json!({ "approver": "dialog" })),
+            ("remote_answers", json!({ "on": null })),
+            ("remote_answers", json!({ "on": false })),
             ("vault_reveal", json!({ "site": "a.example", "account": "me" })),
             ("vault_rotate", json!({ "site": "b.example", "account": "me" })),
             ("vault_code", json!({ "site": "a.example", "account": "me", "key": "JBSWY3DPEHPK3PXP" })),
