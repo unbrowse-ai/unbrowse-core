@@ -2088,6 +2088,12 @@
         },
         "add": {
           "type": "string"
+        },
+        "copies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

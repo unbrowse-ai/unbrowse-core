@@ -405,7 +405,14 @@ export type FetchedFrom = {
   listed_as: string;
   fetched_at: number;
 };
-export type Fields = { returned: string[]; more: AnswerField[]; more_total: number; whole: boolean; add?: string };
+export type Fields = {
+  returned: string[];
+  more: AnswerField[];
+  more_total: number;
+  whole: boolean;
+  add?: string;
+  copies?: string[];
+};
 export type FraudCommitted = { tx: string; pair: string };
 export type Funding = {
   live: string | null;
