@@ -2562,6 +2562,10 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
         callable(goal::stopped(why, url).said.as_ref().unwrap());
     }
     callable(&outcome_of("unbrowse_challenge", &json!({ "site": "shop.example", "asks": true })));
+    use crate::browse::Came;
+    for came in [Came::Unchanged, Came::Walled { at: "https://shop.example/login?next=%2Fa".into() }, Came::SignIn { at: "https://shop.example/login".into() }, Came::Check { at: "https://shop.example/a".into() }, Came::Gone { status: 404 }, Came::Gone { status: 0 }] {
+        callable(&super::browse::came_said(&came, "shop.example").expect("not done").outcome);
+    }
 
     // The goal with no page and no route: the call to make next is a search, never an address to fill in.
     let (home, rt, node, a, _) = node_and_site("every-next-callable", vec![(200, "{}")]);
@@ -2571,6 +2575,101 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
     assert_eq!(said.next.as_ref().unwrap()["tool"], "unbrowse_search");
     callable(&said);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A line of a site's browsing log as the browser writes one: an exchange, with its resource type and its answer.
+fn capture_line(kind: &str, url: &str, status: u16, body: Option<&str>) -> String {
+    let mut content = json!({ "mimeType": if kind == "Document" { "text/html" } else { "application/json" } });
+    if let Some(body) = body {
+        content["text"] = json!(body);
+    }
+    json!({ "type": "exchange", "t": 1794700000.5, "resourceType": kind,
+        "entry": { "request": { "method": "GET", "url": url, "headers": [] }, "response": { "status": status, "headers": [], "content": content }, "_resourceType": kind } })
+    .to_string()
+}
+
+/// What a browse step that landed on `at` came to, and what its reply says, read from the step's lines.
+fn landed_reply(verb: &str, asked: Option<&str>, at: Option<&str>, lines: &[String]) -> (crate::browse::Came, Option<super::browse::Landed>) {
+    let lines = lines.join("\n") + "\n";
+    let after = at.map(|u| crate::browse::Look { url: u.into(), content: 1 });
+    let landed = at.or(asked).and_then(|u| crate::browse::landed_in(&lines, u));
+    let came = crate::browse::came_to_page(verb, asked, None, after.as_ref(), landed.as_ref());
+    let said = super::browse::came_said(&came, "shop.example");
+    (came, said)
+}
+
+/// An open that lands on the site's error page, or on the browser's own page for a site it couldn't reach, is gone,
+/// never ticked as done: the main document's status says it, read from the step's own lines of the browsing log.
+/// A frame's document and the page's calls beside it say nothing of where the tab landed.
+#[test]
+fn an_open_that_lands_on_an_error_page_says_gone() {
+    let page = "https://shop.example/item/7";
+    let missing = "<html><head><title>Not found</title></head><body><h1>Page not found</h1><p>The item may have moved.</p><a href=\"/\">Home</a> <a href=\"/search\">Search</a></body></html>";
+    let lines = [
+        capture_line("Document", "https://ads.example/frame", 200, Some("<html><body>ad</body></html>")),
+        capture_line("Document", page, 404, Some(missing)),
+        capture_line("XHR", "https://shop.example/api/cart", 200, Some("{\"items\":[]}")),
+    ];
+    let (came, said) = landed_reply("open", Some(page), Some(&format!("{page}#top")), &lines);
+    assert_eq!(came, crate::browse::Came::Gone { status: 404 });
+    let said = said.expect("not done");
+    assert_eq!((said.outcome.outcome, said.outcome.from, said.outcome.next.is_none(), said.needs_owner), (crate::outcome::Outcome::Gone, "browse.landed.status", true, false));
+    assert!(said.said.contains("404") && !said.said.starts_with('✓'), "{}", said.said);
+    // No answer at all: the browser shows its own page, so the tab names none of the site's, and the page asked for
+    // has a document that never got a status.
+    let (came, said) = landed_reply("open", Some(page), None, &[capture_line("Document", page, 0, None)]);
+    assert_eq!(came, crate::browse::Came::Gone { status: 0 });
+    assert!(said.unwrap().said.contains("didn't load"));
+    // The page itself, as asked: done, as before.
+    let found = "<html><head><title>Brass desk lamp</title></head><body><h1>Brass desk lamp</h1><a href=\"/\">Home</a></body></html>";
+    assert_eq!(landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(found))]).0, crate::browse::Came::Done);
+    // And with nothing in the step's lines, the addresses say it, as they did.
+    assert_eq!(landed_reply("open", Some(page), Some(page), &[]).0, crate::browse::Came::Done);
+}
+
+/// An open that lands on a check for a person (a page that is only a script and a check's widget) is a challenge, the
+/// agent's to try with unbrowse_challenge before it asks the owner.
+#[test]
+fn an_open_that_lands_on_a_check_says_challenge() {
+    let page = "https://shop.example/search?q=lamp";
+    let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
+    let (came, said) = landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(check))]);
+    assert_eq!(came, crate::browse::Came::Check { at: page.into() });
+    let said = said.expect("not done");
+    assert_eq!((said.outcome.outcome, said.outcome.from), (crate::outcome::Outcome::Challenge, "browse.landed.check"));
+    assert_eq!(said.outcome.next, Some(json!({ "tool": "unbrowse_challenge", "args": { "action": "look", "site": "shop.example" } })));
+    // The door's refusal while it decides is the same check.
+    let (came, _) = landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 429, Some("<html><body><script>setTimeout(()=>location.reload(),900)</script></body></html>"))]);
+    assert!(matches!(came, crate::browse::Came::Check { .. }), "{came:?}");
+}
+
+/// An open that lands on another page of the site, which asks for a password, is a sign-in the owner gives: it needs
+/// a person, with ask_owner next and the page marked as needing the owner.
+#[test]
+fn an_open_that_lands_on_a_sign_in_says_needs_person() {
+    let (asked, login) = ("https://shop.example/orders", "https://shop.example/account/login");
+    let form = "<html><head><title>Sign in</title></head><body><form><input name=\"email\"><input type=\"password\" name=\"pw\"><button>Sign in</button></form><a href=\"/\">Home</a></body></html>";
+    let (came, said) = landed_reply("open", Some(asked), Some(login), &[capture_line("Document", asked, 302, Some("")), capture_line("Document", login, 200, Some(form))]);
+    assert_eq!(came, crate::browse::Came::SignIn { at: login.into() });
+    let said = said.expect("not done");
+    assert_eq!((said.outcome.outcome, said.outcome.from, said.needs_owner), (crate::outcome::Outcome::NeedsPerson, "browse.landed.sign_in", true));
+    assert_eq!(said.outcome.next.as_ref().unwrap()["args"]["do"][0], "ask_owner");
+    // The sign-in page opened as itself is the page asked for.
+    assert_eq!(landed_reply("open", Some(login), Some(login), &[capture_line("Document", login, 200, Some(form))]).0, crate::browse::Came::Done);
+}
+
+/// An eval's reply says that the requests its script sends are never learned only when the step's lines hold one; a
+/// script that sent nothing (it read the title) carries no such note.
+#[test]
+fn an_eval_that_sent_nothing_carries_no_request_note() {
+    let eval = ["eval".to_string(), "document.title".to_string()];
+    let quiet = [capture_line("Image", "https://shop.example/logo.png", 200, None), capture_line("Document", "https://shop.example/", 200, Some("<html></html>"))].join("\n");
+    assert!(!crate::browse::sent_a_request(&quiet));
+    assert_eq!(super::browse::eval_note(&eval, crate::browse::sent_a_request(&quiet)), None);
+    let fetched = capture_line("Fetch", "https://shop.example/api/items?q=lamp", 200, Some("{\"items\":[]}"));
+    assert!(crate::browse::sent_a_request(&fetched));
+    assert_eq!(super::browse::eval_note(&eval, true), Some(super::browse::EVAL_NOTE));
+    assert_eq!(super::browse::eval_note(&["click".to_string(), "@e2".to_string()], true), None, "only a script's step says it");
 }
 
 /// An ask stopped while its walk stood at a check is said as the check: the walk's capture shows the page it was on,

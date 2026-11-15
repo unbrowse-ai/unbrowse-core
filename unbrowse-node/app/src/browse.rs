@@ -2293,6 +2293,14 @@ pub enum Came {
     /// The site sent the page elsewhere instead of the one asked for, naming it to come back to (`answer::detour`):
     /// a sign-in, a wall.
     Walled { at: String },
+    /// The page landed on isn't there: its document answered an error (`status` 400 and up), or none came at all
+    /// (`status` 0: the browser's own page for a site it couldn't reach).
+    Gone { status: u16 },
+    /// The page landed on asks for a person: a door that only waits on its own code, or a check's widget
+    /// (`page::a_door`, `challenge::asks_a_person`).
+    Check { at: String },
+    /// The page landed on is another than the one asked for, and asks for a password (`answer::sent_to_sign_in`).
+    SignIn { at: String },
 }
 
 /// What a step of `verb` came to: `asked` is the page it opened (for open, goto and navigate), `before` and `after`
@@ -2312,6 +2320,95 @@ pub fn came_to(verb: &str, asked: Option<&str>, before: Option<&Look>, after: Op
         Some(b) if matches!(verb, "click" | "dblclick") && b == after => Came::Unchanged,
         _ => Came::Done,
     }
+}
+
+/// What a step came to, reading the main document it landed on (`landed`, from the step's own lines of the browsing
+/// log) before the addresses: a document that answered an error or never came is gone; one that asks for a person is
+/// a check; one on another page than asked, asking for a password, a sign-in. With no document read, the addresses
+/// say it (`came_to`).
+pub fn came_to_page(verb: &str, asked: Option<&str>, before: Option<&Look>, after: Option<&Look>, landed: Option<&unbrowse_learn::trace::Exchange>) -> Came {
+    let Some(doc) = landed else { return came_to(verb, asked, before, after) };
+    let body = doc.response_body.as_deref().unwrap_or_default();
+    if doc.status == 0 {
+        return Came::Gone { status: 0 };
+    }
+    if unbrowse_learn::page::a_door(doc.status, body, &doc.url) || unbrowse_learn::challenge::asks_a_person(body, &doc.url) {
+        return Came::Check { at: doc.url.to_string() };
+    }
+    if doc.status >= 400 {
+        return Came::Gone { status: doc.status };
+    }
+    match came_to(verb, asked, before, after) {
+        Came::Done => {
+            let wanted = asked.map(String::from).or_else(|| before.map(|b| b.url.clone())).and_then(|w| url::Url::parse(&w).ok());
+            match wanted {
+                Some(wanted) if unbrowse_learn::answer::sent_to_sign_in(&wanted, doc) => Came::SignIn { at: doc.url.to_string() },
+                _ => Came::Done,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The browsing log's lines of one kind: exchanges, each with its top-level resource type.
+fn exchange_lines(lines: &str) -> impl Iterator<Item = (String, serde_json::Value)> + '_ {
+    lines.lines().filter(|l| l.contains("\"exchange\"")).filter_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "exchange").then(|| (v["resourceType"].as_str().or(v["entry"]["_resourceType"].as_str()).unwrap_or_default().to_string(), v))
+    })
+}
+
+/// The main document at `at` among a step's lines of the browsing log, the last one if it was loaded more than once:
+/// the page the step landed on, with its status and body. A frame's document at another address is not it.
+pub fn landed_in(lines: &str, at: &str) -> Option<unbrowse_learn::trace::Exchange> {
+    let bare = |u: &str| url::Url::parse(u).ok().map(|mut u| {
+        u.set_fragment(None);
+        u
+    });
+    let at = bare(at)?;
+    exchange_lines(lines)
+        .filter(|(kind, v)| kind == "Document" && v["entry"]["request"]["url"].as_str().and_then(bare).as_ref() == Some(&at))
+        .last()
+        .and_then(|(_, v)| unbrowse_learn::session::Session::from_log(&v.to_string()).ok()?.trace.exchanges.pop())
+        .filter(|e| e.resource_type.is_none() || e.is_main_document())
+}
+
+/// Whether a step's lines of the browsing log hold a request sent from a script (a fetch or an XHR): for an eval, a
+/// request the agent's own script may have sent.
+pub fn sent_a_request(lines: &str) -> bool {
+    exchange_lines(lines).any(|(kind, _)| matches!(kind.as_str(), "Fetch" | "XHR"))
+}
+
+/// Where `site`'s browsing log ends now: a step's own lines are the ones after it.
+pub fn log_mark(site: &str) -> u64 {
+    std::fs::metadata(capture_dir().join(format!("{}.jsonl", session_of(site)))).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The whole lines `site`'s browsing log gained since `mark`.
+pub fn lines_since(site: &str, mark: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(capture_dir().join(format!("{}.jsonl", session_of(site)))) {
+        if f.seek(SeekFrom::Start(mark)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+    String::from_utf8_lossy(&bytes[..whole]).into_owned()
+}
+
+/// How long a request the browser finished waits before it is written to the log (the browser's `SETTLE`), and a
+/// little more: a step's lines are read again once past it.
+const WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// What `read` finds in `site`'s lines since `mark`, read again once the browser has written what it finished (a
+/// command of the tab's, which writes what has settled) when it found nothing the first time.
+pub fn step_read<T>(site: &str, tab: &str, mark: u64, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    read(&lines_since(site, mark)).or_else(|| {
+        std::thread::sleep(WRITTEN_WITHIN);
+        let _ = run(site, Some(tab), &["get", "url"]);
+        read(&lines_since(site, mark))
+    })
 }
 
 /// The site `session` browsed last, if any.
