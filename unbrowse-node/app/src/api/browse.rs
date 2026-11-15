@@ -155,6 +155,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // Where the browsing log ends before the step: the step's own lines (the page it landed on, what a script
         // sent) are the ones after.
         let mark = crate::browse::log_mark(&on);
+        // Whether the tab takes a vault fill before the step: a script that runs in it ends that, and the reply says so
+        // before the agent finds out by a refused fill.
+        let scripted_before = crate::browse::script_may_have_run(&on, crate::browse::Scope::Tab(&tab));
         let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
             (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
             (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
@@ -208,7 +211,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // An eval's note on the requests a script sends is for one that sent some: read from the lines written by the
         // time it returned, with no wait (a request still being written is one its script is still waiting on).
         let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::sent_a_request(&crate::browse::lines_since(&on, mark));
-        done.map(|text| (on, text, came, sent))
+        let unfillable = no_fill_note(&args, scripted_before, done.is_ok()).is_some();
+        done.map(|text| (on, text, came, sent, unfillable))
     }))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -252,7 +256,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         });
     }
     // A step the owner's pause stopped is the pause, not a step that failed.
-    let (on, output, came, sent) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
+    let (on, output, came, sent, unfillable) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
@@ -296,6 +300,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if let Some(note) = eval_note(&args_said, sent) {
         notes.push(note);
     }
+    if unfillable {
+        notes.push(NO_FILL_AFTER_A_SCRIPT);
+    }
     // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
     if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
         notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
@@ -307,6 +314,15 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         crate::browse::forget_learned(&on, &session);
     }
     Ok(reply)
+}
+
+/// What the reply to the first script in a tab says: the tab takes no vault fill from then on, and the order that keeps
+/// one possible (`browse::no_secret_after_a_script`).
+pub(super) const NO_FILL_AFTER_A_SCRIPT: &str = "Your script ran in this tab, so it takes no vault fill from now until it closes: what a script leaves on a page could hear what the node types. To fill a login, close this tab, open the page again and fill before any script; click, type and press run no code of yours, and so do unbrowse_challenge's steps for a human check, so the tab stays fillable.";
+
+/// The note on a step that ended the tab's fills: a script that ran (`ran`) in a tab no script had run in.
+pub(super) fn no_fill_note(args: &[String], scripted_before: bool, ran: bool) -> Option<&'static str> {
+    (crate::browse::runs_script(args) && !scripted_before && ran).then_some(NO_FILL_AFTER_A_SCRIPT)
 }
 
 /// What an `eval`'s reply says: the requests the agent's own script makes are never learned, and what is.

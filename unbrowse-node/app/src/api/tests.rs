@@ -2769,6 +2769,18 @@ fn an_eval_that_sent_nothing_carries_no_request_note() {
     assert_eq!(super::browse::eval_note(&["click".to_string(), "@e2".to_string()], true), None, "only a script's step says it");
 }
 
+/// The run that exposed it: an agent ticked a box by script in the tab it then passed a check in, and found out only
+/// when the password fill was refused. The first script in a tab says, in its own reply, that the tab takes no fill now.
+#[test]
+fn the_first_script_in_a_tab_says_the_tab_takes_no_fill_now() {
+    let eval = vec!["eval".to_string(), "document.querySelector('#terms').click()".to_string()];
+    let note = super::browse::no_fill_note(&eval, false, true).expect("said on the first script");
+    assert!(note.contains("no vault fill") && note.contains("unbrowse_challenge"), "{note}");
+    assert_eq!(super::browse::no_fill_note(&eval, true, true), None, "a tab already scripted lost its fills before");
+    assert_eq!(super::browse::no_fill_note(&eval, false, false), None, "a script refused never ran");
+    assert_eq!(super::browse::no_fill_note(&["click".to_string(), "#terms".to_string()], false, true), None, "hands keep the tab fillable");
+}
+
 /// A step's read of its capture waits for nothing that isn't there: a capture already complete when the command
 /// returns is read once with no pause, whether it holds the landed document or nothing at all; one still being written
 /// is looked at again only while it is, never past `LANDED_WAIT`. The pauses are counted, not timed.
