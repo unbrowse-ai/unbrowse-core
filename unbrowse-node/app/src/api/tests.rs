@@ -2564,7 +2564,9 @@ fn every_next_is_a_call_that_can_be_made_as_given() {
     callable(&outcome_of("unbrowse_challenge", &json!({ "site": "shop.example", "asks": true })));
     use crate::browse::Came;
     for came in [Came::Unchanged, Came::Walled { at: "https://shop.example/login?next=%2Fa".into() }, Came::SignIn { at: "https://shop.example/login".into() }, Came::Check { at: "https://shop.example/a".into() }, Came::Gone { status: 404 }, Came::Gone { status: 0 }] {
-        callable(&super::browse::came_said(&came, "shop.example").expect("not done").outcome);
+        for can_ask in [true, false] {
+            callable(&super::browse::came_said(&came, "shop.example", can_ask).expect("not done").outcome);
+        }
     }
 
     // The goal with no page and no route: the call to make next is a search, never an address to fill in.
@@ -2594,7 +2596,7 @@ fn landed_reply(verb: &str, asked: Option<&str>, at: Option<&str>, lines: &[Stri
     let after = at.map(|u| crate::browse::Look { url: u.into(), content: 1 });
     let landed = at.or(asked).and_then(|u| crate::browse::landed_in(&lines, u));
     let came = crate::browse::came_to_page(verb, asked, None, after.as_ref(), landed.as_ref());
-    let said = super::browse::came_said(&came, "shop.example");
+    let said = super::browse::came_said(&came, "shop.example", true);
     (came, said)
 }
 
@@ -2670,6 +2672,76 @@ fn an_eval_that_sent_nothing_carries_no_request_note() {
     assert!(crate::browse::sent_a_request(&fetched));
     assert_eq!(super::browse::eval_note(&eval, true), Some(super::browse::EVAL_NOTE));
     assert_eq!(super::browse::eval_note(&["click".to_string(), "@e2".to_string()], true), None, "only a script's step says it");
+}
+
+/// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome
+/// `browser_declined`, what it declined and what would answer it, nothing to install and no route search, and next the
+/// same call letting the browser. Its code is the one an SDK raises for it, as before.
+#[test]
+fn a_call_that_forbade_the_browser_says_it_was_declined_not_missing() {
+    let (home, rt, node, a, _) = node_and_site("declined-not-missing", vec![(200, "{}")]);
+    // A page a plain request can't read: only a walk in the browser could learn it.
+    let page = "http://127.0.0.1:9/items?q=lamp";
+    let args = json!({ "goal": "list the items", "url": page, "browser": "never" });
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    let (n, a2, asked) = (node.clone(), a.clone(), args.clone());
+    let f = rt.block_on(async move { run_primitive(p, &n, &a2, asked, "unbrowse_do").await }).expect_err("declined");
+    let (status, body) = answer_of(&f);
+    assert_eq!((status, body["code"].as_str(), body["declined"].as_bool()), (StatusCode::UNPROCESSABLE_ENTITY, Some("browser_missing"), Some(true)), "{body}");
+    assert_eq!((body["outcome"].as_str(), body["outcome_from"].as_str()), (Some("browser_declined"), Some("browser.declined")), "{body}");
+    let mut again = args.clone();
+    again["browser"] = json!("auto");
+    assert_eq!(body["next"], json!({ "tool": "unbrowse_do", "args": again }), "the same call, letting the browser: {body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("browser: never") && error.contains("walked"), "what was declined, and what would answer: {error}");
+    assert!(!error.contains("install") && !error.contains("unbrowse_search") && !error.contains("isn't installed"), "{error}");
+    assert!(body.get("install").is_none() && body.get("missing").is_none() && body.get("fetch").is_none(), "nothing to install: {body}");
+    // Over MCP the same.
+    let mcp = crate::outcome::failure_body(json!({}), &f);
+    assert_eq!(mcp["outcome"], "browser_declined");
+    // A browser really missing stays missing, with what to install.
+    let missing = crate::browsers::Missing { message: "this needs the node's browser".into(), lacking: vec!["chromium"], state: "missing", declined: false }.body();
+    assert_eq!((missing["install"].as_str(), missing.get("declined")), (Some("unbrowse browser install"), None));
+    let mut r: Result<Value, crate::outcome::Failed> = Err(crate::outcome::Failed::from((BROWSER_MISSING, "this needs the node's browser".to_string())));
+    crate::outcome::stamp("unbrowse_do", &mut r);
+    assert_eq!(answer_of(&r.unwrap_err()).1["outcome"], "browser_missing");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Whether ask_owner can run is known before it is called: whoami says it (`owner`), and a step that needs the owner
+/// where none can be asked names no ask_owner to make. It says `owner_unavailable` and to tell the user, and an
+/// ask_owner no window can show says the same.
+#[test]
+fn whoami_says_whether_ask_owner_can_run() {
+    let (home, rt, node, headers) = node_with_a_token("whoami-ask-owner");
+    let prim = |tool: &str| PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+    let whoami = || {
+        let (n, h) = (node.clone(), headers.clone());
+        rt.block_on(async move { answer_http(prim("unbrowse_whoami"), n, h, HashMap::new(), HashMap::new(), b"").await }).1 .0
+    };
+    let w = whoami();
+    assert_eq!(w["owner"].as_str(), Some(crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only())), "{w}");
+    store::save_settings(&store::Settings { headless_only: true, ..store::load_settings() }).unwrap();
+    assert_eq!(whoami()["owner"], "off", "the owner keeps windows off this node");
+
+    use crate::browse::Came;
+    use crate::outcome::Outcome;
+    let sign_in = Came::SignIn { at: "https://shop.example/account/login".into() };
+    let asked = super::browse::came_said(&sign_in, "shop.example", true).unwrap();
+    assert_eq!((asked.outcome.outcome, asked.outcome.next.as_ref().map(|n| n["args"]["do"][0].clone())), (Outcome::NeedsPerson, Some(json!("ask_owner"))));
+    let none = super::browse::came_said(&sign_in, "shop.example", false).unwrap();
+    assert_eq!((none.outcome.outcome, none.outcome.from, none.outcome.next.is_none()), (Outcome::OwnerUnavailable, "owner.reach", true));
+    assert!(none.said.contains("tell the user"), "{}", none.said);
+    for came in [Came::Walled { at: "https://shop.example/login?next=%2Fa".into() }, Came::Unchanged] {
+        assert!(super::browse::came_said(&came, "shop.example", false).unwrap().outcome.next.is_none(), "{came:?}");
+    }
+    let open = goal::hands_said(&crate::learn::Unlearned::SignIn("it sent the page to its sign-in".into(), "answer.sent_to_sign_in"), "see my orders", "https://shop.example/orders", Some("shop.example"), false);
+    assert_eq!((open.outcome, open.next), (Outcome::OwnerUnavailable, None));
+    let unreached = owner_unreached(true, (StatusCode::SERVICE_UNAVAILABLE, "the owner can't see this: no Unbrowse window is open".into()));
+    assert_eq!(unreached.said.map(|s| s.outcome), Some(Outcome::OwnerUnavailable));
+    assert!(owner_unreached(true, (StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into())).said.is_none(), "the pause is the pause");
+    assert!(owner_unreached(false, (StatusCode::SERVICE_UNAVAILABLE, "no node served this entry's body lately".into())).said.is_none());
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// An ask stopped while its walk stood at a check is said as the check: the walk's capture shows the page it was on,

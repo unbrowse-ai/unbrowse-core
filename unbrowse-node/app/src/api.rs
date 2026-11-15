@@ -72,17 +72,24 @@ use crate::outcome::Failed;
 /// goes to agents as 422 with `"code": "browser_missing"` and what the browser lacked (`answer_of`), never as itself.
 pub(crate) const BROWSER_MISSING: StatusCode = StatusCode::FAILED_DEPENDENCY;
 
-/// A primitive's failure for a goal that needed the browser.
+/// The status a primitive fails with, inside the node, when the call ruled out the browser it needed (`browser:
+/// never`): it goes to agents as the same 422 and code, saying it was declined (`answer_of`), never as itself.
+pub(crate) const BROWSER_DECLINED: StatusCode = StatusCode::PRECONDITION_FAILED;
+
+/// A primitive's failure for a goal that needed the browser: lacking it, or declining it.
 fn browser_missing(m: crate::browsers::Missing) -> Fail {
-    (BROWSER_MISSING, m.message)
+    (if m.declined { BROWSER_DECLINED } else { BROWSER_MISSING }, m.message)
 }
 
 /// What an agent is answered for a failure: `{"error": why}` with its status, and for the browser missing, 422 with its
-/// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was.
+/// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was. A call that
+/// declined the browser is the same 422 and code, saying it declined it and offering nothing to install: what the
+/// browser has now says nothing of a call that never asked it.
 /// A tool that names its outcomes keeps them on a failure too (`outcome::Failed`): over HTTP and over MCP alike.
 fn answer_of(f: &Failed) -> (StatusCode, Value) {
-    if f.status == BROWSER_MISSING {
-        let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
+    if f.status == BROWSER_MISSING || f.status == BROWSER_DECLINED {
+        let need = crate::browsers::Need::Hands;
+        let mut body = if f.status == BROWSER_DECLINED { crate::browsers::Missing::declined(need) } else { crate::browsers::Missing::now(need) }.body();
         body["error"] = json!(f.error);
         return (StatusCode::UNPROCESSABLE_ENTITY, crate::outcome::failure_body(body, f));
     }
@@ -258,7 +265,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. [\"items[].rating\"]; a path ending in a list or an object brings all of it), or [\"*\"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need." },
                 "pages": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "goal": { "type": "string" }, "inputs": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url"] }, "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100." },
-                "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it." }
+                "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto." }
             },
             "required": ["goal"]
         }),
@@ -273,7 +280,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                     // Pages were asked for and none could be read: answering the goal's route instead would answer a
                     // page nobody named.
                     _ if pages_unread(&args) => Err(Failed::from((StatusCode::BAD_REQUEST, "pages: a list of urls, or of {url, goal, inputs}; none here is one".to_string()))),
-                    _ => do_goal_said(node, a, body).await,
+                    // A goal the call declined the browser for answers with the same call, letting it.
+                    _ => do_goal_said(node, a, body).await.map_err(|mut f| {
+                        if f.status == BROWSER_DECLINED {
+                            let mut again = args.clone();
+                            again["browser"] = json!("auto");
+                            f.said = Some(crate::outcome::Said::new(crate::outcome::Outcome::BrowserDeclined, "browser.declined").then("unbrowse_do", again));
+                        }
+                        f
+                    }),
                 }
             })
         },
@@ -344,13 +359,14 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         sdk: &["browser", "browse"],
         cli: "browse",
         run: |node, a, args| {
-            plainly(async move {
+            Box::pin(async move {
                 let steps: Vec<String> = args
                     .get("do")
                     .and_then(|d| d.as_array())
                     .map(|d| d.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
                     .unwrap_or_default();
-                do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await
+                let asks_the_owner = steps.first().is_some_and(|s| s == "ask_owner");
+                do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await.map_err(|f| owner_unreached(asks_the_owner, f))
             })
         },
     },
@@ -621,6 +637,15 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
     },
 ];
 
+/// An ask_owner no window of the owner's can show (they keep windows off this node, or none opened in time,
+/// `hands::reach_owner`) is the owner being unavailable: neither the pause nor a step that failed.
+fn owner_unreached(asks_the_owner: bool, (status, error): Fail) -> Failed {
+    match asks_the_owner && status == StatusCode::SERVICE_UNAVAILABLE && error != crate::outcome::PAUSED {
+        true => Failed::new(status, error, crate::outcome::Said::new(crate::outcome::Outcome::OwnerUnavailable, "owner.reach")),
+        false => Failed::from((status, error)),
+    }
+}
+
 /// An argument as the value it means: a client that writes a list or an object as JSON text (`"[\"a\"]"`) means the
 /// list or the object, so it is read as one; anything else is itself.
 fn decoded(v: Option<&Value>) -> Option<Value> {
@@ -719,7 +744,7 @@ pub(crate) const ERRORS: &[(&str, u16, &str, &str)] = &[
     ("not_found", 404, "NotFoundError", "no such route, owner command or walk picture; or nothing does the goal yet and no url was given"),
     ("conflict", 409, "ConflictError", "routes on more than one site do the goal: give url to say which"),
     ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
-    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
+    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none, and the error says what's missing and how to get it; or the call said browser=\"never\", and the error says it was declined (declined: true, outcome browser_declined), with nothing to install"),
     ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
     ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
     ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),

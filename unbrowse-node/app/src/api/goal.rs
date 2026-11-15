@@ -487,7 +487,9 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
         (Outcome::NeedsPerson, Some(site)) if owner => {
             said.then("unbrowse_browse", json!({ "do": ["ask_owner", format!("sign in to {site}: it sent the page to its sign-in")], "site": site }))
         }
-        (Outcome::NeedsPerson, _) => said,
+        // The page is open and needs the owner, and none can be asked: said, with no ask_owner to make.
+        (Outcome::NeedsPerson, Some(_)) => Said::new(Outcome::OwnerUnavailable, "owner.reach"),
+        (Outcome::NeedsPerson, None) => said,
         (_, Some(site)) => said.then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
         // The page asked for alone, with the goal it was asked for: an ask with no goal (one stopped) has no call to
         // repeat as given.

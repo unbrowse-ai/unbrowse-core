@@ -615,10 +615,13 @@ pub const INSTALL: &str = "unbrowse browser install";
 #[derive(Clone, Debug, PartialEq)]
 pub struct Missing {
     pub message: String,
-    /// The parts it lacked (`program`, `chromium`); empty when the call said `browser: never` with the browser here.
+    /// The parts it lacked (`program`, `chromium`); none for a call that ruled the browser out (`declined`).
     pub lacking: Vec<&'static str>,
     /// The browser's [`state`] when it was answered.
     pub state: &'static str,
+    /// The call said `browser: never`, and only the browser could do what it asked: nothing is lacking that an
+    /// install would bring, whatever the browser's state.
+    pub declined: bool,
 }
 
 /// The error code `Missing` goes by.
@@ -647,20 +650,29 @@ impl Missing {
             (false, Some(e)) => format!("this needs the node's browser: {what}, and fetching it failed ({e}). To get it, {how}"),
             (false, None) => format!("this needs the node's browser: {what}. To get it, {how}"),
         };
-        Missing { message, lacking, state: if running { "installing" } else { state() } }
+        Missing { message, lacking, state: if running { "installing" } else { state() }, declined: false }
     }
 
-    /// The call said `browser: never`, and the goal needs the browser.
-    fn declined(need: Need) -> Missing {
+    /// The call said `browser: never`, and the goal needs the browser: what was declined, and what would answer it.
+    pub fn declined(need: Need) -> Missing {
+        let what = match need {
+            Need::Walk => "no route answers it, and the page has to be walked in the node's browser to learn the call that does",
+            Need::Hands => "the page needs clicks or typing in the node's browser",
+        };
         Missing {
-            message: "this needs the node's browser, and the call said browser: never. Call a route that does it (unbrowse_search), or let the call use the browser".into(),
-            lacking: lacking(need),
+            message: format!("this needs the node's browser, and the call said browser: never, so the node opened none: {what}. The same call with browser: \"auto\" lets it use the browser"),
+            lacking: Vec::new(),
             state: state(),
+            declined: true,
         }
     }
 
-    /// The answer an agent gets.
+    /// The answer an agent gets: what the browser lacks and how to get it, or for a call that ruled it out, that it
+    /// was declined, with nothing to install.
     pub fn body(&self) -> Value {
+        if self.declined {
+            return serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "declined": true });
+        }
         serde_json::json!({ "error": self.message, "code": CODE, "browser": self.state, "missing": self.lacking, "install": INSTALL, "fetch": fetch_allowed() })
     }
 }
@@ -794,7 +806,7 @@ mod addon_tests {
     /// The answer an agent gets says what's missing and how to get it, under its own code.
     #[test]
     fn browser_missing_says_what_and_how() {
-        let m = Missing { message: "no browser".into(), lacking: vec!["program", "chromium"], state: "missing" };
+        let m = Missing { message: "no browser".into(), lacking: vec!["program", "chromium"], state: "missing", declined: false };
         let b = m.body();
         assert_eq!(b["code"], CODE);
         assert_eq!(b["browser"], "missing");

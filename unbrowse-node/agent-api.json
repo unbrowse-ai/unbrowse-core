@@ -53,7 +53,7 @@
       "code": "browser_missing",
       "status": 422,
       "class": "BrowserMissingError",
-      "means": "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"
+      "means": "the goal needs the node's browser and the node has none, and the error says what's missing and how to get it; or the call said browser=\"never\", and the error says it was declined (declined: true, outcome browser_declined), with nothing to install"
     },
     {
       "code": "bad_gateway",
@@ -5537,7 +5537,7 @@
               "if_present",
               "never"
             ],
-            "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."
+            "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto."
           }
         },
         "required": [

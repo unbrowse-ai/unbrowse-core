@@ -207,6 +207,8 @@ pub(crate) fn of_failure(tool: &str, status: StatusCode, error: &str) -> Said {
         408 => Outcome::Stopped,
         410 => Outcome::Gone,
         424 => Outcome::BrowserMissing,
+        // The node's own status for a call that ruled out the browser it needed (`api::BROWSER_DECLINED`).
+        412 => return Said::new(Outcome::BrowserDeclined, "browser.declined"),
         503 if error == PAUSED => return Said::new(Outcome::Paused, "settings.paused"),
         // The node waits on the owner to let it read its key (the system's dialog): theirs to give, not a pause.
         503 if error == crate::WAITING_FOR_KEY => return Said::new(Outcome::NeedsPerson, "node.locked"),
