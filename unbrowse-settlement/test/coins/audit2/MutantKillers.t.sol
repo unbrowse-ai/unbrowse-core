@@ -118,7 +118,7 @@ contract MutantKillersTest is StackBase {
         _pay(E, poster, lister, 1);
         pool.setMode(MockUnbPool.Mode.Ok);
         vm.prank(poster);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         assertGt(bounties.refundableOf(id), 0, "the whole budget filled above its limit");
     }
 

@@ -160,32 +160,43 @@ contract ReleaseByUseGuardTest is StackBase {
         assertEq(bounties.bountyOf(id).amount, bounties.shareLeftOf(id, E));
     }
 
-    /// M-1: an entry with use and no coin. Its contributor launches with a dust buy and anyone releases in that block:
-    /// refused, since the coin has no mean yet. Released after the window it pays no snipe tax.
+    /// M-1: an entry with use and no coin. With no coin its share goes to the poster and nothing launches. Its
+    /// contributor launches with a dust buy before the settle and anyone releases in that block: refused, since the coin
+    /// has no mean yet. Released after the window it pays no snipe tax and buys what the curve quotes for the share.
     function test_a_release_inside_the_snipe_window_is_refused() public {
         bytes32 e2 = keccak256("entry two");
         address lister2 = makeAddr("lister2");
         _list(e2, lister2, SITE);
-        uint256 id = _postUseSettle(e2, lister2, 0);
+        _fundUnb(poster, BOUNTY);
+        vm.prank(poster);
+        uint256 id = bounties.post(SITE, BOUNTY, 0, uint64(_now() + TERM));
+        _warpBy(1);
+        pool.setMode(MockUnbPool.Mode.Unsteady);
+        _pay(e2, alice, lister2, 20_000_000);
+        pool.setMode(MockUnbPool.Mode.Ok);
+        _warpBy(TERM);
 
         uint256 snap = vm.snapshotState();
-        bounties.releaseByUse(id, e2); // the release launches the coin itself, untaxed
-        address c2 = rc.coinOf(e2);
-        uint256 honest = _staked(c2, lister2) + _staked(c2, poster);
+        bounties.settle(id);
+        assertEq(bounties.releaseByUse(id, e2), 0, "no coin: nothing bought");
+        assertEq(rc.coinOf(e2), address(0), "and nothing launched");
+        assertEq(bounties.refundableOf(id), BOUNTY, "the whole bounty is the poster's");
         vm.revertToState(snap);
 
         address c = _launch(lister2, e2, 1 ether);
+        bounties.settle(id);
+        uint256 share = bounties.bountyOf(id).reserved;
         vm.prank(mallory);
         vm.expectRevert(CoinBounties.Unsteady.selector);
         bounties.releaseByUse(id, e2);
 
         _quiet();
         assertEq(rc.snipeTaxBps(c), 0);
+        (uint256 quoted,,,) = rc.quoteBuy(c, share);
         uint256 supply = unb.totalSupply();
         uint256 dead = unb.balanceOf(address(0xdEaD));
         bounties.releaseByUse(id, e2);
         assertEq(supply - unb.totalSupply() + unb.balanceOf(address(0xdEaD)) - dead, 0, "no tax is burned");
-        uint256 got = _staked(c, lister2) + _staked(c, poster);
-        assertGe(got * 100, honest * 99, "as many coins as the untaxed launch, to within the dust launch's push");
+        assertEq(_staked(c, lister2) + _staked(c, poster), quoted, "the curve's quote for the share");
     }
 }

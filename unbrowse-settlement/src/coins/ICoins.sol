@@ -76,8 +76,8 @@ interface IRouteCoins {
 
     /// @notice `coin.launch`, `coin.per-entry`: deploys `entryId`'s coin at `CREATE2(this, salt = entryId)`, mints its
     ///         fixed supply to the curve, and makes the first buy of `unbIn` UNB for `to`, free of the snipe tax
-    ///         (`coin.snipe-tax`). Only the live entry's credited contributor (R2.18) or the bounty contract
-    ///         (`coin.bounty-launch`) may launch. Reverts unless it buys at least one coin (no coin without a buy).
+    ///         (`coin.snipe-tax`). Only the live entry's credited contributor (R2.18) may launch: a bounty never
+    ///         launches a coin. Reverts unless it buys at least one coin (no coin without a buy).
     /// @param minCoins the least coins accepted for all of `unbIn`.
     /// @param deadline the last timestamp the launch may run (CL-03).
     function launch(bytes32 entryId, uint256 unbIn, uint256 minCoins, uint256 deadline, address to)
@@ -108,6 +108,12 @@ interface IRouteCoins {
 
     /// @notice The entry a launched coin is for; zero for any other address.
     function entryOf(address coin) external view returns (bytes32);
+
+    /// @notice How many coins have launched so far: a launch's number is the count once it is done.
+    function launches() external view returns (uint64);
+
+    /// @notice `coin`'s place among launches, from 1; zero for any address that is no coin.
+    function launchNumberOf(address coin) external view returns (uint64);
 
     function stateOf(address coin) external view returns (CoinState);
 
@@ -339,11 +345,15 @@ interface ICoinBounties {
     function post(bytes32 site, uint256 amount, uint256 limitPrice, uint64 deadline) external returns (uint256 id);
 
     /// @notice `coin.bounty-confirm`: the poster releases bounty `id` to `entryId` once its own paid call on it has
-    ///         been claimed as a counting line after posting. Launches the coin or buys at market up to the limit, at
-    ///         once (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
+    ///         been claimed as a counting line after posting, once the entry's coin trades (reverts `NoCoin` before: a
+    ///         confirmation never launches a coin) and is past its snipe window (reverts `Unsteady` inside it). Buys at market up to the limit, at once
+    ///         (`coin.bounty-no-slicing`); `route_coin.bounty_lister_share` of the coins is staked for the credited
     ///         contributor and the rest for the poster. What does not fill is the poster's to take back. `deadline`
-    ///         bounds when the buy may run (CL-03); the limit is its least.
-    function confirm(uint256 id, bytes32 entryId, uint256 deadline) external;
+    ///         bounds when the buy may run (CL-03); the limit is its least. `maxCost` is the most this confirmation pays
+    ///         a coin, its average price fees and tax included, scaled by 1e18 as the limit is: above it the confirmation
+    ///         reverts `CostAboveMax` and moves nothing, so a price pushed ahead of it in its block can't fill it. The node
+    ///         sends the curve's quote with its trade slippage.
+    function confirm(uint256 id, bytes32 entryId, uint256 deadline, uint256 maxCost) external;
 
     /// @notice `coin.bounty-by-use`, R4.33: Settlement reports a counting line on `entryId`, paid by `payer`, of `usdc`.
     ///         Only lines whose payer is another identity than the entry's contributor (`controllerOf`) count.
@@ -358,7 +368,8 @@ interface ICoinBounties {
     /// @notice `coin.bounty-by-use`: after `settle`, anyone releases `entryId`'s share of bounty `id`, in proportion to
     ///         the USDC its counting lines paid while the bounty was open. It buys only at a steady price
     ///         (`ICoinFetch.steadyPrice`), else reverts and is tried later. What a call does not fill at the limit stays
-    ///         the entry's, for a later call; a share is the poster's only when its entry can no longer take it.
+    ///         the entry's, for a later call. A share is the poster's when its entry left the site, lost its
+    ///         contributor or has no coin: a release never launches one.
     function releaseByUse(uint256 id, bytes32 entryId) external returns (uint256 coins);
 
     /// @notice The poster takes back what is its own: what a confirmation did not fill, and after settlement what
@@ -367,6 +378,10 @@ interface ICoinBounties {
 
     function bountyOf(uint256 id) external view returns (Bounty memory);
     function refundableOf(uint256 id) external view returns (uint256);
+
+    /// @notice Whether bounty `id` is settled and `entryId`'s coin had launched when it was: only then does a release by
+    ///         use buy for the entry; otherwise the entry's share is the poster's.
+    function coinAtSettle(uint256 id, bytes32 entryId) external view returns (bool);
 
     /// @notice The deployment these bounties are wired to, which Settlement's constructor checks.
     function SETTLEMENT() external view returns (ICoinSettlement);

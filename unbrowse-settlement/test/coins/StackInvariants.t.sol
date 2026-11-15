@@ -70,7 +70,7 @@ contract StackHandler is Test {
         }
     }
 
-    /// Every coin launched so far, including one a bounty launched.
+    /// Every coin launched so far.
     function coinsNow() public view returns (address[] memory list) {
         uint256 n;
         address[] memory all = new address[](entries.length);
@@ -208,7 +208,7 @@ contract StackHandler is Test {
         address who = bounties.bountyOf(id).poster;
         Snapshot memory s = _snap();
         vm.prank(who);
-        try bounties.confirm(id, entries[e % entries.length], block.timestamp) {} catch {}
+        try bounties.confirm(id, entries[e % entries.length], block.timestamp, type(uint256).max) {} catch {}
         _check(s, who, "confirm");
     }
 
@@ -440,6 +440,12 @@ contract StackInvariantsTest is StackBase {
             assertGe(c.balanceOf(address(stakes)), staked + owed);
             assertLe(stakes.earningOf(coinList[j]), staked);
         }
+    }
+
+    /// A bounty never launches a coin (PR #549 review item 2): the entry no contributor launches stays coinless, however
+    /// often it is confirmed or released by use.
+    function invariant_a_bounty_never_launches_a_coin() public view {
+        assertEq(rc.coinOf(_entries[2]), address(0), "a bounty launched a coin");
     }
 
     /// The bounty contract holds exactly the UNB of every bounty's unspent amount and what posters may take back.

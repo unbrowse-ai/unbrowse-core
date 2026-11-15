@@ -132,9 +132,9 @@ contract RouteCoinsAttacksTest is CoinsBase {
         address predicted2 = rc.predict(ENTRY2);
         assertTrue(predicted != predicted2);
         (address coin,) = _launch(lister, ENTRY, 1000 ether);
-        _fund(bounties, 1000 ether);
-        vm.prank(bounties);
-        (address coin2,) = rc.launch(ENTRY2, 1000 ether, 0, _now(), bounties);
+        _fund(lister2, 1000 ether);
+        vm.prank(lister2);
+        (address coin2,) = rc.launch(ENTRY2, 1000 ether, 0, _now(), lister2);
         assertEq(coin, predicted); // the same address whoever launches
         assertEq(coin2, predicted2);
     }

@@ -16,12 +16,13 @@ import {IUnbPoolMean} from "./IUnbPoolMean.sol";
 ///        `coin.bounty-limit`, `coin.bounty-no-slicing`, `decide.bounty-cap-five`)
 /// @notice Anyone posts UNB for a site, with the most it pays per coin, fees and tax included, and a deadline. Before
 ///         the deadline the poster may confirm an entry of the site once its own paid call on it has been claimed as a
-///         counting line: the whole bounty buys the entry's coin at once, launching it if it has none, as far as it
-///         fills at or under the limit. After the deadline an unconfirmed bounty is released by use: every counting
-///         line on an entry of the site while it was open, from a payer that is not the entry's contributor's party,
-///         releases a share to that entry in proportion to the USDC it paid, and all of them together at most
-///         `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for the entry's credited
-///         contributor and the rest for the poster. What nothing fills or uses is the poster's to take back.
+///         counting line and the entry's coin trades: the whole bounty buys that coin at once, as far as it fills at
+///         or under the limit. A confirmation never launches a coin. After the deadline an unconfirmed bounty is
+///         released by use: every counting line on an entry of the site while it was open, from a payer that is not
+///         the entry's contributor's party, releases a share to that entry in proportion to the USDC it paid, and all
+///         of them together at most `USE_CAP_BPS` of that USDC. Of every coin bought, `LISTER_SHARE_BPS` is staked for
+///         the entry's credited contributor and the rest for the poster. What nothing fills or uses, and the share of
+///         an entry with no coin, is the poster's to take back.
 /// @dev Use is counted in checkpoints per (site, entry) and per site, only while some bounty for the site is open, so a
 ///      line costs the same few writes however many bounties are open, and nothing loops over bounties or entries. A
 ///      checkpoint's key is its line's place in time: the second, then how many bounties were posted earlier in that
@@ -49,7 +50,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     uint256 public immutable USE_CAP_BPS;
     // The curve's numbers, read once from `RouteCoins`.
     uint256 private immutable _VIRTUAL_UNB;
-    uint256 private immutable _SUPPLY;
     uint256 private immutable _FEE_BPS;
 
     Bounty[] private _bounties;
@@ -71,6 +71,9 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     mapping(bytes32 entryId => mapping(address payer => uint96)) private _lastLine;
     /// @dev Each bounty's place among the bounties posted in its second.
     mapping(uint256 id => uint32) private _postIndex;
+    /// @dev How many coins had launched when each bounty was settled (`RouteCoins.launches`): an entry's coin numbered
+    ///      above it launched after the settle, and takes no share by use (Amit, 14 Nov).
+    mapping(uint256 id => uint64) private _launchesAtSettle;
     /// @dev The second of the latest post, and how many bounties were posted in it.
     uint64 private _postSecond;
     uint32 private _postsInSecond;
@@ -91,6 +94,8 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     error AlreadyReleased();
     error NoUse();
     error NothingFills();
+    error NoCoin();
+    error CostAboveMax(uint256 cost, uint256 maxCost);
     error Unsteady();
     error LowGas();
     error NothingToRefund();
@@ -129,7 +134,6 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         LISTER_SHARE_BPS = listerShareBps;
         USE_CAP_BPS = useCapBps;
         _VIRTUAL_UNB = coins.VIRTUAL_UNB();
-        _SUPPLY = coins.SUPPLY();
         _FEE_BPS = coins.TRADE_FEE_BPS();
     }
 
@@ -160,7 +164,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     }
 
     /// @inheritdoc ICoinBounties
-    function confirm(uint256 id, bytes32 entryId, uint256 deadline) external nonReentrant {
+    function confirm(uint256 id, bytes32 entryId, uint256 deadline, uint256 maxCost) external nonReentrant {
         if (block.timestamp > deadline) revert PastDeadline();
         Bounty storage b = _bounties[id];
         if (msg.sender != b.poster) revert NotPoster();
@@ -170,12 +174,20 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (contributor == address(0) || !live) revert NotLive();
         // `coin.bounty-confirm`: the poster's own paid call on the entry, claimed as a counting line since posting.
         if (_lastLine[entryId][msg.sender] <= _postedKey(id, b)) revert NotUsedByPoster();
+        // A confirmation never launches a coin (PR #549 review item 2): the contributor launches its own. Nor does it
+        // buy inside the coin's snipe window, where a launch sent just ahead of it would burn the bounty as tax.
+        address coin = COINS.coinOf(entryId);
+        if (coin == address(0)) revert NoCoin();
+        if (COINS.snipeTaxBps(coin) != 0) revert Unsteady();
         b.confirmed = true;
         uint256 budget = b.amount;
         b.amount = 0;
         (uint256 spent, uint256 got) = _buyFill(id, entryId, contributor, b.poster, budget, b.limitPrice);
         // A confirmation that buys nothing at the limit leaves the bounty open, as if it had not been made.
         if (got == 0) revert NothingFills();
+        // Nor does one whose price was pushed in its own block past what the poster sent it to pay (red L-2).
+        uint256 cost = Math.mulDiv(spent, PRICE_SCALE, got, Math.Rounding.Ceil);
+        if (cost > maxCost) revert CostAboveMax(cost, maxCost);
         _refundable[id] += budget - spent;
     }
 
@@ -204,7 +216,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     ///      set for the call: the coin's price must be steady as a fetch's buy needs it (`ICoinFetch.steadyPrice`: within
     ///      the drift of the window's mean and of the settled price), else it reverts `Unsteady` and is tried later. A
     ///      coin younger than a window has no mean, so no release runs inside its snipe window. A share that use earned
-    ///      is never the poster's while its entry can still take it: what a call doesn't fill stays the entry's
+    ///      is never the poster's while its entry's coin can still take it: what a call doesn't fill stays the entry's
     ///      (`shareLeftOf`) and a later call fills more, and a call that fills nothing reverts `NothingFills`.
     function releaseByUse(uint256 id, bytes32 entryId) external nonReentrant returns (uint256 coins) {
         Bounty storage b = _bounties[id];
@@ -225,18 +237,19 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
             _releasedUsdc[id] = before + used;
             share = Math.mulDiv(b.reserved, before + used, b.useUsdc) - Math.mulDiv(b.reserved, before, b.useUsdc);
         }
-        (address contributor, bytes32 site, bool live) = _entry(entryId);
+        (address contributor, bytes32 site,) = _entry(entryId);
         address coin = COINS.coinOf(entryId);
-        // An entry that left the site, lost its contributor, or can't launch any more gives its share to the poster.
-        if (site != b.site || contributor == address(0) || !(live || coin != address(0))) {
+        // An entry that left the site, lost its contributor, or had no coin when the bounty was settled gives its share
+        // to the poster: a bounty never launches a coin (PR #549 review item 2), and a coin launched after the settle
+        // comes too late for it.
+        if (site != b.site || contributor == address(0) || !_hadCoin(id, coin)) {
             shareLeftOf[id][entryId] = 0;
             b.amount -= share;
             _refundable[id] += share;
             return 0;
         }
-        // A coin that exists is bought only at a steady price. One not launched yet has no price to push: the release
-        // launches it, untaxed, at the curve's opening price.
-        if (coin != address(0) && !SETTLEMENT.fetch().steadyPrice(coin)) revert Unsteady();
+        // The coin is bought only at a steady price.
+        if (!SETTLEMENT.fetch().steadyPrice(coin)) revert Unsteady();
         uint256 spent;
         (spent, coins) = _buyFill(id, entryId, contributor, b.poster, share, b.limitPrice);
         if (spent == 0) revert NothingFills();
@@ -268,6 +281,11 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return _refundable[id];
     }
 
+    /// @inheritdoc ICoinBounties
+    function coinAtSettle(uint256 id, bytes32 entryId) external view returns (bool) {
+        return _bounties[id].settled && _hadCoin(id, COINS.coinOf(entryId));
+    }
+
     function bountyCount() external view returns (uint256) {
         return _bounties.length;
     }
@@ -296,6 +314,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         if (b.confirmed || b.settled) revert Closed();
         if (block.timestamp <= b.deadline) revert StillOpen();
         b.settled = true;
+        _launchesAtSettle[id] = COINS.launches();
         uint256 use = _useOf(_siteUse[b.site], id, b);
         uint256 reserved;
         if (use != 0) {
@@ -365,11 +384,17 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return (true, abi.decode(ret, (uint256)));
     }
 
+    /// @dev Whether `coin` had launched when bounty `id` was settled: by launch number, so a launch in the settle's own
+    ///      block counts before or after it as it was ordered.
+    function _hadCoin(uint256 id, address coin) private view returns (bool) {
+        return coin != address(0) && COINS.launchNumberOf(coin) <= _launchesAtSettle[id];
+    }
+
     function _entry(bytes32 entryId) private view returns (address contributor, bytes32 site, bool live) {
         (contributor, site,, live) = SETTLEMENT.entry(entryId);
     }
 
-    /// @dev Buys what fills at or under the limit with at most `budget` UNB (launching the coin when it has none), and
+    /// @dev Buys what fills at or under the limit with at most `budget` UNB on the entry's coin, which trades, and
     ///      stakes the coins for the contributor and the poster. Returns the UNB spent and the coins bought.
     function _buyFill(uint256 id, bytes32 entryId, address contributor, address poster, uint256 budget, uint256 limit)
         private
@@ -389,8 +414,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
     {
         uint256 before = UNB.balanceOf(address(this));
         UNB.forceApprove(address(COINS), unbIn);
-        if (coin == address(0)) (coin, got) = COINS.launch(entryId, unbIn, least, block.timestamp, address(this));
-        else got = COINS.buy(coin, unbIn, least, block.timestamp, address(this));
+        got = COINS.buy(coin, unbIn, least, block.timestamp, address(this));
         UNB.forceApprove(address(COINS), 0);
         spent = before - UNB.balanceOf(address(this));
         uint256 toLister = got * LISTER_SHARE_BPS / BPS;
@@ -435,9 +459,7 @@ contract CoinBounties is ICoinBounties, ReentrancyGuardTransient {
         return (0, 0);
     }
 
-    /// @dev A coin with none yet launches at the opening reserves, free of the snipe tax (`coin.launch`).
     function _terms(address coin) private view returns (Terms memory k) {
-        if (coin == address(0)) return Terms(_VIRTUAL_UNB, _SUPPLY, 0);
         (,, uint256 u, uint256 c) = COINS.curveOf(coin);
         return Terms(u + _VIRTUAL_UNB, c, COINS.snipeTaxBps(coin));
     }

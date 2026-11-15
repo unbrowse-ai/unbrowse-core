@@ -45,8 +45,8 @@ use and may stop serving a payer from what it saw itself; that choice is each se
 
 An entry is one route body, named by its hash, and it may have one coin with a fixed supply of **1,000,000,000**. An
 exact copy is the same entry and can't launch a second coin; a changed body is a new entry with its own coin
-(`coin.per-entry`). Listing is free and launches nothing. A coin launches only with a buy: the credited lister's own,
-or a bounty's (`coin.launch`).
+(`coin.per-entry`). Listing is free and launches nothing. A coin launches only with a buy, the credited lister's own
+(`coin.launch`); a bounty never launches one.
 
 The whole supply sells on a curve against UNB, and the price rises as coins are bought, so the earliest buyers pay
 least. Each curve trade pays **1%** of its UNB to the platform. A buy in the first **5 minutes** after launch also pays
@@ -105,12 +105,13 @@ bounty contract (`coin.bounty-launch`).
   at or under that price, and what doesn't fill stays the poster's. With no limit, it buys at market
   (`coin.bounty-limit`).
 - **Release by confirmation.** Once the poster's own paid call on an entry has passed and been claimed, the poster may
-  confirm. The release launches the entry's coin with the bounty as its first buy, or buys on the curve if the coin
-  already trades. **50%** of the coins bought go to the entry's credited lister and the rest to the poster, both staked
+  confirm once the entry's coin trades and is past its snipe window: the release buys on its curve (a bounty never
+  launches a coin). **50%** of the coins bought go to the entry's credited lister and the rest to the poster, both staked
   and both checked (`coin.bounty-confirm`).
 - **Release by use.** Every counted paid call on the site after posting, from any wallet, releases a share of the
   bounty to that entry, in proportion to the USDC it paid and at most **5%** of that USDC. That is the burn's share,
-  which a faker who owns the site and the stake never gets back (`coin.bounty-by-use`).
+  which a faker who owns the site and the stake never gets back (`coin.bounty-by-use`). An entry with no coin when
+  the bounty is settled gives its share to the poster. A lister has to launch by the bounty's deadline to get the share.
 - **Deadline.** A bounty that approves no entry by its deadline goes back to the poster, and the poster takes back
   whatever nobody used.
 

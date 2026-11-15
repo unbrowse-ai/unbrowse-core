@@ -273,7 +273,7 @@ contract PSMHandler is Test {
         uint256 id = ids[i % ids.length];
         ICoinBounties.Bounty memory b = bounties.bountyOf(id);
         vm.prank(b.poster);
-        try bounties.confirm(id, entries[e % 3], block.timestamp) {
+        try bounties.confirm(id, entries[e % 3], block.timestamp, type(uint256).max) {
             _hit("confirmed");
             _syncCoins();
         } catch {}
@@ -292,8 +292,10 @@ contract PSMHandler is Test {
         bytes32 entryId = entries[e % 3];
         ICoinBounties.Bounty memory b = bounties.bountyOf(id);
         (, bytes32 site,,) = settlement.entry(entryId);
+        bool coinless = rc.coinOf(entryId) == address(0);
         try bounties.releaseByUse(id, entryId) {
             _hit("released");
+            if (coinless) _hit("released-no-coin-to-poster");
             if (site != b.site) _hit("released-cross-site");
             _syncCoins();
         } catch {}
@@ -391,7 +393,7 @@ contract PSMHandler is Test {
     }
 
     function report() external view {
-        string[19] memory keys = [
+        string[20] memory keys = [
             "moved",
             "unstake-pending",
             "unstake-earning",
@@ -410,7 +412,8 @@ contract PSMHandler is Test {
             "completed-by-other",
             "released-cross-site",
             "epoch-crossed",
-            "settled"
+            "settled",
+            "released-no-coin-to-poster"
         ];
         for (uint256 i; i < keys.length; ++i) {
             console.log(keys[i], hits[keccak256(bytes(keys[i]))]);
@@ -446,7 +449,7 @@ contract PropertyStateMachineTest is StackBase {
         h = new PSMHandler(this, actors, listers, entries);
         h.wire(rc, stakes, fetch, bounties, unb, usdc, settlement, pool);
         _mintUnb(address(h), 1e15);
-        // Two coins launched; the second entry of site A launches through a bounty confirmation.
+        // Two coins launched; the second entry of site A has none, and no bounty launches it.
         address c0 = _launch(listers[0], entries[0], 300);
         address c2 = _launch(listers[1], entries[2], 300);
         h.setCoin(0, c0);
@@ -577,6 +580,12 @@ contract PropertyStateMachineTest is StackBase {
     function invariant_no_exit_lengthened_or_coins_moved_for_another() public view {
         assertFalse(h.exitLengthened(), h.why());
         assertFalse(h.completedForOther(), h.why());
+    }
+
+    /// A bounty never launches a coin (PR #549 review item 2): the entry no contributor launches stays coinless, however
+    /// often it is confirmed or released by use.
+    function invariant_a_bounty_never_launches_a_coin() public view {
+        assertEq(rc.coinOf(entries[1]), address(0), "a bounty launched a coin");
     }
 
     /// @notice Every share release by use earned stays releasable.

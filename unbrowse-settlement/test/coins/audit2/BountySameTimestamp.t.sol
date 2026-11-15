@@ -18,6 +18,8 @@ contract BountySameTimestampTest is StackBase {
         _deployStack(_specScale());
         settlement.setEpochSeconds(1 days);
         _list(ENTRY, lister, SITE);
+        _launch(lister, ENTRY, 1 ether); // a confirmation buys a coin that trades; it never launches one
+        _warpBy(1 hours); // and only past the coin's snipe window
     }
 
     function test_a_line_before_the_post_in_the_same_timestamp_does_not_confirm_it() public {
@@ -34,10 +36,10 @@ contract BountySameTimestampTest is StackBase {
 
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(later, ENTRY, _now());
+        bounties.confirm(later, ENTRY, _now(), type(uint256).max);
         // It is after the first, so it confirms that one.
         vm.prank(poster);
-        bounties.confirm(earlier, ENTRY, _now());
+        bounties.confirm(earlier, ENTRY, _now(), type(uint256).max);
         assertTrue(bounties.bountyOf(earlier).confirmed);
         assertFalse(bounties.bountyOf(later).confirmed);
     }

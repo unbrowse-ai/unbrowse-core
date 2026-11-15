@@ -2083,7 +2083,7 @@ async fn a_poster_pays_once_to_confirm_on_a_local_chain() {
         crate::autobounty::confirm_line_due(Some(&board), &site, false, store::now(), |id| since || board.bounties.iter().any(|b| b.id == id && last > b.posted_at))
     };
     assert_eq!(due().await, Some(posted.id), "the line from before the post doesn't count");
-    assert!(bounty_confirm(&chain, &poster, posted.id, entry).await.is_err(), "and the contract agrees");
+    assert!(bounty_confirm(&chain, &poster, posted.id, entry, None).await.is_err(), "and the contract agrees");
     // The one paid call: its line, unclaimed, will count once claimed, so nothing more is due.
     let epoch = current_epoch(&chain).await.unwrap();
     add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
@@ -2096,7 +2096,12 @@ async fn a_poster_pays_once_to_confirm_on_a_local_chain() {
     claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
     assert!(bounty_last_counted(&chain, entry, me).await.unwrap() > bounty_show(&chain, &poster, posted.id).await.unwrap().posted_at);
     assert_eq!(due().await, None, "claimed after the post, it counts");
-    bounty_confirm(&chain, &poster, posted.id, entry).await.expect("confirmed after one paid call");
+    // A bounty never launches a coin: the lister launches, and the confirmation waits out the snipe window.
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let window = CoinFetch::new(chain.deployed().unwrap().coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    bounty_confirm(&chain, &poster, posted.id, entry, None).await.expect("confirmed after one paid call");
     assert_eq!(due().await, None);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
@@ -3008,10 +3013,11 @@ async fn a_coin_is_launched_bought_by_a_fetch_staked_and_ranked_on_a_local_chain
 }
 
 /// A bounty end to end on a devnet: posted for a site as a limit order, confirmed by its poster for an entry of that site
-/// once its own paid call on the entry was claimed as a counting line (refused before, with nothing spent), which
-/// launches the entry's coin with the bounty and stakes half for the lister and half for the poster, never twice; and a
-/// second bounty, unconfirmed, settled after its deadline and released by the use another wallet made of the site,
-/// the rest taken back. `cargo test -p unbrowse-node-app a_bounty_is_posted -- --ignored --nocapture`
+/// once its own paid call on the entry was claimed as a counting line and the entry's coin is launched (refused before
+/// either, with nothing spent: a bounty never launches a coin), which buys the entry's coin with the bounty and stakes
+/// half for the lister and half for the poster, never twice; and a second bounty, unconfirmed, settled after its
+/// deadline and released by the use another wallet made of the site: the entry with a coin buys it, the entry with none
+/// gives its share to the poster, and the rest is taken back. `cargo test -p unbrowse-node-app a_bounty_is_posted -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Anvil"]
 async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_chain() {
@@ -3032,24 +3038,49 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
     let entry = test_entry("route-b");
     // Before the poster's own call on the entry is claimed, a confirmation is refused, and nothing is spent.
-    assert!(bounty_confirm(&chain, &poster, 0, entry).await.is_err(), "no counting line of the poster's yet");
+    assert!(bounty_confirm(&chain, &poster, 0, entry, None).await.is_err(), "no counting line of the poster's yet");
     let epoch = current_epoch(&chain).await.unwrap();
     add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
     claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
-    let done = bounty_confirm(&chain, &poster, 0, entry).await.expect("confirmed");
-    assert_eq!(done.id, 0);
     let rc = RouteCoins::new(d.coins.route_coins, &p);
+    assert!(bounty_confirm(&chain, &poster, 0, entry, None).await.unwrap_err().contains("can't be confirmed"), "no coin yet: a bounty never launches one");
+    assert_eq!(rc.coinOf(entry).call().await.unwrap(), Address::ZERO, "nothing launched");
+    // The lister launches its coin, and the snipe window passes.
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
     let coin = rc.coinOf(entry).call().await.unwrap();
-    assert_ne!(coin, Address::ZERO, "the bounty launched the entry's coin");
+    assert_ne!(coin, Address::ZERO);
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    let amount = coins::CoinBounties::new(d.coins.coin_bounties, &p).bountyOf(U256::ZERO).call().await.unwrap().amount;
+    let done = bounty_confirm(&chain, &poster, 0, entry, None).await.expect("confirmed");
+    assert_eq!(done.id, 0);
+    assert_eq!(rc.coinOf(entry).call().await.unwrap(), coin, "the confirmation bought the lister's coin");
+    // What the node sent as the most it pays a coin: the curve's quote for the whole bounty, read the block before the
+    // confirmation, with the trade slippage (`max_cost`; red L-2).
+    {
+        use alloy::consensus::Transaction as _;
+        use alloy::sol_types::SolCall;
+        let h: alloy::primitives::B256 = done.tx.parse().unwrap();
+        let sent = p.get_transaction_by_hash(h).await.unwrap().expect("the confirmation");
+        let call = coins::CoinBounties::confirmCall::abi_decode(sent.input()).unwrap();
+        let at = p.get_transaction_receipt(h).await.unwrap().expect("mined").block_number.unwrap() - 1;
+        let quoted = rc.quoteBuy(coin, amount).block(alloy::eips::BlockId::number(at)).call().await.unwrap().coinsOut;
+        assert!(quoted > U256::ZERO);
+        assert_eq!(call.maxCost, max_cost(amount, quoted), "the quote with the trade slippage");
+    }
     for (who, keys) in [("poster", &poster), ("lister", &lister)] {
         let h = coins::holdings(&chain, keys).await.unwrap();
         let x = h.coins.iter().find(|x| x.coin.parse::<Address>().ok() == Some(coin)).unwrap_or_else(|| panic!("the {who} holds the coin"));
         assert!(x.lots.iter().map(|l| l.earning + l.pending).sum::<f64>() > 0.0, "staked for the {who}: {x:?}");
     }
-    assert!(bounty_confirm(&chain, &poster, 0, entry).await.is_err(), "never twice");
+    assert!(bounty_confirm(&chain, &poster, 0, entry, None).await.is_err(), "never twice");
     assert_eq!(bounty_show(&chain, &poster, 0).await.unwrap().state, "confirmed");
 
-    // A second bounty, open an hour, unconfirmed: another wallet's counting line on the site releases a share by use.
+    // A second bounty, open an hour, unconfirmed: another wallet's counting lines on the site release a share by use,
+    // on the entry with a coin and on a second entry of the site with none.
+    list_entry(&chain, &lister, "route-c", "news.example", "Search news, again").await.unwrap();
+    let coinless = test_entry("route-c");
     bounty_post(&chain, &poster, "news.example", 300.0, None, 3_600).await.expect("posted");
     let other = unbrowse_core::MemoryStore::default();
     unbrowse_core::load_or_create(&other).unwrap();
@@ -3058,6 +3089,7 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     authorize(&chain, &other, 1, 100.0, 0).await.unwrap();
     let epoch = current_epoch(&chain).await.unwrap();
     add_network_receipt(1, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 100.0).unwrap();
+    add_network_receipt(1, epoch, coinless, Some(b_addr), 0.01, true, 0.01, 100.0, 100.0).unwrap();
     claim(&chain, &other, 1, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
     assert!(bounty_settle(&chain, &poster, 1).await.is_err(), "not before its deadline");
     advance_day(&chain).await.unwrap();
@@ -3065,19 +3097,174 @@ async fn a_bounty_is_posted_confirmed_released_by_use_and_refunded_on_a_local_ch
     let settled = bounty_show(&chain, &poster, 1).await.unwrap();
     assert!(settled.settled && settled.reserved > 0.0 && settled.use_usdc > 0.0, "{settled:?}");
     assert!(settled.reserved <= 300.0);
-    assert_eq!(bounty_used_entries(&chain, 1).await.unwrap().iter().map(|(e, _)| *e).collect::<Vec<_>>(), vec![entry]);
-    bounty_release_by_use(&chain, &lister, 1, entry).await.expect("anyone releases the entry's share");
+    let mut used: Vec<_> = bounty_used_entries(&chain, 1).await.unwrap().iter().map(|(e, _)| *e).collect();
+    used.sort();
+    let mut want = vec![entry, coinless];
+    want.sort();
+    assert_eq!(used, want);
+    let cb = coins::CoinBounties::new(d.coins.coin_bounties, &p);
+    let staked_before = CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap();
+    // The lister's own node, with the bounty steps on, releases its entry with a coin and skips the one with none: no
+    // release, so no gas, and no share handed to the poster (Amit, 14 Nov).
+    let nonce = p.get_transaction_count(b_addr).await.unwrap();
+    let (_, done) = crate::autobounty::tick(&chain, &lister, true).await.unwrap().expect("a board");
+    assert_eq!(done.released, vec![(1, entry)], "only the entry with a coin is released");
+    assert!(!cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the coinless entry's share is untouched");
+    assert_eq!(p.get_transaction_count(b_addr).await.unwrap(), nonce + 1, "one write: the release of the entry with a coin");
+    assert!(CoinStakes::new(d.coins.coin_stakes, &p).totalStaked(coin).call().await.unwrap() > staked_before, "the share bought the entry's coin");
     assert!(bounty_release_by_use(&chain, &lister, 1, entry).await.is_err(), "once per entry");
+    // The poster's own pass, steps on or off, releases its bounty's coinless entry, whose share is the poster's, and then
+    // takes back everything that is its own (red L-3): nothing waits for someone to release that share by hand.
     let unb = UNB::new(d.unb, &p);
     let before = unb.balanceOf(me).call().await.unwrap();
+    let held = unb.balanceOf(d.coins.coin_bounties).call().await.unwrap();
     assert!(bounty_show(&chain, &poster, 1).await.unwrap().refundable > 0.0, "what use didn't reserve is the poster's");
-    // In units, as the contract has it: the view's whole UNB is a float and rounds.
-    let back = coins::CoinBounties::new(d.coins.coin_bounties, &p).refundableOf(U256::from(1u8)).call().await.unwrap();
-    bounty_refund(&chain, &poster, 1).await.expect("taken back");
-    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, back, "exactly what was the poster's");
+    let (_, done) = crate::autobounty::tick(&chain, &poster, false).await.unwrap().expect("a board");
+    assert!(done.refunded.contains(&1), "taken back: {done:?}");
+    assert!(cb.releasedFor(U256::from(1u8), coinless).call().await.unwrap(), "the poster's pass released the coinless entry");
+    assert_eq!(rc.coinOf(coinless).call().await.unwrap(), Address::ZERO, "a release never launches a coin");
+    // In units, as the contract has it: the views' whole UNB is a float and rounds.
+    let left = cb.shareLeftOf(U256::from(1u8), entry).call().await.unwrap();
+    assert_eq!(unb.balanceOf(d.coins.coin_bounties).call().await.unwrap(), left, "the bounties hold only what the entry with a coin may still fill");
+    assert_eq!(unb.balanceOf(me).call().await.unwrap() - before, held - left, "exactly what was the poster's");
     assert_eq!(unb.allowance(me, d.coins.coin_bounties).call().await.unwrap(), U256::ZERO, "no allowance outlives a post");
     let mine = bounty_list(&chain, &poster, true).await.unwrap();
     assert_eq!(mine.iter().map(|b| b.id).collect::<Vec<_>>(), vec![1, 0], "the owner's, newest first");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Red L-4 on a devnet: the most a confirmation pays a coin is fixed when the owner allows it, before the poster's line
+/// on the entry is claimed. A wallet that buys the coin up after that, a block or more before the node's pass, can't
+/// lift it: the confirmation fails for its price on that pass and the next, the cap kept as it was and nothing sent,
+/// the owner told once ("price moved: wait, or post the bounty again with a limit"), and the buyer can't sell back at a profit.
+/// `cargo test -p unbrowse-node-app a_confirm_keeps_its_cap -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_confirm_keeps_its_cap_when_the_price_is_pushed_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-cap", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    // The poster's first call credits the entry; the lister launches its coin and the snipe window passes.
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    let posted = bounty_post(&chain, &poster, "news.example", 500.0, None, 2 * 86_400).await.expect("posted");
+    let id = posted.id;
+
+    // The owner allows the confirmation: its cap is read now, before the poster's line is claimed.
+    crate::autobounty::allow(&chain, me, id, entry).await.unwrap();
+    let cap = crate::autobounty::cap_of(me, id, &entry).expect("a cap kept with the owner's yes");
+
+    // A wallet buys the coin up, and a block passes before the node's pass.
+    let mallory = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&mallory).unwrap();
+    let m_addr = owner_address(&mallory).unwrap();
+    faucet(&chain, &mallory, 1_100_000.0).await.unwrap();
+    let unb = UNB::new(d.unb, &p);
+    let before = unb.balanceOf(m_addr).call().await.unwrap();
+    // Against the curve's 30M virtual UNB, a 1M buy lifts the price several percent: well past the 1% slippage.
+    coins::buy(&chain, &mallory, entry, 1_000_000.0).await.expect("mallory buys");
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    // The poster's counting line since the post is claimed: the confirmation can run.
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (1u64,)).await.unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    // The fresh bound is more than 2% above the cap: a confirmation sent with it would fill at the pushed price.
+    let fresh = bounty_confirm_cap(&chain, id, entry).await.unwrap().expect("a quote");
+    assert!(fresh > cap * U256::from(102u8) / U256::from(100u8), "the push lifted the fresh bound past the slippage: {fresh} vs {cap}");
+
+    // The node's pass: the confirmation fails for its price, and the owner is told.
+    let told = |acts: &[store::Activity]| acts.iter().filter(|a| a.note.as_deref().is_some_and(|n| n.contains(PRICE_MOVED))).count();
+    crate::autobounty::tick(&chain, &poster, true).await.unwrap().expect("a board");
+    assert!(!bounty_show(&chain, &poster, id).await.unwrap().confirmed, "not confirmed at the pushed price");
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), Some(cap), "the cap is kept as it was");
+    assert_eq!(told(&store::read_activity(200)), 1, "the owner is told");
+    assert!(bounty_confirm(&chain, &poster, id, entry, Some(cap)).await.unwrap_err().contains(PRICE_MOVED), "the command says so too");
+
+    // The price stays pushed: the next pass sends nothing and keeps the cap, and the owner isn't told again.
+    let nonce = p.get_transaction_count(me).await.unwrap();
+    crate::autobounty::tick(&chain, &poster, true).await.unwrap().expect("a board");
+    assert!(!bounty_show(&chain, &poster, id).await.unwrap().confirmed);
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce, "nothing sent");
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), Some(cap), "still the same cap");
+    assert_eq!(told(&store::read_activity(200)), 1, "told once");
+
+    // The buyer sells back for less than it paid: the push bought it nothing.
+    let coin = RouteCoins::new(d.coins.route_coins, &p).coinOf(entry).call().await.unwrap();
+    let held = UNB::new(coin, &p).balanceOf(m_addr).call().await.unwrap();
+    coins::sell(&chain, &mallory, entry, unb_f(held) * 0.999).await.expect("mallory sells"); // under the float's rounding
+    assert!(unb.balanceOf(m_addr).call().await.unwrap() < before, "no profit from the push");
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Policy 1b on a devnet: the owner allows a confirmation before the entry has a coin, so no cap is kept from that yes.
+/// The coin then launches and trades past its snipe window, and the poster's line is claimed: the node's pass sends
+/// nothing, then or later, and tells the owner once that it needs a hand confirm or posting again with a limit. The
+/// owner's own `bounty confirm` still works, on the fresh quote.
+/// `cargo test -p unbrowse-node-app a_bounty_allowed_before_its_coin -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Anvil"]
+async fn a_bounty_allowed_before_its_coin_waits_for_a_hand_confirm_on_a_local_chain() {
+    let _one = crate::testchain::one_at_a_time().await;
+    let (home, _env, chain, poster) = payer_on_a_devnet("bounty-hand", 0.01, 1).await;
+    let d = chain.deployed().unwrap();
+    let p = ProviderBuilder::new().connect_http(url());
+    let me = owner_address(&poster).unwrap();
+    let lister = unbrowse_core::MemoryStore::default();
+    unbrowse_core::load_or_create(&lister).unwrap();
+    let b_addr = owner_address(&lister).unwrap();
+    faucet(&chain, &lister, 1_000.0).await.unwrap();
+    set_fee(&chain, &lister, 0.01, None).await.unwrap();
+    list_entry(&chain, &lister, "route-b", "news.example", "Search news").await.unwrap();
+    let entry = test_entry("route-b");
+    let epoch = current_epoch(&chain).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    let id = bounty_post(&chain, &poster, "news.example", 500.0, None, 2 * 86_400).await.expect("posted").id;
+
+    // The owner's yes, while the entry has no coin: nothing to fix a cap from.
+    crate::autobounty::allow(&chain, me, id, entry).await.unwrap();
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap without a coin");
+
+    // The coin launches and trades past its snipe window; the poster's line since the post is claimed.
+    coins::launch(&chain, &lister, entry, 10.0).await.expect("the lister launches");
+    let window = CoinFetch::new(d.coins.coin_fetch, &p).WINDOW().call().await.unwrap().to::<u64>();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+    let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+    add_network_receipt(0, epoch, entry, Some(b_addr), 0.01, true, 0.0, 100.0, 1_000.0).unwrap();
+    let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (1u64,)).await.unwrap();
+    claim(&chain, &poster, 0, epoch, ClaimWhen::Now).await.unwrap().expect("claimed");
+    assert!(bounty_confirm_cap(&chain, id, entry).await.unwrap().is_some(), "the coin trades: a confirmation could run now");
+
+    // The node's passes send nothing and keep no cap; the owner is told once.
+    let told = |acts: &[store::Activity]| acts.iter().filter(|a| a.note.as_deref().is_some_and(|n| n.contains(NEEDS_HAND))).count();
+    let nonce = p.get_transaction_count(me).await.unwrap();
+    for _ in 0..2 {
+        crate::autobounty::tick(&chain, &poster, true).await.unwrap().expect("a board");
+    }
+    assert!(!bounty_show(&chain, &poster, id).await.unwrap().confirmed, "not confirmed by the node on its own");
+    assert_eq!(p.get_transaction_count(me).await.unwrap(), nonce, "nothing sent");
+    assert_eq!(crate::autobounty::cap_of(me, id, &entry), None, "no cap taken after the yes");
+    assert_eq!(told(&store::read_activity(200)), 1, "the owner is told once");
+
+    // The owner's own confirmation works as before: no kept cap, so the fresh quote.
+    bounty_confirm(&chain, &poster, id, entry, None).await.expect("confirmed by hand");
+    assert!(bounty_show(&chain, &poster, id).await.unwrap().confirmed);
     drop(chain);
     let _ = std::fs::remove_dir_all(&home);
 }

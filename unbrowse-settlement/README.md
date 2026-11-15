@@ -665,7 +665,7 @@ curve it never sells out. There is no expiry and no refund (`coin.no-expiry`).
 
 | Function | Who | What |
 |---|---|---|
-| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor, or `CoinBounties` | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
+| `launch(entryId, unbIn, minCoins, deadline, to)` | the live entry's credited contributor | `coin.launch`: deploys the coin at `predict(entryId)`, mints the supply to the curve, and makes the first buy, free of the snipe tax |
 | `buy(coin, unbIn, minCoins, deadline, to)`, `sell(coin, coinsIn, minUnbOut, deadline, to)` | anyone, with its own tokens | curve trades with a deadline and a minimum (CL-03), paying the trade fee and, on a buy within the snipe window, the snipe tax (burned) |
 | `withdrawFees()` | anyone, for itself | the trade fees accrued to it |
 | `predict`, `coinOf`, `entryOf`, `stateOf`, `curveOf`, `quoteBuy`, `quoteUnbForCoins`, `quoteSell`, `snipeTaxBps`, `priceOf`, `observe`, `lastTradeAt`, `settledPriceOf`, `feesOf` | view | where a coin is, its state and reserves, quotes, `rank.score`'s time-weighted price record, and the settled price (the end of the block two before this one, `CoinMarks`) the fetch's drift bound reads |
@@ -740,12 +740,12 @@ and `FETCH_GAS` 1,500,000, numbers `params.toml` does not have. Immutables `SETT
 | Function | Who | What |
 |---|---|---|
 | `post(site, amount, limitPrice, deadline)` | anyone, its own UNB | `coin.bounty-launch`, `coin.bounty-limit`: a limit per coin, fees and tax included; zero for market |
-| `confirm(id, entryId, deadline)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, launches the coin or buys on its curve at once within the limit; `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster |
+| `confirm(id, entryId, deadline, maxCost)` | the poster, before the bounty's deadline | `coin.bounty-confirm`: once its own counting line on the live entry was claimed since posting, buys on the curve of the entry's coin at once within the limit (an entry with no coin reverts `NoCoin`: a bounty never launches a coin; a coin in its snipe window reverts `Unsteady`); `LISTER_SHARE_BPS` of the coins staked for the contributor, the rest for the poster. Above `maxCost`, its average price per coin, it reverts `CostAboveMax` (red L-2); the node fixes its `maxCost` when the owner allows the confirmation (red L-4) |
 | `onCountingLine(entryId, payer, usdc)` | Settlement only | `coin.bounty-by-use`: counts the USDC per entry and site while a bounty for the site is open, unless the payer is the contributor's own party |
 | `settle(id)` | anyone, after the deadline | fixes the release by use: at most `USE_CAP_BPS` of the USDC the site's counting lines paid, in UNB at the lower of the pool's steady quote and its mean, never more than the bounty. A pool pushed against UNB buyers, or with no mean yet, defers it (`Unsteady`) A pool that can't answer a quote within `QUOTE_GAS` (2,000,000) holds nothing: the cap is then valued at the pool's mean (audit round 4) |
-| `releaseByUse(id, entryId)` | anyone, after `settle` | the entry's share in proportion to its lines' USDC, bought only at a steady price (`CoinFetch.steadyPrice`, else `Unsteady`); what the limit doesn't fill stays the entry's for a later call (`shareLeftOf`), never the poster's |
+| `releaseByUse(id, entryId)` | anyone, after `settle` | the entry's share in proportion to its lines' USDC, bought only at a steady price (`CoinFetch.steadyPrice`, else `Unsteady`); what the limit doesn't fill stays the entry's for a later call (`shareLeftOf`), never the poster's. The share of an entry that had no coin when the bounty was settled goes to the poster (refundable), even if its coin launched since (`coinAtSettle`). A lister has to launch by the bounty's deadline to get the share. |
 | `refund(id)` | the poster | takes back what is its own |
-| `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor` | view | |
+| `bountyOf`, `refundableOf`, `bountyCount`, `useOf`, `openUntil`, `lastCounted`, `releasedFor`, `coinAtSettle` | view | |
 
 Events: `Posted`, `Released`, `Settled`, `Refunded`. `constructor(coins, stakes, settlement, pool, listerShareBps,
 useCapBps)`: addresses not zero; the pool's UNB is `RouteCoins`' and the pool answers `meanQuoteUnbOut`

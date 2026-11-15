@@ -7,6 +7,7 @@ import {StackBase} from "./utils/StackBase.sol";
 import {MockUnbPool} from "./utils/StackMocks.sol";
 import {IUnbPoolMean} from "../../src/coins/IUnbPoolMean.sol";
 import {IUnbPool} from "../../src/lean/IUnbPool.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @notice Every function of `CoinBounties` and every revert; the limit fill; release by use and its cap (brief Part 3
 ///         items 19 and 20).
@@ -43,7 +44,7 @@ contract CoinBountiesTest is StackBase {
 
     function _confirm(uint256 id, bytes32 entryId) private {
         vm.prank(poster);
-        bounties.confirm(id, entryId, _now());
+        bounties.confirm(id, entryId, _now(), type(uint256).max);
     }
 
     // ─────────────────────────────────────────────────────────────── constructor, post
@@ -86,20 +87,22 @@ contract CoinBountiesTest is StackBase {
 
     // ─────────────────────────────────────────────────────────────── confirm
 
-    /// `coin.bounty-launch`: a confirmed bounty launches the coin with itself as the first buy, untaxed, and stakes half
-    /// of what it bought for the credited contributor and half for the poster, each in its own fetch-delay lot.
-    function test_a_confirmation_launches_the_coin_and_splits_the_coins() public {
+    /// `coin.bounty-confirm`: a confirmed bounty buys the entry's coin and stakes half of what it bought for the
+    /// credited contributor and half for the poster, each in its own fetch-delay lot.
+    function test_a_confirmation_splits_the_coins() public {
+        address coin = _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours);
         uint256 id = _post(AMOUNT, 0);
-        _pay(E, poster, lister, 1); // no coin yet: the line's route share is owed to the lister
+        _pay(E, poster, lister, 1);
+        uint256 listerBefore = _staked(coin, lister);
+        uint256 posterBefore = _staked(coin, poster);
         vm.expectEmit(true, true, false, false, address(bounties));
         emit ICoinBounties.Released(id, E, false, 0, 0);
         _confirm(id, E);
-        address coin = rc.coinOf(E);
-        assertTrue(coin != address(0));
-        uint256 got = _staked(coin, lister) + _staked(coin, poster);
-        assertEq(_staked(coin, lister), got / 2);
-        assertEq(_lot(coin, lister, 1 days).pending, got / 2);
-        assertEq(unb.totalSupply(), minted); // the launch buy paid no snipe tax
+        uint256 toLister = _staked(coin, lister) - listerBefore;
+        uint256 got = toLister + _staked(coin, poster) - posterBefore;
+        assertEq(toLister, got / 2);
+        assertEq(_lot(coin, lister, 1 days).pending, toLister);
         assertEq(bounties.refundableOf(id), 0); // the whole bounty bought
         assertTrue(bounties.bountyOf(id).confirmed);
     }
@@ -115,15 +118,65 @@ contract CoinBountiesTest is StackBase {
         assertEq(_staked(coin, poster) - posterBefore + _staked(coin, lister), q);
     }
 
+    /// A bounty never launches a coin by confirmation (Lewis, PR #549 review item 2): the contributor launches its own,
+    /// keeping the untaxed first buy and, until then, the route share in USDC. The refusal moves nothing and leaves the
+    /// bounty open, so the poster may confirm once the coin trades, or take it back after the deadline.
+    function test_a_confirmation_refuses_an_entry_with_no_coin() public {
+        uint256 id = _post(AMOUNT, 0);
+        _pay(E, poster, lister, 1);
+        uint256 owed = fetch.owedOf(lister);
+        assertGt(owed, 0); // no coin: the line's route share is owed to the lister
+        uint256 held = unb.balanceOf(address(bounties));
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.NoCoin.selector);
+        bounties.confirm(id, E, _now(), type(uint256).max);
+        assertEq(rc.coinOf(E), address(0));
+        assertEq(unb.balanceOf(address(bounties)), held);
+        assertEq(unb.balanceOf(poster), 0);
+        assertEq(fetch.owedOf(lister), owed);
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        assertEq(b.amount, AMOUNT);
+        assertFalse(b.confirmed);
+        assertEq(bounties.refundableOf(id), 0);
+        // Once the contributor launches, the same bounty confirms.
+        address coin = _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours);
+        _confirm(id, E);
+        assertEq(rc.coinOf(E), coin);
+        assertTrue(bounties.bountyOf(id).confirmed);
+    }
+
+    /// A confirmation waits out its coin's snipe window (Amit, 14 Nov): inside it the confirm reverts `Unsteady` and
+    /// burns nothing; once the tax has fallen to zero the same bounty confirms.
+    function test_a_confirmation_waits_out_the_snipe_window() public {
+        uint256 id = _post(AMOUNT, 0);
+        _pay(E, poster, lister, 1);
+        address coin = _launch(lister, E, 1 ether);
+        uint256 supply = unb.totalSupply();
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.Unsteady.selector);
+        bounties.confirm(id, E, _now(), type(uint256).max);
+        _warpBy(rc.SNIPE_WINDOW() - 1);
+        assertGt(rc.snipeTaxBps(coin), 0);
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.Unsteady.selector);
+        bounties.confirm(id, E, _now(), type(uint256).max);
+        _warpBy(1);
+        assertEq(rc.snipeTaxBps(coin), 0);
+        _confirm(id, E);
+        assertTrue(bounties.bountyOf(id).confirmed);
+        assertEq(unb.totalSupply(), supply, "no snipe tax burned");
+    }
+
     function test_confirm_refuses_without_the_posters_own_counting_line() public {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         _pay(E, alice, lister, 1); // someone else's line doesn't do
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
     }
 
     function test_a_line_before_posting_does_not_confirm() public {
@@ -133,37 +186,39 @@ contract CoinBountiesTest is StackBase {
         uint256 id = _post(AMOUNT, 0);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotUsedByPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
     }
 
     function test_confirm_refuses_bad_terms() public {
+        _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours); // past the snipe window
         uint256 id = _post(AMOUNT, 0);
         _pay(E, poster, lister, 1);
         _pay(E3, poster, lister, 1);
         vm.prank(mallory);
         vm.expectRevert(CoinBounties.NotPoster.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         vm.startPrank(poster);
         vm.expectRevert(CoinBounties.PastDeadline.selector);
-        bounties.confirm(id, E, _now() - 1);
+        bounties.confirm(id, E, _now() - 1, type(uint256).max);
         vm.expectRevert(CoinBounties.WrongSite.selector);
-        bounties.confirm(id, E3, _now());
+        bounties.confirm(id, E3, _now(), type(uint256).max);
         vm.stopPrank();
         settlement.setEntry(E, lister, false);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NotLive.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         settlement.setEntry(E, lister, true);
         _confirm(id, E);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Closed.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         uint256 id2 = _post(AMOUNT, 0);
         _pay(E, poster, lister, 1);
         _warpBy(TERM + 1);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.Closed.selector);
-        bounties.confirm(id2, E, _now());
+        bounties.confirm(id2, E, _now(), type(uint256).max);
     }
 
     // ─────────────────────────────────────────────────────────────── the limit (item 19)
@@ -201,7 +256,7 @@ contract CoinBountiesTest is StackBase {
         _pay(E, poster, lister, 1);
         vm.prank(poster);
         vm.expectRevert(CoinBounties.NothingFills.selector);
-        bounties.confirm(id, E, _now());
+        bounties.confirm(id, E, _now(), type(uint256).max);
         assertEq(bounties.bountyOf(id).amount, AMOUNT);
     }
 
@@ -217,7 +272,7 @@ contract CoinBountiesTest is StackBase {
         uint256 before = _staked(coin, poster);
         uint256 snap = vm.snapshotState();
         vm.prank(poster);
-        try bounties.confirm(id, E, _now()) {}
+        try bounties.confirm(id, E, _now(), type(uint256).max) {}
         catch {
             return; // nothing filled: the next check is the unit test's
         }
@@ -288,6 +343,8 @@ contract CoinBountiesTest is StackBase {
     }
 
     function test_settle_refuses_while_open_and_after_confirmation() public {
+        _launch(lister, E, 1_000_000 ether);
+        _warpBy(1 hours); // past the snipe window
         uint256 id = _post(AMOUNT, 0);
         vm.expectRevert(CoinBounties.StillOpen.selector);
         bounties.settle(id);
@@ -386,6 +443,51 @@ contract CoinBountiesTest is StackBase {
         assertEq(bounties.releaseByUse(id, E), 0);
         assertEq(bounties.refundableOf(id), AMOUNT);
         assertGt(reserved, 0);
+    }
+
+    /// A release by use never launches a coin either (Amit, 14 Nov, option B): an entry with no coin gives its share to
+    /// the poster, exactly, once. An entry of the same bounty whose coin trades releases as before.
+    function test_a_release_by_use_gives_the_share_of_an_entry_with_no_coin_to_the_poster() public {
+        address c2 = _launch(lister2, E2, 1_000_000 ether);
+        _warpBy(1 hours);
+        uint256 id = _post(0.1 ether, 0); // small enough that the 5% cap doesn't bind
+        _warpBy(1);
+        _pay(E, alice, lister, 2); // E has no coin
+        _pay(E2, bob, lister2, 1);
+        _warpBy(TERM);
+        bounties.settle(id);
+        ICoinBounties.Bounty memory b = bounties.bountyOf(id);
+        assertEq(b.reserved, 0.1 ether);
+        assertEq(bounties.refundableOf(id), 0);
+
+        // E2 first, so E's share is the last one and takes the rounding.
+        bounties.releaseByUse(id, E2);
+        assertGt(_staked(c2, lister2), 0);
+        uint256 shareE = b.reserved - Math.mulDiv(b.reserved, bounties.useOf(id, E2), b.useUsdc);
+        uint256 left = bounties.shareLeftOf(id, E2);
+        uint256 held = unb.balanceOf(address(bounties));
+        uint256 curve = unb.balanceOf(address(rc));
+        uint256 owed = fetch.owedOf(lister);
+
+        vm.prank(mallory); // anyone
+        assertEq(bounties.releaseByUse(id, E), 0);
+        assertEq(rc.coinOf(E), address(0));
+        assertEq(unb.balanceOf(address(bounties)), held);
+        assertEq(unb.balanceOf(address(rc)), curve);
+        assertEq(fetch.owedOf(lister), owed);
+        assertEq(bounties.refundableOf(id), shareE);
+        assertEq(bounties.bountyOf(id).amount, left);
+        assertEq(bounties.shareLeftOf(id, E), 0);
+        vm.expectRevert(CoinBounties.AlreadyReleased.selector);
+        bounties.releaseByUse(id, E);
+
+        vm.prank(poster);
+        assertEq(bounties.refund(id), shareE);
+        assertEq(unb.balanceOf(poster), shareE);
+        assertEq(unb.balanceOf(address(bounties)), left); // nothing stuck: only what E2 may still fill
+        vm.prank(poster);
+        vm.expectRevert(CoinBounties.NothingToRefund.selector);
+        bounties.refund(id);
     }
 
     /// A dust share fills nothing and goes back: no dust fills.

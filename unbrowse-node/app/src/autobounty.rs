@@ -9,10 +9,13 @@
 //!   half staked for its contributor; on both yeses the node keeps the approval and confirms the bounty in a pass once
 //!   that call's line has been claimed as a counting line (the contract refuses it before then, and a refused try costs
 //!   nothing: it is asked as a call first). On the agent's no the node never asks about that entry again.
-//! - **After a deadline**, with the steps on or off: the owner's own bounties are settled and what is the owner's is
-//!   taken back (`bounty_settle`, `bounty_refund`), its own UNB, so an owner who switched the steps off loses nothing to
+//! - **After a deadline**, with the steps on or off: the owner's own bounties are settled, the share of each used entry
+//!   that had no coin at settle is released to the owner (`bounty_release`), and what is the owner's is taken back
+//!   (`bounty_settle`, `bounty_refund`), its own UNB, so an owner who switched the steps off loses nothing to
 //!   waiting. With the steps on, the share of each settled bounty that the use of an entry this wallet lists earned is
-//!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet.
+//!   released by use (`bounty_release`), which buys that entry's coin, half staked for this wallet. A bounty never
+//!   launches a coin: an entry that had no coin when the bounty was settled gives its share to the poster, so the node
+//!   leaves it alone and spends no gas on it (`bounty_coin_at_settle`).
 //!
 //! - **A line to confirm by (`coin.bounty-confirm`)**, with the steps on or off: confirming needs the poster's own paid,
 //!   counting line on the entry since the bounty was posted (`CoinBounties.NotUsedByPoster`). A call to another
@@ -28,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use alloy::primitives::{Address, FixedBytes};
+use alloy::primitives::{Address, FixedBytes, U256};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,6 +67,67 @@ pub struct Memory {
     /// Releases by use the node sent for this wallet's entries, by the same key.
     #[serde(default)]
     pub released: BTreeSet<String>,
+    /// The most each allowed confirmation pays a coin (`chain::bounty_confirm_cap`, UNB a coin scaled by 1e18, as a
+    /// decimal), fixed when the owner allowed it. No retry pays more: a price pushed since makes every try fail (red
+    /// L-4). One allowed while its coin wasn't trading has none, and the node never confirms it on its own (policy
+    /// 1b). By the same key, kept with `approved`.
+    #[serde(default)]
+    pub caps: BTreeMap<String, String>,
+    /// The allowed confirmations whose last try was refused for its price, so the owner is told once, not every pass.
+    #[serde(default)]
+    pub moved: BTreeSet<String>,
+    /// The allowed confirmations with no cap the owner was told need a hand confirm, so it is said once.
+    #[serde(default)]
+    pub hand: BTreeSet<String>,
+}
+
+/// The cap kept for `key`, if any.
+fn cap_in(m: &Memory, key: &str) -> Option<U256> {
+    m.caps.get(key).and_then(|c| c.parse().ok())
+}
+
+/// Lets go of an allowed confirmation and everything kept with it.
+fn forget(m: &mut Memory, k: &str) {
+    m.approved.remove(k);
+    m.caps.remove(k);
+    m.moved.remove(k);
+    m.hand.remove(k);
+}
+
+/// Keeps the owner's yes to confirming bounty `id` for `entry`, with the most it may pay a coin, read now from the curve:
+/// before the poster's line on the entry is claimed, so before anyone can see a confirmation is coming.
+pub async fn allow(chain_: &chain::Chain, me: Address, id: u64, entry: FixedBytes<32>) -> Result<(), String> {
+    let cap = chain::bounty_confirm_cap(chain_, id, entry).await?;
+    let k = key(id, &entry);
+    edit(me, |m| {
+        m.approved.insert(k.clone());
+        if let Some(c) = cap {
+            m.caps.entry(k.clone()).or_insert_with(|| c.to_string());
+        }
+    })
+}
+
+/// The cap a yes keeps, as `answer` reads it before anything is kept: a read that fails is a 503 and nothing is kept,
+/// so the yes is never kept without a cap for a reason that isn't true (blue B-3). None is no coin trading yet.
+fn yes_cap(read: Result<Option<U256>, String>) -> Result<Option<U256>, Fail> {
+    read.map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("can't read the coin's price now, so nothing was kept: answer again ({e})")))
+}
+
+/// The agent's word on `k` and, with a yes, the owner's approval and its cap, written to the memory together.
+fn keep_answer(m: &mut Memory, k: &str, said: Said, cap: Option<U256>) {
+    let does = said.does;
+    m.said.insert(k.to_string(), said);
+    if does {
+        m.approved.insert(k.to_string());
+        if let Some(c) = cap {
+            m.caps.entry(k.to_string()).or_insert_with(|| c.to_string());
+        }
+    }
+}
+
+/// The cap the owner's memory keeps for confirming bounty `id` for `entry`, for the owner's own `bounty confirm`.
+pub fn cap_of(me: Address, id: u64, entry: &FixedBytes<32>) -> Option<U256> {
+    load(me).ok().and_then(|m| cap_in(&m, &key(id, entry)))
 }
 
 fn key(id: u64, entry: &FixedBytes<32>) -> String {
@@ -168,20 +232,76 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
         let Some((id, entry)) = unkey(k) else { continue };
         let Some(b) = board.bounties.iter().find(|b| b.id == id) else { continue };
         if b.state != "open" || !b.mine {
-            edit(me, |m| m.approved.remove(k))?;
+            edit(me, |m| forget(m, k))?;
             continue;
         }
-        if chain::bounty_confirm(chain_, keys, id, entry).await.is_ok() {
-            edit(me, |m| m.approved.remove(k))?;
-            done.confirmed.push(id);
+        // The most it pays a coin was fixed with the owner's yes, never quoted again higher on a retry (red L-4). With no
+        // cap kept from that yes the node never confirms on its own (policy 1b): once the coin trades and a confirmation
+        // could run, the owner is told, once, that it needs a hand confirm or posting again with a limit.
+        let Some(cap) = cap_in(&memory, k) else {
+            if matches!(chain::bounty_confirm_cap(chain_, id, entry).await, Ok(Some(_))) && edit(me, |m| m.hand.insert(k.clone()))? {
+                store::log_activity(&store::Activity {
+                    at: store::now(),
+                    who: "Node".into(),
+                    site: "Bounties".into(),
+                    what: format!("Won't confirm your bounty {id} for entry {entry:#x} on its own"),
+                    kind: "bounty".into(),
+                    result: "waiting".into(),
+                    ms: None,
+                    unb: None,
+                    tx: None,
+                    note: Some(format!("Its coin wasn't trading when you allowed it, so no price cap was kept: it {}", chain::NEEDS_HAND)),
+                });
+            }
+            continue;
+        };
+        match chain::bounty_confirm(chain_, keys, id, entry, Some(cap)).await {
+            Ok(_) => {
+                edit(me, |m| forget(m, k))?;
+                done.confirmed.push(id);
+            }
+            // Refused for its price: the cap stays, and the owner is told once, in the node's activity.
+            Err(e) if e.contains(chain::PRICE_MOVED) => {
+                if edit(me, |m| m.moved.insert(k.clone()))? {
+                    store::log_activity(&store::Activity {
+                        at: store::now(),
+                        who: "Node".into(),
+                        site: "Bounties".into(),
+                        what: format!("Didn't confirm your bounty {id} for entry {entry:#x}"),
+                        kind: "bounty".into(),
+                        result: "waiting".into(),
+                        ms: None,
+                        unb: None,
+                        tx: None,
+                        note: Some(e),
+                    });
+                }
+            }
+            Err(_) => {}
         }
     }
-    // The owner's own bounties past their deadline: settled, then what is the owner's taken back.
+    // The owner's own bounties past their deadline: settled, the shares that are the owner's released, then what is the
+    // owner's taken back.
     for b in board.mine() {
-        if b.state == "to settle" && chain::bounty_settle(chain_, keys, b.id).await.is_ok() {
+        let settled_now = b.state == "to settle" && chain::bounty_settle(chain_, keys, b.id).await.is_ok();
+        if settled_now {
             done.settled.push(b.id);
         }
-        if (b.state != "open" || done.settled.contains(&b.id)) && (b.refundable > 0.0 || done.settled.contains(&b.id)) && chain::bounty_refund(chain_, keys, b.id).await.is_ok() {
+        // An entry with no coin at the settle gives its share to the poster once released (red L-3): the poster's own
+        // pass sends that release, so the share is taken back with the rest and never waits for someone else. One
+        // already released is refused as a call, which costs nothing.
+        let mut freed = false;
+        if (b.settled || settled_now) && b.amount > 0.0 {
+            if let Ok(used) = chain::bounty_used_entries(chain_, b.id).await {
+                for (entry, _) in used {
+                    if coin_at_settle(chain_, b.id, &entry).await == Some(false) && chain::bounty_release_by_use(chain_, keys, b.id, entry).await.is_ok() {
+                        done.released.push((b.id, entry));
+                        freed = true;
+                    }
+                }
+            }
+        }
+        if (b.state != "open" || settled_now) && (b.refundable > 0.0 || settled_now || freed) && chain::bounty_refund(chain_, keys, b.id).await.is_ok() {
             done.refunded.push(b.id);
         }
     }
@@ -192,6 +312,10 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
             for (entry, _) in used {
                 let k = key(b.id, &entry);
                 if memory.released.contains(&k) || chain::entry_by_hash(chain_, entry).await.ok().flatten().map(|(c, _)| c) != Some(me) {
+                    continue;
+                }
+                // With no coin at the settle the release would only hand the share to the poster: none is sent.
+                if coin_at_settle(chain_, b.id, &entry).await != Some(true) {
                     continue;
                 }
                 // A release refused now (the price isn't steady, or nothing fills at the limit) is tried again on a
@@ -206,6 +330,18 @@ pub async fn tick(chain_: &chain::Chain, keys: &(dyn KeyStore + Sync), on: bool)
         }
     }
     Ok(Some((board, done)))
+}
+
+/// Whether settled bounty `id` found `entry`'s coin launched when it was settled; None, logged, when the chain can't
+/// say (a deployment older than this build has no `coinAtSettle`), and then the share is left alone.
+async fn coin_at_settle(chain_: &chain::Chain, id: u64, entry: &FixedBytes<32>) -> Option<bool> {
+    match chain::bounty_coin_at_settle(chain_, id, *entry).await {
+        Ok(had) => Some(had),
+        Err(e) => {
+            eprintln!("bounties: can't tell whether entry {entry:#x} had a coin when bounty #{id} was settled, so its share is left alone: {e}");
+            None
+        }
+    }
 }
 
 /// The background loop's pass (`claim_loop`): at most every few minutes, sooner when kicked.
@@ -409,6 +545,8 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         let n = now.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "the node hasn't read the bounties yet".to_string()))?;
         n.board.bounties.iter().find(|b| b.id == id && b.mine && b.state == "open").cloned().ok_or((StatusCode::NOT_FOUND, format!("bounty {id} isn't an open bounty of your owner's")))?
     };
+    // The cap first: a read that fails keeps nothing and asks the owner nothing (blue B-3).
+    let cap = if does { yes_cap(chain::bounty_confirm_cap(&node.chain, id, entry).await)? } else { None };
     if does {
         if let Some(at) = REFUSED.locked().get(&(id, entry)).copied().filter(|at| store::now() < at + REFUSED_FOR) {
             return Err((
@@ -431,13 +569,9 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
     }
     ASKED.locked().remove(&(a.index, id, entry));
     let k = key(id, &entry);
-    edit(me, |m| {
-        m.said.insert(k.clone(), Said { does, by: a.name.clone(), at: store::now() });
-        if does {
-            m.approved.insert(k.clone());
-        }
-    })
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    edit(me, |m| keep_answer(m, &k, Said { does, by: a.name.clone(), at: store::now() }, cap)).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Allowed while the entry's coin wasn't trading: no cap was kept, so the node won't confirm it on its own.
+    let capped = cap_of(me, id, &entry).is_some();
     store::log_activity(&store::Activity {
         at: store::now(),
         who: a.name.clone(),
@@ -448,13 +582,18 @@ pub async fn answer(node: &Arc<Node>, a: &Agent, args: &Value) -> Result<Value, 
         ms: None,
         unb: None,
         tx: None,
-        note: Some(if does { "Your owner allowed it: the node confirms it once the call is claimed".into() } else { "Not asked about this entry again".into() }),
+        note: Some(match (does, capped) {
+            (true, true) => "Your owner allowed it: the node confirms it once the call is claimed".into(),
+            (true, false) => format!("Your owner allowed it, but the entry's coin isn't trading yet, so no price cap was kept: it {}", chain::NEEDS_HAND),
+            (false, _) => "Not asked about this entry again".into(),
+        }),
     });
     node.events.emit("activity", ());
     kick();
-    let next = match does {
-        true => format!("Your owner allowed it. Kept: the node confirms bounty {id} for entry {entry:#x} in a pass once your call on it is claimed, buying that entry's coin with the bounty."),
-        false => format!("Kept: the node won't ask about bounty {id} for entry {entry:#x} again."),
+    let next = match (does, capped) {
+        (true, true) => format!("Your owner allowed it. Kept: the node confirms bounty {id} for entry {entry:#x} in a pass once your call on it is claimed, buying that entry's coin with the bounty."),
+        (true, false) => format!("Your owner allowed it, but entry {entry:#x} has no coin trading yet, so no price cap was kept and the node won't confirm bounty {id} on its own: it {}.", chain::NEEDS_HAND),
+        (false, _) => format!("Kept: the node won't ask about bounty {id} for entry {entry:#x} again."),
     };
     Ok(json!({ "answered": { "bounty": id, "entry": format!("{entry:#x}"), "does": does }, "next": next }))
 }
@@ -523,6 +662,26 @@ mod tests {
         // A line that counts for the first bounty doesn't for one posted after it.
         let two = Board { bounties: vec![posted(4, 10), posted(7, 30)] };
         assert_eq!(confirm_line_due(Some(&two), site, false, 50, |id| id == 4), Some(7));
+    }
+
+    /// Blue B-3: a cap that can't be read at the yes is a 503, with nothing kept; one that is read is kept with the word
+    /// and the approval, in one write.
+    #[test]
+    fn a_yes_keeps_its_word_approval_and_cap_together_or_nothing() {
+        let err = yes_cap(Err("the RPC timed out".into())).unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE, "{}", err.1);
+        assert!(err.1.contains("nothing was kept"), "{}", err.1);
+        assert_eq!(yes_cap(Ok(None)).unwrap(), None, "no coin trading: no cap, but the yes stands");
+        let cap = U256::from(7u8);
+        assert_eq!(yes_cap(Ok(Some(cap))).unwrap(), Some(cap));
+
+        let mut m = Memory::default();
+        keep_answer(&mut m, "1 0x01", Said { does: true, by: "an agent".into(), at: 1 }, Some(cap));
+        assert!(m.said.contains_key("1 0x01") && m.approved.contains("1 0x01"));
+        assert_eq!(cap_in(&m, "1 0x01"), Some(cap));
+        let mut no = Memory::default();
+        keep_answer(&mut no, "2 0x02", Said { does: false, by: "an agent".into(), at: 1 }, None);
+        assert!(no.said.contains_key("2 0x02") && no.approved.is_empty() && no.caps.is_empty());
     }
 
     #[test]
