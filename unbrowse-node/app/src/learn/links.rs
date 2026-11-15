@@ -154,7 +154,14 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, sto
     };
     // The name the page keeps a value under is the page's to choose, so it is read by the same rule as a value: a
     // name that is itself what the session holds, what the page stores, or written as a key, is not shown.
-    let named = |key: String| if super::sitegraph::of_the_session(&key, &held) || of_the_store(stored, &key) || super::sitegraph::reads_as_a_key(&key) { "{session}".to_string() } else { key };
+    let hidden = |key: &str| super::sitegraph::of_the_session(key, &held) || of_the_store(stored, key) || super::sitegraph::reads_as_a_key(key);
+    let named = |key: String| if hidden(&key) { "{session}".to_string() } else { key };
+    // So is the place a value sits at, piece by piece: a body may key a map by the session's id.
+    let at = |loc: &Loc| {
+        let p = place(loc);
+        let (kind, key) = p.split_once(':').unwrap_or((p.as_str(), ""));
+        format!("{kind}:{}", super::sitegraph::path_shown(key, |piece| hidden(piece)))
+    };
     let steps: Vec<serde_json::Value> = graph
         .steps
         .iter()
@@ -180,13 +187,13 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, sto
                 let value = if now == "session" { value.as_deref().map(shape_of) } else { value.map(cut) };
                 let resent = resent_all.as_ref().and_then(|all| all.iter().find(|s| s.loc == f.loc).map(|s| s.value.clone()));
                 let resent = if now == "session" { resent.as_deref().map(shape_of) } else { resent.map(cut) };
-                rows.push(serde_json::json!({ "at": place(&f.loc), "now": now, "value": value, "again": resent, "from_step": from, "page_keeps_it_as": kept.map(named) }));
+                rows.push(serde_json::json!({ "at": at(&f.loc), "now": now, "value": value, "again": resent, "from_step": from, "page_keeps_it_as": kept.map(named) }));
             }
             for p in step.page_producers.iter().filter(|p| !step.fields.iter().any(|f| f.loc == p.loc)) {
                 let value = walked_at(walked, step, &p.loc);
                 let kept = value.as_deref().and_then(|v| stored_as(stored, v));
                 let resent = resent_all.as_ref().and_then(|all| all.iter().find(|s| s.loc == p.loc).map(|s| s.value.clone()));
-                rows.push(serde_json::json!({ "at": place(&p.loc), "now": "page", "value": value.map(cut), "again": resent.map(cut), "from_step": null, "page_keeps_it_as": kept.map(named) }));
+                rows.push(serde_json::json!({ "at": at(&p.loc), "now": "page", "value": value.map(cut), "again": resent.map(cut), "from_step": null, "page_keeps_it_as": kept.map(named) }));
             }
             rows.truncate(80);
             // The call's address is read by the same rule as its values: a piece of it the session holds, or the
@@ -1085,6 +1092,22 @@ mod tests {
         literal.steps[n].url = format!("https://www.stay.example/query/v2.{kept}.sig/{}", token.replace('9', "%2539"));
         let shown = chain_of(&literal, &walked, None, &stored, "search stays").to_string();
         assert!(!shown.contains(kept) && !shown.contains("%2539") && shown.contains("/query/{session}/{session}"), "{shown}");
+    }
+
+    /// A value's place is the request's to name, and a body may key a map by the session's id: that piece of the
+    /// place is told as the session's, the rest of it as it is.
+    #[test]
+    fn a_place_named_by_what_the_session_holds_is_not_shown() {
+        let sid = "riverquietly";
+        let mut walked = walk();
+        walked.exchanges[0].request_headers.push(("cookie".into(), format!("sid={sid}")));
+        walked.exchanges[0].request_body = Some(format!(r#"{{"distance":50,"dest":"paris","{sid}":{{"q":"word"}}}}"#));
+        let mut keyed = chain();
+        let n = keyed.steps.len() - 1;
+        keyed.steps[n].fields.push(Field { loc: Loc::Json(format!("/{sid}/q")), class: Class::Unconfirmed { value: "word".into() } });
+        let shown = chain_of(&keyed, &walked, None, &Default::default(), "search stays").to_string();
+        assert!(!shown.contains(sid), "{shown}");
+        assert!(shown.contains(r#""at":"json:/{session}/q""#) && shown.contains(r#""at":"json:/distance""#), "{shown}");
     }
 
     /// The walk that exposed it: a hotel search tied by one walk to an advert service that answered with a number the
