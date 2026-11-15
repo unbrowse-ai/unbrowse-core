@@ -866,18 +866,18 @@ const FIELDS_SHOWN: usize = 400;
 /// it was asked another word. Of what it names, only paths the answer has are taken, and with two answers only
 /// paths both have. They stand only where what they hold differs between the two answers: fields that say the same
 /// for two words are not what was asked for. Empty where nothing passes, and the rule's defaults stay. `held` is
-/// what the two walks' sessions hold, never shown.
-pub(super) fn fields_named(first: &serde_json::Value, second: Option<&serde_json::Value>, held: &[String], goal: &str, propose: &mut impl FnMut(&serde_json::Value) -> Option<String>) -> Vec<String> {
+/// what the two walks' sessions hold and `stored` what the page keeps in its storage, neither ever shown.
+pub(super) fn fields_named(first: &serde_json::Value, second: Option<&serde_json::Value>, held: &[String], stored: &unbrowse_learn::sandbox::Storage, goal: &str, propose: &mut impl FnMut(&serde_json::Value) -> Option<String>) -> Vec<String> {
     let all = unbrowse_learn::fields::paths(first);
     let other = second.map(unbrowse_learn::fields::paths);
     let at = |answer: &serde_json::Value, path: &str| unbrowse_learn::fields::project(answer, &[path.to_string()]);
-    // An answer may carry what either walk's session holds (a token beside the results): it is told by its shape, as
-    // `chain_of` tells it. An example cut short is read by what is left of it.
+    // An answer may carry what either walk's session holds (a token beside the results) or what the page keeps in its
+    // storage: it is told by its shape, as `chain_of` tells it. An example cut short is read by what is left of it.
     let shown = |example: Option<String>| {
         example.map(|v| {
             let whole = v.strip_suffix('…').unwrap_or(&v);
             let a_piece_held = whole.len() < v.len() && whole.chars().count() >= 8 && held.iter().any(|h| h.contains(whole));
-            if a_piece_held || super::sitegraph::of_the_session(whole, held) || super::sitegraph::reads_as_a_key(whole) { shape_of(whole) } else { v }
+            if a_piece_held || super::sitegraph::of_the_session(whole, held) || of_the_store(stored, whole) || super::sitegraph::reads_as_a_key(whole) { shape_of(whole) } else { v }
         })
     };
     let rows: Vec<serde_json::Value> = all
@@ -969,7 +969,10 @@ pub(super) fn with_proposed_fields(mut route: Route, walked: &Trace, again: Opti
     // Both walks' sessions, as `chain_of` holds them.
     let mut held = unbrowse_learn::provenance::session_values(walked);
     held.extend(again.map(unbrowse_learn::provenance::session_values).unwrap_or_default());
-    let named = fields_named(&first, Some(&second), &held, goal, &mut propose);
+    // And what the page keeps in its storage, as `with_proposed_links` reads it.
+    let host = unbrowse_learn::replay::step_host(&last.url).unwrap_or_default();
+    let stored: unbrowse_learn::sandbox::Storage = store::read_json(&unbrowse_learn::client::storage_path(&store::jars_dir(), &host), &unbrowse_files::JAR);
+    let named = fields_named(&first, Some(&second), &held, &stored, goal, &mut propose);
     if named.is_empty() {
         eprintln!("   [fields] the proposer named no fields that stand: the rule's defaults stay");
         return route;
@@ -1327,20 +1330,20 @@ mod tests {
         let (first, second) = (answer("mortgage", 5), answer("savings", 4));
         assert_eq!(lists_of_things(&first), ["result.found[]"], "the word said back is a list of one");
         let mut count_and_word = |_: &serde_json::Value| Some(r#"{"fields":["result.total","result.asked[].q"]}"#.to_string());
-        assert!(fields_named(&first, Some(&second), &[], "search the site", &mut count_and_word).is_empty(), "the rule's defaults stay");
+        assert!(fields_named(&first, Some(&second), &[], &Default::default(), "search the site", &mut count_and_word).is_empty(), "the rule's defaults stay");
         let mut with_the_list = |_: &serde_json::Value| Some(r#"{"fields":["result.found[].title","result.found[].path","result.total"]}"#.to_string());
-        assert_eq!(fields_named(&first, Some(&second), &[], "search the site", &mut with_the_list), ["result.found[].title", "result.found[].path", "result.total"]);
+        assert_eq!(fields_named(&first, Some(&second), &[], &Default::default(), "search the site", &mut with_the_list), ["result.found[].title", "result.found[].path", "result.total"]);
         // A field named that reads nothing back (a key that holds a dot of its own) leaves the naming untrusted: kept,
         // it would hand back the dates and drop the titles it was chosen for, unseen.
         let dotted = |word: &str| serde_json::json!({"results": (0..3).map(|i| serde_json::json!({"fields": {"title.default": format!("{word} {i}"), "date": format!("2026-0{}-01", i + 1)}})).collect::<Vec<_>>()});
         let mut titles = |_: &serde_json::Value| Some(r#"{"fields":["results[].fields.title.default","results[].fields.date"]}"#.to_string());
-        let stood = fields_named(&dotted("themes"), Some(&dotted("domains")), &[], "search help", &mut titles);
+        let stood = fields_named(&dotted("themes"), Some(&dotted("domains")), &[], &Default::default(), "search help", &mut titles);
         assert!(stood.is_empty() || stood.iter().all(|p| says_something(&unbrowse_learn::fields::project(&dotted("themes"), std::slice::from_ref(p)))), "{stood:?}");
         // An answer that lists nothing has no list to be held to.
         let one = |name: &str| serde_json::json!({"name": name, "price": "12.00"});
         assert!(lists_of_things(&one("lamp")).is_empty());
         let mut named = |_: &serde_json::Value| Some(r#"{"fields":["name","price"]}"#.to_string());
-        assert_eq!(fields_named(&one("lamp"), Some(&one("chair")), &[], "look up a thing", &mut named), ["name", "price"]);
+        assert_eq!(fields_named(&one("lamp"), Some(&one("chair")), &[], &Default::default(), "look up a thing", &mut named), ["name", "price"]);
     }
 
     #[test]
@@ -1353,14 +1356,14 @@ mod tests {
             shown = ask.clone();
             Some(r#"Sure: {"fields":["results[].image","results[].id","results[].nothing","only_here","results[].image"]}"#.to_string())
         };
-        assert_eq!(fields_named(&garden, Some(&tattoo), &[], "search pictures", &mut results), ["results[].image", "results[].id"], "a path no answer has, one only the first has, and a repeat are left out");
+        assert_eq!(fields_named(&garden, Some(&tattoo), &[], &Default::default(), "search pictures", &mut results), ["results[].image", "results[].id"], "a path no answer has, one only the first has, and a repeat are left out");
         let row = |path: &str| shown["fields"].as_array().unwrap().iter().find(|r| r["path"] == path).cloned().unwrap();
         assert_eq!((row("results[].id")["moves"].as_bool(), row("bar[].title")["moves"].as_bool()), (Some(true), Some(false)), "the proposer is shown what moves with the word");
         let mut furniture = |_: &serde_json::Value| Some(r#"{"fields":["bar[].title"]}"#.to_string());
-        assert!(fields_named(&garden, Some(&tattoo), &[], "search pictures", &mut furniture).is_empty(), "the same for both words is not the result");
-        assert_eq!(fields_named(&garden, None, &[], "search pictures", &mut furniture), ["bar[].title"], "one answer cannot say");
+        assert!(fields_named(&garden, Some(&tattoo), &[], &Default::default(), "search pictures", &mut furniture).is_empty(), "the same for both words is not the result");
+        assert_eq!(fields_named(&garden, None, &[], &Default::default(), "search pictures", &mut furniture), ["bar[].title"], "one answer cannot say");
         let mut silent = |_: &serde_json::Value| None;
-        assert!(fields_named(&garden, Some(&tattoo), &[], "search pictures", &mut silent).is_empty());
+        assert!(fields_named(&garden, Some(&tattoo), &[], &Default::default(), "search pictures", &mut silent).is_empty());
     }
     /// The fields proposer is told nothing the session holds either: an answer that carries a token the site gave
     /// either walk's session (a CSRF token beside the results, short enough to read as a word) shows it by its
@@ -1375,12 +1378,29 @@ mod tests {
             shown = ask.to_string();
             Some(r#"{"fields":["results[].title"]}"#.to_string())
         };
-        assert_eq!(fields_named(&answer(first_token, "lamp"), Some(&answer(second_token, "chair")), &held, "search the shop", &mut asked), ["results[].title"]);
+        assert_eq!(fields_named(&answer(first_token, "lamp"), Some(&answer(second_token, "chair")), &held, &Default::default(), "search the shop", &mut asked), ["results[].title"]);
         for token in [first_token, second_token, &long_token[..24]] {
             assert!(!shown.contains(token), "{token} reached the proposer: {shown}");
         }
         assert!(shown.contains(r#""example":"{session} (8 characters, letters and digits)""#) && shown.contains(r#""again":"{session} (8 characters, letters and digits)""#), "{shown}");
         assert!(shown.contains(r#""example":"lamp 0""#), "what the session does not hold is shown: {shown}");
+    }
+    /// What the page keeps in its storage is not shown to the fields proposer either: a handle the page kept from
+    /// before the walk that the answer carries back, a word no key rule would catch, is told by its shape.
+    #[test]
+    fn a_fields_proposer_is_not_shown_what_the_page_keeps_in_its_storage() {
+        let kept = "quietgardener";
+        let answer = |word: &str| serde_json::json!({ "viewer": kept, "results": (0..3).map(|n| serde_json::json!({ "title": format!("{word} {n}") })).collect::<Vec<_>>() });
+        let mut stored = unbrowse_learn::sandbox::Storage::default();
+        stored.local.insert("handle".into(), format!("\"{kept}\""));
+        let mut shown = String::new();
+        let mut asked = |ask: &serde_json::Value| {
+            shown = ask.to_string();
+            Some(r#"{"fields":["results[].title"]}"#.to_string())
+        };
+        assert_eq!(fields_named(&answer("lamp"), Some(&answer("chair")), &[], &stored, "search the shop", &mut asked), ["results[].title"]);
+        assert!(!shown.contains(kept), "{kept} reached the proposer: {shown}");
+        assert!(shown.contains(r#""example":"lamp 0""#), "what the page does not keep is shown: {shown}");
     }
     /// An agent that read a route says how its values are wired, in a proposer's words and one more: a value read
     /// from an earlier step's answer, at a place it names. The walk has to bear that out (the step's answer holds
