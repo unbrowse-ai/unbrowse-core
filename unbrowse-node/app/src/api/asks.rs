@@ -109,7 +109,12 @@ impl Ask {
         line["at"] = json!(crate::store::now());
         line["ask"] = json!(self.id);
         line["ms"] = json!(self.started.elapsed().as_millis() as u64);
-        let wrote = std::fs::OpenOptions::new().create(true).append(true).open(&self.log).and_then(|mut f| writeln!(f, "{line}"));
+        // One write of the whole line, one writer at a time: asks run side by side, and a line written in pieces (as
+        // `writeln!` of a value does) is interleaved with another's into lines neither reader can parse.
+        static WRITING: Mutex<()> = Mutex::new(());
+        let whole = format!("{line}\n");
+        let _one = WRITING.locked();
+        let wrote = std::fs::OpenOptions::new().create(true).append(true).open(&self.log).and_then(|mut f| f.write_all(whole.as_bytes()));
         if let Err(e) = wrote {
             eprintln!("asks: {} not written to {}: {e}", line["event"], self.log.display());
         }
@@ -520,6 +525,24 @@ pub(crate) mod tests {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| v["ask"] == id)
             .collect()
+    }
+
+    /// The run that exposed it: two asks of one page at once wrote their lines into each other, a character at a time,
+    /// and neither reader could parse them. Asks written side by side leave every line whole.
+    #[test]
+    fn asks_side_by_side_leave_every_line_whole() {
+        let home = crate::store::scratch_home("asks-side-by-side");
+        crate::store::use_home(&home);
+        let asks: Vec<Arc<Ask>> = (0..8).map(|_| Ask::begin("unbrowse_do")).collect();
+        let threads: Vec<_> = asks
+            .iter()
+            .cloned()
+            .map(|ask| std::thread::spawn(move || (0..100).for_each(|n| ask.write(json!({ "event": "behind", "work": "a second look", "n": n, "pad": "x".repeat(300) })))))
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let log = std::fs::read_to_string(home.join("asks.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 8 * 101);
+        assert!(log.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()), "a line was written into another");
     }
 
     /// An ask's work that goes on after its reply is said as behind it, and the ask ends only when that work does:
