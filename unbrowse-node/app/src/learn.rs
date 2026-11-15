@@ -4569,6 +4569,8 @@ pub fn learn_goal_as(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink,
 pub fn learn_goal_walked(walks: &Walks, url: &str, goal: &str, who: &str, eye: Sink, node: Option<&crate::Node>) -> Result<(Route, &'static str, String), Unlearned> {
     let id = walk_id(url);
     let r = learn_goal_from(walks, url, goal, who, eye, node, &id);
+    // The site's page was loaded in the browser now, for the values its address holds: what a call made after it reads.
+    sighted::page_loaded(url);
     r.map(|(route, by)| (route, by, id))
 }
 
@@ -6631,6 +6633,7 @@ pub fn doc_of(r: &Route) -> rank::Doc {
 
 mod checked;
 pub(crate) mod confirm;
+pub(crate) mod sighted;
 mod experiment;
 pub(crate) mod own_asks;
 mod trial;

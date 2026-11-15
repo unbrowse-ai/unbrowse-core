@@ -520,6 +520,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     };
     record(&route, socket_before, ok, ms, whole.clone(), learned_fields, healed);
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
+    crate::learn::sighted::called(&route, &values, data.as_ref(), ok, ms, made.reached as u8);
     if let Some(v) = variant.as_deref().filter(|_| !ok) {
         crate::report::note_failure(&route.id, v);
         if rewalked {
