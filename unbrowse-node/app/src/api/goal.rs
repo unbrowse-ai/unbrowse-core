@@ -152,7 +152,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // and nothing that page loads is served.
                 Ok(Err(Unlearned::Elsewhere(why))) => {
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
-                    return Ok(json!({ "how": "elsewhere", "why": why, "route": route_json(&route) }));
+                    let mut v = elsewhere(&why);
+                    v["route"] = route_json(&route);
+                    return Ok(v);
                 }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
@@ -437,11 +439,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Unwalkable(why)) => return Err(Failed::new(StatusCode::BAD_REQUEST, why, Said::new(Outcome::NotAllowed, "learn.unwalkable"))),
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
-        Err(Unlearned::Elsewhere(why)) => {
-            let mut v = json!({ "how": "elsewhere", "why": why });
-            Said::new(Outcome::AnsweredEmpty, "learn.elsewhere").put(&mut v);
-            v
-        }
+        Err(Unlearned::Elsewhere(why)) => elsewhere(&why),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in
@@ -1617,6 +1615,15 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     Ok((route, by))
 }
 
+/// The reply to a value the site turned away to another page (`Unlearned::Elsewhere`): the site has nothing for it.
+/// Said as `answered_empty` from its own reader, `learn.elsewhere`, never `call.data`'s: an agent tells "the site sent
+/// the browser elsewhere for this value" from "the site answered with an empty list" by `outcome_from` and `how`.
+pub(super) fn elsewhere(why: &str) -> Value {
+    let mut v = json!({ "how": "elsewhere", "why": why });
+    let (outcome, from) = Unlearned::Elsewhere(why.to_string()).outcome();
+    Said::new(outcome, from).put(&mut v);
+    v
+}
 
 /// Pages a test makes slow, as a walk is: a do of one of them works for as long as it is told (or, told no time, until
 /// its ask's stop flag is set), saying it walks, and answers as a learned route would. Nothing is walked or opened.

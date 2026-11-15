@@ -3241,3 +3241,14 @@ fn a_reply_says_a_made_login_waits_for_the_site_to_accept_it() {
     let kept = super::browse::sign_up_note(&["vault:s.example:me".to_string()], &[]).unwrap();
     assert!(kept.contains("keeps vault:s.example:me now"), "{kept}");
 }
+
+/// A value the site turned away to another page is said apart from an answer that lists nothing: `answered_empty`,
+/// but from `learn.elsewhere`, with `how: elsewhere` and a `why` that says the site sent the browser to another page.
+#[test]
+fn a_value_the_site_sent_elsewhere_is_told_apart_from_an_empty_list() {
+    let v = super::goal::elsewhere("the site sent the browser to another page (/) instead of the page for zqxv, and that page carries none of it: the site has nothing for that value");
+    assert_eq!((v["outcome"].as_str(), v["outcome_from"].as_str(), v["how"].as_str()), (Some("answered_empty"), Some("learn.elsewhere"), Some("elsewhere")), "{v}");
+    let mut empty = json!({ "ok": true, "data": { "q": "zqxv", "results": [] } });
+    crate::outcome::answered_with(&mut empty, &["zqxv".to_string()]);
+    assert_eq!((empty["outcome"].as_str(), empty["outcome_from"].as_str()), (Some("answered_empty"), Some("call.data")), "an empty list is read by its own reader: {empty}");
+}

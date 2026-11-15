@@ -3902,7 +3902,7 @@ fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
     if values.iter().any(|v| lines.iter().filter(|l| l.contains(&v.to_lowercase())).count() >= 2) {
         return None;
     }
-    Some(format!("the site sent the page for {} to {} instead, which carries none of it: it has nothing for that value", values.join(", "), last.url.path()))
+    Some(format!("the site sent the browser to another page ({}) instead of the page for {}, and that page carries none of it: the site has nothing for that value. No answer page came back at all, which is not an answer that lists nothing", last.url.path(), values.join(", ")))
 }
 
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
