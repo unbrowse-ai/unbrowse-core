@@ -1743,21 +1743,30 @@ pub fn jar_name(graph: &Graph) -> Option<String> {
 /// tokens it keeps beside them. One reading of the session store for both.
 pub fn as_its_client(graph: &Graph, store: &std::path::Path, egress: crate::egress::Egress, walked: Option<&str>) -> Result<(crate::http::ChromeFetch, HashMap<String, String>), ReplayError> {
     let host = jar_name(graph);
-    let proxy = host.as_deref().and_then(crate::proxy::pinned).and(crate::proxy::local_url());
-    let fingerprint: serde_json::Value = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
+    let transport = presenting(host.as_deref(), store, egress, walked)?;
     let mut jar: HashMap<String, String> = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&store.join(format!("{h}.json"))).ok().flatten()).unwrap_or_default();
     // What the page kept in its storage is the session's too: the lab's caller reads it from the same map, each value
     // under its store's name for it (`Area::held_as`), which no cookie's or header's name can be.
     let storage: crate::sandbox::Storage = host.as_deref().and_then(|h| unbrowse_files::JAR.read_at(&storage_path(store, h)).ok().flatten()).unwrap_or_default();
     jar.extend(storage.local.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Local.held_as(&k), v)));
     jar.extend(storage.session.into_iter().map(|(k, v)| (unbrowse_route::expr::Area::Session.held_as(&k), v)));
+    Ok((transport, jar))
+}
+
+/// The transport a request to `host` goes out over, built as a route's own client builds it: Chrome-shaped, held to
+/// `egress` and to the node's local proxy where `host` is pinned to it, presenting the browser the session store's
+/// fingerprint sample names, or `walked` (the walk's own user agent) where the store keeps no sample that names one.
+/// A request the node makes of a site a walk has seen (a probe of the site's own pages, a check of a route) asks
+/// with the browser that walk presented, never with the transport's default, which matches it only by chance.
+pub fn presenting(host: Option<&str>, store: &std::path::Path, egress: crate::egress::Egress, walked: Option<&str>) -> Result<crate::http::ChromeFetch, ReplayError> {
+    let proxy = host.and_then(crate::proxy::pinned).and(crate::proxy::local_url());
+    let fingerprint: serde_json::Value = host.and_then(|h| unbrowse_files::JAR.read_at(&fingerprint_path(store, h)).ok().flatten()).unwrap_or(serde_json::Value::Null);
     let named = fingerprint.get("ua").and_then(|u| u.as_str()).is_some_and(|u| !u.trim().is_empty());
     let transport = crate::http::ChromeFetch::held_to_proxy(egress, proxy.as_deref())?;
-    let transport = match walked.filter(|_| !named) {
+    Ok(match walked.filter(|_| !named) {
         Some(agent) => transport.as_sampled(&fingerprint).with_identity(agent),
         None => transport.as_sampled(&fingerprint),
-    };
-    Ok((transport, jar))
+    })
 }
 
 /// The origin (scheme, host and port) of a URL or a step's URL template, as text.
