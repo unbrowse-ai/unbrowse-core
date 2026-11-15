@@ -58,6 +58,9 @@ const BOOT: &str = r#"'use strict';
 const fs = require('fs');
 const vm = require('vm');
 const nodeCrypto = require('crypto');
+// Before the realm is built: code that gets out of it to this `process` signals no other process with it (kill, or
+// the debugger's signal) and changes no other's priority. The runtime's permission flags cover neither.
+process.kill = undefined; process._kill = undefined; process._debugProcess = undefined; require('os').setPriority = undefined;
 const [shimPath, specPath, inputPath] = process.argv.slice(2);
 const shimText = fs.readFileSync(shimPath, 'utf8');
 const specText = fs.readFileSync(specPath, 'utf8');
@@ -1809,8 +1812,8 @@ pub fn available() -> bool {
 // - the runtime's own permission model: no file read past the run's own folder, no write, no child process, no worker,
 //   no addon, no inspector;
 // - the operating system's sandbox where there is one: on macOS a profile that denies by default (no network, no
-//   process, no file outside the runtime's own and the run's), on Linux a network namespace (or a filter refusing
-//   internet sockets where namespaces are off);
+//   process, no file outside the runtime's own and the run's, no signal to another process), on Linux landlock for
+//   files and a seccomp filter refusing every socket, every new process and every signal to another process;
 // - an empty environment, a private folder made fresh for the run (0700, files 0600) and removed after it;
 // - limits the node enforces by killing the child: wall time, CPU time, resident memory.
 // Inside it, the page's realm holds nothing of the runtime's (`BOOT`, `PRELUDE`). The only way out is a line to the
@@ -1958,6 +1961,8 @@ r.writeHome = denied(() => fs.writeFileSync(path.join(home, '.unbrowse-sandbox-p
 r.exec = denied(() => require('child_process').execFileSync(process.execPath, ['-e', '0'], { stdio: 'ignore' }));
 r.shell = denied(() => require('child_process').execFileSync('/bin/sh', ['-c', 'true'], { stdio: 'ignore' }));
 r.worker = denied(() => new (require('worker_threads').Worker)('0', { eval: true }));
+// Signal 0 only asks whether a signal may be sent: to the node that started the probe, one of the owner's processes.
+r.signal = denied(() => process.kill(process.ppid, 0));
 r.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').length;
 const waits = [['net', { port: Number(port), host: '127.0.0.1' }], ['unix', { path: unixPath }]];
 if (abstractName) waits.push(['abstract', { path: '\0' + abstractName }]); else r.abstract = 'n/a';
@@ -2030,12 +2035,12 @@ fn layers_hold(p: &Probed) -> Result<(), String> {
     if all.get("env").and_then(|e| e.as_u64()) != Some(0) {
         return Err("the runtime saw the node's environment".into());
     }
-    denies(all, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix", "abstract"]).map_err(|e| format!("under all layers, {e}"))?;
+    denies(all, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix", "abstract", "signal"]).map_err(|e| format!("under all layers, {e}"))?;
     let os = p.os_alone.as_ref().ok_or("this platform has no operating-system layer that can be shown to hold by itself")?;
     if os.get("perm").and_then(|x| x.as_bool()) != Some(false) {
         return Err("the operating system's layer was not probed alone".into());
     }
-    denies(os, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract"]).map_err(|e| format!("under the operating system's layer alone, {e}"))?;
+    denies(os, &["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract", "signal"]).map_err(|e| format!("under the operating system's layer alone, {e}"))?;
     match p.mach {
         Some(Mach::Denied) | Some(Mach::Absent) => {}
         Some(Mach::Allowed) => return Err("under the operating system's layer alone, a mach service lookup was not denied".into()),
@@ -2324,11 +2329,11 @@ fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration, os: Option<OsRule
     use std::os::unix::process::CommandExt;
     let secs = cpu.as_secs().max(1) as libc::rlim_t;
     #[cfg(target_os = "linux")]
-    let filter = os.as_ref().map(|_| process_and_socket_filter());
+    let mut filter = os.as_ref().map(|_| process_and_socket_filter());
     #[cfg(not(target_os = "linux"))]
     let _ = os;
     // SAFETY: the closure runs in the forked child before exec and calls only async-signal-safe system calls
-    // (setrlimit, prctl, open, close, the landlock calls) on values built before the fork.
+    // (setrlimit, getpid, prctl, open, close, the landlock calls) on values built before the fork.
     unsafe {
         cmd.pre_exec(move || {
             let cpu = libc::rlimit { rlim_cur: secs, rlim_max: secs + 1 };
@@ -2337,8 +2342,10 @@ fn hold_to_limits(cmd: &mut Command, cpu: std::time::Duration, os: Option<OsRule
                 return Err(std::io::Error::last_os_error());
             }
             #[cfg(target_os = "linux")]
-            if let (Some(rules), Some(filter)) = (os.as_ref(), filter.as_ref()) {
-                let Some(filter) = filter.as_ref() else { return Err(std::io::Error::from_raw_os_error(libc::ENOSYS)) };
+            if let (Some(rules), Some(filter)) = (os.as_ref(), filter.as_mut()) {
+                let Some((filter, pid_at)) = filter.as_mut() else { return Err(std::io::Error::from_raw_os_error(libc::ENOSYS)) };
+                // The child's own threads are the only ones it may signal: its pid, known only now, goes into the filter.
+                filter[*pid_at].k = libc::getpid() as u32;
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -2406,57 +2413,94 @@ unsafe fn landlock(rules: &OsRules) -> std::io::Result<()> {
 
 /// The seccomp filter of the Linux layer: no socket of any family (so no network and no connection to any of the
 /// owner's local sockets, abstract ones included; a connected pair the runtime makes for itself is still allowed), no
-/// `io_uring` (which could open one without the call), and no new process (a `clone` that isn't a thread, `fork`,
-/// `vfork`; `clone3` answers as absent so the C library falls back to `clone`). A system call from another
-/// architecture than the node's kills the child. None on an architecture this doesn't know: the start then fails,
-/// and page code doesn't run.
+/// `io_uring` (which could open one without the call), no new process (a `clone` that isn't a thread, `fork`,
+/// `vfork`; `clone3` answers as absent so the C library falls back to `clone`), and no reach into another process: no
+/// signal to one (`kill`, `tkill`, the queued signals, a pidfd's; `tgkill` only to the child's own threads), no
+/// priority set, no tracing, no reading or writing its memory, no taking its files. A system call from another
+/// architecture than the node's, or under an x32 number, kills the child. None on an architecture this doesn't
+/// know: the start then fails, and page code doesn't run. With it, the place the child writes its own pid into.
 #[cfg(target_os = "linux")]
-fn process_and_socket_filter() -> Option<Vec<libc::sock_filter>> {
-    let arch: u32 = if cfg!(target_arch = "x86_64") {
-        0xc000_003e
+fn process_and_socket_filter() -> Option<(Vec<libc::sock_filter>, usize)> {
+    let (arch, x32): (u32, bool) = if cfg!(target_arch = "x86_64") {
+        (0xc000_003e, true)
     } else if cfg!(target_arch = "aarch64") {
-        0xc000_00b7
+        (0xc000_00b7, false)
     } else {
         return None;
     };
+    #[allow(unused_mut)]
+    let mut refused: Vec<u32> = [
+        libc::SYS_io_uring_setup,
+        libc::SYS_socket,
+        libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_pidfd_send_signal,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_setpriority,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+    ]
+    .map(|nr| nr as u32)
+    .to_vec();
+    #[cfg(target_arch = "x86_64")]
+    refused.extend([libc::SYS_fork as u32, libc::SYS_vfork as u32]);
+    let (program, pid_at) = seccomp_program(arch, x32, &refused, &[libc::SYS_clone3 as u32], libc::SYS_clone as u32, libc::CLONE_THREAD as u32, libc::SYS_tgkill as u32);
+    Some((program.into_iter().map(|(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k }).collect(), pid_at))
+}
+
+/// One instruction of a seccomp program: its code, how far it jumps when true and when false, and its constant.
+#[cfg(any(target_os = "linux", test))]
+type Bpf = (u16, u8, u8, u32);
+
+/// The Linux layer's seccomp program from the numbers of the calls it names, apart from the kernel's types so a test
+/// on any machine reads what it answers. A call from another architecture than `arch`, or under an x32 number (`x32`:
+/// they carry x86_64's architecture), kills the child; `refused` answer EPERM and `absent` ENOSYS (Linux's numbers);
+/// `clone` is allowed for a thread only (`clone_thread` in its flags), and `tgkill` only to the process whose pid the
+/// child writes, before it loads the program, into the instruction at the place returned.
+#[cfg(any(target_os = "linux", test))]
+fn seccomp_program(arch: u32, x32: bool, refused: &[u32], absent: &[u32], clone: u32, clone_thread: u32, tgkill: u32) -> (Vec<Bpf>, usize) {
     const LD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const JGE: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
     const JSET: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
     const RET: u16 = 0x06; // BPF_RET | BPF_K
     const ALLOW: u32 = 0x7fff_0000;
     const KILL: u32 = 0x8000_0000;
-    let eperm: u32 = 0x0005_0000 | libc::EPERM as u32;
-    let enosys: u32 = 0x0005_0000 | libc::ENOSYS as u32;
-    // Calls refused outright, and calls answered as absent.
-    #[allow(unused_mut)]
-    let mut refused: Vec<u32> = vec![libc::SYS_io_uring_setup as u32, libc::SYS_socket as u32];
-    #[cfg(target_arch = "x86_64")]
-    refused.extend([libc::SYS_fork as u32, libc::SYS_vfork as u32]);
-    let absent = [libc::SYS_clone3 as u32];
-    let op = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
-    let mut f = vec![op(LD, 0, 0, 4), op(JEQ, 1, 0, arch), op(RET, 0, 0, KILL), op(LD, 0, 0, 0)];
-    // Laid out: [checks...] JEQ clone; RET ALLOW; LD flags; JSET thread; RET EPERM; RET ALLOW; RET EPERM; RET ENOSYS.
-    let checks = refused.len() + absent.len();
-    let eperm_at = f.len() + checks + 6;
+    const EPERM: u32 = 0x0005_0000 | 1;
+    const ENOSYS: u32 = 0x0005_0000 | 38;
+    const X32_BIT: u32 = 0x4000_0000;
+    let jump = |from: usize, to: usize| u8::try_from(to - from - 1).expect("a jump a seccomp program can hold");
+    let mut f: Vec<Bpf> = vec![(LD, 0, 0, 4), (JEQ, 1, 0, arch), (RET, 0, 0, KILL), (LD, 0, 0, 0)];
+    if x32 {
+        f.extend([(JGE, 0, 1, X32_BIT), (RET, 0, 0, KILL)]);
+    }
+    // Laid out: [checks...] JEQ tgkill; LD pid; JEQ own; JEQ clone; RET ALLOW; LD flags; JSET thread; RET EPERM;
+    // RET ALLOW; RET EPERM; RET ENOSYS.
+    let eperm_at = f.len() + refused.len() + absent.len() + 9;
     let enosys_at = eperm_at + 1;
-    for nr in &refused {
-        let at = f.len();
-        f.push(op(JEQ, (eperm_at - at - 1) as u8, 0, *nr));
+    for nr in refused {
+        f.push((JEQ, jump(f.len(), eperm_at), 0, *nr));
     }
-    for nr in &absent {
-        let at = f.len();
-        f.push(op(JEQ, (enosys_at - at - 1) as u8, 0, *nr));
+    for nr in absent {
+        f.push((JEQ, jump(f.len(), enosys_at), 0, *nr));
     }
-    f.push(op(JEQ, 1, 0, libc::SYS_clone as u32));
-    f.push(op(RET, 0, 0, ALLOW));
-    f.push(op(LD, 0, 0, 16)); // the low word of the first argument: clone's flags
-    f.push(op(JSET, 1, 0, libc::CLONE_THREAD as u32));
-    f.push(op(RET, 0, 0, eperm));
-    f.push(op(RET, 0, 0, ALLOW));
+    f.push((JEQ, 0, 2, tgkill));
+    f.push((LD, 0, 0, 16)); // the low word of the first argument: tgkill's process, clone's flags
+    let pid_at = f.len();
+    f.push((JEQ, 1, jump(pid_at, eperm_at), 0));
+    f.push((JEQ, 1, 0, clone));
+    f.push((RET, 0, 0, ALLOW));
+    f.push((LD, 0, 0, 16));
+    f.push((JSET, 1, 0, clone_thread));
+    f.push((RET, 0, 0, EPERM));
+    f.push((RET, 0, 0, ALLOW));
     debug_assert_eq!(f.len(), eperm_at);
-    f.push(op(RET, 0, 0, eperm));
-    f.push(op(RET, 0, 0, enosys));
-    Some(f)
+    f.push((RET, 0, 0, EPERM));
+    f.push((RET, 0, 0, ENOSYS));
+    (f, pid_at)
 }
 
 /// The child's resident memory, in MiB, where the system says.
@@ -4356,7 +4400,7 @@ mod tests {
             }
             o
         };
-        let every = ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix"];
+        let every = ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker", "net", "unix", "signal"];
         Probed { all: Some(denied(&every, true)), os_alone: Some(denied(&every, false)), runtime_alone: Some(denied(&every, true)), mach: Some(Mach::Denied), heard: false }
     }
 
@@ -4366,11 +4410,19 @@ mod tests {
     #[test]
     fn every_layer_must_be_shown_to_deny_by_itself() {
         assert_eq!(layers_hold(&held_everywhere()), Ok(()));
-        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract"] {
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "abstract", "signal"] {
             let mut p = held_everywhere();
             p.os_alone.as_mut().unwrap()[k] = "allowed".into();
             assert!(layers_hold(&p).is_err(), "the operating system's layer let `{k}` through alone");
         }
+        // A signal to another of the owner's processes is the operating system's to refuse: the runtime's model
+        // never covers it, so a platform whose layer lets one through runs no page code.
+        let mut p = held_everywhere();
+        p.all.as_mut().unwrap()["signal"] = "allowed".into();
+        assert!(layers_hold(&p).is_err(), "a signal got through under all layers");
+        let mut p = held_everywhere();
+        p.runtime_alone.as_mut().unwrap()["signal"] = "allowed".into();
+        assert_eq!(layers_hold(&p), Ok(()));
         for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "worker"] {
             let mut p = held_everywhere();
             p.runtime_alone.as_mut().unwrap()[k] = "allowed".into();
@@ -4407,7 +4459,7 @@ mod tests {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| "/".into());
         let (os, os_heard) = probe_under(&c, Layers::OsAlone, &home).expect("the probe ran under the operating system's layer");
         assert_eq!(os["perm"], false, "the runtime's model was off");
-        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix"] {
+        for k in ["read", "home", "write", "writeHere", "writeHome", "exec", "shell", "net", "unix", "signal"] {
             assert_eq!(os[k], "denied", "the operating system's layer alone let `{k}` through: {os}");
         }
         assert!(!os_heard, "no socket heard the probe under the operating system's layer alone");
@@ -4525,5 +4577,82 @@ mod tests {
         };
         assert!(!dead, "the page killed an owner's process (it said {said})");
         assert_eq!(said, "denied");
+    }
+
+    /// Code that gets out of the page's realm to the runtime's own `process` finds no way there to signal a process
+    /// (`kill`, the debugger's signal) or change one's priority: they are gone before the realm is built, whatever
+    /// the operating system's layer refuses as well.
+    #[test]
+    fn out_of_the_pages_realm_the_runtime_has_no_signal_to_send() {
+        let Some(program) = runtime().filter(|p| confined(p).is_some()) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        // A host function the shim holds is the way out here, standing for any escape: its constructor is the runtime's.
+        let shim = "let r; try { const host = H.ready.constructor('return process')(); r = [typeof host.pid, typeof host.kill, typeof host._kill, typeof host._debugProcess, typeof host.getBuiltinModule('os').setPriority].join(' '); } catch (e) { r = 'not out: ' + e; } H.out(r); H.exit();";
+        let said = run_confined(&program, "test", shim, &serde_json::json!({}), "", None, None, Limits::new(std::time::Duration::from_secs(10)));
+        assert_eq!(said.as_deref(), Some("number undefined undefined undefined undefined"));
+    }
+
+    /// Runs a seccomp program on one call as the kernel does, reading the call's number, its architecture and the low
+    /// word of its first argument: what the program answers.
+    fn seccomp_says(program: &[(u16, u8, u8, u32)], arch: u32, nr: u32, arg0: u32) -> u32 {
+        let (mut at, mut acc) = (0, 0u32);
+        loop {
+            let (code, jt, jf, k) = program[at];
+            at += 1;
+            let hit = match code {
+                0x06 => return k,
+                0x20 => {
+                    acc = match k {
+                        0 => nr,
+                        4 => arch,
+                        16 => arg0,
+                        _ => panic!("a load at {k}"),
+                    };
+                    continue;
+                }
+                0x15 => acc == k,
+                0x35 => acc >= k,
+                0x45 => acc & k != 0,
+                _ => panic!("an instruction this does not know: {code:#x}"),
+            };
+            at += if hit { jt } else { jf } as usize;
+        }
+    }
+
+    /// The Linux layer's filter, by what it answers each call (x86_64's numbers): every socket and new process refused,
+    /// every signal to another process too (a thread signal only to its own process), no call under an x32 number
+    /// (they share x86_64's architecture and would match none of its numbers), and no call from another architecture.
+    #[test]
+    fn the_linux_filter_refuses_sockets_processes_signals_and_x32_calls() {
+        const ALLOW: u32 = 0x7fff_0000;
+        const KILL: u32 = 0x8000_0000;
+        const EPERM: u32 = 0x0005_0000 | 1;
+        const ENOSYS: u32 = 0x0005_0000 | 38;
+        let arch = 0xc000_003e;
+        // io_uring_setup, socket, fork, vfork, kill, tkill, rt_sigqueueinfo, rt_tgsigqueueinfo, pidfd_send_signal,
+        // setpriority, ptrace, process_vm_readv, process_vm_writev, pidfd_getfd
+        let refused = [425, 41, 57, 58, 62, 200, 129, 297, 424, 141, 101, 310, 311, 438];
+        let (clone, clone3, tgkill, thread) = (56, 435, 234, 0x0001_0000);
+        let (mut program, pid_at) = seccomp_program(arch, true, &refused, &[clone3], clone, thread, tgkill);
+        program[pid_at].3 = 4242;
+        for nr in refused {
+            assert_eq!(seccomp_says(&program, arch, nr, 0), EPERM, "call {nr}");
+        }
+        assert_eq!(seccomp_says(&program, arch, clone3, 0), ENOSYS);
+        assert_eq!(seccomp_says(&program, arch, 0, 0), ALLOW, "read");
+        assert_eq!(seccomp_says(&program, arch, clone, thread | 0x100), ALLOW, "a thread");
+        assert_eq!(seccomp_says(&program, arch, clone, 0x100), EPERM, "a process");
+        assert_eq!(seccomp_says(&program, arch, tgkill, 4242), ALLOW, "a signal to one of its own threads");
+        assert_eq!(seccomp_says(&program, arch, tgkill, 1), EPERM, "a thread of another process");
+        for nr in [0, 41, 57, 62] {
+            assert_eq!(seccomp_says(&program, arch, 0x4000_0000 | nr, 0), KILL, "x32 call {nr}");
+        }
+        assert_eq!(seccomp_says(&program, 0x4000_0003, 41, 0), KILL, "another architecture");
+        // An architecture with no x32 still refuses what it names, and answers its own high numbers as any other.
+        let (program, _) = seccomp_program(0xc000_00b7, false, &[198], &[435], 220, thread, 131);
+        assert_eq!(seccomp_says(&program, 0xc000_00b7, 198, 0), EPERM);
+        assert_eq!(seccomp_says(&program, 0xc000_00b7, 0x4000_0000, 0), ALLOW);
     }
 }
