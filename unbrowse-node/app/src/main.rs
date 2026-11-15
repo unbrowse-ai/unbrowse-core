@@ -149,7 +149,7 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
         // that can't be opened here is passed over rather than refusing the file the key is already in.
         let migrate = if takes_keychain_key(&store::home(), &account_home()) {
-            match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+            match system_item(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
                 Ok(keychain) => Some(keychain),
                 Err(e) => {
                     eprintln!("unbrowse-node: reading the system's keystore: {e}");
@@ -164,7 +164,32 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
     // Read once a run: every vault secret is sealed under this key, so a read per use could ask the owner per use.
-    Ok(Box::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?)))
+    Ok(Box::new(unbrowse_core::Remembered::new(system_item(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?)))
+}
+
+/// An item of the system's keystore, for the root key, a key a restore set aside, or the agent user's password. A test
+/// build never reaches the system's keystore: it is refused here, so no test can read, write or remove an item of the
+/// owner's (the root key's `root-key` above all) or make the system ask them anything, whatever the build profile.
+#[cfg(not(test))]
+fn system_item(service: &str, account: &str) -> Result<KeychainStore, unbrowse_core::KeystoreError> {
+    KeychainStore::new(service, account)
+}
+
+#[cfg(test)]
+fn system_item(_service: &str, _account: &str) -> Result<KeychainStore, unbrowse_core::KeystoreError> {
+    Err(unbrowse_core::KeystoreError::Unavailable("a test build never reaches the system's keystore".into()))
+}
+
+/// Whether the system's keystore round-trips a secret (`KeychainStore::reliable`, which writes, reads and removes a
+/// probe item). A test build never probes it.
+#[cfg(not(test))]
+fn keystore_round_trips() -> bool {
+    KeychainStore::reliable(KEYCHAIN_SERVICE)
+}
+
+#[cfg(test)]
+fn keystore_round_trips() -> bool {
+    false
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -224,7 +249,7 @@ fn root_in_file() -> bool {
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
         let file = store::home().join("root.key");
         let has_file = file.exists();
-        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !keystore_round_trips());
         if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
             eprintln!("unbrowse-node: {warning}");
         }
@@ -692,7 +717,7 @@ fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrows
         let dir = if DEV { store::home().join("devnet") } else { store::home() };
         return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
+    Ok(Box::new(system_item(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
 
 fn restored(done: unbrowse_core::Restored) -> RestoreView {
@@ -2493,7 +2518,7 @@ fn go_ahead(steps: &[agent_user::Step], yes: bool) -> Result<(), String> {
 /// The keystore item that keeps the agent user's Windows password, for `run`: in the owner's Credential Manager, which
 /// the agent user can't read.
 fn agent_user_password() -> Result<KeychainStore, String> {
-    KeychainStore::new("unbrowse-agent-user", agent_user::NAME).map_err(|e| e.to_string())
+    system_item("unbrowse-agent-user", agent_user::NAME).map_err(|e| e.to_string())
 }
 
 fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Result<String, String> {
@@ -4322,6 +4347,17 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Every item of the system's keystore the app opens goes through `system_item`, and a test build refuses it there:
+    /// the root key's own item, under this build's name and the release build's, a key a restore set aside, and the
+    /// agent user's password. The probe that checks a keystore round-trips is never run by a test either.
+    #[test]
+    fn a_test_build_never_reaches_the_system_keystore() {
+        for (service, account) in [(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT), ("network.unbrowse.node", "root-key"), (KEYCHAIN_SERVICE, "root-key.replaced.0x00"), ("unbrowse-agent-user", agent_user::NAME)] {
+            assert!(system_item(service, account).is_err(), "{service} {account}");
+        }
+        assert!(!keystore_round_trips());
+    }
+
     /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
     #[test]
     fn two_first_runs_make_one_key_with_its_words() {
