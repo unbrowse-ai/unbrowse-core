@@ -2702,6 +2702,27 @@ fn run_confined(program: &str, kind: &str, shim: &str, spec: &serde_json::Value,
     converse(&mut child, net, page, limits)
 }
 
+/// Whether a door's own page may be run by the node on its own: a site's code, run on this machine with nobody
+/// asking. Off unless the owner turns it on (`UNBROWSE_DOOR_PASS=1`).
+pub(crate) fn door_pass_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DOOR_PASS_IN_TEST.with(|t| t.get()) {
+        return on;
+    }
+    door_pass_on(std::env::var("UNBROWSE_DOOR_PASS").ok().as_deref())
+}
+
+/// The setting's rule: on at `1`, off at anything else and when unset.
+pub(crate) fn door_pass_on(flag: Option<&str>) -> bool {
+    flag.map(str::trim) == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own answer to `door_pass_enabled`, so none has to change the process's environment under another.
+    pub(crate) static DOOR_PASS_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs one of the node's own helper scripts (the slicer's parser) on adversarial input, in the same confined runtime
 /// page code runs in: `files` written into a fresh private run folder (never an existing path, never through a file
 /// already there), `script` started from it with `args` (names in that folder), the operating system's layers, an
@@ -2985,6 +3006,8 @@ pub struct Signed {
     pub modules: Vec<String>,
     /// The values a generated program answered, one per sample it was given. Empty for a page that signs.
     pub values: Vec<String>,
+    /// Which maker made it (`learn.rung`): the page's scripts booted here, or a page the browser kept open.
+    pub by: crate::rung::Rung,
 }
 
 /// Every request one boot of the page made, and the values a generated program answered (empty for a page that signs).
@@ -3113,6 +3136,7 @@ fn run_all_held(program: Option<&str>, settle_ms: u64, bundle: &Bundle, page_url
             body: r.get("body").and_then(|b| b.as_str()).map(|b| b.as_bytes().to_vec()),
             modules: modules.clone(),
             values: values.clone(),
+            by: crate::rung::Rung::Bundle,
         });
     }
     let global = said.get("global").and_then(|g| g.as_str()).map(String::from);
@@ -4433,5 +4457,73 @@ mod tests {
             assert!(!p.starts_with(&home) && !home.starts_with(p), "{} opens the owner's home", p.display());
         }
         assert!(runtime, "the runtime itself may be started");
+    }
+
+    // ---- carried from the PR 542 review (#562), held against this sandbox ----
+
+    /// A node runs no door's page on its own until its owner says so, with `UNBROWSE_DOOR_PASS=1` and nothing else.
+    #[test]
+    fn the_door_pass_is_off_until_it_is_turned_on() {
+        assert!(!door_pass_on(None));
+        assert!(!door_pass_on(Some("")));
+        assert!(!door_pass_on(Some("0")));
+        assert!(!door_pass_on(Some("true")));
+        assert!(door_pass_on(Some("1")));
+    }
+
+    /// What is on a page's global: no `require`, no `process` of the runtime's, no `child_process` or `fs` to load,
+    /// and a `Buffer` that is the page's own realm's (its constructor reaches no runtime), still doing a Buffer's work.
+    #[test]
+    fn a_pages_global_has_no_require_and_no_host_buffer() {
+        if !available() {
+            eprintln!("no signing runtime on this machine: the sandbox is skipped");
+            return;
+        }
+        let bundle: Bundle = vec![("https://cdn.shop.example/app.js".into(), r#"
+            (function () {
+                var tried = function (f) { try { return String(f()); } catch (e) { return 'threw'; } };
+                var found = {
+                    require: typeof require,
+                    pid: typeof process === 'undefined' ? 'undefined' : typeof process.pid,
+                    binding: typeof process === 'undefined' ? 'undefined' : typeof process.binding,
+                    mainModule: typeof process === 'undefined' ? 'undefined' : typeof process.mainModule,
+                    child_process: tried(function () { return typeof require('child_process').execSync; }),
+                    fs: tried(function () { return typeof require('fs').readFileSync; }),
+                    buffer: typeof Buffer === 'undefined' ? 'undefined' : tried(function () { return Buffer.constructor('return typeof process === "undefined" ? "undefined" : typeof process.pid')(); }),
+                    base64: typeof Buffer === 'undefined' ? 'aGk=' : tried(function () { return Buffer.from('hi').toString('base64'); }),
+                };
+                fetch('/api/search', { method: 'POST', headers: { 'x-found': JSON.stringify(found) }, body: '{}' });
+            })();
+        "#.into())];
+        let asked = request("POST", "https://shop.example/api/search", None);
+        let signed = sign_with(Some("node"), 2000, &bundle, "https://shop.example/", &asked, "", &Storage::default(), "", &serde_json::Value::Null, None).expect("the page's call");
+        let found: serde_json::Value = serde_json::from_str(signed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-found")).map(|(_, v)| v.as_str()).unwrap_or_default()).expect("what the page found");
+        assert_eq!(
+            found,
+            serde_json::json!({
+                "require": "undefined", "pid": "undefined", "binding": "undefined", "mainModule": "undefined",
+                "child_process": "threw", "fs": "threw", "buffer": "undefined", "base64": "aGk=",
+            })
+        );
+    }
+
+    /// Even with the runtime in hand, a page signals no process of the owner's (`process.kill`), which the runtime's
+    /// permission model does not cover: the operating system's layer has to.
+    #[cfg(unix)]
+    #[test]
+    fn an_escaped_page_still_cannot_signal_the_owners_processes() {
+        let mut owners = Command::new("sleep").arg("30").spawn().unwrap();
+        let js = format!("let out = 'sent'; try {{ process.kill({}, 'SIGKILL'); }} catch (e) {{ out = 'denied'; }} console.log(out);", owners.id());
+        let said = escaped(&js, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let dead = owners.try_wait().unwrap().is_some();
+        let _ = owners.kill();
+        let _ = owners.wait();
+        let Some(said) = said else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert!(!dead, "the page killed an owner's process (it said {said})");
+        assert_eq!(said, "denied");
     }
 }
