@@ -2449,6 +2449,9 @@ fn process_and_socket_filter() -> Option<(Vec<libc::sock_filter>, usize)> {
         libc::SYS_ioprio_set,
         libc::SYS_process_madvise,
         libc::SYS_perf_event_open,
+        libc::SYS_migrate_pages,
+        libc::SYS_move_pages,
+        libc::SYS_kcmp,
     ]
     .map(|nr| nr as u32)
     .to_vec();
@@ -4707,6 +4710,24 @@ mod tests {
             assert_eq!(seccomp_says(&program, arch, nr, 1), EPERM, "{what} ({nr}) on another process");
             assert_eq!(seccomp_says(&program, arch, nr, 0), ALLOW, "{what} ({nr}) on the child itself");
             assert_eq!(seccomp_says(&program, arch, nr, 4242), ALLOW, "{what} ({nr}) on the child by its pid");
+        }
+    }
+
+    /// Three more calls reach another of the owner's processes by its pid with no privilege: migrate_pages and
+    /// move_pages move its pages (and read back where they sit), and kcmp tells whether two processes share files or
+    /// memory. None is a signal and none is the child's own, so they are refused outright. (The refused set below
+    /// mirrors `process_and_socket_filter`'s on x86_64.)
+    #[test]
+    fn the_linux_filter_also_refuses_migrate_pages_move_pages_and_kcmp() {
+        const EPERM: u32 = 0x0005_0000 | 1;
+        let arch = 0xc000_003e;
+        let refused = [425, 41, 62, 200, 129, 297, 424, 438, 141, 101, 310, 311, 251, 440, 298, 256, 279, 312, 57, 58];
+        let own = [234, 302, 142, 144, 203, 314];
+        let (clone, clone3, thread) = (56, 435, 0x0001_0000);
+        let (mut program, pid_at) = seccomp_program(arch, true, &refused, &[clone3], clone, thread, &own);
+        program[pid_at].3 = 4242;
+        for (nr, what) in [(256, "migrate_pages"), (279, "move_pages"), (312, "kcmp")] {
+            assert_eq!(seccomp_says(&program, arch, nr, 1), EPERM, "{what} ({nr}) reaches another process and is not refused");
         }
     }
 
