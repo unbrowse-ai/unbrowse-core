@@ -860,7 +860,7 @@ fn fragment(url: &str) -> String {
 /// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
 /// cut answer, its size, the whole answer's size, the cuts, and the whole answer, when it was cut.
 #[allow(clippy::type_complexity)]
-fn fit_reply(v: serde_json::Value, budget: usize) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
+pub(crate) fn fit_reply(v: serde_json::Value, budget: usize) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
     let total = size(&v);
     if total <= budget {
         return (v, None);
