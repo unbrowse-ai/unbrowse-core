@@ -315,6 +315,43 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
 /// The records place of an answer that is one record ([`records_place`]): the answer whole.
 const WHOLE: &str = ".";
 
+/// How many items `data` holds at `place` (`records_place`'s): the items of every list there, or 1 for an answer that
+/// is one record ([`WHOLE`]) with something in it. None where the place is not there.
+pub(crate) fn count_at(data: &serde_json::Value, place: &str) -> Option<usize> {
+    let data = &as_records(data);
+    if place == WHOLE {
+        return Some(usize::from(at_place(data, place) == Some(true)));
+    }
+    fn there(v: &serde_json::Value, path: &[&str]) -> Option<usize> {
+        match (path.split_first(), v) {
+            (None, serde_json::Value::Array(a)) => Some(a.len()),
+            (None, _) => None,
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().filter_map(|x| there(x, rest)).reduce(|a, b| a + b),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().filter(|(k, _)| key_name(k) == *name).filter_map(|(_, x)| there(x, rest)).reduce(|a, b| a + b),
+            _ => None,
+        }
+    }
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    there(data, &path)
+}
+
+/// How many lines of its own an answer says, as two answers are compared (`said_lines`).
+pub(crate) fn lines_of(data: &serde_json::Value) -> usize {
+    said_lines(&as_records(data), &[]).len()
+}
+
+/// What `compared` held: the walk's request it chose for the route's call, why (the keys it sends that the route leaves
+/// empty), and how many lines each answer said and both did. For the route's sightings (`sighted`).
+fn comparison(first: Option<&Trace>, route: &Route, answer: Option<&serde_json::Value>, second: &Trace, given: &HashMap<String, String>, verdict: &Confirmed) -> (Option<usize>, Option<serde_json::Value>, super::sighted::Compared) {
+    let j = walks_call(first, route, second, given);
+    let walked = j.and_then(|j| as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given))).map(|v| as_records(&v));
+    let step = route.graph.steps.last();
+    let left_out = j.zip(step).map_or(0, |(j, step)| second.exchanges[j].url.query_pairs().filter(|(k, _)| leaves_out(step, k)).count());
+    let (theirs, ours) = (walked.as_ref().map(|w| said_lines(w, &[])).unwrap_or_default(), answer.map(|a| said_lines(&as_records(a), &[])).unwrap_or_default());
+    let compared = super::sighted::Compared { call: j, calls: its_calls(route, second).len(), left_out, ours: ours.len(), theirs: theirs.len(), shared: ours.intersection(&theirs).count(), verdict: verdict.said() };
+    (j, walked, compared)
+}
+
 /// Whether `data` holds anything at `place` (`records_place`'s): a list there with an item, or for [`WHOLE`] an
 /// answer with something in it. `Some(false)`: the place is there and empty; None: it is not there.
 fn at_place(data: &serde_json::Value, place: &str) -> Option<bool> {
@@ -478,6 +515,8 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     };
     let verdict = compared(earlier.as_ref(), &first, answer.as_ref().map_err(String::as_str), &second, given);
     eprintln!("   [confirm] {}: {}", first.id, verdict.said());
+    let (call, walked, held) = comparison(earlier.as_ref(), &first, answer.as_ref().ok(), &second, given, &verdict);
+    super::sighted::confirmed(&first, given, &second, call, walked.as_ref(), answer.as_ref().ok(), held);
     let nothing = sighting_found_nothing(earlier.as_ref(), &first, &second, given);
     let browsers = the_browsers_answer(earlier.as_ref(), &first, &standing, &second, given);
     let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
@@ -714,6 +753,12 @@ mod tests {
         for wrong in [records("brass"), serde_json::json!({ "query": "glass", "results": [] })] {
             assert_ne!(compared(Some(&first), &route, Ok(&wrong), &second, &glass()), Confirmed::Agreed, "{wrong}");
         }
+        // The sighting says which call it was held against and why: the route's own, sending no key it leaves empty,
+        // of the two the walk made, both answers saying their records alike.
+        let (call, _, held) = comparison(Some(&first), &route, Some(&records("glass")), &second, &glass(), &Confirmed::Agreed);
+        assert_eq!((call, held.calls, held.left_out), (Some(1), 2, 0));
+        assert!(held.shared > 0 && held.shared == held.ours && held.ours == held.theirs, "{held:?}");
+        assert_eq!(count_at(&records("glass"), "results"), Some(8));
         // Where the walk made only the fetch that sends one more key, it is still the call the route makes.
         let mut only = walk_and_its_next_page("glass");
         only.exchanges.remove(1);
