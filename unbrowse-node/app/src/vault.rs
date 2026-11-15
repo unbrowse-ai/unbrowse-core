@@ -197,14 +197,20 @@ impl Items for std::sync::Arc<MemoryItems> {
 /// The keystore's items as this run knows them: where to read them, and the ones the system already refused. A refused
 /// item is not asked for again in this run, so a cancelled prompt never comes back as another one; the owner moves it
 /// in one step instead ([`Unread`]), and a restart asks once more.
+///
+/// A secret read from its item whose seal then failed (a full disk, a folder that can't be written) is held in memory
+/// for the run, wiped when it goes, so the next request takes it from there rather than from the keystore, which could
+/// ask again; each request tries the seal again, and the failure is said once.
 pub struct Before {
     items: Box<dyn Items>,
     refused: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    unsealed: std::sync::Mutex<BTreeMap<(String, String), zeroize::Zeroizing<String>>>,
+    said: std::sync::Mutex<Vec<String>>,
 }
 
 impl Before {
     pub fn new(items: Box<dyn Items>) -> std::sync::Arc<Before> {
-        std::sync::Arc::new(Before { items, refused: Default::default() })
+        std::sync::Arc::new(Before { items, refused: Default::default(), unsealed: Default::default(), said: Default::default() })
     }
 
     /// The machine's keystore, one for the process, so what it refused is remembered across requests. A test build has
@@ -226,6 +232,12 @@ impl Before {
         self.items.read(&at.0, &at.1).inspect_err(|_| {
             self.refused.locked().insert(at.clone());
         })
+    }
+
+    /// What the vault said this run of secrets it read but couldn't seal, one line each.
+    #[cfg(test)]
+    pub fn said(&self) -> Vec<String> {
+        self.said.locked().clone()
     }
 
     /// Lets the system be asked again for items it refused: the owner's own `vault move`.
@@ -312,7 +324,10 @@ impl Keep {
         let _held = store::hold_file(&sealed_file(&self.dir))?;
         let mut all = self.all()?;
         all.insert(name, base64::engine::general_purpose::STANDARD.encode(sealed));
-        store::write_json(&sealed_file(&self.dir), &unbrowse_files::VAULT_SEALED, &all)
+        store::write_json(&sealed_file(&self.dir), &unbrowse_files::VAULT_SEALED, &all)?;
+        // Sealed now: nothing of it is held in memory any more.
+        self.before.unsealed.locked().remove(&item(self.dev, slot, site, account));
+        Ok(())
     }
 
     fn get(&self, slot: Slot, site: &str, account: &str) -> Result<String, String> {
@@ -336,6 +351,12 @@ impl Keep {
         if let Some(secret) = self.sealed_secret(slot, site, account)? {
             return Ok(Some(secret));
         }
+        let held = item(self.dev, slot, site, account);
+        let kept = self.before.unsealed.locked().get(&held).cloned();
+        if let Some(secret) = kept {
+            self.seal_moved(slot, site, account, &secret);
+            return Ok(Some(secret.to_string()));
+        }
         let refused = |why: String| Unread::Refused { slot, site: site.to_string(), account: account.to_string(), why };
         let mut found = None;
         for at in [item(self.dev, slot, site, account), item(!self.dev, slot, site, account)] {
@@ -344,12 +365,26 @@ impl Keep {
                 break;
             }
         }
-        let Some(secret) = found else { return Ok(None) };
-        // Moved: a write that fails leaves it in the keystore, read from there again next time, and is said without it.
-        if let Err(e) = self.put(slot, site, account, &secret) {
-            eprintln!("vault: the {} for {account} on {site} read from the system's keystore but couldn't be sealed: {e}", slot.label());
+        let Some(secret) = found.map(zeroize::Zeroizing::new) else { return Ok(None) };
+        self.seal_moved(slot, site, account, &secret);
+        Ok(Some(secret.to_string()))
+    }
+
+    /// Seals a secret read from the keystore. One that won't seal is held in memory for the run (and the item left as
+    /// it is), said once, and sealed again at the next request that needs it.
+    fn seal_moved(&self, slot: Slot, site: &str, account: &str, secret: &zeroize::Zeroizing<String>) {
+        let held = item(self.dev, slot, site, account);
+        let Err(e) = self.put(slot, site, account, secret) else { return };
+        let first = self.before.unsealed.locked().insert(held, secret.clone()).is_none();
+        if first {
+            let line = format!(
+                "{} was read from the system's keystore but couldn't be sealed in the vault ({e}): the node holds it in memory until it restarts, tries to seal it again at the next request, and left the keystore item as it was",
+                Named::of(slot, site, account)
+            );
+            eprintln!("vault: {line}");
+            store::log_activity(&Activity { at: store::now(), who: "Node".into(), site: site.to_string(), what: "Couldn't seal a secret moved from the system's keystore".into(), kind: "vault".into(), result: "failed".into(), ms: None, unb: None, tx: None, note: Some(line.clone()) });
+            self.before.said.locked().push(line);
         }
-        Ok(Some(secret))
     }
 
     /// Removes the keystore items an earlier node kept a secret in, under both builds' names, leaving the sealed copy.
@@ -369,6 +404,7 @@ impl Keep {
                 }
             }
         }
+        self.before.unsealed.locked().remove(&item(self.dev, slot, site, account));
         self.forget_before(slot, site, account);
     }
 }
@@ -2501,6 +2537,46 @@ mod one_item {
         assert_eq!(items.asks(), 2, "the refused read, and the owner's move");
         crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site)).unwrap();
         assert_eq!(items.asks(), 2, "sealed now: nothing asks");
+    }
+
+    /// A secret read from its old item when the vault can't be written is served, held for the run and said once: the
+    /// next request doesn't go back to the keystore, the item is left as it was, and once the folder can be written the
+    /// next request seals it.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_that_wont_seal_is_held_for_the_run_and_never_asked_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let (keys, items, _) = moving();
+        // The sealed file in a folder of its own: anything written to the home (the activity log) narrows the home
+        // back to the owner's 0700, which would let the seal through.
+        let dir = store::home().join("secrets");
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = Keep::with(true, &keys, &dir, Before::new(Box::new(items.clone()))).unwrap();
+        let sealed = || store::read_json::<BTreeMap<String, String>>(&sealed_file(&dir), &unbrowse_files::VAULT_SEALED).len();
+        let site = "cant-seal.example";
+        index(&[stored(site, "me", false)]);
+        items.keep(true, Slot::Password, site, "me", "made-up-password-18");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let first = reveal(&keep, &keys, site, "me");
+        let again = reveal(&keep, &keys, site, "me");
+        let fresh_request = crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(first.as_deref(), Ok("made-up-password-18"), "the request is served");
+        assert_eq!(again.as_deref(), Ok("made-up-password-18"));
+        assert!(fresh_request.is_ok(), "{fresh_request:?}");
+        assert_eq!(items.asks(), 1, "one keystore read, however many requests");
+        assert!(items.holds(true, Slot::Password, site, "me") && items.removes() == 0, "the old item is untouched");
+        assert_eq!(sealed(), 0, "nothing could be sealed");
+        let said = keep.before.said();
+        assert_eq!(said.len(), 1, "said once: {said:?}");
+        assert!(said[0].contains(&format!("the password for me on {site}")) && said[0].contains("couldn't be sealed"), "{}", said[0]);
+        assert!(!said[0].contains("made-up-password-18"), "never the secret");
+
+        assert_eq!(reveal(&keep, &keys, site, "me").unwrap(), "made-up-password-18");
+        assert_eq!(sealed(), 1, "sealed at the next request once the folder can be written");
+        assert!(keep.before.unsealed.locked().is_empty(), "and no longer held in memory");
+        assert_eq!(items.asks(), 1);
+        assert_eq!(keep.before.said().len(), 1);
     }
 
     /// `vault move` for a site reads only that site's secrets not yet sealed, and says each by name.
