@@ -1024,6 +1024,26 @@ const BLOCKER_AT_JS: &str = r#"(doc, el, x, y) => {
         if (anchored && anchored !== hit)
             desc += ' inside ' + anchored.tagName.toLowerCase() + '#' + anchored.id;
     }
+    // The cover whole: the outermost element over the point that doesn't hold the target. What it is, and the
+    // control in it that gets it out of the way, are what an agent needs next; a tag and class name alone sent
+    // agents round the same failed click (UNB-144).
+    const body = hit.ownerDocument && hit.ownerDocument.body;
+    let cover = hit;
+    while (cover.parentElement && cover.parentElement !== body && !cover.parentElement.contains(el)) cover = cover.parentElement;
+    const CONSENT = /cookie|consent|gdpr|onetrust|didomi|usercentrics|truste|cookiebot|qc-cmp|cmp-banner|cmpbox/i;
+    const said = (n) => [n.id, typeof n.className === 'string' ? n.className : '', n.getAttribute && n.getAttribute('aria-label'), n.getAttribute && n.getAttribute('aria-describedby')].filter(Boolean).join(' ');
+    let consent = false;
+    for (let n = hit; n && n !== body; n = n.parentElement) { if (CONSENT.test(said(n))) { consent = true; break; } }
+    if (consent) desc += ' (a cookie or consent banner)';
+    const nameOf = (c) => ((c.getAttribute('aria-label') || c.innerText || c.value || c.title || '') + '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const controls = [hit.closest('button,a[href],[role=button],[role=link]')].concat([...cover.querySelectorAll('button,a[href],[role=button],[role=link],input[type=button],input[type=submit]')])
+        .filter((c) => c && cover.contains(c) && nameOf(c));
+    const OUT = /^(accept|agree|allow|ok|okay|got it|close|dismiss|reject|decline|no thanks|continue|×|✕|x)\b/i;
+    const pick = controls.find((c) => OUT.test(nameOf(c))) || controls[0];
+    if (pick) {
+        const role = pick.matches('a[href],[role=link]') ? 'link' : 'button';
+        desc += ', which holds ' + role + ' "' + nameOf(pick).replace(/"/g, "'") + '"';
+    }
     return desc;
 }"#;
 
