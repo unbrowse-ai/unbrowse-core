@@ -233,7 +233,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             n.events.emit("activity", ());
         });
     }
-    let (on, output, came) = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    // A step the owner's pause stopped is the pause, not a step that failed.
+    let (on, output, came) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, or a click that changed nothing, isn't done: the page needs the owner.
     if let Some((said, ask)) = needs_owner(&came, &on) {
@@ -322,7 +323,7 @@ pub(super) fn browse_session(a: &Agent, named: &str) -> String {
 /// approve; the agent hears a refusal or a lapse as the call's error, never the card.
 pub(super) async fn ask_to_pay(node: &Arc<Node>, a: &Agent, on: &str, session: Option<&str>, pay: crate::hands::Pay) -> Result<(), Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
     }
     if crate::hands::asks().iter().any(|x| x.site == on) {
         return Err((StatusCode::CONFLICT, format!("{on} is already waiting on the owner")));
@@ -432,7 +433,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
 /// page is now, never what was typed. The session the owner earned stays in the site's profile.
 pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site: &str, session: &str) -> Result<Value, Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
     }
     let (why, wait) = crate::hands::parse_ask(args).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let (named, session2) = (site.trim().to_string(), session.to_string());

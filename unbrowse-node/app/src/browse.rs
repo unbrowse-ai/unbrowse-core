@@ -1336,7 +1336,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
     }
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     excluded(&settings, &site)?;
     let tab = tab_of(session);
@@ -1539,7 +1539,7 @@ fn frame_site(r: &crate::vault::Ref) -> String {
 pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     let r = vault_fill(args).ok_or("fill <target> vault:<site>:<account>")?;
     let (site, _) = site_for(args, site, session)?;
@@ -1685,7 +1685,7 @@ pub fn checkout_site(site: &str, session: &str) -> Result<(String, String), Stri
 pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
-        return Err("the node is paused by its owner".into());
+        return Err(crate::outcome::PAUSED.into());
     }
     let r = card_fill(args).ok_or("fill <target> vault:card:<label>:<field>")?;
     let (site, _) = site_for(args, site, session)?;

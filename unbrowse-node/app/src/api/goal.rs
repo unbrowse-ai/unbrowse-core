@@ -24,7 +24,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
 
 async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Value, Failed> {
     if store::load_settings().paused {
-        return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner", Said::new(Outcome::Paused, "settings.paused")));
+        return Err(Failed::new(StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED, Said::new(Outcome::Paused, "settings.paused")));
     }
     let goal = body.goal.trim().to_string();
     if goal.is_empty() {
@@ -245,7 +245,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         failed = failed.or(this);
     }
     if url.is_empty() {
-        let said = Said::new(Outcome::NoRoute, "routes").then("unbrowse_do", json!({ "goal": goal, "url": "<a page that does it>" }));
+        // No page was given to learn from: the call to make is a search for a page or a route that does it.
+        let said = Said::new(Outcome::NoRoute, "routes").then("unbrowse_search", json!({ "query": goal }));
         return Err(Failed::new(StatusCode::NOT_FOUND, "no route does that yet: give url, a page that does it, and the node learns it", said));
     }
     // Other contributors' routes for the page's site come before the browser (R3.1). The node pays their fee itself,
@@ -486,9 +487,12 @@ pub(super) fn hands_said(why: &Unlearned, goal: &str, url: &str, site: Option<&s
         (Outcome::NeedsPerson, Some(site)) if owner => {
             said.then("unbrowse_browse", json!({ "do": ["ask_owner", format!("sign in to {site}: it sent the page to its sign-in")], "site": site }))
         }
-        (Outcome::NeedsPerson, Some(_)) => said,
+        (Outcome::NeedsPerson, _) => said,
         (_, Some(site)) => said.then("unbrowse_browse", json!({ "do": ["snapshot", "-i"], "site": site })),
-        (_, None) => said.then("unbrowse_do", json!({ "goal": goal, "url": url })),
+        // The page asked for alone, with the goal it was asked for: an ask with no goal (one stopped) has no call to
+        // repeat as given.
+        (_, None) if !goal.trim().is_empty() => said.then("unbrowse_do", json!({ "goal": goal, "url": url })),
+        (_, None) => said,
     }
 }
 

@@ -124,7 +124,7 @@ pub(crate) async fn do_call(node: &Arc<Node>, a: &Agent, id: String, inputs: Has
 /// The same, handing back `fields` of the answer besides the route's defaults (`*` for the whole of it).
 pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inputs: HashMap<String, String>, fields: Vec<String>) -> Result<Value, Fail> {
     if store::load_settings().paused {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the node is paused by its owner".into()));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, crate::outcome::PAUSED.into()));
     }
     // The record loaded here is the one the vault is checked against and the call runs.
     let route = store::load_route(&id).or_else(|| is_network_entry(&id).then(|| share::cached(&id)).flatten());

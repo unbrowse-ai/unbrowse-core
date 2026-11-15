@@ -524,7 +524,7 @@ export type NetworkOffers = { entries: { entry_id: string; what: string; fee_usd
 export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
 export type NewAgent = { agent: Agent; setup: string };
 export type Next = {
-  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge";
+  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge" | "unbrowse_search";
   args: Record<string, unknown>;
 };
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };

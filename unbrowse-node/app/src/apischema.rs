@@ -94,7 +94,7 @@ pub fn types() -> Map<String, Value> {
         // What a reply of unbrowse_do, unbrowse_call, unbrowse_browse or unbrowse_challenge came to, answered or failed:
         // one word of a closed set (`outcome::Outcome`), and the call to make next as given, absent when there is none.
         ("Outcome", one_of(&crate::outcome::Outcome::ALL.map(|o| o.word()))),
-        ("Next", obj(json!({ "tool": one_of(crate::outcome::TOOLS), "args": { "type": "object" } }), &["tool", "args"])),
+        ("Next", obj(json!({ "tool": one_of(crate::outcome::NEXT_TOOLS), "args": { "type": "object" } }), &["tool", "args"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
         ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
         ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),

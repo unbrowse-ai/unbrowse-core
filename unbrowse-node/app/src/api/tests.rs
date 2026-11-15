@@ -2356,7 +2356,7 @@ fn names_one_outcome(v: &Value) -> crate::outcome::Outcome {
     assert!(v["outcome"].as_str().is_some_and(|w| words.contains(&w)), "an outcome of the set: {v}");
     assert!(v["outcome_from"].as_str().is_some_and(|f| !f.is_empty()), "and its reader: {v}");
     if let Some(next) = v.get("next") {
-        assert!(next["tool"].as_str().is_some_and(|t| crate::outcome::TOOLS.contains(&t)) && next["args"].is_object(), "next is a call: {v}");
+        assert!(next["tool"].as_str().is_some_and(|t| crate::outcome::NEXT_TOOLS.contains(&t)) && next["args"].is_object(), "next is a call: {v}");
     }
     crate::outcome::Outcome::of(v).unwrap()
 }
@@ -2416,7 +2416,7 @@ fn every_do_reply_names_one_outcome() {
     };
     let (none, body) = failed(ask("book a table", "", "never", false));
     assert_eq!(none, Outcome::NoRoute, "{body}");
-    assert_eq!(body["next"]["tool"], "unbrowse_do", "{body}");
+    assert_eq!(body["next"], json!({ "tool": "unbrowse_search", "args": { "query": "book a table" } }), "{body}");
     assert_eq!(failed(ask("  ", &url, "never", false)).0, Outcome::BadRequest);
     assert_eq!(failed(ask("search the items", &url, "sometimes", false)).0, Outcome::BadRequest);
     let _ = std::fs::remove_dir_all(&home);
@@ -2445,7 +2445,7 @@ fn an_error_over_mcp_keeps_its_outcome() {
     let said: Value = serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(said["error"].as_str().unwrap().starts_with("no route does that yet"), "the words stay: {said}");
     assert_eq!((said["outcome"].as_str(), said["outcome_from"].as_str()), (Some("no_route"), Some("routes")), "{said}");
-    assert_eq!(said["next"]["tool"], "unbrowse_do", "{said}");
+    assert_eq!(said["next"], json!({ "tool": "unbrowse_search", "args": { "query": "book a table" } }), "{said}");
     let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
     let (n, h) = (node.clone(), headers.clone());
     let (status, Json(over_http)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), br#"{"goal":"book a table"}"#).await });
@@ -2483,6 +2483,93 @@ fn a_warm_call_reads_its_outcome_from_its_own_answer() {
     assert_eq!((r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("answered"), Some("call.ok")), "{r}");
     assert!(r.get("next").is_none(), "nothing to do next: {r}");
     crate::apischema::check(&crate::apischema::r("CallResult"), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `paused` is the owner's pause and nothing else: every step it stops says it in the pause's words, and a failure of
+/// the same status for another cause is not: the node waiting on the owner to let it read its key is theirs to give
+/// (`needs_person`), and the vault unread, an entry off the ranking, a key moved to another payer are a step that
+/// failed, said with its own words.
+#[test]
+fn paused_is_said_only_when_the_owner_paused_the_node() {
+    use crate::outcome::{of_failure, stamp, Failed, Outcome, PAUSED};
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    for tool in crate::outcome::TOOLS {
+        let said = of_failure(tool, unavailable, PAUSED);
+        assert_eq!((said.outcome, said.from), (Outcome::Paused, "settings.paused"), "{tool}");
+        let said = of_failure(tool, unavailable, crate::WAITING_FOR_KEY);
+        assert_eq!((said.outcome, said.from), (Outcome::NeedsPerson, "node.locked"), "{tool}: the owner lets the node read its key");
+        for other in ["The root key couldn't be read (gone); the node tries again by itself.", "the vault's passwords for shop.example can't be read (denied), so the node can't hide them", "no node served this entry's body lately, so it is off the ranking until epoch 9", "this agent's key moved to another payer as the call began"] {
+            let said = of_failure(tool, unavailable, other);
+            assert_eq!((said.outcome, said.from), (Outcome::CallFailed, "status"), "{tool}: {other}");
+            let mut r: Result<Value, Failed> = Err(Failed::from((unavailable, other.to_string())));
+            stamp(tool, &mut r);
+            let (status, body) = answer_of(&r.unwrap_err());
+            assert_eq!((status, body["outcome"].as_str(), body["error"].as_str()), (unavailable, Some("call_failed"), Some(other)), "{body}");
+        }
+    }
+
+    // And as each tool says it when the owner has paused the node: a do, a call, a step of the browser.
+    let (home, rt, node, a, _) = node_and_site("paused-said", vec![(200, "{}")]);
+    store::save_settings(&store::Settings { paused: true, ..store::load_settings() }).unwrap();
+    for (tool, args) in [("unbrowse_do", json!({ "goal": "search the items", "url": "https://shop.example/search" })), ("unbrowse_call", json!({ "route_id": "r1" }))] {
+        let p = PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+        let (n, a) = (node.clone(), a.clone());
+        let f = rt.block_on(async move { run_primitive(p, &n, &a, args, tool).await }).expect_err("paused");
+        let (status, body) = answer_of(&f);
+        assert_eq!((status, body["outcome"].as_str(), body["outcome_from"].as_str()), (unavailable, Some("paused"), Some("settings.paused")), "{tool}: {body}");
+    }
+    let (n, a2) = (node.clone(), a.clone());
+    let f = rt.block_on(async move { super::browse::ask_owner(&n, &a2, &["ask_owner".into(), "sign in".into()], "shop.example", "s").await }).expect_err("paused");
+    let mut r: Result<Value, Failed> = Err(Failed::from(f));
+    stamp("unbrowse_browse", &mut r);
+    assert_eq!(answer_of(&r.unwrap_err()).1["outcome"], "paused");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A `next` is a call an agent can make as given: a tool the node has, arguments its schema names, the ones it
+/// requires present, and no placeholder for the agent to fill (`<a page>`). Each place that builds one is asked.
+#[test]
+fn every_next_is_a_call_that_can_be_made_as_given() {
+    use crate::learn::Unlearned;
+    use crate::outcome::{outcome_of, Said};
+    let callable = |said: &Said| {
+        let Some(next) = &said.next else { return };
+        let tool = next["tool"].as_str().filter(|t| crate::outcome::NEXT_TOOLS.contains(t)).unwrap_or_else(|| panic!("a tool a next may name: {next}"));
+        let p = PRIMITIVES.iter().find(|p| p.tool == tool).unwrap_or_else(|| panic!("a tool the node has: {next}"));
+        let schema = (p.schema)();
+        let args = next["args"].as_object().unwrap_or_else(|| panic!("arguments: {next}"));
+        for (k, v) in args {
+            assert!(schema["properties"].get(k).is_some(), "{tool} takes {k}: {next}");
+            assert!(!v.is_null(), "{k} is given: {next}");
+            let text = v.to_string();
+            assert!(!text.contains('<') && !text.contains('>'), "no placeholder in {k}: {next}");
+        }
+        assert!(missing_arg(p, &next["args"]).is_none(), "what {tool} requires is given: {next}");
+    };
+    let (goal, url) = ("list the items", "https://shop.example/items");
+    let kinds = [
+        Unlearned::Loading,
+        Unlearned::Hands("the page needs a click".into()),
+        Unlearned::Door("the door held".into(), "trace.door"),
+        Unlearned::SignIn("it sent the page to its sign-in".into(), "answer.sent_to_sign_in"),
+        Unlearned::Check("the page asks for a person".into(), "challenge.asks_a_person"),
+    ];
+    for why in &kinds {
+        for (site, owner) in [(None, false), (Some("shop.example"), true), (Some("shop.example"), false)] {
+            callable(&goal::hands_said(why, goal, url, site, owner));
+        }
+        callable(goal::stopped(why, url).said.as_ref().unwrap());
+    }
+    callable(&outcome_of("unbrowse_challenge", &json!({ "site": "shop.example", "asks": true })));
+
+    // The goal with no page and no route: the call to make next is a search, never an address to fill in.
+    let (home, rt, node, a, _) = node_and_site("every-next-callable", vec![(200, "{}")]);
+    let body = DoBody { goal: "book a table".into(), url: String::new(), inputs: HashMap::new(), session: String::new(), browser: "never".into(), fields: Vec::new(), many: false };
+    let f = rt.block_on(async move { do_goal_said(&node, &a, body).await }).expect_err("no route");
+    let said = f.said.expect("said");
+    assert_eq!(said.next.as_ref().unwrap()["tool"], "unbrowse_search");
+    callable(&said);
     let _ = std::fs::remove_dir_all(&home);
 }
 

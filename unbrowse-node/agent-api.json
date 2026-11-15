@@ -3176,7 +3176,8 @@
             "unbrowse_do",
             "unbrowse_call",
             "unbrowse_browse",
-            "unbrowse_challenge"
+            "unbrowse_challenge",
+            "unbrowse_search"
           ]
         },
         "args": {

@@ -1015,7 +1015,7 @@ class NewAgent(TypedDict):
 
 
 class Next(TypedDict):
-    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge"]
+    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search"]
     args: Dict[str, Any]
 
 
