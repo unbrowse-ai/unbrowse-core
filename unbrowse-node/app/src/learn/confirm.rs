@@ -185,6 +185,10 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     let answer = &as_records(answer);
     let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
     if ours.is_empty() {
+        // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
+        if found_nothing(&second.exchanges[j], answer) && found_nothing(&second.exchanges[j], &walked) {
+            return Confirmed::CannotTell { why: NO_RECORDS.into() };
+        }
         return differed("the route's answer says nothing");
     }
     if !(the_same_records(&ours, &theirs) && the_same_records(&theirs, &ours)) {
@@ -1125,5 +1129,18 @@ mod tests {
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "meta": { "title": "Stays in tokyo" } } })), "only the title");
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "earlier": [{ "name": "osaka" }, { "name": "tokyo" }] } })), "the session's earlier searches");
         assert_eq!(records_place(&serde_json::json!({ "title": "osaka" }), &["osaka".into()]), None, "no records, no place");
+    }
+
+    /// The route and the browser both answered a word nobody searches for with empty lists and not one line of their
+    /// own: that is no difference, and the verdict cannot tell. An empty answer beside the browser's records differs.
+    #[test]
+    fn an_empty_answer_beside_an_empty_walk_cannot_tell() {
+        let word = "qzxvorb";
+        let empty = serde_json::json!({ "accounts": [], "statuses": [], "hashtags": [] });
+        let mut second = walk(word, false);
+        second.exchanges.push(call(&format!("https://shop.example/api/search?q={word}"), &empty.to_string()));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert_eq!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        assert!(matches!(compared(Some(&walk("brass", true)), &route(), Ok(&empty), &walk("glass", true), &glass()), Confirmed::Differed { .. }));
     }
 }
