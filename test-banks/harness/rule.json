@@ -1,0 +1,121 @@
+{
+ "about": "The score and the rule for 'better', stated before a candidate runs: `harness new` copies this file into the run, and `harness compare` applies the baseline run's copy, refusing a pair whose copies differ.",
+ "score": {
+  "right": {
+   "better": "higher",
+   "what": "steps whose outcome is one the case expects (cases.json `expect`), where the agent read a step (`harness judge`), its reading instead"
+  },
+  "warm_browser": {
+   "better": "lower",
+   "what": "warm steps (a value after the first, or a matrix row's call) that ran a browser"
+  },
+  "over_ceiling": {
+   "better": "lower",
+   "what": "steps whose call reached a rung above the case's ceiling"
+  },
+  "new_breaks": {
+   "better": "lower",
+   "what": "x-ray breaks each step's diff added (xray.sh diff)"
+  },
+  "page_loads_per_learn": {
+   "better": "lower",
+   "what": "browser page loads (activity.jsonl Walked lines) per learn"
+  },
+  "site_requests_per_learn": {
+   "better": "lower",
+   "what": "requests the node sent (sent.jsonl lines) and the browser made (walk captures) per learn"
+  },
+  "first_reply_ms": {
+   "better": "lower",
+   "what": "time to the first value's reply, summed over cases"
+  },
+  "second_reply_ms": {
+   "better": "lower",
+   "what": "time to the second value's reply, summed over cases"
+  },
+  "usd": {
+   "better": "lower",
+   "what": "model cost"
+  },
+  "browsers_left": {
+   "better": "lower",
+   "what": "browsers of a step's folder alive after its scope closed (cost.browsers_left)"
+  },
+  "browser_launches_per_learn": {
+   "better": "lower",
+   "what": "browsers launched per learn (cost.browser_launches)"
+  },
+  "own_asks": {
+   "better": "lower",
+   "what": "requests the node sent the site on its own account (cost.own_asks), where read"
+  },
+  "over_budget": {
+   "better": "lower",
+   "what": "steps over a budget of rule.json `budgets`, counted once a field"
+  }
+ },
+ "tolerance": {
+  "first_reply_ms": 0.25,
+  "second_reply_ms": 0.25,
+  "site_requests_per_learn": 0.1,
+  "usd": 0.1
+ },
+ "rule": [
+  "Two runs are compared only over the cases both ran, in the same mode, under the same rule; the arms may differ.",
+  "BLOCKED if any case is right in A and not in B (a regression on any goal blocks), if a step's x-ray diff adds more breaks in B than the same step's did in A (a fresh learn's diff counts every break of the route it gains, in either arm), if a warm call that ran no browser in A runs one in B, or if a call at or under its ceiling in A goes above it in B. A live case's regression is listed under `recheck`: a site's door moves between two asks, so it is run again before it is called one.",
+  "BETTER if nothing blocks and B is ahead on at least one score and behind on none (a relative difference under `tolerance` is neither).",
+  "SAME if nothing blocks and no score differs.",
+  "MIXED if nothing blocks and B is ahead on some scores and behind on others: not better. Which matters is stated before the next candidate, never after.",
+  "WORSE if nothing blocks and B is behind on at least one score and ahead on none.",
+  "INCOMPARABLE if the runs share no finished case, differ in mode, or were made under different rules."
+ ],
+ "budgets": {
+  "about": "The resource audit's budgets (docs/PERFORMANCE.md on feat/xray-integration-2026-11-14, 'Budgets as score fields'), each read per step from its line's `cost`. A step over a budget is counted under `over_budget`. Where a budget is a base plus each kept probe, the harness checks the base alone and says so: the node does not say which probes it kept (gaps G14). A field the harness cannot read is null on the line, with why in `cost_unread`.",
+  "cost.browsers_left": {
+   "budget": 0,
+   "per": "step"
+  },
+  "cost.browser_launches": {
+   "budget": 1,
+   "plus": "each kept probe",
+   "per": "ask"
+  },
+  "cost.page_loads": {
+   "budget": 1,
+   "plus": "each kept probe",
+   "per": "ask"
+  },
+  "cost.own_asks": {
+   "budget": 0,
+   "plus": "each kept probe",
+   "per": "ask"
+  },
+  "cost.site_requests_per_call": {
+   "budget": 1,
+   "plus": "1 a page read on",
+   "per": "warm call"
+  },
+  "cost.ms_first_reply": {
+   "over_floor": 3000,
+   "floor": "cost.floor_ms_first_reply"
+  },
+  "cost.ms_call": {
+   "over_floor": 30,
+   "floor": "cost.floor_ms_call"
+  },
+  "cost.reply_bytes": {
+   "budget": null,
+   "what": "the named fields, compact: recorded, not held to a number"
+  },
+  "cost.tools_bytes": {
+   "budget": 12000,
+   "per": "session"
+  },
+  "cost.rss_mb_idle": {
+   "budget": 50
+  },
+  "cost.rss_mb_after_100": {
+   "budget": "no growth"
+  }
+ }
+}

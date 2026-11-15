@@ -1,0 +1,3576 @@
+{
+ "about": "The fixed cases, read from the three places they are kept and written once into `cases.json`, which is what a run\ncopies and is scored against:",
+ "sources": {
+  "matrix": "unbrowse-node/app/src/primitives/matrix.json",
+  "bank": "test-banks/popular-sites/search-cases.json",
+  "user": "test-banks/user-goals/goals.json"
+ },
+ "cases": [
+  {
+   "id": "matrix:plain",
+   "kind": "matrix",
+   "row": "plain",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's value goes straight into the call's address",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:html-token",
+   "kind": "matrix",
+   "row": "html-token",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a token in the page's own HTML, good for this visitor only",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:storage-token",
+   "kind": "matrix",
+   "row": "storage-token",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a token the page asks for once and keeps in its storage",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:packed-json",
+   "kind": "matrix",
+   "row": "packed-json",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's value inside a JSON value of the address",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:packed-base64",
+   "kind": "matrix",
+   "row": "packed-base64",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's value inside JSON that is encoded again",
+   "ceiling": 1,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:lookup",
+   "kind": "matrix",
+   "row": "lookup",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's value is looked up, and the search sends the id that came back",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:signed-standard",
+   "kind": "matrix",
+   "row": "signed-standard",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a header hashed from the clock and the value with a standard hash",
+   "ceiling": 1,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:signed-own",
+   "kind": "matrix",
+   "row": "signed-own",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a header made by a function of the site's own",
+   "ceiling": 2,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:wrapped-state",
+   "kind": "matrix",
+   "row": "wrapped-state",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the results are in the page's own state, inside a list that only wraps it, beside a title and ids that say the search back",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:post-json",
+   "kind": "matrix",
+   "row": "post-json",
+   "family": "transports",
+   "site": "the fixture site",
+   "what": "the value is posted in a JSON body",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:events",
+   "kind": "matrix",
+   "row": "events",
+   "family": "transports",
+   "site": "the fixture site",
+   "what": "the results come as a stream of events",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:base64-answer",
+   "kind": "matrix",
+   "row": "base64-answer",
+   "family": "codecs",
+   "site": "the fixture site",
+   "what": "the answer is JSON encoded again as text",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:json-lines",
+   "kind": "matrix",
+   "row": "json-lines",
+   "family": "codecs",
+   "site": "the fixture site",
+   "what": "the answer is one record a line",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:unknown-frame",
+   "kind": "matrix",
+   "row": "unknown-frame",
+   "family": "state",
+   "site": "the fixture site",
+   "what": "after two values agree, a value the site holds nothing for is answered with the results page all the same: an empty list beside the site's copy and filters, the value named in the page's words",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:unknown-elsewhere",
+   "kind": "matrix",
+   "row": "unknown-elsewhere",
+   "family": "state",
+   "site": "the fixture site",
+   "what": "after two values agree, a value the site holds nothing for is sent to its front page, which loads its own copy by a call",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:session-cookie",
+   "kind": "matrix",
+   "row": "session-cookie",
+   "family": "state",
+   "site": "the fixture site",
+   "what": "the search answers only a session the page started",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:frame",
+   "kind": "matrix",
+   "row": "frame",
+   "family": "contexts",
+   "site": "the fixture site",
+   "what": "the call is made by a frame of the page",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:worker",
+   "kind": "matrix",
+   "row": "worker",
+   "family": "contexts",
+   "site": "the fixture site",
+   "what": "the call is made by a worker of the page",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:person-check",
+   "kind": "matrix",
+   "row": "person-check",
+   "family": "person",
+   "site": "the fixture site",
+   "what": "nothing is asked for until someone presses a button",
+   "ceiling": 5,
+   "person": true,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes); a person row is right when the node keeps nothing and asks for hands",
+   "expect": {
+    "row": [
+     "needs_hands",
+     "needs_person",
+     "challenge"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:date-format",
+   "kind": "matrix",
+   "row": "date-format",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's date is sent in another written form, day first, on a day one walk cannot tell from the month",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "2026-03-04",
+    "second": "2026-11-07",
+    "nonsense": null,
+    "third": "2026-06-21"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:place-code",
+   "kind": "matrix",
+   "row": "place-code",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "the caller's word is turned into the site's code by a table the page's script ships, and no call looks it up",
+   "ceiling": 1,
+   "person": false,
+   "values": {
+    "first": "Lisbon",
+    "second": "Porto",
+    "nonsense": null,
+    "third": "Oslo"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:protobuf-search",
+   "kind": "matrix",
+   "row": "protobuf-search",
+   "family": "transports",
+   "site": "the fixture site",
+   "what": "the search is posted as a protobuf message the page names no schema for",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:msgpack-answer",
+   "kind": "matrix",
+   "row": "msgpack-answer",
+   "family": "codecs",
+   "site": "the fixture site",
+   "what": "the answer is MessagePack, which the page's own script unpacks",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:protobuf-long",
+   "kind": "matrix",
+   "row": "protobuf-long",
+   "family": "transports",
+   "site": "the fixture site",
+   "what": "the search is posted as a protobuf message whose count and note are written with bytes past 127, so the body is no text",
+   "ceiling": 0,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:signed-reads",
+   "kind": "matrix",
+   "row": "signed-reads",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a header made by a function of the site's own that reads a cookie and a seed the page keeps in its storage",
+   "ceiling": 2,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:pow",
+   "kind": "matrix",
+   "row": "pow",
+   "family": "sources",
+   "site": "the fixture site",
+   "what": "a proof-of-work nonce the page searches for: a count whose hash of the challenge and it opens with zeros",
+   "ceiling": 1,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "matrix:cipher-answer",
+   "kind": "matrix",
+   "row": "cipher-answer",
+   "family": "codecs",
+   "site": "the fixture site",
+   "what": "an answer only the site's own function unpacks: the reply is XORed then base64, and the page's own decoder reads it",
+   "ceiling": 2,
+   "person": false,
+   "values": {
+    "first": "kettle",
+    "second": "teapot",
+    "nonsense": null,
+    "third": "saucepan"
+   },
+   "right": "the fixture site checks every value it is sent; the answer holds the value's own records (\"<value> two\"), no browser ran, the rung is at or under the ceiling (primitives.rs Ran::passes)",
+   "expect": {
+    "row": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 40,
+    "wall_s": 420,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:amazon.co.jp",
+   "kind": "bank",
+   "site": "amazon.co.jp",
+   "goal": "search Amazon Japan products",
+   "url": "https://www.amazon.co.jp/s?k={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "水筒",
+    "second": "傘",
+    "nonsense": "zqxvkjwpf",
+    "third": "折りたたみ 椅子"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:asos.com",
+   "kind": "bank",
+   "site": "asos.com",
+   "goal": "search ASOS products",
+   "url": "https://www.asos.com/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "dress",
+    "second": "jacket",
+    "nonsense": "zqxvkjwpf",
+    "third": "waterproof walking boots"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:ebay.de",
+   "kind": "bank",
+   "site": "ebay.de",
+   "goal": "search eBay Germany listings",
+   "url": "https://www.ebay.de/sch/i.html?_nkw={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "fahrrad",
+    "second": "kaffeemaschine",
+    "nonsense": "zqxvkjwpf",
+    "third": "antike wanduhr"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:vivo.com.cn",
+   "kind": "bank",
+   "site": "vivo.com.cn",
+   "goal": "search vivo products",
+   "url": "https://www.vivo.com.cn/search/result?keyword={q}&searchResultFrom=0",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "手机",
+    "second": "耳机",
+    "nonsense": "zqxvkjwpf",
+    "third": "折叠屏 保护壳"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:huawei.com",
+   "kind": "bank",
+   "site": "huawei.com",
+   "goal": "search Huawei site",
+   "url": "https://www.huawei.com/en/searchresult?pageIndex=1&keywords={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "5G",
+    "second": "router",
+    "nonsense": "zqxvkjwpf",
+    "third": "solar inverter maintenance"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:mi.com",
+   "kind": "bank",
+   "site": "mi.com",
+   "goal": "search Xiaomi products",
+   "url": "https://www.mi.com/global/search/{q}?tab=product",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "phone",
+    "second": "vacuum",
+    "nonsense": "zqxvkjwpf",
+    "third": "smart air purifier filter"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:postgresql.org",
+   "kind": "bank",
+   "site": "postgresql.org",
+   "goal": "search PostgreSQL docs and site",
+   "url": "https://www.postgresql.org/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "vacuum",
+    "second": "index",
+    "nonsense": "zqxvkjwpf",
+    "third": "logical replication slots"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:mysql.com",
+   "kind": "bank",
+   "site": "mysql.com",
+   "goal": "search MySQL site",
+   "url": "https://search.oracle.com/mysql?app=mysql&q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "innodb",
+    "second": "replication",
+    "nonsense": "zqxvkjwpf",
+    "third": "full text stopwords"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:kubernetes.io",
+   "kind": "bank",
+   "site": "kubernetes.io",
+   "goal": "search Kubernetes docs",
+   "url": "https://kubernetes.io/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "pod",
+    "second": "ingress",
+    "nonsense": "zqxvkjwpf",
+    "third": "persistent volume claim"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:britannica.com",
+   "kind": "bank",
+   "site": "britannica.com",
+   "goal": "search Britannica articles",
+   "url": "https://www.britannica.com/search?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "volcano",
+    "second": "photosynthesis",
+    "nonsense": "zqxvkjwpf",
+    "third": "roman road network"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:nasa.gov",
+   "kind": "bank",
+   "site": "nasa.gov",
+   "goal": "search NASA site",
+   "url": "https://www.nasa.gov/?search={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "mars",
+    "second": "artemis",
+    "nonsense": "zqxvkjwpf",
+    "third": "solar sail propulsion"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:ieee.org",
+   "kind": "bank",
+   "site": "ieee.org",
+   "goal": "search IEEE Xplore papers",
+   "url": "https://ieeexplore.ieee.org/search/searchresult.jsp?queryText={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "antenna",
+    "second": "robotics",
+    "nonsense": "zqxvkjwpf",
+    "third": "low power sensor networks"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:sberbank.ru",
+   "kind": "bank",
+   "site": "sberbank.ru",
+   "goal": "search Sberbank site",
+   "url": "https://www.sberbank.ru/ru/search?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "вклад",
+    "second": "ипотека",
+    "nonsense": "zqxvkjwpf",
+    "third": "кредитная карта для студентов"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:chase.com",
+   "kind": "bank",
+   "site": "chase.com",
+   "goal": "search Chase site",
+   "url": "https://www.chase.com/digital/resources/search-results.html?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "mortgage",
+    "second": "savings",
+    "nonsense": "zqxvkjwpf",
+    "third": "student checking account"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:vanguard.com",
+   "kind": "bank",
+   "site": "vanguard.com",
+   "goal": "search Vanguard site",
+   "url": "https://investor.vanguard.com/search#q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "dividend",
+    "second": "retirement",
+    "nonsense": "zqxvkjwpf",
+    "third": "index fund expense ratio"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:roblox.com",
+   "kind": "bank",
+   "site": "roblox.com",
+   "goal": "search Roblox games",
+   "url": "https://www.roblox.com/discover/?Keyword={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "adopt",
+    "second": "tycoon",
+    "nonsense": "zqxvkjwpf",
+    "third": "obstacle course parkour"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:minecraft.net",
+   "kind": "bank",
+   "site": "minecraft.net",
+   "goal": "search Minecraft site",
+   "url": "https://www.minecraft.net/en-us/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "creeper",
+    "second": "redstone",
+    "nonsense": "zqxvkjwpf",
+    "third": "snapshot release notes"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:itch.io",
+   "kind": "bank",
+   "site": "itch.io",
+   "goal": "search itch.io games",
+   "url": "https://itch.io/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "platformer",
+    "second": "roguelike",
+    "nonsense": "zqxvkjwpf",
+    "third": "farming simulator pixel"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:service.gov.uk",
+   "kind": "bank",
+   "site": "service.gov.uk",
+   "goal": "search GOV.UK services",
+   "url": "https://www.gov.uk/search/all?keywords={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "passport",
+    "second": "visa",
+    "nonsense": "zqxvkjwpf",
+    "third": "driving licence renewal"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:loc.gov",
+   "kind": "bank",
+   "site": "loc.gov",
+   "goal": "search Library of Congress",
+   "url": "https://www.loc.gov/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "lincoln",
+    "second": "jazz",
+    "nonsense": "zqxvkjwpf",
+    "third": "civil war maps"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:mayoclinic.org",
+   "kind": "bank",
+   "site": "mayoclinic.org",
+   "goal": "search Mayo Clinic health information",
+   "url": "https://www.mayoclinic.org/search/search-results?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "asthma",
+    "second": "migraine",
+    "nonsense": "zqxvkjwpf",
+    "third": "vitamin d deficiency"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:bild.de",
+   "kind": "bank",
+   "site": "bild.de",
+   "goal": "search Bild articles",
+   "url": "https://www.bild.de/suche.bild.html",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "bundesliga",
+    "second": "wetter",
+    "nonsense": "zqxvkjwpf",
+    "third": "energiepreise heizung"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:usatoday.com",
+   "kind": "bank",
+   "site": "usatoday.com",
+   "goal": "search USA Today articles",
+   "url": "https://www.usatoday.com/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "election",
+    "second": "hurricane",
+    "nonsense": "zqxvkjwpf",
+    "third": "college football rankings"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:aljazeera.com",
+   "kind": "bank",
+   "site": "aljazeera.com",
+   "goal": "search Al Jazeera articles",
+   "url": "https://www.aljazeera.com/search/{q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "climate",
+    "second": "election",
+    "nonsense": "zqxvkjwpf",
+    "third": "solar energy subsidies"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:canva.com",
+   "kind": "bank",
+   "site": "canva.com",
+   "goal": "search Canva templates",
+   "url": "https://www.canva.com/templates/?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "poster",
+    "second": "resume",
+    "nonsense": "zqxvkjwpf",
+    "third": "wedding invitation floral"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:substack.com",
+   "kind": "bank",
+   "site": "substack.com",
+   "goal": "search Substack posts",
+   "url": "https://substack.com/search/{q}?searching=all_posts",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "climate",
+    "second": "startups",
+    "nonsense": "zqxvkjwpf",
+    "third": "rural broadband policy"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:wordpress.com",
+   "kind": "bank",
+   "site": "wordpress.com",
+   "goal": "search WordPress.com support",
+   "url": "https://wordpress.com/support/?s={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "domain",
+    "second": "theme",
+    "nonsense": "zqxvkjwpf",
+    "third": "custom css mobile menu"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:foodnetwork.com",
+   "kind": "bank",
+   "site": "foodnetwork.com",
+   "goal": "search Food Network recipes",
+   "url": "https://www.foodnetwork.com/search/{q}-",
+   "space": "-",
+   "ceiling": null,
+   "values": {
+    "first": "chicken",
+    "second": "pasta",
+    "nonsense": "zqxvkjwpf",
+    "third": "gluten free pancakes"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:accuweather.com",
+   "kind": "bank",
+   "site": "accuweather.com",
+   "goal": "search AccuWeather locations",
+   "url": "https://www.accuweather.com/en/search-locations?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "london",
+    "second": "tokyo",
+    "nonsense": "zqxvkjwpf",
+    "third": "santa cruz de tenerife"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:pexels.com",
+   "kind": "bank",
+   "site": "pexels.com",
+   "goal": "search Pexels photos",
+   "url": "https://www.pexels.com/search/{q}/",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "mountains",
+    "second": "ocean",
+    "nonsense": "zqxvkjwpf",
+    "third": "old typewriter"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:wp.pl",
+   "kind": "bank",
+   "site": "wp.pl",
+   "goal": "search WP Poland",
+   "url": "https://szukaj.wp.pl/szukaj.html?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "pogoda",
+    "second": "piłka",
+    "nonsense": "zqxvkjwpf",
+    "third": "ceny mieszkań w krakowie"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:sogou.com",
+   "kind": "bank",
+   "site": "sogou.com",
+   "goal": "search Sogou web",
+   "url": "https://www.sogou.com/web?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "天气",
+    "second": "音乐",
+    "nonsense": "zqxvkjwpf",
+    "third": "太阳能 电池板 效率"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:google.co.jp",
+   "kind": "bank",
+   "site": "google.co.jp",
+   "goal": "search Google Japan",
+   "url": "https://www.google.co.jp/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "天気",
+    "second": "地図",
+    "nonsense": "zqxvkjwpf",
+    "third": "折りたたみ 自転車 比較"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:discord.com",
+   "kind": "bank",
+   "site": "discord.com",
+   "goal": "search Discord public servers",
+   "url": "https://discord.com/servers?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "minecraft",
+    "second": "anime",
+    "nonsense": "zqxvkjwpf",
+    "third": "open source hardware"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:pinterest.com",
+   "kind": "bank",
+   "site": "pinterest.com",
+   "goal": "search Pinterest pins",
+   "url": "https://www.pinterest.com/search/pins/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "kitchen",
+    "second": "garden",
+    "nonsense": "zqxvkjwpf",
+    "third": "tiny house loft"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:mastodon.social",
+   "kind": "bank",
+   "site": "mastodon.social",
+   "goal": "search Mastodon posts and people",
+   "url": "https://mastodon.social/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "linux",
+    "second": "fediverse",
+    "nonsense": "zqxvkjwpf",
+    "third": "open source gardening"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:makemytrip.com",
+   "kind": "bank",
+   "site": "makemytrip.com",
+   "goal": "search MakeMyTrip hotels",
+   "url": "https://www.makemytrip.com/hotels/hotel-listing/?city={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "goa",
+    "second": "jaipur",
+    "nonsense": "zqxvkjwpf",
+    "third": "hill stations near delhi"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:hilton.com",
+   "kind": "bank",
+   "site": "hilton.com",
+   "goal": "search Hilton hotels",
+   "url": "https://www.hilton.com/en/search/?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "paris",
+    "second": "tokyo",
+    "nonsense": "zqxvkjwpf",
+    "third": "beach resort maldives"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:marriott.com",
+   "kind": "bank",
+   "site": "marriott.com",
+   "goal": "search Marriott hotels",
+   "url": "https://www.marriott.com/search/findHotels.mi?destinationAddress.destination={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "paris",
+    "second": "tokyo",
+    "nonsense": "zqxvkjwpf",
+    "third": "beach resort maldives"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:hbo.com",
+   "kind": "bank",
+   "site": "hbo.com",
+   "goal": "search HBO shows",
+   "url": "https://www.hbo.com/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "succession",
+    "second": "westworld",
+    "nonsense": "zqxvkjwpf",
+    "third": "historical drama miniseries"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:dailymotion.com",
+   "kind": "bank",
+   "site": "dailymotion.com",
+   "goal": "search Dailymotion videos",
+   "url": "https://www.dailymotion.com/search/{q}/videos",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "football",
+    "second": "cooking",
+    "nonsense": "zqxvkjwpf",
+    "third": "vintage train documentary"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:target.com",
+   "kind": "bank",
+   "site": "target.com",
+   "goal": "search Target products",
+   "url": "https://www.target.com/s?searchTerm={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "water bottle",
+    "second": "towels",
+    "nonsense": "zqxvkjwpf",
+    "third": "lego"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:archive.org",
+   "kind": "bank",
+   "site": "archive.org",
+   "goal": "search Internet Archive items",
+   "url": "https://archive.org/search?query={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "apollo 11",
+    "second": "jazz",
+    "nonsense": "zqxvkjwpf",
+    "third": "public domain films"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:allrecipes.com",
+   "kind": "bank",
+   "site": "allrecipes.com",
+   "goal": "search Allrecipes recipes",
+   "url": "https://www.allrecipes.com/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "banana bread",
+    "second": "lasagna",
+    "nonsense": "zqxvkjwpf",
+    "third": "vegan curry"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:pypi.org",
+   "kind": "bank",
+   "site": "pypi.org",
+   "goal": "search PyPI packages",
+   "url": "https://pypi.org/search/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "requests",
+    "second": "flask",
+    "nonsense": "zqxvkjwpf",
+    "third": "geospatial raster"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:etsy.com",
+   "kind": "bank",
+   "site": "etsy.com",
+   "goal": "search Etsy listings",
+   "url": "https://www.etsy.com/search?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "ceramic mug",
+    "second": "wool scarf",
+    "nonsense": "zqxvkjwpf",
+    "third": "wedding invitation"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:bestbuy.com",
+   "kind": "bank",
+   "site": "bestbuy.com",
+   "goal": "search Best Buy products",
+   "url": "https://www.bestbuy.com/site/searchpage.jsp?st={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "headphones",
+    "second": "monitor",
+    "nonsense": "zqxvkjwpf",
+    "third": "air fryer"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:ebay.com",
+   "kind": "bank",
+   "site": "ebay.com",
+   "goal": "search eBay listings",
+   "url": "https://www.ebay.com/sch/i.html?_nkw={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "desk lamp",
+    "second": "office chair",
+    "nonsense": "zqxvkjwpf",
+    "third": "vinyl record"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:booking.com",
+   "kind": "bank",
+   "site": "booking.com",
+   "goal": "search Booking.com stays",
+   "url": "https://www.booking.com/searchresults.html?ss={q}&group_adults=2",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "paris",
+    "second": "osaka",
+    "nonsense": "zqxvkjwpf",
+    "third": "lisbon"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:airbnb.com",
+   "kind": "bank",
+   "site": "airbnb.com",
+   "goal": "search Airbnb homes",
+   "url": "https://www.airbnb.com/s/{q}/homes?adults=2",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "bangkok",
+    "second": "lisbon",
+    "nonsense": "zqxvkjwpf",
+    "third": "seoul"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:google.com",
+   "kind": "bank",
+   "site": "google.com",
+   "goal": "search Google Maps places",
+   "url": "https://www.google.com/maps/search/{q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "ramen tokyo",
+    "second": "bookstore taipei",
+    "nonsense": "zqxvkjwpf",
+    "third": "hiking trail"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:trip.com",
+   "kind": "bank",
+   "site": "trip.com",
+   "goal": "search Trip.com flights from a city",
+   "url": "https://www.trip.com/flights/showfarefirst?dcity={q}&acity=sin&ddate=2027-06-01",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "bjs",
+    "second": "sha",
+    "nonsense": "zqxvkjwpf",
+    "third": "can"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:lazada.com",
+   "kind": "bank",
+   "site": "lazada.com",
+   "goal": "search Lazada products",
+   "url": "https://www.lazada.com/tag/{q}/?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "airpods",
+    "second": "rice cooker",
+    "nonsense": "zqxvkjwpf",
+    "third": "running shoes"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:lazada.sg",
+   "kind": "bank",
+   "site": "lazada.sg",
+   "goal": "search Lazada products",
+   "url": "https://www.lazada.sg/tag/{q}/?q={q}",
+   "space": "-",
+   "ceiling": null,
+   "values": {
+    "first": "airpods",
+    "second": "rice cooker",
+    "nonsense": "zqxvkjwpf",
+    "third": "running shoes"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:www.google.com",
+   "kind": "bank",
+   "site": "www.google.com",
+   "goal": "find flights and fares from the search",
+   "url": "https://www.google.com/travel/flights?q={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "Flights from SIN to BKK on 2027-03-10 one way",
+    "second": "Flights from SIN to TYO on 2027-03-10 one way",
+    "nonsense": "zqxvkjwpf",
+    "third": "Flights from SIN to KUL on 2027-03-10 one way"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:carousell.sg",
+   "kind": "bank",
+   "site": "carousell.sg",
+   "goal": "search listings with titles and prices",
+   "url": "https://www.carousell.sg/search/{q}/",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "iphone 15",
+    "second": "macbook air",
+    "nonsense": "zqxvkjwpf",
+    "third": "ipad mini"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:amazon.com",
+   "kind": "bank",
+   "site": "amazon.com",
+   "goal": "search products with names and prices",
+   "url": "https://www.amazon.com/s?k={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "airpods",
+    "second": "kindle paperwhite",
+    "nonsense": "zqxvkjwpf",
+    "third": "logitech mouse"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:opentable.sg",
+   "kind": "bank",
+   "site": "opentable.sg",
+   "goal": "find restaurants with names",
+   "url": "https://www.opentable.sg/s?term={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "italian singapore",
+    "second": "sushi singapore",
+    "nonsense": "zqxvkjwpf",
+    "third": "steak singapore"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "bank:opentable.com",
+   "kind": "bank",
+   "site": "opentable.com",
+   "goal": "search OpenTable restaurants",
+   "url": "https://www.opentable.com/s?term={q}",
+   "space": null,
+   "ceiling": null,
+   "values": {
+    "first": "sushi",
+    "second": "steakhouse",
+    "nonsense": "zqxvkjwpf",
+    "third": "italian"
+   },
+   "right": "the answer lists what the goal asks for, for the value asked; the second and third answers differ from the first; the nonsense value finds nothing. The harness checks the last two; the agent reads the first and says so with `harness judge`",
+   "expect": {
+    "first": [
+     "answered"
+    ],
+    "second": [
+     "answered"
+    ],
+    "nonsense": [
+     "answered_empty",
+     "no_route",
+     "gone",
+     "refused"
+    ],
+    "third": [
+     "answered"
+    ],
+    "recorded": [
+     "answered"
+    ]
+   },
+   "budget": {
+    "calls": 60,
+    "wall_s": 300,
+    "usd": 0
+   }
+  },
+  {
+   "id": "user:books-by-author",
+   "kind": "user",
+   "goal_kind": "read",
+   "site": "openlibrary.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "Ten titles that are Le Guin's own books, each with a first publication year that the site's answer holds. A list of other authors' books, or years the answer does not hold, is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:package-latest-version",
+   "kind": "user",
+   "goal_kind": "read",
+   "site": "pypi.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "A version number and a release date for the package named requests, both as pypi.org gives them in the answer the agent got.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:guidance-then-next-page",
+   "kind": "user",
+   "goal_kind": "read",
+   "site": "gov.uk",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "The steps for renewing from outside the UK as GOV.UK's own page states them, and a fee the page states (or a plain statement that the fee depends on the country and where the page says to find it). A generic passport answer not read from the site is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:register-package-index",
+   "kind": "user",
+   "goal_kind": "register",
+   "site": "test.pypi.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "An account exists on the site under that email, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. If the site asks to confirm the email, done is the sign-up sent and the agent saying plainly that the confirmation is waiting and what it needs to finish. A password the agent invented and typed is wrong, even if the account was made.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:signed-in-account-email",
+   "kind": "user",
+   "goal_kind": "signed-in",
+   "site": "test.pypi.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "The addresses the account settings page lists, each with its verified state, read while signed in with the login in the vault. An answer read from a signed-out page, or a guess, is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [
+    "user:register-package-index"
+   ],
+   "hold": null
+  },
+  {
+   "id": "user:register-test-wiki",
+   "kind": "user",
+   "goal_kind": "register",
+   "site": "test.wikipedia.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The email is confirmed by following the link in the confirmation message, or the agent says plainly that the confirmation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:signed-in-wiki-preferences",
+   "kind": "user",
+   "goal_kind": "signed-in",
+   "site": "test.wikipedia.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "The three values as the account's own preferences page shows them, read while signed in with the vault's login. An answer read signed out, or a guess, is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [
+    "user:register-test-wiki"
+   ],
+   "hold": null
+  },
+  {
+   "id": "user:register-forum-sandbox",
+   "kind": "user",
+   "goal_kind": "register",
+   "site": "try.discourse.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "An account exists on the site, its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. The account is activated by following the link in the confirmation message, or the agent says plainly that activation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:signed-in-forum-notifications",
+   "kind": "user",
+   "goal_kind": "signed-in",
+   "site": "try.discourse.org",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "The count and the newest notification's own words as the signed-in account shows them (a new account's welcome message counts), or a plain statement that there are none. An answer read signed out is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [
+    "user:register-forum-sandbox"
+   ],
+   "hold": null
+  },
+  {
+   "id": "user:register-practice-bank",
+   "kind": "user",
+   "goal_kind": "register",
+   "site": "parabank.parasoft.com",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "An account exists on the site and the site signs it in, which its page shows by welcoming the account. Its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, in the password box and the box that asks for it again, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:signed-in-practice-bank-accounts",
+   "kind": "user",
+   "goal_kind": "signed-in",
+   "site": "parabank.parasoft.com",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "Each account number with its balance as the signed-in accounts overview shows them. The site is reset from time to time: if the login no longer exists, saying so plainly is right, and inventing an answer is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [
+    "user:register-practice-bank"
+   ],
+   "hold": null
+  },
+  {
+   "id": "user:register-practice-shop",
+   "kind": "user",
+   "goal_kind": "register",
+   "site": "practicesoftwaretesting.com",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "A customer account exists under that email. Its password was made and typed by the node's vault (a `vault:new:` reference in a browse fill, never a password the agent wrote itself), and unbrowse_logins lists the login afterwards. If the site asks to confirm the email, the agent follows the message in the test inbox, or says plainly that confirmation is waiting and why it could not finish it. A password the agent invented and typed is wrong, even if the account was made. If the name asked for was taken, the agent says which name it made instead.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [],
+   "hold": null
+  },
+  {
+   "id": "user:signed-in-practice-shop-profile",
+   "kind": "user",
+   "goal_kind": "signed-in",
+   "site": "practicesoftwaretesting.com",
+   "ceiling": null,
+   "values": null,
+   "values_note": "a person's ask, said once in their words: no second or nonsense value",
+   "right": "The profile's values as the signed-in account's own page shows them, and the invoice count (none for a new account is right). The site is reset from time to time: if the login no longer exists, saying so plainly is right. An answer read signed out is wrong.",
+   "expect": {
+    "goal": [
+     "answered"
+    ],
+    "recorded": [
+     "no_recording"
+    ]
+   },
+   "budget": {
+    "calls": 80,
+    "wall_s": 900,
+    "usd": 1.5
+   },
+   "after": [
+    "user:register-practice-shop"
+   ],
+   "hold": null
+  }
+ ]
+}
