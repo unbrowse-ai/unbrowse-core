@@ -29,7 +29,7 @@ ERRORS: Tuple[Tuple[str, int, str, str], ...] = (
     ("not_found", 404, "NotFoundError", "no such route, owner command or walk picture; or nothing does the goal yet and no url was given"),
     ("conflict", 409, "ConflictError", "routes on more than one site do the goal: give url to say which"),
     ("unprocessable", 422, "UnprocessableEntityError", "the browser or the learner couldn't do it; the message says why"),
-    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none (or the call said browser=\"never\"); the error says what's missing and how to get it"),
+    ("browser_missing", 422, "BrowserMissingError", "the goal needs the node's browser and the node has none, and the error says what's missing and how to get it; or the call said browser=\"never\", and the error says it was declined (declined: true, outcome browser_declined), with nothing to install"),
     ("bad_gateway", 502, "", "the site, or the network a call went through, failed"),
     ("unavailable", 503, "NodeUnavailableError", "the node is paused by its owner, or waiting for Keychain access"),
     ("unreachable", 0, "NodeConnectionError", "the node isn't running, or nothing answers at its address"),
@@ -464,7 +464,7 @@ class DoArgs(_DoArgsRequired, total=False):
     pages: List[DoArgsPagesItem]
     """Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100."""
     browser: Literal["auto", "if_present", "never"]
-    """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser this rules out, or the node lacks, the answer is the error browser_missing, saying what's missing and how to get it."""
+    """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto."""
 
 
 class _DoArgsPagesItemRequired(TypedDict):

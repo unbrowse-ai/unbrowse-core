@@ -252,7 +252,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
-    if let Some(landed) = came_said(&came, &on) {
+    let owner = || crate::hands::owner_reach(node.events.watchers(), crate::browsers::headless_only()) != "off";
+    if let Some(landed) = came_said(&came, &on, came != crate::browse::Came::Done && owner()) {
         reply["output"] = json!(landed.said);
         if landed.needs_owner {
             reply["needs_owner"] = json!(true);
@@ -323,14 +324,20 @@ pub(super) struct Landed {
 
 /// What the reply says when a step came to something other than done (`browse::came_to_page`): a page that isn't there
 /// is gone, with nothing to do on it; a check for a person is the agent's to try (`unbrowse_challenge`); a sign-in, a
-/// wall or a click that changed nothing needs the owner (`ask_owner`).
-pub(super) fn came_said(came: &crate::browse::Came, site: &str) -> Option<Landed> {
+/// wall or a click that changed nothing needs the owner (`ask_owner`), where the owner can be asked (`can_ask`, as
+/// `unbrowse_whoami`'s owner says it). Where they can't, no next names ask_owner: a sign-in or a wall is
+/// `owner_unavailable`, and the words say to tell the user what the page needs.
+pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -> Option<Landed> {
     use crate::browse::Came;
     use crate::outcome::{Outcome, Said};
-    let owner = |said: String, outcome: Outcome, from: &'static str, ask: String| Landed {
-        said,
-        outcome: Said::new(outcome, from).then("unbrowse_browse", json!({ "do": ["ask_owner", ask], "site": site })),
-        needs_owner: true,
+    const NO_OWNER: &str = " The owner keeps windows off this node, so ask_owner is refused: tell the user what the page needs instead.";
+    let owner = |said: String, outcome: Outcome, from: &'static str, ask: String| match can_ask {
+        true => Landed { said, outcome: Said::new(outcome, from).then("unbrowse_browse", json!({ "do": ["ask_owner", ask], "site": site })), needs_owner: true },
+        false => Landed {
+            said: said + NO_OWNER,
+            outcome: Said::new(if outcome == Outcome::NeedsPerson { Outcome::OwnerUnavailable } else { outcome }, "owner.reach"),
+            needs_owner: true,
+        },
     };
     Some(match came {
         Came::Done => return None,
