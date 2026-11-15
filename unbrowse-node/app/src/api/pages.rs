@@ -148,8 +148,13 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
     let mut reply = json!({ "how": "pages", "ms": started.elapsed().as_millis() as u64, "count": count, "pages": answers, "fields": fields });
     if !pending.is_empty() {
         reply["pending"] = json!(pending);
-        reply["next"] = json!("The pages in pending are still being learned, and go on after this reply: ask again with them (or all the pages) in a few seconds, and each one learned by then comes back at once.");
+        reply["note"] = json!("The pages in pending are still being learned, and go on after this reply: ask again with them (or all the pages) in a few seconds, and each one learned by then comes back at once.");
     }
+    let mut said = crate::outcome::of_pages(&reply);
+    if !pending.is_empty() {
+        said = said.then("unbrowse_do", json!({ "goal": body.goal, "pages": pending }));
+    }
+    said.put(&mut reply);
     Ok(reply)
 }
 
@@ -158,7 +163,7 @@ pub(super) async fn do_pages(node: &Arc<Node>, a: &Agent, body: DoBody, pages: V
 pub(super) const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// A page's outcome: how long it took, and its answer or why it has none.
-pub(super) type Done = (std::time::Duration, Result<Value, Fail>);
+pub(super) type Done = (std::time::Duration, Result<Value, Failed>);
 
 /// The pages being done for calls of several, by goal and url, and the answers of those that finished after their
 /// call had replied. A page asked again while it is still being learned is said to be pending, not walked a second
@@ -237,7 +242,7 @@ impl Drop for Unfinished {
 pub(super) async fn pages_run<R, F>(sites: Vec<Vec<(usize, DoBody)>>, within: std::time::Duration, walks: &'static std::sync::Mutex<Walks>, run: R) -> Vec<(usize, Done)>
 where
     R: Fn((usize, DoBody)) -> F + Clone + Send + Sync + 'static,
-    F: std::future::Future<Output = (usize, std::time::Duration, Result<Value, Fail>)> + Send + 'static,
+    F: std::future::Future<Output = (usize, std::time::Duration, Result<Value, Failed>)> + Send + 'static,
 {
     use futures_util::stream::{self, StreamExt};
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Done)>();
@@ -305,21 +310,29 @@ where
 }
 
 /// One page of several, done as `do_goal` does it, and how long it took.
-pub(super) async fn page_run(node: &Arc<Node>, a: &Agent, (i, body): (usize, DoBody)) -> (usize, std::time::Duration, Result<Value, Fail>) {
+pub(super) async fn page_run(node: &Arc<Node>, a: &Agent, (i, body): (usize, DoBody)) -> (usize, std::time::Duration, Result<Value, Failed>) {
     let t = std::time::Instant::now();
-    let r = Box::pin(do_goal(node, a, body)).await;
+    let r = Box::pin(do_goal_said(node, a, body)).await;
     (i, t.elapsed(), r)
 }
 
-/// One page's answer among several: `how`, its time, and its data, or why it has none.
-pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value, Fail>) -> Value {
+/// One page's answer among several: `how`, its time, and its data, or why it has none; and what it came to, as one
+/// unbrowse_do of it says (`outcome::stamp`).
+pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value, Failed>) -> Value {
     let ms = took.as_millis() as u64;
+    let mut r = r;
+    crate::outcome::stamp("unbrowse_do", &mut r);
     let r = match r {
         Ok(r) => r,
-        Err((_, e)) => return json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": e }),
+        Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error }), f.said.as_ref()),
     };
     let how = r["how"].as_str().unwrap_or_default().to_string();
     let mut out = json!({ "url": url, "how": how, "ms": ms });
+    for k in ["outcome", "outcome_from", "next"] {
+        if let Some(v) = r.get(k) {
+            out[k] = v.clone();
+        }
+    }
     if let Some(id) = r["route"]["id"].as_str().or_else(|| r["entry"]["id"].as_str()) {
         out["route_id"] = json!(id);
     }
@@ -330,7 +343,6 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
         "browse" => {
             out["ok"] = json!(false);
             out["why"] = r["why"].clone();
-            out["next"] = r["next"].clone();
         }
         _ => {
             let res = &r["result"];

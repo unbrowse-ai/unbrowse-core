@@ -91,6 +91,10 @@ pub fn types() -> Map<String, Value> {
                 &["link", "site", "routes", "next"]),
         ),
         ("Retry", one_of(&["as_is", "check_first", "never"])),
+        // What a reply of unbrowse_do, unbrowse_call, unbrowse_browse or unbrowse_challenge came to, answered or failed:
+        // one word of a closed set (`outcome::Outcome`), and the call to make next as given, absent when there is none.
+        ("Outcome", one_of(&crate::outcome::Outcome::ALL.map(|o| o.word()))),
+        ("Next", obj(json!({ "tool": one_of(crate::outcome::TOOLS), "args": { "type": "object" } }), &["tool", "args"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
         ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
         ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
@@ -105,7 +109,7 @@ pub fn types() -> Map<String, Value> {
                     "paid_unb": { "type": ["number", "null"], "description": "@deprecated The same as paid_usdc, under its name from before fees were USDC." },
                     "possible_commit": yes(), "retry": or_null(r("Retry")), "truncated": or_null(r("Truncated")), "fields": or_null(r("Fields")),
                     "ignored_inputs": list(s()), "inputs": list(s()), "also_sends": list(r("RouteStep")), "notes": list(s()), "more": { "type": "object", "additionalProperties": s() }, "bounties": r("BountyAsks"),
-                    "browser": yes(), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
+                    "browser": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "network": all(json!({ "entry_id": s(), "content_id": s(), "contributor": s_null(), "served_by": s_null(), "cached": yes(),
                         "listed_as": s(), "ran_on": s() })) }),
                 &["ok", "ms", "data", "error", "paid_usdc", "paid_unb", "possible_commit", "retry", "truncated"],
             ),
@@ -124,14 +128,14 @@ pub fn types() -> Map<String, Value> {
         (
             "DoResult",
             json!({ "anyOf": [
-                variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(),
+                variant("how", &["called", "learned"], json!({ "route": r("Route"), "result": r("CallResult"), "picked_by": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"),
                     "route_failed": r("RouteFailure"), "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["route", "result"], true),
-                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes() }),
+                variant("how", &["network"], json!({ "entry": r("NetworkEntry"), "result": r("CallResult"), "route_failed": r("RouteFailure"), "explored": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }),
                     &["entry", "result"], true),
-                variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "next": s(), "route_failed": r("RouteFailure"),
+                variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
                 variant("how", &["pages"], json!({ "ms": int(), "count": { "type": "object", "additionalProperties": int() }, "pages": list(r("PageAnswer")),
-                    "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "next": s() }), &["ms", "count", "pages", "fields"], true),
+                    "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }), &["ms", "count", "pages", "fields"], true),
             ] }),
         ),
         // One page of several asked at once (`do_pages`).
@@ -139,7 +143,7 @@ pub fn types() -> Map<String, Value> {
             "PageAnswer",
             obj(
                 json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error"]), "ms": int(), "ok": yes(), "route_id": s(), "data": {},
-                    "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "next": s(), "route_failed": r("RouteFailure") }),
+                    "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "route_failed": r("RouteFailure") }),
                 &["url", "how", "ms", "ok"],
             ),
         ),
@@ -148,7 +152,7 @@ pub fn types() -> Map<String, Value> {
             "BrowseReply",
             obj(
                 json!({ "site": s(), "output": s(), "learned": list(r("LearnedRoute")), "route_for_goal": r("LearnedRoute"), "note": s(),
-                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "next": list(s()) }),
+                    "owner": one_of(&["done", "declined", "no_answer"]), "url": s(), "waited_s": int(), "needs_owner": yes(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }),
                 &["site", "output"],
             ),
         ),
@@ -157,7 +161,7 @@ pub fn types() -> Map<String, Value> {
         (
             "ChallengeReply",
             obj(
-                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()) }),
+                json!({ "site": s(), "url": s(), "title": s(), "text": s(), "asks": yes(), "w": num(), "h": num(), "image": s(), "mime": s(), "said": list(s()), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }),
                 &["site", "url", "title", "text", "asks", "w", "h", "image", "mime", "said"],
             ),
         ),

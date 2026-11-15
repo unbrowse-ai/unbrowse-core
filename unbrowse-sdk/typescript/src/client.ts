@@ -134,6 +134,15 @@ function toCall<T>(r: W.CallResult): CallResult<T> {
 
 const inputStrings = (inputs: Record<string, string | number | boolean>) => Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, String(v)]));
 
+/** The browse command a reply's `next` names (`{tool: "unbrowse_browse", args: {do: [...]}}`); a node from before `next`
+ * was a call sent the command bare. */
+function browseCommand(next: unknown): string[] | null {
+  const call = next as { tool?: unknown; args?: { do?: unknown } } | null | undefined;
+  const command = Array.isArray(next) ? next : call?.tool === "unbrowse_browse" ? call.args?.do : null;
+  const words = Array.isArray(command) ? command.filter((x: unknown): x is string => typeof x === "string") : [];
+  return words.length ? words : null;
+}
+
 function toLearned(r: W.LearnedRoute): LearnedRoute {
   return { routeId: r.route_id, what: r.what ?? "", inputs: r.inputs ?? [], write: r.write === true };
 }
@@ -564,7 +573,7 @@ export class UnbrowseNode {
       owner: r.owner === "done" || r.owner === "declined" || r.owner === "no_answer" ? r.owner : null,
       url: str(r.url),
       needsOwner: r.needs_owner === true,
-      next: Array.isArray(r.next) ? r.next.filter((x: unknown): x is string => typeof x === "string") : null,
+      next: browseCommand(r.next),
     };
   }
 

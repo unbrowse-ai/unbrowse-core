@@ -159,7 +159,8 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
                 // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
                 // its text: the agent's own model looks at it (`unbrowse_challenge`).
                 Ok(v) => ok(shot(v)),
-                Err((s, m)) => ok(text(answer_of(s, &m).1, true)),
+                // A failure keeps what it came to (`outcome`, `outcome_from`, `next`) beside its words.
+                Err(f) => ok(text(answer_of(&f).1, true)),
             }
         }
         other => err(-32601, format!("method not found: {other}")),

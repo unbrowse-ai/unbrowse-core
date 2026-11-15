@@ -149,7 +149,9 @@ export type BrowseReply = {
   url?: string;
   waited_s?: number;
   needs_owner?: boolean;
-  next?: string[];
+  outcome?: Outcome;
+  outcome_from?: string;
+  next?: Next;
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
 export type BrowserState = "present" | "missing" | "installing";
@@ -182,6 +184,9 @@ export type CallResult = {
   more?: Record<string, string>;
   bounties?: BountyAsks;
   browser?: boolean;
+  outcome?: Outcome;
+  outcome_from?: string;
+  next?: Next;
   network?: {
     entry_id: string;
     content_id: string;
@@ -244,6 +249,9 @@ export type ChallengeReply = {
   image: string;
   mime: string;
   said: string[];
+  outcome?: Outcome;
+  outcome_from?: string;
+  next?: Next;
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
@@ -267,6 +275,9 @@ export type DoResult =
       route: Route;
       result: CallResult;
       picked_by?: string;
+      outcome?: Outcome;
+      outcome_from?: string;
+      next?: Next;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -278,13 +289,19 @@ export type DoResult =
       result: CallResult;
       route_failed?: RouteFailure;
       explored?: boolean;
+      outcome?: Outcome;
+      outcome_from?: string;
+      next?: Next;
     }
   | {
       how: "browse";
       site: string;
       page: string;
       why: string;
-      next: string;
+      note?: string;
+      outcome?: Outcome;
+      outcome_from?: string;
+      next: Next;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -297,7 +314,10 @@ export type DoResult =
       pages: PageAnswer[];
       fields: Record<string, AnswerField[]>;
       pending?: string[];
-      next?: string;
+      note?: string;
+      outcome?: Outcome;
+      outcome_from?: string;
+      next?: Next;
     };
 export type DomainProof = {
   domain: string;
@@ -503,7 +523,12 @@ export type NetworkEntry = {
 export type NetworkOffers = { entries: { entry_id: string; what: string; fee_usdc: number }[]; next: string };
 export type NetworkSkipped = { entries: { entry_id: string; fee_usdc: number }[]; max_fetch_usdc: number; why: string };
 export type NewAgent = { agent: Agent; setup: string };
+export type Next = {
+  tool: "unbrowse_do" | "unbrowse_call" | "unbrowse_browse" | "unbrowse_challenge";
+  args: Record<string, unknown>;
+};
 export type NodeInfo = { name: string; version: string; api_port: number; dev: boolean; terms_version: string };
+export type Outcome = "answered" | "answered_empty" | "answered_cut" | "still_working" | "needs_hands" | "needs_person" | "challenge" | "refused" | "gone" | "not_allowed" | "no_route" | "call_failed" | "browser_declined" | "browser_missing" | "owner_unavailable" | "budget_spent" | "paused" | "bad_request" | "stopped";
 export type OwnerCallResult = {
   ok: boolean;
   ms: number;
@@ -539,7 +564,9 @@ export type PageAnswer = {
   truncated?: Truncated | null;
   fields?: AnswerField[];
   why?: string;
-  next?: string;
+  outcome?: Outcome;
+  outcome_from?: string;
+  next?: Next;
   route_failed?: RouteFailure;
 };
 export type Passkey = {

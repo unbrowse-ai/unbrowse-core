@@ -230,7 +230,9 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     url: str
     waited_s: int
     needs_owner: bool
-    next: List[str]
+    outcome: Outcome
+    outcome_from: str
+    next: Next
 
 
 class BrowserFound(TypedDict):
@@ -282,6 +284,9 @@ class CallResult(_CallResultRequired, total=False):
     more: Dict[str, str]
     bounties: BountyAsks
     browser: bool
+    outcome: Outcome
+    outcome_from: str
+    next: Next
     network: CallResultNetwork
 
 
@@ -388,7 +393,7 @@ class ChallengeArgs(_ChallengeArgsRequired, total=False):
     """How long a wait is, up to 20000. 1000 by default."""
 
 
-class ChallengeReply(TypedDict):
+class _ChallengeReplyRequired(TypedDict):
     site: str
     url: str
     title: str
@@ -399,6 +404,12 @@ class ChallengeReply(TypedDict):
     image: str
     mime: str
     said: List[str]
+
+
+class ChallengeReply(_ChallengeReplyRequired, total=False):
+    outcome: Outcome
+    outcome_from: str
+    next: Next
 
 
 class Checked(TypedDict):
@@ -470,10 +481,13 @@ class _DoResultBrowseRequired(TypedDict):
     site: str
     page: str
     why: str
-    next: str
+    next: Next
 
 
 class DoResultBrowse(_DoResultBrowseRequired, total=False):
+    note: str
+    outcome: Outcome
+    outcome_from: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -488,6 +502,9 @@ class _DoResultCalledRequired(TypedDict):
 
 class DoResultCalled(_DoResultCalledRequired, total=False):
     picked_by: str
+    outcome: Outcome
+    outcome_from: str
+    next: Next
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -503,6 +520,9 @@ class _DoResultNetworkRequired(TypedDict):
 class DoResultNetwork(_DoResultNetworkRequired, total=False):
     route_failed: RouteFailure
     explored: bool
+    outcome: Outcome
+    outcome_from: str
+    next: Next
 
 
 class _DoResultPagesRequired(TypedDict):
@@ -515,7 +535,10 @@ class _DoResultPagesRequired(TypedDict):
 
 class DoResultPages(_DoResultPagesRequired, total=False):
     pending: List[str]
-    next: str
+    note: str
+    outcome: Outcome
+    outcome_from: str
+    next: Next
 
 
 class DomainProof(TypedDict):
@@ -991,6 +1014,11 @@ class NewAgent(TypedDict):
     setup: str
 
 
+class Next(TypedDict):
+    tool: Literal["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge"]
+    args: Dict[str, Any]
+
+
 class NodeInfo(TypedDict):
     name: str
     version: str
@@ -1077,7 +1105,9 @@ class PageAnswer(_PageAnswerRequired, total=False):
     truncated: Optional[Truncated]
     fields: List[AnswerField]
     why: str
-    next: str
+    outcome: Outcome
+    outcome_from: str
+    next: Next
     route_failed: RouteFailure
 
 
@@ -1733,6 +1763,9 @@ DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
+
+
+Outcome = Literal["answered", "answered_empty", "answered_cut", "still_working", "needs_hands", "needs_person", "challenge", "refused", "gone", "not_allowed", "no_route", "call_failed", "browser_declined", "browser_missing", "owner_unavailable", "budget_spent", "paused", "bad_request", "stopped"]
 
 
 OwnerReach = Literal["watching", "can_open", "off"]

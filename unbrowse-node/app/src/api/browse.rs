@@ -239,7 +239,12 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if let Some((said, ask)) = needs_owner(&came, &on) {
         reply["output"] = json!(said);
         reply["needs_owner"] = json!(true);
-        reply["next"] = json!(["ask_owner", ask]);
+        // A click that changed nothing needs hands the agent hasn't got; a page sent to a sign-in or a check, a person.
+        let outcome = match came {
+            crate::browse::Came::Walled { .. } => crate::outcome::Outcome::NeedsPerson,
+            _ => crate::outcome::Outcome::NeedsHands,
+        };
+        crate::outcome::Said::new(outcome, "browse.came_to").then("unbrowse_browse", json!({ "do": ["ask_owner", ask], "site": on })).put(&mut reply);
     }
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.

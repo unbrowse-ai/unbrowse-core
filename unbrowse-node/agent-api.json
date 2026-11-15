@@ -769,11 +769,14 @@
         "needs_owner": {
           "type": "boolean"
         },
+        "outcome": {
+          "$ref": "#/types/Outcome"
+        },
+        "outcome_from": {
+          "type": "string"
+        },
         "next": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/types/Next"
         }
       },
       "required": [
@@ -966,6 +969,15 @@
         },
         "browser": {
           "type": "boolean"
+        },
+        "outcome": {
+          "$ref": "#/types/Outcome"
+        },
+        "outcome_from": {
+          "type": "string"
+        },
+        "next": {
+          "$ref": "#/types/Next"
         },
         "network": {
           "type": "object",
@@ -1304,6 +1316,15 @@
           "items": {
             "type": "string"
           }
+        },
+        "outcome": {
+          "$ref": "#/types/Outcome"
+        },
+        "outcome_from": {
+          "type": "string"
+        },
+        "next": {
+          "$ref": "#/types/Next"
         }
       },
       "required": [
@@ -1463,6 +1484,15 @@
             "picked_by": {
               "type": "string"
             },
+            "outcome": {
+              "$ref": "#/types/Outcome"
+            },
+            "outcome_from": {
+              "type": "string"
+            },
+            "next": {
+              "$ref": "#/types/Next"
+            },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
             },
@@ -1503,6 +1533,15 @@
             },
             "explored": {
               "type": "boolean"
+            },
+            "outcome": {
+              "$ref": "#/types/Outcome"
+            },
+            "outcome_from": {
+              "type": "string"
+            },
+            "next": {
+              "$ref": "#/types/Next"
             }
           },
           "required": [
@@ -1530,8 +1569,17 @@
             "why": {
               "type": "string"
             },
-            "next": {
+            "note": {
               "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/types/Outcome"
+            },
+            "outcome_from": {
+              "type": "string"
+            },
+            "next": {
+              "$ref": "#/types/Next"
             },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
@@ -1594,8 +1642,17 @@
                 "type": "string"
               }
             },
-            "next": {
+            "note": {
               "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/types/Outcome"
+            },
+            "outcome_from": {
+              "type": "string"
+            },
+            "next": {
+              "$ref": "#/types/Next"
             }
           },
           "required": [
@@ -3109,6 +3166,29 @@
       ],
       "additionalProperties": false
     },
+    "Next": {
+      "title": "Next",
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string",
+          "enum": [
+            "unbrowse_do",
+            "unbrowse_call",
+            "unbrowse_browse",
+            "unbrowse_challenge"
+          ]
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "tool",
+        "args"
+      ],
+      "additionalProperties": false
+    },
     "NodeInfo": {
       "title": "NodeInfo",
       "type": "object",
@@ -3137,6 +3217,31 @@
         "terms_version"
       ],
       "additionalProperties": false
+    },
+    "Outcome": {
+      "title": "Outcome",
+      "type": "string",
+      "enum": [
+        "answered",
+        "answered_empty",
+        "answered_cut",
+        "still_working",
+        "needs_hands",
+        "needs_person",
+        "challenge",
+        "refused",
+        "gone",
+        "not_allowed",
+        "no_route",
+        "call_failed",
+        "browser_declined",
+        "browser_missing",
+        "owner_unavailable",
+        "budget_spent",
+        "paused",
+        "bad_request",
+        "stopped"
+      ]
     },
     "OwnerCallResult": {
       "title": "OwnerCallResult",
@@ -3334,8 +3439,14 @@
         "why": {
           "type": "string"
         },
-        "next": {
+        "outcome": {
+          "$ref": "#/types/Outcome"
+        },
+        "outcome_from": {
           "type": "string"
+        },
+        "next": {
+          "$ref": "#/types/Next"
         },
         "route_failed": {
           "$ref": "#/types/RouteFailure"
