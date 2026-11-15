@@ -7685,6 +7685,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dirs",
+ "ego-tree",
  "futures-util",
  "getrandom 0.3.4",
  "md-5",

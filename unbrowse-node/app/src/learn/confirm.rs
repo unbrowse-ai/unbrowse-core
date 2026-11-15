@@ -90,6 +90,15 @@ pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> 
     !route.write && route.socket.is_none() && (stands_on_one_sighting(route) || route.heard.records_at.is_none()) && !moved(route, given).is_empty()
 }
 
+/// What the walk `trace` that taught `route` answered the ask with: the walk's own call of the route
+/// (`its_call`), read as the route reads its answer (`as_the_route_reads`) for the values asked (`given`). The first
+/// reply of a learn is this answer, the browser's for this value; the route's own first call confirms it behind the
+/// reply. None where the walk made no answered call of the route.
+pub fn walks_answer(route: &Route, trace: &Trace, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let j = its_call(route, trace)?;
+    as_the_route_reads(route, &trace.exchanges[j], &asked_of(route, given))
+}
+
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
 fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
     its_calls(route, trace).first().copied()
@@ -137,7 +146,7 @@ fn leaves_out(step: &unbrowse_learn::Step, key: &str) -> bool {
 /// (`page::answer_like`), and any other reply as its data or the text it serves as data (`answer::data_of`). So the
 /// route's answer and the walk's are compared by what each said: a reply of JSON lines, or one the page's script
 /// deciphers, reads as what it holds on both sides, never as nothing on the walk's.
-fn as_the_route_reads(route: &Route, e: &Exchange, asked: &[String]) -> Option<serde_json::Value> {
+pub(crate) fn as_the_route_reads(route: &Route, e: &Exchange, asked: &[String]) -> Option<serde_json::Value> {
     let mut e = e.clone();
     if let Some(d) = route.body.as_ref().and_then(|b| b.answer.decode.as_ref()) {
         if let Some(text) = unbrowse_learn::trace::decoded_answer(&d.source, e.response_body.as_deref().unwrap_or_default(), &unbrowse_learn::generated::Environment::default()) {
@@ -708,6 +717,17 @@ mod tests {
 
     fn glass() -> HashMap<String, String> {
         HashMap::from([("q".to_string(), "glass".to_string())])
+    }
+
+    /// A learn's first reply is the walk's own answer for the asked value, read as the route reads it: the records the
+    /// route's own first call would have answered (the walk's call is that call), from the walk's own call of the
+    /// route and never from another call of the page (the strip beside it). A walk that made no such call has none.
+    #[test]
+    fn a_learns_first_answer_is_the_walks_own_call_read_as_the_route_reads() {
+        let brass = HashMap::from([("q".to_string(), "brass".to_string())]);
+        assert_eq!(walks_answer(&route(), &walk("brass", true), &brass), Some(records("brass")));
+        assert_eq!(walks_answer(&route_with_its_pages(), &walk_and_its_next_page("brass"), &brass), Some(records("brass")), "the route's own call, not the page's next page");
+        assert_eq!(walks_answer(&route(), &walk("brass", false), &brass), None, "the walk made no call of the route");
     }
 
     /// The route answers the new value with the records the browser's walk got for it: the two agree, and the route is

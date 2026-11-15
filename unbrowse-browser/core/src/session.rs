@@ -211,6 +211,92 @@ mod tests {
         assert!(!script.did_nothing_since(nudged, nudged + ms(1500)), "a script still arriving");
     }
 
+    /// The walks of two public pages that exposed it: the wait for the page polled every 400 ms, and each poll that
+    /// found the page still loading paused 1.5 s inside before it asked again, so a page ready 0.2 s later was read as
+    /// ready 1.5 s later. The loop's own read asks once and leaves the asking again to the loop.
+    #[tokio::test]
+    async fn the_wait_for_the_page_asks_its_state_once_per_look() {
+        use futures_util::{SinkExt, StreamExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Ok(text) = msg.into_text() else { break };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = serde_json::json!({ "id": v["id"], "result": { "result": { "value": "loading" } } });
+                if ws.send(tokio_tungstenite::tungstenite::Message::Text(answer.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = crate::cdp::client::CdpClient::connect(&url).await.unwrap();
+        assert_eq!(page_state_once(&client, "s1").await, "loading");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one look, one question");
+        assert_eq!(page_state(&client, "s1").await, "loading");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 5, "a one-off read still asks again, four times in all");
+        client.close().await;
+        server.abort();
+    }
+
+    /// The walks of two public pages that exposed it: each page was quiet within half a second of being ready, and the
+    /// walk still nudged at 1.5 s by the clock and ended at 3 s. The walk nudges once the page is quiet and ends once
+    /// the nudge has brought nothing for `QUIET`; a page still asking, receiving a script or acting on an answer is
+    /// waited on as before, and the clock stays the latest a nudge comes.
+    #[test]
+    fn the_walk_browses_at_the_pages_pace_not_the_clocks() {
+        let sent = |id: &str, kind: &str, url: &str| serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": id, "type": kind, "documentURL": PAGE, "request": {"url": url}}});
+        let said = |method: &str, id: &str| serde_json::json!({"method": method, "params": {"requestId": id}});
+        const PAGE: &str = "https://shop.example/search/?q=router";
+        let (asked, t0, ms) = (asked_of(PAGE), tokio::time::Instant::now(), std::time::Duration::from_millis);
+        // The document and its data answered by the time the page is ready.
+        let mut open = Open::default();
+        open.note(&sent("doc", "Document", PAGE), PAGE, &asked, t0);
+        open.note(&said("Network.loadingFinished", "doc"), PAGE, &asked, t0 + ms(100));
+        let ready = t0 + ms(150);
+        assert_eq!(browse_move(&open, ready, None, 0, ready + ms(300)), Move::Wait, "sent a moment ago");
+        // Watched from `ready` on: an empty tracker at the start is not a quiet page (what it sent loading arrives then).
+        assert_eq!(browse_move(&Open::default(), ready, None, 0, ready + ms(10)), Move::Wait, "not yet watched");
+        assert_eq!(browse_move(&open, ready, None, 0, ready + QUIET), Move::Nudge, "quiet: nudged well before 1.5 s");
+        let nudged = ready + QUIET;
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + ms(300)), Move::Wait);
+        assert_eq!(browse_move(&open, ready, Some(nudged), 1, nudged + QUIET), Move::End, "the nudge brought nothing: ended ~1.4 s after ready, not 3 s");
+        // A page still asking for its answer is never nudged early, nor ended; the clock still nudges it.
+        let mut asking = open.clone();
+        asking.note(&sent("list", "Fetch", "https://shop.example/api/search?q=router"), PAGE, &asked, ready + ms(50));
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + ms(1000)), Move::Wait);
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + NUDGE_EVERY), Move::Nudge);
+        assert_eq!(browse_move(&asking, ready, Some(ready + NUDGE_EVERY), 1, ready + NUDGE_EVERY + ms(800)), Move::Wait, "still asking");
+        // Just answered: the page acts on it before it is quiet.
+        asking.note(&said("Network.loadingFinished", "list"), PAGE, &asked, ready + ms(400));
+        assert_eq!(browse_move(&asking, ready, None, 0, ready + ms(900)), Move::Wait, "acting on the answer");
+        // A page view reported after the nudge (a call sending the page's own address), and its answer: not the page
+        // reading on, and nothing it acts on.
+        let mut reported = open.clone();
+        let view = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "pv", "type": "Fetch", "documentURL": PAGE, "request": {"url": "https://stats.example/api/event", "postData": format!("{{\"n\":\"pageview\",\"u\":\"{PAGE}\"}}")}}});
+        reported.note(&view, PAGE, &asked, nudged + ms(100));
+        reported.note(&said("Network.responseReceived", "pv"), PAGE, &asked, nudged + ms(300));
+        reported.note(&said("Network.loadingFinished", "pv"), PAGE, &asked, nudged + ms(400));
+        assert_eq!(browse_move(&reported, ready, Some(nudged), 1, nudged + QUIET), Move::End, "a page view is no reading on");
+        // A call that sends the page's address and is answered with data (a search that names its page) is waited for
+        // on its way, and acted on once answered.
+        let mut answer = open.clone();
+        let call = serde_json::json!({"method": "Network.requestWillBeSent", "params": {"requestId": "ans", "type": "Fetch", "documentURL": PAGE, "request": {"url": format!("https://shop.example/api/search?q=router&client_url={}", PAGE.replace(':', "%3A").replace('/', "%2F").replace('?', "%3F").replace('=', "%3D"))}}});
+        answer.note(&call, PAGE, &asked, ready + ms(50));
+        assert!(answer.holds(std::time::Duration::ZERO, ready + ms(800)), "on its way: waited for");
+        answer.note(&serde_json::json!({"method": "Network.loadingFinished", "params": {"requestId": "ans", "encodedDataLength": 40_000}}), PAGE, &asked, ready + ms(700));
+        assert_eq!(browse_move(&answer, ready, None, 0, ready + ms(900)), Move::Wait, "acting on its data");
+        // A nudge that set off a call: the page read on, the walk goes on.
+        let mut more = open.clone();
+        more.note(&sent("more", "Fetch", "https://shop.example/api/search?q=router&page=2"), PAGE, &asked, nudged + ms(200));
+        assert_ne!(browse_move(&more, ready, Some(nudged), 1, nudged + QUIET), Move::End);
+        assert_eq!(browse_move(&open, ready, Some(nudged), 4, nudged + QUIET), Move::Wait, "four nudges: browsing is done");
+    }
+
     /// What the browser's own pages ask for (its new-tab page's bar: a call and a script that never come back) never
     /// holds the walk past its settle time; the same requests made by the walked page do.
     #[test]
@@ -1093,10 +1179,20 @@ const PAGE_STATE: &str = r#"(() => {
 })()"#;
 
 async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> String {
+    page_state_asked(client, session, 4).await
+}
+
+/// The page's state, asked once: for a loop that asks again itself (the walk's wait for the page, every 100 ms). A
+/// page still loading at one look is looked at again at the loop's next, not after `page_state`'s 1.5 s pause.
+async fn page_state_once(client: &crate::cdp::client::CdpClient, session: &str) -> String {
+    page_state_asked(client, session, 1).await
+}
+
+async fn page_state_asked(client: &crate::cdp::client::CdpClient, session: &str, times: u32) -> String {
     // A page that did not say is asked again, a few times: one that has just been let through a door reloads, and
     // one busy with its own scripts answers late. Either read as `loading`, and a page that had loaded and answered
     // was given up as one that never did. Only a page that says it is loading, or never says, is.
-    for again in 0..4 {
+    for again in 0..times {
         let said = client
             .send_command(
                 "Runtime.evaluate",
@@ -1107,7 +1203,8 @@ async fn page_state(client: &crate::cdp::client::CdpClient, session: &str) -> St
             .ok()
             .and_then(|v| v.pointer("/result/value").and_then(|x| x.as_str()).map(String::from));
         match said {
-            Some(state) if state != "loading" || again == 3 => return state,
+            Some(state) if state != "loading" || again + 1 == times => return state,
+            _ if again + 1 == times => break,
             _ => tokio::time::sleep(std::time::Duration::from_millis(if cfg!(test) { 10 } else { 1500 })).await,
         }
     }
@@ -1565,6 +1662,50 @@ const SCRIPT_GRACE: std::time::Duration = std::time::Duration::from_millis(8_000
 /// page's calls, and an answer that has arrived may be followed by the next call.
 const ACT_ON_IT: std::time::Duration = std::time::Duration::from_millis(1_200);
 
+/// The least an answer to a call that reports the page (`reports`) carries for the page to act on it, in bytes: a page
+/// view answered with an empty 202 brings the page nothing; an answer call that also sends the page's address brings
+/// its data.
+const REPORT_ANSWER: u64 = 256;
+
+/// How long a page sends nothing before it reads as quiet (`Open::quiet`): what the walk waits after the page is ready
+/// before it nudges, and after a nudge before it reads the nudge as having brought nothing. The page's own pace, not a
+/// clock: a page still asking, receiving a script or acting on an answer is never quiet.
+const QUIET: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// The longest the walk browses before a nudge, whatever the page does: the clock the walk nudged by before it read
+/// the page's quiet.
+const NUDGE_EVERY: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// What the walk's browsing does next (`browse_move`).
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    Wait,
+    Nudge,
+    End,
+}
+
+/// The browsing's next move at `now`, the page ready (and watched) since `ready`, nudged last at `nudged` (`nudges` so
+/// far, at most four): end once a nudge has brought nothing for `QUIET`; nudge once the page has been watched quiet for
+/// `QUIET`, or `NUDGE_EVERY` after the last move at the latest; otherwise wait.
+fn browse_move(open: &Open, ready: tokio::time::Instant, nudged: Option<tokio::time::Instant>, nudges: u32, now: tokio::time::Instant) -> Move {
+    if nudges >= 4 {
+        return Move::Wait;
+    }
+    if let Some(at) = nudged {
+        if now.duration_since(at) >= QUIET && open.did_nothing_since(at, now) {
+            return Move::End;
+        }
+    }
+    let since = nudged.unwrap_or(ready);
+    // The page's events are read from `ready` on: what it sent while it loaded arrives then, so it is quiet only once
+    // it has been watched for a whole `QUIET` and stayed so.
+    let watched_quiet = now.duration_since(ready) >= QUIET && open.quiet(now);
+    if now.duration_since(since) >= NUDGE_EVERY || (nudged.is_none() && watched_quiet) {
+        return Move::Nudge;
+    }
+    Move::Wait
+}
+
 /// What a walk still has open once its settle time is up, and so whether the page has been answered. A walk that
 /// ends on its clock alone learns from the page's shell on a slow load: the call that answers was sent and not yet
 /// answered, or its scripts had not all arrived and it was never sent.
@@ -1579,6 +1720,8 @@ struct Open {
     /// The page's scripts still arriving over the network: it has not run them yet. A script the page made itself
     /// (`blob:`) arrives from nowhere and is never reported as finished.
     scripts: std::collections::HashSet<String>,
+    /// Of the calls on their way, those that send the walked page's own address (`reports`).
+    reporting: std::collections::HashSet<String>,
     /// When the last of those ended.
     last_done: Option<tokio::time::Instant>,
     /// When the page, in any of its contexts (its frames, its workers), last sent something that can carry or fetch
@@ -1596,6 +1739,13 @@ impl Open {
         let by_the_browser = v.pointer("/params/documentURL").and_then(|d| d.as_str()).is_some_and(|d| !d.starts_with("http"));
         match v.get("method").and_then(|m| m.as_str()).unwrap_or_default() {
             "Network.requestWillBeSent" if by_the_browser => {}
+            // A call that sends the walked page's own address may be reporting the page (a page view, a beacon): it is
+            // waited for while it is on its way, as any call, but sending it is not the page reading on, and an answer
+            // to it that carries nothing (`REPORT_ANSWER`) has the page acting on nothing.
+            "Network.requestWillBeSent" if reports(v, page) => {
+                self.calls.insert(id.clone());
+                self.reporting.insert(id);
+            }
             "Network.requestWillBeSent" => {
                 let kind = v.pointer("/params/type").and_then(|t| t.as_str());
                 if matches!(kind, Some("XHR" | "Fetch" | "Script" | "Document" | "EventSource" | "WebSocket")) {
@@ -1604,12 +1754,13 @@ impl Open {
                 self.note_sent(v, kind, id, page, asked);
             }
             // An answer that has begun: until it ends, it is arriving.
-            "Network.responseReceived" if self.calls.contains(&id) => {
+            "Network.responseReceived" if self.calls.contains(&id) && !self.reporting.contains(&id) => {
                 self.asking.insert(id);
             }
             "Network.loadingFinished" | "Network.loadingFailed" => {
                 self.calls.remove(&id);
-                if self.asking.remove(&id) | self.scripts.remove(&id) {
+                let carried = v.pointer("/params/encodedDataLength").and_then(|n| n.as_f64()).unwrap_or(0.0) >= REPORT_ANSWER as f64;
+                if self.asking.remove(&id) | self.scripts.remove(&id) | (self.reporting.remove(&id) && carried) {
                     self.last_done = Some(now);
                 }
             }
@@ -1634,6 +1785,13 @@ impl Open {
         }
     }
 
+    /// Whether the page is quiet at `now`: it has sent nothing that can carry or fetch data for `QUIET`, and nothing it
+    /// asked is open, still arriving or just answered. A reader looking at a page that has stopped moving.
+    fn quiet(&self, now: tokio::time::Instant) -> bool {
+        let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
+        self.last_sent.is_none_or(|at| now.duration_since(at) >= QUIET) && self.asking.is_empty() && self.scripts.is_empty() && !acting
+    }
+
     /// Whether a nudge made at `nudged` left the page doing nothing: it sent nothing since, in any context, and nothing
     /// it asked is still open or just answered. A reader who scrolls to the end and sees nothing come has read the page.
     fn did_nothing_since(&self, nudged: tokio::time::Instant, now: tokio::time::Instant) -> bool {
@@ -1647,6 +1805,14 @@ impl Open {
         let acting = self.last_done.is_some_and(|at| now.duration_since(at) < ACT_ON_IT);
         ((!self.asking.is_empty() || acting) && past < ASKING_GRACE) || (!self.scripts.is_empty() && past < SCRIPT_GRACE) || (!self.calls.is_empty() && past < IN_FLIGHT_GRACE)
     }
+}
+
+/// Whether a request event is a data call (XHR, fetch) that reports the walked page (`reports_the_page`): it sends the
+/// page's own address in its address or its body.
+fn reports(v: &serde_json::Value, page: &str) -> bool {
+    let kind = v.pointer("/params/type").and_then(|t| t.as_str());
+    let sent = format!("{} {}", v.pointer("/params/request/url").and_then(|u| u.as_str()).unwrap_or_default(), v.pointer("/params/request/postData").and_then(|p| p.as_str()).unwrap_or_default());
+    matches!(kind, Some("XHR" | "Fetch")) && reports_the_page(&sent, page)
 }
 
 /// What a page's address was asked: each value of its query and each piece of its path, of three characters or more.
@@ -2126,7 +2292,7 @@ async fn walk_tab(
         if tokio::time::Instant::now() >= pass_deadline || events.line_closed() {
             break;
         }
-        match page_state(&client, &session_id).await.as_str() {
+        match page_state_once(&client, &session_id).await.as_str() {
             "ready" => break,
             "refused" => break,
             "challenge" => pass_deadline = pass_deadline.max(door_deadline),
@@ -2134,7 +2300,8 @@ async fn walk_tab(
         }
         match cast.as_mut() {
             Some(c) => c.pump(&client, &session_id, std::time::Duration::from_millis(400)).await,
-            None => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+            // The page's state is read every 100 ms: a page ready between two reads waits for the next.
+            None => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
         }
     }
     if let Some(c) = cast.as_mut() {
@@ -2158,10 +2325,10 @@ async fn walk_tab(
     let mut kept_scripts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(opts.settle_ms.max(3_000));
-    // Browsing: a nudge every 1.5 s, up to four, each giving the page time to answer before the walk ends.
-    let nudge_every = std::time::Duration::from_millis(1_500);
-    let mut next_nudge = tokio::time::Instant::now() + nudge_every;
-    let mut nudges = 0;
+    // Browsing: up to four nudges, each once the page is quiet (`browse_move`), each giving the page time to answer
+    // before the walk ends.
+    let browse_from = tokio::time::Instant::now();
+    let mut nudges = 0u32;
     // When the last nudge was made: browsing ends at the next nudge's turn when that one made the page do nothing.
     let mut nudged_at: Option<tokio::time::Instant> = None;
     // Trying the page's controls, once browsing is done: what has been tried, the one to put back, and the page's path.
@@ -2186,7 +2353,8 @@ async fn walk_tab(
             }
             break;
         }
-        if opts.browse && nudges < 4 && now >= next_nudge && nudged_at.is_some_and(|at| open.did_nothing_since(at, now)) {
+        let next = if opts.browse { browse_move(&open, browse_from, nudged_at, nudges, now) } else { Move::Wait };
+        if next == Move::End {
             // The last nudge made the page do nothing, in any of its contexts, and nothing it asked is still open: it
             // has no more to give, and the walk ends here rather than at its fixed settle time and three nudges more.
             if let Some(log) = log.as_mut() {
@@ -2198,7 +2366,7 @@ async fn walk_tab(
             }
             continue;
         }
-        if opts.browse && nudges < 4 && now >= next_nudge {
+        if next == Move::Nudge {
             nudged_at = Some(now);
             let did = client
                 .send_command("Runtime.evaluate", Some(serde_json::json!({ "expression": own(NUDGE), "returnByValue": true })), Some(&session_id))
@@ -2211,7 +2379,6 @@ async fn walk_tab(
                 log.write(serde_json::json!({ "type": "nudge", "t": now_secs(), "did": did.unwrap_or_else(|| "nothing: the page did not answer".into()) }));
             }
             nudges += 1;
-            next_nudge = now + nudge_every;
             deadline = deadline.max(now + std::time::Duration::from_millis(2_500));
             continue;
         }
@@ -2233,7 +2400,8 @@ async fn walk_tab(
             continue;
         }
         let wait_until = match (browsing, trying) {
-            (true, _) => deadline.min(next_nudge),
+            // Browsing reads the page's quiet (`browse_move`) every 100 ms, between its events.
+            (true, _) => deadline.min(now + std::time::Duration::from_millis(100)),
             (false, true) => deadline.min(next_try),
             _ => deadline,
         };

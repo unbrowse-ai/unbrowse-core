@@ -156,6 +156,14 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     v["route"] = route_json(&route);
                     return Ok(v);
                 }
+                // The browser's walk for this value found nothing: the site answered and has nothing for it. The route
+                // stands as it was.
+                Ok(Err(Unlearned::Nothing(why))) => {
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    let mut v = nothing(&why);
+                    v["route"] = route_json(&route);
+                    return Ok(v);
+                }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
@@ -308,12 +316,17 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         learn::Plain::Refused(why) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Refused, "plain.refused"))),
         learn::Plain::Page(refusal) => (None, refusal),
     };
+    // The walk that taught the route, when a walk did: its own answer for the value is the first reply.
+    let mut walked: Option<String> = None;
     let learned = match plain {
         Some(learned) => learned,
         None => {
             // Past here the page is walked: the browser, or `browser_missing` saying what it lacks.
             ready(node, crate::browsers::Need::Walk, browser).await?;
-            learn_page(node, &a.name, &url, &goal).await
+            learn_page(node, &a.name, &url, &goal).await.map(|(route, by, walk)| {
+                walked = Some(walk);
+                (route, by)
+            })
         }
     };
     // A walk that failed says what the site said to a plain request for the page, when it refused it.
@@ -385,6 +398,19 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 let inputs = inputs_for(&route, &url, body.inputs.clone());
                 let given = inputs.clone();
                 let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
+                // A read the walk answered: the walk's own answer for this value is the reply, read as the route reads
+                // it, and the route's own first call confirms it behind the reply (`first_call_behind`), as a route of
+                // one sighting is confirmed by use. The reply says the browser answered, for this value.
+                let from_the_walk = walked
+                    .as_deref()
+                    .filter(|_| !route.write && unbrowse_learn::goal::only_reads(&goal))
+                    .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
+                    .map(|data| crate::run::as_a_reply(&route, &inputs, &body.fields, data))
+                    .filter(|r| unanswered(r, &route, &ask).is_none());
+                if let Some(r) = from_the_walk {
+                    first_call_behind(node, a, &route, &inputs, &body.fields, &url, &subject);
+                    break Ok((route, BY_THE_WALK, r));
+                }
                 let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
                 if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
                     called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
@@ -421,7 +447,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         }
         learned = loop {
             again -= 1;
-            match learn_page(node, &a.name, &url, &goal).await {
+            match learn_page(node, &a.name, &url, &goal).await.map(|(route, by, walk)| {
+                walked = Some(walk);
+                (route, by)
+            }) {
                 // The walk found the same call again: walk once more while walks are left, else nothing on the page
                 // answers it.
                 Ok((route, _)) if route.wrong_for(&url).is_some() => {
@@ -446,6 +475,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
         Err(Unlearned::Elsewhere(why)) => elsewhere(&why),
+        // The site answered the page's ask and has nothing for the value: no route is kept from a walk that saw no
+        // record.
+        Err(Unlearned::Nothing(why)) => nothing(&why),
         // Only the page's own code reads the answer, and this machine runs none: no route, said as the sandbox's reader.
         Err(Unlearned::Runtime(why)) => unheld(&why, &url),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
@@ -1585,7 +1617,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
     Ok(out)
 }
 
-pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
+pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str, String), Unlearned> {
     super::asks::phase("walk");
     let (asked_by, page, wanted) = (who.to_string(), url.to_string(), goal.to_string());
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
@@ -1612,7 +1644,7 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     // an ask is not kept waiting for an experiment, and the next ask of this site waits for its verdict. A held second
     // look starts no thread and marks no site, so no later ask waits for a verdict.
     if !cfg!(test) && !learn::own_asks::held_at(learn::own_asks::Ask::SecondLook, "api::goal::learn_page") {
-        let (n, who, url, goal, first) = (node.clone(), asked_by, page, wanted, route.clone());
+        let (n, who, url, goal, first, second) = (node.clone(), asked_by, page, wanted, route.clone(), walk.clone());
         learn::verification_begins(&url);
         // Work of this ask behind its reply (`asks::spawn_behind`), its walks ending on the ask's stop flag.
         super::asks::spawn_behind("second_look", move || {
@@ -1624,10 +1656,48 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
             while !called(&first.id) && asked.elapsed() < std::time::Duration::from_secs(90) {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            learn::verify_learned(&n.walks, &url, &goal, &who, &walk, &first, Some(&n))
+            learn::verify_learned(&n.walks, &url, &goal, &who, &second, &first, Some(&n))
         });
     }
-    Ok((route, by))
+    Ok((route, by, walk))
+}
+
+/// Who answered a learn's first reply when the walk did: the browser, for the value asked (`picked_by`, as a
+/// confirming browse's reply says it). The route stands on that one sighting until its own first call confirms it.
+pub(super) const BY_THE_WALK: &str = "the browser, for this value";
+
+/// The route's own first call, made behind the reply the walk answered (`learn::walks_answer`): its confirmation by
+/// use. Work of the ask (`asks::spawn_behind`: bounded by its wall, ended with its stop flag). A route that does not
+/// answer on its own (a failed call, or an answer that is not the page's, `unanswered`) is judged wrong for the page
+/// where the next ask reads it (`first_call_judged`), so it is never served warm for it: the page is walked again.
+fn first_call_behind(node: &Arc<Node>, a: &Agent, route: &store::Route, inputs: &HashMap<String, String>, fields: &[String], url: &str, subject: &[String]) {
+    let (n, a, route, inputs, fields, url, subject) = (node.clone(), a.clone(), route.clone(), inputs.clone(), fields.to_vec(), url.to_string(), subject.to_vec());
+    let rt = tokio::runtime::Handle::current();
+    super::asks::spawn_behind("first_call", move || {
+        if unbrowse_learn::mint::stop_flag().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return;
+        }
+        let called = rt.block_on(do_call_fields(&n, &a, route.id.clone(), inputs.clone(), fields));
+        let ask = Asked { url: &url, goal: &route.what, subject: &subject, reworded: false, sibling: false, given: &inputs };
+        let why = match &called {
+            Ok(r) => unanswered(r, &route, &ask).map(|w| w.as_str().unwrap_or("its answer is not the page's").to_string()),
+            Err((_, e)) => Some(e.clone()),
+        };
+        eprintln!("   [confirm] {}: its first call, behind the reply: {}", route.id, why.as_deref().map_or("answered on its own".to_string(), |w| format!("didn't answer on its own: {w}")));
+        first_call_judged(&route.id, &url, why.as_deref());
+    });
+}
+
+/// Writes what the route's first call behind the reply came to where the next ask of the page reads it: a call that
+/// didn't answer on its own (`why`) judges the route wrong for the page (`store::WrongPage`, by the node), so the
+/// next ask is not served by it warm; one that answered leaves the route as it stands.
+pub(super) fn first_call_judged(route_id: &str, url: &str, why: Option<&str>) {
+    let (Some(why), Some(page)) = (why, store::page_key(url)) else { return };
+    let _ = store::update_route(route_id, |r| {
+        let kept: Vec<store::WrongPage> = r.judged.wrong.iter().filter(|w| !r.same_page(&w.page, &page)).cloned().collect();
+        r.judged.wrong = kept;
+        r.judged.wrong.push(store::WrongPage { page: page.clone(), why: format!("its first call didn't answer on its own: {why}"), by: "the node".into(), at: store::now() });
+    });
 }
 
 /// The reply to a learn whose only reader of the answer is the page's own code, on a machine that runs none
@@ -1658,6 +1728,15 @@ pub(super) fn elsewhere(why: &str) -> Value {
     v
 }
 
+/// The reply to a walk whose own answer lists nothing for the value (`Unlearned::Nothing`): the site answered, with
+/// nothing for it, and no route was kept. `answered_empty`, from `learn.nothing`.
+pub(super) fn nothing(why: &str) -> Value {
+    let mut v = json!({ "how": "nothing", "why": why });
+    let (outcome, from) = Unlearned::Nothing(why.to_string()).outcome();
+    Said::new(outcome, from).put(&mut v);
+    v
+}
+
 /// Pages a test makes slow, as a walk is: a do of one of them works for as long as it is told (or, told no time, until
 /// its ask's stop flag is set), saying it walks, and answers as a learned route would. Nothing is walked or opened.
 #[cfg(test)]
@@ -1668,6 +1747,8 @@ pub(crate) mod slow {
     #[derive(Default)]
     pub(crate) struct Slow {
         takes: Option<std::time::Duration>,
+        /// What the walk found, when it found nothing for the value (`Unlearned::Nothing`): the reply is that.
+        nothing: Option<String>,
         /// How many dos of the page started.
         pub(crate) started: AtomicUsize,
         /// Whether one saw its ask's stop flag set.
@@ -1685,6 +1766,13 @@ pub(crate) mod slow {
         slow
     }
 
+    /// Makes a do of `url` a walk that finds nothing for its value, said `why`.
+    pub(crate) fn finds_nothing(url: &str, why: &str) -> Arc<Slow> {
+        let slow = Arc::new(Slow { takes: Some(std::time::Duration::ZERO), nothing: Some(why.to_string()), ..Slow::default() });
+        PAGES.locked().push((url.to_string(), slow.clone()));
+        slow
+    }
+
     pub(super) async fn run(url: &str) -> Option<Result<Value, Failed>> {
         let slow = PAGES.locked().iter().find(|(u, _)| u == url).map(|(_, s)| s.clone())?;
         slow.started.fetch_add(1, Ordering::SeqCst);
@@ -1698,6 +1786,9 @@ pub(crate) mod slow {
                 return Some(Err(Failed::new(StatusCode::REQUEST_TIMEOUT, "the walk stopped: its ask gave up", Said::new(Outcome::Stopped, "ask.stop"))));
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if let Some(why) = &slow.nothing {
+            return Some(Ok(super::nothing(why)));
         }
         Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))
     }

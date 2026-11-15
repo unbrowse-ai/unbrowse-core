@@ -669,6 +669,27 @@ fn a_read_goal_that_finds_a_judged_write_leaves_the_verdict() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A learn's first reply is the walk's answer; the route's own first call runs behind it. A first call that didn't
+/// answer on its own is written where the next ask of the page reads it: the route is judged wrong for that page and
+/// is not served warm for it (the page is walked again); one that answered leaves the route as it stands. Another
+/// page of the same route is not judged by it.
+#[test]
+fn a_first_call_behind_the_reply_that_didnt_answer_keeps_the_route_from_serving_the_page_warm() {
+    let home = store::scratch_home("first-call-behind");
+    store::use_home(&home);
+    store::save_route(&route("learned", "shop.example", "list items", &[])).unwrap();
+    let page = "https://shop.example/search?q=lamp";
+    goal::first_call_judged("learned", page, None);
+    assert!(store::load_route("learned").unwrap().wrong_for(page).is_none(), "answered on its own: stands");
+    goal::first_call_judged("learned", page, Some("the site answered 403"));
+    let judged = store::load_route("learned").unwrap();
+    let wrong = judged.wrong_for(page).expect("judged wrong for the page");
+    assert!(wrong.why.contains("first call didn't answer on its own") && wrong.why.contains("403"), "{}", wrong.why);
+    assert!(judged.wrong_for("https://shop.example/").is_none(), "another page is not judged by it");
+    assert_eq!(super::goal::BY_THE_WALK, "the browser, for this value", "said as a confirming browse's reply says it");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A verdict the node refuses changes nothing: a retired route stays retired, out of what `unbrowse_do` finds.
 #[test]
 fn a_refused_verdict_leaves_a_retired_route_retired() {
@@ -3413,6 +3434,21 @@ fn a_value_the_site_sent_elsewhere_is_told_apart_from_an_empty_list() {
     let mut empty = json!({ "ok": true, "data": { "q": "zqxv", "results": [] } });
     crate::outcome::answered_with(&mut empty, &["zqxv".to_string()]);
     assert_eq!((empty["outcome"].as_str(), empty["outcome_from"].as_str()), (Some("answered_empty"), Some("call.data")), "an empty list is read by its own reader: {empty}");
+}
+
+/// A first walk of a value the site has nothing for keeps no route (`Unlearned::Nothing`): the reply says the site's
+/// answer, nothing for it, as `answered_empty` from `learn.nothing`, with its ask, and carries no records.
+#[test]
+fn a_learn_that_found_nothing_replies_answered_empty_with_its_ask_and_no_records() {
+    let (home, rt, node, headers) = node_with_a_token("learn-found-nothing");
+    let page = "https://slow.example/search?q=zqxvkjwpf";
+    goal::slow::finds_nothing(page, "the walk's answer lists nothing for zqxvkjwpf: the site has nothing for that value");
+    let (v, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "items matching this search", "url": page, "wait_ms": 3000 }));
+    assert_eq!((v["outcome"].as_str(), v["outcome_from"].as_str(), v["how"].as_str()), (Some("answered_empty"), Some("learn.nothing"), Some("nothing")), "{v}");
+    assert!(v["ask"].as_str().is_some_and(|a| a.starts_with("ask_")), "{v}");
+    assert!(v.get("result").is_none() && v.get("route").is_none(), "no records, no route: {v}");
+    assert!(!crate::learn::Unlearned::Nothing(String::new()).for_hands(), "nothing for the value is no page for hands");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// A learn whose only reader of the answer is the page's own code, on a machine with no runtime: no route, said as the
