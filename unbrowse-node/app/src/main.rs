@@ -163,7 +163,8 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     }
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+    // Read once a run: every vault secret is sealed under this key, so a read per use could ask the owner per use.
+    Ok(Box::new(unbrowse_core::Remembered::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?)))
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
