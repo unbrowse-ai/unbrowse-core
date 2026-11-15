@@ -669,6 +669,27 @@ fn a_read_goal_that_finds_a_judged_write_leaves_the_verdict() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A learn's first reply is the walk's answer; the route's own first call runs behind it. A first call that didn't
+/// answer on its own is written where the next ask of the page reads it: the route is judged wrong for that page and
+/// is not served warm for it (the page is walked again); one that answered leaves the route as it stands. Another
+/// page of the same route is not judged by it.
+#[test]
+fn a_first_call_behind_the_reply_that_didnt_answer_keeps_the_route_from_serving_the_page_warm() {
+    let home = store::scratch_home("first-call-behind");
+    store::use_home(&home);
+    store::save_route(&route("learned", "shop.example", "list items", &[])).unwrap();
+    let page = "https://shop.example/search?q=lamp";
+    goal::first_call_judged("learned", page, None);
+    assert!(store::load_route("learned").unwrap().wrong_for(page).is_none(), "answered on its own: stands");
+    goal::first_call_judged("learned", page, Some("the site answered 403"));
+    let judged = store::load_route("learned").unwrap();
+    let wrong = judged.wrong_for(page).expect("judged wrong for the page");
+    assert!(wrong.why.contains("first call didn't answer on its own") && wrong.why.contains("403"), "{}", wrong.why);
+    assert!(judged.wrong_for("https://shop.example/").is_none(), "another page is not judged by it");
+    assert_eq!(super::goal::BY_THE_WALK, "the browser, for this value", "said as a confirming browse's reply says it");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A verdict the node refuses changes nothing: a retired route stays retired, out of what `unbrowse_do` finds.
 #[test]
 fn a_refused_verdict_leaves_a_retired_route_retired() {

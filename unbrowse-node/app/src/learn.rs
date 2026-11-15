@@ -4861,6 +4861,14 @@ fn heard_after(first: &store::Heard, second: &store::Heard) -> store::Heard {
     }
 }
 
+/// What the walk `id` that taught `route` answered the ask with, for the values `given` (`confirm::walks_answer`):
+/// None where the walk is gone or made no answered call of the route.
+pub fn walks_answer(walks: &Walks, id: &str, route: &Route, given: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let guard = walks.0.locked();
+    let walk = guard.get(id)?;
+    confirm::walks_answer(route, &walk.trace, given)
+}
+
 pub fn verify_learned(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, first: &Route, node: Option<&crate::Node>) {
     // A held second look walks nothing, and the site's mark is cleared as the end of a look clears it, for a caller
     // that marked it before asking.
