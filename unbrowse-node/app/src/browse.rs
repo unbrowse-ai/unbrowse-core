@@ -188,6 +188,10 @@ fn sweep(site: &str, tab: Option<&str>) {
             closed(&sockets(), site);
             OPENED.locked().retain(|s| s != site);
             let sessions: Vec<String> = TABS.locked().iter().filter(|h| h.site == site && !h.session.is_empty()).map(|h| h.session.clone()).collect();
+            // Each session hears why its page went, as when only its tab closes, not "open a page first".
+            for session in &sessions {
+                tab_taken(site, &tab_of(session), Gone::Idled);
+            }
             TABS.locked().retain(|h| h.site != site);
             scripts_closed(site, None);
             for session in sessions {
@@ -199,14 +203,39 @@ fn sweep(site: &str, tab: Option<&str>) {
     for t in going {
         if run(site, None, &["tab", "close", t.as_str()]).is_ok_and(|o| o.status.success()) {
             let idled = open.iter().any(|(l, idle)| *l == t && *idle >= TAB_IDLE);
-            tab_taken(site, &t, idled);
+            tab_taken(site, &t, if idled { Gone::Idled } else { Gone::Room });
         }
     }
 }
 
-/// The node closed `tab` of `site` itself: nobody asked, so its session is told at its next command (`tab_taken_from`),
-/// and everything noted of it goes.
-fn tab_taken(site: &str, tab: &str, idled: bool) {
+/// Why a session's tab went without the session closing it: what the session hears at its next command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+    /// The node closed it: it went [`TAB_IDLE`] without a command.
+    Idled,
+    /// The node closed it: the site's browser needed room for another session's.
+    Room,
+    /// Someone closed it outside the node: by hand in the browser's window, or the page closed itself.
+    ByHand,
+    /// The site's whole browser stopped outside the node: it crashed, or its window was closed.
+    Stopped,
+}
+
+impl Gone {
+    /// What the session hears, after "your tab in <site>'s browser was closed".
+    fn why(self, site: &str) -> String {
+        match self {
+            Gone::Idled => format!("it went {} minutes without a command", TAB_IDLE.as_secs() / 60),
+            Gone::Room => format!("it was the one unused longest when {site}'s browser, which holds {TABS_PER_SITE}, needed room for another session"),
+            Gone::ByHand => "it was closed outside the node, by hand in the browser's window or by the page itself".to_string(),
+            Gone::Stopped => format!("{site}'s browser stopped (it crashed, or its window was closed)"),
+        }
+    }
+}
+
+/// The node closed `tab` of `site` itself, or found it gone: nobody asked, so its session is told at its next command
+/// (`tab_taken_from`), and everything noted of it goes.
+fn tab_taken(site: &str, tab: &str, gone: Gone) {
     let mut tabs = TABS.locked();
     let session = tabs.iter().find(|h| h.site == site && h.tab == tab).map(|h| h.session.clone()).unwrap_or_default();
     tabs.retain(|h| !(h.site == site && h.tab == tab));
@@ -216,10 +245,10 @@ fn tab_taken(site: &str, tab: &str, idled: bool) {
         forget_session(site, &session);
         forget_learned(site, &session);
     }
-    let why = if idled { format!("went {} minutes without a command", TAB_IDLE.as_secs() / 60) } else { format!("was the one unused longest when {site}'s browser, which holds {TABS_PER_SITE}, needed room for another session") };
+    let why = gone.why(site);
     let mut taken = TAKEN.locked();
     taken.retain(|(t, _)| t != tab);
-    taken.push((tab.to_string(), format!("this session's tab in {site}'s browser was closed: it {why}. Its page is gone: open the page again")));
+    taken.push((tab.to_string(), format!("your tab was closed: this session's tab in {site}'s browser is gone, because {why}. Its page is gone with it: open the page again")));
     let n = taken.len();
     if n > TAKEN_KEPT {
         taken.drain(..n - TAKEN_KEPT);
@@ -229,7 +258,10 @@ fn tab_taken(site: &str, tab: &str, idled: bool) {
         at: store::now(),
         who: "Node".into(),
         site: site.to_string(),
-        what: format!("Closed a tab that {why}"),
+        what: match gone {
+            Gone::Idled | Gone::Room => format!("Closed a tab: {why}"),
+            Gone::ByHand | Gone::Stopped => format!("Found a session's tab gone: {why}"),
+        },
         kind: "browse".into(),
         result: "done".into(),
         ms: None,
@@ -291,10 +323,38 @@ pub fn sweep_idle() {
         let gate = gate(&format!("site:{site}"));
         let turn = hold(&gate, std::time::Duration::ZERO);
         if turn.is_some() && !running(&site) {
-            browser_gone(&site);
+            browser_stopped(&site);
             forget_learned(&site, "");
         }
     }
+}
+
+/// `site`'s browser stopped with nobody asking (a crash, its window closed): each session that had a tab in it hears
+/// so at its next command, not "open a page first", and what the node noted of the browser goes.
+fn browser_stopped(site: &str) {
+    let tabs: Vec<String> = TABS.locked().iter().filter(|h| h.site == site && !h.session.is_empty()).map(|h| h.tab.clone()).collect();
+    for tab in tabs {
+        tab_taken(site, &tab, Gone::Stopped);
+    }
+    browser_gone(site);
+}
+
+/// Whether `session`'s tab on `site`, which the node noted open, is gone since its last command, and why: the site's
+/// browser stopped, or the tab isn't among the browser's own. Without this the command would make a new, empty tab
+/// under the same name and answer from it ("about:blank") as if nothing had happened. Opening a page, or closing,
+/// needs no tab; a browser that can't list its tabs is taken at its word.
+fn tab_gone(site: &str, session: &str, args: &[String], running: impl Fn() -> bool, labels: impl Fn() -> Option<Vec<String>>) -> Option<Gone> {
+    if matches!(args.first().map(String::as_str), Some("open" | "goto" | "navigate" | "close")) || session == HEAL {
+        return None;
+    }
+    let tab = tab_of(session);
+    if !TABS.locked().iter().any(|h| h.site == site && h.tab == tab && h.session == session) {
+        return None;
+    }
+    if !running() {
+        return Some(Gone::Stopped);
+    }
+    labels().filter(|l| !l.contains(&tab)).map(|_| Gone::ByHand)
 }
 
 /// Forgets what the node noted of `session` on `site`: its tab there has closed.
@@ -1268,11 +1328,36 @@ fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(Strin
     let site = match (&opened, site.filter(|s| !s.trim().is_empty())) {
         (Some(u), _) => u.host_str().map(site_of),
         (None, Some(s)) => Some(site_of(s.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(s))),
-        (None, None) => LAST.locked().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone()),
+        (None, None) => LAST.locked().iter().find(|(w, _)| w == session).map(|(_, s)| s.clone()).or_else(|| tab_found(session)),
     }
     .filter(|s| !s.is_empty())
-    .ok_or_else(|| tab_taken_from(&tab_of(session), args).unwrap_or_else(|| "open a page first: [\"open\", \"https://…\"]".to_string()))?;
+    .ok_or_else(|| {
+        tab_taken_from(&tab_of(session), args).unwrap_or_else(|| {
+            "open a page first: [\"open\", \"https://…\"]. This session has no tab open in any of the node's browsers: it never opened a page, or closed it".to_string()
+        })
+    })?;
     Ok((site, opened))
+}
+
+/// The site whose running browser has `session`'s tab open, when the node has no note of the site (it restarted since:
+/// its notes were in memory, and the browsers outlived it). Asks only the browsers already running, and starts none.
+fn tab_found(session: &str) -> Option<String> {
+    let tab = tab_of(session);
+    let sites = OPENED.locked().clone();
+    sites.into_iter().find(|site| running(site) && tab_labels(site).is_some_and(|l| l.contains(&tab)))
+}
+
+/// A command that failed because the page it ran on left under it, said with what to do: the browser's words
+/// ("Inspected target navigated or closed") read as if the tab had gone, and agents opened the page again, or gave up.
+/// Measured on the Deck's sessions: each such failure was a script that clicked a link, sent a form or set
+/// `location` and then waited for an answer from the page it had left; the tab was open, on the new page.
+fn left_while_running(said: String) -> String {
+    if !said.contains("Inspected target navigated or closed") {
+        return said;
+    }
+    format!(
+        "{said}: the page went to another page while the command ran (a script that clicks a link, sends a form or sets location ends there), so this command's answer is lost. Your tab is still open, on the page it went to: read it with [\"get\", \"url\"] or [\"snapshot\", \"-i\"]. To move to another page and read it, move in one command and read in the next"
+    )
 }
 
 /// Whether a page's address is this machine: a loopback or unspecified address, or a name under `localhost`, which
@@ -1319,6 +1404,13 @@ fn browsed(session: &str, site: &str) {
 /// it once no other session has a tab there.
 pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Result<String, String> {
     let (site, opened) = site_for(args, site, session)?;
+    if let Some(gone) = tab_gone(&site, session, args, || running(&site), || tab_labels(&site)) {
+        if gone == Gone::Stopped {
+            browser_stopped(&site);
+        } else {
+            tab_taken(&site, &tab_of(session), gone);
+        }
+    }
     if let Some(why) = tab_taken_from(&tab_of(session), args) {
         return Err(why);
     }
@@ -1396,7 +1488,7 @@ pub fn act(args: &[String], site: Option<&str>, who: &str, session: &str) -> Res
         note: (!out.ok).then(|| err.chars().take(200).collect()),
     });
     if !out.ok {
-        return Err(if err.is_empty() { text } else { err });
+        return Err(left_while_running(if err.is_empty() { text } else { err }));
     }
     if let (Some("fill" | "type"), Some(value)) = (args.first().map(String::as_str), args.get(2).filter(|v| v.trim().len() >= 2)) {
         let mut typed = TYPED.locked();
@@ -2483,6 +2575,47 @@ mod tests {
         assert!(!browser_went(false, true), "still running, every hold stands");
     }
 
+    /// UNB-145: a tab closed outside the node (by hand in the window, or by the page) and a browser that stopped are
+    /// said to the session in those words at its next command, where it used to get a new, empty tab ("about:blank")
+    /// or "open a page first". Opening a page moves on.
+    #[test]
+    fn a_session_hears_its_tab_was_closed_by_hand_or_its_browser_stopped() {
+        let home = short_home("byhand");
+        let (site, session) = ("byhand.example", "1:byhand");
+        let tab = tab_of(session);
+        let (up, down) = (|| true, || false);
+        in_front(site, session);
+        browsed(session, site);
+        let others = || Some(vec![tab_of("2:other")]);
+        let mine = || Some(vec![tab.clone(), tab_of("2:other")]);
+        assert_eq!(tab_gone(site, session, &args(&["snapshot", "-i"]), up, mine), None, "its tab is there");
+        assert_eq!(tab_gone(site, session, &args(&["snapshot", "-i"]), up, || None), None, "a browser that can't list its tabs is taken at its word");
+        assert_eq!(tab_gone(site, session, &args(&["open", "https://byhand.example/"]), up, others), None, "opening needs no tab");
+        assert_eq!(tab_gone(site, session, &args(&["close"]), up, others), None);
+        assert_eq!(tab_gone(site, "9:never", &args(&["get", "url"]), up, others), None, "a session with no tab noted has nothing to lose");
+        assert_eq!(tab_gone(site, session, &args(&["get", "url"]), up, others), Some(Gone::ByHand));
+        assert_eq!(tab_gone(site, session, &args(&["get", "url"]), down, mine), Some(Gone::Stopped));
+        tab_taken(site, &tab, Gone::ByHand);
+        let said = tab_taken_from(&tab, &args(&["get", "url"])).expect("told");
+        assert!(said.starts_with("your tab was closed: ") && said.contains("by hand") && said.contains("open the page again"), "{said}");
+        assert_eq!(tab_taken_from(&tab, &args(&["open", "https://byhand.example/"])), None, "opening a page moves on");
+        // A browser that stopped by itself: every session with a tab there hears it, and none hears "open a page first".
+        in_front(site, session);
+        browsed(session, site);
+        browser_stopped(site);
+        let said = act(&args(&["snapshot", "-i"]), None, "agent", session).unwrap_err();
+        assert!(said.starts_with("your tab was closed: ") && said.contains("browser stopped"), "{said}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// UNB-145: an eval whose script took the page elsewhere says the tab is still open and how to read the new page.
+    #[test]
+    fn a_page_that_left_under_a_command_says_the_tab_is_still_open() {
+        let said = left_while_running("✗ CDP error (Runtime.evaluate): Inspected target navigated or closed".into());
+        assert!(said.contains("Your tab is still open") && said.contains("[\"get\", \"url\"]"), "{said}");
+        assert_eq!(left_while_running("✗ Unknown ref: e3".into()), "✗ Unknown ref: e3");
+    }
+
     /// A tab the node closed itself is said to its session, by the command that would otherwise have found a new, empty
     /// tab under the same name, until it opens another page.
     #[test]
@@ -2492,14 +2625,14 @@ mod tests {
         let tab = tab_of(session);
         in_front(site, session);
         browsed(session, site);
-        tab_taken(site, &tab, false);
+        tab_taken(site, &tab, Gone::Room);
         let said = tab_taken_from(&tab, &args(&["snapshot"])).expect("told");
         assert!(said.contains("room") && said.contains("open the page again"), "{said}");
         assert!(act(&args(&["snapshot"]), None, "agent", session).unwrap_err().contains("closed"), "with no last site left, the same");
         assert!(tab_taken_from(&tab, &args(&["get", "url"])).is_some(), "until it moves on");
         assert_eq!(tab_taken_from(&tab, &args(&["open", "https://taken.example/"])), None);
         assert_eq!(tab_taken_from(&tab, &args(&["snapshot"])), None);
-        tab_taken(site, &tab, true);
+        tab_taken(site, &tab, Gone::Idled);
         assert!(tab_taken_from(&tab, &args(&["snapshot"])).unwrap().contains("without a command"));
         let _ = std::fs::remove_dir_all(home);
     }
