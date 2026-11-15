@@ -187,7 +187,7 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     // The first walk's answer to the call, as the route reads it: what a page for the new value is held beside, its
     // links that both carry being the page's frame (`answer::lists_nothing_beside`).
     let old_read = there.and_then(|(a, i)| as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())));
-    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref());
+    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref()) || nothing_at_its_records(route, read);
     if ours.is_empty() {
         // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
         if nothing(answer) && nothing(&walked) {
@@ -301,6 +301,25 @@ pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool
     !there(data, &path)
 }
 
+/// Whether `data`, an answer of `route`, holds nothing where the route's records were seen (`Heard::records_at`): the
+/// place is missing ([`lacks_its_records`]) or every list there is empty. Whatever else it holds (the page's copy, its
+/// filters, its title naming the value) is no record: such an answer found nothing for the value, and confirms
+/// nothing. False for a route with no place seen.
+pub(crate) fn nothing_at_its_records(route: &Route, data: &serde_json::Value) -> bool {
+    let Some(place) = route.heard.records_at.as_deref() else { return false };
+    fn any_item(v: &serde_json::Value, path: &[&str]) -> bool {
+        match (path.split_first(), v) {
+            (None, serde_json::Value::Array(a)) => !a.is_empty(),
+            (None, _) => false,
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().any(|x| any_item(x, rest)),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().any(|(k, x)| key_name(k) == *name && any_item(x, rest)),
+            _ => false,
+        }
+    }
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    !any_item(data, &path)
+}
+
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
 /// tenth of its lines are its own. A site ranks a page of results afresh for each ask, so two asks of one word may
 /// fill the page's last places with other records; an answer for another word, or another call's, shares little
@@ -349,7 +368,7 @@ fn sighting_found_nothing(first: Option<&Trace>, route: &Route, second: &Trace, 
     let beside = first.and_then(|a| its_calls(route, a).into_iter().find(|&i| held(a, i)).and_then(|i| as_the_route_reads(route, &a.exchanges[i], &learned_on)));
     let asked = asked_of(route, given);
     !held_none
-        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked).is_some_and(|read| found_nothing(&second.exchanges[j], &read, &asked, beside.as_ref())))
+        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked).is_some_and(|read| found_nothing(&second.exchanges[j], &read, &asked, beside.as_ref()) || nothing_at_its_records(route, &read)))
 }
 
 /// Why an answer that found nothing leaves the route unconfirmed.
@@ -1167,6 +1186,36 @@ mod tests {
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "meta": { "title": "Stays in tokyo" } } })), "only the title");
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "earlier": [{ "name": "osaka" }, { "name": "tokyo" }] } })), "the session's earlier searches");
         assert_eq!(records_place(&serde_json::json!({ "title": "osaka" }), &["osaka".into()]), None, "no records, no place");
+    }
+
+    /// A route whose records were seen at a place (a results page's state) is asked a value the site has nothing for:
+    /// the page's state still holds its copy, its filters (a list of named things, the same for every value) and names the value in its heading, its crumbs and its box, with an empty list where the records
+    /// were. That answer found nothing: the verdict cannot tell, the browser's walk is one that found nothing, so the
+    /// route that stands is kept and nothing learned from that walk takes its place (`first_stands`). Before, the
+    /// copy's words read as records and the value said back twice: agreed, and a route of the copy stood.
+    #[test]
+    fn an_answer_with_nothing_where_the_routes_records_were_seen_cannot_tell() {
+        let state = |w: &str, n: usize| {
+            serde_json::json!({ "STATE": {
+                // Other stays for another value, not the same names with the value swapped.
+                "search": { "results": (0..n).map(|k| serde_json::json!({ "name": format!("{w} {} {k}", if w == "brass" { ["harbour flat", "old town loft", "river house"][k % 3] } else { ["garden suite", "hill cabin", "station hostel"][k % 3] }) })).collect::<Vec<_>>() },
+                "copy": { "a": { "label": "Where are you going next" }, "b": { "label": "Deals for the weekend away" }, "c": { "label": "Sign in and save money" } },
+                "filters": [{ "name": "Free cancellation" }, { "name": "Breakfast included" }, { "name": "Swimming pool" }],
+                "searched": { "text": format!("stays for {w}"), "heading": format!("Your search for {w}"), "crumb": format!("Home > Search > {w}"), "box": format!("Destination: {w}"), "share": format!("Share your search for {w} with friends") },
+                "meta": { "title": format!("Stays matching {w}") } } })
+        };
+        let at = |w: &str, n: usize| Trace { exchanges: vec![call(&format!("https://shop.example/api/search?q={w}"), &state(w, n).to_string())], inputs: Vec::new() };
+        let mut r = route();
+        r.heard.records_at = records_place(&state("brass", 6), &["brass".into()]);
+        assert_eq!(r.heard.records_at.as_deref(), Some("STATE/search/results"));
+        let word = "qzxvorb";
+        let (first, second) = (at("brass", 6), at(word, 0));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert!(nothing_at_its_records(&r, &state(word, 0)) && !nothing_at_its_records(&r, &state("glass", 6)));
+        assert_eq!(compared(Some(&first), &r, Ok(&state(word, 0)), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        assert!(sighting_found_nothing(Some(&first), &r, &second, &asked), "the browser's walk for the value found nothing");
+        // Another value with records of its own still agrees.
+        assert_eq!(compared(Some(&first), &r, Ok(&state("glass", 6)), &at("glass", 6), &glass()), Confirmed::Agreed);
     }
 
     /// The route and the browser both answered a word nobody searches for with empty lists and not one line of their
