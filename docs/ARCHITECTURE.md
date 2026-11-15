@@ -269,6 +269,11 @@ deletes nothing — a delete can prompt too and can't be undone. `unbrowse-node 
 secret is sealed now, and `vault tidy --yes` removes each one whose sealed copy opens and holds the same secret.
 `unbrowse-node vault move <site>` (or `move card <label>`, `move --all`) moves on purpose.
 
+*A refusal is said once a run.* If the system refuses an item, or the owner cancels its prompt, the node doesn't ask
+for that item again until it restarts. A site whose vault password can't be read still shows nothing (the node hides
+the vault's passwords in what it shows of a site, and can't hide one it can't read); the reply names the login and
+the one step past it: `unbrowse-node vault move <site>`, approving the one prompt.
+
 *Who reads what.* Listings (`unbrowse_logins`, the window's vault screen, `vault list`) read the indexes only
 (`vault.json`, `cards.json`). Hiding a site's passwords reads that site's logins only, once a run. Filling reads the
 one login or card it fills. Starting the node reads

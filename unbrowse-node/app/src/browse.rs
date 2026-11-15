@@ -453,7 +453,8 @@ const KNOWN_SHORTEST: usize = 4;
 
 /// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled. Fails closed:
 /// a login whose password can't be read can't be hidden, so the caller shows nothing of the site, and is told which
-/// login didn't read. Reads that site's logins only, each once a run: a password read is remembered.
+/// login didn't read and the one step that moves it. Reads that site's logins only, each once a run: a password read
+/// is remembered, and one the system refused is not asked for again this run (`vault::Before`).
 pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), String> {
     let logins = unknown_logins(site);
     if logins.is_empty() {
@@ -465,7 +466,7 @@ pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), 
 
 /// What a site's reply says when a password of the vault for it didn't read.
 fn hidden(site: &str, e: String) -> String {
-    format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be")
+    format!("the node shows nothing of {site} until it can read every password the vault keeps for it, since it hides them in what it shows of the site and can't hide one it can't read: {e}")
 }
 
 pub(crate) fn know_vault_in(site: &str, keep: &crate::vault::Keep, keys: &dyn unbrowse_core::KeyStore, logins: Vec<crate::vault::Ref>) -> Result<(), String> {

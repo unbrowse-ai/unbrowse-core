@@ -194,17 +194,21 @@ impl Items for std::sync::Arc<MemoryItems> {
     }
 }
 
-/// The keystore's items as this run knows them.
+/// The keystore's items as this run knows them: where to read them, and the ones the system already refused. A refused
+/// item is not asked for again in this run, so a cancelled prompt never comes back as another one; the owner moves it
+/// in one step instead ([`Unread`]), and a restart asks once more.
 pub struct Before {
     items: Box<dyn Items>,
+    refused: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl Before {
     pub fn new(items: Box<dyn Items>) -> std::sync::Arc<Before> {
-        std::sync::Arc::new(Before { items })
+        std::sync::Arc::new(Before { items, refused: Default::default() })
     }
 
-    /// The machine's keystore, one for the process. A test build has none: it reads an empty store in memory.
+    /// The machine's keystore, one for the process, so what it refused is remembered across requests. A test build has
+    /// none: it reads an empty store in memory.
     pub fn system() -> std::sync::Arc<Before> {
         static SYSTEM: std::sync::OnceLock<std::sync::Arc<Before>> = std::sync::OnceLock::new();
         #[cfg(not(test))]
@@ -214,11 +218,23 @@ impl Before {
         SYSTEM.get_or_init(made).clone()
     }
 
-    /// The item's secret, or `None`.
+    /// The item's secret, or `None`; asks the system at most once a run for an item it refused.
     fn read(&self, at: &(String, String)) -> Result<Option<String>, String> {
-        self.items.read(&at.0, &at.1)
+        if self.refused.locked().contains(at) {
+            return Err(ASKED_ALREADY.into());
+        }
+        self.items.read(&at.0, &at.1).inspect_err(|_| {
+            self.refused.locked().insert(at.clone());
+        })
+    }
+
+    /// Lets the system be asked again for items it refused: the owner's own `vault move`.
+    fn forget_refusals(&self, ats: &[(String, String)]) {
+        self.refused.locked().retain(|r| !ats.contains(r));
     }
 }
+
+const ASKED_ALREADY: &str = "the system refused it earlier in this run, so the node doesn't ask again";
 
 /// Why a secret the vault has didn't read: the system's keystore wouldn't hand over the item it is still in, or what is
 /// sealed for it is damaged. Never said as "there is none": a login whose secret didn't read is not a login without one.
@@ -241,7 +257,7 @@ impl std::fmt::Display for Unread {
                 } else {
                     (format!("{} for {account} on {site}", slot.label()), format!("unbrowse-node vault move {site}"))
                 };
-                write!(f, "the vault's {whose} is still in the system's keystore from before, and the system didn't hand it over ({why}): `{step}` moves it")
+                write!(f, "the vault's {whose} is still in the system's keystore from before, and the system didn't hand it over ({why}). The node asks for it once a run and won't ask again until it restarts. To move it, run `{step}` and approve the one prompt (Allow or Always Allow): it is then sealed in the vault, and nothing asks for it again")
             }
             Unread::Damaged { slot: Slot::Card, account, .. } => write!(f, "the vault's card {account} is damaged"),
             Unread::Damaged { slot, site, account } => write!(f, "the vault's {} for {account} on {site} is damaged", slot.label()),
@@ -422,7 +438,8 @@ pub struct MoveReport {
 }
 
 /// The owner's `vault move`: seals the secrets `which` names that are still in the system's keystore, asking the
-/// system for each (it may ask the owner, once for each). A secret sealed already is not read from the keystore at all.
+/// system for each (it may ask the owner, once for each). Asks again for an item it refused earlier in this run, since
+/// the owner asked. A secret sealed already is not read from the keystore at all.
 pub fn move_into_sealed(keep: &Keep, which: Which) -> MoveReport {
     let wanted: Vec<Named> = every_secret()
         .into_iter()
@@ -446,6 +463,7 @@ pub fn move_into_sealed(keep: &Keep, which: Which) -> MoveReport {
             }
             Ok(None) => {}
         }
+        keep.before.forget_refusals(&[item(keep.dev, n.slot, &n.site, &n.account), item(!keep.dev, n.slot, &n.site, &n.account)]);
         match keep.find(n.slot, &n.site, &n.account) {
             Ok(Some(_)) if matches!(keep.sealed_secret(n.slot, &n.site, &n.account), Ok(Some(_))) => out.moved.push(n),
             Ok(Some(_)) => out.unread.push((n, "it read from the keystore but couldn't be sealed".into())),
@@ -2453,6 +2471,36 @@ mod one_item {
         crate::browse::know_vault_in(site, &fresh, &keys, logins).unwrap();
         assert_eq!(items.asks(), 2, "a fresh run reads them sealed");
         assert!(items.holds(true, Slot::Password, "another-site.example", "me") && sealed_count() == 2, "the other site's login wasn't read");
+    }
+
+    /// A refused item (the owner cancelled the prompt) is asked for once a run: the next request says the same, typed,
+    /// with the one step that moves it, and the system is not asked again. The owner's `vault move` asks once more; after
+    /// that nothing does.
+    #[test]
+    fn a_refused_item_is_asked_once_a_run_and_said_with_the_one_step() {
+        let (keys, items, keep) = moving();
+        let site = "refused-once.example";
+        index(&[stored(site, "me", false)]);
+        items.keep(true, Slot::Password, site, "me", "made-up-password-15");
+        items.refuse(true, Slot::Password, site, "me");
+        let first = crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site)).unwrap_err();
+        assert_eq!(items.asks(), 1);
+        for said in [&first, &crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site)).unwrap_err()] {
+            assert!(said.contains(&format!("shows nothing of {site}")), "{said}");
+            assert!(said.contains(&format!("password for me on {site}")), "says which login: {said}");
+            assert!(said.contains(&format!("unbrowse-node vault move {site}")) && said.contains("Always Allow"), "and the one step: {said}");
+            assert!(!said.contains("made-up-password-15"));
+        }
+        assert_eq!(items.asks(), 1, "the system isn't asked again this run");
+        assert!(matches!(keep.find(Slot::Password, site, "me"), Err(Unread::Refused { .. })));
+
+        // The owner approves the prompt their own move raises.
+        items.refuse.locked().clear();
+        let moved = move_into_sealed(&keep, Which::Site(site));
+        assert_eq!((moved.moved.len(), moved.unread.len()), (1, 0), "{moved:?}");
+        assert_eq!(items.asks(), 2, "the refused read, and the owner's move");
+        crate::browse::know_vault_in(site, &keep, &keys, crate::browse::unknown_logins(site)).unwrap();
+        assert_eq!(items.asks(), 2, "sealed now: nothing asks");
     }
 
     /// `vault move` for a site reads only that site's secrets not yet sealed, and says each by name.
