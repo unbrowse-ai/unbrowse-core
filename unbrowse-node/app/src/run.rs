@@ -63,7 +63,9 @@ pub struct CallResult {
 /// context. An answer over it is cut down, the fields the caller named kept first, never silently: the reply's
 /// `truncated` says which lists and texts were cut, how many of each were kept, the field paths under them to name
 /// for less, the next page's inputs, and where the whole answer was kept, and the reply answers `answered_cut`. The
-/// fields a reply leaves out by default (`fields.more`, `fields.copies`) are no cut: that reply still answers.
+/// fields a reply leaves out by default (`fields.more`, `fields.copies`) are no cut: that reply still answers. The
+/// ceiling is hard and holds the whole reply as the agent is handed it: where even the fields kept don't fit beside
+/// what the reply says around them, records are cut too, whole ones from the front (`held_to_ceiling`).
 pub const REPLY_BUDGET: usize = 32 * 1024;
 
 /// A list or a text the reply cut: at its JSON pointer in `data`, `kept` of its `total` items or characters.
@@ -100,6 +102,13 @@ impl Truncated {
     fn of(route: &str, (kept_bytes, total_bytes, cuts, all): (usize, usize, Vec<Cut>, serde_json::Value), next_page: Option<HashMap<String, String>>) -> Truncated {
         let whole = keep_whole(route, &all);
         let left_out = left_out(&all, &cuts);
+        Truncated::said(kept_bytes, total_bytes, cuts, whole, left_out, next_page, &all)
+    }
+
+    /// The same, its note written: how big the answer is, the records the outermost cut list kept of how many, and
+    /// each way to have the rest that there is: fewer fields (when more than one is under the cut), the next page,
+    /// the whole answer's file, a narrower ask.
+    fn said(kept_bytes: usize, total_bytes: usize, cuts: Vec<Cut>, whole: Option<String>, left_out: Vec<String>, next_page: Option<HashMap<String, String>>, all: &serde_json::Value) -> Truncated {
         let mut ask = Vec::new();
         // One field under the cut is no fewer to name: its next page, or the whole answer, has the rest.
         if left_out.len() > 1 {
@@ -115,13 +124,147 @@ impl Truncated {
         }
         ask.push("ask the route for less: a smaller page or a narrower query".to_string());
         let ask = format!(" To have what was left out: {}.", ask.join("; or "));
+        let records = cuts
+            .iter()
+            .find(|c| c.unit == "items")
+            .map(|c| {
+                let at = pointer_path(all, &c.at);
+                format!(" The reply kept {} of {} records{}, each whole.", c.kept, c.total, if at.is_empty() { String::new() } else { format!(" ({at})") })
+            })
+            .unwrap_or_default();
         let note = format!(
-            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{ask}",
+            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{records}{ask}",
             total_bytes / 1024,
             REPLY_BUDGET / 1024,
         );
         Truncated { kept_bytes, total_bytes, cuts, whole, left_out, next_page, note }
     }
+}
+
+/// A reply as it leaves the node, held to `REPLY_BUDGET` whole: its text, as an agent is handed it (compact JSON, the
+/// MCP text and the HTTP body alike), never over the ceiling. Each answer in it (an object with `ok` and `data`: a
+/// call's reply, a do's `result`, each page of several) carries its data cut to the ceiling already, and the reply
+/// around it (the fields it lists, the route, the notes, what was cut) is more: where that takes the reply over, the
+/// answers are cut again, each by its share of what is over, whole records kept from the front (`fit`). What was cut
+/// is said as any cut is (`truncated`: the records kept of how many, the field paths under them, the next page's
+/// inputs, the whole answer's file), and an answer that answered says `answered_cut`.
+pub(crate) fn held_to_ceiling(reply: &mut serde_json::Value) {
+    // Room for what a cut adds to the reply (its `truncated`, the note) beside what is over.
+    const SAYING: usize = 2048;
+    let mut answers = false;
+    for _ in 0..8 {
+        let over = size(reply).saturating_sub(REPLY_BUDGET);
+        if over == 0 {
+            return;
+        }
+        let mut at = Vec::new();
+        answers_in(reply, String::new(), &mut at);
+        let sizes: Vec<usize> = at.iter().map(|p| reply.pointer(p).map(|a| size(&a["data"])).unwrap_or(0)).collect();
+        let sum: usize = sizes.iter().sum();
+        if sum == 0 {
+            break;
+        }
+        answers = true;
+        let mut cut = false;
+        for (p, s) in at.iter().zip(&sizes) {
+            let share = ((over + SAYING) as u128 * *s as u128 / sum as u128) as usize + 1;
+            let from = match p.as_str() {
+                "" => "call.truncated",
+                "/result" => "result.truncated",
+                _ => "truncated",
+            };
+            let this = reply.pointer_mut(p).is_some_and(|answer| cut_again(answer, s.saturating_sub(share), from));
+            // The reply's own outcome is its answer's, when it has one answer (a call, a do's result).
+            if this && p == "/result" {
+                said_cut(reply, from);
+            }
+            cut |= this;
+        }
+        if !cut {
+            break;
+        }
+    }
+    if answers && size(reply) > REPLY_BUDGET {
+        eprintln!("reply: {} bytes over the ceiling, none of them an answer's data", size(reply) - REPLY_BUDGET);
+    }
+}
+
+/// The JSON pointers of the answers in `v` (objects with `ok` and `data`), outermost first; an answer's data is not
+/// looked in.
+fn answers_in(v: &serde_json::Value, at: String, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("ok").is_some_and(serde_json::Value::is_boolean) && o.get("data").is_some_and(|d| !d.is_null()) {
+                out.push(at);
+                return;
+            }
+            for (k, x) in o {
+                answers_in(x, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| answers_in(x, format!("{at}/{i}"), out)),
+        _ => {}
+    }
+}
+
+/// An answer that answered says it was cut, as `from` read it; one that came to anything else keeps what it said.
+fn said_cut(answer: &mut serde_json::Value, from: &str) {
+    if matches!(answer["outcome"].as_str(), Some("answered" | "answered_empty")) {
+        answer["outcome"] = serde_json::json!(crate::outcome::Outcome::AnsweredCut.word());
+        answer["outcome_from"] = serde_json::json!(from);
+    }
+}
+
+/// `answer`'s data cut again to `budget` (`fit`, whole records from the front), its `truncated` saying the cuts of
+/// both times against the answer as it was whole: what each list held, the answer's whole size, its file; an answer
+/// that answered says `answered_cut`, read by `from`. False when nothing could be cut.
+fn cut_again(answer: &mut serde_json::Value, budget: usize, from: &str) -> bool {
+    let data = answer["data"].take();
+    let before = size(&data);
+    let mut cuts = Vec::new();
+    let kept = fit(data.clone(), budget, "", "", &[], &mut cuts);
+    if size(&kept) >= before || cuts.is_empty() {
+        answer["data"] = data;
+        return false;
+    }
+    let old = answer.get("truncated").filter(|t| !t.is_null()).cloned();
+    let old_cuts: Vec<Cut> = old
+        .as_ref()
+        .and_then(|t| t["cuts"].as_array())
+        .map(|cs| {
+            cs.iter()
+                .filter_map(|c| {
+                    let unit = match c["unit"].as_str()? {
+                        "items" => "items",
+                        "chars" => "chars",
+                        _ => return None,
+                    };
+                    Some(Cut { at: c["at"].as_str()?.to_string(), kept: c["kept"].as_u64()? as usize, total: c["total"].as_u64()? as usize, unit })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A list cut before holds what it held whole; one cut first now held what the reply had of it.
+    let mut merged: Vec<Cut> = cuts.iter().map(|c| Cut { total: old_cuts.iter().find(|o| o.at == c.at && o.unit == c.unit).map_or(c.total, |o| o.total), ..c.clone() }).collect();
+    let earlier: Vec<Cut> = old_cuts.into_iter().filter(|o| !cuts.iter().any(|c| c.at == o.at) && kept.pointer(&o.at).is_some()).collect();
+    merged.extend(earlier);
+    merged.truncate(20);
+    let whole = old.as_ref().and_then(|t| t["whole"].as_str().map(String::from)).or_else(|| keep_whole(answer["route_id"].as_str().unwrap_or("reply"), &data));
+    let mut out = left_out(&data, &cuts);
+    for p in old.as_ref().and_then(|t| t["left_out"].as_array()).into_iter().flatten().filter_map(|p| p.as_str()) {
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    }
+    out.truncate(unbrowse_learn::fields::MORE_LISTED);
+    let pages = |v: &serde_json::Value| v.as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect::<HashMap<String, String>>()).filter(|m| !m.is_empty());
+    let next_page = old.as_ref().and_then(|t| pages(&t["next_page"])).or_else(|| pages(&answer["more"]));
+    let total_bytes = old.as_ref().and_then(|t| t["total_bytes"].as_u64()).map_or(before, |b| b as usize);
+    let t = Truncated::said(size(&kept), total_bytes, merged, whole, out, next_page, &data);
+    answer["data"] = kept;
+    answer["truncated"] = serde_json::to_value(&t).unwrap_or_default();
+    said_cut(answer, from);
+    true
 }
 
 /// A JSON pointer in an answer as a field's path names it: each list's index read as `[]`, keys joined by `.`
@@ -1044,6 +1187,15 @@ fn size(v: &serde_json::Value) -> usize {
     serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
 }
 
+/// How many bytes `c` takes in a JSON text, as `serde_json` writes it.
+fn json_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
 /// A text shorter than this is never cut: it is a value, not a body.
 const SHORT_TEXT: usize = 1000;
 
@@ -1111,7 +1263,14 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str]
         }
         Value::String(s) if s.chars().count() > SHORT_TEXT => {
             let total = s.chars().count();
-            let kept = budget.saturating_sub(2).max(SHORT_TEXT / 5).min(total);
+            // Its start, as many characters as fit `budget` written as JSON: a quote, a backslash or a letter outside
+            // ASCII is more than a byte of the reply.
+            let mut room = budget.saturating_sub(2);
+            let fits = s.chars().take_while(|c| match json_bytes(*c) {
+                n if n <= room => { room -= n; true }
+                _ => false,
+            }).count();
+            let kept = fits.max(SHORT_TEXT / 5).min(total);
             cuts.push(Cut { at: at.to_string(), kept, total, unit: "chars" });
             Value::String(s.chars().take(kept).collect())
         }
