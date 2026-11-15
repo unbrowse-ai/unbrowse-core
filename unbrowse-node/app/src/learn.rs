@@ -10684,7 +10684,6 @@ $(document).ready(function() {
     /// item's internal id the call sends is read from that page.
     #[test]
     fn what_was_sent_from_a_page_names_the_page_by_its_address() {
-        let _classifier = by_the_classifier();
         let _old = crate::learn::own_asks::as_the_old_node();
         let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
             let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };

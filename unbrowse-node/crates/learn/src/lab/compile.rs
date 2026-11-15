@@ -244,7 +244,8 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
         if let Expr::Slot { name, or, .. } = expr {
             if !slots.iter().any(|s| s.name == *name) {
-                slots.push(route::Slot { name: name.clone(), secret: false, example: or.clone(), choices: Vec::new() });
+                let secret = lab.is_secret(name);
+                slots.push(route::Slot { name: name.clone(), secret, example: or.clone().filter(|_| !secret), choices: Vec::new() });
             }
         }
     }
@@ -268,7 +269,7 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
     // A slot the ways say only is free text is shown to the proposer, where there is one, with every walk's value of
     // it; a place it names is kept only where every one of those values is a place's name (`propose::kind_of`).
     if let Some(proposer) = lab.proposer() {
-        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text) {
+        for (name, kind) in kinds.iter_mut().filter(|(_, k)| **k == route::meaning::Kind::Text).filter(|(name, _)| !lab.is_secret(name)) {
             let values: Vec<String> = lab.walks.iter().filter_map(|w| w.asked.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect();
             if let Some(proposed) = crate::lab::propose::kind_of(proposer, name, &values) {
                 *kind = proposed;
@@ -287,6 +288,9 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         .filter_map(|(walk, i)| Some((lab.walks[walk].trace.exchanges.get((*i)?)?.own_json()?, lab.walks[walk].asked.clone())))
         .collect();
     body.meaning = route::meaning::Meaning { kinds, records: crate::lab::meaning::records(&replies) };
+    for way in body.steps.iter_mut().flat_map(|s| s.holes.iter_mut()).flat_map(|h| h.ways.iter_mut()) {
+        way.expr = way.expr.with_no_walked_value_for(&|n| lab.is_secret(n));
+    }
     named_by_their_fields(&mut body);
     Some(body)
 }
@@ -576,7 +580,10 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
     let first = crate::graph::without_its_door(first, &is_target);
     let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
     let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
-    let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+    // A value the walk kept as a secret is asked as any other is: the caller's to give. Only its walked value is never
+    // kept (`Lab::with_secrets`).
+    let asked: Vec<(String, String)> = first.inputs.iter().map(|i| (i.name.clone(), i.value.clone())).collect();
+    let secrets: Vec<String> = first.inputs.iter().filter(|i| i.secret).map(|i| i.name.clone()).collect();
     // A walk with no page of its own was asked nothing that can be read, and is no sighting.
     let again: Vec<(Trace, Vec<(String, String)>, Option<crate::sandbox::Storage>)> = others
         .iter()
@@ -636,7 +643,7 @@ pub fn body_by_example_stored(first: &Trace, page: &str, others: &[&Trace], is_t
         .unwrap_or_default();
     // What each walk's page kept in its storage when it made the call (`storage_when_called`): a value the call
     // sends that the page held there is the storage's, and a cut function that reads the storage is held to it.
-    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores);
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts).with_tables(tables).with_proposer(crate::lab::propose::configured()).stored(stores).with_secrets(secrets);
     let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
     // A function cut from the sending script and refused says why, naming the read the node has no source for.
     for (loc, why) in lab.refusals() {
@@ -757,6 +764,36 @@ mod tests {
         let step = learned.body.steps.iter().find(|s| s.url.contains("/api/transfer")).unwrap();
         let to = step.holes.iter().find(|h| h.at == route::Place::Query("toAccount".into())).expect("a hole at toAccount");
         assert_eq!(to.ways[0].expr.slots(), ["toAccount"]);
+    }
+
+    /// A value the walk kept as a secret (a message the site never said back, a password) is the caller's to give, as
+    /// the classifier keeps it: a secret slot under the name the page gave its field. Its walked value is kept
+    /// nowhere on the body, neither as the slot's example nor as text sent as walked.
+    #[test]
+    fn a_typed_secret_is_the_callers_slot_and_its_value_is_kept_nowhere() {
+        use crate::lab::sighting::tests::call;
+        let typed = "meet at noon by the gate";
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://shop.example/p/77001", &[], None, "<html></html>"),
+                call("POST", "https://shop.example/api/item/77001/offer", &[], Some(&format!(r#"{{"message":"{typed}"}}"#)), r#"{"ok":true}"#),
+            ],
+            inputs: vec![crate::trace::Input { name: "Type here...".into(), value: typed.into(), secret: true }],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path().ends_with("/offer");
+        let learned = body_by_example(&first, "https://shop.example/p/77001", &[], is_target, None).expect("one walk writes a body");
+        let said = serde_json::to_string(&learned.body).unwrap();
+        assert_eq!(learned.body.asked(), ["Type here..."], "{said}");
+        let slot = &learned.body.slots[0];
+        assert!(slot.secret && slot.example.is_none(), "{said}");
+        assert!(!said.contains(typed), "the typed value is kept nowhere: {said}");
+        let graph = learned.graph.expect("a graph says the body");
+        let input = graph.steps.iter().flat_map(|s| &s.fields).find_map(|f| match &f.class {
+            crate::graph::Class::Input { name, secret, default, .. } => Some((name.clone(), *secret, default.clone())),
+            _ => None,
+        });
+        assert_eq!(input, Some(("Type here...".to_string(), true, None)));
     }
 
     /// A place one walk cannot explain is sent as walked, plain: "open" is a mark for the learner, for a second

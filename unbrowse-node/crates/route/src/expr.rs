@@ -749,32 +749,49 @@ impl Expr {
     /// from the caller's value under its new name.
     pub fn with_slots_renamed(&self, rename: &dyn Fn(&str) -> Option<String>) -> Expr {
         let mut renamed = self.clone();
-        renamed.rename_slots(rename);
-        renamed
-    }
-
-    fn rename_slots(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
-        match self {
-            Expr::Slot { name, .. } | Expr::Given { name } | Expr::File { slot: name, .. } => {
+        renamed.each_slot(&mut |e| {
+            if let Expr::Slot { name, .. } | Expr::Given { name } | Expr::File { slot: name, .. } = e {
                 if let Some(new) = rename(name) {
                     *name = new;
                 }
             }
-            Expr::Pick { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } | Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.rename_slots(rename),
-            Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_slots(rename)),
-            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_slots(rename),
+        });
+        renamed
+    }
+
+    /// The expression with no value of the walk kept for a slot `keeps_none` names: a secret's slot sends what the
+    /// caller gives, and nothing in its place.
+    pub fn with_no_walked_value_for(&self, keeps_none: &dyn Fn(&str) -> bool) -> Expr {
+        let mut kept = self.clone();
+        kept.each_slot(&mut |e| {
+            if let Expr::Slot { name, or, .. } = e {
+                if keeps_none(name) {
+                    *or = None;
+                }
+            }
+        });
+        kept
+    }
+
+    /// Calls `f` on every slot this expression reads (`Slot`, `Given`, `File`), wherever it sits.
+    fn each_slot(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Expr::Slot { .. } | Expr::Given { .. } | Expr::File { .. } => f(self),
+            Expr::Pick { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } | Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.each_slot(f),
+            Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.each_slot(f)),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.each_slot(f),
             Expr::Swap { within, now, .. } => {
-                within.rename_slots(rename);
-                now.rename_slots(rename);
+                within.each_slot(f);
+                now.each_slot(f);
             }
             Expr::Hmac { key, of, .. } => {
-                key.rename_slots(rename);
-                of.rename_slots(rename);
+                key.each_slot(f);
+                of.each_slot(f);
             }
-            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_slots(rename)),
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|r| r.from.each_slot(f)),
             Expr::Solve { before, after, .. } => {
-                before.rename_slots(rename);
-                after.rename_slots(rename);
+                before.each_slot(f);
+                after.each_slot(f);
             }
             _ => {}
         }
