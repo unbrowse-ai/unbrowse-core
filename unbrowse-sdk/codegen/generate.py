@@ -164,10 +164,20 @@ def ts_object(schema: Schema, indent: int) -> str:
     return "\n".join(lines)
 
 
+def presence_only(schema: Schema) -> bool:
+    """Whether a schema's `anyOf` says only which of its own properties are present (each alternative a `required`
+    list and nothing else): a rule a call is checked by (`needs_one_of`), not a choice of types. It is typed as the
+    object it is."""
+    alts = schema.get("anyOf")
+    return bool(alts) and "properties" in schema and all(set(a) == {"required"} for a in alts)
+
+
 def ts_type(schema: Schema, indent: int = 0) -> str:
     name = ref_name(schema)
     if name:
         return name
+    if presence_only(schema):
+        return ts_type({k: v for k, v in schema.items() if k != "anyOf"}, indent)
     if "anyOf" in schema:
         return ts_union([ts_type(s, indent + 4) for s in schema["anyOf"]], indent)
     if "allOf" in schema:
@@ -415,6 +425,8 @@ class Py:
         if name:
             refs.add(name)
             return name
+        if presence_only(schema):
+            return self.type({k: v for k, v in schema.items() if k != "anyOf"}, hint, refs)
         if "anyOf" in schema:
             members = [s for s in schema["anyOf"] if types_of(s) != ["null"]]
             nullable = len(members) < len(schema["anyOf"])
@@ -737,11 +749,23 @@ def tool_description(p: Schema) -> str:
     return f"{when} {own}".strip()
 
 
+# The combinators no model's tool schema takes at its top level (the Anthropic API refuses them there, as OpenAI's
+# strict mode does): the MCP server lists a primitive's input without them, and so do the tool specs.
+TOP_LEVEL_COMBINATORS = ("anyOf", "oneOf", "allOf")
+
+
 def tool_schema(p: Schema) -> Schema:
-    """A primitive's input as the MCP server lists it, with `required` always present (some frameworks need it)."""
-    schema = dict(p["input"])
+    """A primitive's input as the MCP server lists it, with `required` always present (some frameworks need it) and
+    no combinator at its top level (`TOP_LEVEL_COMBINATORS`): what it said there is `needs_one_of`."""
+    schema = {k: v for k, v in p["input"].items() if k not in TOP_LEVEL_COMBINATORS}
     schema.setdefault("required", [])
     return schema
+
+
+def needs_one_of(p: Schema) -> List[List[str]]:
+    """The argument sets a primitive's input takes one of (its top-level `anyOf`, each `{required: [...]}`): a call
+    has every name of at least one. Empty when it says none."""
+    return [list(alt.get("required", [])) for alt in p["input"].get("anyOf", []) if alt.get("required")]
 
 
 def ts_tools_file(api: Schema) -> str:
@@ -757,7 +781,7 @@ def ts_tools_file(api: Schema) -> str:
         "export type InputSchema = { type: \"object\"; properties: Record<string, Record<string, unknown>>; required: string[] };",
         "",
         "/** One agent primitive as a tool: the MCP server's name and input schema, and the description the adapters give it. */",
-        "export type ToolSpec = { name: string; description: string; inputSchema: InputSchema };",
+        "export type ToolSpec = { name: string; description: string; inputSchema: InputSchema; needsOneOf: string[][] };",
         "",
         "/** The agent primitives, each by the name the adapters' `include` takes: its tool's without `unbrowse_`. */",
         "export type ToolName = " + " | ".join(json.dumps(short(p["tool"])) for p in api["primitives"]) + ";",
@@ -770,6 +794,7 @@ def ts_tools_file(api: Schema) -> str:
         out.append(f"    name: {json.dumps(p['tool'])},")
         out.append(f"    description: {json.dumps(tool_description(p), ensure_ascii=False)},")
         out.append(f"    inputSchema: {ts_json(tool_schema(p))},")
+        out.append(f"    needsOneOf: {ts_json(needs_one_of(p))},")
         out.append("  },")
     out += ["};", ""]
     return "\n".join(out)
@@ -787,7 +812,8 @@ def py_tools_file(api: Schema) -> str:
         "from typing import Any, Dict",
         "",
         "# Every agent primitive as a tool, by the name the adapters' ``include`` takes (its tool's without ``unbrowse_``),",
-        "# in the node's order: ``name``, ``description`` and ``input_schema`` (JSON Schema).",
+        "# in the node's order: ``name``, ``description``, ``input_schema`` (JSON Schema) and ``needs_one_of`` (the argument",
+        "# sets a call has one of in full, as the schema's top-level ``anyOf`` says, which no model's tool schema takes).",
         "TOOLS: Dict[str, Dict[str, Any]] = {",
     ]
     for p in api["primitives"]:
@@ -795,6 +821,7 @@ def py_tools_file(api: Schema) -> str:
         out.append(f"        \"name\": {py_lit(p['tool'])},")
         out.append(f"        \"description\": {json.dumps(tool_description(p), ensure_ascii=False)},")
         out.append(f"        \"input_schema\": {py_lit(tool_schema(p))},")
+        out.append(f"        \"needs_one_of\": {py_lit(needs_one_of(p))},")
         out.append("    },")
     out += ["}", ""]
     return "\n".join(out)

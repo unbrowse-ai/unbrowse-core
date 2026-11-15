@@ -2969,6 +2969,19 @@ fn a_browser_served_answer_says_the_sandbox_held_back() {
     assert!(super::goal::held_back_beside(true, None).is_none());
 }
 
+/// cf0983df made `goal` optional so an `ask` alone collects, and the plugins' check of a call missing its argument went
+/// with it. The schema says "goal or ask" (`anyOf`), which the SDKs and plugins read; the MCP server lists no
+/// combinator at a tool schema's top level, which a model's API refuses.
+#[test]
+fn do_needs_a_goal_or_an_ask_and_the_listed_schema_takes_no_combinator() {
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    assert_eq!((p.schema)()["anyOf"], json!([{ "required": ["goal"] }, { "required": ["ask"] }]));
+    for t in super::mcp::tools().as_array().unwrap() {
+        let schema = t["inputSchema"].as_object().unwrap();
+        assert!(["anyOf", "oneOf", "allOf"].iter().all(|k| !schema.contains_key(*k)), "{}", t["name"]);
+    }
+}
+
 /// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome
 /// `browser_declined`, what it declined and what would answer it, nothing to install and no route search, and next the
 /// same call letting the browser. Its code is the one an SDK raises for it, as before.

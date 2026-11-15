@@ -5634,7 +5634,19 @@
             "description": "auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."
           }
         },
-        "required": []
+        "required": [],
+        "anyOf": [
+          {
+            "required": [
+              "goal"
+            ]
+          },
+          {
+            "required": [
+              "ask"
+            ]
+          }
+        ]
       },
       "returns": {
         "$ref": "#/types/DoResult"

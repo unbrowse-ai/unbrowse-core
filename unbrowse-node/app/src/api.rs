@@ -270,7 +270,10 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "pages": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "goal": { "type": "string" }, "inputs": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url"] }, "description": "Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk." },
                 "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto." }
             },
-            "required": []
+            "required": [],
+            // A call has a goal, or an ask to collect: one of them. The MCP server lists the input without this (no model
+            // takes a combinator at a tool schema's top level, `mcp::listed`); the SDKs and plugins check it (`needs_one_of`).
+            "anyOf": [{ "required": ["goal"] }, { "required": ["ask"] }]
         }),
         returns: || r("DoResult"),
         sdk: &["do"],
