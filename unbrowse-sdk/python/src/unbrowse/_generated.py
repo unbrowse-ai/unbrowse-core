@@ -205,16 +205,13 @@ class BountyView(TypedDict):
 
 class _BrowseArgsRequired(TypedDict):
     do: List[str]
-    """The command and its arguments, e.g. ["open", "https://example.com"], ["snapshot", "-i"], ["fill", "@e4", "hello"]"""
 
 
 class BrowseArgs(_BrowseArgsRequired, total=False):
     site: str
-    """Which site's browser, when you have several open; defaults to the last one used."""
     goal: str
-    """What you're doing here, e.g. 'post a listing': the node names what it learns from this browsing after it."""
     session: str
-    """Which of your browsing sessions this is: each session has its own tab in a site's browser, so agents browsing the same site at once each read and drive their own page. Over MCP your client's session is used already; name one to keep several pages apart, or (over HTTP) to keep your page apart from other agents on your key. The SDKs send one per client."""
+    """One tab each; MCP uses your client's. Name one to keep pages apart (over HTTP, from other agents on your key). The SDKs send one per client."""
 
 
 class _BrowseReplyRequired(TypedDict):
@@ -260,7 +257,6 @@ class _CallArgsRequired(TypedDict):
 class CallArgs(_CallArgsRequired, total=False):
     inputs: Dict[str, str]
     fields: List[str]
-    """Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need."""
 
 
 class _CallResultRequired(TypedDict):
@@ -369,30 +365,20 @@ class ChainStatus(TypedDict):
 
 class _ChallengeArgsRequired(TypedDict):
     action: Literal["look", "click", "drag", "type", "press", "wait", "done"]
-    """The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking)."""
 
 
 class ChallengeArgs(_ChallengeArgsRequired, total=False):
     url: str
-    """A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open."""
+    """Opened first; omit for the open page."""
     site: str
-    """Which site's browser, when several are open; defaults to the last one used."""
     session: str
-    """Which of your browsing sessions this is (as for unbrowse_browse)."""
     x: float
-    """The click's, or the drag's start, x in CSS pixels of the picture."""
     y: float
-    """The click's, or the drag's start, y."""
     to_x: float
-    """The drag's end x."""
     to_y: float
-    """The drag's end y."""
     text: str
-    """What to type into the focused field."""
     key: Literal["Enter", "Tab", "Escape", "Backspace"]
-    """The key to press."""
     ms: int
-    """How long a wait is, up to 20000. 1000 by default."""
 
 
 class _ChallengeReplyRequired(TypedDict):
@@ -452,23 +438,21 @@ class Deployment(TypedDict):
 
 class DoArgs(TypedDict, total=False):
     goal: str
-    """What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. Needed unless ask is given."""
+    """Plain words; the same ones find the same route. Needed unless ask."""
     wait_ms: int
-    """How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer."""
+    """ms; default 45000, max 300000. Then, still working (learning, waiting for the site's browser): outcome still_working with ask and next; work goes on."""
     ask: str
-    """The ask a still_working reply named, or a page's of several: collects its answer (waiting again, up to wait_ms, while the work goes on; a batch's ask collects the whole batch). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already."""
+    """From a still_working reply: collects the answer, waiting up to wait_ms again. Kept 5 min after the work ends. Alone: it holds the rest."""
     url: str
-    """A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."""
     inputs: Dict[str, str]
-    """Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent."""
+    """By route.inputs names; win over the url's."""
     session: str
-    """The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session."""
     fields: List[str]
-    """Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need."""
+    """Extra paths from result.fields.more (items[].rating; a list or object brings all of it), or ["*"]. Default: the goal's fields and each record's name. Ask only for what you need."""
     pages: List[DoArgsPagesItem]
-    """Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The batch is one ask and each page an ask of its own, named in each entry's ask. The reply comes within wait_ms (40 seconds unsaid): pages still being learned then are entries with how: working and are listed in pending, and the reply says still_working with the pages answered so far; the work goes on. Call unbrowse_do with the reply's ask (as in next) to collect the whole batch, or with a page's own ask to collect that page alone; an unbrowse_do of that page alone joins its walk. At most 100."""
+    """Instead of url, max 100 (objects or url strings), side by side; a page's goal and inputs win. Reply how: pages: each page's how, ms, data or error, in order; fields once per route. A site's first page goes first; its route answers the rest. A how: browse page isn't opened: ask it alone. Past wait_ms (40 s unsaid), pages still learning are how: working, in pending. The batch's ask (in next) collects it all; each page's own ask, that page; unbrowse_do of that page alone joins its walk."""
     browser: Literal["auto", "if_present", "never"]
-    """Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto."""
+    """auto (default): when needed, fetched if missing and the owner allows; if_present: only one present; never: routes, network routes, plain requests only. Missing: error and outcome browser_missing, saying what and how to get it; ruled out: that error, outcome browser_declined, declined: true, nothing to install, next: the call with browser auto."""
 
 
 class _DoArgsPagesItemRequired(TypedDict):
@@ -779,7 +763,7 @@ class ImportSessionResult(TypedDict):
 
 class InspectArgs(TypedDict):
     route_id: str
-    """The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named."""
+    """From unbrowse_do, unbrowse_call or unbrowse_walk."""
 
 
 class InspectResult(TypedDict):
@@ -797,32 +781,24 @@ class InspectResultScripts(TypedDict):
 
 class _JudgeArgsRequired(TypedDict):
     route_id: str
-    """The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id)."""
+    """route.id or route_failed.route_id from a reply."""
     verdict: Literal["right", "wrong"]
-    """wrong: its answer doesn't do the page (url) or isn't what it's named for (what). right: it does; keep fields as its defaults, or take back a wrong for url."""
 
 
 class JudgeArgs(_JudgeArgsRequired, total=False):
     url: str
-    """The page you asked for, as you gave it to unbrowse_do."""
     why: str
-    """What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url."""
     what: str
-    """What the route's answer really is, in plain words, when its name says something else."""
     fields: List[str]
-    """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
     links: List[JudgeArgsLinksItem]
-    """How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."""
+    """Rewire values unbrowse_inspect shows. is: fixed (the walk's value), drop (an unneeded header), session (a header from page storage), input:<name> (the caller's input), from:<step>:<json pointer> (read each call from that step's answer), keep. Checked on the route's walk and on the site, as walked and with word; kept only if both answer and word gets its own answer, else unchanged and the error says why. Alone, with verdict right; never on a write."""
     word: str
-    """With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used."""
+    """With links: another value the site surely answers there; default the one already asked."""
     writes: bool
-    """true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."""
+    """true: calling changes the site whatever its method (even a GET): a write from then on, held to write rules, never called to read. false undoes it."""
     intent: str
-    """A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)."""
     bounty: int
-    """Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."""
     report: int
-    """The report on that bounty, with bounty."""
 
 
 JudgeArgsLinksItem = TypedDict('JudgeArgsLinksItem', {'step': 'int', 'at': 'str', 'is': 'str'})
@@ -1051,11 +1027,8 @@ class NodeInfo(TypedDict):
 
 class ObserveArgs(TypedDict, total=False):
     site: str
-    """Which site's browser, when several are open; defaults to the last one used."""
     session: str
-    """Which of your browsing sessions this is (as for unbrowse_browse)."""
     goal: str
-    """What you're doing here, in plain words, so the node can name what the browsing learns."""
 
 
 class ObserveResult(TypedDict):
@@ -1078,7 +1051,6 @@ class ObserveResultElementsItem(_ObserveResultElementsItemRequired, total=False)
 
 class OpenArgs(TypedDict):
     link: str
-    """unbrowse://<site>, or unbrowse://<site>/<entry id>"""
 
 
 class OwnerCallResult(TypedDict):
@@ -1201,26 +1173,22 @@ class ProofListings(TypedDict):
 
 class _ReportArgsRequired(TypedDict):
     kind: Literal["wrong_data", "false_success", "failed", "slow", "confusing", "other"]
-    """wrong_data: a result for another thing than asked. false_success: ok: true with a block, captcha, error page or no data. failed: a call failed or needed a workaround. slow, confusing, other."""
     summary: str
-    """One line: what went wrong, e.g. 'unbrowse_do for github.com/superdesigndev/treg returned firecrawl/firecrawl'."""
+    """One line."""
     expected: str
-    """What you asked for or expected."""
     got: str
-    """What came back instead, trimmed. No personal data."""
+    """Trimmed."""
 
 
 class ReportArgs(_ReportArgsRequired, total=False):
     route_id: str
-    """The route the problem is with, when you have its id."""
     goal: str
-    """The goal you gave unbrowse_do, if it's part of the problem."""
+    """Your unbrowse_do goal, if part of it."""
     url: str
-    """The page you gave; only its scheme, host and path are kept."""
+    """Scheme, host and path kept."""
     tool: Literal["unbrowse_search", "unbrowse_do", "unbrowse_browse", "unbrowse_logins", "unbrowse_call", "unbrowse_whoami"]
-    """The tool whose answer was wrong."""
+    """Whose answer was wrong."""
     error: str
-    """The error the node gave, if there was one."""
 
 
 class _ReportContentsRequired(TypedDict):
@@ -1651,11 +1619,8 @@ class Verified(TypedDict):
 
 class VerifyArgs(TypedDict):
     route: str
-    """The route's key, from unbrowse_verify_candidates."""
     entry: str
-    """The entry to check through: one of the route's entries listed there."""
     amount: float
-    """UNB to have staked on the route; 0 takes it off."""
 
 
 class VoteCommitted(TypedDict):
@@ -1665,18 +1630,14 @@ class VoteCommitted(TypedDict):
 
 class _WalkArgsRequired(TypedDict):
     url: str
-    """The page to walk, e.g. https://example.com/search?q=rust."""
 
 
 class WalkArgs(_WalkArgsRequired, total=False):
     goal: str
-    """What you want from the page, in plain words: with pick and no what, it names the route."""
     pick: int
-    """The candidate's index, as the reply names it: keep that candidate as a route."""
     what: str
-    """Your words for what the picked call is (e.g. 'the flight list'); defaults to goal."""
+    """Your name for the picked call; default goal."""
     session: str
-    """The walk's session, to read a walk you already made in this session rather than walking again."""
 
 
 class _WalkResultRequired(TypedDict):

@@ -1713,6 +1713,49 @@ fn an_evals_reply_says_its_own_requests_are_never_learned() {
     assert!(tool.contains("An eval's own requests") && tool.contains("never learned") && tool.contains("needs_owner"), "{tool}");
 }
 
+/// The tools an agent is handed when it connects are read on every turn, so their list stays small: the whole
+/// `tools/list` reply within `TOOLS_LIST_MAX` bytes (the goal is 12 000). Saying it in fewer words never takes an
+/// argument away: each tool keeps every property it takes, each with its type, and the same required list.
+#[test]
+fn the_tool_list_stays_small_and_keeps_every_argument() {
+    const TOOLS_LIST_MAX: usize = 18_000;
+    let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools() } });
+    let bytes = serde_json::to_string(&reply).unwrap().len();
+    assert!(bytes <= TOOLS_LIST_MAX, "tools/list is {bytes} bytes, over {TOOLS_LIST_MAX}: say the same in fewer words");
+    let takes: &[(&str, &[&str], &[&str])] = &[
+        ("unbrowse_search", &["query"], &[]),
+        ("unbrowse_do", &["ask", "browser", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], &[]),
+        ("unbrowse_walk", &["goal", "pick", "session", "url", "what"], &["url"]),
+        ("unbrowse_browse", &["do", "goal", "session", "site"], &["do"]),
+        ("unbrowse_challenge", &["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], &["action"]),
+        ("unbrowse_observe", &["goal", "session", "site"], &[]),
+        ("unbrowse_logins", &[], &[]),
+        ("unbrowse_open", &["link"], &["link"]),
+        ("unbrowse_call", &["fields", "inputs", "route_id"], &["route_id"]),
+        ("unbrowse_inspect", &["route_id"], &["route_id"]),
+        ("unbrowse_judge", &["bounty", "fields", "intent", "links", "report", "route_id", "url", "verdict", "what", "why", "word", "writes"], &["route_id", "verdict"]),
+        ("unbrowse_verify_candidates", &[], &[]),
+        ("unbrowse_verify", &["amount", "entry", "route"], &["route", "entry", "amount"]),
+        ("unbrowse_whoami", &[], &[]),
+        ("unbrowse_report", &["error", "expected", "goal", "got", "kind", "route_id", "summary", "tool", "url"], &["kind", "summary", "expected", "got"]),
+    ];
+    let listed = tools();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), takes.len(), "one entry per tool");
+    for (t, (name, props, required)) in listed.iter().zip(takes) {
+        assert_eq!(t["name"], *name);
+        let schema = &t["inputSchema"];
+        let mut have: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        have.sort_unstable();
+        assert_eq!(have, *props, "{name} keeps every argument");
+        let req: Vec<&str> = schema["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        assert_eq!(req, *required, "{name}'s required arguments");
+        for (k, p) in schema["properties"].as_object().unwrap() {
+            assert!(p["type"].is_string(), "{name}.{k} keeps its type");
+        }
+    }
+}
+
 /// The run that exposed it: an agent asked to make an account was shown an empty list of logins, guessed a reference
 /// for one, and told its user only they could add to the vault. Every logins reply, a full one or an empty one, says
 /// how a new login is made, and the two tools an agent signs up with say it before it tries.
