@@ -236,6 +236,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 for host in hosts {
                     learn::refresh_jar(&host, &on);
                 }
+                // And what the node itself said of the site's routes before the step is said of a site that has
+                // since been acted on: those routes get another try (`store::forget_node_verdicts`).
+                store::forget_node_verdicts(&site);
             }
             n.events.emit("activity", ());
         });
@@ -418,7 +421,7 @@ async fn ask_and_check(node: &Arc<Node>, a: &Agent, session: &str, card: &vault:
     let shown = card.shown().map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let held = crate::payhold::of(&checkout.browser).map(|h| crate::payhold::shown(&h)).unwrap_or_else(|| checkout.browser.clone());
     let over = Some(format!("the node can't vouch for the amount or the order this page shows: read them on the page. One yes covers filling this card here, now. Held for this checkout: {held}. From now until you say it is finished or dismissed, the agent can't act on these, no route reaches them, and the node changes nothing anywhere; the final look and the pay click are yours"));
-    let answered = ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over }).await;
+    let answered = ask_to_pay(node, a, &checkout.browser, Some(session), crate::hands::Pay { card: shown, merchant: checkout.on.clone(), route: None, inputs: Vec::new(), over, amount: None }).await;
     // The owner's own "no" to the card dismisses the checkout; no answer leaves it held for them to finish or dismiss.
     if matches!(&answered, Err((StatusCode::FORBIDDEN, _))) {
         let _ = crate::payhold::release(&checkout.browser);

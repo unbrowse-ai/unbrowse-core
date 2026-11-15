@@ -7687,6 +7687,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs",
  "futures-util",
+ "getrandom 0.3.4",
  "if-addrs",
  "libc",
  "md-5",
@@ -7705,6 +7706,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unbrowse-files",
+ "unbrowse-route",
  "url",
  "webpki-root-certs",
  "webpki-roots 1.0.11",
@@ -7768,6 +7770,21 @@ dependencies = [
  "url",
  "windows-sys 0.52.0",
  "zeroize",
+]
+
+[[package]]
+name = "unbrowse-route"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "md-5",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]

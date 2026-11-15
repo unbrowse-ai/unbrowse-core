@@ -1,0 +1,351 @@
+//! A body, called: each step filled from the caller's values, the session and the replies before it, and asked of
+//! a [`Site`].
+//!
+//! This is the learner's own caller, for checking a body it has just written against a recording or the site. The
+//! node's caller, with its ledger of writes, its doors and its rungs, is `replay` until phase 5 of the rebuild.
+
+use std::collections::HashMap;
+
+use unbrowse_route as route;
+
+use crate::body::at_back;
+use crate::lab::site::{Said, Site};
+use crate::trace::Exchange;
+
+/// Why a call of a body stopped before its answer.
+#[derive(Clone, Debug)]
+pub enum Stopped {
+    /// A step could not be built.
+    Stuck { step: String, why: String },
+    /// A step was built and the site (or its recording) has no reply for it.
+    Unheard { step: String, nearest: Option<usize>, differs: Vec<String> },
+    /// The body cannot be run as it stands, or a step was not sent or not answered: why.
+    Refused(String),
+    /// The answer's step was answered, and the reply is no answer, as the node's caller judges one: why.
+    NotAnAnswer(String),
+}
+
+/// What one call of a body is filled from.
+struct Calling<'a> {
+    slots: &'a HashMap<String, String>,
+    jar: &'a HashMap<String, String>,
+    replies: HashMap<String, Exchange>,
+    fresh: HashMap<String, String>,
+    now: u64,
+}
+
+impl route::World for Calling<'_> {
+    fn slot(&self, name: &str) -> Option<String> {
+        self.slots.get(name).cloned()
+    }
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.jar.get(name).cloned()
+    }
+    fn read(&self, step: &str, at: &route::At) -> Option<String> {
+        crate::provenance::extract(self.replies.get(step)?, &at_back(at))
+    }
+    fn list(&self, step: &str, pointer: &str) -> Option<Vec<serde_json::Value>> {
+        self.replies.get(step)?.own_json()?.pointer(pointer)?.as_array().cloned()
+    }
+    fn answered(&self, step: &str) -> bool {
+        self.replies.contains_key(step)
+    }
+    fn fresh(&mut self, id: &str, clock: route::Clock) -> String {
+        let n = self.fresh.len() as u64;
+        let now = self.now;
+        self.fresh
+            .entry(id.to_string())
+            .or_insert_with(|| match clock {
+                route::Clock::Millis => (now + n).to_string(),
+                route::Clock::Seconds => (now / 1000 + n).to_string(),
+                // The learner's caller draws no chance of its own: an id drawn at random is one of its shape.
+                route::Clock::Random => format!("00000000-0000-4000-a000-{n:012x}"),
+            })
+            .clone()
+    }
+    fn now_ms(&self) -> u64 {
+        self.now
+    }
+    fn digits(&mut self, n: usize) -> String {
+        // The learner's caller draws no chance of its own: a value that needs some is checked by its shape.
+        "0".repeat(n)
+    }
+    fn file(&self, _named: &str, _fact: route::FileFact) -> Result<String, String> {
+        Err("the learner sends no file".into())
+    }
+    fn same_site(&self, a: &str, b: &str) -> bool {
+        let site = |origin: &str| url::Url::parse(origin).ok().and_then(|u| u.host_str().map(crate::identity::site_of));
+        site(a).is_some() && site(a) == site(b)
+    }
+}
+
+/// What a call of a body came to: the answer step's reply, and where each step's reply sits in the recording
+/// when it came from one.
+#[derive(Clone, Debug)]
+pub struct Called {
+    pub answer: Exchange,
+    pub heard: Vec<(String, Option<usize>)>,
+}
+
+/// Calls `body` for `slots`, with the session's cookies in `jar`, asking `site` each step in turn. Whether a step
+/// may be asked at all is the site's to say: a recording answers whatever it holds, and nothing is sent.
+pub fn call(body: &route::Route, slots: &HashMap<String, String>, jar: &HashMap<String, String>, now: u64, site: &mut dyn Site) -> Result<Called, Stopped> {
+    if let Some(why) = body.refused() {
+        return Err(Stopped::Refused(why));
+    }
+    let mut world = Calling { slots, jar, replies: HashMap::new(), fresh: HashMap::new(), now };
+    let mut heard = Vec::new();
+    // The address the answer's step was asked at, as the judges of an answer read it.
+    let mut asked: Option<url::Url> = None;
+    for step in &body.steps {
+        let built = route::request(step, &mut world).map_err(|stuck| Stopped::Stuck { step: step.id.clone(), why: stuck.to_string() })?;
+        if step.id == body.answer.step {
+            asked = Some(built.url.clone());
+        }
+        match site.ask(step, &built) {
+            Said::Reply { at, reply } => {
+                heard.push((step.id.clone(), at));
+                world.replies.insert(step.id.clone(), reply);
+            }
+            Said::Unheard { nearest, differs } => return Err(Stopped::Unheard { step: step.id.clone(), nearest, differs }),
+            Said::Refused(why) => return Err(Stopped::Refused(format!("step {}: {why}", step.id))),
+        }
+    }
+    let answer = world.replies.remove(&body.answer.step).ok_or_else(|| Stopped::Refused(format!("the answer's step {} was never asked", body.answer.step)))?;
+    let step = body.step(&body.answer.step).expect("a body that is not refused has its answer's step");
+    let asked = asked.ok_or_else(|| Stopped::Refused("the answer's step was never built".into()))?;
+    if let Some(why) = not_the_answer(body, step, slots, &asked, &answer) {
+        return Err(Stopped::NotAnAnswer(why));
+    }
+    Ok(Called { answer, heard })
+}
+
+/// Why the reply to the answer's step is no answer, asked of the judges the node's caller asks of a route's target
+/// (`replay`), in its order: a status the walk did not see, unless the site said it found nothing; then the reply
+/// that is no answer (`answer::not_an_answer_for`); then a reply not in the shape the step's was when it was learned.
+fn not_the_answer(body: &route::Route, step: &route::Step, slots: &HashMap<String, String>, asked: &url::Url, got: &Exchange) -> Option<String> {
+    let secret = |name: &str| body.slots.iter().any(|s| s.name == name && s.secret);
+    let judged = crate::answer::Judged { status: step.expect, writes: step.writes, sends_a_secret: step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.slots()).any(secret) };
+    let found_nothing = crate::answer::found_nothing_for(judged, slots, got);
+    if !((200..400).contains(&got.status) || got.status == step.expect || found_nothing) {
+        return Some(format!("the site answered {}", got.status));
+    }
+    if found_nothing {
+        return None;
+    }
+    if let Some(why) = crate::answer::not_an_answer_for(judged, asked, got) {
+        return Some(why);
+    }
+    let expected = step.shape.as_ref()?;
+    let shape = got.json_body_like(Some(expected)).map(|v| crate::graph::shape(&v));
+    (!shape.as_ref().is_some_and(|got| crate::replay::answers_like(expected, got))).then(|| "the target answered, but not in the recorded shape".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lab::compile;
+    use crate::lab::sighting::tests::{call as seen, trace, walk};
+    use crate::lab::site::Recorded;
+    use crate::lab::synth::Lab;
+    use crate::trace::Trace;
+
+    /// A page that asks for a token, then searches with it: the token differs on each walk, the search sends the
+    /// word in its address, its body and its referer, a reading of the clock, and a tracing id nothing explains.
+    fn walked(word: &str, token: &str, ms: &str, trace_id: &str, found: &str) -> Trace {
+        trace(vec![
+            seen("GET", "https://shop.example/api/session", &[], None, &format!(r#"{{"token":"{token}"}}"#)),
+            seen("GET", "https://shop.example/api/menu", &[], None, r#"{"items":["home","deals"]}"#),
+            seen(
+                "POST",
+                &format!("https://shop.example/api/find/{word}/all?q={word}&size=20&_={ms}"),
+                &[("x-token", token), ("x-trace-id", trace_id), ("referer", &format!("https://shop.example/search?q={word}")), ("content-type", "application/json")],
+                Some(&format!(r#"{{"term":"{word}","page":1,"exact":false,"filters":{{"lang":"en"}}}}"#)),
+                // What a search finds is other things for another word, not the same names with the word swapped.
+                &format!(r#"{{"items":[{}]}}"#, (0..6).map(|n| format!(r#"{{"name":"{found} number {n}"}}"#)).collect::<Vec<_>>().join(",")),
+            ),
+        ])
+    }
+
+    fn two_walks() -> (Trace, Trace) {
+        // The replies are dated Wed, 11 Nov 2026 12:00:00 GMT.
+        (walked("lamp", "tok_9f8e7d6c5b", "1794398399120", "7f3a9c21e5b84d06", "Desk lamp"), walked("sofa", "tok_1a2b3c4d5e", "1794398401877", "c40e18b72a9d5f63", "Red sofa"))
+    }
+
+    fn asked(word: &str) -> HashMap<String, String> {
+        HashMap::from([("q".to_string(), word.to_string())])
+    }
+
+    /// The whole of it, with no site asked: a body written from two walks, called for the word each walk was asked,
+    /// sends the requests that walk sent, in order, and comes to the answer that walk got.
+    #[test]
+    fn a_body_learned_from_two_walks_sends_what_each_walk_sent_and_hears_its_answer() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").expect("the search is a call of the first walk");
+        assert_eq!(body.refused(), None);
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0", "x2"], "the token's call comes before the search, and the menu is not needed");
+        assert_eq!(body.asked(), ["q"]);
+        assert!(!body.holds_code());
+        for (walk, word, found) in [(&walks[0], "lamp", "Desk lamp"), (&walks[1], "sofa", "Red sofa")] {
+            // Called with what the session held when the walk made the search, as a node calls with its jar.
+            let jar = crate::lab::sighting::jar_of(walk, 2);
+            let called = call(&body, &asked(word), &jar, 0, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
+            assert_eq!(called.heard, [("x0".to_string(), Some(0)), ("x2".to_string(), Some(2))]);
+            assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
+        }
+    }
+
+    /// The learner's own pick, written as a route: the search, which both walks made and whose reply says each
+    /// walk's word, with the token's call its read needs before it. Written again from the same walks it is the same
+    /// bytes, however many times: nothing on the way to a body is taken in the order a map keeps.
+    #[test]
+    fn a_route_learned_twice_from_the_same_walks_is_the_same_bytes() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::learn(&walks, "shop.example").expect("the walks settle the answer");
+        assert_eq!((body.answer.step.as_str(), body.answer.page), ("x2", false));
+        assert_eq!(body.steps.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["x0", "x2"]);
+        let once = serde_json::to_string(&body).unwrap();
+        for _ in 0..8 {
+            assert_eq!(serde_json::to_string(&compile::learn(&walks, "shop.example").unwrap()).unwrap(), once);
+        }
+        // Walks that settle nothing write nothing, and say why.
+        let alone = [walk(&first, &[("q", "lamp")])];
+        assert_eq!(compile::learn(&alone, "shop.example"), Err(compile::Unlearned::Unsettled(crate::lab::answer::Unsettled::OneWalk)));
+    }
+
+    /// A word no walk asked is one the recording cannot answer for: the ask is named, with the places it differs
+    /// at, and no reply is made up.
+    #[test]
+    fn an_ask_the_recording_does_not_hold_is_named_and_never_answered() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").unwrap();
+        match call(&body, &asked("chair"), &HashMap::new(), 0, &mut Recorded { walk: &walks[0] }) {
+            Err(Stopped::Unheard { step, differs, .. }) => {
+                assert_eq!(step, "x2");
+                assert!(differs.iter().any(|d| d == "query q") && differs.iter().any(|d| d == "body /term"), "{differs:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The learner's caller holds the reply to its answer's step to the judges the node's caller asks of a target: a
+    /// recording that answers the very ask with nothing, with a status the walk did not see, or with a reply of
+    /// another shape than the step's was, has not answered it, though it answered. A step that may write is judged by
+    /// its ledger, as the node's caller judges one, and only its shape is held here.
+    #[test]
+    fn the_learners_caller_holds_a_reply_to_the_judges_the_nodes_caller_asks() {
+        let records = |word: &str| format!(r#"{{"items":[{}]}}"#, (0..6).map(|n| format!(r#"{{"name":"{word} number {n}"}}"#)).collect::<Vec<_>>().join(","));
+        let search = |word: &str| trace(vec![seen("GET", &format!("https://shop.example/api/search?q={word}"), &[], None, &records(word))]);
+        let (first, second) = (search("lamp"), search("sofa"));
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 0, "shop.example").unwrap();
+        assert!(!body.steps[0].writes);
+        let answered = |status: u16, reply: &str| {
+            let mut t = first.clone();
+            t.exchanges[0].status = status;
+            t.exchanges[0].response_body = Some(reply.into());
+            t
+        };
+        for (status, reply, said) in [(200, "", "with nothing"), (500, "{}", "500"), (200, r#"{"suggest":["lamp shade","lamp post"],"total":2}"#, "shape")] {
+            let t = answered(status, reply);
+            let w = walk(&t, &[("q", "lamp")]);
+            match call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &w }) {
+                Err(Stopped::NotAnAnswer(why)) => assert!(why.contains(said), "{status} {reply}: {why}"),
+                other => panic!("{status} {reply}: {other:?}"),
+            }
+        }
+        // The walk's own reply is its answer.
+        assert!(call(&body, &asked("lamp"), &HashMap::new(), 0, &mut Recorded { walk: &walks[0] }).is_ok());
+        // A step that may write is held to its shape alone.
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let body = compile::route(&Lab::new(&walks), 2, "shop.example").unwrap();
+        let mut t = first.clone();
+        t.exchanges[2].response_body = Some(r#"{"error":{"code":500}}"#.into());
+        let w = walk(&t, &[("q", "lamp")]);
+        assert!(matches!(call(&body, &asked("lamp"), &crate::lab::sighting::jar_of(&w, 2), 0, &mut Recorded { walk: &w }), Err(Stopped::NotAnAnswer(why)) if why.contains("shape")));
+    }
+
+    /// A site that answers every ask with an empty list, and keeps what it was asked.
+    #[derive(Default)]
+    struct Keeping {
+        asked: Vec<route::Built>,
+    }
+    impl Site for Keeping {
+        fn ask(&mut self, _step: &route::Step, built: &route::Built) -> Said {
+            self.asked.push(built.clone());
+            Said::Reply { at: None, reply: seen(&built.method, built.url.as_str(), &[], None, r#"{"items":[]}"#) }
+        }
+    }
+
+    /// A body learned from two walks of a signed call signs each call anew, over the request it builds: a word no
+    /// walk asked goes out with the digest the page's own code would have made for it. Against each walk's own
+    /// recording it still comes to that walk's answer, though its time, and so its digest, are this call's.
+    #[test]
+    fn a_signed_call_is_signed_anew_for_each_call_and_its_recording_still_answers_it() {
+        use crate::lab::synth::tests::signed;
+        let (first, second) = (trace(vec![signed("lamps", "1794398399120", "Desk lamp")]), trace(vec![signed("kettles", "1794398401877", "Steel kettle")]));
+        let walks = [walk(&first, &[("q", "lamps")]), walk(&second, &[("q", "kettles")])];
+        let body = compile::route(&Lab::new(&walks), 0, "shop.example").unwrap();
+        let jar = HashMap::from([("_tk".to_string(), "5f3a9c21e4d7b8a6_1794402700000".to_string()), ("lang".to_string(), "en-SG-long".to_string())]);
+        for (walk, word, found) in [(&walks[0], "lamps", "Desk lamp"), (&walks[1], "kettles", "Steel kettle")] {
+            let called = call(&body, &asked(word), &jar, 1_794_402_699_999, &mut Recorded { walk }).unwrap_or_else(|stopped| panic!("for {word}: {stopped:?}"));
+            assert!(called.answer.response_body.as_deref().is_some_and(|b| b.contains(found)));
+        }
+        let mut site = Keeping::default();
+        call(&body, &asked("sofas"), &jar, 1_794_402_699_999, &mut site).expect("a call for a word no walk asked is built and sent");
+        let sent = &site.asked[0];
+        let sign = sent.url.query_pairs().find(|(k, _)| k == "sign").map(|(_, v)| v.into_owned());
+        assert_eq!(sign, Some(route::Algo::Md5.hash(r#"5f3a9c21e4d7b8a6&1794402699999&24677475&{"q":"sofas"}"#)));
+        assert!(sent.made.iter().any(|(at, rung)| *at == route::Place::Query("sign".into()) && *rung == 1), "{:?}", sent.made);
+    }
+
+    /// What the step holds: the address with its made piece marked, a fixed leaf in the template as the kind of
+    /// leaf it is, a made leaf as a hole, and the one value nothing explains sent as walked and marked open.
+    #[test]
+    fn a_step_keeps_what_is_fixed_as_its_own_text_and_what_is_made_as_holes() {
+        let (first, second) = two_walks();
+        let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+        let step = compile::step(&Lab::new(&walks), 2).unwrap();
+        assert_eq!(step.url, "https://shop.example/api/find/{path[2]}/all");
+        let Some(route::Form::Json { template, types, .. }) = &step.body else { panic!("{:?}", step.body) };
+        assert_eq!(template, &serde_json::json!({"term": null, "page": 1, "exact": false, "filters": {"lang": "en"}}));
+        assert_eq!(types.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("/term", "string")]);
+        let open: Vec<String> = step.holes.iter().filter(|h| h.open).map(|h| h.at.to_string()).collect();
+        assert_eq!(open, ["header x-trace-id"]);
+        assert!(step.writes, "a POST whose address and own text say nothing of asking may change what the site holds");
+    }
+
+    /// Whether a step writes is asked of the ledger's one rule, not of its method: a POST to a search, or a GraphQL
+    /// query (its document the route's own text, whether the caller's word sits in its variables or in the document),
+    /// only asks, and is no write. A POST the rule cannot say that of is one: a mutation, a cart, a persisted query
+    /// that sends only a hash.
+    #[test]
+    fn a_post_the_rule_of_writes_says_only_asks_is_no_write_and_one_it_cannot_is() {
+        let writes = |url: &str, body: &dyn Fn(&str) -> String| {
+            let walked = |word: &str| trace(vec![seen("POST", url, &[("content-type", "application/json")], Some(&body(word)), r#"{"data":{}}"#)]);
+            let (first, second) = (walked("lamp"), walked("sofa"));
+            let walks = [walk(&first, &[("q", "lamp")]), walk(&second, &[("q", "sofa")])];
+            compile::step(&Lab::new(&walks), 0).unwrap().writes
+        };
+        let asks: [(&str, &dyn Fn(&str) -> String); 3] = [
+            ("https://shop.example/api/v2/search", &|w| format!(r#"{{"term":"{w}","page":1}}"#)),
+            ("https://shop.example/graphql", &|w| format!(r#"{{"query":"query Find($q: String!) {{ find(q: $q) {{ id }} }}","variables":{{"q":"{w}"}}}}"#)),
+            ("https://shop.example/api/v1", &|w| format!(r#"{{"query":"{{ find(q: \"{w}\") {{ id name }} }}"}}"#)),
+        ];
+        for (url, body) in asks {
+            assert!(!writes(url, body), "{url} {}", body("lamp"));
+        }
+        let changes: [(&str, &dyn Fn(&str) -> String); 3] = [
+            ("https://shop.example/graphql", &|w| format!(r#"{{"query":"mutation Add($q: String!) {{ add(q: $q) {{ ok }} }}","variables":{{"q":"{w}"}}}}"#)),
+            ("https://shop.example/api/cart/items", &|w| format!(r#"{{"sku":"{w}","count":1}}"#)),
+            ("https://shop.example/graphql", &|w| format!(r#"{{"extensions":{{"persistedQuery":{{"sha256Hash":"9f8e7d6c5b4a39281706f5e4d3c2b1a0"}}}},"variables":{{"q":"{w}"}}}}"#)),
+        ];
+        for (url, body) in changes {
+            assert!(writes(url, body), "{url} {}", body("lamp"));
+        }
+    }
+}

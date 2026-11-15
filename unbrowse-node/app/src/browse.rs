@@ -14,10 +14,13 @@ use crate::sync::Locked;
 
 /// What an agent may ask the browser to do: the page-driving commands, never the ones that pick another browser,
 /// profile or session.
+/// `frame <ref|selector>` points the selectors that follow into an iframe's document (a card form a payment provider
+/// hosts in its own frame), and `frame main` back at the page: what the page is (its address, its document, the holds
+/// and marks the node keeps on it) stays the top page's whichever frame is selected.
 const COMMANDS: &[&str] = &[
     "open", "goto", "navigate", "snapshot", "click", "dblclick", "fill", "type", "press", "select", "check", "uncheck",
     "hover", "focus", "scroll", "scrollintoview", "upload", "get", "is", "find", "wait", "back", "forward", "reload",
-    "eval", "screenshot", "close",
+    "eval", "screenshot", "close", "frame",
 ];
 
 /// The flags each command reads, as the browser reads them for that command. A flag means what its command makes of
@@ -1988,10 +1991,13 @@ pub fn hand_over_note(site: &str, session: &str) -> Option<String> {
     Some(said.join(" "))
 }
 
-/// Fills a card field from the vault into `target`, for `who`, once the owner approved this exact field fill. The node types the value itself, and only into a field
-/// whose own frame is on the page's site: a frame from another site inside the checkout gets nothing. The value goes
-/// to the browser over its own socket, never on a command line; the walk record says the reference, and what the
-/// browser says back says the reference where the page shows the number, the expiry or the code.
+/// Fills a card field from the vault into `target`, for `who`, once the owner approved this exact field fill. The node
+/// types the value itself, and only into a field whose own frame is on the page's site, or into a payment provider's
+/// hosted field: a field marked for a card, in a frame served over https that the checkout page itself holds (the
+/// browser checks all three, `interaction::hosted_card_field`). Any other frame from another site inside the checkout
+/// gets nothing, and so does a frame inside such a frame. The value goes to the browser over its own socket, never on a
+/// command line; the walk record says the reference, and what the browser says back says the reference where the page
+/// shows the number, the expiry or the code.
 pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<String, String> {
     let settings = store::load_settings();
     if settings.paused {
@@ -2032,6 +2038,10 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
                 forget(&site, &grouped).map_err(|e| format!("the card wasn't filled: {e}"))?;
             }
         }
+        // The expiry also as a hosted card field shows it back, spaced ("MM / YY").
+        if r.field == unbrowse_core::CardField::Expiry && value.contains('/') {
+            hold_secret(&site, &value.replace('/', " / "), &r.name(), &held, &page);
+        }
         // As for a login (`held_then_typed`): read the marks again now the page is held.
         no_secret_after_a_script(&site, &tab)?;
     }
@@ -2061,11 +2071,17 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
         Err(why) => crate::payhold::warn(&site, &format!("the node couldn't measure the page after the card's {} went in ({why})", r.field.name())),
     }
     drop(turn);
+    // A payment provider's frame the checkout holds is named, so the owner reads where their card went.
+    let hosted = sent.as_ref().ok().and_then(hosted_in);
+    let into = match &hosted {
+        Some(origin) => format!("{target}, a field of {origin}'s frame on {on}'s checkout"),
+        None => target.to_string(),
+    };
     store::log_activity(&Activity {
         at: store::now(),
         who: who.to_string(),
         site: site.clone(),
-        what: format!("Filled {} from {} into {target}", r.field.name(), r.shown()?),
+        what: format!("Filled {} from {} into {into}", r.field.name(), r.shown()?),
         kind: "vault".into(),
         result: if sent.is_ok() { "done" } else { "failed" }.into(),
         ms: None,
@@ -2083,7 +2099,13 @@ pub fn fill_card(args: &[String], site: Option<&str>, who: &str, session: &str, 
     if n > TYPED_KEPT {
         typed.drain(..n - TYPED_KEPT);
     }
-    Ok(format!("Filled {target} with {}. The site is the owner's now: once the card's fields are in, ask_owner \"submit the payment\" and they check the order and pay on the live page. Nothing else reaches the site until they say the checkout is finished or dismissed.", r.name()))
+    Ok(format!("Filled {into} with {}. The site is the owner's now: once the card's fields are in, ask_owner \"submit the payment\" and they check the order and pay on the live page. Nothing else reaches the site until they say the checkout is finished or dismissed.", r.name()))
+}
+
+/// The origin of the payment provider's frame a card fill went into, when the browser says it went into one the
+/// checkout page holds rather than a field of the page's own site.
+fn hosted_in(said: &serde_json::Value) -> Option<String> {
+    said.get("frame_origin").and_then(|o| o.as_str()).filter(|o| !o.is_empty()).map(String::from)
 }
 
 /// The ways a page may write a card number back with separators: in fours, and as four, six and the rest (the 15- and
@@ -4265,6 +4287,71 @@ mod tests {
         assert_eq!(described(&args(&["fill", "@e4", "hunter2"])), "Typed into @e4");
         assert_eq!(described(&args(&["eval", "document.cookie"])), "Ran a script on the page");
         assert_eq!(described(&args(&["open", "https://a.example/s?q=secret"])), "Opened https://a.example/s");
+    }
+
+    /// UNB-119. A checkout's card form can sit in a payment provider's frame. `frame <ref|selector>` points the
+    /// selectors that follow into it and `frame main` back; it takes no flag and no vault reference, and a card field
+    /// inside a frame goes in by `fill <ref> vault:card:…` like any other, which the agent API asks the owner for
+    /// first (`approve_checkout` runs for every `card_fill`, whatever its target).
+    #[test]
+    fn an_agent_can_point_its_selectors_into_a_frame() {
+        let on = |a: &[&str]| site_for(&args(a), Some("shop.example"), "");
+        assert!(on(&["frame", "@e3"]).is_ok());
+        assert!(on(&["frame", "iframe[title=\"Secure payment input frame\"]"]).is_ok());
+        assert!(on(&["frame", "main"]).is_ok());
+        assert!(on(&["frame", "@e3", "--url", "https://elsewhere.example"]).is_err(), "a flag picks nothing here");
+        assert!(on(&["frame", "vault:card:visa:number"]).is_err(), "a card goes in only by fill");
+        assert!(on(&["mainframe"]).is_err(), "frame main is the way back");
+        // A field found in a frame (a snapshot's ref, or a selector after `frame`) is a card fill all the same.
+        for target in ["@e9", "input[name=number]"] {
+            let fill = args(&["fill", target, "vault:card:visa:number"]);
+            assert_eq!(card_fill(&fill).map(|r| r.name()), Some("vault:card:visa:number".into()), "{target}");
+        }
+    }
+
+    /// UNB-119. A script an agent runs while a frame is selected (it still runs in the top page) marks the whole tab:
+    /// no card goes into any field of it afterwards, in a frame or not.
+    #[test]
+    fn a_script_run_in_a_frame_marks_the_whole_tab() {
+        let keys = unbrowse_core::MemoryStore::default();
+        store::scratch_home("scripted-frame");
+        unbrowse_core::load_or_create(&keys).unwrap();
+        let (site, session) = ("framed-checkout.example", "1:framed");
+        let tab = tab_of(session);
+        // `frame` itself runs nothing of the agent's; the eval after it does.
+        assert!(!runs_script(&args(&["frame", "@e3"])));
+        assert!(runs_script(&args(&["eval", "document.querySelector('input').value"])));
+        mark_scripted(site, &tab);
+        for target in ["@e9", "input[name=number]"] {
+            let refused = fill_card(&args(&["fill", target, "vault:card:visa:number"]), Some(site), "agent", session, &keys).unwrap_err();
+            assert!(refused.contains("script ran in this tab"), "{target}: {refused}");
+        }
+        scripts_closed(site, Some(&tab));
+    }
+
+    /// UNB-119. A secret typed into a frame is held to the tab's top document, which no frame's load changes (the
+    /// browser names a page by its main frame, whichever frame is selected; `e2e_frame_selection_leaves_the_page_the_top_ones`
+    /// in the browser checks it), so no script or picture follows while the checkout is open, whichever frame the
+    /// field was in.
+    #[test]
+    fn a_secret_typed_into_a_frame_holds_the_whole_page() {
+        let site = "hosted-field.example";
+        let page = "https://hosted-field.example/checkout";
+        hold_secret(site, "4242424242424242", "vault:card:visa:number", "document:TOP1", page);
+        assert!(holds_at(site, Some("document:TOP1"), page));
+        assert!(holds_at(site, Some("document:TOP1"), "https://hosted-field.example/checkout#pay"), "a fragment is the same document");
+        assert!(held_near_a_secret(&args(&["eval", "1"])) && held_near_a_secret(&args(&["screenshot"])));
+        assert_eq!(unsaid(site, "textbox \"Card number\": 4242424242424242".into()), "textbox \"Card number\": vault:card:visa:number");
+        FILLED.locked().retain(|(s, ..)| s != site);
+        PLACES.locked().retain(|p| p.site != site);
+    }
+
+    /// UNB-119. The browser names the payment provider's frame a card went into, and only that.
+    #[test]
+    fn a_card_in_a_hosted_field_names_its_frame() {
+        assert_eq!(hosted_in(&serde_json::json!({ "filled": "@e9", "field_checked": true, "frame_origin": "https://pay.example" })), Some("https://pay.example".into()));
+        assert_eq!(hosted_in(&serde_json::json!({ "filled": "@e9", "field_checked": true })), None);
+        assert_eq!(hosted_in(&serde_json::json!({ "frame_origin": "" })), None);
     }
 
     #[test]
