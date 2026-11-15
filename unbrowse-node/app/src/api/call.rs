@@ -485,7 +485,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
     let frames = heal_frames(node, &id);
     let run = route.clone();
     let opener = node.clone();
-    let r = tokio::task::spawn_blocking(move || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener)))
+    // A call that heals by walking its page again ends that walk on its ask's stop flag.
+    let stop = super::mcp::ask_stop();
+    let r = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || run::call_watched(run, &inputs, &who, Some(frames), &fields, Some(opener))))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         .and_then(|r| r.map_err(|e| (StatusCode::BAD_REQUEST, e)));

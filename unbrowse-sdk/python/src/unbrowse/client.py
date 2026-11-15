@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -359,6 +360,8 @@ class UnbrowseNode:
         *,
         browser: Optional[str] = None,
         fields: Optional[Sequence[str]] = None,
+        wait_ms: Optional[int] = None,
+        ask: Optional[str] = None,
         pays_usd: Optional[float] = None,
         pays: bool = False,
     ) -> DoResult:
@@ -385,9 +388,19 @@ class UnbrowseNode:
         ``fields`` are the answer's fields to get besides the ones a call hands back by default (the goal's fields and
         each record's name), by the paths ``result.fields.more`` lists, or ``["*"]`` for the whole answer.
 
+        ``wait_ms`` is how long the node waits for the answer (its default 45 s, at most 300 s): when its work goes on
+        past that (learning the page, waiting for the site's browser), the answer is ``still_working`` (``how ==
+        "working"``) with its ``ask``, and the work goes on: ``do("", ask=r.ask)`` collects it, waiting again. Without
+        ``wait_ms`` the client collects it itself, within its own wait, so a caller sees the answer as before.
+
         ``pays_usd`` and ``pays`` are accepted from older code and ignored: nothing is sent for them.
         """
         _ignored(pays_usd, pays)
+        if ask:
+            collect: Dict[str, Any] = {"ask": ask, "session": self.session}
+            if wait_ms is not None:
+                collect["wait_ms"] = int(wait_ms)
+            return self._collected(self._primitive("unbrowse_do", collect), wait_ms)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         if browser == "never":
@@ -401,7 +414,17 @@ class UnbrowseNode:
             args["browser"] = browser  # type: ignore[typeddict-item]
         if fields:
             args["fields"] = list(fields)  # type: ignore[typeddict-item]
-        return DoResult.of(self._primitive("unbrowse_do", dict(args)))
+        if wait_ms is not None:
+            args["wait_ms"] = int(wait_ms)  # type: ignore[typeddict-item]
+        return self._collected(self._primitive("unbrowse_do", dict(args)), wait_ms)
+
+    def _collected(self, r: Any, wait_ms: Optional[int]) -> DoResult:
+        """A do's answer: as the node gave it when the caller said how long to wait; else, while the node is still
+        working on it, collected by its ask until the work ends or the client's own wait runs out."""
+        until = time.monotonic() + self.timeout
+        while wait_ms is None and isinstance(r, dict) and r.get("how") == "working" and r.get("ask") and time.monotonic() < until:
+            r = self._primitive("unbrowse_do", {"ask": r["ask"], "session": self.session})
+        return DoResult.of(r)
 
     def do_pages(
         self,

@@ -78,6 +78,14 @@ def answer(method, path, query, headers, body):
         return 200, {"routes": [HN]}
     if route == "POST /v1/do":
         goal = body.get("goal")
+        learned = {"how": "learned", "picked_by": "the rule", "route": dict(HN, id="slow", what="list the items"), "ask": "ask_1", "outcome": "answered",
+                   "result": {"ok": True, "ms": 9, "data": {"items": [{"name": "desk lamp"}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}}
+        working = {"how": "working", "ask": "ask_1", "phase": "walk", "outcome": "still_working", "outcome_from": "ask.wait", "next": {"tool": "unbrowse_do", "args": {"ask": "ask_1"}}}
+        if body.get("ask") == "ask_1":
+            # Collected: still working while a collect said a short wait, else the answer.
+            return 200, working if body.get("wait_ms") == 10 else learned
+        if goal == "list the items slowly":
+            return 200, working
         if not goal:
             return 400, {"error": "say what you want in goal, e.g. 'search Hacker News stories'"}
         call = {"ok": True, "ms": 212, "data": {"hits": [{"title": body["inputs"].get("q", "rust")}]}, "error": None, "paid_unb": None, "possible_commit": False, "retry": "as_is"}
@@ -293,6 +301,24 @@ class ClientTest(unittest.TestCase):
         self.assertIsNone(r.picked_by)
         self.assertIsNone(r.route_failed)
         self.assertIsNone(r.network_skipped)
+
+    def test_do_says_still_working_with_its_ask_and_the_ask_collects_the_answer(self):
+        node = self.node()
+        r = node.do("list the items slowly", url="https://shop.example/items", wait_ms=200)
+        self.assertEqual(last()["body"]["wait_ms"], 200)
+        self.assertTrue(r.still_working)
+        self.assertEqual((r.how, r.ask, r.phase), ("working", "ask_1", "walk"))
+        self.assertTrue(node.do("", ask=r.ask, wait_ms=10).still_working)
+        self.assertEqual(last()["body"], {"ask": "ask_1", "wait_ms": 10, "session": node.session})
+        got = node.do("", ask=r.ask, wait_ms=1000)
+        self.assertFalse(got.still_working)
+        self.assertEqual((got.how, got.result.data), ("learned", {"items": [{"name": "desk lamp"}]}))
+        # Saying no wait, the caller is answered as before: the client collects the ask itself.
+        before = len(SEEN)
+        whole = node.do("list the items slowly", url="https://shop.example/items")
+        self.assertEqual(whole.how, "learned")
+        self.assertNotIn("wait_ms", SEEN[before]["body"])
+        self.assertEqual(SEEN[-1]["body"], {"ask": "ask_1", "session": node.session})
 
     def test_an_older_callers_payment_words_are_dropped_and_said(self):
         with warnings.catch_warnings(record=True) as said:

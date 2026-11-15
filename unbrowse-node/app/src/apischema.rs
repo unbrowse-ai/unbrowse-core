@@ -134,6 +134,8 @@ pub fn types() -> Map<String, Value> {
                     &["entry", "result"], true),
                 variant("how", &["browse"], json!({ "site": s(), "page": s(), "why": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s(), "route_failed": r("RouteFailure"),
                     "network_skipped": r("NetworkSkipped"), "network_offers": r("NetworkOffers"), "payment_refused": r("PaymentRefused") }), &["site", "page", "why", "next"], true),
+                // The work goes on behind the reply: `next` collects its answer by `ask` (`asks::answer_within`).
+                variant("how", &["working"], json!({ "ask": s(), "phase": s(), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next") }), &["ask", "phase", "outcome", "outcome_from", "next"], true),
                 variant("how", &["pages"], json!({ "ms": int(), "count": { "type": "object", "additionalProperties": int() }, "pages": list(r("PageAnswer")),
                     "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }), &["ms", "count", "pages", "fields"], true),
             ] }),

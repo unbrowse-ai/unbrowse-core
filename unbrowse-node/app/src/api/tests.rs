@@ -2855,3 +2855,173 @@ fn a_walk_stopped_on_a_challenge_is_said_as_the_check_not_a_timeout() {
     let (status, body) = answer_of(&goal::stopped(&cut, url));
     assert_eq!((status, body["outcome"].as_str(), body.get("why")), (StatusCode::REQUEST_TIMEOUT, Some("stopped"), None), "{body}");
 }
+
+/// An `unbrowse_do` over MCP, its reply's JSON and how long it took.
+fn do_over_mcp(rt: &tokio::runtime::Runtime, node: &Arc<Node>, headers: &HeaderMap, id: u64, args: Value) -> (Value, std::time::Duration) {
+    let (n, h) = (node.clone(), headers.clone());
+    let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "unbrowse_do", "arguments": args } });
+    let t = std::time::Instant::now();
+    let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+    (serde_json::from_str(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap(), t.elapsed())
+}
+
+/// The events of `asks.jsonl` for one ask, in order.
+fn ask_events(home: &std::path::Path, id: &str) -> Vec<String> {
+    super::asks::tests::events(home, id).iter().map(|e| e["event"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// A do whose work outlasts the wait its caller gave answers when that wait ends, still working, with its ask and the
+/// call that collects the answer; the work goes on for that same ask, its stop flag not set, and ends behind the
+/// reply, said in `asks.jsonl`. Work that goes on past the wall behind its reply (`asks::WALL`) is ended there, and its
+/// answer says so. The work here is a learn made slow by a test (`goal::slow`): nothing is walked.
+#[test]
+fn an_ask_answers_before_its_callers_wait_ends_and_finishes_in_its_scope() {
+    let (home, rt, node, headers) = node_with_a_token("ask-answers-before");
+    let page = "https://slow.example/items?case=before";
+    let slow = goal::slow::make(page, Some(std::time::Duration::from_millis(700)));
+    let (r, took) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "url": page, "wait_ms": 150 }));
+    assert!(took >= std::time::Duration::from_millis(150) && took < std::time::Duration::from_millis(600), "answered when its wait ended: {took:?}");
+    let id = r["ask"].as_str().expect("its ask").to_string();
+    assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str(), r["phase"].as_str()), (Some("working"), Some("still_working"), Some("ask.wait"), Some("walk")), "{r}");
+    assert_eq!(r["next"], json!({ "tool": "unbrowse_do", "args": { "ask": id } }), "{r}");
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    assert!(missing_arg(p, &r["next"]["args"]).is_none(), "the next can be made as given");
+    crate::apischema::check(&(p.returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
+    assert_eq!(ask_events(&home, &id), ["started", "reply", "behind"]);
+    assert_eq!(super::asks::tests::events(&home, &id)[2]["work"], json!(["do"]));
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    assert_eq!(ask_events(&home, &id), ["started", "reply", "behind", "ended"], "the work ended behind the reply");
+    assert_eq!(super::asks::tests::events(&home, &id)[3]["stopped"], false, "the reply was given: nothing stopped the work");
+    assert_eq!(*slow.asks.lock().unwrap(), std::slice::from_ref(&id), "it worked for the ask that replied");
+    assert!(!slow.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    let (got, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": id }));
+    assert_eq!((got["how"].as_str(), got["outcome"].as_str(), got["ask"].as_str()), (Some("learned"), Some("answered"), Some(id.as_str())), "{got}");
+
+    // Work that never ends on its own is ended at the wall behind its reply.
+    let forever = "https://slow.example/items?case=wall";
+    let endless = goal::slow::make(forever, None);
+    let (r, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "goal": "list the items", "url": forever, "wait_ms": 100 }));
+    let id = r["ask"].as_str().expect("its ask").to_string();
+    assert_eq!(r["outcome"], "still_working", "{r}");
+    std::thread::sleep(super::asks::WALL + std::time::Duration::from_millis(600));
+    assert!(endless.stopped.load(std::sync::atomic::Ordering::SeqCst), "its stop flag was set at the wall");
+    let (got, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "ask": id }));
+    assert_eq!((got["outcome"].as_str(), got["outcome_from"].as_str()), (Some("budget_spent"), Some("param.ask.wall")), "{got}");
+    let ended = super::asks::tests::events(&home, &id);
+    assert_eq!((ended.last().unwrap()["event"].as_str(), ended.last().unwrap()["walled"].as_bool()), (Some("ended"), Some(true)), "{ended:?}");
+    assert_eq!(super::asks::LIVE_WALL, std::time::Duration::from_secs(120));
+    assert_eq!((super::asks::DEFAULT_WAIT, super::asks::MOST_WAIT), (std::time::Duration::from_secs(45), std::time::Duration::from_secs(300)));
+    assert_eq!(super::asks::wait_of(&json!({ "wait_ms": 900_000 })), super::asks::MOST_WAIT);
+    assert_eq!(super::asks::wait_of(&json!({ "wait_ms": "1500" })), std::time::Duration::from_millis(1500));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A second do of the same goal on the same page, while the first is still working, joins it: one walk, one answer,
+/// both replies naming the ask whose work it is. Once that answer has been had, the next ask works afresh; another
+/// goal on the page is work of its own.
+#[test]
+fn a_second_ask_of_the_same_page_joins_the_walk_in_flight() {
+    let (home, rt, node, headers) = node_with_a_token("ask-joins");
+    let page = "https://slow.example/items?case=join";
+    let slow = goal::slow::make(page, Some(std::time::Duration::from_millis(400)));
+    let args = json!({ "goal": "list the items", "url": page, "wait_ms": 3000 });
+    let call = |id: u64, args: Value| {
+        let (n, h) = (node.clone(), headers.clone());
+        async move {
+            let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "unbrowse_do", "arguments": args } });
+            let (_, Json(m)) = mcp_answer(n, &h, msg).await;
+            serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+    };
+    let (first, second) = rt.block_on(async {
+        let first = tokio::spawn(call(1, args.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let second = call(2, args.clone()).await;
+        (first.await.unwrap(), second)
+    });
+    assert_eq!((first["outcome"].as_str(), second["outcome"].as_str()), (Some("answered"), Some("answered")), "{first} {second}");
+    assert_eq!(slow.started.load(std::sync::atomic::Ordering::SeqCst), 1, "one walk for both");
+    assert_eq!(first["ask"], second["ask"], "both name the work's ask");
+    let (again, _) = do_over_mcp(&rt, &node, &headers, 3, args.clone());
+    assert_eq!((again["outcome"].as_str(), slow.started.load(std::sync::atomic::Ordering::SeqCst)), (Some("answered"), 2), "an answer had is not handed out again by its arguments");
+    assert_ne!(again["ask"], first["ask"]);
+    let (other, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "goal": "count the items", "url": page, "wait_ms": 3000 }));
+    assert_eq!((other["outcome"].as_str(), slow.started.load(std::sync::atomic::Ordering::SeqCst)), (Some("answered"), 3), "another goal is work of its own");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An ask's id collects its answer: still working while the work goes on, the answer once it is there, as often as it
+/// is asked for, for `asks::KEPT` after the work ends and then no more. Only the agent that asked collects it, and an
+/// id the node keeps nothing for is a bad request that says how long answers are kept.
+#[test]
+fn an_ask_id_collects_its_kept_answer() {
+    let (home, rt, node, headers) = node_with_a_token("ask-collects");
+    let page = "https://slow.example/items?case=collect";
+    goal::slow::make(page, Some(std::time::Duration::from_millis(500)));
+    let (r, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "url": page, "wait_ms": 50 }));
+    let id = r["ask"].as_str().expect("its ask").to_string();
+    let (still, took) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": id, "wait_ms": 50 }));
+    assert_eq!((still["outcome"].as_str(), still["ask"].as_str()), (Some("still_working"), Some(id.as_str())), "{still}");
+    assert!(took < std::time::Duration::from_millis(400), "{took:?}");
+    let (got, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "ask": id, "wait_ms": 3000 }));
+    assert_eq!((got["outcome"].as_str(), got["result"]["data"]["items"][0]["name"].as_str()), (Some("answered"), Some("desk lamp")), "{got}");
+    let (twice, _) = do_over_mcp(&rt, &node, &headers, 4, json!({ "ask": id }));
+    assert_eq!(twice["result"], got["result"], "kept: the same answer again");
+    let (id2, a2) = (id.clone(), "another agent");
+    let theirs = rt.block_on(async move { super::asks::collect(a2, &id2, std::time::Duration::from_millis(10)).await });
+    assert_eq!(theirs.expect_err("not theirs").status, StatusCode::NOT_FOUND);
+    let (unknown, _) = do_over_mcp(&rt, &node, &headers, 5, json!({ "ask": "ask_0000000000000000" }));
+    assert_eq!((unknown["outcome"].as_str(), unknown["outcome_from"].as_str()), (Some("bad_request"), Some("ask")), "{unknown}");
+    assert!(unknown["error"].as_str().unwrap().contains("5 minutes"), "{unknown}");
+    super::asks::forget_kept(std::time::Instant::now() + super::asks::KEPT);
+    let (gone, _) = do_over_mcp(&rt, &node, &headers, 6, json!({ "ask": id }));
+    assert_eq!(gone["outcome"], "bad_request", "let go after KEPT: {gone}");
+    assert_eq!(super::asks::KEPT, std::time::Duration::from_secs(300));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A wait for a site's profile that another walk holds ends inside the caller's wait: the ask is answered still
+/// working once the wait has run `PROFILE_WAIT` (30 s, under the 45 s a caller waits by default, with room to answer),
+/// and the wait goes on behind the reply, never into the profile while a browser holds it, until the ask's wall sets
+/// its stop flag.
+#[test]
+fn a_profile_wait_never_outlasts_the_reply() {
+    assert!(crate::browse::LIVE_PROFILE_WAIT + std::time::Duration::from_secs(10) <= super::asks::DEFAULT_WAIT);
+    assert_eq!(crate::browse::LIVE_PROFILE_WAIT, std::time::Duration::from_secs(30));
+    let home = store::scratch_home("profile-wait-reply");
+    let h = home.clone();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().on_thread_start(move || store::use_home(&h)).build().unwrap();
+    store::use_home(&home);
+    let profile = std::env::temp_dir().join(format!("unbrowse-profile-reply-{}", std::process::id()));
+    let other = crate::browse::hold_profile(&profile, "another walk of the site");
+    let ask = super::asks::Ask::begin("unbrowse_do");
+    let p2 = profile.clone();
+    let t = std::time::Instant::now();
+    let r = rt
+        .block_on(super::asks::within(
+            ask.clone(),
+            super::asks::answer_within("agent", "profile-case".into(), std::time::Duration::from_secs(20), move || async move {
+                let stop = super::mcp::ask_stop();
+                tokio::task::spawn_blocking(move || {
+                    let _held = unbrowse_learn::mint::stops_with(stop, || crate::browse::hold_profile(&p2, "a walk"));
+                })
+                .await
+                .unwrap();
+                Ok(json!({ "how": "called", "result": { "ok": true, "data": {} } }))
+            }),
+        ))
+        .unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(3), "answered once the profile wait ran, not at the caller's wait: {:?}", t.elapsed());
+    assert_eq!((r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("still_working"), Some("ask.profile")), "{r}");
+    assert!(r["phase"].as_str().unwrap().contains("profile"), "{r}");
+    ask.replied(Some("still_working"));
+    // Past the wait a walk of no ask would give up after, it still waits: it never goes into the held profile.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!ask.has_ended(), "it waits on behind the reply");
+    // The ask's wall sets its stop flag, and the wait ends without the profile (another walk holds it still).
+    std::thread::sleep(super::asks::WALL + std::time::Duration::from_millis(700));
+    assert!(ask.has_ended() && ask.walled(), "ended at its wall");
+    drop(other);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&home);
+}

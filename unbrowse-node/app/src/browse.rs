@@ -1942,8 +1942,16 @@ const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(te
 /// its holder afterwards.
 const LONG_TURN: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long the first command of a site's browser waits for a walk already working in the site's profile to end.
-const PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long the first command of a site's browser, or a walk, waits for another walk working in the site's profile
+/// to end before its ask is answered still working (`asks::Ask::hurry`): inside the caller's wait (`asks::DEFAULT_WAIT`)
+/// with room for the reply. The wait goes on behind the reply, never into a profile a browser still holds, until the
+/// profile is given back or the ask's stop flag is set (its work's wall, `asks::WALL`, or the agent giving up).
+pub const LIVE_PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const PROFILE_WAIT: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(300) } else { LIVE_PROFILE_WAIT };
+
+/// How long a wait for a profile that no ask holds (a walk of the node's own) waits before it goes ahead without it,
+/// as every wait did before an ask could be answered while it waited.
+const UNASKED_PROFILE_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 
 /// How often a wait for a profile looks whether its ask has given up.
 const STOP_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
@@ -2077,14 +2085,18 @@ static PROFILES: Mutex<Vec<(PathBuf, String, std::time::Instant)>> = Mutex::new(
 static PROFILE_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// Holds the profile at `profile` for `what` (said as a person reads it) while a browser launched in it works: a walk
-/// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it (up to
-/// `PROFILE_WAIT`) instead of failing on the profile's lock, and goes ahead after that, as it would have.
+/// (`learn::walk_as`), or a site's browser while it starts. Another that wants the profile waits for it instead of
+/// failing on the profile's lock. One working for an ask has its ask answered still working once it has waited
+/// `PROFILE_WAIT`, and waits on until the profile is given back or its ask's stop flag is set: it never goes ahead into
+/// a profile a browser still holds. One working for no ask goes ahead after `UNASKED_PROFILE_WAIT`, as it did.
 pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     let since = std::time::Instant::now();
     let mut held = PROFILES.locked();
     // A wait is said once, with who is waited for: a walk that sits behind another for two minutes otherwise reads as a
     // slow site, and nothing in the log says the browser was never asked.
     let mut said = false;
+    let mut hurried = false;
+    let ask = unbrowse_learn::mint::stop_flag().and_then(|s| crate::api::asks::by_stop(&s));
     while let Some((_, holder, held_since)) = held.iter().find(|p| p.0 == profile) {
         if !said {
             eprintln!("   [profile] {what} waits for {holder} ({} s so far) to give the profile back", held_since.elapsed().as_secs());
@@ -2095,11 +2107,21 @@ pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
             eprintln!("   [profile] {what} stops waiting after {} s: its ask gave up", since.elapsed().as_secs());
             return ProfileHeld(None);
         }
-        let Some(left) = PROFILE_WAIT.checked_sub(since.elapsed()) else {
-            eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
-            return ProfileHeld(None);
-        };
-        held = PROFILE_FREED.wait_timeout(held, left.min(STOP_LOOK)).unwrap_or_else(|p| p.into_inner()).0;
+        match &ask {
+            // Its caller hears it is still working, and the wait goes on behind the reply.
+            Some(ask) if !hurried && since.elapsed() >= PROFILE_WAIT => {
+                eprintln!("   [profile] {what} has waited {} s for {holder}: its ask is answered still working, and it waits on", since.elapsed().as_secs());
+                ask.set_phase("waiting for the site's profile, which another walk holds");
+                ask.hurry("ask.profile");
+                hurried = true;
+            }
+            None if since.elapsed() >= UNASKED_PROFILE_WAIT => {
+                eprintln!("   [profile] {what} waited {} s and goes ahead without it: {holder} still holds the profile", since.elapsed().as_secs());
+                return ProfileHeld(None);
+            }
+            _ => {}
+        }
+        held = PROFILE_FREED.wait_timeout(held, STOP_LOOK).unwrap_or_else(|p| p.into_inner()).0;
     }
     if said {
         eprintln!("   [profile] {what} has the profile after {} s", since.elapsed().as_secs());

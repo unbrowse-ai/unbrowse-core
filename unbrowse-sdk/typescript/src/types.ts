@@ -164,6 +164,15 @@ export type DoOptions = CallOptions & {
    * refuses to send it there rather than let that node open its browser.
    */
   browser?: BrowserUse;
+  /**
+   * How long the node waits for the answer, in milliseconds (its default 45 000, at most 300 000). When its work goes
+   * on past that (learning the page, waiting for the site's browser), the answer is still working (`how: "working"`)
+   * with its `ask`, and the work goes on: `do("", { ask })` collects it. Without `waitMs` the client collects it itself,
+   * within its own wait, so a caller sees the answer as before.
+   */
+  waitMs?: number;
+  /** The ask a still-working answer named: collects its answer, waiting again (up to `waitMs`). */
+  ask?: string;
 };
 
 /** One page of several asked at once (`doPages`): a url, or a url with its own goal and inputs. */
@@ -273,6 +282,15 @@ export type DoResult<T = Json> =
       networkSkipped: NetworkSkipped | null;
       networkOffers: NetworkOffers | null;
       paymentRefused: PaymentRefused | null;
+    }
+  /**
+   * Still working: the node answered before its work ended, and the work goes on. `do("", { ask })` collects the
+   * answer; `phase` says what the node is doing now.
+   */
+  | {
+      how: "working";
+      ask: string;
+      phase: string;
     };
 
 /** A route that browsing has learned, as a browse reply names it. */

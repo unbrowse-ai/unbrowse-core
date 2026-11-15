@@ -435,6 +435,8 @@ class DoResult:
     - ``"browse"``: the page needs clicks or typing, and is open in the node's browser. Carry on with
       ``browser(site=...)``; ``page`` is a snapshot of its interactive elements and ``why`` says why loading it wasn't
       enough. The call your steps send becomes the route, and the next ``do`` with this goal calls it.
+    - ``"working"`` (``still_working``): the node answered before its work ended, and the work goes on; ``phase``
+      says what it is doing. ``do("", ask=r.ask)`` collects the answer.
 
     ``network_skipped`` names other contributors' routes passed over for costing more than the owner's maximum,
     ``network_offers`` the site's routes they list in other words, for you to judge and call by ``entry_id``, and
@@ -455,6 +457,15 @@ class DoResult:
     payment_refused: Optional[PaymentRefused] = None
     explored: bool = False
     """Set when this pick tried an unverified entry ahead of the route's default (a small share of read picks do)."""
+    ask: str = ""
+    """The ask this answers: what collects a still-working answer (``do("", ask=...)``)."""
+    phase: str = ""
+    """For ``"working"``: what the node is doing now."""
+
+    @property
+    def still_working(self) -> bool:
+        """Whether the node answered before its work ended: collect the answer by ``ask``."""
+        return self.how == "working"
 
     @classmethod
     def of(cls, d: wire.DoResult) -> "DoResult":
@@ -464,6 +475,8 @@ class DoResult:
         skipped = NetworkSkipped.of(d.get("network_skipped"))
         offers = NetworkOffers.of(d.get("network_offers"))
         refused = PaymentRefused.of(d.get("payment_refused"))
+        if d.get("how") == "working":
+            return cls(how="working", ask=str(d.get("ask") or ""), phase=str(d.get("phase") or ""))
         if d.get("how") == "browse":
             return cls(how="browse", site=d.get("site") or "", page=d.get("page") or "", why=d.get("why") or "", route_failed=failed, network_skipped=skipped, network_offers=offers, payment_refused=refused)
         if d.get("how") == "network":
