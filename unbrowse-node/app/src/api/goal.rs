@@ -548,6 +548,11 @@ pub(super) fn unanswered(r: &Value, route: &store::Route, ask: &Asked) -> Option
     }
     // An answer that says what the walk was asked and nothing of what this call asked answers the walk, whatever the
     // site's status says: some value of the walk's rode along where no input reaches it.
+    // A route a confirming browse saw answer with records at a place answers without that place: no records for the
+    // value asked (the page's title, its chrome, the session's earlier searches), whatever else it says.
+    if ok && page && learn::confirm::lacks_its_records(route, data) {
+        return Some(json!("its answer holds no records where the browser saw this route's records"));
+    }
     if ok && page && answers_the_walk(route, ask.given, data) {
         return Some(json!("it answered what the walk asked, not what this page asks"));
     }
