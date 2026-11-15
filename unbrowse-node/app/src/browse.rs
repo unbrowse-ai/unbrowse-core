@@ -612,6 +612,8 @@ fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> 
         None => {
             s.retain(|(a, _)| a != site);
             drop(s);
+            // A sign-up the site never accepted while its browser was open made no account: nothing is kept.
+            SIGN_UPS.locked().retain(|u| u.site != site);
             PLACES.locked().retain(|p| p.site != site);
             UNHEARD.locked().retain(|p| p.site != site);
             let gone = door_name(site);
@@ -1696,7 +1698,12 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         note: sent.as_ref().err().map(|e| e.chars().take(200).collect()),
     });
     sent?;
-    crate::vault::keep_new(&keep, &r, who)?;
+    // A login the node makes is kept once the site accepts the sign-up, never once its password is typed: a sign-up
+    // stopped at a check, or refused, leaves no login with no account behind it (`sign_ups_accepted`). Until then the
+    // same reference derives the same password, so a second box or a retry fills the same one.
+    if r.new && !crate::vault::list().iter().any(|l| l.site == r.site && l.account == r.account) {
+        wait_for_sign_up(&site, &tab, &r, &password, who, log_mark(&site));
+    }
     browsed(session, &site);
     in_front(&site, session);
     // What a request carries of this typing is the login's name, as the walk record writes it.
@@ -1707,6 +1714,83 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
         typed.drain(..n - TYPED_KEPT);
     }
     Ok(format!("Filled {target} with {}", r.name()))
+}
+
+/// A login a `vault:new:` fill made, waiting for the site's word: the reference, its password (in memory only, to tell
+/// the request that sent it), who filled it, the tab, where the site's browsing log stood at the fill, and whether a
+/// request that carried it was answered as accepted.
+struct SignUp {
+    site: String,
+    tab: String,
+    r: crate::vault::Ref,
+    secret: String,
+    who: String,
+    mark: u64,
+    answered: bool,
+}
+
+static SIGN_UPS: Mutex<Vec<SignUp>> = Mutex::new(Vec::new());
+
+/// Notes a `vault:new:` fill on `site`'s `tab`, to keep its login once the site accepts the sign-up.
+fn wait_for_sign_up(site: &str, tab: &str, r: &crate::vault::Ref, secret: &str, who: &str, mark: u64) {
+    let mut ups = SIGN_UPS.locked();
+    if let Some(up) = ups.iter_mut().find(|u| u.site == site && u.r == *r) {
+        up.tab = tab.to_string();
+        return;
+    }
+    ups.push(SignUp { site: site.into(), tab: tab.into(), r: r.clone(), secret: secret.into(), who: who.into(), mark, answered: false });
+}
+
+/// What the site's answer to a sign-up said, read from the browsing log's lines: `Some(true)` when the last request
+/// that carried the new password (as itself, or as its login's name, as the walk record writes it) was answered with
+/// success (below 400), `Some(false)` when it was refused, `None` when no request carried it.
+fn sign_up_answer(lines: &str, carried: &[String]) -> Option<bool> {
+    exchange_lines(lines)
+        .filter(|(_, v)| {
+            let request = v.pointer("/entry/request").map(|r| r.to_string()).unwrap_or_default();
+            carried.iter().any(|c| unbrowse_learn::trace::carries_text(&request, c))
+        })
+        .map(|(_, v)| v.pointer("/entry/response/status").and_then(|s| s.as_u64()).is_some_and(|s| (200..400).contains(&s)))
+        .last()
+}
+
+/// Keeps every login a `vault:new:` fill made on `site` that the site has accepted: a request that carried its
+/// password was answered with success, and the page now asks for no password (`asks_a_password`, the node's count of
+/// password boxes in the tab; a form put back with its errors asks again). Both, never one: a page that answered 200
+/// with the form again made no account. Returns the logins kept, by name.
+pub fn sign_ups_accepted(site: &str, asks_a_password: impl Fn(&str) -> Option<bool>, keep_it: impl Fn(&crate::vault::Ref, &str) -> Result<(), String>) -> Vec<String> {
+    let waiting: Vec<(usize, String, u64, Vec<String>)> =
+        SIGN_UPS.locked().iter().enumerate().filter(|(_, u)| u.site == site).map(|(i, u)| (i, u.tab.clone(), u.mark, vec![u.secret.clone(), u.r.name()])).collect();
+    let mut kept = Vec::new();
+    for (i, tab, mark, carried) in waiting.into_iter().rev() {
+        let answer = sign_up_answer(&lines_since(site, mark), &carried);
+        let answered = {
+            let mut ups = SIGN_UPS.locked();
+            let Some(up) = ups.get_mut(i) else { continue };
+            if let Some(a) = answer {
+                up.answered = a;
+            }
+            up.answered
+        };
+        if answered && asks_a_password(&tab) == Some(false) {
+            let up = SIGN_UPS.locked().remove(i);
+            if keep_it(&up.r, &up.who).is_ok() {
+                kept.push(up.r.name());
+            }
+        }
+    }
+    kept
+}
+
+/// Whether `tab` on `site` shows a password box, by the node's own count: `None` when the browser can't say.
+pub fn asks_a_password(site: &str, tab: &str) -> Option<bool> {
+    let out = run(site, Some(tab), &["get", "count", "input[type=password]"]).ok().filter(|o| o.status.success())?;
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok().map(|n| n > 0)
+}
+
+/// The sign-ups waiting on `site`, by login name: what a reply says is not kept yet.
+pub fn sign_ups_waiting(site: &str) -> Vec<String> {
+    SIGN_UPS.locked().iter().filter(|u| u.site == site).map(|u| u.r.name()).collect()
 }
 
 /// The browser's answer to a fill whose field it was asked to check: Ok only when it says it checked it. A browser
@@ -3942,6 +4026,46 @@ mod order_tests {
         assert!(!said.contains("open another page first"), "{said}");
         scripts_closed_with(site, None, || Some(0));
         assert!(!holds_at(site, Some("document:R4"), "https://release.example/signup"), "the site's browser closed: free");
+    }
+
+    /// The run that exposed it: vault:new: kept the login the moment the password was typed, the sign-up stopped at a
+    /// check, and unbrowse_logins listed a login with no account behind it. A made login is kept once the site accepts
+    /// the sign-up: a request that carried the password answered with success, and the page asking for no password.
+    #[test]
+    fn a_made_login_is_kept_once_the_site_accepts_the_sign_up() {
+        let site = "signup-accept.example";
+        let r = crate::vault::Ref::parse("vault:new:signup-accept.example:me").unwrap();
+        let log = capture_dir().join(format!("{}.jsonl", session_of(site)));
+        std::fs::create_dir_all(capture_dir()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        let line = |status: u64, body: &str| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST", "postData": { "text": body } }, "response": { "status": status } } }));
+        wait_for_sign_up(site, "t-s1", &r, "Made-Pass-4417", "agent", log_mark(site));
+        let kept = std::cell::RefCell::new(Vec::new());
+        let keep = |r: &crate::vault::Ref, who: &str| {
+            kept.borrow_mut().push((r.name(), who.to_string()));
+            Ok(())
+        };
+        // Typed, nothing sent yet: nothing kept, and the reply says it waits.
+        assert!(sign_ups_accepted(site, |_| Some(true), keep).is_empty());
+        assert_eq!(sign_ups_waiting(site), vec!["vault:signup-accept.example:me".to_string()]);
+        // Sent, and the site put the form back (the check failed): 200 with a password box again is no account.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(200, "user=me&password=vault:signup-accept.example:me&h-captcha-response=").as_bytes())).unwrap();
+        assert!(sign_ups_accepted(site, |_| Some(true), keep).is_empty(), "the form again: not accepted");
+        // Refused outright: not kept, however the page looks after.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(400, "user=me&password=vault:signup-accept.example:me").as_bytes())).unwrap();
+        assert!(sign_ups_accepted(site, |_| Some(false), keep).is_empty(), "refused: not kept");
+        // Accepted: answered with success, and the page asks for no password. Kept once, by who filled it.
+        std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut f| std::io::Write::write_all(&mut f, line(303, "user=me&password=vault:signup-accept.example:me&h-captcha-response=tok").as_bytes())).unwrap();
+        assert_eq!(sign_ups_accepted(site, |_| Some(true), keep), Vec::<String>::new(), "the page still asks: wait");
+        assert_eq!(sign_ups_accepted(site, |_| None, keep), Vec::<String>::new(), "the browser can't say: wait");
+        assert_eq!(sign_ups_accepted(site, |_| Some(false), keep), vec!["vault:signup-accept.example:me".to_string()]);
+        assert_eq!(*kept.borrow(), vec![("vault:signup-accept.example:me".to_string(), "agent".to_string())]);
+        assert!(sign_ups_waiting(site).is_empty() && sign_ups_accepted(site, |_| Some(false), keep).is_empty(), "kept once");
+        // A sign-up never accepted before the site's browser closed made no account: nothing is kept after.
+        wait_for_sign_up(site, "t-s2", &crate::vault::Ref::parse("vault:new:signup-accept.example:other").unwrap(), "Other-Pass-9921", "agent", log_mark(site));
+        scripts_closed_with(site, None, || Some(0));
+        assert!(sign_ups_waiting(site).is_empty());
+        let _ = std::fs::remove_file(&log);
     }
 }
 

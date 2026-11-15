@@ -3229,3 +3229,13 @@ fn a_pending_page_of_a_batch_can_be_collected_by_its_ask() {
     assert_eq!((first.started.load(std::sync::atomic::Ordering::SeqCst), second.started.load(std::sync::atomic::Ordering::SeqCst)), (1, 1), "each page walked once");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A step on a site with a sign-up under way says which made logins the vault keeps now and which wait for the site.
+#[test]
+fn a_reply_says_a_made_login_waits_for_the_site_to_accept_it() {
+    assert_eq!(super::browse::sign_up_note(&[], &[]), None);
+    let waits = super::browse::sign_up_note(&[], &["vault:s.example:me".to_string()]).unwrap();
+    assert!(waits.contains("vault:s.example:me") && waits.contains("once the site accepts"), "{waits}");
+    let kept = super::browse::sign_up_note(&["vault:s.example:me".to_string()], &[]).unwrap();
+    assert!(kept.contains("keeps vault:s.example:me now"), "{kept}");
+}

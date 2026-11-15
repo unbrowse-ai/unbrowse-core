@@ -212,7 +212,13 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // time it returned, with no wait (a request still being written is one its script is still waiting on).
         let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::sent_a_request(&crate::browse::lines_since(&on, mark));
         let unfillable = no_fill_note(&args, scripted_before, done.is_ok()).is_some();
-        done.map(|text| (on, text, came, sent, unfillable))
+        // A login made by vault:new: is kept once the site accepted the sign-up, read after every step on the site.
+        let kept = match n.key() {
+            Ok(keys) => crate::browse::sign_ups_accepted(&on, |tab| crate::browse::asks_a_password(&on, tab), |r, who| crate::vault::keep_new(&crate::vault_keep(Ok(keys))?, r, who)),
+            Err(_) => Vec::new(),
+        };
+        let waiting = crate::browse::sign_ups_waiting(&on);
+        done.map(|text| (on, text, came, sent, unfillable, kept, waiting))
     }))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -256,7 +262,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         });
     }
     // A step the owner's pause stopped is the pause, not a step that failed.
-    let (on, output, came, sent, unfillable) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
+    let (on, output, came, sent, unfillable, kept, waiting) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
     // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
     // changed nothing, isn't done: the reply says where it landed, and what to do next.
@@ -303,6 +309,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if unfillable {
         notes.push(NO_FILL_AFTER_A_SCRIPT);
     }
+    let sign_up = sign_up_note(&kept, &waiting);
+    if let Some(said) = &sign_up {
+        notes.push(said.as_str());
+    }
     // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
     if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
         notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
@@ -319,6 +329,19 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 /// What the reply to the first script in a tab says: the tab takes no vault fill from then on, and the order that keeps
 /// one possible (`browse::no_secret_after_a_script`).
 pub(super) const NO_FILL_AFTER_A_SCRIPT: &str = "Your script ran in this tab, so it takes no vault fill from now until it closes: what a script leaves on a page could hear what the node types. To fill a login, close this tab, open the page again and fill before any script; click, type and press run no code of yours, and so do unbrowse_challenge's steps for a human check, so the tab stays fillable.";
+
+/// What a step on a site with a sign-up under way says of its new logins: the ones kept now the site accepted them,
+/// and the ones not kept yet, so `unbrowse_logins` listing nothing for them is no surprise.
+pub(super) fn sign_up_note(kept: &[String], waiting: &[String]) -> Option<String> {
+    let mut said = Vec::new();
+    if !kept.is_empty() {
+        said.push(format!("The site accepted the sign-up: the vault keeps {} now.", kept.join(", ")));
+    }
+    if !waiting.is_empty() {
+        said.push(format!("{} is kept once the site accepts the sign-up (a request that sent the password answered with success, and the page asks for no password), not before: until then vault:new: fills the same password again.", waiting.join(", ")));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
+}
 
 /// The note on a step that ended the tab's fills: a script that ran (`ran`) in a tab no script had run in.
 pub(super) fn no_fill_note(args: &[String], scripted_before: bool, ran: bool) -> Option<&'static str> {
