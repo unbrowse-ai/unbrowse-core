@@ -87,7 +87,7 @@ fn moved<'a>(route: &'a Route, given: &'a HashMap<String, String>) -> Vec<(&'a s
 /// route only reads, it stands on one sighting, and the ask gives a value other than the one it was learned on. A
 /// route asked its own value answers as it was seen to.
 pub fn served_by_the_browser(route: &Route, given: &HashMap<String, String>) -> bool {
-    !route.write && route.socket.is_none() && stands_on_one_sighting(route) && !moved(route, given).is_empty()
+    !route.write && route.socket.is_none() && (stands_on_one_sighting(route) || route.heard.records_at.is_none()) && !moved(route, given).is_empty()
 }
 
 /// The call of `trace` that is `route`'s target, answered: the last request the step would send, with a 2xx reply.
@@ -187,7 +187,14 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     // The first walk's answer to the call, as the route reads it: what a page for the new value is held beside, its
     // links that both carry being the page's frame (`answer::lists_nothing_beside`).
     let old_read = there.and_then(|(a, i)| as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())));
-    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref());
+    // Where the route has no records place yet (one sighting) and the first walk's answer held records naming its
+    // value, an answer in which no list names the value asked nor that one, and which is no single record saying either
+    // back (`records_place` finds none), holds no records where the first walk had them: it found nothing. One that
+    // names the old value answers another value, and one alike on both walks naming neither answers something else:
+    // each is judged as such below.
+    let first_had_records = old_read.as_ref().is_some_and(|v| records_place(v, &was).is_some());
+    let for_the_value = |read: &serde_json::Value| route.heard.records_at.is_none() && first_had_records && records_place(read, &now).is_none() && records_place(read, &was).is_none();
+    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref()) || nothing_at_its_records(route, read) || for_the_value(read);
     if ours.is_empty() {
         // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
         if nothing(answer) && nothing(&walked) {
@@ -255,6 +262,7 @@ fn key_name(k: &str) -> &str {
 /// objects (two at least), said as its keys by name (`key_name`) joined by `/`, `[]` for a list on the way. None where
 /// no list of objects names a word twice: an answer with no records of its own has no place to keep.
 pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<String> {
+    let v = &as_records(v);
     let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).filter(|w| w.chars().count() >= 2).collect();
     let mut best: Option<(usize, String)> = None;
     fn walk(v: &serde_json::Value, at: &mut Vec<String>, words: &[String], best: &mut Option<(usize, String)>) {
@@ -281,7 +289,34 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
         }
     }
     walk(v, &mut Vec::new(), &words, &mut best);
-    best.map(|(_, place)| place)
+    // An answer that is one record (an item's own details: two values of its own or more) and says the value back is
+    // its own record: the whole. A title alone is the page's, not a record.
+    let fields = v.as_object().map_or(0, |o| o.values().filter(|x| x.is_string() || x.is_number() || x.is_boolean()).count());
+    let whole = || (fields >= 2 && words.iter().any(|w| said_lines(v, &[]).iter().any(|l| l.contains(w.as_str())))).then(|| WHOLE.to_string());
+    best.map(|(_, place)| place).or_else(whole)
+}
+
+/// The records place of an answer that is one record ([`records_place`]): the answer whole.
+const WHOLE: &str = ".";
+
+/// Whether `data` holds anything at `place` (`records_place`'s): a list there with an item, or for [`WHOLE`] an
+/// answer with something in it. `Some(false)`: the place is there and empty; None: it is not there.
+fn at_place(data: &serde_json::Value, place: &str) -> Option<bool> {
+    let data = &as_records(data);
+    if place == WHOLE {
+        return Some(data.as_object().is_some_and(|o| !o.is_empty()) || data.as_array().is_some_and(|a| !a.is_empty()));
+    }
+    fn there(v: &serde_json::Value, path: &[&str]) -> Option<bool> {
+        match (path.split_first(), v) {
+            (None, serde_json::Value::Array(a)) => Some(!a.is_empty()),
+            (None, _) => None,
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().filter_map(|x| there(x, rest)).reduce(|a, b| a || b),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().filter(|(k, _)| key_name(k) == *name).filter_map(|(_, x)| there(x, rest)).reduce(|a, b| a || b),
+            _ => None,
+        }
+    }
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    there(data, &path)
 }
 
 /// Whether `data`, an answer of `route`, lacks the place its records were seen at (`Heard::records_at`): no list there,
@@ -289,16 +324,16 @@ pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<S
 /// the place (the page's title, its chrome, the session's earlier searches) holds no records for the value asked.
 pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool {
     let Some(place) = route.heard.records_at.as_deref() else { return false };
-    fn there(v: &serde_json::Value, path: &[&str]) -> bool {
-        match (path.split_first(), v) {
-            (None, v) => v.is_array(),
-            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().any(|x| there(x, rest)),
-            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().any(|(k, x)| key_name(k) == *name && there(x, rest)),
-            _ => false,
-        }
-    }
-    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
-    !there(data, &path)
+    at_place(data, place).is_none()
+}
+
+/// Whether `data`, an answer of `route`, holds nothing where the route's records were seen (`Heard::records_at`): the
+/// place is missing ([`lacks_its_records`]) or every list there is empty. Whatever else it holds (the page's copy, its
+/// filters, its title naming the value) is no record: such an answer found nothing for the value, and confirms
+/// nothing. False for a route with no place seen.
+pub(crate) fn nothing_at_its_records(route: &Route, data: &serde_json::Value) -> bool {
+    let Some(place) = route.heard.records_at.as_deref() else { return false };
+    at_place(data, place) != Some(true)
 }
 
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
@@ -349,7 +384,7 @@ fn sighting_found_nothing(first: Option<&Trace>, route: &Route, second: &Trace, 
     let beside = first.and_then(|a| its_calls(route, a).into_iter().find(|&i| held(a, i)).and_then(|i| as_the_route_reads(route, &a.exchanges[i], &learned_on)));
     let asked = asked_of(route, given);
     !held_none
-        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked).is_some_and(|read| found_nothing(&second.exchanges[j], &read, &asked, beside.as_ref())))
+        && walks_call(first, route, second, given).is_some_and(|j| as_the_route_reads(route, &second.exchanges[j], &asked).is_some_and(|read| found_nothing(&second.exchanges[j], &read, &asked, beside.as_ref()) || nothing_at_its_records(route, &read)))
 }
 
 /// Why an answer that found nothing leaves the route unconfirmed.
@@ -429,28 +464,34 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
     eprintln!("   [confirm] {}: {}", first.id, verdict.said());
     let nothing = sighting_found_nothing(earlier.as_ref(), &first, &second, given);
     let browsers = the_browsers_answer(earlier.as_ref(), &first, &standing, &second, given);
-    let standing = match &verdict {
-        _ if nothing && standing.id != first.id => first_stands(&first, &standing),
-        Confirmed::Agreed => {
-            let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
-            let place = browsers.as_ref().and_then(|v| records_place(v, &word.iter().cloned().collect::<Vec<_>>()));
-            let confirmed = store::update_route(&standing.id, |r| {
-                r.provisional = false;
-                r.heard.said_back = word.clone();
-                if place.is_some() {
+    let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
+    let place = (!nothing).then(|| browsers.as_ref().and_then(|v| records_place(v, &word.iter().cloned().collect::<Vec<_>>()))).flatten();
+    let saw_records = place.is_some();
+    let standing = if may_stand_in(&verdict, saw_records, &first, &standing) || (standing.id == first.id && verdict == Confirmed::Agreed && saw_records) {
+        match &verdict {
+            Confirmed::Agreed => {
+                let confirmed = store::update_route(&standing.id, |r| {
+                    r.provisional = false;
+                    r.heard.said_back = word.clone();
                     r.heard.records_at = place.clone();
-                }
-            })
-            .ok()
-            .flatten()
-            .unwrap_or(standing);
-            agreed_in_place(&first, &confirmed);
-            confirmed
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(standing);
+                agreed_in_place(&first, &confirmed);
+                confirmed
+            }
+            _ => {
+                gives_way(&first, &standing);
+                store::load_route(&standing.id).unwrap_or(standing)
+            }
         }
-        _ => {
-            gives_way(&verdict, &first, &standing);
-            store::load_route(&standing.id).unwrap_or(standing)
-        }
+    } else if !saw_records && standing.id != first.id {
+        // The walk for the value saw no records (it found nothing, or what it learned answers with none): what it
+        // learned stands in for nothing.
+        first_stands(&first, &standing)
+    } else {
+        store::load_route(&standing.id).unwrap_or(standing)
     };
     Ok(Confirmation { verdict, standing, sent_beside, answer: browsers })
 }
@@ -503,6 +544,22 @@ fn first_stands(first: &Route, standing: &Route) -> Route {
     store::load_route(&first.id).unwrap_or_else(|| first.clone())
 }
 
+/// Whether `standing`, the route a confirming browse learned from the browser's walk for a new value, may stand in for
+/// `first`, the route the browse was compared beside: the one rule for a route taking another's place. Only another
+/// route, only where the walk saw records for the value (`saw_records`: it did not find nothing, and its answer holds
+/// a records place, `records_place`), and only where the browse agreed, or did not and `standing` was learned from two
+/// sightings where `first` was learned from one (a route of one sighting that baked a value of its walk). A browse that
+/// cannot tell replaces nothing, and a walk that saw no records puts nothing in a route's place.
+fn may_stand_in(verdict: &Confirmed, saw_records: bool, first: &Route, standing: &Route) -> bool {
+    standing.id != first.id
+        && saw_records
+        && match verdict {
+            Confirmed::Agreed => true,
+            Confirmed::Differed { .. } | Confirmed::Failed { .. } => of_two_sightings(standing) && !of_two_sightings(first),
+            Confirmed::CannotTell { .. } => false,
+        }
+}
+
 /// Where a confirming browse agreed, the route of one sighting it confirmed (`first`) is not kept beside the route of
 /// two that stands confirmed (`confirmed`), another id: it is retired for it (`store::retire_route_for`), so its id is
 /// answered by the confirmed route, and a later ask is never served by the unconfirmed copy (and browsed again). A
@@ -532,10 +589,7 @@ fn of_two_sightings(route: &Route) -> bool {
 /// route of one sighting is no longer kept, failing, beside the route of two. The same call learned again is written
 /// under its own id and replaces nothing, and a route that stands on a record (`Route::stands`) is never retired.
 /// Whether `first` gave way.
-fn gives_way(verdict: &Confirmed, first: &Route, standing: &Route) -> bool {
-    if *verdict == Confirmed::Agreed || standing.id == first.id || !of_two_sightings(standing) || of_two_sightings(first) {
-        return false;
-    }
+fn gives_way(first: &Route, standing: &Route) -> bool {
     match store::retire_route_for(&first.id, &standing.id) {
         Ok(true) => {
             eprintln!("   [confirm] {}: gives way to {}, learned from two sightings", first.id, standing.id);
@@ -664,7 +718,8 @@ mod tests {
     }
 
     /// A route that stands on one sighting, asked a value other than the one it was learned on, is served by the
-    /// browser and compared; asked its own value, or once a use has confirmed it, or a write, it is called.
+    /// browser and compared; asked its own value, or once a use has confirmed it and given it a records place, or a
+    /// write, it is called. A route said back with no records place is not yet confirmed.
     #[test]
     fn an_unverified_route_is_served_by_the_browser_and_compared() {
         let once = route();
@@ -672,7 +727,9 @@ mod tests {
         assert!(!served_by_the_browser(&once, &HashMap::from([("q".to_string(), "brass".to_string())])), "its own value");
         let mut confirmed = once.clone();
         confirmed.heard.said_back = Some("glass".into());
-        assert!(!served_by_the_browser(&confirmed, &glass()), "a use already confirmed it");
+        assert!(served_by_the_browser(&confirmed, &glass()), "said back with no records place: not yet confirmed");
+        confirmed.heard.records_at = Some("results".into());
+        assert!(!served_by_the_browser(&confirmed, &glass()), "a use already confirmed it, and gave it a records place");
         let mut write = once.clone();
         write.write = true;
         assert!(!served_by_the_browser(&write, &glass()), "a write is never asked twice");
@@ -732,8 +789,9 @@ mod tests {
     }
 
     /// A confirming browse that did not agree learned another call from the first walk and its own: the route of one
-    /// sighting gives way to it, and its id is answered by the route of two. A route of one sighting beside it, the
-    /// same call learned again, or a browse that agreed replaces nothing.
+    /// sighting gives way to it, and its id is answered by the route of two. A route of one sighting beside it, or the
+    /// same call learned again, replaces nothing; a browse that agreed lets the route it confirmed stand in. Either
+    /// way only where the walk saw records for the value (`may_stand_in`).
     #[test]
     fn a_route_the_second_sighting_replaced_is_no_longer_kept() {
         let home = store::scratch_home("confirm-gives-way");
@@ -743,13 +801,49 @@ mod tests {
             store::save_route(r).unwrap();
         }
         let differed = Confirmed::Differed { why: "the route's answer and the browser's hold different records".into() };
-        assert!(!gives_way(&Confirmed::Agreed, &once, &twice), "a browse that agreed confirms the route");
-        assert!(!gives_way(&differed, &once, &other_once), "a route of one sighting takes no one's place");
-        assert!(!gives_way(&differed, &once, &once), "the same call learned again is written under its own id");
+        assert!(may_stand_in(&Confirmed::Agreed, true, &once, &twice), "a browse that agreed lets the route it confirmed stand in");
+        assert!(!may_stand_in(&differed, true, &once, &other_once), "a route of one sighting takes no one's place");
+        assert!(!may_stand_in(&differed, true, &once, &once), "the same call learned again is written under its own id");
         assert!(store::load_route("once").is_some());
-        assert!(gives_way(&Confirmed::Failed { why: "403".into() }, &once, &twice));
+        let failed = Confirmed::Failed { why: "403".into() };
+        assert!(may_stand_in(&failed, true, &once, &twice));
+        assert!(gives_way(&once, &twice));
         assert!(store::load_route("once").is_none(), "the route of one sighting is no longer kept");
         assert_eq!(store::took_the_place_of("once").map(|r| r.id), Some("twice".to_string()));
+    }
+
+    /// What must hold for a route to stand in for another, the other way: a walk that saw no records for the value
+    /// (it found nothing, or what it learned answers with none, as a page's interface copy does) puts nothing in a
+    /// route's place, whatever the browse said; nor does a browse that cannot tell.
+    #[test]
+    fn a_walk_that_saw_no_records_puts_nothing_in_a_routes_place() {
+        let (once, twice) = (sighted("once", 1), sighted("twice", 2));
+        let differed = Confirmed::Differed { why: "the route's answer and the browser's hold different records".into() };
+        assert!(!may_stand_in(&Confirmed::Agreed, false, &once, &twice), "agreed on an answer with no records place");
+        assert!(!may_stand_in(&differed, false, &once, &twice), "two sightings of a walk that saw no records");
+        assert!(!may_stand_in(&Confirmed::Failed { why: "403".into() }, false, &once, &twice));
+        assert!(!may_stand_in(&Confirmed::CannotTell { why: NO_RECORDS.into() }, true, &once, &twice), "a browse that cannot tell replaces nothing");
+        // The interface copy of a page has no records place for the value; a page of its results has one.
+        let copy = serde_json::json!({ "copyTags": { "a": "Where are you going next", "b": "Deals for the weekend away" } });
+        assert_eq!(records_place(&copy, &["tokyo".into()]), None);
+        let stays = serde_json::json!({ "results": [{ "name": "Tokyo harbour flat" }, { "name": "Tokyo hill cabin" }] });
+        assert_eq!(records_place(&stays, &["tokyo".into()]).as_deref(), Some("results"));
+    }
+
+    /// The records place of a feed is read by its items, as a confirm compares a feed, and of an answer that is one
+    /// record saying the value back, the answer whole: each of them a place a later answer is held to.
+    #[test]
+    fn a_feed_and_a_single_record_have_a_records_place() {
+        let feed = |w: &str, n: usize| serde_json::json!({ "content_type": "application/rss+xml", "text": format!("<rss><channel><title>{w}</title>{}</channel></rss>", (0..n).map(|k| format!("<item><title>{w} news {k}</title><link>https://n.example/{k}</link></item>")).collect::<String>()) });
+        let place = records_place(&feed("zig", 3), &["zig".into()]).expect("a feed's items are its records");
+        let mut r = route();
+        r.heard.records_at = Some(place);
+        assert!(!lacks_its_records(&r, &feed("rust", 3)) && !nothing_at_its_records(&r, &feed("rust", 3)));
+        assert!(nothing_at_its_records(&r, &feed("qzxv", 0)), "a feed with no items found nothing");
+        let item = serde_json::json!({ "symbol": "ZIGC", "name": "Zig Corp", "price": 12.5 });
+        assert_eq!(records_place(&item, &["zig corp".into()]).as_deref(), Some(WHOLE));
+        r.heard.records_at = Some(WHOLE.into());
+        assert!(!nothing_at_its_records(&r, &item) && nothing_at_its_records(&r, &serde_json::json!({})));
     }
 
     /// The confirming browse's walk was asked a word nobody searches for: the search call it shares with the first
@@ -1167,6 +1261,39 @@ mod tests {
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "meta": { "title": "Stays in tokyo" } } })), "only the title");
         assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "earlier": [{ "name": "osaka" }, { "name": "tokyo" }] } })), "the session's earlier searches");
         assert_eq!(records_place(&serde_json::json!({ "title": "osaka" }), &["osaka".into()]), None, "no records, no place");
+    }
+
+    /// A route whose records were seen at a place (a results page's state) is asked a value the site has nothing for:
+    /// the page's state still holds its copy, its filters (a list of named things, the same for every value) and names the value in its heading, its crumbs and its box, with an empty list where the records
+    /// were. That answer found nothing: the verdict cannot tell, the browser's walk is one that found nothing, so the
+    /// route that stands is kept and nothing learned from that walk takes its place (`first_stands`). Before, the
+    /// copy's words read as records and the value said back twice: agreed, and a route of the copy stood.
+    #[test]
+    fn an_answer_with_nothing_where_the_routes_records_were_seen_cannot_tell() {
+        let state = |w: &str, n: usize| {
+            serde_json::json!({ "STATE": {
+                // Other stays for another value, not the same names with the value swapped.
+                "search": { "results": (0..n).map(|k| serde_json::json!({ "name": format!("{w} {} {k}", if w == "brass" { ["harbour flat", "old town loft", "river house"][k % 3] } else { ["garden suite", "hill cabin", "station hostel"][k % 3] }) })).collect::<Vec<_>>() },
+                "copy": { "a": { "label": "Where are you going next" }, "b": { "label": "Deals for the weekend away" }, "c": { "label": "Sign in and save money" } },
+                "filters": [{ "name": "Free cancellation" }, { "name": "Breakfast included" }, { "name": "Swimming pool" }],
+                "searched": { "text": format!("stays for {w}"), "heading": format!("Your search for {w}"), "crumb": format!("Home > Search > {w}"), "box": format!("Destination: {w}"), "share": format!("Share your search for {w} with friends") },
+                "meta": { "title": format!("Stays matching {w}") } } })
+        };
+        let at = |w: &str, n: usize| Trace { exchanges: vec![call(&format!("https://shop.example/api/search?q={w}"), &state(w, n).to_string())], inputs: Vec::new() };
+        let mut r = route();
+        r.heard.records_at = records_place(&state("brass", 6), &["brass".into()]);
+        assert_eq!(r.heard.records_at.as_deref(), Some("STATE/search/results"));
+        let word = "qzxvorb";
+        let (first, second) = (at("brass", 6), at(word, 0));
+        let asked = HashMap::from([("q".to_string(), word.to_string())]);
+        assert!(nothing_at_its_records(&r, &state(word, 0)) && !nothing_at_its_records(&r, &state("glass", 6)));
+        assert_eq!(compared(Some(&first), &r, Ok(&state(word, 0)), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        assert!(sighting_found_nothing(Some(&first), &r, &second, &asked), "the browser's walk for the value found nothing");
+        // A route of one sighting, with no records place yet: the first walk's records named its value, and this answer
+        // names none: it found nothing too.
+        assert_eq!(compared(Some(&first), &route(), Ok(&state(word, 0)), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
+        // Another value with records of its own still agrees.
+        assert_eq!(compared(Some(&first), &r, Ok(&state("glass", 6)), &at("glass", 6), &glass()), Confirmed::Agreed);
     }
 
     /// The route and the browser both answered a word nobody searches for with empty lists and not one line of their

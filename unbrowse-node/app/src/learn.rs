@@ -705,6 +705,33 @@ fn decoded_overlay_of(trace: &Trace, recording: Option<&unbrowse_learn::recordin
     programs
 }
 
+/// Whether the walk holds a reply only the page's own code reads, left unread because this machine runs no page code
+/// (`sandbox::unheld`): a call of the walk's own site whose reply no standard reader reads, not a page, that a script of
+/// the page sent and so read (the same calls `decoded_overlay_of` decodes where a runtime can be held). Why such a
+/// learn found no answer is the runtime, not the page needing hands.
+fn left_to_page_code(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str) -> Option<unbrowse_learn::sandbox::Unheld> {
+    left_to_page_code_for(trace, recording, site, unbrowse_learn::sandbox::unheld())
+}
+
+/// [`left_to_page_code`], with why this machine runs no page code given (`unheld`: None where it runs it).
+fn left_to_page_code_for(trace: &Trace, recording: Option<&unbrowse_learn::recording::Recording>, site: &str, unheld: Option<unbrowse_learn::sandbox::Unheld>) -> Option<unbrowse_learn::sandbox::Unheld> {
+    let why = unheld?;
+    let rec = recording?;
+    trace
+        .exchanges
+        .iter()
+        .any(|e| {
+            e.response_body.as_deref().is_some_and(|body| {
+                !body.trim().is_empty()
+                    && unbrowse_learn::identity::on_site(e.url.host_str().unwrap_or_default(), site)
+                    && !unbrowse_learn::trace::reads_by_a_standard_reader(body)
+                    && !unbrowse_learn::page::is_markup(e.response_header("content-type").unwrap_or(&e.response_mime), body)
+                    && rec.sent_by_value(&e.method, e.url.as_str()).is_some()
+            })
+        })
+        .then_some(why)
+}
+
 fn is_candidate(e: &Exchange, site: &str) -> bool {
     let host = e.url.host_str().unwrap_or_default();
     // A refusal, a redirect, nothing, or an error said in the site's words answers nothing (`answer::not_an_answer`).
@@ -4505,13 +4532,16 @@ pub enum Unlearned {
     /// The site turned the value asked away to another page (`page_turned_away`): it has nothing for that value, and
     /// what that page loads is no answer to it.
     Elsewhere(String),
+    /// The page's answer is read only by the page's own code, and this machine runs none (`sandbox::Unheld`: no runtime,
+    /// or one too old to hold it): what a newer runtime would read, the browser still can.
+    Runtime(String),
 }
 
 impl std::fmt::Display for Unlearned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Unlearned::Loading => NEEDS_HANDS,
-            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) => why,
+            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) | Unlearned::Runtime(why) => why,
             Unlearned::Door(why, _) | Unlearned::SignIn(why, _) | Unlearned::Check(why, _) => why,
         })
     }
@@ -4531,6 +4561,9 @@ impl Unlearned {
             Unlearned::Gone(_) => (Outcome::Gone, "learn.gone"),
             // The site turned the value away: an answer, of nothing for that value.
             Unlearned::Elsewhere(_) => (Outcome::AnsweredEmpty, "learn.elsewhere"),
+            // Only the page's own code reads the answer, and this machine runs none: the sandbox's reader says which
+            // (no runtime, or one too old), asked again rather than read back from the words.
+            Unlearned::Runtime(_) => (Outcome::NoRoute, unbrowse_learn::sandbox::unheld().map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld")),
         }
     }
 
@@ -4549,7 +4582,7 @@ impl Unlearned {
 
     /// Whether it is a page someone on it may get further on: what hands, a person or a check are for.
     pub fn for_hands(&self) -> bool {
-        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_))
+        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_) | Unlearned::Runtime(_))
     }
 }
 
@@ -5400,7 +5433,12 @@ fn pick_and_keep(walks: &Walks, url: &str, goal: &str, who: &str, id: &str, eye:
                         stands_deaf = true;
                         continue;
                     }
-                    None => return Err(Unlearned::Loading),
+                    // No call answers. Where the walk holds a reply only the page's own code reads and this machine runs
+                    // none, that is why: said so, not as a page that needs hands.
+                    None => {
+                        let unread = guard.get(&view.walk).and_then(|w| left_to_page_code(&w.trace, w.recording.as_ref(), &view.site));
+                        return Err(unread.map_or(Unlearned::Loading, |why| Unlearned::Runtime(format!("the page's answer is read only by the page's own code: {}", why.said()))));
+                    }
                 },
             }
         };
@@ -7931,6 +7969,49 @@ mod tests {
         let said = "<html><body><h1>Stays in Lisbon</h1><ul><li>Lisbon Old Town flat</li><li>Alfama, Lisbon house</li></ul></body></html>";
         let by_id = Trace { exchanges: vec![main_page(302, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/r/88120", said)], inputs: vec![] };
         assert_eq!(not_the_page(&by_id, "https://stay.example/results?city=lisbon"), None);
+    }
+
+    /// A walk whose answer is a reply only the page's own code reads (ciphered, sent and read by a script of the page)
+    /// on a machine that runs no page code: why no call answers is the runtime, said as `sandbox::Unheld` says it, not
+    /// a page that needs hands. With a runtime, or for a reply a standard reader reads, nothing is said.
+    #[test]
+    fn a_reply_only_the_pages_code_reads_on_a_machine_that_runs_none_says_why() {
+        use unbrowse_learn::sandbox::Unheld;
+        let dir = std::env::temp_dir().join(format!("unbrowse-left-to-page-code-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "function load(){ return fetch('/api/data').then(r => r.text()).then(unpack); }";
+        let ciphered = "Zx9#q!w-ciphered*answer~that*no*reader*reads";
+        let lines = [
+            serde_json::json!({"type": "exchange", "t": 3.0, "resourceType": "Fetch", "entry": {
+                "_initiator": {"type": "script", "frames": [{"scriptId": "7", "url": "https://shop.example/app.js", "function": "load", "line": 0, "column": 20}]},
+                "request": {"method": "GET", "url": "https://shop.example/api/data", "headers": []},
+                "response": {"status": 200, "headers": [], "content": {"mimeType": "text/plain", "text": ciphered}}}}),
+            serde_json::json!({"type": "script", "t": 1.0, "scriptId": "7", "url": "https://shop.example/app.js", "language": "js", "sha256": unbrowse_learn::blobs::sha256_hex(script.as_bytes()), "length": script.len(), "source": script}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(agent_browser_core::session::capture_path(&dir, "w"), text).unwrap();
+        let rec = unbrowse_learn::recording::Recording::read(&dir, "w").expect("a recording");
+        let reply = |body: &str| Exchange {
+            method: "GET".into(),
+            url: "https://shop.example/api/data".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "text/plain".into())],
+            response_body: Some(body.into()),
+            response_mime: "text/plain".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        };
+        let walk = |body: &str| Trace { exchanges: vec![reply(body)], inputs: vec![] };
+        assert_eq!(left_to_page_code_for(&walk(ciphered), Some(&rec), "shop.example", Some(Unheld::TooOld)), Some(Unheld::TooOld));
+        assert_eq!(left_to_page_code_for(&walk(ciphered), Some(&rec), "shop.example", None), None, "a runtime that can be held reads it");
+        assert_eq!(left_to_page_code_for(&walk(r#"{"items":[]}"#), Some(&rec), "shop.example", Some(Unheld::TooOld)), None, "a reply a standard reader reads");
+        assert_eq!(left_to_page_code_for(&walk(ciphered), None, "shop.example", Some(Unheld::TooOld)), None, "no recording, no sender");
+        let why = Unlearned::Runtime(format!("the page's answer is read only by the page's own code: {}", Unheld::TooOld.said())).to_string();
+        assert!(why.contains("Node 25 or later") && !why.contains("clicks or typing"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A walk the site sent to a check that names the page to come back to: what that check loads is the check's, so a

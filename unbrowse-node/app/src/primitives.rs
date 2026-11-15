@@ -98,6 +98,12 @@ fn new_id(db: &Db, prefix: &str) -> String {
     format!("{prefix}{}", &hex::encode(Sha256::digest(seed.as_bytes()))[..16])
 }
 
+/// Whether the site holds nothing for a value: its catalogue has nothing under a word that begins `qzx` (the rows'
+/// made-up word), whatever page asks.
+fn nothing_for(q: &str) -> bool {
+    q.to_lowercase().starts_with("qzx")
+}
+
 /// The records a search answers with. They say the value back, so an answer for another value is another answer.
 fn records(q: &str) -> Vec<Value> {
     vec![json!({ "title": format!("{q} one"), "price": 12 }), json!({ "title": format!("{q} two"), "price": 34 }), json!({ "title": format!("{q} three"), "price": 56 })]
@@ -336,6 +342,36 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         .into_response(),
         // The results are in the page's own HTML, in its state, inside a list of one entry that wraps all of it, beside
         // a title and logging ids that say the search back. No call is made: the page is the route.
+        // A value the site holds nothing for is answered with its results page all the same: the results state with an
+        // empty list, beside the site's interface copy and its filters, the value named in the page's own words. The
+        // route that answers is the results state; the copy is the page's for any value.
+        "unknown-frame" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            // Records that read as a site's do: long enough to be lines of their own once the value is struck out.
+            let found: Vec<Value> = if nothing_for(&q) { Vec::new() } else { ["one enamel stovetop model", "two brushed steel classic", "three glass electric with light"].iter().map(|k| json!({ "title": format!("{q} {k}"), "price": 12 })).collect() };
+            let state = json!({ "search": { "query": q.clone(), "results": found.clone() },
+                "filters": [{ "name": "Free returns" }, { "name": "In stock" }, { "name": "On sale today" }],
+                "said": { "heading": format!("Results for {q}"), "crumb": format!("Home > Search > {q}"), "box": format!("You searched for {q}"), "share": format!("Share your search for {q}") } });
+            let copy = json!({ "copyTags": { "deals": "Deals for the weekend", "next": "Where are you going next?", "sign_in": "Sign in and save", "help": "Help with an order", "returns": "Returns are free" } });
+            // The page lists what its state holds, as a results page does, under a heading that names the value.
+            let listed: String = if nothing_for(&q) { "<li>Nothing matched your search.</li>".to_string() } else { found.iter().map(|r| format!("<li>{} {}</li>", r["title"].as_str().unwrap_or_default(), r["price"])).collect() };
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <h1>Results for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
+                 <script id=\"page-state\" type=\"application/json\">{state}</script><script id=\"page-copy\" type=\"application/json\">{copy}</script><script>window.started = true;</script></body></html>"
+            ))
+            .into_response()
+        }
+        // A value the site holds nothing for is sent to its front page, with a marker of its own and none of the value;
+        // the front page loads its interface copy by a call of its own. Any other value is searched.
+        "unknown-elsewhere" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            if nothing_for(&q) {
+                return (StatusCode::FOUND, [(header::LOCATION, "/p/unknown-home?label=gen1&error_unknown=q")]).into_response();
+            }
+            simple("Search items", "fetch('/api/unknown-elsewhere/search?q=' + enc(q)).then(json).then(show);")
+        }
+        "unknown-home" => page("Find your next thing", "", "fetch('/api/unknown-home/copy').then(json).then(function (c) { document.title = c.copy.title; });").into_response(),
         "wrapped-state" => {
             let q = asked.get("q").cloned().unwrap_or_default();
             let state = json!({ "clientData": [["Search:1", { "data": { "search": {
@@ -454,7 +490,7 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
     let q = get("q");
     let mut site = db.lock().expect("the site's state");
     match id.as_str() {
-        "plain" | "frame" | "worker" => Json(results(&id, &q)).into_response(),
+        "plain" | "frame" | "worker" | "unknown-elsewhere" => Json(results(&id, &q)).into_response(),
         "lies" => Json(results(&id, "kettle")).into_response(),
         "html-token" => {
             let visitor = cookie(&headers, "v").unwrap_or_default();
@@ -572,6 +608,7 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
 /// What a row asks for before its search: a token, a pass, a session, a suggestion.
 async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>) -> Response {
     match (id.as_str(), what.as_str()) {
+        ("unknown-home", "copy") => Json(json!({ "copy": { "title": "Find your next thing", "deals": "Deals for the weekend", "next": "Where are you going next?", "sign_in": "Sign in and save" } })).into_response(),
         ("storage-token", "issue") => {
             let token = new_id(&db, "t_");
             db.lock().expect("the site's state").issued.insert(token.clone());
@@ -842,7 +879,14 @@ pub fn learn_then_confirm_costed(base: &str, row: &Row, cost: &mut Cost) -> Resu
     let given = HashMap::from([(input.clone(), row.called().to_string())]);
     let confirmation = timed(&mut cost.ms_second, || learn::confirm::confirm_by_use(&walks, &page(row.called()), goal, "You", &route, &given, None));
     cost.walks = walked(&walks);
-    let confirmation = confirmation.map_err(|e| format!("the confirming browse learned nothing: {e}"))?;
+    // The site turned the called value away to another page: it has nothing for it, the route stands as it was, and
+    // the verdict is that the browse could not tell (`api::goal` answers the agent `how: elsewhere`).
+    let confirmation = match confirmation {
+        Err(learn::Unlearned::Elsewhere(why)) => {
+            learn::confirm::Confirmation { verdict: learn::confirm::Confirmed::CannotTell { why }, standing: route.clone(), sent_beside: 0, answer: None }
+        }
+        other => other.map_err(|e| format!("the confirming browse learned nothing: {e}"))?,
+    };
     cost.harness_sent += confirmation.sent_beside;
     let standing = confirmation.standing;
     // The route that stood was learned on the called value: its input for it, else the first route's by name.
@@ -1304,6 +1348,8 @@ mod one_row {
             (n, _) => Err(format!("{n} walks were made, not the learn's and the confirming browse's two")),
         };
         line["verdict"] = json!(match (&ran.confirm, &third, &quiet) {
+            // The site holds nothing for the called value: a browse that agreed on it agreed on nothing.
+            (learn::confirm::Confirmed::Agreed, _, _) if nothing_for(r.called()) => format!("fail: the confirming browse agreed on {}, which the site holds nothing for", r.called()),
             (learn::confirm::Confirmed::Agreed, Ok(()), Ok(())) => "pass".to_string(),
             // The walks could not tell two writings of the value apart: the route stands unconfirmed, and is not counted
             // wrong. Its third value, where that parts the writings, still says whether the route answers.
