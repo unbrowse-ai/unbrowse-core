@@ -403,7 +403,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                 // one sighting is confirmed by use. The reply says the browser answered, for this value.
                 let from_the_walk = walked
                     .as_deref()
-                    .filter(|_| !route.write && unbrowse_learn::goal::only_reads(&goal))
+                    .filter(|_| takes_the_walks_answer(&route))
                     .and_then(|w| learn::walks_answer(&node.walks, w, &route, &inputs))
                     .map(|data| crate::run::as_a_reply(&route, &inputs, &body.fields, data))
                     .filter(|r| unanswered(r, &route, &ask).is_none());
@@ -1660,6 +1660,13 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
         });
     }
     Ok((route, by, walk))
+}
+
+/// Whether a learn's first reply may be the walk's own answer for the value: the route's call writes nothing, so the
+/// site answered it in the walk as it answers the call. Read from the route's call, never from the goal's wording: "the
+/// front page's stories" names no read word and reads all the same. A call that writes is made, as before.
+pub(super) fn takes_the_walks_answer(route: &store::Route) -> bool {
+    !route.write
 }
 
 /// Who answered a learn's first reply when the walk did: the browser, for the value asked (`picked_by`, as a
