@@ -390,6 +390,48 @@ pub fn data_of(e: &Exchange, like: Option<&Value>) -> Option<Value> {
     text_answer(e.response_header("content-type").unwrap_or(&e.response_mime), e.response_body.as_deref().unwrap_or_default())
 }
 
+/// Whether an answer lists nothing: the site answered and has nothing for the value. A page read as the answer
+/// (`page::read`: its title, state, text and links) that links nowhere and whose state holds no records; or JSON
+/// (`own_json`'s) with a list and every list in it empty, that says nothing else but the values asked (`asked`, the
+/// request echoed back), counts and flags. An answer with no list says nothing of having one to fill. The one reader
+/// of an empty answer: the agent's outcome (`answered_empty`) and a confirming browse (`learn::confirm`) both ask it.
+pub fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
+    lists_nothing_beside(data, asked, None)
+}
+
+/// [`lists_nothing`], held beside another answer of the same page (`beside`: the same call for another value). A page's
+/// links that the other answer carries too are the page's frame (its menus, the same whatever was asked), not results:
+/// a page whose every link is frame links nowhere, where the other answer links somewhere of its own (two links or
+/// more). Two answers alike link alike, and say nothing of being empty: that is a call deaf to its caller.
+pub fn lists_nothing_beside(data: &Value, asked: &[&str], beside: Option<&Value>) -> bool {
+    let read_page = |d: &Value| d.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
+    if read_page(data) {
+        let urls = |d: &Value| d["links"].as_array().map(|l| l.iter().filter_map(|x| x["url"].as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+        let own = urls(data);
+        let frame = beside.filter(|b| read_page(b)).map(urls).filter(|theirs| theirs.difference(&own).count() >= 2).unwrap_or_default();
+        let links_nowhere = data["links"].as_array().is_some_and(|l| l.iter().all(|x| x["url"].as_str().is_some_and(|u| frame.contains(u))));
+        return links_nowhere && (data["state"].is_null() || lists_nothing(&data["state"], asked));
+    }
+    // (lists seen, something said besides the ask)
+    fn walk(v: &Value, asked: &[&str], depth: usize, seen: &mut (usize, bool)) {
+        if depth > 32 || seen.1 {
+            return;
+        }
+        match v {
+            Value::Array(items) => {
+                seen.0 += 1;
+                seen.1 |= !items.is_empty();
+            }
+            Value::Object(o) => o.values().for_each(|x| walk(x, asked, depth + 1, seen)),
+            Value::String(s) => seen.1 |= !s.trim().is_empty() && !asked.iter().any(|a| a.trim().eq_ignore_ascii_case(s.trim())),
+            _ => {}
+        }
+    }
+    let mut seen = (0, false);
+    walk(data, asked, 0, &mut seen);
+    seen.0 > 0 && !seen.1
+}
+
 /// Why the target's answer to a replayed read isn't the answer, read against what the walk recorded for it: a
 /// refusal or an error the site said in its own words, a challenge, a 2xx of another kind than the walk saw (the
 /// site took the request and held the answer back), nothing where the walk saw an answer, or a detour to another
@@ -489,6 +531,46 @@ fn asks_for_a_password(got: &Exchange) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A page read as the answer that links nowhere and holds no records lists nothing; one that links to a result,
+    /// or whose state holds one, lists something. (The agent's outcome's own cases, 2346b1b2.)
+    #[test]
+    fn a_page_read_as_the_answer_says_when_it_lists_nothing() {
+        let page = |links: Value, state: Value| json!({ "title": "Search · shop.example", "state": state, "text": "Search\nNo results for \"zqxv\". Try another word.", "links": links });
+        assert!(lists_nothing(&page(json!([]), Value::Null), &[]));
+        assert!(lists_nothing(&page(json!([]), json!({ "search": { "q": "zqxv", "hits": [] } })), &["zqxv"]));
+        assert!(!lists_nothing(&page(json!([{ "text": "Brass desk lamp", "url": "https://shop.example/p/1" }]), Value::Null), &[]));
+        assert!(!lists_nothing(&page(json!([]), json!({ "hits": [{ "name": "Brass desk lamp" }] })), &[]));
+    }
+
+    /// JSON that only says back what was asked, beside a list with nothing in it, is the site's empty answer for the
+    /// value; a list with a record, or words of the site's own beside it, is not. (2346b1b2's cases.)
+    #[test]
+    fn an_answer_echoing_the_query_beside_an_empty_list_is_empty() {
+        let asked = ["zqxv"];
+        assert!(lists_nothing(&json!({ "query": "zqxv", "results": [], "total": 0, "page": 1, "exact": true }), &asked));
+        assert!(lists_nothing(&json!({ "data": { "search": { "term": "ZQXV", "items": [] } } }), &asked));
+        assert!(lists_nothing(&json!([]), &[]));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [{ "name": "Brass desk lamp" }] }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [], "message": "the search is down for a moment" }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "total": 0 }), &asked), "no list, nothing said of one");
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [] }), &[]), "an echo is only one of what was asked");
+    }
+
+    /// Beside the same page for a value with results, a page whose only links are the ones both carry (the site's
+    /// menus) lists nothing; one with a link of its own lists something; and two pages alike are not called empty.
+    #[test]
+    fn a_page_whose_every_link_is_the_frame_beside_one_with_results_lists_nothing() {
+        let link = |u: &str| json!({ "text": u, "url": format!("https://books.example{u}") });
+        let page = |links: Vec<Value>| json!({ "title": "Book search", "state": Value::Null, "text": "Search\nBooks\nGroups", "links": links });
+        let found = page(vec![link("/import"), link("/groups"), link("/book/1"), link("/book/2"), link("/book/3")]);
+        let none = page(vec![link("/import")]);
+        assert!(!lists_nothing(&none, &[]), "alone, a link is a link");
+        assert!(lists_nothing_beside(&none, &[], Some(&found)), "beside results, the menus alone link nowhere");
+        assert!(!lists_nothing_beside(&page(vec![link("/import"), link("/book/9")]), &[], Some(&found)), "a result of its own");
+        assert!(!lists_nothing_beside(&found, &[], Some(&found)), "two answers alike are deaf, not empty");
+        assert!(!lists_nothing_beside(&none, &[], Some(&page(vec![link("/import"), link("/book/1")]))), "beside one link of its own, too little to call a frame");
+    }
+
 
     /// The walk that exposed it: a shop's page asks its own address for the results, and on a walled run the site
     /// answered that call with two codes and the address of its check. One code closes with the word where the
