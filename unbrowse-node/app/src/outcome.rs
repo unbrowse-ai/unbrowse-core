@@ -231,13 +231,53 @@ pub(crate) fn outcome_of(tool: &str, v: &Value) -> Said {
     }
 }
 
-/// A call's answer: `ok`, and cut where it says so.
+/// A call's answer: `ok`, cut where it says so, and empty where its data lists nothing (`lists_nothing`, with no
+/// value of the ask to hold it to here: the call's own place says that, `answered_with`).
 fn of_call(v: &Value, ok: &'static str, cut: &'static str) -> Said {
     match v["ok"].as_bool() {
         Some(true) if !v["truncated"].is_null() => Said::new(Outcome::AnsweredCut, cut),
+        Some(true) if lists_nothing(&v["data"], &[]) => Said::new(Outcome::AnsweredEmpty, "call.data"),
         Some(true) => Said::new(Outcome::Answered, ok),
         _ => Said::new(Outcome::CallFailed, ok),
     }
+}
+
+/// A call's answer as its own place says it, knowing the values it asked: one that lists nothing for them is
+/// `answered_empty`; the rest is left to the answer's own fields (`outcome_of`).
+pub(crate) fn answered_with<'a>(reply: &mut Value, asked: impl IntoIterator<Item = &'a String>) {
+    let asked: Vec<&str> = asked.into_iter().map(String::as_str).collect();
+    if reply["ok"].as_bool() == Some(true) && reply["truncated"].is_null() && lists_nothing(&reply["data"], &asked) {
+        Said::new(Outcome::AnsweredEmpty, "call.data").put(reply);
+    }
+}
+
+/// Whether an answer lists nothing: the site answered and has nothing for the value. A page read as the answer
+/// (`page::read`: its title, state, text and links) that links nowhere and whose state holds no records; or JSON
+/// (`own_json`'s) with a list and every list in it empty, that says nothing else but the values asked (`asked`, the
+/// request echoed back), counts and flags. An answer with no list says nothing of having one to fill.
+pub(crate) fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
+    let read_page = data.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
+    if read_page {
+        return data["links"].as_array().is_some_and(Vec::is_empty) && (data["state"].is_null() || lists_nothing(&data["state"], asked));
+    }
+    // (lists seen, something said besides the ask)
+    fn walk(v: &Value, asked: &[&str], depth: usize, seen: &mut (usize, bool)) {
+        if depth > 32 || seen.1 {
+            return;
+        }
+        match v {
+            Value::Array(items) => {
+                seen.0 += 1;
+                seen.1 |= !items.is_empty();
+            }
+            Value::Object(o) => o.values().for_each(|x| walk(x, asked, depth + 1, seen)),
+            Value::String(s) => seen.1 |= !s.trim().is_empty() && !asked.iter().any(|a| a.trim().eq_ignore_ascii_case(s.trim())),
+            _ => {}
+        }
+    }
+    let mut seen = (0, false);
+    walk(data, asked, 0, &mut seen);
+    seen.0 > 0 && !seen.1
 }
 
 /// Several pages at once: still working while any is pending, answered when any page answered, else what the first
@@ -287,6 +327,42 @@ mod tests {
     use super::*;
 
     /// The words are the wire's: serde's snake case, one each, nineteen.
+    /// A page read as the answer that links nowhere and holds no records lists nothing; one that links to a result,
+    /// or whose state holds one, lists something.
+    #[test]
+    fn a_page_read_as_the_answer_says_when_it_lists_nothing() {
+        let page = |links: Value, state: Value| json!({ "title": "Search · shop.example", "state": state, "text": "Search\nNo results for \"zqxv\". Try another word.", "links": links });
+        assert!(lists_nothing(&page(json!([]), Value::Null), &[]));
+        assert!(lists_nothing(&page(json!([]), json!({ "search": { "q": "zqxv", "hits": [] } })), &["zqxv"]));
+        assert!(!lists_nothing(&page(json!([{ "text": "Brass desk lamp", "url": "https://shop.example/p/1" }]), Value::Null), &[]));
+        assert!(!lists_nothing(&page(json!([]), json!({ "hits": [{ "name": "Brass desk lamp" }] })), &[]));
+        // As a call's outcome: answered, empty.
+        let said = outcome_of("unbrowse_call", &json!({ "ok": true, "data": page(json!([]), Value::Null), "truncated": null }));
+        assert_eq!((said.outcome, said.from), (Outcome::AnsweredEmpty, "call.data"));
+        let said = outcome_of("unbrowse_do", &json!({ "how": "called", "result": { "ok": true, "data": page(json!([]), Value::Null), "truncated": null } }));
+        assert_eq!(said.outcome, Outcome::AnsweredEmpty);
+    }
+
+    /// JSON that only says back what was asked, beside a list with nothing in it, is the site's empty answer for the
+    /// value; a list with a record, or words of the site's own beside it, is not.
+    #[test]
+    fn an_answer_echoing_the_query_beside_an_empty_list_is_empty() {
+        let asked = ["zqxv"];
+        assert!(lists_nothing(&json!({ "query": "zqxv", "results": [], "total": 0, "page": 1, "exact": true }), &asked));
+        assert!(lists_nothing(&json!({ "data": { "search": { "term": "ZQXV", "items": [] } } }), &asked));
+        assert!(lists_nothing(&json!([]), &[]));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [{ "name": "Brass desk lamp" }] }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [], "message": "the search is down for a moment" }), &asked));
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "total": 0 }), &asked), "no list, nothing said of one");
+        assert!(!lists_nothing(&json!({ "query": "zqxv", "results": [] }), &[]), "an echo is only one of what was asked");
+        let mut reply = json!({ "ok": true, "data": { "query": "zqxv", "results": [] }, "truncated": null });
+        answered_with(&mut reply, &["zqxv".to_string()]);
+        assert_eq!((reply["outcome"].as_str(), reply["outcome_from"].as_str()), (Some("answered_empty"), Some("call.data")));
+        let mut failed = json!({ "ok": false, "data": { "query": "zqxv", "results": [] }, "truncated": null });
+        answered_with(&mut failed, &["zqxv".to_string()]);
+        assert!(failed.get("outcome").is_none(), "a failed call is not an empty answer");
+    }
+
     #[test]
     fn the_set_is_closed_and_said_as_the_wire_says_it() {
         let words: std::collections::BTreeSet<&str> = Outcome::ALL.iter().map(|o| o.word()).collect();

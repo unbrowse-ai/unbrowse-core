@@ -107,6 +107,7 @@ pub(crate) async fn do_call_when_settled(node: &Arc<Node>, a: &Agent, id: String
         } else if reply["ok"].as_bool() == Some(true) && goal::answers_the_walk(&route, &asked, &reply["data"]) {
             reply["ok"] = json!(false);
             reply["error"] = json!("it answered what the route was learned on, not what this call asked: the value did not reach the site");
+            crate::outcome::Said::new(crate::outcome::Outcome::CallFailed, "call.answers_the_walk").put(reply);
         }
     }
     called
@@ -143,6 +144,7 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
         return Err((StatusCode::NOT_FOUND, "no such route: search, or say what you want with unbrowse_do".into()));
     }
     let entry = entry_called(&id, route.as_ref());
+    let asked: Vec<String> = inputs.values().cloned().collect();
     let called = match route {
         // A body this node keeps runs free, unless the owner gave its word to release a bounty on a report of this
         // entry: then the call is paid again, so its line can be the named call that releases it (R8.26, spec §88).
@@ -155,6 +157,11 @@ pub(crate) async fn do_call_fields(node: &Arc<Node>, a: &Agent, id: String, inpu
             node.share.demote(entry);
         }
     }
+    // An answer that lists nothing for the values asked says so (`outcome::answered_with`).
+    let called = called.map(|mut answer| {
+        crate::outcome::answered_with(&mut answer, &asked);
+        answer
+    });
     match (called, now) {
         (Ok(mut answer), Some(now)) => {
             if let Some(o) = answer.as_object_mut() {
