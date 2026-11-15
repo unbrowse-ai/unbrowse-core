@@ -1,10 +1,12 @@
 //! Bounties as limit orders (spec ch. 8, `CoinBounties.sol`): UNB posted for a site that has no route yet, released by
 //! its poster's confirmation after the poster's own paid call on an entry of the site counted (`coin.bounty-confirm`),
 //! or, after its deadline, by the use other wallets made of the site's entries while it was open, at most
-//! `route_coin.bounty_use_cap` of what those lines paid (`coin.bounty-by-use`). A release launches the entry's coin with
-//! the bounty as its first buy, or buys at once on its curve or pool within the poster's limit price, fees and tax
-//! included (`coin.bounty-limit`, `-no-slicing`); half the coins are staked for the credited contributor and the rest
-//! for the poster. What doesn't fill, and what nobody's use reserved, is the poster's to take back (`refund`).
+//! `route_coin.bounty_use_cap` of what those lines paid (`coin.bounty-by-use`). A release buys the entry's coin at once
+//! on its curve within the poster's limit price, fees and tax included (`coin.bounty-limit`, `-no-slicing`); half the
+//! coins are staked for the credited contributor and the rest for the poster. A bounty never launches a coin: a
+//! confirmation for an entry with no coin is refused, and a release by use gives the share of an entry that had no
+//! coin when the bounty was settled to the poster. What doesn't fill, what nobody's use reserved, and the share of an
+//! entry with no coin at settle, is the poster's to take back (`refund`).
 //!
 //! A bounty names its site by the hash Settlement's entries carry (`listing::domain_hash`, `open.coin-bounty-site`).
 //! The poster's confirmation needs the poster's own counting line on the entry, so a bounty the owner's key posts is
@@ -21,6 +23,57 @@ use alloy::sol_types::SolEvent;
 use super::*;
 use super::coins::CoinBounties;
 use crate::inflight;
+
+/// The most a confirmation of `budget` UNB pays a coin (`CoinBounties.confirm`'s `maxCost`, scaled by 1e18 as a limit
+/// is): the price per coin of the curve's quote for the whole budget, `quoted` coins, with `TRADE_SLIPPAGE_BPS` fewer
+/// (`coins::at_least`), rounded up. A price pushed ahead of the confirmation in its block makes it revert
+/// (`CostAboveMax`) instead of filling (red L-2). With nothing quoted there is nothing to bound: the contract refuses
+/// that confirmation on its own (`NoCoin`, `NothingFills`).
+pub fn max_cost(budget: U256, quoted: U256) -> U256 {
+    let least = super::coins::at_least(quoted);
+    if least.is_zero() {
+        return U256::MAX;
+    }
+    (budget * U256::from(1_000_000_000_000_000_000u128)).div_ceil(least)
+}
+
+/// What a confirmation refused for its price says, wherever it reaches the poster: the command's answer and the
+/// node's activity.
+pub const PRICE_MOVED: &str = "price moved: wait, or post the bounty again with a limit";
+
+/// What the poster is told when the node won't confirm on its own: no cap was kept from the owner's yes, because the
+/// entry's coin wasn't trading then (policy 1b).
+pub const NEEDS_HAND: &str = "needs a hand confirm (`bounty confirm`), or post the bounty again with a limit";
+
+/// The most a confirmation of bounty `id` for `entry` would pay a coin if sent now (`max_cost` of the curve's quote for
+/// the whole bounty), or None while there is nothing to fix it from: no coin yet, a coin still in its snipe window
+/// (whose quote carries the tax), or a quote of nothing. The node fixes this once, when the owner allows the
+/// confirmation, and never quotes higher on a retry (red L-4).
+pub async fn bounty_confirm_cap(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<Option<U256>, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    let amount = CoinBounties::new(bounties_of(&d)?, &p).bountyOf(U256::from(id)).call().await.map_err(|e| e.to_string())?.amount;
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    if coin.is_zero() || !rc.snipeTaxBps(coin).call().await.map_err(|e| e.to_string())?.is_zero() {
+        return Ok(None);
+    }
+    let quoted = rc.quoteBuy(coin, amount).call().await.map_err(|e| e.to_string())?.coinsOut;
+    Ok(if quoted.is_zero() { None } else { Some(max_cost(amount, quoted)) })
+}
+
+/// What a confirmation refused for its price (`CostAboveMax`) says: the bound it was held to, which was fixed when the
+/// confirmation was allowed only if a cap was kept then; otherwise it was the quote when it was sent (blue B-2).
+pub fn price_moved_error(id: u64, entry: &FixedBytes<32>, most: U256, capped: bool) -> String {
+    let bound = if capped { "a bound fixed when it was allowed and never raised for a retry" } else { "the quote when it was sent, with the 1% slippage" };
+    format!("bounty #{id} wasn't confirmed for entry {entry:#x}: {PRICE_MOVED} (the coin costs more now than the {} UNB a coin this confirmation may pay: {bound})", unb_f(most))
+}
+
+/// What a confirmation sends as its `maxCost`: the cap fixed when it was allowed, or the fresh quote's bound if that is
+/// lower; never more than the cap, so a retry can't pay a price pushed since (red L-4).
+pub fn confirm_cost(cap: Option<U256>, fresh: U256) -> U256 {
+    cap.map_or(fresh, |c| c.min(fresh))
+}
 
 /// How long a bounty stays open by default when the owner names no deadline, in seconds: 30 days.
 pub const BOUNTY_OPEN: u64 = 30 * 86_400;
@@ -227,12 +280,13 @@ pub async fn bounty_show(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64) -
     view(&p, &d, id, owner_signer(keys)?.address(), &site_names(chain), now).await
 }
 
-/// The owner's confirmation of its bounty `id` for `entry` (`coin.bounty-confirm`): it launches the entry's coin with
-/// the bounty as its first buy, or buys at once within the bounty's limit, half the coins staked for the entry's
-/// contributor and half for the owner. Only once the owner's own paid call on the entry counted (claimed as a counting
-/// line since the bounty was posted): the contract refuses it before then, and the node asks it first, so a refusal
-/// costs nothing. Never twice (`inflight`).
-pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
+/// The owner's confirmation of its bounty `id` for `entry` (`coin.bounty-confirm`): it buys the entry's coin at once
+/// within the bounty's limit and at most the curve's quote with the trade slippage (`max_cost`), half the coins staked
+/// for the entry's contributor and half for the owner. Only once the
+/// owner's own paid call on the entry counted (claimed as a counting line since the bounty was posted), and only for an
+/// entry whose coin is launched (a bounty never launches one, `NoCoin`): the contract refuses it otherwise, and the
+/// node asks it first, so a refusal costs nothing. Never twice (`inflight`).
+pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>, cap: Option<U256>) -> Result<BountyDone, String> {
     use crate::inflight::Settled;
     let d = chain.deployed()?;
     let b = bounties_of(&d)?;
@@ -253,15 +307,28 @@ pub async fn bounty_confirm(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64
         }
     }
     let now = p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.map_err(|e| e.to_string())?.map(|b| b.header.timestamp).unwrap_or(0);
-    let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE));
-    call.call().await.map_err(|e| format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, and a fill within its limit): {e}"))?;
+    // The most it pays a coin: the curve's quote for the whole bounty now, with the trade slippage (`max_cost`), and
+    // never more than the cap fixed when the confirmation was allowed (`confirm_cost`).
+    let rc = RouteCoins::new(d.coins.route_coins, &p);
+    let coin = rc.coinOf(entry).call().await.map_err(|e| e.to_string())?;
+    let quoted = if coin.is_zero() { U256::ZERO } else { rc.quoteBuy(coin, x.amount).call().await.map_err(|e| e.to_string())?.coinsOut };
+    let most = confirm_cost(cap, max_cost(x.amount, quoted));
+    let call = bt.confirm(U256::from(id), entry, U256::from(now + super::coins::TRADE_DEADLINE), most);
+    call.call().await.map_err(|e| {
+        use alloy::sol_types::SolError;
+        if e.as_revert_data().is_some_and(|d| d.starts_with(&CoinBounties::CostAboveMax::SELECTOR)) {
+            price_moved_error(id, &entry, most, cap.is_some())
+        } else {
+            format!("bounty #{id} can't be confirmed for entry {entry:#x} now (it needs your own paid call on that entry, claimed since the bounty was posted, the entry's coin launched and past its snipe window, and a fill within its limit): {e}")
+        }
+    })?;
     crate::rpc::once_allowed()?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let watch = (b, bt.bountyOf(U256::from(id)).calldata().clone());
     let receipt = crate::rpc::once!(call, &key, unb_f(x.amount), None, watch, "confirming a bounty");
     inflight::done(&key)?;
     if !receipt.status() {
-        return Err("confirming the bounty was reverted".into());
+        return Err(format!("confirming the bounty was reverted: if the coin's price moved while it was sent, {PRICE_MOVED}"));
     }
     let tx = tx_hash(&receipt);
     log("Confirmed a bounty", "bounty", Some(unb_f(x.amount)), &tx, Some(format!("#{id} bought entry {entry:#x}'s coin, staked half for its contributor and half for you")));
@@ -283,7 +350,8 @@ pub async fn bounty_settle(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64)
 /// Releases `entry`'s share of settled bounty `id` by use (`CoinBounties.releaseByUse`): anyone may. It buys only at a
 /// steady price (within the drift of the coin's mean and of its settled price, as a fetch's buy), so a call refused for
 /// that is one to make again later; and what the bounty's limit doesn't fill stays the entry's for a later call
-/// (`bounty_share_left`).
+/// (`bounty_share_left`). The share of an entry with no coin at settle goes to the poster instead: a bounty never
+/// launches one.
 pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), id: u64, entry: FixedBytes<32>) -> Result<BountyDone, String> {
     let d = chain.deployed()?;
     let p = as_signer(owner_signer(keys)?).await?;
@@ -292,7 +360,7 @@ pub async fn bounty_release_by_use(chain: &Chain, keys: &(dyn KeyStore + Sync), 
     call.call().await.map_err(|e| format!("entry {entry:#x} has nothing of bounty #{id} to release now (a release buys only at a steady price and within the bounty's limit, and is tried again later): {e}"))?;
     let call = match super::gas::swap_limit(&call).await { Some(g) => call.gas(g), None => call };
     let tx = send!(call, "releasing a bounty by use");
-    log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use bought its coin")));
+    log("Released a bounty by use", "bounty", None, &tx, Some(format!("#{id}: entry {entry:#x}'s share of its site's use is released: it bought the entry's coin, or, with no coin at settle, went to the poster")));
     Ok(BountyDone { tx, id })
 }
 
@@ -316,6 +384,14 @@ pub async fn bounty_share_left(chain: &Chain, id: u64, entry: FixedBytes<32>) ->
     let p = ProviderBuilder::new().connect_http(url());
     let left = CoinBounties::new(bounties_of(&d)?, &p).shareLeftOf(U256::from(id), entry).call().await.map_err(|e| e.to_string())?;
     Ok(!left.is_zero())
+}
+
+/// Whether settled bounty `id` found `entry`'s coin launched when it was settled (`CoinBounties.coinAtSettle`): only
+/// then does a release by use buy for the entry; otherwise its share is the poster's.
+pub async fn bounty_coin_at_settle(chain: &Chain, id: u64, entry: FixedBytes<32>) -> Result<bool, String> {
+    let d = chain.deployed()?;
+    let p = ProviderBuilder::new().connect_http(url());
+    CoinBounties::new(bounties_of(&d)?, &p).coinAtSettle(U256::from(id), entry).call().await.map_err(|e| e.to_string())
 }
 
 /// When `payer`'s latest counting line on `entry` was claimed, while a bounty for its site was open: the chain's
@@ -439,6 +515,41 @@ mod tests {
             assert_eq!(ids.get(sig).and_then(|v| v.as_str()), Some(hex::encode(sel).as_str()), "{sig}");
         }
         assert_eq!(CoinBounties::postCall::SIGNATURE, "post(bytes32,uint256,uint256,uint64)");
-        assert_eq!(CoinBounties::confirmCall::SIGNATURE, "confirm(uint256,bytes32,uint256)");
+        assert_eq!(CoinBounties::confirmCall::SIGNATURE, "confirm(uint256,bytes32,uint256,uint256)");
+    }
+
+    /// A confirmation's max cost is its quote's price per coin with the trade slippage's fewer coins, rounded up; with
+    /// nothing quoted it bounds nothing.
+    #[test]
+    fn a_confirmations_max_cost_is_its_quote_with_the_trade_slippage() {
+        let e18 = U256::from(1_000_000_000_000_000_000u128);
+        // 10,000 UNB quoted 10,000 coins: 9,900 with the slippage, so at most 10,000/9,900 UNB a coin, rounded up.
+        let unb = U256::from(10_000u64) * e18;
+        let want = (unb * e18).div_ceil(U256::from(9_900u64) * e18);
+        assert_eq!(max_cost(unb, U256::from(10_000u64) * e18), want);
+        assert!(want > e18 && want < e18 + e18 / U256::from(50u8), "a hundredth or so above the quote's price");
+        assert_eq!(max_cost(unb, U256::ZERO), U256::MAX);
+    }
+
+    /// A confirmation sends the lower of its kept cap and the fresh bound: a push can only make it fail, never pay more.
+    #[test]
+    fn a_confirmation_never_pays_more_than_its_cap() {
+        let (cap, pushed, fallen) = (U256::from(100u8), U256::from(130u8), U256::from(90u8));
+        assert_eq!(confirm_cost(Some(cap), pushed), cap, "a pushed quote doesn't lift the cap");
+        assert_eq!(confirm_cost(Some(cap), fallen), fallen, "a price that fell is paid as it is");
+        assert_eq!(confirm_cost(None, pushed), pushed, "with no cap kept, the fresh bound");
+    }
+
+    /// Blue B-2: a refusal for its price says the bound was fixed when the confirmation was allowed only when it was.
+    #[test]
+    fn a_price_refusal_names_the_kept_cap_only_when_there_is_one() {
+        let e = FixedBytes::repeat_byte(1);
+        let most = U256::from(1_000_000_000_000_000_000u128);
+        let capped = price_moved_error(3, &e, most, true);
+        assert!(capped.contains(PRICE_MOVED) && capped.contains("fixed when it was allowed"), "{capped}");
+        let fresh = price_moved_error(3, &e, most, false);
+        assert!(fresh.contains(PRICE_MOVED), "{fresh}");
+        assert!(!fresh.contains("fixed when it was allowed"), "no cap was kept: {fresh}");
+        assert!(fresh.contains("the quote when it was sent"), "{fresh}");
     }
 }

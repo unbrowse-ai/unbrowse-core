@@ -311,12 +311,12 @@ sequenceDiagram
     P->>Ch: verify the voucher pays this entry's fee
     P-->>C: the body bytes
     Note over C: check bytes == content id (R7.19),<br/>make it a local route, run it
-    Note over C: the use's receipt line names P as its server, which earns P the serving share.<br/>Kept only once that line passes, then reused with no new payment while it works
+    Note over C: the use's receipt line names P as its server; no server is paid a share of the fee.<br/>Kept only once that line passes, then reused with no new payment while it works
 ```
 
 Providers that fail or serve mismatched bytes are set aside for that body on a doubling schedule. libp2p carries it
-(Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Holding a route on chain (`holdRoute`) isn't needed to be paid
-for serving it: since #60 a line pays the server it names (`share.rs`, `api/call.rs` `bill`).
+(Kademlia, relay, DCUtR hole-punching over TCP/QUIC). Serving a body earns its node no share of the fee, and holding
+another contributor's route writes nothing to the chain: `held.json` is the whole record (`peers::hold_tick`).
 
 The whole network, its protocols, their bounds and timeouts, NAT, light mode and what a node does when the chain or a
 peer stops answering: [NETWORK.md](NETWORK.md).
@@ -460,7 +460,7 @@ flowchart TB
     door -->|no| callit
     door -->|yes| ask["ask_owner → window → owner signs in"]
     ask --> callit
-    callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>55/30/5/5/5 split"]
+    callit --> receipt["paid fetch → receipt line →<br/>running voucher → claim →<br/>65/30/5 split"]
 ```
 
 ### Under faults: the Antithesis harness

@@ -26,7 +26,8 @@ pub async fn post(node: &Arc<Node>, site: String, amount: f64, limit: Option<f64
 }
 
 pub async fn confirm(node: &Arc<Node>, id: u64, entry: FixedBytes<32>) -> Result<chain::BountyDone, String> {
-    let r = chain::bounty_confirm(&node.chain, node.key()?, id, entry).await;
+    let cap = crate::autobounty::cap_of(chain::owner_address(node.key()?)?, id, &entry);
+    let r = chain::bounty_confirm(&node.chain, node.key()?, id, entry, cap).await;
     node.events.emit("activity", ());
     r
 }

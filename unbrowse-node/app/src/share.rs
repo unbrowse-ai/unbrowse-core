@@ -6,7 +6,8 @@
 //! own first, paying with a body voucher (R3.10); checks the bytes against that identifier (R7.19); keeps the body and
 //! makes it a route of its own (`recipe::into_route`), which runs on its own node under its own session and is reused
 //! with no new payment while it works (R3.12). The use's receipt line names the node that served the body as its
-//! server, which is how serving is paid (R7.6). The body is kept (`keep`) only once that line is written and passed:
+//! server; serving is paid no share of the fee (`coin.split`), and the name checks the lister when it served the line
+//! (`coin.check`). The body is kept (`keep`) only once that line is written and passed:
 //! a body this node keeps is one its use was billed for.
 //!
 //! A node serves a body only against a voucher that pays the entry's fee for that body (`network::verify_body_voucher`),
