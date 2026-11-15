@@ -2418,9 +2418,11 @@ unsafe fn landlock(rules: &OsRules) -> std::io::Result<()> {
 /// `io_uring` (which could open one without the call), no new process (a `clone` that isn't a thread, `fork`,
 /// `vfork`; `clone3` answers as absent so the C library falls back to `clone`), and no reach into another process: no
 /// signal to one (`kill`, `tkill`, the queued signals, a pidfd's; `tgkill` only to the child's own threads), no
-/// priority set, no tracing, no reading or writing its memory, no taking its files. A system call from another
-/// architecture than the node's, or under an x32 number, kills the child. None on an architecture this doesn't
-/// know: the start then fails, and page code doesn't run. With it, the place the child writes its own pid into.
+/// priority, I/O priority, scheduling or limit set on one (the scheduling and limit calls only on the child itself),
+/// no tracing, no performance counter, no reading, writing or advising on its memory, no taking its files. A system
+/// call from another architecture than the node's, or under an x32 number, kills the child. None on an architecture
+/// this doesn't know: the start then fails, and page code doesn't run. With it, the place the child writes its own
+/// pid into.
 #[cfg(target_os = "linux")]
 fn process_and_socket_filter() -> Option<(Vec<libc::sock_filter>, usize)> {
     let (arch, x32): (u32, bool) = if cfg!(target_arch = "x86_64") {
@@ -2444,12 +2446,17 @@ fn process_and_socket_filter() -> Option<(Vec<libc::sock_filter>, usize)> {
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
+        libc::SYS_ioprio_set,
+        libc::SYS_process_madvise,
+        libc::SYS_perf_event_open,
     ]
     .map(|nr| nr as u32)
     .to_vec();
     #[cfg(target_arch = "x86_64")]
     refused.extend([libc::SYS_fork as u32, libc::SYS_vfork as u32]);
-    let (program, pid_at) = seccomp_program(arch, x32, &refused, &[libc::SYS_clone3 as u32], libc::SYS_clone as u32, libc::CLONE_THREAD as u32, libc::SYS_tgkill as u32);
+    // The runtime sets its own limits and scheduling at start (a pid of 0): open to the child itself only.
+    let own = [libc::SYS_tgkill, libc::SYS_prlimit64, libc::SYS_sched_setparam, libc::SYS_sched_setscheduler, libc::SYS_sched_setaffinity, libc::SYS_sched_setattr].map(|nr| nr as u32);
+    let (program, pid_at) = seccomp_program(arch, x32, &refused, &[libc::SYS_clone3 as u32], libc::SYS_clone as u32, libc::CLONE_THREAD as u32, &own);
     Some((program.into_iter().map(|(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k }).collect(), pid_at))
 }
 
@@ -2460,10 +2467,11 @@ type Bpf = (u16, u8, u8, u32);
 /// The Linux layer's seccomp program from the numbers of the calls it names, apart from the kernel's types so a test
 /// on any machine reads what it answers. A call from another architecture than `arch`, or under an x32 number (`x32`:
 /// they carry x86_64's architecture), kills the child; `refused` answer EPERM and `absent` ENOSYS (Linux's numbers);
-/// `clone` is allowed for a thread only (`clone_thread` in its flags), and `tgkill` only to the process whose pid the
-/// child writes, before it loads the program, into the instruction at the place returned.
+/// `clone` is allowed for a thread only (`clone_thread` in its flags), and the calls in `own`, whose first argument
+/// names a process, only for a pid of 0 (the caller) or the pid the child writes, before it loads the program, into
+/// the instruction at the place returned. (`tgkill` with 0 is refused by the kernel itself.)
 #[cfg(any(target_os = "linux", test))]
-fn seccomp_program(arch: u32, x32: bool, refused: &[u32], absent: &[u32], clone: u32, clone_thread: u32, tgkill: u32) -> (Vec<Bpf>, usize) {
+fn seccomp_program(arch: u32, x32: bool, refused: &[u32], absent: &[u32], clone: u32, clone_thread: u32, own: &[u32]) -> (Vec<Bpf>, usize) {
     const LD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
     const JGE: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
@@ -2479,27 +2487,29 @@ fn seccomp_program(arch: u32, x32: bool, refused: &[u32], absent: &[u32], clone:
     if x32 {
         f.extend([(JGE, 0, 1, X32_BIT), (RET, 0, 0, KILL)]);
     }
-    // Laid out: [checks...] JEQ tgkill; LD pid; JEQ own; JEQ clone; RET ALLOW; LD flags; JSET thread; RET EPERM;
-    // RET ALLOW; RET EPERM; RET ENOSYS.
-    let eperm_at = f.len() + refused.len() + absent.len() + 9;
-    let enosys_at = eperm_at + 1;
+    // Laid out: [checks...] JEQ clone; LD flags; JSET thread; LD pid (own); JEQ 0; JEQ pid; RET ALLOW; RET EPERM;
+    // RET ENOSYS. The low word of the first argument is clone's flags, or the process an own call names.
+    let eperm_at = f.len() + refused.len() + absent.len() + own.len() + 7;
+    let (allow_at, own_at, enosys_at) = (eperm_at - 1, eperm_at - 4, eperm_at + 1);
     for nr in refused {
         f.push((JEQ, jump(f.len(), eperm_at), 0, *nr));
     }
     for nr in absent {
         f.push((JEQ, jump(f.len(), enosys_at), 0, *nr));
     }
-    f.push((JEQ, 0, 2, tgkill));
-    f.push((LD, 0, 0, 16)); // the low word of the first argument: tgkill's process, clone's flags
-    let pid_at = f.len();
-    f.push((JEQ, 1, jump(pid_at, eperm_at), 0));
-    f.push((JEQ, 1, 0, clone));
-    f.push((RET, 0, 0, ALLOW));
+    for nr in own {
+        f.push((JEQ, jump(f.len(), own_at), 0, *nr));
+    }
+    f.push((JEQ, 0, jump(f.len(), allow_at), clone));
     f.push((LD, 0, 0, 16));
-    f.push((JSET, 1, 0, clone_thread));
-    f.push((RET, 0, 0, EPERM));
+    f.push((JSET, jump(f.len(), allow_at), jump(f.len(), eperm_at), clone_thread));
+    debug_assert_eq!(f.len(), own_at);
+    f.push((LD, 0, 0, 16));
+    f.push((JEQ, jump(f.len(), allow_at), 0, 0));
+    let pid_at = f.len();
+    f.push((JEQ, jump(pid_at, allow_at), jump(pid_at, eperm_at), 0));
+    debug_assert_eq!(f.len(), allow_at);
     f.push((RET, 0, 0, ALLOW));
-    debug_assert_eq!(f.len(), eperm_at);
     f.push((RET, 0, 0, EPERM));
     f.push((RET, 0, 0, ENOSYS));
     (f, pid_at)
@@ -4652,7 +4662,7 @@ mod tests {
         // setpriority, ptrace, process_vm_readv, process_vm_writev, pidfd_getfd
         let refused = [425, 41, 57, 58, 62, 200, 129, 297, 424, 141, 101, 310, 311, 438];
         let (clone, clone3, tgkill, thread) = (56, 435, 234, 0x0001_0000);
-        let (mut program, pid_at) = seccomp_program(arch, true, &refused, &[clone3], clone, thread, tgkill);
+        let (mut program, pid_at) = seccomp_program(arch, true, &refused, &[clone3], clone, thread, &[tgkill]);
         program[pid_at].3 = 4242;
         for nr in refused {
             assert_eq!(seccomp_says(&program, arch, nr, 0), EPERM, "call {nr}");
@@ -4668,9 +4678,36 @@ mod tests {
         }
         assert_eq!(seccomp_says(&program, 0x4000_0003, 41, 0), KILL, "another architecture");
         // An architecture with no x32 still refuses what it names, and answers its own high numbers as any other.
-        let (program, _) = seccomp_program(0xc000_00b7, false, &[198], &[435], 220, thread, 131);
+        let (program, _) = seccomp_program(0xc000_00b7, false, &[198], &[435], 220, thread, &[131]);
         assert_eq!(seccomp_says(&program, 0xc000_00b7, 198, 0), EPERM);
         assert_eq!(seccomp_says(&program, 0xc000_00b7, 0x4000_0000, 0), ALLOW);
+    }
+
+    /// Nor does the filter leave another way to reach one of the owner's processes by its pid: no scheduling class or
+    /// priority set on it, no limit lowered, no I/O priority set, no advice on its memory, no performance counter on
+    /// it. The runtime sets its own scheduling and limits at start, so those calls stay open to the child itself (a pid
+    /// of 0, or its own).
+    #[test]
+    fn the_linux_filter_also_refuses_scheduler_ioprio_and_madvise_variants() {
+        const ALLOW: u32 = 0x7fff_0000;
+        const EPERM: u32 = 0x0005_0000 | 1;
+        let arch = 0xc000_003e;
+        // The refused set (x86_64) as process_and_socket_filter builds it, with ioprio_set, process_madvise and
+        // perf_event_open.
+        let refused = [425, 41, 57, 58, 62, 200, 129, 297, 424, 141, 101, 310, 311, 438, 251, 440, 298];
+        // tgkill, then prlimit64, sched_setparam, sched_setscheduler, sched_setaffinity, sched_setattr.
+        let own = [234, 302, 142, 144, 203, 314];
+        let (clone, clone3, thread) = (56, 435, 0x0001_0000);
+        let (mut program, pid_at) = seccomp_program(arch, true, &refused, &[clone3], clone, thread, &own);
+        program[pid_at].3 = 4242;
+        for (nr, what) in [(251, "ioprio_set"), (440, "process_madvise"), (298, "perf_event_open")] {
+            assert_eq!(seccomp_says(&program, arch, nr, 0), EPERM, "{what} ({nr})");
+        }
+        for (nr, what) in [(302, "prlimit64"), (142, "sched_setparam"), (144, "sched_setscheduler"), (203, "sched_setaffinity"), (314, "sched_setattr")] {
+            assert_eq!(seccomp_says(&program, arch, nr, 1), EPERM, "{what} ({nr}) on another process");
+            assert_eq!(seccomp_says(&program, arch, nr, 0), ALLOW, "{what} ({nr}) on the child itself");
+            assert_eq!(seccomp_says(&program, arch, nr, 4242), ALLOW, "{what} ({nr}) on the child by its pid");
+        }
     }
 
     /// Code fully out of the page's realm (a raw script under the same confinement, as `escaped` runs it, standing for
