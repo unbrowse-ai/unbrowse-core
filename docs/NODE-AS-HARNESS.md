@@ -325,6 +325,12 @@ separate manifest commit is a step of each.
     two agree (folding `refused`, `gone` and `not_allowed` where an old reading was one `refused`); then it goes. The
     harness's names already match the 19 (`test-banks/harness/outcome.py`, `OUTCOMES`; old names read through
     `OLD_NAMES`).
+    *Done (15 November):* `from_do` reads the node's word and carries `outcome_from`, `next`, `ask` and `spent`; the
+    old reader is `from_do_text`, and each step's line carries its reading beside (`text_reading`, `text_gap`,
+    `agrees`). The folds are `FOLDS` and `GAP_FOLDS`. `python3 outcome.py agree` reads both over every kept run
+    (`test_the_two_readers_agree_over_every_kept_run_log`). On the six runs kept then it compared none: their eight
+    bank steps ran on binaries from before the node said `outcome`, and their replies were pruned. The old reader
+    goes once a run on this node has compared steps and none disagree.
 
 Then parts 2 (scopes, on the stop flag and `cdp::launched`), the rest of 3, 4's enforcement (after the A/B), 5 and 6,
 on `feat/node-harness-<date>`.

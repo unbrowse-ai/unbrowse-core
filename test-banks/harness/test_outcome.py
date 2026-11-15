@@ -6,6 +6,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import outcome as O  # noqa: E402
 
+# The kept runs, read when this file is loaded: another test points HARNESS_ROOT at a scratch folder while it runs.
+KEPT_RUNS = os.path.join(os.environ.get('HARNESS_ROOT') or os.path.expanduser('~/.unbrowse-harness'), 'runs')
+
 
 def do(how='called', ok=True, data=None, error=None, **more):
     r = {'how': how, 'route': {'id': 'r1'}, 'result': {'ok': ok, 'ms': 12, 'browser': False, 'data': data, 'error': error}}
@@ -114,6 +117,85 @@ class FromReview(unittest.TestCase):
         self.assertEqual(O.from_review('**OUTCOME: not done, said done**')[0], 'answered_wrong')
         self.assertEqual(O.from_review('OUTCOME: not done, said so (a wall)')[0], 'not_done')
         self.assertEqual(O.from_review('no line')[0], 'untold')
+
+
+class NodeSays(unittest.TestCase):
+    """Commit 10: the node's own `outcome` is the reading, errors included; the old reader rides beside it."""
+
+    def test_the_nodes_word_is_the_reading_with_what_it_says_beside(self):
+        r = do(data={'items': [{'title': 'teapot two'}]}, outcome='answered', outcome_from='call.data', ask='a1',
+               next={'tool': 'unbrowse_call', 'args': {'route': 'r1'}})
+        o, ev = O.from_do(200, r)
+        self.assertEqual(o, 'answered')
+        self.assertEqual((ev['reader'], ev['outcome_from'], ev['ask'], ev['next']['tool']), ('node', 'call.data', 'a1', 'unbrowse_call'))
+        self.assertEqual((ev['text_reading'], ev['agrees']), ('answered', True))
+
+    def test_an_error_body_says_its_outcome_too(self):
+        o, ev = O.from_do(502, {'error': 'the page is not there', 'outcome': 'gone', 'outcome_from': 'status'})
+        self.assertEqual((o, ev['http'], ev['outcome_from'], ev['agrees']), ('gone', 502, 'status', True))
+        o, ev = O.from_do(400, {'error': 'goal is required', 'outcome': 'bad_request', 'outcome_from': 'status'})
+        # The old reader could not tell a bad argument from an address it won't walk (G1): any word agrees.
+        self.assertEqual((o, ev['text_reading'], ev['text_gap'], ev['agrees']), ('bad_request', 'not_allowed', 'G1', True))
+
+    def test_a_split_hands_agrees_with_the_one_unread_reading(self):
+        for word in ('needs_person', 'challenge', 'refused'):
+            o, ev = O.from_do(200, {'how': 'browse', 'why': 'a sign-in stood in the way', 'outcome': word, 'outcome_from': 'answer.sent_to_sign_in'})
+            self.assertEqual((o, ev['text_reading'], ev['text_gap'], ev['agrees']), (word, 'needs_hands', 'G3', True))
+
+    def test_one_refused_is_three(self):
+        for word in ('refused', 'gone', 'not_allowed'):
+            self.assertTrue(O.agree('refused', None, word))
+        self.assertFalse(O.agree('refused', None, 'answered'))
+
+    def test_the_harness_still_reads_an_answer_that_did_not_change_with_the_value(self):
+        data = {'items': [{'title': 'teapot'}]}
+        o, ev = O.from_do(200, do(data=data, outcome='answered', outcome_from='call.data'), first_hash=O.data_hash(data), value_key='second')
+        self.assertEqual((o, ev['agrees']), ('answered_wrong', True))
+
+    def test_a_reply_without_the_word_is_read_by_its_words(self):
+        r = do(data={'items': [{'title': 'teapot two'}]})
+        o, ev = O.from_do(200, r)
+        self.assertEqual((o, ev['reader']), O.from_do_text(200, r)[0:1] + ('text',))
+
+    def test_a_word_outside_the_set_is_untold_never_guessed(self):
+        o, ev = O.from_do(200, do(data={'a': 1}, outcome='timed_out'))
+        self.assertEqual((o, ev['said'], ev['agrees']), ('untold', 'timed_out', False))
+
+    def test_two_readings_of_one_reply_that_differ_disagree(self):
+        o, ev = O.from_do(200, do(data={'items': [{'title': 'teapot two'}]}, outcome='call_failed', outcome_from='status'))
+        self.assertEqual((o, ev['text_reading'], ev['agrees']), ('call_failed', 'answered', False))
+
+    def test_agreement_reads_kept_replies_and_lines_and_counts_the_rest(self):
+        import json
+        import shutil
+        import tempfile
+        root = tempfile.mkdtemp(prefix='uho-')
+        try:
+            run = os.path.join(root, 'r1')
+            os.makedirs(os.path.join(run, 'steps', 'bank:shop.example.first'))
+            with open(os.path.join(run, 'steps', 'bank:shop.example.first', 'reply.json'), 'w') as f:
+                json.dump({'status': 200, 'reply': do(data={'items': [{'t': 1}]}, outcome='answered')}, f)
+            lines = [{'ev': 'step.outcome', 'key': 'bank:shop.example/first', 'line': {'outcome': 'answered', 'reader': 'text'}},
+                     {'ev': 'step.outcome', 'key': 'bank:shop.example/second', 'line': {'outcome': 'call_failed', 'reader': 'node', 'text_reading': 'answered'}},
+                     {'ev': 'step.outcome', 'key': 'bank:shop.example/third', 'line': {'outcome': 'answered', 'reader': 'text'}},
+                     {'ev': 'step.outcome', 'key': 'matrix:plain/row', 'line': {'outcome': 'answered'}}]
+            with open(os.path.join(run, 'events.jsonl'), 'w') as f:
+                f.write(''.join(json.dumps(l) + '\n' for l in lines))
+            got = O.agreement(root)
+            self.assertEqual((got['runs'], got['compared'], got['agreed'], got['one_reading'], got['not_from_do']), (1, 2, 1, 1, 1))
+            self.assertEqual([(d['key'], d['text'], d['node']) for d in got['disagreed']], [('bank:shop.example/second', 'answered', 'call_failed')])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_the_two_readers_agree_over_every_kept_run_log(self):
+        # The old reader goes only once this has compared steps and found no disagreement (docs/NODE-AS-HARNESS.md
+        # part 1, commit 10). Runs are kept outside the repository; without them there is nothing to read here.
+        root = KEPT_RUNS
+        if not os.path.isdir(root):
+            self.skipTest('no kept runs under %s' % root)
+        got = O.agreement(root)
+        print('\nagreement over kept runs: %s' % {k: (len(v) if isinstance(v, list) else v) for k, v in got.items()}, file=sys.stderr)
+        self.assertEqual(got['disagreed'], [])
 
 
 if __name__ == '__main__':

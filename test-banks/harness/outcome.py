@@ -8,10 +8,11 @@ import hashlib
 import json
 import re
 
-# outcome -> (exit code, what it means). The node's 19 (the audit's item 8, reconciled: RECONCILED.md under
-# ~/.unbrowse-xray/audit/patches/item8/) and the harness's own six, which are about the run, not the reply. Exit 0 is
-# "the site answered"; every other code is one outcome. Until the node writes `outcome` on its replies (the audit's
-# commits 1 to 9), the harness reads these from the node's words; commit 10 reads `reply.outcome` itself.
+# outcome -> (exit code, what it means). The node's 19 (the audit's item 8, reconciled; docs/NODE-AS-HARNESS.md part 1)
+# and the harness's own six, which are about the run, not the reply. Exit 0 is "the site answered"; every other code is
+# one outcome. The node writes `outcome` on every reply, errors included (app/src/outcome.rs), and `from_do` reads it;
+# the old reader of the node's words (`from_do_text`) runs beside it until `agreement` over every kept run log shows
+# the two agree, then it goes.
 OUTCOMES = {
     # the node's
     'answered':          (0, 'the site answered the ask'),
@@ -89,10 +90,109 @@ TIMEOUT = re.compile(r'\btimed? ?out\b|\btimeout\b', re.I)                     #
 DOOR = re.compile(r"met the site's door|the site's door|answered (403|429|503)\b", re.I)  # client.rs / learn.rs door words
 
 
+# What the node says beside its outcome (app/src/outcome.rs `Said::put`, `failure_body`; the ask layer's `ask`; a
+# budget's `spent`), carried as given.
+SAID = ('outcome_from', 'next', 'ask', 'spent')
+
+
 def from_do(status, reply, *, first_hash=None, value_key=None):
-    """The outcome of one `/v1/do` ask, from the HTTP status and the node's reply. `first_hash` is the first value's
-    answer fingerprint: a later value whose answer is the same did not change with the value (the property CLAUDE.md
-    names: a second value changes the answer, a nonsense value finds nothing)."""
+    """The outcome of one `/v1/do` ask: the node's own `outcome`, on an answer or an error body alike. A reply without
+    one (a binary from before the node said it) is read by its words (`from_do_text`), said as `reader: text`.
+
+    The harness adds one reading of its own over the node's word: a later value whose answer is the first value's did
+    not change with the value (`first_hash`; CLAUDE.md: a second value changes the answer), so an `answered` is
+    `answered_wrong` there. While the old reader stays, its reading rides beside (`text_reading`, `text_gap`) and
+    `agrees` says whether the two agree (`agree`)."""
+    reply = reply if isinstance(reply, dict) else {}
+    word = reply.get('outcome') if status != 0 else None
+    text, tev = from_do_text(status, reply, first_hash=first_hash, value_key=value_key)
+    if word is None:
+        return text, dict(tev, reader='text')
+    ev = {k: v for k, v in tev.items() if k not in ('gap', 'outcome_from')}
+    ev.update({k: reply[k] for k in SAID if reply.get(k) not in (None, [], {})})
+    if status != 200:
+        ev['http'] = status
+        if isinstance(reply.get('error'), str):
+            ev['why'] = reply['error'][:300]
+    ev.update(reader='node', text_reading=text, text_gap=tev.get('gap'))
+    if word not in NODE_OUTCOMES:
+        # Not one of the 19: the node and this file disagree on the set; said, never guessed.
+        return 'untold', dict(ev, said=str(word)[:60], gap='G1', agrees=False)
+    o = word
+    if word in ('answered', 'answered_cut') and text == 'answered_wrong':
+        o, ev['why'] = 'answered_wrong', tev.get('why')
+    ev['agrees'] = agree(text, tev.get('gap'), word)
+    return o, ev
+
+
+# Where the old reader's word is one the node now says apart, each fold citing what part 1 split (gaps.md): a text
+# reading that named a gap could not tell, and agrees with any outcome that gap stood for.
+FOLDS = {
+    'refused': {'refused', 'gone', 'not_allowed'},            # one `refused` is three, each with its own next step
+    'answered': {'answered', 'answered_cut', 'answered_empty'},  # the node knows a reply it cut, and G12's "found nothing"
+    'answered_wrong': {'answered', 'answered_cut'},           # the harness's own reading over the node's answered
+}
+GAP_FOLDS = {
+    'G1': set(NODE_OUTCOMES),                                 # a status or `how` the text did not know
+    'G2': {'call_failed', 'challenge', 'refused', 'budget_spent', 'still_working', 'stopped'},  # a timeout: a slow site, a check, a wall
+    'G3': {'needs_hands', 'needs_person', 'challenge', 'refused', 'gone'},  # `Hands(String)`: a wall, a sign-in, a check
+}
+
+
+def agree(text, text_gap, node):
+    """Whether the old reader's word and the node's are the same reading of one reply."""
+    if text == node:
+        return True
+    if text_gap in GAP_FOLDS and node in GAP_FOLDS[text_gap]:
+        return True
+    return node in FOLDS.get(text, ())
+
+
+def agreement(root):
+    """The two readers over every kept run under `root` (`~/.unbrowse-harness/runs` by default): each bank step whose
+    reply is kept (`steps/<key>/reply.json`) is read both ways again, and each step line that carried both readings is
+    read as it was written. Steps whose reply is gone and whose line holds one reading are counted, not compared."""
+    import glob
+    import os
+    out = {'runs': 0, 'compared': 0, 'agreed': 0, 'disagreed': [], 'one_reading': 0, 'not_from_do': 0}
+    for ev_file in sorted(glob.glob(os.path.join(root, '*', 'events.jsonl'))):
+        run_dir = os.path.dirname(ev_file)
+        out['runs'] += 1
+        with open(ev_file) as f:
+            lines = [json.loads(l) for l in f if l.strip()]
+        for e in lines:
+            if e.get('ev') != 'step.outcome':
+                continue
+            key, ln = e.get('key') or '', e.get('line') or {}
+            if not key.startswith('bank:') or ln.get('mode') == 'recorded':
+                out['not_from_do'] += 1
+                continue
+            kept = os.path.join(run_dir, 'steps', key.replace('/', '.'), 'reply.json')
+            pair = None
+            if os.path.isfile(kept):
+                r = json.load(open(kept))
+                status, reply = r.get('status'), r.get('reply')
+                word = reply.get('outcome') if isinstance(reply, dict) and status != 0 else None
+                if word is not None:
+                    text, tev = from_do_text(status, reply)
+                    pair = (text, tev.get('gap'), word)
+            elif ln.get('reader') == 'node':
+                pair = (ln.get('text_reading'), ln.get('text_gap'), ln.get('outcome'))
+            if pair is None:
+                out['one_reading'] += 1
+                continue
+            out['compared'] += 1
+            if agree(*pair):
+                out['agreed'] += 1
+            else:
+                out['disagreed'].append({'run': os.path.basename(run_dir), 'key': key, 'text': pair[0], 'gap': pair[1], 'node': pair[2]})
+    return out
+
+
+def from_do_text(status, reply, *, first_hash=None, value_key=None):
+    """The old reader: the outcome of one `/v1/do` ask from the HTTP status and the node's words. `first_hash` is the
+    first value's answer fingerprint: a later value whose answer is the same did not change with the value (the
+    property CLAUDE.md names: a second value changes the answer, a nonsense value finds nothing)."""
     reply = reply if isinstance(reply, dict) else {}
     err = reply.get('error') if isinstance(reply.get('error'), str) else None
     if status == 0:
@@ -241,3 +341,14 @@ def from_review(text):
     if said.startswith('not done, said so'):
         return 'not_done', ev
     return 'untold', dict(ev, gap='G5')
+
+
+if __name__ == '__main__':
+    import os
+    import sys
+    if sys.argv[1:2] != ['agree']:
+        sys.exit('usage: outcome.py agree [runs folder]   the two readers over every kept run log, as JSON')
+    root = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.environ.get('HARNESS_ROOT') or os.path.expanduser('~/.unbrowse-harness'), 'runs')
+    got = agreement(root)
+    print(json.dumps(got, indent=1))
+    sys.exit(1 if got['disagreed'] else 0)
