@@ -179,9 +179,10 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     let Some(j) = walks_call(first, route, second, given) else {
         return differed("the browser's walk for the new value made no such call");
     };
-    let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)) else {
+    let Some(walked) = as_the_route_reads(route, &second.exchanges[j], &asked_of(route, given)).map(|v| as_records(&v)) else {
         return differed("the walk's own answer to the call reads as nothing");
     };
+    let answer = &as_records(answer);
     let (theirs, ours) = (said_lines(&walked, &[]), said_lines(answer, &[]));
     if ours.is_empty() {
         return differed("the route's answer says nothing");
@@ -226,6 +227,14 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
         }
     }
     Confirmed::Agreed
+}
+
+/// An answer as its records, for comparing: text a site serves as markup data (a feed, an XML list, often one line) is
+/// read as its repeated elements (`answer::markup_records`), so its items are lines that say the value back and records
+/// two answers share; any other answer as it is.
+fn as_records(v: &serde_json::Value) -> serde_json::Value {
+    let text = v.as_object().filter(|o| o.len() == 2 && o.contains_key("content_type")).and_then(|o| o.get("text")).and_then(serde_json::Value::as_str);
+    text.and_then(unbrowse_learn::answer::markup_records).unwrap_or_else(|| v.clone())
 }
 
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
@@ -1018,5 +1027,25 @@ mod tests {
         page.graph.steps[0].exchange = 0;
         let asked = HashMap::from([("q".to_string(), word.to_string())]);
         assert_eq!(the_browsers_answer(Some(&walk("brass", true)), &route(), &page, &second, &asked), Some(nothing_found(word)));
+    }
+
+    /// A feed served as one line of XML: the route's answer and the browser's are its items, which say the new value
+    /// back one an item, so the two agree; held as one line of text they never said it back twice.
+    #[test]
+    fn a_feed_of_one_line_is_compared_by_its_items() {
+        let feed = |w: &str, kinds: [&str; 4]| {
+            let items: String = (0..6).map(|n| format!("<item><title>{w} {} {n}</title><link>https://news.example/{w}/{n}</link></item>", kinds[n % 4])).collect();
+            format!("<?xml version=\"1.0\"?><rss><channel><title>{w} - News</title>{items}</channel></rss>")
+        };
+        let xml = |w: &str, kinds| {
+            let mut e = call(&format!("https://shop.example/api/search?q={w}"), &feed(w, kinds));
+            e.response_mime = "application/rss+xml".into();
+            Trace { exchanges: vec![e], inputs: Vec::new() }
+        };
+        let (first, second) = (xml("brass", ["lamp news", "knocker story", "holder report", "frame review"]), xml("glass", ["bowl news", "jar story", "vase report", "carafe review"]));
+        let mut r = route();
+        r.graph.steps[0].exchange = 0;
+        let answer = unbrowse_learn::answer::data_of(&second.exchanges[0], None).unwrap();
+        assert_eq!(compared(Some(&first), &r, Ok(&answer), &second, &glass()), Confirmed::Agreed);
     }
 }
