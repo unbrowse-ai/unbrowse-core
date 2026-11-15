@@ -151,7 +151,7 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
         // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
         // that can't be opened here is passed over rather than refusing the file the key is already in.
         let migrate = if takes_keychain_key(&store::home(), &account_home()) {
-            match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+            match system_item(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
                 Ok(keychain) => Some(keychain),
                 Err(e) => {
                     eprintln!("unbrowse-node: reading the system's keystore: {e}");
@@ -165,7 +165,33 @@ fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
     }
     // A folder of the node's own can't always reach the keystore: say what else it can do.
     let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+    // Read once a run: every vault secret is sealed under this key, so a read per use could ask the owner per use.
+    Ok(Box::new(unbrowse_core::Remembered::new(system_item(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?)))
+}
+
+/// An item of the system's keystore, for the root key, a key a restore set aside, or the agent user's password. A test
+/// build never reaches the system's keystore: it is refused here, so no test can read, write or remove an item of the
+/// owner's (the root key's `root-key` above all) or make the system ask them anything, whatever the build profile.
+#[cfg(not(test))]
+fn system_item(service: &str, account: &str) -> Result<KeychainStore, unbrowse_core::KeystoreError> {
+    KeychainStore::new(service, account)
+}
+
+#[cfg(test)]
+fn system_item(_service: &str, _account: &str) -> Result<KeychainStore, unbrowse_core::KeystoreError> {
+    Err(unbrowse_core::KeystoreError::Unavailable("a test build never reaches the system's keystore".into()))
+}
+
+/// Whether the system's keystore round-trips a secret (`KeychainStore::reliable`, which writes, reads and removes a
+/// probe item). A test build never probes it.
+#[cfg(not(test))]
+fn keystore_round_trips() -> bool {
+    KeychainStore::reliable(KEYCHAIN_SERVICE)
+}
+
+#[cfg(test)]
+fn keystore_round_trips() -> bool {
+    false
 }
 
 /// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
@@ -225,7 +251,7 @@ fn root_in_file() -> bool {
         let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
         let file = store::home().join("root.key");
         let has_file = file.exists();
-        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !keystore_round_trips());
         if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
             eprintln!("unbrowse-node: {warning}");
         }
@@ -273,22 +299,18 @@ fn replaced_account(account: &str, previous: &str) -> String {
     format!("{account}.replaced.{previous}")
 }
 
-/// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
-/// system's keystore doesn't, so a node still waiting on the Keychain can keep a login there.
+/// Where the vault keeps logins' secrets: sealed under the root key in the node's home (`vault::Keep`), wherever the root
+/// key is kept, so the system's keystore holds one item of the node's, the root key. A node still waiting on the
+/// Keychain for its key keeps nothing until it has it.
 pub fn vault_keep(keys: Result<&dyn KeyStore, String>) -> Result<vault::Keep, String> {
-    if root_in_file() {
-        return vault::Keep::sealed(DEV, keys?, &store::home());
-    }
-    Ok(vault::Keep::keychain(DEV))
+    vault::Keep::sealed(DEV, keys?, &store::home())
 }
 
 /// The vault's store for a command run from a shell: the root key read as the node reads it, made if this is the
 /// node's first run, so a headless machine can import before the node has ever started.
 fn cli_vault_keep() -> Result<vault::Keep, String> {
     let keys = root_store()?;
-    if root_in_file() {
-        open_identity(keys.as_ref())?;
-    }
+    open_identity(keys.as_ref())?;
     vault_keep(Ok(keys.as_ref()))
 }
 
@@ -697,7 +719,7 @@ fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrows
         let dir = if DEV { store::home().join("devnet") } else { store::home() };
         return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
+    Ok(Box::new(system_item(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
 
 fn restored(done: unbrowse_core::Restored) -> RestoreView {
@@ -2498,7 +2520,7 @@ fn go_ahead(steps: &[agent_user::Step], yes: bool) -> Result<(), String> {
 /// The keystore item that keeps the agent user's Windows password, for `run`: in the owner's Credential Manager, which
 /// the agent user can't read.
 fn agent_user_password() -> Result<KeychainStore, String> {
-    KeychainStore::new("unbrowse-agent-user", agent_user::NAME).map_err(|e| e.to_string())
+    system_item("unbrowse-agent-user", agent_user::NAME).map_err(|e| e.to_string())
 }
 
 fn agent_user_install(index: Option<u32>, revoke_found: bool, yes: bool) -> Result<String, String> {
@@ -3190,6 +3212,11 @@ fn listening_here(port: u16) -> bool {
 ///   unbrowse-node vault code <site> <account>           the one-time code key read from stdin (otpauth:// or secret)
 ///   unbrowse-node vault import <export | ->             a browser's or password manager's export: passwords from a
 ///                                                       CSV or JSON, and passkeys from a JSON that holds them
+///   unbrowse-node vault move <site> | card <label> | --all
+///                                                       seals what an earlier node kept in the system's keystore,
+///                                                       one item per secret: the system may ask once for each
+///   unbrowse-node vault tidy [--yes]                    lists, then with --yes removes, the keystore items whose
+///                                                       secret is sealed now and matches
 ///
 /// A site's cookies are `unbrowse-node session …`.
 fn vault_cli(args: &[String]) -> i32 {
@@ -3220,8 +3247,8 @@ fn vault_cli(args: &[String]) -> i32 {
             let mut password = zeroize::Zeroizing::new(String::new());
             match std::io::stdin().read_line(&mut password) {
                 Ok(_) => cli_vault_keep()
-                    .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You").map(|l| (l, k.is_sealed())))
-                    .map(|(l, sealed)| println!("added vault:{}:{} ({})", l.site, l.account, kept_where(sealed))),
+                    .and_then(|k| vault::add(&k, a(1), a(2), "stored", Some(password.trim_end_matches(['\n', '\r'])), "You"))
+                    .map(|l| println!("added vault:{}:{} ({KEPT_WHERE})", l.site, l.account)),
                 Err(e) => Err(format!("couldn't read the password from stdin: {e}")),
             }
         }
@@ -3235,8 +3262,12 @@ fn vault_cli(args: &[String]) -> i32 {
             }
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
+        ("move", 2) if a(1) == "--all" => vault_move_cli(vault::Which::All),
+        ("move", 3) if a(1) == "card" => vault_move_cli(vault::Which::Card(a(2))),
+        ("move", 2) => vault_move_cli(vault::Which::Site(a(1))),
+        ("tidy", 1 | 2) => vault_tidy_cli(args.get(1).map(String::as_str) == Some("--yes")),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) | move <site> | move card <label> | move --all (seal secrets an earlier node kept in the system's keystore: it may ask once for each) | tidy [--yes] (remove keystore items whose secret is sealed now and matches) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3290,7 +3321,7 @@ fn card_add_cli(label: &str) -> Result<(), String> {
     let keep = cli_vault_keep()?;
     let c = vault::add_card(&keep, label, &card, codes, "You")?;
     let code = if c.code { "and :cvv, and each checkout asks you first" } else { "and each checkout asks you first; the vault keeps no security code, so you type it on the page (`unbrowse-node vault card codes` says how to keep them)" };
-    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, kept_where(keep.is_sealed()), c.label);
+    println!("added the card {}, ending {} ({}): agents fill vault:card:{}:number, :expiry, :name {code}", c.label, c.last4, KEPT_WHERE, c.label);
     Ok(())
 }
 
@@ -3343,8 +3374,61 @@ fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
 }
 
 /// Where a stored password went, as the owner is told.
-fn kept_where(sealed: bool) -> &'static str {
-    if sealed { "sealed in the vault under this node's key" } else { "stored in the system's keystore" }
+const KEPT_WHERE: &str = "sealed in the vault under this node's key";
+
+/// `vault move`: seals what `which` names that an earlier node kept in the system's keystore, and says what it did by
+/// name, never a secret.
+fn vault_move_cli(which: vault::Which) -> Result<(), String> {
+    let keep = cli_vault_keep()?;
+    let r = vault::move_into_sealed(&keep, which);
+    for n in &r.moved {
+        println!("moved {n}: sealed in the vault now");
+    }
+    for n in &r.sealed {
+        println!("{n} was sealed already");
+    }
+    for n in &r.none {
+        println!("{n} is in neither the vault nor the system's keystore");
+    }
+    for (n, why) in &r.unread {
+        println!("{n} didn't move: {why}");
+    }
+    if r.moved.is_empty() && r.sealed.is_empty() && r.none.is_empty() && r.unread.is_empty() {
+        println!("the vault has nothing of that to move");
+    }
+    if !r.moved.is_empty() {
+        println!("the system's keystore still holds what moved: `unbrowse-node vault tidy` lists those items, and `vault tidy --yes` removes them");
+    }
+    if r.unread.is_empty() { Ok(()) } else { Err(format!("{} didn't move", r.unread.len())) }
+}
+
+/// `vault tidy`: lists the keystore items it would remove; with `--yes`, removes each whose secret is sealed now and
+/// matches it, and leaves the rest.
+fn vault_tidy_cli(yes: bool) -> Result<(), String> {
+    let keep = cli_vault_keep()?;
+    if !yes {
+        let list = vault::tidy_list(&keep);
+        if list.is_empty() {
+            println!("nothing to tidy: no secret of the vault is sealed yet");
+            return Ok(());
+        }
+        println!("these secrets are sealed in the vault; `vault tidy --yes` removes the item each may still have in the system's keystore, under either build's name, once it has checked the item holds the same secret (the system may ask for each):");
+        for n in &list {
+            println!("  {n}");
+        }
+        return Ok(());
+    }
+    let t = vault::tidy(&keep);
+    for n in &t.removed {
+        println!("removed the keystore item of {n}");
+    }
+    for n in &t.none {
+        println!("{n} has no item in the system's keystore");
+    }
+    for (n, why) in &t.left {
+        println!("left the keystore item of {n}: {why}");
+    }
+    Ok(())
 }
 
 /// A file's text, or stdin's for `-`. Held in memory that is wiped when it is dropped: an export is every password.
@@ -3381,7 +3465,7 @@ fn vault_import_cli(text: &str, path: &str) -> Result<(), String> {
         println!(
             "imported {} logins ({}; {} with a one-time code key); {} already in the vault",
             logins.added,
-            kept_where(keep.is_sealed()),
+            KEPT_WHERE,
             logins.codes,
             logins.known
         );
@@ -4301,6 +4385,17 @@ async fn stop_asked() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Every item of the system's keystore the app opens goes through `system_item`, and a test build refuses it there:
+    /// the root key's own item, under this build's name and the release build's, a key a restore set aside, and the
+    /// agent user's password. The probe that checks a keystore round-trips is never run by a test either.
+    #[test]
+    fn a_test_build_never_reaches_the_system_keystore() {
+        for (service, account) in [(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT), ("network.unbrowse.node", "root-key"), (KEYCHAIN_SERVICE, "root-key.replaced.0x00"), ("unbrowse-agent-user", agent_user::NAME)] {
+            assert!(system_item(service, account).is_err(), "{service} {account}");
+        }
+        assert!(!keystore_round_trips());
+    }
+
     /// Two first runs at once make one key, with its own seed words: whoever waited takes the key the other made.
     #[test]
     fn two_first_runs_make_one_key_with_its_words() {

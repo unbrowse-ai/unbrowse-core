@@ -18,5 +18,5 @@ pub use derive::{node_proof, AgentKey, RootKey};
 pub use identity::{load_or_create, Address, Identity, IdentityError};
 pub use recovery::{RecoveryError, Restored};
 pub use sealed::{SealError, Sealer};
-pub use keystore::{FileStore, KeyStore, KeychainStore, KeystoreError, MemoryStore};
+pub use keystore::{FileStore, KeyStore, KeychainStore, KeystoreError, MemoryStore, Remembered};
 pub use vault::{Card, CardField};

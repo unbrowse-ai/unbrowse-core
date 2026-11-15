@@ -1087,10 +1087,20 @@ pub fn with_other_pages(url: &str, found: Vec<(String, String)>, others: &[Strin
 /// Clef, the decision model, when this machine has a key for it: `TYPESAFE_API_KEY`, else the Keychain item
 /// `network.unbrowse.clef` / `api-key` (add it with `security add-generic-password -s network.unbrowse.clef -a api-key -w`).
 fn clef() -> Option<unbrowse_learn::judge::TypesafeJudge> {
-    let key = std::env::var("TYPESAFE_API_KEY")
-        .ok()
-        .or_else(|| keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?.get_password().ok())?;
+    let key = std::env::var("TYPESAFE_API_KEY").ok().or_else(clef_key_in_keystore)?;
     Some(unbrowse_learn::judge::TypesafeJudge::new(key.trim()))
+}
+
+/// The decision model's key from the system's keystore. Read only while learning, never as the node starts. A test
+/// build never asks the system for it: learning tests run with no model unless `TYPESAFE_API_KEY` says otherwise.
+#[cfg(not(test))]
+fn clef_key_in_keystore() -> Option<String> {
+    keyring::Entry::new("network.unbrowse.clef", "api-key").ok()?.get_password().ok()
+}
+
+#[cfg(test)]
+fn clef_key_in_keystore() -> Option<String> {
+    None
 }
 
 /// Keeps candidate `index` of a walk as a route named `what`.
@@ -6772,6 +6782,13 @@ pub fn place_of(loc: &unbrowse_learn::Loc) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The learner's tests reach the decision model's lookup (`path_inputs_read`, `model_pick`): a test build must
+    /// never ask the system's keystore for its key.
+    #[test]
+    fn a_test_build_never_asks_the_system_for_the_models_key() {
+        assert_eq!(super::clef_key_in_keystore(), None);
+    }
+
 
     /// A site a door has just refused is rested, and asked again once the rest is over.
     #[test]

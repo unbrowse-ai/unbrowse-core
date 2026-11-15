@@ -231,18 +231,61 @@ flowchart TB
     vk --> vault
 ```
 
-Where the root key and the vault's sealed secrets live depends on whether the OS keystore can be trusted:
+Where the root key lives depends on whether the OS keystore can be trusted:
 
 ```mermaid
 flowchart TB
     start["Node start (Linux)"] --> q{"root.key file exists,<br/>or keystore can't<br/>round-trip a secret?"}
-    q -->|yes| file["File: ~/.unbrowse/root.key (0600)<br/>vault secrets sealed in a file under the root key"]
+    q -->|yes| file["File: ~/.unbrowse/root.key (0600)"]
     q -->|no| ks["OS keystore<br/>(Secret Service / Keychain / Credential Manager)"]
 ```
 
 The round-trip check writes a probe secret, reads it back and compares: some Linux keyrings *accept* a secret and
-return other bytes, which would leave the node holding a key it can't read. When that happens the node keeps the key —
-and the vault — in a file instead. macOS/Windows and healthy Linux keyrings keep using the OS keystore.
+return other bytes, which would leave the node holding a key it can't read. When that happens the node keeps the key
+in a file instead. macOS/Windows and healthy Linux keyrings keep using the OS keystore.
+
+**The vault's secrets are sealed under the root key, wherever the root key is.** Stored passwords, one-time code
+keys, cards and card limits are sealed (`Sealer`, the vault key derived from the root, never the wallet key) in
+`~/.unbrowse/vault.sealed.json`, each bound to its login so a record moved onto another login doesn't open. The file
+is 0600 in a 0700 folder, written whole and moved into place; a file or an entry that doesn't open is said as
+damaged, never as "no such secret", and is never written over. The OS keystore holds the root key (and its seed
+words) and nothing of the vault: **one item**.
+
+*Why.* macOS grants a program each Keychain item on its own, and ties the grant to that program's exact signature. An
+app signed ad hoc is a new program at every build, so one item per secret meant one prompt per secret per build:
+an imported vault is well over a thousand items, and a cancelled prompt was asked again at the next request.
+
+*The trade, plainly.* Before, each secret had the system's own access control: on macOS a program had to be granted
+each item, one by one. After, whoever can get the root key (one prompt, or one "Always Allow") and read the owner's
+`~/.unbrowse` can open every secret in the vault. That is what a dev build, or a Linux machine with no Secret Service,
+has always done. It also means the vault moves with the folder: the folder plus the root key (its seed words or its
+encrypted backup) brings back every stored password on another machine, where before the keystore items stayed
+behind.
+
+| Platform | Before | After |
+|---|---|---|
+| macOS Keychain | one item per secret, each granted per binary: a prompt per secret per unsigned build | the root key's item only: one prompt per build, none with a stable signature (see [SIGNING.md](SIGNING.md)) |
+| Windows Credential Manager | one credential per secret; no prompt, readable by any program of the user | the root key's credential only; the same protection, since any program of the user could read either |
+| Linux Secret Service | one item per secret in the login collection, unlocked with the session; readable by any program in the session | the root key's item only; the same protection, for the same reason |
+| Root key in a file (dev build, Linux with no keyring) | sealed in `vault.sealed.json` | unchanged |
+
+*What was already in the keystore moves lazily.* Nothing is read that the request in hand does not need. The first
+time a request needs a secret that isn't sealed yet, the node reads its old item (this build's name, then the other
+build's; the system may ask the owner, once, for that one item), seals it, and reads it sealed from then on. The move
+deletes nothing — a delete can prompt too and can't be undone. `unbrowse-node vault tidy` lists the old items whose
+secret is sealed now, and `vault tidy --yes` removes each one whose sealed copy opens and holds the same secret.
+`unbrowse-node vault move <site>` (or `move card <label>`, `move --all`) moves on purpose.
+
+*A refusal is said once a run.* If the system refuses an item, or the owner cancels its prompt, the node doesn't ask
+for that item again until it restarts. A site whose vault password can't be read still shows nothing (the node hides
+the vault's passwords in what it shows of a site, and can't hide one it can't read); the reply names the login and
+the one step past it: `unbrowse-node vault move <site>`, approving the one prompt.
+
+*Who reads what.* Listings (`unbrowse_logins`, the window's vault screen, `vault list`) read the indexes only
+(`vault.json`, `cards.json`). Hiding a site's passwords reads that site's logins only, once a run. Filling reads the
+one login or card it fills. The root key is read from the keystore once a run (`Remembered`). Starting the node reads
+no secret from the keystore: the pass that forgets card codes the owner didn't choose to keep reads sealed cards only,
+and a card moved later loses its code as it is sealed.
 
 > **Recovery phrase.** A new node's root key is made from 12 seed words at the standard Ethereum path
 > `m/44'/60'/0'/0/0` (`crates/core/src/seed.rs`), so the same 12 words open the same address in MetaMask, Rabby or any

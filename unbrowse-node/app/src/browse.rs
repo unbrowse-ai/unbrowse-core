@@ -452,24 +452,39 @@ static KNOWN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
 const KNOWN_SHORTEST: usize = 4;
 
 /// Reads the vault's passwords for `site`'s logins once, so [`unsaid`] hides them before any is filled. Fails closed:
-/// a login whose password can't be read can't be hidden, so the caller shows nothing of the site.
+/// a login whose password can't be read can't be hidden, so the caller shows nothing of the site, and is told which
+/// login didn't read and the one step that moves it. Reads that site's logins only, each once a run: a password read
+/// is remembered, and one the system refused is not asked for again this run (`vault::Before`).
 pub fn know_vault(site: &str, keys: &dyn unbrowse_core::KeyStore) -> Result<(), String> {
-    let logins: Vec<_> = crate::vault::list()
+    let logins = unknown_logins(site);
+    if logins.is_empty() {
+        return Ok(());
+    }
+    let keep = crate::vault_keep(Ok(keys)).map_err(|e| hidden(site, e))?;
+    know_vault_in(site, &keep, keys, logins)
+}
+
+/// What a site's reply says when a password of the vault for it didn't read.
+fn hidden(site: &str, e: String) -> String {
+    format!("the node shows nothing of {site} until it can read every password the vault keeps for it, since it hides them in what it shows of the site and can't hide one it can't read: {e}")
+}
+
+pub(crate) fn know_vault_in(site: &str, keep: &crate::vault::Keep, keys: &dyn unbrowse_core::KeyStore, logins: Vec<crate::vault::Ref>) -> Result<(), String> {
+    for r in logins {
+        let password = crate::vault::secret_for(keep, keys, &r).map_err(|e| hidden(site, e))?;
+        know(site, &password, &r.name());
+    }
+    Ok(())
+}
+
+/// The vault's logins for `site` whose password isn't known yet: the index alone, no secret read.
+pub(crate) fn unknown_logins(site: &str) -> Vec<crate::vault::Ref> {
+    crate::vault::list()
         .into_iter()
         .map(|l| crate::vault::Ref { site: l.site, account: l.account, new: false, code: false })
         .filter(|r| r.fits(site))
         .filter(|r| !KNOWN.locked().iter().any(|(s, _, name)| s == site && *name == r.name()))
-        .collect();
-    if logins.is_empty() {
-        return Ok(());
-    }
-    let unread = |e: String| format!("the vault's passwords for {site} can't be read ({e}), so the node can't hide them in what it shows of the site: it shows nothing of it until they can be");
-    let keep = crate::vault_keep(Ok(keys)).map_err(unread)?;
-    for r in logins {
-        let password = crate::vault::secret_for(&keep, keys, &r).map_err(unread)?;
-        know(site, &password, &r.name());
-    }
-    Ok(())
+        .collect()
 }
 
 /// Notes that `secret` is `site`'s vault login `name`, for [`unsaid`] to hide.

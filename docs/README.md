@@ -48,6 +48,7 @@ code is what runs, and these docs describe the code.
 | | [Node settings](reference/node-settings.md) | Every field of `settings.json`, its default and what sets it |
 | | [The agent skill](reference/the-skill.md) | Where the skill is installed and what it teaches an agent |
 | **System** | [ARCHITECTURE.md](ARCHITECTURE.md) | The map: the pieces, the pipeline from a walked page to a route, the door, keys and the vault, the peer network, the chain, end to end, with diagrams |
+| | [SIGNING.md](SIGNING.md) | Signing the Mac app with a Developer ID: what it needs, and what it changes for the Keychain |
 | | [NETWORK.md](NETWORK.md) | The peer network: libp2p and its protocols, admission, joining, site keys, listings and bodies, NAT, light mode, what a node publishes, failure behaviour |
 | | [SHARING.md](SHARING.md) | What a route's body is and may never carry, signed listings, automatic sharing and its opt-outs, how a caller pays for and runs another's route, delisting |
 | | [LISTINGS.md](LISTINGS.md) | Listing peer to peer: signed listings credited at first claim from posted roots, earliest root wins, `correctCredit`; what Settlement has, what the node still needs, gas, migration |

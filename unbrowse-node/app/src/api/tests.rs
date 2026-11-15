@@ -1822,9 +1822,9 @@ fn a_route_call_that_pays_with_a_card_waits_for_the_owner() {
     let keys = unbrowse_core::MemoryStore::default();
     let id = unbrowse_core::load_or_create(&keys).unwrap();
     let keep = crate::vault_keep(Ok(&keys as &dyn unbrowse_core::KeyStore)).unwrap();
-    assert!(keep.is_sealed(), "a test build seals the vault in its scratch home, never the system's keystore");
     let card = unbrowse_core::Card::read("4242 4242 4242 4242", "12/28", None, "Ada Lovelace").unwrap();
     vault::add_card(&keep, "visa", &card, false, "You").unwrap();
+    assert_eq!(vault::sealed_count(), 1, "every build seals the vault in its home, never in the system's keystore");
     let (a, _) = agents::create(&keys, "agent", 1.0, 30, 7788).unwrap();
     let node = Arc::new(Node {
         keys: Box::new(keys),

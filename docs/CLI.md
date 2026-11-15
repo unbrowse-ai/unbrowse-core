@@ -291,6 +291,8 @@ password is the window's alone.
 | `vault card limit <card> <site> <per payment> [per day]` | What agents may pay with a card on a site without asking; asks you first. A `<per payment>` of 0 takes the limit away |
 | `vault card limits` | Each limit, and what went out today |
 | `vault card remove <label>` | Removes the card |
+| `vault move <site>` \| `move card <label>` \| `move --all` | Seals what an earlier node kept in the system's keystore, one item per secret, for that site's logins, that card, or everything. The system may ask once for each item; what is sealed already is not read |
+| `vault tidy [--yes]` | Lists the keystore items an earlier node kept whose secret is sealed now; with `--yes`, removes each one whose sealed copy opens and holds the same secret, and says what it left and why |
 
 ### wallet
 
