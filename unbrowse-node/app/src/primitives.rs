@@ -1185,7 +1185,8 @@ mod one_row {
     fn the_matrix_through_the_learner_the_switch_names() {
         let Some(table) = std::env::var_os("MATRIX_TABLE") else { return };
         // `MATRIX_ARM=b`: each row as arm B of the A/B of the node's own asks runs it (`arm_b_line`).
-        let arm_b = std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("b"));
+        // Arm B is the node's default (15 November); `MATRIX_ARM=a` with `UNBROWSE_ARM_A=1` runs the old node.
+        let arm_b = !std::env::var("MATRIX_ARM").is_ok_and(|a| a.trim().eq_ignore_ascii_case("a")) && learn::own_asks::confirms_by_use();
         let second_look = !arm_b && (learn::learns_by_example() || std::env::var_os("MATRIX_SECOND_LOOK").is_some());
         // Every request the node sends has a line in the sent log (`UNBROWSE_SENT_LOG`), which a process reads once:
         // one log for the run, beside the table unless one is named, and a row's are the lines it added.

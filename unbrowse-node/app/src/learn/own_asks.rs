@@ -1,5 +1,11 @@
 //! The asks the node makes of a site on its own initiative, each family held by one switch, read here and nowhere
-//! else: an A/B of those asks runs arm A with no switch set (today's node) and arm B with all of them held.
+//! else. By default the node asks nothing nobody asked for ("browsing is the only fallback", the A/B of 15 November):
+//! every family below is held, except the two that serve the agent's own request (`rewalk`, `setups`), and a route of
+//! one sighting is confirmed by use (`UNBROWSE_CONFIRM_BY_USE`). The old behaviour is kept for one release:
+//! `UNBROWSE_OWN_ASKS=<family>,<family>` (the log's names: second-look, nonsense, shrink, try, paging, recheck, heal,
+//! again, page-values; `all` for every one) asks those families again, `UNBROWSE_NO_<FAMILY>=0` the same for one, and
+//! `UNBROWSE_ARM_A=1` is the old node whole: every family asked, no confirming browse. `UNBROWSE_NO_<FAMILY>=1` holds a
+//! family whatever else is set.
 //!
 //! - `UNBROWSE_NO_SECOND_LOOK`: the second walk a just-learned route is held to (`verify_learned`).
 //! - `UNBROWSE_NO_NONSENSE`: the probes that send the site a made-up value to see whether a call hears its caller.
@@ -95,20 +101,49 @@ pub fn held_by(value: Option<&str>) -> bool {
 /// (`confirm::confirm_by_use`): arm B's serving path, where the node never asks a site on its own.
 pub const CONFIRM_BY_USE: &str = "UNBROWSE_CONFIRM_BY_USE";
 
-/// Whether a route learned from one sighting is confirmed by use on this node (`CONFIRM_BY_USE`), read as a holding
-/// switch is: set, and neither empty nor `0`.
+/// The switch that asks families again: `UNBROWSE_OWN_ASKS=<family>,…` or `all`.
+pub const OWN_ASKS: &str = "UNBROWSE_OWN_ASKS";
+
+/// The old node whole, for the A/B and the matrix: every family asked, no confirming browse.
+pub const ARM_A: &str = "UNBROWSE_ARM_A";
+
+/// Whether a route learned from one sighting is confirmed by use on this node: by default, unless `CONFIRM_BY_USE`
+/// is `0` or the node runs as arm A.
 pub fn confirms_by_use() -> bool {
-    held_by(std::env::var(CONFIRM_BY_USE).ok().as_deref())
+    !held_by(std::env::var(ARM_A).ok().as_deref()) && std::env::var(CONFIRM_BY_USE).ok().as_deref().map(str::trim) != Some("0") && !asked_here_off()
 }
 
-/// Whether the family `a` is held on this node.
+impl Ask {
+    /// Whether the family is held when nothing is set: every ask nobody asked for. `rewalk` and `setups` serve the
+    /// agent's own request (its page not yet answered; the owner's own choice made again), so they run.
+    pub fn held_by_default(self) -> bool {
+        !matches!(self, Ask::Rewalk | Ask::Setups)
+    }
+}
+
+/// Whether the family `a` is asked again on this node: `UNBROWSE_OWN_ASKS` names it (or says `all`), its own
+/// `UNBROWSE_NO_<FAMILY>` is `0`, or the node runs as arm A.
+fn asked_again(a: Ask) -> bool {
+    let listed = std::env::var(OWN_ASKS).ok().is_some_and(|v| v.split(',').map(str::trim).any(|f| f.eq_ignore_ascii_case("all") || f.eq_ignore_ascii_case(a.family()) || f.replace('_', "-").eq_ignore_ascii_case(a.family())));
+    listed || std::env::var(a.switch()).ok().as_deref().map(str::trim) == Some("0") || held_by(std::env::var(ARM_A).ok().as_deref()) || asked_here(a)
+}
+
+/// Whether the family `a` is held on this node: its own switch holds it, or nothing asks it again and it is held by
+/// default.
 pub fn held(a: Ask) -> bool {
-    held_by(std::env::var(a.switch()).ok().as_deref()) || held_here(a)
+    held_by(std::env::var(a.switch()).ok().as_deref()) || held_here(a) || (a.held_by_default() && !asked_again(a))
 }
 
 /// Whether the family `a` is held, said on the log as skipped at `at` when it is. The one call a gate makes.
 pub fn held_at(a: Ask, at: &str) -> bool {
     if !held(a) {
+        // An ask that serves the agent's own request is said as that, so it is never counted as the node's own.
+        if !a.held_by_default() {
+            let line = format!("   [own-ask] for the agent's request: {} at {at}", a.family());
+            eprintln!("{line}");
+            #[cfg(test)]
+            SAID.with(|s| s.borrow_mut().push(line));
+        }
         return false;
     }
     let line = format!("   [own-ask] held: {} at {at}", a.family());
@@ -184,6 +219,63 @@ fn held_here(_: Ask) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    static ASKED: std::cell::RefCell<std::collections::HashSet<Ask>> = Default::default();
+    static CONFIRM_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn asked_here(a: Ask) -> bool {
+    ASKED.with(|h| h.borrow().contains(&a))
+}
+
+#[cfg(not(test))]
+fn asked_here(_: Ask) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn asked_here_off() -> bool {
+    CONFIRM_OFF.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn asked_here_off() -> bool {
+    false
+}
+
+/// Holds this thread as the old node (arm A) while it lives: every family asked again, no confirming browse. A test
+/// of an ask the default holds takes it on its first line.
+#[cfg(test)]
+pub struct OldNode(bool);
+
+#[cfg(test)]
+impl Drop for OldNode {
+    fn drop(&mut self) {
+        ASKED.with(|h| h.borrow_mut().clear());
+        CONFIRM_OFF.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn as_the_old_node() -> OldNode {
+    ASKED.with(|h| h.borrow_mut().extend(Ask::EVERY));
+    OldNode(CONFIRM_OFF.with(|c| c.replace(true)))
+}
+
+/// Runs `f` as the old node on this thread (arm A): every family in `families` asked again, and no confirming browse.
+/// For a test of an ask the default holds: it says which it needs.
+#[cfg(test)]
+pub fn asking<T>(families: &[Ask], f: impl FnOnce() -> T) -> T {
+    ASKED.with(|h| h.borrow_mut().extend(families.iter().copied()));
+    let was = CONFIRM_OFF.with(|c| c.replace(true));
+    let out = f();
+    ASKED.with(|h| families.iter().for_each(|a| { h.borrow_mut().remove(a); }));
+    CONFIRM_OFF.with(|c| c.set(was));
+    out
+}
+
 /// Runs `f` with `a` held on this thread: what it returned, and each `[own-ask]` line it said.
 #[cfg(test)]
 pub fn holding<T>(a: Ask, f: impl FnOnce() -> T) -> (T, Vec<String>) {
@@ -210,8 +302,11 @@ mod tests {
         assert!(held_by(Some("yes")));
         for &a in EVERY {
             assert!(a.switch().starts_with("UNBROWSE_NO_"));
-            // No switch held on this thread: the node asks as it does today.
-            assert_eq!(held(a), held_by(std::env::var(a.switch()).ok().as_deref()));
+            if std::env::var_os(a.switch()).is_none() && std::env::var_os(OWN_ASKS).is_none() && std::env::var_os(ARM_A).is_none() {
+                // Nothing set: held unless it serves the agent's own request; asked again, it runs.
+                assert_eq!(held(a), a.held_by_default(), "{}", a.family());
+                assert!(!asking(&[a], || held(a)), "{}", a.family());
+            }
         }
     }
 
