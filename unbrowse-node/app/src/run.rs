@@ -500,7 +500,7 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             } else {
                 route.fields.clone()
             };
-            let (v, s) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+            let (v, s) = shown_of(&route, &v, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
             let (v, cut) = fit_reply(v, REPLY_BUDGET);
@@ -916,7 +916,7 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         let d = unbrowse_learn::fields::defaults_on(&all, &route.what, &asked, &route.root);
         unbrowse_learn::fields::page_defaults(&v, d, &asked)
     };
-    let (v, shown) = unbrowse_learn::fields::shown(&v, &defaults, asked_for);
+    let (v, shown) = shown_of(route, &v, &defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
     let (v, cut) = fit_reply(v, REPLY_BUDGET);
     let truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
@@ -930,6 +930,18 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
         Truncated { kept_bytes, total_bytes, cuts, whole, note }
     });
     serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
+}
+
+/// `answer` as a reply of `route` shows it: its `defaults` and the fields the caller asked for (`fields::shown_for`).
+/// Fields an agent said are the answer come back as it said them, a copy of another field among them or not: they are
+/// shown as asked for. Else a default that says another field of its record again with markup added is left out and
+/// that field comes back in its place, whoever chose the defaults: the route's stored fields are not chosen again.
+fn shown_of(route: &store::Route, answer: &serde_json::Value, defaults: &[String], asked_for: &[String]) -> (serde_json::Value, unbrowse_learn::fields::Shown) {
+    let shown_as: Vec<String> = match route.judged.fields {
+        true => defaults.iter().chain(asked_for).cloned().collect(),
+        false => asked_for.to_vec(),
+    };
+    unbrowse_learn::fields::shown_for(answer, defaults, &shown_as, &route.what)
 }
 
 /// Writes what an ask of `route` the browser served (a confirming browse, `learn::confirm`) cost, as a call's cost is
@@ -1488,6 +1500,33 @@ mod tests {
         assert_eq!(got.data.as_ref().unwrap()["results"][7]["item"]["sku"], "s7", "{:?}", got.fields);
         assert!(got.data.as_ref().unwrap().get("facets").is_none(), "{:?}", got.fields);
         assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the defaults are kept");
+    }
+
+    /// A route's stored fields are its own: a call never chooses them again because the rule now leaves out a copy of a
+    /// record's field with markup added. The copy is left out of the reply, the field it copies comes back in its place,
+    /// and the reply names the copy, while the route keeps the fields it was learned with.
+    #[test]
+    fn a_stored_routes_fields_are_not_rechosen() {
+        store::scratch_home("run-copies");
+        let hits: Vec<String> = (0..30)
+            .map(|n| format!(r#"{{"title":"Rust story number {n}","url":"https://news.example/{n}-rust","story_id":{},"_marked":{{"title":{{"value":"<em>Rust</em> story number {n}","words":["rust"]}},"url":{{"value":"https://news.example/{n}-<em>rust</em>","words":["rust"]}}}}}}"#, 1000 + n))
+            .collect();
+        let answer = format!(r#"{{"hits":[{}],"cursor":"next-page-token"}}"#, hits.join(","));
+        let port = test_site(vec![("/rows", 200, "application/json", answer)]);
+        let mut r = read_route("search", &format!("http://127.0.0.1:{port}/rows"));
+        r.what = "search stories".into();
+        r.fields = vec!["hits[]._marked.title.value".into(), "hits[].story_id".into(), "cursor".into()];
+        r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&r).unwrap();
+        let got = call("search", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        let data = got.data.as_ref().unwrap();
+        assert_eq!(data["hits"][3], serde_json::json!({ "title": "Rust story number 3", "story_id": 1003 }), "{data}");
+        assert_eq!(data["cursor"], "next-page-token");
+        let shown = got.fields.as_ref().unwrap();
+        assert_eq!(shown.copies, ["hits[]._marked"], "{shown:?}");
+        assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the stored fields are not chosen again");
+        assert_eq!(store::load_route("search").unwrap().stats.fields_rule, unbrowse_learn::fields::DEFAULTS_RULE);
     }
 
     /// A call's defaults read the route's own page: filters that lead back to it are its menu, and the call hands back what

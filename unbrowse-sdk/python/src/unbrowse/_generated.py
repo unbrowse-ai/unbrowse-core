@@ -652,6 +652,7 @@ class _FieldsRequired(TypedDict):
 
 class Fields(_FieldsRequired, total=False):
     add: str
+    copies: List[str]
 
 
 class FraudCommitted(TypedDict):
