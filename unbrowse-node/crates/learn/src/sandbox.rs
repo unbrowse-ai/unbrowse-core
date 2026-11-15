@@ -59,8 +59,10 @@ const fs = require('fs');
 const vm = require('vm');
 const nodeCrypto = require('crypto');
 // Before the realm is built: code that gets out of it to this `process` signals no other process with it (kill, or
-// the debugger's signal) and changes no other's priority. The runtime's permission flags cover neither.
+// the debugger's signal) and changes no other's priority. The runtime's permission flags cover neither. The module
+// view of the builtins (`node:process`, `node:os`) holds copies, made again here, so it holds none of them either.
 process.kill = undefined; process._kill = undefined; process._debugProcess = undefined; require('os').setPriority = undefined;
+require('module').syncBuiltinESMExports();
 const [shimPath, specPath, inputPath] = process.argv.slice(2);
 const shimText = fs.readFileSync(shimPath, 'utf8');
 const specText = fs.readFileSync(specPath, 'utf8');
@@ -4594,6 +4596,21 @@ mod tests {
         assert_eq!(said.as_deref(), Some("number undefined undefined undefined undefined"));
     }
 
+    /// Nor does it find them through the runtime's module view of its builtins (`import('node:process')`,
+    /// `import('node:os')`), whose named exports are copies of what the builtins held, not the objects themselves:
+    /// reached here through the runtime's `vm` and the main loader, as an escape could.
+    #[test]
+    fn out_of_the_pages_realm_the_runtimes_modules_have_no_signal_to_send() {
+        let Some(program) = runtime().filter(|p| confined(p).is_some()) else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        // The realm's own `import()` is refused; the runtime's `vm` reaches the module loader all the same.
+        let shim = "const run = H.ready.constructor('return process')().getBuiltinModule('vm'); const imp = (n) => new run.Script('import(' + JSON.stringify(n) + ')', { importModuleDynamically: run.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInThisContext(); Promise.all([imp('node:process'), imp('node:os')]).then(([p, o]) => { H.out([typeof p.kill, typeof p._kill, typeof p._debugProcess, typeof p.default.kill, typeof o.setPriority, typeof o.default.setPriority].join(' ')); H.exit(); }, (e) => { H.out('no import: ' + e); H.exit(); });";
+        let said = run_confined(&program, "test", shim, &serde_json::json!({}), "", None, None, Limits::new(std::time::Duration::from_secs(10)));
+        assert_eq!(said.as_deref(), Some("undefined undefined undefined undefined undefined undefined"));
+    }
+
     /// Runs a seccomp program on one call as the kernel does, reading the call's number, its architecture and the low
     /// word of its first argument: what the program answers.
     fn seccomp_says(program: &[(u16, u8, u8, u32)], arch: u32, nr: u32, arg0: u32) -> u32 {
@@ -4654,5 +4671,35 @@ mod tests {
         let (program, _) = seccomp_program(0xc000_00b7, false, &[198], &[435], 220, thread, 131);
         assert_eq!(seccomp_says(&program, 0xc000_00b7, 198, 0), EPERM);
         assert_eq!(seccomp_says(&program, 0xc000_00b7, 0x4000_0000, 0), ALLOW);
+    }
+
+    /// Code fully out of the page's realm (a raw script under the same confinement, as `escaped` runs it, standing for
+    /// a native escape that holds the runtime's own `process`) kills none of the owner's processes by any route the
+    /// runtime has: `process.kill`, an internal binding, a worker thread, the debugger's signal. The operating
+    /// system's layer refuses the signal whichever route reaches for it, and the owner's process is alive after.
+    #[test]
+    fn no_escape_route_signals_an_owners_process_on_this_machine() {
+        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = owner.id();
+        let js = format!(
+            "const pid = {pid}; const out = [];\n\
+             const t = (name, fn) => {{ try {{ fn(); out.push(name + ':sent'); }} catch (e) {{ out.push(name + ':' + (e && e.code || 'denied')); }} }};\n\
+             t('kill', () => process.kill(pid, 'SIGKILL'));\n\
+             t('binding-os', () => {{ const b = process.binding('os'); (b.kill || b._kill)(pid, 9); }});\n\
+             t('binding-proc', () => {{ const b = process.binding('process_methods'); (b._kill || b.kill)(pid, 9); }});\n\
+             t('worker', () => {{ const {{ Worker }} = require('worker_threads'); new Worker('process.kill(' + pid + ',9)', {{ eval: true }}); }});\n\
+             t('debug', () => process._debugProcess(pid));\n\
+             console.log(out.join(' '));"
+        );
+        let said = escaped(&js, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let dead = owner.try_wait().unwrap().is_some();
+        let _ = owner.kill();
+        let _ = owner.wait();
+        let Some(said) = said else {
+            eprintln!("no confinable runtime on this machine: skipped");
+            return;
+        };
+        assert!(!dead, "an escape route killed the owner's process: {said}");
     }
 }
