@@ -3102,4 +3102,210 @@ mod tests {
         drop(a);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    /// Three nodes on one local chain, each with a home, a key, a wallet and a door of its own (the PR 542 + 563 devnet
+    /// run). a lists the shop's search at 100 USDC a fetch; c's agent finds a's signed listing, pays and runs the body,
+    /// and a claims the line: with no coin yet it splits exactly 65 owed to a, 30 to the site's escrow and 5 to the burn
+    /// buffer. a launches the entry's coin; c, checked by its own paid call, buys about half the supply and stakes it;
+    /// b posts a bounty with a limit price, then pays the next call: its 65 pays c's checked, earning stake its part of
+    /// the supply first, to the unit, and b confirms its bounty on that call.
+    /// `cargo test -p unbrowse-node-app three_nodes_on_one_devnet -- --ignored --nocapture` (needs Anvil and the public
+    /// DNS for localtest.me)
+    #[test]
+    #[ignore]
+    fn three_nodes_on_one_devnet_split_pay_holders_and_fill_a_limited_bounty() {
+        use crate::rpc::ProviderBuilder;
+        use alloy::providers::Provider;
+        let _one = crate::testchain::one_at_a_time_blocking();
+        let scratch = std::env::temp_dir().join(format!("unbrowse-three-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("UNBROWSE_NETWORK_DIR", scratch.join("network"));
+        std::env::set_var("UNBROWSE_DEVNET_PORT", free_port().to_string());
+        std::env::set_var("UNBROWSE_DEVNET_FORK", "none");
+        // Arc's USDC counts in 6 decimals: so does this devnet's, so every amount below is in the units a live claim pays.
+        std::env::set_var("UNBROWSE_DEVNET_USDC_DECIMALS", "6");
+        unbrowse_learn::egress::allow_private(true);
+        let shop = shop();
+        let door = free_port();
+        let a = Peer::new(&scratch, "a", door);
+        a.on(|n| async move { n.chain.start().await.expect("chain") });
+        let b = Peer::new(&scratch, "b", 1);
+        let c = Peer::new(&scratch, "c", 2);
+        for p in [&b, &c] {
+            share_devnet(&a.home, &p.home);
+            p.on(|n| async move { n.chain.start().await.expect("the same chain") });
+            p.settings(|s| s.max_fetch_usdc = 100.0);
+        }
+        a.settings(|s| s.share_routes = store::ShareMode::All);
+        // At the shop's bare name: a bounty is posted for a site's registrable domain, and an entry is credited under
+        // its listing's host, so only a host that is its own registrable domain can have its bounty confirmed today.
+        let mut route: store::Route = serde_json::from_str(&serde_json::to_string(&search_route(shop.port)).unwrap().replace("shop.localtest.me", "localtest.me")).unwrap();
+        route.stats.passed_at(store::now());
+        let site = route.site.clone();
+        assert_eq!(site, "localtest.me");
+        let body = recipe::canonical(&recipe::of_route(&route).unwrap());
+        let cid = recipe::content_id(&body);
+        run_as_own_in_tests(&cid);
+        a.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            chain::faucet(&n.chain, keys, 300_000.0).await.unwrap();
+            chain::set_fee(&n.chain, keys, 100.0, None).await.unwrap();
+            crate::testchain::sign_in_as(&n, &chain::owner_signer(keys).unwrap());
+            crate::autolist::previewed();
+            store::save_route(&store::Route { local: Some(false), ..route }).unwrap();
+            assert_eq!(crate::autolist::tick(&n).await, ["route-items"], "a lists its route by itself");
+            let at = n.clone();
+            tokio::spawn(async move { crate::api::serve(at, door, "owner".into()).await });
+        });
+        // Each caller: test USDC and UNB, a deposit, and an agent key that may spend 1,000 USDC an epoch.
+        let fund = |p: &Peer| {
+            p.on(|n| async move {
+                let keys = n.keys.as_ref();
+                chain::faucet(&n.chain, keys, 40_000_000.0).await.unwrap();
+                chain::deposit(&n.chain, keys, 1_000.0).await.unwrap();
+                let (agent, _) = crate::agents::create(n.keys.as_ref(), "agent", 1_000.0, 30, n.info.api_port).unwrap();
+                chain::authorize(&n.chain, keys, agent.index, 1_000.0, store::now() + 30 * 86_400).await.unwrap();
+                agent
+            })
+        };
+        let (agent_b, agent_c) = (fund(&b), fund(&c));
+        for (p, sid) in [(&b, "b-session"), (&c, "c-session")] {
+            let jars = p.home.join("jars");
+            std::fs::create_dir_all(&jars).unwrap();
+            std::fs::write(jars.join("localtest.me.json"), serde_json::json!({ "sid": sid }).to_string()).unwrap();
+        }
+        a.join(door);
+        b.join(1);
+        c.join(2);
+        for p in [&b, &c] {
+            let found = p.on(|n| async move {
+                for _ in 0..90 {
+                    if let Some((ls, _)) = peers::find_signed(&n, "search items on localtest.me").await {
+                        if !ls.is_empty() {
+                            return true;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                false
+            });
+            assert!(found, "the caller reads a's signed listing");
+        }
+        // What an agent's unbrowse_do does for the shop's search at its bare name (`Peer::does` names the subdomain).
+        let does = |p: &Peer, agent: &crate::agents::Agent| {
+            let agent = agent.clone();
+            let body: crate::api::DoBody = serde_json::from_value(serde_json::json!({ "goal": "search items", "url": format!("http://localtest.me:{}/?q=desk+lamps", shop.port) })).unwrap();
+            p.on(move |n| async move { crate::api::do_goal(&n, &agent, body).await })
+        };
+        let entry = chain::content_entry_id(&cid);
+        let d = a.on(|n| async move { n.chain.deployed().unwrap() });
+        let (a_addr, b_addr, c_addr) = (a.me(), b.me(), c.me());
+        assert_eq!(d.usdc_decimals, 6);
+        let p = ProviderBuilder::new().connect_http(chain::url());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let s = chain::LeanSettlement::new(d.settlement, &p);
+        let books = |rt: &tokio::runtime::Runtime| {
+            rt.block_on(async {
+                let escrow = s.escrow(chain::domain_hash(&site)).call().await.unwrap();
+                let burn = s.burnBuffer().call().await.unwrap();
+                (escrow, burn)
+            })
+        };
+        let owed_to = |who: &Peer| who.on(|n| async move { chain::wallet(&n.chain, n.keys.as_ref()).await.unwrap() });
+        let claim_at_a = || a.on(|n| async move { chain::claim_owed(&n.chain, n.keys.as_ref(), chain::ClaimWhen::Now).await.unwrap() });
+
+        // 1. c pays a's fee for the body and runs it; a claims the line. No coin yet: 65 is owed to a, the credited
+        // contributor; 30 goes to the site's escrow and 5 to the burn buffer, to the unit.
+        let (escrow0, burn0) = books(&rt);
+        let a0 = owed_to(&a);
+        let c0 = owed_to(&c);
+        let done = does(&c, &agent_c).expect("c's goal");
+        println!("c: {done}");
+        assert_eq!((done["how"].clone(), done["result"]["ok"].clone(), done["result"]["paid_unb"].clone()), (serde_json::json!("network"), serde_json::json!(true), serde_json::json!(100.0)), "{done}");
+        assert_eq!(done["result"]["network"]["served_by"], format!("{a_addr:#x}"));
+        println!("a claimed c's line in {:?}", claim_at_a().expect("a claims"));
+        let (escrow1, burn1) = books(&rt);
+        let (a1, c1) = (owed_to(&a), owed_to(&c));
+        println!("split: escrow +{} burn +{} owed to a +{} c's deposit -{}", escrow1 - escrow0, burn1 - burn0, a1.to_claim - a0.to_claim, c0.deposit - c1.deposit);
+        assert_eq!(escrow1 - escrow0, d.usdc_units(30.0), "30% to the site's escrow");
+        assert_eq!(burn1 - burn0, d.usdc_units(5.0), "5% to the burn buffer");
+        assert!((a1.to_claim - a0.to_claim - 65.0).abs() < 1e-9, "65% owed to a: {}", a1.to_claim - a0.to_claim);
+        assert!((c0.deposit - c1.deposit - 100.0).abs() < 1e-9, "100 from c's deposit");
+
+        // 2. a launches the entry's coin with a first buy, and its snipe window passes.
+        let launched = a.on(move |n| async move { chain::coins::launch(&n.chain, n.keys.as_ref(), entry, 1_000.0).await.expect("a launches") });
+        let coin: alloy::primitives::Address = launched.coin.parse().unwrap();
+        println!("coin {coin:#x} launched in {}", launched.tx);
+        let fetch = chain::CoinFetch::new(d.coins.coin_fetch, &p);
+        let stakes = chain::CoinStakes::new(d.coins.coin_stakes, &p);
+        rt.block_on(async {
+            let window = fetch.WINDOW().call().await.unwrap().to::<u64>();
+            let _: serde_json::Value = p.raw_request("evm_increaseTime".into(), (window + 1,)).await.unwrap();
+            let _: serde_json::Value = p.raw_request("evm_mine".into(), ()).await.unwrap();
+        });
+
+        // 3. c, checked by its paid call, buys with 30M UNB and stakes every coin it holds; from the next epoch they earn.
+        assert!(rt.block_on(async { stakes.checked(entry, c_addr).call().await.unwrap() }), "c's passed line served by a checks c");
+        let staked = c.on(move |n| async move {
+            let keys = n.keys.as_ref();
+            chain::coins::buy(&n.chain, keys, entry, 30_000_000.0).await.expect("c buys");
+            let h = chain::coins::holdings(&n.chain, keys).await.unwrap();
+            let held = h.coins.iter().find(|x| x.coin.parse::<alloy::primitives::Address>().ok() == Some(coin)).expect("c holds the coin").held;
+            chain::coins::stake(&n.chain, keys, entry, held, crate::rank::coin::DEFAULT_EXIT_DELAY).await.expect("c stakes");
+            held
+        });
+        a.on(|n| async move { chain::advance_day(&n.chain).await.unwrap() });
+        let (earning, supply) = rt.block_on(async { (stakes.earningOf(coin).call().await.unwrap(), stakes.SUPPLY().call().await.unwrap()) });
+        println!("c staked {staked} coins: earning {earning} of a supply of {supply} ({:.4}%)", earning.to::<u128>() as f64 / supply.to::<u128>() as f64 * 100.0);
+        assert!(earning > alloy::primitives::U256::ZERO, "c's stake earns");
+
+        // 4. b posts a bounty for the site with a limit price per coin, ten times what one coin costs now.
+        let unit_price = rt.block_on(async {
+            let q = chain::RouteCoins::new(d.coins.route_coins, &p).quoteBuy(coin, chain::unb_units(1.0)).call().await.unwrap();
+            1.0 / chain::unb_f(q.coinsOut)
+        });
+        let limit = unit_price * 10.0;
+        let posted = {
+            let site = site.clone();
+            b.on(move |n| async move { chain::bounty_post(&n.chain, n.keys.as_ref(), &site, 1_000.0, Some(limit), 2 * 86_400).await.expect("b posts") })
+        };
+        println!("b posted bounty {} with a limit of {limit} UNB a coin", posted.id);
+
+        // b pays the next call. Its 65 pays c's checked, earning stake first: ⌊65e6 · earning / supply⌋ to holders, of
+        // which c, the only one earning, is owed what the running sum gives it, rounded down.
+        let (escrow1, burn1) = books(&rt);
+        let c_owed0 = rt.block_on(async { stakes.owedOf(coin, c_addr).call().await.unwrap() });
+        let done = does(&b, &agent_b).expect("b's goal");
+        println!("b: {done}");
+        assert_eq!((done["how"].clone(), done["result"]["ok"].clone(), done["result"]["paid_unb"].clone()), (serde_json::json!("network"), serde_json::json!(true), serde_json::json!(100.0)), "{done}");
+        println!("a claimed b's line in {:?}", claim_at_a().expect("a claims"));
+        let (escrow2, burn2) = books(&rt);
+        assert_eq!((escrow2 - escrow1, burn2 - burn1), (d.usdc_units(30.0), d.usdc_units(5.0)), "the second line splits the same");
+        let route_share = d.usdc_units(65.0);
+        let to_holders = route_share * earning / supply;
+        let acc = alloy::primitives::U256::from(10u8).pow(alloy::primitives::U256::from(36u8));
+        let expected = earning * (to_holders * acc / earning) / acc;
+        let c_owed1 = rt.block_on(async { stakes.owedOf(coin, c_addr).call().await.unwrap() });
+        println!("holders were paid {} USDC of the 65; c is owed {} USDC (expected {})", d.usdc_f(to_holders), d.usdc_f(c_owed1 - c_owed0), d.usdc_f(expected));
+        assert_eq!(c_owed1 - c_owed0, expected, "c's part of the route share, to the unit");
+        let c_usdc0 = owed_to(&c).held;
+        c.on(|n| async move { crate::earnings::collect_all(&n.chain, n.keys.as_ref()).await.unwrap() });
+        let c_usdc1 = owed_to(&c).held;
+        println!("c took {} USDC", c_usdc1 - c_usdc0);
+        assert!((c_usdc1 - c_usdc0 - d.usdc_f(c_owed1)).abs() < 1e-6, "c takes what it is owed");
+
+        // b's own paid line on the entry is claimed since its post: b confirms its bounty, within its limit.
+        let confirmed = b.on(move |n| async move { chain::bounty_confirm(&n.chain, n.keys.as_ref(), posted.id, entry, None).await });
+        println!("b's confirm with a limit: {confirmed:?}");
+        let shown = b.on(move |n| async move { chain::bounty_show(&n.chain, n.keys.as_ref(), posted.id).await.unwrap() });
+        assert!(confirmed.is_ok() && shown.confirmed, "{confirmed:?} {shown:?}");
+        for (who, peer) in [("b", &b), ("a", &a)] {
+            let h = peer.on(|n| async move { chain::coins::holdings(&n.chain, n.keys.as_ref()).await.unwrap() });
+            let x = h.coins.iter().find(|x| x.coin.parse::<alloy::primitives::Address>().ok() == Some(coin)).unwrap_or_else(|| panic!("{who} holds the coin"));
+            assert!(x.lots.iter().map(|l| l.earning + l.pending).sum::<f64>() > 0.0, "the bounty staked coins for {who}: {x:?}");
+        }
+        let _ = b_addr;
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }
