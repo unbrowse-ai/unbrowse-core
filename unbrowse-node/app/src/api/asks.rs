@@ -265,12 +265,16 @@ pub(crate) fn spawn_behind<T: Send + 'static>(what: &'static str, work: impl FnO
         Some(ask) => {
             let behind = ask.behind(what);
             let stop = ask.stop.clone();
+            let setting = crate::learn::own_asks::carried();
             std::thread::spawn(move || {
                 let _behind = behind;
-                unbrowse_learn::mint::stops_with(stop, work)
+                setting.over(|| unbrowse_learn::mint::stops_with(stop, work))
             })
         }
-        None => std::thread::spawn(work),
+        None => {
+            let setting = crate::learn::own_asks::carried();
+            std::thread::spawn(move || setting.over(work))
+        }
     }
 }
 
@@ -380,9 +384,11 @@ impl Starter {
         F: std::future::Future<Output = Result<Value, crate::outcome::Failed>> + Send + 'static,
     {
         let (a, behind) = (self.ask.clone(), self.behind.take());
+        // The starting thread's old-node setting goes with the work (a test's own, `own_asks::carried`).
+        let setting = crate::learn::own_asks::carried();
         tokio::spawn(async move {
             // Its own task, so a panic in the work is an answer too, not a wait for ever.
-            let ran = tokio::spawn(within(a.clone(), work)).await;
+            let ran = tokio::spawn(setting.carry(within(a.clone(), work))).await;
             let r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
             answered(&a, r);
             drop(behind);
