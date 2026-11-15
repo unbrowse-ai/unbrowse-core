@@ -97,10 +97,13 @@ fn its_call(route: &Route, trace: &Trace) -> Option<usize> {
 
 /// Every answered request of `trace` that is `route`'s call, the route's own first: a page that loads twice (a check
 /// that reloads it) made the call twice, and one that reads on as it scrolls made it once a page. The route's own is
-/// the one that sends what the route sends where the caller gives nothing: the most of its inputs' own values (the
-/// first page, the page's size), then the latest.
+/// the one that sends what the route sends where the caller gives nothing and nothing it leaves out: the fewest query
+/// keys the route leaves empty (`leaves_out`: a page's fetch of its own next page or of its own link's data sends one
+/// more key, and answers other records), then the most of its inputs' own values (the first page, the page's size),
+/// then the latest.
 fn its_calls(route: &Route, trace: &Trace) -> Vec<usize> {
     let Some(step) = route.graph.steps.last() else { return Vec::new() };
+    let left_out = |e: &Exchange| e.url.query_pairs().filter(|(k, _)| leaves_out(step, k)).count();
     let own = |e: &Exchange| {
         step.fields
             .iter()
@@ -111,8 +114,21 @@ fn its_calls(route: &Route, trace: &Trace) -> Vec<usize> {
             .count()
     };
     let mut calls: Vec<usize> = (0..trace.exchanges.len()).filter(|&i| (200..300).contains(&trace.exchanges[i].status) && same_call(step, &trace.exchanges[i].method, &trace.exchanges[i].url, trace.exchanges[i].request_body.as_deref())).collect();
-    calls.sort_by_key(|&i| std::cmp::Reverse((own(&trace.exchanges[i]), i)));
+    calls.sort_by_key(|&i| (left_out(&trace.exchanges[i]), std::cmp::Reverse((own(&trace.exchanges[i]), i))));
     calls
+}
+
+/// Whether `step`, called with nothing the caller gives beyond its defaults, sends no value at query key `key`: the key
+/// is not in its address and no field of it fills that key, or the field there is an input with no value of its own
+/// (an optional one the caller may give: a page number, a filter).
+fn leaves_out(step: &unbrowse_learn::Step, key: &str) -> bool {
+    let in_address = url::Url::parse(&step.url.replace('{', "%7B").replace('}', "%7D")).is_ok_and(|u| u.query_pairs().any(|(k, _)| k == key));
+    let field = step.fields.iter().find(|f| matches!(&f.loc, unbrowse_learn::slots::Loc::Query(k) if k == key));
+    match field.map(|f| &f.class) {
+        Some(unbrowse_learn::graph::Class::Input { default, .. }) => default.is_none(),
+        Some(_) => false,
+        None => !in_address,
+    }
 }
 
 /// What the walk's record `e` of `route`'s call answered, read as the route's call reads its live answer, for a call
@@ -663,6 +679,45 @@ mod tests {
         assert_eq!(compared(Some(&first), &route(), Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
         assert_eq!(compared(None, &route(), Ok(&records("glass")), &second, &glass()), Confirmed::Agreed, "the route's own call is found where the first walk is gone");
         assert_eq!(compared(Some(&first), &route(), Err("403"), &second, &glass()), Confirmed::Failed { why: "403".into() });
+    }
+
+    /// The search route as learned where the page also fetched its own next page: `page` and `_rsc` are inputs of its
+    /// own the caller may give, sent by nothing the route sends when they are not.
+    fn route_with_its_pages() -> Route {
+        let mut route = route();
+        for key in ["page", "_rsc"] {
+            route.graph.steps[0].fields.push(serde_json::from_value(serde_json::json!({ "loc": { "in": "query", "key": key }, "class": "input", "name": key, "secret": false, "default": null, "optional": true })).unwrap());
+        }
+        route
+    }
+
+    /// A walk of the search page for `word` that, once loaded, fetches its own link to the next page (one more key, and
+    /// a key of its own the page sends): the same path, other records.
+    fn walk_and_its_next_page(word: &str) -> Trace {
+        let mut trace = walk(word, true);
+        let next: Vec<serde_json::Value> = (0..8).map(|n| serde_json::json!({ "id": 100 + n, "title": format!("{word} page two item {n}") })).collect();
+        trace.exchanges.push(call(&format!("https://shop.example/api/search?q={word}&page=2&_rsc=x1"), &serde_json::json!({ "query": word, "results": next }).to_string()));
+        trace
+    }
+
+    /// The walk's call that is the route's call is the one that sends what the route sends and no key the route leaves
+    /// empty: the page's later fetch of its own next page is the same path, and is not it. Held against that fetch the
+    /// route's right answer would read as other records; held against the route's own call it agrees. And no pairing
+    /// lets an answer that holds none of the asked value's records agree.
+    #[test]
+    fn the_walks_call_is_the_one_sending_what_the_route_sends() {
+        let (first, second) = (walk_and_its_next_page("brass"), walk_and_its_next_page("glass"));
+        let route = route_with_its_pages();
+        assert_eq!(its_call(&route, &first), Some(1), "the route's own call, not the later fetch of page two");
+        assert_eq!(compared(Some(&first), &route, Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
+        assert_eq!(compared(None, &route, Ok(&records("glass")), &second, &glass()), Confirmed::Agreed);
+        for wrong in [records("brass"), serde_json::json!({ "query": "glass", "results": [] })] {
+            assert_ne!(compared(Some(&first), &route, Ok(&wrong), &second, &glass()), Confirmed::Agreed, "{wrong}");
+        }
+        // Where the walk made only the fetch that sends one more key, it is still the call the route makes.
+        let mut only = walk_and_its_next_page("glass");
+        only.exchanges.remove(1);
+        assert_eq!(its_call(&route, &only), Some(1));
     }
 
     /// An answer that holds the walk's records but never says the new value back is the site answering something else
