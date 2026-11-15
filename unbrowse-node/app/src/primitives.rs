@@ -398,7 +398,14 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
         // an address template). The page is the answer; the other host's call did not make what the page showed.
         "foreign-subject" => {
             let q = asked.get("q").cloned().unwrap_or_default();
-            let listed: String = records(&q).iter().map(|r| format!("<li>{} {}</li>", r["title"].as_str().unwrap_or_default(), r["price"])).collect();
+            // Other things for another value, as a search finds: not the same names with the value swapped.
+            let kinds: [&str; 6] = match q.chars().next() {
+                Some('t') => ["bone china with gold rim", "loose leaf infuser glass", "cast iron tetsubin", "stoneware for six cups", "clay yixing small", "floral porcelain set"],
+                Some('s') => ["nonstick with glass lid", "copper core triple ply", "milk pan with spout", "stainless induction ready", "enamelled cast iron", "ceramic coated green"],
+                _ => ["enamel stovetop model", "brushed steel classic", "glass electric with light", "copper camping edition", "matte black gooseneck", "cast iron heritage"],
+            };
+            let said = ["one", "two", "three", "four", "five", "six"];
+            let listed: String = kinds.iter().zip(said).enumerate().map(|(n, (k, s))| format!("<li>{q} {s} {k} {}</li>", 10 + n)).collect();
             Html(format!(
                 "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
                  <h1>Items for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
