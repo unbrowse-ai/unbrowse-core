@@ -389,11 +389,21 @@ export class UnbrowseNode {
         throw errorFor("this node is from before do's browser option, so it can't keep a call off its browser: update the node, or leave browser unset", 0, "unsupported");
       }
     }
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
+    let r = opts.ask
+      ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
+      : await this.primitive(
+          "unbrowse_do",
+          { goal, url: opts.url ?? "", inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          opts.signal,
+        );
+    // A caller that said no wait is answered as before: the ask is collected while the node still works on it, within
+    // the client's own wait.
+    const until = Date.now() + this.line.timeoutMs;
+    while (opts.waitMs === undefined && r.how === "working" && r.ask && Date.now() < until) {
+      r = await this.primitive("unbrowse_do", { ask: r.ask, session: this.session }, opts.signal);
+    }
+    if (r.how === "working") return { how: "working", ask: r.ask ?? "", phase: r.phase ?? "" };
     // One url asked is never answered as several pages.
     if (r.how === "pages") throw errorFor("the node answered several pages to one", 0, "unsupported");
     const routeFailed = toFailure(r.route_failed);

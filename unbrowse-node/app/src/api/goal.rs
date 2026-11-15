@@ -32,6 +32,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     }
     let browser = crate::browsers::Use::parse(&body.browser).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let url = body.url.trim().to_string();
+    #[cfg(test)]
+    if let Some(r) = slow::run(&url).await {
+        return r;
+    }
+    super::asks::phase("routes");
     // A route of this site learned a moment ago is being held to a second walk: this ask waits for the verdict, so
     // it is answered by the route that stood. Bounded: an experiment that hangs holds no one for long.
     let waited = std::time::Instant::now();
@@ -136,7 +141,10 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             ready(node, crate::browsers::Need::Walk, browser).await?;
             let began = std::time::Instant::now();
             let (n, who, page, wanted, first, given) = (node.clone(), a.name.clone(), url.clone(), goal.clone(), route.clone(), inputs.clone());
-            let confirmed = tokio::task::spawn_blocking(move || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n))).await;
+            // The browser's walk for the value ends on the ask's stop flag, as a learn's does.
+            let stop = super::mcp::ask_stop();
+            super::asks::phase("confirm");
+            let confirmed = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || learn::confirm::confirm_by_use(&n.walks, &page, &wanted, &who, &first, &given, Some(&n)))).await;
             node.events.emit("activity", ());
             let confirmation = match confirmed {
                 Ok(Ok(c)) => c,
@@ -251,6 +259,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     }
     // Other contributors' routes for the page's site come before the browser (R3.1). The node pays their fee itself,
     // with nothing to approve, up to the owner's per-fetch maximum; one over it is passed over, and the reply says so.
+    super::asks::phase("network");
     let (answered, failures, skipped) = network_goal(node, a, &goal, &url, &body, &tried).await?;
     if let Some(mut answered) = answered {
         if let Some(f) = failed {
@@ -279,6 +288,7 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
     }
     // A url that answers with data itself is its own route, learned with no browser; a refusal is said as the site
     // said it, and one the browser can't change ends here.
+    super::asks::phase("plain");
     let (plain, refusal) = match learn_plain(&a.name, &url, &goal).await {
         learn::Plain::Route(route) => (Some(Ok((route, "the page itself, a plain request"))), None),
         learn::Plain::Refused(why) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Refused, "plain.refused"))),
@@ -1543,6 +1553,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
 }
 
 pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &str) -> Result<(store::Route, &'static str), Unlearned> {
+    super::asks::phase("walk");
     let (asked_by, page, wanted) = (who.to_string(), url.to_string(), goal.to_string());
     let (n, who, url, goal) = (node.clone(), who.to_string(), url.to_string(), goal.to_string());
     // The walk ends when the ask gives up on it (`mcp::ask_stop`): its request cancelled or dropped. The blocking task
@@ -1586,3 +1597,48 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     Ok((route, by))
 }
 
+
+/// Pages a test makes slow, as a walk is: a do of one of them works for as long as it is told (or, told no time, until
+/// its ask's stop flag is set), saying it walks, and answers as a learned route would. Nothing is walked or opened.
+#[cfg(test)]
+pub(crate) mod slow {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(crate) struct Slow {
+        takes: Option<std::time::Duration>,
+        /// How many dos of the page started.
+        pub(crate) started: AtomicUsize,
+        /// Whether one saw its ask's stop flag set.
+        pub(crate) stopped: AtomicBool,
+        /// The asks each worked for.
+        pub(crate) asks: std::sync::Mutex<Vec<String>>,
+    }
+
+    static PAGES: std::sync::Mutex<Vec<(String, Arc<Slow>)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Makes a do of `url` take `takes`, or until its ask gives up.
+    pub(crate) fn make(url: &str, takes: Option<std::time::Duration>) -> Arc<Slow> {
+        let slow = Arc::new(Slow { takes, ..Slow::default() });
+        PAGES.locked().push((url.to_string(), slow.clone()));
+        slow
+    }
+
+    pub(super) async fn run(url: &str) -> Option<Result<Value, Failed>> {
+        let slow = PAGES.locked().iter().find(|(u, _)| u == url).map(|(_, s)| s.clone())?;
+        slow.started.fetch_add(1, Ordering::SeqCst);
+        slow.asks.locked().extend(crate::api::asks::current().map(|a| a.id.clone()));
+        crate::api::asks::phase("walk");
+        let stop = super::super::mcp::ask_stop();
+        let began = std::time::Instant::now();
+        while slow.takes.is_none_or(|t| began.elapsed() < t) {
+            if stop.load(Ordering::Relaxed) {
+                slow.stopped.store(true, Ordering::SeqCst);
+                return Some(Err(Failed::new(StatusCode::REQUEST_TIMEOUT, "the walk stopped: its ask gave up", Said::new(Outcome::Stopped, "ask.stop"))));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Some(Ok(json!({ "how": "learned", "picked_by": "a test", "route": { "id": "slow" }, "result": { "ok": true, "data": { "items": [{ "name": "desk lamp" }] } } })))
+    }
+}

@@ -314,6 +314,15 @@ export type DoResult =
       payment_refused?: PaymentRefused;
     }
   | {
+      how: "working";
+      ask: string;
+      phase: string;
+      note?: string;
+      outcome: Outcome;
+      outcome_from: string;
+      next: Next;
+    }
+  | {
       how: "pages";
       ms: number;
       count: Record<string, number>;
@@ -849,8 +858,12 @@ export interface AgentPrimitives {
   };
   unbrowse_do: {
     args: {
-      /** What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. */
-      goal: string;
+      /** What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. Needed unless ask is given. */
+      goal?: string;
+      /** How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer. */
+      wait_ms?: number;
+      /** The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already. */
+      ask?: string;
       /** A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs. */
       url?: string;
       /** Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent. */
@@ -1093,7 +1106,7 @@ export type PrimitiveSpec = {
 
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
-  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["ask", "browser", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], required: [], sdk: ["do"], cli: "do" },
   unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
   unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },

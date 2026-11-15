@@ -450,12 +450,13 @@ class Deployment(TypedDict):
     code: str
 
 
-class _DoArgsRequired(TypedDict):
+class DoArgs(TypedDict, total=False):
     goal: str
-    """What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time."""
-
-
-class DoArgs(_DoArgsRequired, total=False):
+    """What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. Needed unless ask is given."""
+    wait_ms: int
+    """How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer."""
+    ask: str
+    """The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already."""
     url: str
     """A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs."""
     inputs: Dict[str, str]
@@ -546,6 +547,19 @@ class DoResultPages(_DoResultPagesRequired, total=False):
     outcome_from: str
     next: Next
     ask: str
+
+
+class _DoResultWorkingRequired(TypedDict):
+    how: Literal["working"]
+    ask: str
+    phase: str
+    outcome: Outcome
+    outcome_from: str
+    next: Next
+
+
+class DoResultWorking(_DoResultWorkingRequired, total=False):
+    note: str
 
 
 class DomainProof(TypedDict):
@@ -1766,7 +1780,7 @@ class WrongPage(TypedDict):
 BrowserState = Literal["present", "missing", "installing"]
 
 
-DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultPages]
+DoResult = Union[DoResultCalled, DoResultNetwork, DoResultBrowse, DoResultWorking, DoResultPages]
 
 
 HandsInput = Union[HandsInputClick, HandsInputScroll, HandsInputText, HandsInputKey]
@@ -1801,7 +1815,7 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingUnsp
 # Each primitive's route: its method and path, the arguments it takes, and the names `unb` and the SDKs give it.
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
-    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["ask", "browser", "fields", "goal", "inputs", "pages", "session", "url", "wait_ms"], "required": [], "sdk": ["do"], "cli": "do"},
     "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
     "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},

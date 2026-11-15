@@ -1627,6 +1627,44 @@
             "how": {
               "type": "string",
               "enum": [
+                "working"
+              ]
+            },
+            "ask": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/types/Outcome"
+            },
+            "outcome_from": {
+              "type": "string"
+            },
+            "next": {
+              "$ref": "#/types/Next"
+            }
+          },
+          "required": [
+            "how",
+            "ask",
+            "phase",
+            "outcome",
+            "outcome_from",
+            "next"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "how": {
+              "type": "string",
+              "enum": [
                 "pages"
               ]
             },
@@ -5483,17 +5521,17 @@
       "path": "/v1/do",
       "renamed": [],
       "args": [
+        "ask",
         "browser",
         "fields",
         "goal",
         "inputs",
         "pages",
         "session",
-        "url"
+        "url",
+        "wait_ms"
       ],
-      "required": [
-        "goal"
-      ],
+      "required": [],
       "sdk": [
         "do"
       ],
@@ -5503,7 +5541,15 @@
         "properties": {
           "goal": {
             "type": "string",
-            "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time."
+            "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. Needed unless ask is given."
+          },
+          "wait_ms": {
+            "type": "integer",
+            "description": "How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer."
+          },
+          "ask": {
+            "type": "string",
+            "description": "The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already."
           },
           "url": {
             "type": "string",
@@ -5561,9 +5607,7 @@
             "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto."
           }
         },
-        "required": [
-          "goal"
-        ]
+        "required": []
       },
       "returns": {
         "$ref": "#/types/DoResult"

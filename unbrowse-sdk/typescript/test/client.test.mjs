@@ -60,6 +60,12 @@ function answer(req, body) {
       }
       return [200, { routes: [{ id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] }] }];
     case "POST /v1/do": {
+      const working = { how: "working", ask: "ask_1", phase: "walk", outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask: "ask_1" } } };
+      const slow = { id: "slow", site: "shop.example", what: "list the items", method: "GET", path: "/api/items", write: false, listed: false, yours: true, inputs: [] };
+      const learned = { how: "learned", picked_by: "the rule", route: slow, ask: "ask_1", outcome: "answered", result: { ok: true, ms: 9, data: { items: [{ name: "desk lamp" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" } };
+      // Collected: still working while a collect says a short wait, else the answer.
+      if (body.ask === "ask_1") return [200, body.wait_ms === 10 ? working : learned];
+      if (body.goal === "list the items slowly") return [200, working];
       if (!body.goal) return [400, { error: "say what you want in goal, e.g. 'search Hacker News stories'" }];
       const hn = { id: "hn-search", site: "hn.algolia.com", what: "search HN stories", method: "GET", path: "/api/v1/search", write: false, listed: false, yours: true, inputs: [{ name: "q", default: "rust", secret: false }] };
       const call = { ok: true, ms: 212, data: { hits: [{ title: body.inputs.q ?? "rust" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" };
@@ -206,6 +212,24 @@ test("do calls the route that does the goal, sending nothing about payment", asy
   assert.equal(r.pickedBy, null);
   assert.equal(r.routeFailed, null);
   assert.equal(r.networkSkipped, null);
+});
+
+test("do says still working with its ask, and the ask collects the answer", async () => {
+  const n = node();
+  const r = await n.do("list the items slowly", { url: "https://shop.example/items", waitMs: 200 });
+  assert.equal(last().body.wait_ms, 200);
+  assert.deepEqual(r, { how: "working", ask: "ask_1", phase: "walk" });
+  assert.equal((await n.do("", { ask: "ask_1", waitMs: 10 })).how, "working");
+  assert.deepEqual(last().body, { ask: "ask_1", session: n.session, wait_ms: 10 });
+  const got = await n.do("", { ask: "ask_1", waitMs: 1000 });
+  assert.equal(got.how, "learned");
+  assert.deepEqual(got.result.data, { items: [{ name: "desk lamp" }] });
+  // Saying no wait, the caller is answered as before: the client collects the ask itself.
+  const before = seen.length;
+  const whole = await n.do("list the items slowly", { url: "https://shop.example/items" });
+  assert.equal(whole.how, "learned");
+  assert.ok(!("wait_ms" in seen[before].body));
+  assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
 });
 
 test("do answers with another contributor's route the node paid for itself", async () => {

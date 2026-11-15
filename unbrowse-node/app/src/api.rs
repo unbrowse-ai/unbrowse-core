@@ -260,7 +260,9 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         schema: || json!({
             "type": "object",
             "properties": {
-                "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time." },
+                "goal": { "type": "string", "description": "What you want, in plain words, e.g. 'search Hacker News stories' or 'send a chat message'. The same words find the same route next time. Needed unless ask is given." },
+                "wait_ms": { "type": "integer", "description": "How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer." },
+                "ask": { "type": "string", "description": "The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already." },
                 "url": { "type": "string", "description": "A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs." },
                 "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Values by the route's input names (route.inputs in a reply); they win over the url's. A name the route doesn't take comes back in the result's ignored_inputs and isn't sent." },
                 "session": { "type": "string", "description": "The browsing session a page this opens for you belongs to (see unbrowse_browse): carry on in it with unbrowse_browse and the same session." },
@@ -268,28 +270,44 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "pages": { "type": "array", "items": { "type": "object", "properties": { "url": { "type": "string" }, "goal": { "type": "string" }, "inputs": { "type": "object", "additionalProperties": { "type": "string" } } }, "required": ["url"] }, "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100." },
                 "browser": { "type": "string", "enum": ["auto", "if_present", "never"], "description": "Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto." }
             },
-            "required": ["goal"]
+            "required": []
         }),
         returns: || r("DoResult"),
         sdk: &["do"],
         cli: "do",
         run: |node, a, args| {
             Box::pin(async move {
+                // An ask a still-working reply named: its kept answer, or still working again.
+                let ask = text_arg(&args, "ask");
+                if !ask.trim().is_empty() {
+                    return asks::collect(&a.name, ask.trim(), asks::wait_of(&args)).await;
+                }
+                if text_arg(&args, "goal").is_empty() && pages_arg(&args).is_empty() {
+                    return Err(Failed::from((StatusCode::BAD_REQUEST, "unbrowse_do needs goal".to_string())));
+                }
                 let body = DoBody { goal: text_arg(&args, "goal"), url: text_arg(&args, "url"), inputs: strings(args.get("inputs")), session: text_arg(&args, "session"), browser: text_arg(&args, "browser"), fields: list_arg(&args, "fields"), many: false };
                 match pages_arg(&args) {
                     pages if !pages.is_empty() => do_pages(node, a, body, pages).await.map_err(Failed::from),
                     // Pages were asked for and none could be read: answering the goal's route instead would answer a
                     // page nobody named.
                     _ if pages_unread(&args) => Err(Failed::from((StatusCode::BAD_REQUEST, "pages: a list of urls, or of {url, goal, inputs}; none here is one".to_string()))),
-                    // A goal the call declined the browser for answers with the same call, letting it.
-                    _ => do_goal_said(node, a, body).await.map_err(|mut f| {
-                        if f.status == BROWSER_DECLINED {
-                            let mut again = args.clone();
-                            again["browser"] = json!("auto");
-                            f.said = Some(crate::outcome::Said::new(crate::outcome::Outcome::BrowserDeclined, "browser.declined").then("unbrowse_do", again));
-                        }
-                        f
-                    }),
+                    // Answered within the caller's wait, or still working with the work going on behind the reply; the
+                    // same goal on the same page asked again joins it (`asks::answer_within`). A goal the call declined
+                    // the browser for answers with the same call, letting it.
+                    _ => {
+                        let (n, a2, key) = (node.clone(), a.clone(), in_flight(&body));
+                        asks::answer_within(&a.name, key, asks::wait_of(&args), move || async move {
+                            do_goal_said(&n, &a2, body).await.map_err(|mut f| {
+                                if f.status == BROWSER_DECLINED {
+                                    let mut again = args.clone();
+                                    again["browser"] = json!("auto");
+                                    f.said = Some(crate::outcome::Said::new(crate::outcome::Outcome::BrowserDeclined, "browser.declined").then("unbrowse_do", again));
+                                }
+                                f
+                            })
+                        })
+                        .await
+                    }
                 }
             })
         },

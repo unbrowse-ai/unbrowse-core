@@ -116,7 +116,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     let args_said = args.clone();
     let opened_for = goal.trim().to_string();
     let n = node.clone();
-    let out = tokio::task::spawn_blocking(move || {
+    // The step ends on its ask's stop flag (`mint::stops_with`): a wait for the site's profile, a walk it starts.
+    let stop = super::mcp::ask_stop();
+    super::asks::phase("browse");
+    let out = tokio::task::spawn_blocking(move || unbrowse_learn::mint::stops_with(stop, || {
         let (goal, session) = (goal2, session2);
         let named = Some(site.as_str()).filter(|s| !s.is_empty());
         let on = crate::browse::site(&args, named, &session)?;
@@ -206,7 +209,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // time it returned, with no wait (a request still being written is one its script is still waiting on).
         let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::sent_a_request(&crate::browse::lines_since(&on, mark));
         done.map(|text| (on, text, came, sent))
-    })
+    }))
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     node.events.emit("activity", ());
