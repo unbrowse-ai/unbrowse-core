@@ -1728,6 +1728,13 @@ class BlueFindingTests(unittest.TestCase):
             cases.write_text(json.dumps({"cases": [dict(CASE, site="a.test", registrable="a.test"), dict(CASE, site="www.a.test"), dict(CASE, site="b.test")]}))
         return ["run", "--token-file", str(Path(tmp, "token")), "--cases", str(cases), "--seed", "s", "--out", str(Path(tmp, "out.json")), "--gap", "0", "--site-gap", "0", "--browser-program", "none", *more]
 
+    def test_a_runtime_that_cant_hold_a_page_stops_the_run_before_the_node_is_asked(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(run_bank, "Node") as node, mock.patch.dict(os.environ, {"SIGNING_PROGRAM": runtime(tmp, False)}):
+            with self.assertRaises(SystemExit) as stopped:
+                run_bank.main(self.run_args(tmp, "--sites", "a.test"))
+            self.assertIn("Node 25", str(stopped.exception))
+            node.assert_not_called()
+
     def test_one_ask_without_logs_stops_before_the_node_is_asked(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(run_bank, "Node") as node:
             with self.assertRaises(SystemExit) as stopped:
@@ -1836,6 +1843,35 @@ class BlueFindingTests(unittest.TestCase):
 
 def walled_of(sites):
     return run_bank.walled_domains({"sites": sites})
+
+
+def runtime(folder, holds):
+    """A stand-in for the runtime a node signs a page's calls in: one that takes the permission flag and passes the probe,
+    or one that refuses the flag as a Node before the permission model does."""
+    path = Path(folder, "holds" if holds else "old")
+    path.write_text("#!/bin/sh\nexit 0\n" if holds else '#!/bin/sh\necho "bad option: $1" >&2\nexit 9\n')
+    path.chmod(0o755)
+    return str(path)
+
+
+class RuntimeRefusalTests(unittest.TestCase):
+    """The bank runs only where the runtime the node signs in can hold a page's code: no child process, no network."""
+
+    def test_a_runtime_that_holds_is_let_through_and_one_that_cant_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(run_bank.runtime_refusal(runtime(tmp, True)))
+            self.assertIn("Node 25", run_bank.runtime_refusal(runtime(tmp, False)))
+            self.assertIn("Node 25", run_bank.runtime_refusal(str(Path(tmp, "nowhere"))))
+
+    def test_scratch_node_refuses_it_before_it_writes_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            # A node that isn't there: were the refusal ever lost, nothing would start.
+            env = {"PATH": os.environ["PATH"], "PORT": "17899", "NODE": str(Path(tmp, "debug", "unbrowse-node")), "SIGNING_PROGRAM": runtime(tmp, False)}
+            done = subprocess.run(["sh", str(HERE / "scratch-node.sh"), str(folder)], env=env, capture_output=True, text=True, timeout=30)
+            self.assertFalse(folder.exists(), "nothing written")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("Node 25", done.stderr)
 
 
 class ScratchScriptRefusalTests(unittest.TestCase):
