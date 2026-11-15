@@ -3025,3 +3025,87 @@ fn a_profile_wait_never_outlasts_the_reply() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A tool call over MCP: the length of the text the agent is handed, and the reply it says.
+fn text_over_mcp(rt: &tokio::runtime::Runtime, node: &Arc<Node>, headers: &HeaderMap, id: u64, tool: &str, args: Value) -> (usize, Value) {
+    let (n, h) = (node.clone(), headers.clone());
+    let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+    let text = m["result"]["content"][0]["text"].as_str().unwrap_or("null").to_string();
+    (text.len(), serde_json::from_str(&text).unwrap())
+}
+
+/// 3000 records whose ids alone, the field a call hands back by default, are 42 KB: over the 32 KB ceiling before
+/// anything else the reply says. The records are cut too, whole ones kept from the front, and the reply, as the agent
+/// is handed it, fits: it answers `answered_cut`, says it kept N of the 3000 records, and how to have the rest (here the
+/// whole answer's file: the route doesn't page, and one field is no fewer to name).
+#[test]
+fn the_ceiling_holds_when_the_ids_alone_exceed_it() {
+    let (home, rt, node, headers) = node_with_a_token("ceiling-ids");
+    let items: Vec<Value> = (0..3000).map(|i| json!({ "id": 100_000 + i, "title": "x".repeat(900) })).collect();
+    let site = crate::run::test_site(vec![("/api/items", 200, "application/json", json!({ "count": 3000, "items": items }).to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/items");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "list the items", "You") else { panic!("a JSON url is its own route") };
+    let (bytes, r) = text_over_mcp(&rt, &node, &headers, 1, "unbrowse_call", json!({ "route_id": route.id }));
+    assert!(bytes <= crate::run::REPLY_BUDGET, "the reply is {bytes} bytes, over the {} ceiling", crate::run::REPLY_BUDGET);
+    assert_eq!((r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("answered_cut"), Some("call.truncated")), "{}", r["truncated"]);
+    let kept = r["data"]["items"].as_array().expect("the records, cut");
+    assert!(kept.len() > 1000 && kept.len() < 3000, "{}", kept.len());
+    assert!(kept.iter().enumerate().all(|(i, it)| it["id"] == json!(100_000 + i) && it.get("title").is_none()), "whole records, from the front, as shown by default");
+    let t = &r["truncated"];
+    assert_eq!(t["cuts"][0], json!({ "at": "/items", "kept": kept.len(), "total": 3000, "unit": "items" }), "{t}");
+    let note = t["note"].as_str().unwrap();
+    assert!(note.contains(&format!("kept {} of 3000 records (items)", kept.len())), "{note}");
+    let whole = t["whole"].as_str().expect("the whole answer is kept");
+    assert!(note.contains(whole) && !note.contains("left_out"), "{note}");
+    let all: Value = serde_json::from_slice(&std::fs::read(whole).unwrap()).unwrap();
+    assert_eq!(all["items"].as_array().unwrap().len(), 3000);
+    assert_eq!(super::asks::tests::events(&home, r["ask"].as_str().unwrap())[1]["outcome"], "answered_cut", "the ask's log says what the agent was handed");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// No reply of an answer is over the ceiling as the agent is handed it, whatever shape the answer or the reply around
+/// it: a call asked for the whole answer, a do that learned the page, several pages at once (each cut to the ceiling
+/// alone, over it together), a text whose characters are more than a byte each as JSON, and the same over HTTP. Each
+/// that was cut says so.
+#[test]
+fn a_reply_is_never_over_the_ceiling() {
+    let (home, rt, node, headers) = node_with_a_token("ceiling-never");
+    let items: Vec<Value> = (0..1500).map(|i| json!({ "id": i, "name": format!("item number {i}"), "about": "y".repeat(300) })).collect();
+    let post = json!({ "title": "a post", "body": "\"é\\".repeat(40_000) });
+    let site = crate::run::test_site(vec![
+        ("/api/items", 200, "application/json", json!({ "items": items }).to_string()),
+        ("/api/post", 200, "application/json", post.to_string()),
+    ]);
+    let url = |path: &str| format!("http://127.0.0.1:{site}{path}");
+    let ceiling = crate::run::REPLY_BUDGET;
+    let crate::learn::Plain::Route(listed) = crate::learn::learn_plain(&url("/api/items"), "list the items", "You") else { panic!("a JSON url is its own route") };
+    let crate::learn::Plain::Route(posted) = crate::learn::learn_plain(&url("/api/post"), "read the post", "You") else { panic!("a JSON url is its own route") };
+    let shapes = [
+        ("unbrowse_call", json!({ "route_id": listed.id, "fields": ["*"] })),
+        ("unbrowse_call", json!({ "route_id": posted.id, "fields": ["*"] })),
+        ("unbrowse_do", json!({ "goal": "list the items", "url": url("/api/items"), "fields": ["*"], "browser": "never" })),
+        ("unbrowse_do", json!({ "goal": "list the items", "pages": [url("/api/items?page=1"), url("/api/items?page=2"), url("/api/post")], "fields": ["*"], "browser": "never" })),
+    ];
+    for (n, (tool, args)) in shapes.iter().enumerate() {
+        let (bytes, r) = text_over_mcp(&rt, &node, &headers, n as u64 + 1, tool, args.clone());
+        assert!(bytes <= ceiling, "{tool} {args}: {bytes} bytes");
+        let answers: Vec<&Value> = match r["how"].as_str() {
+            Some("pages") => r["pages"].as_array().unwrap().iter().collect(),
+            Some(_) => vec![&r["result"]],
+            None => vec![&r],
+        };
+        assert!(!answers.is_empty() && answers.iter().all(|a| a["ok"] == true && !a["truncated"].is_null()), "{tool} {args}: each answer was cut and says so: {r}");
+        let cut = if r["how"] == "pages" { answers.iter().map(|a| a["outcome"].clone()).collect::<Vec<_>>() } else { vec![r["outcome"].clone()] };
+        assert!(cut.iter().all(|o| o == "answered_cut"), "{tool} {args}: {cut:?}");
+    }
+    // The quoted text is cut by what it takes as JSON, not by its characters: about a third of them fit.
+    let (_, r) = text_over_mcp(&rt, &node, &headers, 9, "unbrowse_call", json!({ "route_id": posted.id, "fields": ["*"] }));
+    let body = r["data"]["body"].as_str().unwrap().chars().count();
+    assert!(body > 5_000 && body < ceiling / 2, "{body}");
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_call").unwrap();
+    let (n, h, args) = (node.clone(), headers.clone(), json!({ "route_id": listed.id, "fields": ["*"] }).to_string());
+    let (_, Json(v)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), args.as_bytes()).await });
+    assert!(serde_json::to_vec(&v).unwrap().len() <= ceiling && v["outcome"] == "answered_cut", "{}", v["truncated"]);
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -738,6 +738,10 @@ async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Va
     unanswered.answered();
     if crate::outcome::TOOLS.contains(&p.tool) {
         asks::put(&ask.id, &mut r);
+        // The reply an agent is handed is never over the ceiling, however much the reply around its answer says.
+        if let Ok(v) = &mut r {
+            crate::run::held_to_ceiling(v);
+        }
     }
     ask.replied(asks::outcome_word(&r).as_deref());
     drop(replying);
