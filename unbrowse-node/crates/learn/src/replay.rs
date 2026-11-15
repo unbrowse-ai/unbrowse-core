@@ -446,12 +446,13 @@ pub fn replay_ledgered(
     replay_ledgered_by(graph, inputs, fetch, ledger, fills_by_body())
 }
 
-/// Whether what a replay sends is built by the body's filler (`docs/REBUILD.md`, phase 5): off unless
-/// `UNBROWSE_FILL_BODY` is set, read once. In this crate's tests the same variable sets it for the whole test run, so
-/// every replay test runs either way without being written twice.
+/// Whether what a replay sends is built by the body's filler (`docs/REBUILD.md`, phase 5): the default with the learner
+/// by example (15 November); `UNBROWSE_FILL_BODY=0` builds it the old way, kept for one release. Read once. In this
+/// crate's tests the same variable sets it for the whole test run, so every replay test runs either way without being
+/// written twice.
 pub fn fills_by_body() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("UNBROWSE_FILL_BODY").is_some())
+    *ON.get_or_init(|| std::env::var("UNBROWSE_FILL_BODY").ok().as_deref().map(str::trim) != Some("0"))
 }
 
 /// [`replay`], with the builder of what is sent chosen: `fill_body`, the body's filler.

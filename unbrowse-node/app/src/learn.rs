@@ -2499,11 +2499,38 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
 }
 
 /// Whether a learn writes its route by example where it has two walks of the page (`docs/REBUILD.md`), and a call of a
-/// route that keeps the body it was learned as runs that body (`run`): off unless `UNBROWSE_LEARN_BY_EXAMPLE` is set,
-/// read once.
+/// route that keeps the body it was learned as runs that body (`run`): the default since the A/B of 15 November (the
+/// matrix 25 of 25 by example, 16 of 25 by the classifier); `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier
+/// alone, kept for one release. Read once.
 pub(crate) fn learns_by_example() -> bool {
+    #[cfg(test)]
+    if BY_THE_CLASSIFIER.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_some())
+    *ON.get_or_init(|| std::env::var("UNBROWSE_LEARN_BY_EXAMPLE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BY_THE_CLASSIFIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds this thread to the classifier's learn (`UNBROWSE_LEARN_BY_EXAMPLE=0`) while it lives: a test of what the
+/// classifier keeps takes it on its first line.
+#[cfg(test)]
+pub(crate) struct ByTheClassifier(bool);
+
+#[cfg(test)]
+impl Drop for ByTheClassifier {
+    fn drop(&mut self) {
+        BY_THE_CLASSIFIER.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn by_the_classifier() -> ByTheClassifier {
+    ByTheClassifier(BY_THE_CLASSIFIER.with(|c| c.replace(true)))
 }
 
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
@@ -7948,6 +7975,8 @@ mod tests {
     /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
     #[test]
     fn a_select_nobody_moved_is_still_the_callers_to_choose() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
         let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;
         let done = r#"{"message":"Successfully transferred $1 from account #28329 to account #28440"}"#;
@@ -8399,6 +8428,8 @@ mod tests {
     /// (aljazeera.com's `SearchQuery`, 2026-11-11).
     #[test]
     fn a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let root = "https://www.news.example/search/gaza";
         let page = walked("GET", root, "<html></html>", true);
         let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
@@ -8506,9 +8537,10 @@ mod tests {
         assert_ne!(graph(&[&kettle], true).1, graph(&[], true).1, "a walk with records is a second sighting of the call");
     }
 
-    /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
+    /// The route `route_of` gives with the switch off (`UNBROWSE_LEARN_BY_EXAMPLE=0`, the classifier's), on this thread.
     fn as_every_caller_gets(trace: &Trace, index: usize, root: &str, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Option<String> {
-        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
+        let _classifier = by_the_classifier();
+        Some(serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
     }
 
     /// One walk ties a number the search sends to an advert's earlier reply that holds it; both walks send the same
@@ -9162,6 +9194,8 @@ mod tests {
     /// would turn the call's own `ajax=true` into an option nobody sends, and every call after into the page.
     #[test]
     fn trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/tag/lamp/?q=lamp";
         let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
         let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
@@ -10651,6 +10685,8 @@ $(document).ready(function() {
     /// item's internal id the call sends is read from that page.
     #[test]
     fn what_was_sent_from_a_page_names_the_page_by_its_address() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
             let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
             format!(
