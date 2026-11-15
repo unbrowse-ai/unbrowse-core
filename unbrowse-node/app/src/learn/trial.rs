@@ -214,11 +214,14 @@ pub(super) fn of_the_address(url: &str, in_path: &[(String, String)], asked_in_q
     gone.into_iter().filter(|(_, g)| *g == Some(true)).map(|(value, _)| value).collect()
 }
 
-/// `in_path` without the pieces the site says are its address (`of_the_address`), asked over plain HTTP. A value that
-/// was named for its place (`part1`) because the word before it was taken for a value too is named for that word.
-pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>) -> Vec<(String, String)> {
+/// `in_path` without the pieces the site says are its address (`of_the_address`), asked over plain HTTP by the
+/// browser the walk presented (`client::presenting`: the site's fingerprint sample, else `walked`, the walk's own user
+/// agent), as the route's own calls will be. A value that was named for its place (`part1`) because the word before
+/// it was taken for a value too is named for that word.
+pub(super) fn callers_own(url: &str, in_path: Vec<(String, String)>, walked: Option<&str>) -> Vec<(String, String)> {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from));
     let mut status_of = |address: &str| -> Option<u16> {
-        let mut transport = unbrowse_learn::http::ChromeFetch::new().ok()?;
+        let mut transport = unbrowse_learn::client::presenting(host.as_deref(), &store::jars_dir(), unbrowse_learn::egress::Egress::Own, walked).ok()?;
         let req = unbrowse_learn::replay::Request { method: "GET".into(), url: address.parse().ok()?, exchange: 0, headers: Vec::new(), body: None };
         unbrowse_learn::replay::Fetch::fetch(&mut transport, &req).ok().map(|got| got.status)
     };
