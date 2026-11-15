@@ -185,6 +185,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     if standing.id != route.id {
                         reply["route"]["was"] = json!(route.id);
                     }
+                    // The browser answered because this machine's runtime can't hold the route's page code: said beside
+                    // the answer, typed, as a call's reply says it.
+                    let page_code = standing.graph.steps.iter().any(|s| s.is_page_signed());
+                    if let Some(held) = held_back_beside(page_code, unbrowse_learn::sandbox::unheld()) {
+                        reply["held_back"] = held;
+                    }
                     return Ok(reply);
                 }
                 Err((_, e)) => {
@@ -851,6 +857,13 @@ pub(super) async fn network_goal(node: &Arc<Node>, a: &Agent, goal: &str, url: &
         }
     }
     Ok((None, failures, skipped))
+}
+
+/// What a reply served by the browser says beside its answer of the sandbox: for a route that needs the page's own
+/// code (`needs_page_code`) on a machine whose runtime can't hold it (`unheld`), the sandbox reader's fact and next
+/// steps (`outcome::held_back`); nothing otherwise.
+pub(super) fn held_back_beside(needs_page_code: bool, unheld: Option<unbrowse_learn::sandbox::Unheld>) -> Option<Value> {
+    unheld.filter(|_| needs_page_code).map(crate::outcome::held_back)
 }
 
 /// The site whose page taught the route. Its API call may go to a different host (for example, an Algolia endpoint).

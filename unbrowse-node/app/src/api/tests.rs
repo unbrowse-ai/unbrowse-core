@@ -2955,6 +2955,20 @@ fn a_script_hears_only_of_its_own_tabs_requests() {
     assert!(crate::browse::sent_a_request_in(&line(None), "ub"), "a program that names no tab: as before");
 }
 
+/// The run that exposed it: on a machine whose runtime can't hold page code, a page-signed route's new value was
+/// served by the browser, and the reply said nothing of why (a call of the same route says `held_back`). A reply the
+/// browser served for a route that needs the page's code says the sandbox's reader beside it; one whose route needs
+/// none, or a machine whose runtime holds it, says nothing.
+#[test]
+fn a_browser_served_answer_says_the_sandbox_held_back() {
+    use unbrowse_learn::sandbox::Unheld;
+    let held = super::goal::held_back_beside(true, Some(Unheld::TooOld)).expect("said");
+    assert_eq!(held["outcome_from"], "sandbox.too_old");
+    assert!(held["owner_can"].as_str().unwrap().contains("Node 25 or later"), "{held}");
+    assert!(super::goal::held_back_beside(false, Some(Unheld::TooOld)).is_none());
+    assert!(super::goal::held_back_beside(true, None).is_none());
+}
+
 /// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome
 /// `browser_declined`, what it declined and what would answer it, nothing to install and no route search, and next the
 /// same call letting the browser. Its code is the one an SDK raises for it, as before.
