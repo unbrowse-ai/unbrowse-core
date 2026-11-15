@@ -67,7 +67,7 @@ impl KeyStore for KeychainStore {
     }
 
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
-        self.entry.set_secret(secret).map_err(unavailable)
+        retrying(|| self.entry.set_secret(secret)).map_err(unavailable)
     }
 
     fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
@@ -78,12 +78,12 @@ impl KeyStore for KeychainStore {
         if entropy.is_empty() {
             return remove(&self.seed);
         }
-        self.seed.set_secret(entropy).map_err(unavailable)
+        retrying(|| self.seed.set_secret(entropy)).map_err(unavailable)
     }
 }
 
 fn read(entry: &keyring::Entry) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
-    match entry.get_secret() {
+    match retrying(|| entry.get_secret()) {
         Ok(secret) => Ok(Some(Zeroizing::new(secret))),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(unavailable(e)),
@@ -91,7 +91,7 @@ fn read(entry: &keyring::Entry) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreEr
 }
 
 fn remove(entry: &keyring::Entry) -> Result<(), KeystoreError> {
-    match entry.delete_credential() {
+    match retrying(|| entry.delete_credential()) {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(unavailable(e)),
     }
@@ -99,6 +99,38 @@ fn remove(entry: &keyring::Entry) -> Result<(), KeystoreError> {
 
 fn unavailable(e: keyring::Error) -> KeystoreError {
     KeystoreError::Unavailable(e.to_string())
+}
+
+/// How many times a keystore call is made before its failure is the answer. Each call opens a session of its own.
+pub const KEYSTORE_TRIES: usize = 4;
+
+/// Whether `e` is a Secret Service session whose key exchange went wrong, which another session gets past. On Linux
+/// every keystore call opens a session with a fresh Diffie-Hellman key pair, and about one in a hundred of them fails
+/// on the Deck's ksecretd (measured, UNB-146): a public key with a zero first byte is sent one byte short, which
+/// ksecretd refuses ("Client public key size is invalid"); a shared secret with a zero first byte is hashed by
+/// ksecretd without it, so the reply is sealed under another key ("Crypto error: Unpad Error"); and about one in six
+/// hundred is sealed under another key for no reason seen from here. None of these says anything about the item.
+pub fn is_handshake_fault(e: &keyring::Error) -> bool {
+    match e {
+        keyring::Error::PlatformFailure(inner) => {
+            let said = inner.to_string();
+            said.contains("Client public key size is invalid") || said.starts_with("Crypto error")
+        }
+        _ => false,
+    }
+}
+
+/// `op`, made again (up to [`KEYSTORE_TRIES`] times in all) while it fails on a session's key exchange
+/// ([`is_handshake_fault`]); any other answer, kept item, missing item or refusal, is returned at once. A call to the
+/// keystore that fails this way one time in a hundred fails four times running about once in a hundred million.
+pub fn retrying<T>(mut op: impl FnMut() -> keyring::Result<T>) -> keyring::Result<T> {
+    let mut tries = 1;
+    loop {
+        match op() {
+            Err(e) if tries < KEYSTORE_TRIES && is_handshake_fault(&e) => tries += 1,
+            answer => return answer,
+        }
+    }
 }
 
 /// A file only its owner can read (mode 0600), for a dev build's test identity on a local devnet. A rebuilt dev
@@ -327,6 +359,57 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("root.key"), dir.join("linked.key")).unwrap();
         assert!(linked.get().is_err(), "a link in a key's place is refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn platform(said: &str) -> keyring::Error {
+        keyring::Error::PlatformFailure(said.to_string().into())
+    }
+
+    /// The two faults ksecretd gives on a bad key exchange (UNB-146), word for word as keyring shows them, are made
+    /// again with a new session; the answer after is the one returned.
+    #[test]
+    fn a_failed_key_exchange_is_made_again() {
+        for said in ["DBus error: Client public key size is invalid", "Crypto error: Unpad Error"] {
+            let mut calls = 0;
+            let got = retrying(|| {
+                calls += 1;
+                if calls < 3 { Err(platform(said)) } else { Ok("secret".to_string()) }
+            });
+            assert_eq!(got.unwrap(), "secret", "{said}");
+            assert_eq!(calls, 3, "{said}");
+        }
+    }
+
+    /// A fault that keeps happening is still said, after [`KEYSTORE_TRIES`] calls, not hidden or looped on.
+    #[test]
+    fn a_key_exchange_that_keeps_failing_is_said_after_four_tries() {
+        let mut calls = 0;
+        let got: keyring::Result<()> = retrying(|| {
+            calls += 1;
+            Err(platform("Crypto error: Unpad Error"))
+        });
+        assert!(matches!(got, Err(keyring::Error::PlatformFailure(_))));
+        assert_eq!(calls, KEYSTORE_TRIES);
+    }
+
+    /// Anything else is the keystore's answer and is returned at once: a missing item, a locked store, another
+    /// platform failure.
+    #[test]
+    fn other_answers_are_not_made_again() {
+        let answers: Vec<fn() -> keyring::Error> = vec![
+            || keyring::Error::NoEntry,
+            || keyring::Error::NoStorageAccess("Secret Service: object locked".to_string().into()),
+            || keyring::Error::PlatformFailure("No DBus session or Secret Service provider found".to_string().into()),
+        ];
+        for make in answers {
+            let mut calls = 0;
+            let got: keyring::Result<()> = retrying(|| {
+                calls += 1;
+                Err(make())
+            });
+            assert!(got.is_err());
+            assert_eq!(calls, 1, "{}", make());
+        }
     }
 
     /// Reports this machine's real OS keystore round-trip. Ignored in CI (no keystore there); run by hand on a box
