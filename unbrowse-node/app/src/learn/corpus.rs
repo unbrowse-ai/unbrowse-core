@@ -529,3 +529,53 @@ fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
     assert_eq!(learned.inputs, vec!["q".to_string()]);
     assert!(learned.fields.iter().any(|f| f == "results[].title"), "the records' names are handed back: {:?}", learned.fields);
 }
+
+/// Arm B over the corpus: for every site walked twice, the route the learner keeps from the first walk alone, and what
+/// a confirming browse would say of it where the second walk is the browser's walk for the agent's next value
+/// (`confirm::as_a_kept_walk_says`: the route's answer is the second walk's recording of the same call). Beside it the
+/// call each walk alone picks. Prints one line a site and the counts; it judges nothing: a person reads whether an
+/// agreed route answers what was asked. `UNBROWSE_CORPUS` as above.
+#[test]
+fn what_a_confirming_browse_says_of_each_route_learned_from_one_walk() {
+    let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
+    store::scratch_home("corpus-confirm");
+    let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, String, Trace)>> = Default::default();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
+    dirs.sort_by_key(|d| std::fs::metadata(d.join("case.json")).and_then(|m| m.modified()).ok());
+    for dir in dirs {
+        let Ok(case) = std::fs::read_to_string(dir.join("case.json")).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string())) else { continue };
+        let said = |key: &str| case.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let Some(capture) = std::fs::read_dir(&dir).ok().and_then(|d| d.flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "jsonl"))) else { continue };
+        let Some(trace) = capture.file_stem().and_then(|s| s.to_str()).and_then(|s| trace_from_walk(&dir, s)) else { continue };
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        by_site.entry(said("site")).or_default().push((name, said("url"), said("goal"), trace));
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for (site, walks) in &by_site {
+        let [(case, url, goal, first), (_, other_url, _, second), ..] = &walks[..] else { continue };
+        let mut trace = first.clone();
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        let view = view_of("corpus", url, &walked_site(&trace.exchanges, &host), &trace, 0);
+        let (in_path, _) = path_inputs(url, goal, &trace);
+        let query_values = asked_values(url, &in_path);
+        let scores = rule_scores(&trace, &view, goal, &query_values, &[]);
+        let shown = page_shown(&trace.exchanges, url, &[]);
+        let passes = |i: usize| may_answer(&trace, i, goal, url, &query_values, &shown, &view.site);
+        let Some((index, _, _)) = walk_pick(&trace, &view, goal, &query_values, scores, &passes, None) else {
+            *counts.entry("no pick".into()).or_default() += 1;
+            println!("{site} ({case}): no pick");
+            continue;
+        };
+        trace.inputs = walk_inputs(url, &in_path);
+        let Ok(route) = route_of(&trace, index, goal, url, true, &[], &[]) else { continue };
+        // The agent's next value: the second walk's, by the route's input names.
+        let (other_path, _) = path_inputs(other_url, goal, second);
+        let given: HashMap<String, String> = walk_inputs(other_url, &other_path).into_iter().filter(|i| route.inputs.iter().any(|r| r.name == i.name)).map(|i| (i.name, i.value)).collect();
+        let verdict = confirm::as_a_kept_walk_says(&trace, &route, second, &given);
+        let picked = &trace.exchanges[index];
+        *counts.entry(verdict.word().into()).or_default() += 1;
+        let keys: Vec<String> = picked.url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+        println!("{site} ({case}): {} {}{} [{}] -> {}{}", picked.method, picked.url.host_str().unwrap_or_default(), picked.url.path(), keys.join(","), verdict.word(), verdict.why().map(|w| format!(": {w}")).unwrap_or_default());
+    }
+    println!("confirm over the corpus: {counts:?}");
+}
