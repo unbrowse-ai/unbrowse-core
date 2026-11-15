@@ -434,6 +434,8 @@ class UnbrowseNode:
         *,
         browser: Optional[str] = None,
         fields: Optional[Sequence[str]] = None,
+        wait_ms: Optional[int] = None,
+        ask: Optional[str] = None,
     ) -> PagesResult:
         """Several pages at once, each done as ``do`` does one url, side by side on the node.
 
@@ -442,7 +444,20 @@ class UnbrowseNode:
         site's other pages (another coin's, item's or user's) in one call each. Each answer is cut to how it went, its
         time and its data; a page that needs clicks or typing says so (``how == "browse"``) and isn't opened: ask
         ``do`` for it alone. At most 100 pages. ``browser`` and ``fields`` are as for ``do``.
+
+        The batch is one ask (``ask``) and each page an ask of its own (each page's ``ask``). Answered within ``wait_ms``
+        (the node's 40 s unsaid) while pages are still being learned, it says ``still_working``, with the pages answered
+        so far and the rest ``how == "working"``, listed in ``pending``: ``do_pages("", [], ask=r.ask)`` collects the
+        whole batch, and ``do("", ask=page.ask)`` that page alone.
         """
+        if ask:
+            collect: Dict[str, Any] = {"ask": ask, "session": self.session}
+            if wait_ms is not None:
+                collect["wait_ms"] = int(wait_ms)
+            r = self._primitive("unbrowse_do", collect)
+            if (r or {}).get("how") != "pages":
+                raise error_for("this ask is not a batch of pages: collect it with do", 0, "unsupported")
+            return PagesResult.of(r)
         if browser not in (None, "auto", "if_present", "never"):
             raise ValueError(f"browser is auto, if_present or never, not {browser!r}")
         asked: List[Dict[str, Any]] = []
@@ -461,6 +476,8 @@ class UnbrowseNode:
             args["browser"] = browser
         if fields:
             args["fields"] = list(fields)
+        if wait_ms is not None:
+            args["wait_ms"] = int(wait_ms)
         r = self._primitive("unbrowse_do", args)
         if (r or {}).get("how") != "pages":
             raise error_for("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported")

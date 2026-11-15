@@ -578,7 +578,7 @@ export type OwnerNodes = {
 export type OwnerReach = "watching" | "can_open" | "off";
 export type PageAnswer = {
   url: string;
-  how: "called" | "learned" | "network" | "browse" | "error";
+  how: "called" | "learned" | "network" | "browse" | "error" | "working";
   ms: number;
   ok: boolean;
   route_id?: string;
@@ -591,6 +591,7 @@ export type PageAnswer = {
   outcome_from?: string;
   next?: Next;
   route_failed?: RouteFailure;
+  ask?: string;
 };
 export type Passkey = {
   id: string;
@@ -877,7 +878,7 @@ export interface AgentPrimitives {
       goal?: string;
       /** How long to wait for the answer, in milliseconds (default 45000, at most 300000). When the node is still working then (learning the page, waiting for the site's browser), it answers outcome still_working with ask and next, and the work goes on: call unbrowse_do with that ask to collect the answer. */
       wait_ms?: number;
-      /** The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already. */
+      /** The ask a still_working reply named, or a page's of several: collects its answer (waiting again, up to wait_ms, while the work goes on; a batch's ask collects the whole batch). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already. */
       ask?: string;
       /** A page that does it, e.g. https://hn.algolia.com/?q=rust. Needed only when no route does it yet; its query values become inputs. */
       url?: string;
@@ -887,7 +888,7 @@ export interface AgentPrimitives {
       session?: string;
       /** Fields of the answer to get besides the ones a call hands back by default, by the paths in the result's fields.more (e.g. ["items[].rating"]; a path ending in a list or an object brings all of it), or ["*"] for the whole answer. By default a call hands back the fields its goal names and each record's name, and lists the rest in fields.more: ask only for what you need. */
       fields?: string[];
-      /** Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100. */
+      /** Several pages at once, in place of url, e.g. [{"url": "https://example.com/prices/bitcoin"}, {"url": "https://example.com/prices/ether"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The batch is one ask and each page an ask of its own, named in each entry's ask. The reply comes within wait_ms (40 seconds unsaid): pages still being learned then are entries with how: working and are listed in pending, and the reply says still_working with the pages answered so far; the work goes on. Call unbrowse_do with the reply's ask (as in next) to collect the whole batch, or with a page's own ask to collect that page alone; an unbrowse_do of that page alone joins its walk. At most 100. */
       pages?: { url: string; goal?: string; inputs?: Record<string, string> }[];
       /** Whether this may use the node's browser. auto (the default): when the goal needs it, fetched first if the node lacks it and its owner lets it. if_present: only a browser the node has already. never: only a route, another contributor's route or a plain request. When the goal needs a browser the node lacks, the answer is the error browser_missing (outcome browser_missing), saying what's missing and how to get it; when it needs one this rules out, the same error says it was declined (outcome browser_declined, declined: true), with nothing to install and next the same call with browser auto. */
       browser?: "auto" | "if_present" | "never";

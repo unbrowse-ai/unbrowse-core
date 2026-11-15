@@ -378,7 +378,8 @@ class NetworkEntry:
 class PageAnswer:
     """One page's answer among several (``do_pages``): ``how`` it went (called, learned, network, browse, error), its
     time, and its ``data``, or why it has none. A page that needs clicks or typing (``browse``) isn't opened: ask
-    ``do`` for it alone."""
+    ``do`` for it alone. One still being learned when the reply came is ``working``: its ``ask`` collects it alone
+    (``do("", ask=page.ask)``), and a ``do`` of the page alone joins its walk."""
 
     url: str
     how: str
@@ -389,13 +390,16 @@ class PageAnswer:
     error: Optional[str] = None
     why: Optional[str] = None
     route_failed: Optional[RouteFailure] = None
+    ask: Optional[str] = None
+    """The page's own ask; None from an older node."""
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "PageAnswer":
         f = d.get("route_failed")
         failed = RouteFailure(route_id=str(f.get("route_id", f.get("entry_id", ""))), error=f.get("error") if isinstance(f.get("error"), str) else None) if f else None
         return cls(url=d.get("url") or "", how=d.get("how") or "", ms=int(d.get("ms") or 0), ok=d.get("ok") is True, route_id=d.get("route_id"),
-                   data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed)
+                   data=d.get("data"), error=d.get("error") if isinstance(d.get("error"), str) else None, why=d.get("why"), route_failed=failed,
+                   ask=d.get("ask") if isinstance(d.get("ask"), str) else None)
 
 
 @dataclass
@@ -409,6 +413,10 @@ class PagesResult:
     fields: Dict[str, List[AnswerField]]
     pending: List[str] = field(default_factory=list)
     """Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them."""
+    ask: Optional[str] = None
+    """The batch's ask: ``do_pages("", [], ask=r.ask)`` collects the whole batch. None from an older node."""
+    still_working: bool = False
+    """Whether pages were still being learned when the reply came (``outcome == "still_working"``)."""
 
     @classmethod
     def of(cls, d: Dict[str, Any]) -> "PagesResult":
@@ -421,6 +429,8 @@ class PagesResult:
                 for k, v in (d.get("fields") or {}).items()
             },
             pending=[str(u) for u in d.get("pending") or []],
+            ask=d.get("ask") if isinstance(d.get("ask"), str) else None,
+            still_working=d.get("outcome") == "still_working",
         )
 
 

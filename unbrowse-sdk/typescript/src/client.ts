@@ -421,14 +421,22 @@ export class UnbrowseNode {
    * first, so a route learned there answers the site's other pages (another coin's, item's or user's) in one call
    * each. Each answer is cut to how it went, its time and its data; a page that needs clicks or typing says so
    * (`how: "browse"`) and isn't opened: ask `do` for it alone. At most 100 pages.
+   *
+   * The batch is one ask (`ask`) and each page an ask of its own (each page's `ask`). Answered within `waitMs` (the
+   * node's 40 s unsaid) while pages are still being learned, it says `stillWorking`, with the pages answered so far and
+   * the rest `how: "working"`, listed in `pending`: `doPages("", [], { ask })` collects the whole batch, and
+   * `do("", { ask: page.ask })` that page alone.
    */
   async doPages<T = Json>(goal: string, pages: PageAsk[], opts: DoPagesOptions = {}): Promise<PagesResult<T>> {
     const asked = pages.map((p) => (typeof p === "string" ? { url: p } : { url: p.url, ...(p.goal && { goal: p.goal }), ...(p.inputs && { inputs: inputStrings(p.inputs) }) }));
-    const r = await this.primitive(
-      "unbrowse_do",
-      { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }) },
-      opts.signal,
-    );
+    const waitMs = opts.waitMs === undefined ? {} : { wait_ms: Math.trunc(opts.waitMs) };
+    const r = opts.ask
+      ? await this.primitive("unbrowse_do", { ask: opts.ask, session: this.session, ...waitMs }, opts.signal)
+      : await this.primitive(
+          "unbrowse_do",
+          { goal, pages: asked, inputs: inputStrings(opts.inputs ?? {}), session: this.session, ...(opts.browser && opts.browser !== "auto" && { browser: opts.browser }), ...(opts.fields?.length && { fields: opts.fields }), ...waitMs },
+          opts.signal,
+        );
     if (r.how !== "pages") throw errorFor("this node is from before do's pages: update it, or ask for each page with do", 0, "unsupported");
     return {
       ms: r.ms,
@@ -443,9 +451,12 @@ export class UnbrowseNode {
         error: p.error ?? null,
         why: p.why ?? null,
         routeFailed: toFailure(p.route_failed),
+        ask: p.ask ?? null,
       })),
       fields: Object.fromEntries(Object.entries(r.fields).map(([id, f]) => [id, f.map((x) => ({ path: x.path, kind: x.kind, ...(x.example !== undefined && { example: x.example }) }))])),
       pending: r.pending ?? [],
+      ask: r.ask ?? null,
+      stillWorking: r.outcome === "still_working",
     };
   }
 

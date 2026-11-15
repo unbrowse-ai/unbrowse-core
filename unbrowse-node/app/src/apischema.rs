@@ -140,12 +140,13 @@ pub fn types() -> Map<String, Value> {
                     "fields": { "type": "object", "additionalProperties": list(r("AnswerField")) }, "pending": list(s()), "note": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "ask": s() }), &["ms", "count", "pages", "fields"], true),
             ] }),
         ),
-        // One page of several asked at once (`do_pages`).
+        // One page of several asked at once (`do_pages`), naming its own ask; one still being done says how: working.
         (
             "PageAnswer",
             obj(
-                json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error"]), "ms": int(), "ok": yes(), "route_id": s(), "data": {},
-                    "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "route_failed": r("RouteFailure") }),
+                json!({ "url": s(), "how": one_of(&["called", "learned", "network", "browse", "error", "working"]), "ms": int(), "ok": yes(), "route_id": s(), "data": {},
+                    "error": s_null(), "truncated": or_null(r("Truncated")), "fields": list(r("AnswerField")), "why": s(), "outcome": r("Outcome"), "outcome_from": s(), "next": r("Next"), "route_failed": r("RouteFailure"),
+                    "ask": s() }),
                 &["url", "how", "ms", "ok"],
             ),
         ),
