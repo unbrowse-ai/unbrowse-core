@@ -82,12 +82,14 @@ pub struct Step {
 }
 
 fn step(what: &str, argv: &[&str]) -> Step {
-    Step { what: what.into(), argv: argv.iter().map(|s| s.to_string()).collect(), stdin: None, make: true }
+    Step {
+ what: what.into(), argv: argv.iter().map(|s| s.to_string()).collect(), stdin: None, make: true }
 }
 
 /// `s`, safe to run again on a user that is there already.
 fn again(s: Step) -> Step {
-    Step { make: false, ..s }
+    Step {
+ make: false, ..s }
 }
 
 /// The agent user's login shell: none.
@@ -170,7 +172,8 @@ pub fn install_steps(os: Os, owner: &str, env: &str, mac_id: Option<u32>) -> Res
     let home_s = home.to_string_lossy().to_string();
     let env_path = home.join(ENV_FILE).to_string_lossy().to_string();
     // The settings file is written by the agent user itself, from stdin, private from its first byte.
-    let write_env = |argv: Vec<String>| Step { what: format!("write the agent's settings to {env_path}, readable by {NAME} alone"), argv, stdin: Some(env.to_string()), make: false };
+    let write_env = |argv: Vec<String>| Step {
+ what: format!("write the agent's settings to {env_path}, readable by {NAME} alone"), argv, stdin: Some(env.to_string()), make: false };
     let sudoers = Step {
         what: format!("let {owner} run programs as {NAME} with no password ({SUDOERS}, checked with visudo first)"),
         argv: ["sudo", "sh", "-c", "umask 337 && cat > \"$1.new\" && visudo -cf \"$1.new\" && mv \"$1.new\" \"$1\"", "sh", SUDOERS].iter().map(|s| s.to_string()).collect(),

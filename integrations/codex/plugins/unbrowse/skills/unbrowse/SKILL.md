@@ -169,6 +169,23 @@ unbrowse_browse  do: ["fill", "@e15", "vault:card:visa:name"]
   to the route's own site.
 - A card the vault doesn't have: the owner adds it (`unbrowse vault card add <label>`); you never do.
 
+## When a page asks a person (a check, a queued page)
+
+When `unbrowse_browse` says the page needs the owner and the check is one you can see — a checkbox, an image grid, a
+slider, a queued page — meet it yourself with `unbrowse_challenge`: the node shows you the page as a picture and takes
+one step at a time.
+
+```
+unbrowse_challenge  action: "look", url: "https://example.com/verify"
+unbrowse_challenge  action: "click", x: 120, y: 88
+unbrowse_challenge  action: "drag", x: 40, y: 120, to_x: 220, to_y: 120
+unbrowse_challenge  action: "done"
+```
+
+Every reply is the page again: `image` (a path to the picture, at `w` x `h` CSS pixels), its `text`, and `asks` — the
+page's own answer to whether it still asks. Read the picture after every step, and stop when `asks` is false. Ask the
+owner only for what a picture cannot settle: a password, a one-time code.
+
 ## When the page needs the owner
 
 Some pages only the owner can get past: a sign-in the vault has no login for, a two-step code the vault has no key
@@ -199,6 +216,7 @@ commands on that site wait. Say plainly what you need in the ask: it is what the
 unb do search Hacker News stories --url "https://hn.algolia.com/?q=rust"
 unb do search Hacker News stories q=tauri
 unb browse fill @e8 vault:github.com:me     # the node's browser by hand; --site picks the site's browser
+unb challenge look --url https://example.com/verify   # the page as a picture; then click x y, drag, type, done
 unb logins
 unb search hn stories
 unb call <route id> q=tauri

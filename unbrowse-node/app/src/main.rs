@@ -35,6 +35,8 @@ mod owner_nodes;
 mod earnings;
 mod passkey;
 mod peers;
+#[cfg(test)]
+mod primitives;
 mod rank;
 mod recipe;
 mod report;
@@ -45,6 +47,7 @@ mod run;
 mod setups;
 mod share;
 mod socket;
+mod challenge;
 mod store;
 mod telemetry;
 mod terms;
@@ -137,14 +140,38 @@ fn open_identity(store: &dyn KeyStore) -> Result<IdentityView, String> {
 /// rebuild of a dev binary, and the first read moves the old Keychain item into the file so the identity stays the
 /// same. A Linux machine with no desktop session has no Secret Service to keep the key, so it is kept the same way;
 /// once that file exists it is the key, so the identity never moves between the two.
+///
+/// A file is chosen before a keychain item is made: a home of the node's own (a scratch `UNBROWSE_HOME`, a test's)
+/// has no default keychain to make one in, and making one to find that out would refuse a node that never needed it.
 fn root_store() -> Result<Box<dyn KeyStore + Send + Sync>, String> {
-    let keychain = KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
     if root_in_file() {
         let file = if DEV { store::home().join("devnet").join("root.key") } else { store::home().join("root.key") };
-        let migrate = takes_keychain_key(&store::home(), &account_home()).then_some(keychain);
+        // The old item is taken over only from the owner's own folder: reading it is a convenience, so a keychain
+        // that can't be opened here is passed over rather than refusing the file the key is already in.
+        let migrate = if takes_keychain_key(&store::home(), &account_home()) {
+            match KeychainStore::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+                Ok(keychain) => Some(keychain),
+                Err(e) => {
+                    eprintln!("unbrowse-node: reading the system's keystore: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         return Ok(Box::new(FileStore::new(file, migrate)));
     }
-    Ok(Box::new(keychain))
+    // A folder of the node's own can't always reach the keystore: say what else it can do.
+    let hint = if takes_keychain_key(&store::home(), &account_home()) { "" } else { " (a node in a folder of its own can keep its key in a file instead: UNBROWSE_ROOT_KEY_FILE=1)" };
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &root_account()).map_err(|e| format!("{e}{hint}"))?))
+}
+
+/// This node's keystore account (`keychain_account`), its folder made first: a folder is named as the system resolves
+/// it, and one not there yet would be named one way on its first run and another on every run after.
+fn root_account() -> String {
+    let home = store::home();
+    let _ = unbrowse_files::private::dir_at(&home);
+    keychain_account(&home, &account_home())
 }
 
 const HEADLESS_ON: &str = "on: nothing opens a window; a walk that would need one answers how: browse or says why it can't";
@@ -179,14 +206,69 @@ fn takes_keychain_key(home: &std::path::Path, user_home: &std::path::Path) -> bo
     home == user_home.join(".unbrowse")
 }
 
-/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, or a Linux machine
-/// with no Secret Service to keep it (and, once that file exists, always there).
+/// Whether the node keeps its root key in a file rather than the system's keystore: a dev build, a node in a folder of
+/// its own (a scratch `UNBROWSE_HOME`) that already holds the key's file or whose owner asked for one
+/// (`UNBROWSE_ROOT_KEY_FILE=1`), or a Linux machine with the key's file already there or no Secret Service to keep it.
 fn root_in_file() -> bool {
     // Decided once a run: on Linux the answer reads the keystore, and the vault asks on every sign-in. A file is used
     // when one is already there, or when the keystore can't round-trip a secret (it corrupts the key, or is absent) --
     // otherwise the node would write a root key it can never read back, with no way to notice or recover.
     static IN_FILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_FILE.get_or_init(|| DEV || (cfg!(target_os = "linux") && (store::home().join("root.key").exists() || !KeychainStore::reliable(KEYCHAIN_SERVICE))))
+    *IN_FILE.get_or_init(|| {
+        // A folder that isn't the owner's own (`~/.unbrowse`) has a keystore account of its own (`keychain_account`),
+        // and may keep its key in itself instead: a machine with no default keychain in that folder refuses the
+        // keystore outright. A plain file is a weaker place for a real key, so a release build does that only when
+        // asked, or when the file is already there.
+        let the_owners = takes_keychain_key(&store::home(), &account_home());
+        let asked = std::env::var("UNBROWSE_ROOT_KEY_FILE").is_ok_and(|v| v.trim() == "1");
+        let file = store::home().join("root.key");
+        let has_file = file.exists();
+        let in_file = root_goes_in_a_file(DEV, the_owners, asked, has_file, cfg!(target_os = "linux"), || cfg!(target_os = "linux") && !KeychainStore::reliable(KEYCHAIN_SERVICE));
+        if let Some(warning) = ignored_key_file(DEV, the_owners, has_file, in_file, &file) {
+            eprintln!("unbrowse-node: {warning}");
+        }
+        in_file
+    })
+}
+
+/// The rule `root_in_file` decides by. A dev build's key is always a file. A release build's is in the system's
+/// keystore, where another process of this user can't simply read or replace it, except: in a folder of the node's
+/// own, where a key's file already there (`has_file`) is the key, as is one its owner asked for (`asked`); on Linux,
+/// where a file already there is the key in the owner's folder too (it is where a machine with no keystore keeps
+/// it); and on a machine with no keystore to keep it (`no_keystore`). In the owner's own folder off Linux the
+/// keystore wins over a file: a file there could be anyone's (`ignored_key_file`).
+fn root_goes_in_a_file(dev: bool, the_owners: bool, asked: bool, has_file: bool, linux: bool, no_keystore: impl FnOnce() -> bool) -> bool {
+    dev || (!the_owners && (asked || has_file)) || (linux && has_file) || no_keystore()
+}
+
+/// What the node says of a root key's file it passes over: in the owner's own folder, where the keystore keeps the
+/// key (`root_goes_in_a_file`), a `root.key` is not the key. Said once a run and by the file's path, so a key an
+/// earlier build left there is found rather than lost.
+fn ignored_key_file(dev: bool, the_owners: bool, has_file: bool, in_file: bool, file: &std::path::Path) -> Option<String> {
+    (!dev && the_owners && has_file && !in_file).then(|| {
+        format!(
+            "{} is not this node's key and is not read: the key is the one in the system's keystore. Any program of yours can write that file, so it is never taken as the key here. If it holds a key you want (an earlier build kept one there), back it up before you remove it",
+            file.display()
+        )
+    })
+}
+
+/// The keystore account a node in `home` keeps its root key under. The owner's own folder (`~/.unbrowse`) keeps the
+/// account it always had. The keystore's item is one per account, not per folder, so any other folder gets an account
+/// of its own, named for the folder as the system resolves it: a node there is never the owner's node under a second
+/// name, and nothing it writes or replaces is an item of the owner's.
+fn keychain_account(home: &std::path::Path, user_home: &std::path::Path) -> String {
+    if takes_keychain_key(home, user_home) {
+        return KEYCHAIN_ACCOUNT.to_string();
+    }
+    use sha2::Digest;
+    let at = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    format!("{KEYCHAIN_ACCOUNT}@{}", hex::encode(&sha2::Sha256::digest(at.to_string_lossy().as_bytes())[..8]))
+}
+
+/// The keystore account a restore keeps the key it replaced under: beside the root key's own.
+fn replaced_account(account: &str, previous: &str) -> String {
+    format!("{account}.replaced.{previous}")
 }
 
 /// Where the vault keeps logins' secrets: beside the root key (`vault::Keep`). Sealing needs the root key; the
@@ -613,7 +695,7 @@ fn aside(previous: &unbrowse_core::Address) -> Result<Box<dyn KeyStore>, unbrows
         let dir = if DEV { store::home().join("devnet") } else { store::home() };
         return Ok(Box::new(FileStore::new(dir.join(format!("root.key.replaced.{previous}")), None)));
     }
-    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &format!("{KEYCHAIN_ACCOUNT}.replaced.{previous}"))?))
+    Ok(Box::new(KeychainStore::new(KEYCHAIN_SERVICE, &replaced_account(&root_account(), &previous.to_string()))?))
 }
 
 fn restored(done: unbrowse_core::Restored) -> RestoreView {
@@ -3123,6 +3205,7 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("card", 3) if a(1) == "add" => card_add_cli(a(2)),
         ("card", 2 | 3) if a(1) == "codes" => card_codes_cli(args.get(2).map(String::as_str)),
+        ("card", 2 | 3) if a(1) == "approver" => card_approver_cli(args.get(2).map(String::as_str)),
         ("card", 2) if a(1) == "limits" => cli_vault_keep().map(|k| {
             for l in vault::card_limits(&k) {
                 println!("{} on {}: {} a payment, {} a day, {} today", l.card, l.site, l.per_payment, l.per_day, l.spent);
@@ -3151,7 +3234,7 @@ fn vault_cli(args: &[String]) -> i32 {
         }
         ("import", 2) => read_input(a(1)).and_then(|text| vault_import_cli(&text, a(1))),
         _ => {
-            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) (a site's cookies: `unbrowse-node session import`)");
+            eprintln!("usage: unbrowse-node vault list | add <site> <account> [--stored] | remove <site> <account> | rotate <site> <account> | code <site> <account> | import <export | -> | card add <label> | card remove <label> | card codes [on | off] (keep cards' security codes, which card rules (PCI DSS) forbid keeping after a payment is authorised; off by default) | card approver [sdk | dialog] (who approves a card payment: the dialog, or also the owner SDK, such as the daemon hub's Telegram bot; dialog by default) (a site's cookies: `unbrowse-node session import`)");
             return 2;
         }
     };
@@ -3232,6 +3315,28 @@ fn card_codes_cli(on: Option<&str>) -> Result<(), String> {
         println!("Forgot the security code of {}.", c.forgotten.join(", "));
     }
     println!("{}", vault::KEEPING_CODES_COSTS);
+    Ok(())
+}
+
+/// `vault card approver [sdk | dialog]`: who approves a card payment an agent waits on (`owner_dialog::PaymentApprover`).
+/// `sdk` is asked about in the node's dialog (or by passphrase) every time, even with the key in a file, where the
+/// shell's other owner steps ask nothing: it is a standing yes for payments to come, and the owner's own presence is
+/// what turns it on, not a token or a shell an agent can reach. `dialog` asks nothing.
+fn card_approver_cli(to: Option<&str>) -> Result<(), String> {
+    let keys = root_store()?;
+    if let Some(to) = to {
+        if !matches!(to, "sdk" | "dialog") {
+            return Err(format!("{to}: say sdk or dialog"));
+        }
+        if let Some(question) = commands::asks_the_owner("payment_approver", &serde_json::json!({ "approver": to })) {
+            owner_dialog::ask_blocking(keys.as_ref(), &question)?;
+        }
+        owner_dialog::set_payment_approver(keys.as_ref(), to, "You")?;
+    }
+    match owner_dialog::payment_approver(Some(keys.as_ref())).approver {
+        "sdk" => println!("Card payments an agent waits on can be approved through the owner SDK without the dialog (the daemon hub's Telegram bot asks you on your phone). Every other owner question still opens the dialog. `vault card approver dialog` turns it off."),
+        _ => println!("Card payments an agent waits on are approved in the node's dialog on this screen, or by passphrase. `vault card approver sdk` lets the owner SDK approve them too (the daemon hub's Telegram bot), after your yes in the dialog."),
+    }
     Ok(())
 }
 
@@ -4016,6 +4121,8 @@ fn main() {
         // fetched the first time something needs it (`browsers::ensure`) or by `unbrowse browser install`, and the
         // node serves everything else without it.
         browsers::apply();
+        // The owner's per-site egress pins: the browser and the browserless calls leave through one address each.
+        store::apply_proxies();
         update::run(node.clone());
         // The first Keychain read can wait on a macOS dialog for as long as the owner takes, so it runs on its own
         // thread and nothing else holds for it.
@@ -4437,6 +4544,86 @@ mod tests {
         let scratch = std::path::Path::new("/tmp/not-the-owner");
         assert!(!takes_keychain_key(&scratch.join(".unbrowse"), &account_home()), "a home under a scratch $HOME");
         assert!(takes_keychain_key(&real.join(".unbrowse"), &account_home()));
+    }
+
+    /// A release node keeps its root key in the system's keystore wherever its folder is. A plain file is for a dev
+    /// build, for a machine with no keystore to keep it, and for a folder of the node's own whose owner asked for one
+    /// (`UNBROWSE_ROOT_KEY_FILE=1`); asking never moves the owner's own folder's key out of the keystore.
+    #[test]
+    fn a_release_node_keeps_its_root_key_in_the_keystore_unless_asked() {
+        let kept = || false;
+        assert!(!root_goes_in_a_file(false, false, false, false, false, kept), "a folder of its own, not asked");
+        assert!(root_goes_in_a_file(false, false, true, false, false, kept), "a folder of its own, asked");
+        assert!(!root_goes_in_a_file(false, true, false, false, false, kept), "the owner's folder");
+        assert!(!root_goes_in_a_file(false, true, true, false, false, kept), "the owner's folder, asked");
+        assert!(root_goes_in_a_file(false, true, false, false, true, || true), "no keystore to keep it");
+        // A dev build is as it was: a file, wherever it runs and whatever was asked.
+        for (the_owners, asked) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(root_goes_in_a_file(true, the_owners, asked, false, false, kept));
+        }
+    }
+
+    /// In the owner's own folder the keystore keeps the key, and a `root.key` lying there does not take its place: any
+    /// program of this user can write that file, with no prompt, and a node that read it would run as whoever wrote
+    /// it. The file is passed over out loud, by its path, so a key an earlier build left there is not lost quietly.
+    /// On Linux the file is the key there too, as it always was: that is where a machine with no keystore keeps it.
+    #[test]
+    fn in_the_owners_folder_the_keystore_wins_over_a_key_file_and_says_so() {
+        let kept = || false;
+        let file = std::path::Path::new("/Users/someone/.unbrowse/root.key");
+        let in_file = root_goes_in_a_file(false, true, false, true, false, kept);
+        assert!(!in_file, "a file in the owner's folder took the keystore's place");
+        let said = ignored_key_file(false, true, true, in_file, file).expect("the file is passed over out loud");
+        assert!(said.contains("/Users/someone/.unbrowse/root.key"), "{said}");
+        // Nothing to say where no file is passed over: none there, or the file is the key.
+        assert_eq!(ignored_key_file(false, true, false, false, file), None);
+        assert!(root_goes_in_a_file(false, true, false, true, true, kept), "the owner's folder on Linux");
+        assert_eq!(ignored_key_file(false, true, true, true, file), None);
+        assert_eq!(ignored_key_file(true, true, true, true, file), None, "a dev build's key is another file");
+    }
+
+    /// In a folder of the node's own a root key's file already there is the key, asked for or not, on every system: a
+    /// node that turned from it to the keystore would come up as someone else with its key still on disk.
+    #[test]
+    fn in_a_folder_of_its_own_a_key_file_already_there_is_the_key() {
+        let kept = || false;
+        for linux in [false, true] {
+            let in_file = root_goes_in_a_file(false, false, false, true, linux, kept);
+            assert!(in_file, "a folder of its own with its key's file (linux: {linux})");
+            assert_eq!(ignored_key_file(false, false, true, in_file, std::path::Path::new("/tmp/scratch-a/root.key")), None);
+        }
+    }
+
+    /// The system's keystore holds one item per account, not per folder. The owner's own folder keeps the account it
+    /// always had; a node in any other folder gets an account of that folder's, so it is never the owner's node under
+    /// a second name, and two scratch folders are never each other's.
+    #[test]
+    fn a_folder_of_its_own_has_a_keystore_account_of_its_own() {
+        let user = std::path::Path::new("/Users/someone");
+        assert_eq!(keychain_account(&user.join(".unbrowse"), user), KEYCHAIN_ACCOUNT, "the owner's folder is as it was");
+        let (a, b) = (keychain_account(std::path::Path::new("/tmp/scratch-a"), user), keychain_account(std::path::Path::new("/tmp/scratch-b"), user));
+        assert_ne!(a, KEYCHAIN_ACCOUNT);
+        assert_ne!(a, b);
+        assert_eq!(a, keychain_account(std::path::Path::new("/tmp/scratch-a"), user), "the same folder, the same account, every run");
+    }
+
+    /// A restore in a folder of its own writes three keystore items: the key, its seed words (`<account>.seed`) and
+    /// the key it replaced. None is one the owner's node reads or writes, so nothing done there touches the owner's.
+    #[test]
+    fn a_restore_in_a_folder_of_its_own_never_names_the_owners_items() {
+        let user = std::path::Path::new("/Users/someone");
+        let previous = "0x00000000000000000000000000000000000000aa";
+        let items = |home: &std::path::Path| {
+            let account = keychain_account(home, user);
+            vec![account.clone(), format!("{account}.seed"), replaced_account(&account, previous)]
+        };
+        let owners = items(&user.join(".unbrowse"));
+        assert_eq!(owners, vec!["root-key".to_string(), "root-key.seed".to_string(), format!("root-key.replaced.{previous}")], "the owner's items are named as they were");
+        for item in items(std::path::Path::new("/tmp/scratch-a")) {
+            assert!(!owners.contains(&item), "{item}");
+            // Nor any other the owner's node could make: its seed words, or a key some other restore of its replaced.
+            assert!(!item.starts_with("root-key."), "{item}");
+        }
     }
 
     #[test]

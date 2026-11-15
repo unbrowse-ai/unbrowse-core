@@ -181,6 +181,7 @@ export type CallResult = {
   notes?: string[];
   more?: Record<string, string>;
   bounties?: BountyAsks;
+  browser?: boolean;
   network?: {
     entry_id: string;
     content_id: string;
@@ -231,6 +232,18 @@ export type ChainStatus = {
   deployment: Deployment | null;
   settlement_missing: boolean;
   payments: string;
+};
+export type ChallengeReply = {
+  site: string;
+  url: string;
+  title: string;
+  text: string;
+  asks: boolean;
+  w: number;
+  h: number;
+  image: string;
+  mime: string;
+  said: string[];
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
@@ -378,7 +391,14 @@ export type HandsAsk = {
   agent: string;
   asked_at: number;
   expires_at: number;
-  pay?: { card: string; merchant: string; route?: string; inputs?: string[] };
+  pay?: {
+    card: string;
+    merchant: string;
+    route?: string;
+    inputs?: string[];
+    amount?: number;
+    over?: string;
+  };
 };
 export type HandsBrowser = { site: string; url: string; held: boolean; walk: string };
 export type HandsInput =
@@ -531,6 +551,7 @@ export type Passkey = {
 };
 export type PasskeyArmed = { site: string; until: number; how: string };
 export type Passkeys = { on: boolean; never: string[]; passkeys: Passkey[] };
+export type PaymentApprover = { approver: "dialog" | "sdk"; since?: number };
 export type PaymentRefused = { entry_id: string; error: string; why: string };
 export type Pricing = { auto: boolean; floor: number; ceiling: number; epoch: number; block: number; lines: number };
 export type ProofListing = {
@@ -654,6 +675,8 @@ export type Settings = {
   api_port: number;
   storage_gb: number;
   excluded: string[];
+  proxies: Record<string, string>;
+  shared_mint: boolean;
   share_routes: ShareMode;
   share_notice_seen: boolean;
   share_previewed: boolean;
@@ -801,6 +824,41 @@ export interface AgentPrimitives {
     };
     result: DoResult;
   };
+  unbrowse_walk: {
+    args: {
+      /** The page to walk, e.g. https://example.com/search?q=rust. */
+      url: string;
+      /** What you want from the page, in plain words: with pick and no what, it names the route. */
+      goal?: string;
+      /** The candidate's index, as the reply names it: keep that candidate as a route. */
+      pick?: number;
+      /** Your words for what the picked call is (e.g. 'the flight list'); defaults to goal. */
+      what?: string;
+      /** The walk's session, to read a walk you already made in this session rather than walking again. */
+      session?: string;
+    };
+    result: {
+      walk: string;
+      url: string;
+      site: string;
+      candidates: {
+        index: number;
+        method: string;
+        host: string;
+        path: string;
+        status: number;
+        bytes: number;
+        keys: string[];
+        page: boolean;
+        /** What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page. */
+        shape: string;
+        /** One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it. */
+        writes: boolean;
+      }[];
+      /** The route kept from pick, as unbrowse_do's route. */
+      route?: Record<string, unknown>;
+    };
+  };
   unbrowse_browse: {
     args: {
       /** The command and its arguments, e.g. ["open", "https://example.com"], ["snapshot", "-i"], ["fill", "@e4", "hello"] */
@@ -813,6 +871,55 @@ export interface AgentPrimitives {
       session?: string;
     };
     result: BrowseReply;
+  };
+  unbrowse_challenge: {
+    args: {
+      /** The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking). */
+      action: "look" | "click" | "drag" | "type" | "press" | "wait" | "done";
+      /** A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open. */
+      url?: string;
+      /** Which site's browser, when several are open; defaults to the last one used. */
+      site?: string;
+      /** Which of your browsing sessions this is (as for unbrowse_browse). */
+      session?: string;
+      /** The click's, or the drag's start, x in CSS pixels of the picture. */
+      x?: number;
+      /** The click's, or the drag's start, y. */
+      y?: number;
+      /** The drag's end x. */
+      to_x?: number;
+      /** The drag's end y. */
+      to_y?: number;
+      /** What to type into the focused field. */
+      text?: string;
+      /** The key to press. */
+      key?: "Enter" | "Tab" | "Escape" | "Backspace";
+      /** How long a wait is, up to 20000. 1000 by default. */
+      ms?: number;
+    };
+    result: ChallengeReply;
+  };
+  unbrowse_observe: {
+    args: {
+      /** Which site's browser, when several are open; defaults to the last one used. */
+      site?: string;
+      /** Which of your browsing sessions this is (as for unbrowse_browse). */
+      session?: string;
+      /** What you're doing here, in plain words, so the node can name what the browsing learns. */
+      goal?: string;
+    };
+    result: {
+      site: string;
+      elements: {
+        ref: string;
+        role: string;
+        name: string;
+        actions: string[];
+        disabled?: boolean;
+        checked?: boolean;
+        value?: string;
+      }[];
+    };
   };
   unbrowse_logins: {
     args: Record<string, never>;
@@ -834,6 +941,19 @@ export interface AgentPrimitives {
     };
     result: CallResult;
   };
+  unbrowse_inspect: {
+    args: {
+      /** The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named. */
+      route_id: string;
+    };
+    result: {
+      route: Record<string, unknown>;
+      browser: boolean;
+      scripts: { count: number; bytes: number };
+      steps: Record<string, unknown>[];
+      describe: string;
+    };
+  };
   unbrowse_judge: {
     args: {
       /** The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id). */
@@ -848,6 +968,17 @@ export interface AgentPrimitives {
       what?: string;
       /** The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields. */
       fields?: string[];
+      /** How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes. */
+      links?: {
+        /** The step, as unbrowse_inspect numbers it (from 1). */
+        step: number;
+        /** The value's place in that step's request, as unbrowse_inspect names it (at): e.g. header:x-request-id, json:/variables/id, query:token, path:2. */
+        at: string;
+        /** What the value is: fixed, drop, session, keep, input:<name> or from:<step>:<json pointer>. */
+        is: string;
+      }[];
+      /** With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used. */
+      word?: string;
       /** true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true. */
       writes?: boolean;
       /** A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88). */
@@ -921,11 +1052,15 @@ export type PrimitiveSpec = {
 export const PRIMITIVES = {
   unbrowse_search: { tool: "unbrowse_search", method: "GET", path: "/v1/routes", renamed: [{ http: "q", tool: "query" }], args: ["query"], required: [], sdk: ["search"], cli: "search" },
   unbrowse_do: { tool: "unbrowse_do", method: "POST", path: "/v1/do", renamed: [], args: ["browser", "fields", "goal", "inputs", "pages", "session", "url"], required: ["goal"], sdk: ["do"], cli: "do" },
+  unbrowse_walk: { tool: "unbrowse_walk", method: "POST", path: "/v1/walk", renamed: [], args: ["goal", "pick", "session", "url", "what"], required: ["url"], sdk: ["walk"], cli: "walk" },
   unbrowse_browse: { tool: "unbrowse_browse", method: "POST", path: "/v1/browse", renamed: [], args: ["do", "goal", "session", "site"], required: ["do"], sdk: ["browser", "browse"], cli: "browse" },
+  unbrowse_challenge: { tool: "unbrowse_challenge", method: "POST", path: "/v1/challenge", renamed: [], args: ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], required: ["action"], sdk: ["challenge"], cli: "challenge" },
+  unbrowse_observe: { tool: "unbrowse_observe", method: "POST", path: "/v1/observe", renamed: [], args: ["goal", "session", "site"], required: [], sdk: ["observe"], cli: "observe" },
   unbrowse_logins: { tool: "unbrowse_logins", method: "GET", path: "/v1/logins", renamed: [], args: [], required: [], sdk: ["logins", "cards"], cli: "logins" },
   unbrowse_open: { tool: "unbrowse_open", method: "GET", path: "/v1/open", renamed: [{ http: "q", tool: "link" }], args: ["link"], required: ["link"], sdk: ["open"], cli: "open" },
   unbrowse_call: { tool: "unbrowse_call", method: "POST", path: "/v1/routes/{id}/call", renamed: [{ http: "id", tool: "route_id" }], args: ["fields", "inputs", "route_id"], required: ["route_id"], sdk: ["call"], cli: "call" },
-  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
+  unbrowse_inspect: { tool: "unbrowse_inspect", method: "GET", path: "/v1/routes/{id}/inspect", renamed: [{ http: "id", tool: "route_id" }], args: ["route_id"], required: ["route_id"], sdk: ["inspect"], cli: "inspect" },
+  unbrowse_judge: { tool: "unbrowse_judge", method: "POST", path: "/v1/routes/{id}/judge", renamed: [{ http: "id", tool: "route_id" }], args: ["bounty", "fields", "intent", "links", "report", "route_id", "url", "verdict", "what", "why", "word", "writes"], required: ["route_id", "verdict"], sdk: ["judge"], cli: "judge" },
   unbrowse_verify_candidates: { tool: "unbrowse_verify_candidates", method: "GET", path: "/v1/verify", renamed: [], args: [], required: [], sdk: ["candidates"], cli: "verify-candidates" },
   unbrowse_verify: { tool: "unbrowse_verify", method: "POST", path: "/v1/verify", renamed: [], args: ["amount", "entry", "route"], required: ["route", "entry", "amount"], sdk: ["verify"], cli: "verify" },
   unbrowse_whoami: { tool: "unbrowse_whoami", method: "GET", path: "/v1/whoami", renamed: [], args: [], required: [], sdk: ["whoami"], cli: "whoami" },
@@ -1158,7 +1293,7 @@ export interface OwnerCommandTypes {
     result: Hands;
   };
   hands_give_back: {
-    args: { site: string; done?: boolean | null };
+    args: { site: string; done?: boolean | null; ask?: string | null; via?: string | null };
     result: { site: string; answered: number };
   };
   hands_input: {
@@ -1261,6 +1396,10 @@ export interface OwnerCommandTypes {
     args: Record<string, never>;
     result: Passkeys;
   };
+  payment_approver: {
+    args: { approver?: "dialog" | "sdk" | null };
+    result: PaymentApprover;
+  };
   register_backers: {
     args: { id: string };
     result: number;
@@ -1295,6 +1434,8 @@ export interface OwnerCommandTypes {
         api_port: number;
         storage_gb: number;
         excluded: string[];
+        proxies?: Record<string, string>;
+        shared_mint?: boolean;
         share_routes?: ShareMode | boolean;
         share_notice_seen?: boolean;
         share_previewed?: boolean;
@@ -1709,9 +1850,9 @@ export abstract class OwnerCommands {
     return this.command<OwnerResult<"hands">>("hands");
   }
 
-  /** Gives a page back to the agents, telling the one that asked whether the owner did what it needed. */
-  handsGiveBack(site: string, done?: boolean | null): Promise<{ site: string; answered: number }> {
-    return this.command<OwnerResult<"hands_give_back">>("hands_give_back", { site, done });
+  /** Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read. */
+  handsGiveBack(site: string, done?: boolean | null, ask?: string | null, via?: string | null): Promise<{ site: string; answered: number }> {
+    return this.command<OwnerResult<"hands_give_back">>("hands_give_back", { site, done, ask, via });
   }
 
   /** A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back. */
@@ -1837,6 +1978,11 @@ export abstract class OwnerCommands {
   /** The passkeys the node keeps, whether it makes them, and the sites it never does. */
   passkeys(): Promise<Passkeys> {
     return this.command<OwnerResult<"passkeys">>("passkeys");
+  }
+
+  /** Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it. */
+  paymentApprover(approver?: "dialog" | "sdk" | null): Promise<PaymentApprover> {
+    return this.command<OwnerResult<"payment_approver">>("payment_approver", { approver });
   }
 
   /** Freezes every backer of a route that an open fraud proof reaches, answering how many it judged. */

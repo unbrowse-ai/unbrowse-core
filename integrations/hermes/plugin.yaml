@@ -10,10 +10,14 @@ tags: [web, browser, api]
 provides_tools:
   - unbrowse_search
   - unbrowse_do
+  - unbrowse_walk
   - unbrowse_browse
+  - unbrowse_challenge
+  - unbrowse_observe
   - unbrowse_logins
   - unbrowse_open
   - unbrowse_call
+  - unbrowse_inspect
   - unbrowse_judge
   - unbrowse_verify_candidates
   - unbrowse_verify

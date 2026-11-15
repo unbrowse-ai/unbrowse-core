@@ -297,6 +297,41 @@ class UnbrowseNode:
         """Stakes ``amount`` UNB of the owner's bond on ``route`` and checks it through ``entry``; 0 takes it off."""
         return self._primitive("unbrowse_verify", {"route": route, "entry": entry, "amount": amount})
 
+    def observe(self, site: str = "", session: str = "", goal: str = "") -> Dict[str, Any]:
+        """The page in the node's browser as actions, not text: each interactive element with its stable ref, role,
+        name, state and the commands it takes (click, fill, type, select, check). Nothing is clicked and nothing is
+        paid. Use the same ``site`` and ``session`` with :meth:`browse`."""
+        return self._primitive("unbrowse_observe", {"site": site, "session": session, "goal": goal})
+
+    def challenge(
+        self,
+        action: str,
+        url: str = "",
+        site: str = "",
+        session: str = "",
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        to_x: Optional[float] = None,
+        to_y: Optional[float] = None,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+        ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """A page that asks for a person, met with your own eyes: ``look`` shows it as a picture (``image``, at ``w`` x
+        ``h`` CSS pixels) with its text and ``asks`` (whether it still asks), and ``click``, ``drag``, ``type``,
+        ``press``, ``wait`` or ``done`` take one step. Every reply is the page again, so you see what your step did;
+        ``asks`` is the page's own answer."""
+        return self._primitive(
+            "unbrowse_challenge",
+            {"action": action, "url": url, "site": site, "session": session, "x": x, "y": y, "to_x": to_x, "to_y": to_y, "text": text, "key": key, "ms": ms},
+        )
+
+    def inspect(self, route_id: str) -> Dict[str, Any]:
+        """A route's values before you call or change it: each step, each field's class and where it comes from,
+        whether a step needs a browser, the scripts the route carries, and its own description. Nothing is called and
+        nothing is paid; no value is shown, only its class and where it came from."""
+        return self._primitive("unbrowse_inspect", {"route_id": route_id})
+
     def search(self, query: str = "") -> List[Route]:
         """Routes for what you want, by plain words or the site's name.
 
@@ -305,6 +340,16 @@ class UnbrowseNode:
         """
         r: wire.SearchResult = self._primitive("unbrowse_search", {"query": query})
         return [Route.of(x) for x in (r or {}).get("routes") or []]
+
+    def walk(self, url: str, goal: str = "", pick: Optional[int] = None, what: str = "", session: str = "") -> Dict[str, Any]:
+        """The calls a page makes, so you can pick the one that does your goal instead of guessing.
+
+        Walks ``url`` once in the node's browser (or reuses the walk this session already made) and returns its
+        candidates: ``index`` (the candidate's own index to pick), method, host, path, status, bytes, the top-level
+        keys of the answer, and ``page`` when it is the page itself. With ``pick`` the node keeps that candidate as a
+        route, named ``what`` (or ``goal``), and returns it in ``route``, ready for :meth:`call`.
+        """
+        return self._primitive("unbrowse_walk", {"url": url, "goal": goal, "pick": pick, "what": what, "session": session})
 
     def do(
         self,

@@ -66,6 +66,25 @@ pub struct JarOnly {
     pub until: f64,
 }
 
+/// The doors this node has met, by site: what a refused walk found ([`known_door`]), so the next attempt hears which
+/// wall it is even when its own capture says nothing.
+fn doors_path() -> PathBuf {
+    home().join("doors.json")
+}
+
+/// The door last met on `site`, if any.
+pub fn known_door(site: &str) -> Option<unbrowse_learn::graph::Door> {
+    let all: std::collections::BTreeMap<String, unbrowse_learn::graph::Door> = read_json(&doors_path(), &unbrowse_files::DOORS);
+    all.get(site).cloned()
+}
+
+/// Keeps `door` as what `site` put in front of a walk.
+pub fn note_door(site: &str, door: &unbrowse_learn::graph::Door) {
+    let mut all: std::collections::BTreeMap<String, unbrowse_learn::graph::Door> = read_json(&doors_path(), &unbrowse_files::DOORS);
+    all.insert(site.to_string(), door.clone());
+    let _ = write_json(&doors_path(), &unbrowse_files::DOORS, &all);
+}
+
 /// The folder of the node's browser profiles, one per host.
 pub fn profiles_dir() -> PathBuf {
     home().join("profiles")
@@ -86,6 +105,21 @@ pub fn scratch_home(name: &str) -> PathBuf {
     fs::create_dir_all(&dir).expect("scratch home");
     use_home(&dir);
     dir
+}
+
+/// `route` with a body beside its graph that holds `text` where nothing else of the route does (a slot's example, and
+/// a header its last step sends), and a check of it that says `text` too. A test reads where that text goes.
+#[cfg(test)]
+pub fn with_a_body_saying(mut route: Route, text: &str) -> Route {
+    use unbrowse_learn::route as body;
+    let mut learned = unbrowse_learn::body::from_graph(&route.graph, &route.site);
+    learned.slots.push(body::Slot { name: "body-only".into(), secret: false, example: Some(text.into()), choices: Vec::new() });
+    if let Some(step) = learned.steps.last_mut() {
+        step.holes.push(body::Hole { at: body::Place::Header("x-body-only".into()), ways: vec![body::Way { rung: 0, expr: body::Expr::text(text) }], over: false, open: false });
+    }
+    route.body = Some(learned);
+    route.checked = Some(Checked { tests: vec![text.into()], left_out: vec![text.into()], ..Checked::default() });
+    route
 }
 
 /// Makes `dir` this test thread's home (a thread a test starts takes the test's home this way).
@@ -295,6 +329,10 @@ pub struct Route {
     pub steps: usize,
     /// Some step needs the browser (a value only page code computes).
     pub browser_assisted: bool,
+    /// The learn-time trial's answer: whether the route's own fields answered **without** the page's values
+    /// (`Some(true)`), or they were needed / the page was kept (`Some(false)`). None when the trial didn't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plain_trial: Option<bool>,
     /// How the route reads on to its list's next page, when the walk showed that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paging: Option<unbrowse_learn::paging::Paging>,
@@ -348,7 +386,68 @@ pub struct Route {
     /// from the words.
     #[serde(default, skip_serializing_if = "Judged::is_empty")]
     pub judged: Judged,
+    /// What the site said when it was asked whether the route's answer changes with what the caller sends
+    /// (`learn::hears`): the pick is the learner's proposal, and this is the site's word on it.
+    #[serde(default, skip_serializing_if = "Heard::is_unasked")]
+    pub heard: Heard,
+    /// The body the route was learned as by example (`docs/REBUILD.md`), from the same walks as `graph`, kept beside
+    /// it: the node calls it where the switch says so. None for a route learned otherwise, and once a heal or a learn
+    /// puts a graph of other walks in its place. It never leaves the node: it holds the walk's own values. One this
+    /// build does not read is no body, and the route stands as its graph.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "a_body_that_reads")]
+    pub body: Option<unbrowse_learn::route::Route>,
+    /// What the site said when the node checked the route it learned by example (`learn::checked`): the four tests
+    /// and what shrinking left out. The node's own record, for a later look to read; never shared, stripped as the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<Checked>,
     pub graph: Graph,
+}
+
+/// What the site said of a route learned by example, when the node checked it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    pub at: u64,
+    /// Each of the four tests, how it came out and why.
+    pub tests: Vec<String>,
+    /// What shrinking left out, and what it kept, as each part is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+    /// What the asks ran out before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untried: Vec<String>,
+    /// The asks of the site the check spent.
+    pub asks: usize,
+}
+
+/// A route's body as this build reads it: one written by a newer node, or one that does not read, is none, so the
+/// route still reads as its graph.
+fn a_body_that_reads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<unbrowse_learn::route::Route>, D::Error> {
+    let value: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value::<unbrowse_learn::route::Route>(v).ok()).filter(|b| b.refused().is_none()))
+}
+
+/// The site's word on whether a route hears its caller (`learn::hears`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The site was asked: the route was called once more with a value nobody would send.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probed: bool,
+    /// The inputs whose value changed nothing in the answer: the route answers its own page whatever they say, so an
+    /// ask for another value is never answered by it (`goal::unreached`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deaf: Vec<String>,
+    /// Another word the route was called with, taken from the page it was learned on, whose answer said that word
+    /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_back: Option<String>,
+}
+
+impl Heard {
+    pub fn is_unasked(&self) -> bool {
+        *self == Heard::default()
+    }
 }
 
 /// What agents judged of a route (`unbrowse_judge`).
@@ -470,6 +569,11 @@ impl Route {
         let pieces = |x: &url::Url| -> Vec<String> { x.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(String::from).collect()).unwrap_or_default() };
         let mine = pieces(&u);
         let learned = url::Url::parse(&self.root).ok().filter(|r| r.host_str() == u.host_str()).map(|r| pieces(&r)).unwrap_or_default();
+        // The route's own path template says which pieces are the caller's: `/search/{q}` makes `/search/chicken` and
+        // `/search/pasta` one page, so a route answers a new value without another walk (foodnetwork re-learned on a
+        // browser for every value before this).
+        let template: Vec<String> = self.path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+        let hole = |i: usize| template.get(i).is_some_and(|p| p.starts_with('{') && p.ends_with('}'));
         if learned.len() == mine.len() {
             let is_input = |piece: &str| {
                 let piece = percent_encoding::percent_decode_str(piece).decode_utf8_lossy();
@@ -477,7 +581,7 @@ impl Route {
                 // and matching a path piece against it would read `/news/1` and `/news/2` as one page.
                 self.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.len() >= 2 && d.eq_ignore_ascii_case(&piece)))
             };
-            let path: Vec<&str> = mine.iter().zip(&learned).map(|(now, was)| if is_input(was) { "-" } else { now.as_str() }).collect();
+            let path: Vec<&str> = mine.iter().enumerate().map(|(i, now)| if hole(i) || learned.get(i).is_some_and(|was| is_input(was)) { "-" } else { now.as_str() }).collect();
             u.set_path(&path.join("/"));
         }
         page_key(u.as_str())
@@ -491,6 +595,27 @@ impl Route {
     /// The verdict that the route doesn't do `url`'s page, if an agent gave one.
     pub fn wrong_for(&self, url: &str) -> Option<&WrongPage> {
         self.judged.wrong.iter().find(|w| self.same_page(&w.page, url))
+    }
+
+    /// The slots the route's body asks that its graph takes no input for, offered as the route's own: optional, with
+    /// the walk's value as the default, so a caller's value for one reaches the body (`inputs_for` hands on only what
+    /// a route takes). A secret keeps no value here, as a graph's secret input keeps none but a vault login's name.
+    pub fn offer_the_bodys_slots(&mut self) {
+        let Some(body) = &self.body else { return };
+        for (name, secret, walked) in unbrowse_learn::body::asked_as_walked(body) {
+            if !self.inputs.iter().any(|i| i.name == name) {
+                let default = walked.filter(|v| !secret || crate::vault::is_ref(v));
+                self.inputs.push(RouteInput { name, secret, default, file: false, optional: true, options: Vec::new() });
+            }
+        }
+    }
+
+    /// The route as it is shown off the node's own records (the owner's window and SDKs): without the body it was
+    /// learned as, which holds the walk's own values and never leaves the node, nor what the node's check of it found.
+    pub fn shown(mut self) -> Self {
+        self.body = None;
+        self.checked = None;
+        self
     }
 
     pub fn from_graph(id: String, what: String, root: String, graph: Graph) -> Option<Self> {
@@ -525,8 +650,11 @@ impl Route {
                 }
             }
         }
-        // A value that rides only inside longer ones is an input all the same.
-        for h in graph.steps.iter().flat_map(|s| &s.held) {
+        // A value that rides only inside longer ones is an input all the same. Not one that rides only in the
+        // referer: that is the page's own address said back, as a browser says it for every call, and a value of
+        // the page's that the call sends nowhere else is no ask of the call's (a tab of the page, a sort).
+        let said_back = |h: &&unbrowse_learn::graph::Held| matches!(&h.loc, unbrowse_learn::Loc::Header(name) if name.eq_ignore_ascii_case("referer"));
+        for h in graph.steps.iter().flat_map(|s| &s.held).filter(|h| !said_back(h)) {
             if !inputs.iter().any(|i| i.name == h.input) {
                 inputs.push(RouteInput { name: h.input.clone(), secret: false, default: Some(h.sits.clone()), file: false, optional: false, options: Vec::new() });
             }
@@ -540,7 +668,8 @@ impl Route {
             root,
             inputs,
             steps: graph.steps.len(),
-            browser_assisted: graph.steps.iter().any(|s| s.needs_browser),
+            browser_assisted: graph.steps.iter().any(|s| s.needs_browser || s.is_page_signed()),
+            plain_trial: None,
             paging: None,
             tried_page: false,
             page_tries: PageTries::default(),
@@ -557,6 +686,9 @@ impl Route {
             share: None,
             fields: Vec::new(),
             judged: Judged::default(),
+            heard: Heard::default(),
+            body: None,
+            checked: None,
             graph,
         })
     }
@@ -635,6 +767,16 @@ pub fn save_route(route: &Route) -> Result<(), String> {
 
 /// Changes route `id` as it is on disk now, not as some earlier copy had it. A route deleted meanwhile stays
 /// deleted: `None`.
+/// Drops the node's own verdicts on the routes of `site`: something was just done on the site in its browser (a
+/// country chosen, a sign-in), and what a route answered before that says nothing of what it answers now. A route
+/// the node passed over for answering a "choose your country" page answers the search once a country is chosen.
+/// A verdict an agent gave stays: it read an answer and said what it saw. How many routes were given another try.
+pub fn forget_node_verdicts(site: &str) -> usize {
+    let own = |w: &WrongPage| w.by == "the node";
+    let ids: Vec<String> = load_routes().into_iter().filter(|r| unbrowse_learn::identity::site_of(&r.site) == site && r.judged.wrong.iter().any(own)).map(|r| r.id).collect();
+    ids.iter().filter(|id| matches!(update_route(id, |r| r.judged.wrong.retain(|w| !own(w))), Ok(Some(_)))).count()
+}
+
 pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<Route>, String> {
     let _held = routes_held();
     let Some(mut route) = load_route(id) else { return Ok(None) };
@@ -717,6 +859,44 @@ pub fn retire_route(id: &str) -> Result<bool, String> {
         }
         _ => Ok(false),
     }
+}
+
+/// Retires `id` as `retire_route` does, and notes that route `by` took its place: the agent that was answered by `id`
+/// holds that id, and its next call is answered by the route that does the goal now (`took_the_place_of`).
+pub fn retire_route_for(id: &str, by: &str) -> Result<bool, String> {
+    let done = retire_route(id)?;
+    if done {
+        succeeded(id, by);
+    }
+    Ok(done)
+}
+
+/// Notes that route `by` does now what `id` did, however `id` left the store: a learn that lands on another call
+/// can drop the first before anything retires it, and the id was handed out all the same.
+pub fn succeeded(id: &str, by: &str) {
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if id != by && plain(id) && plain(by) {
+        let aside = retired_dir();
+        let _ = fs::create_dir_all(&aside);
+        let _ = fs::write(aside.join(format!("{id}.next")), by);
+    }
+}
+
+/// The route that does now what retired route `id` did: the one that took its place, or the one that took that
+/// one's, as far as a route the node still holds. None where `id` was never retired for another or the line ends.
+pub fn took_the_place_of(id: &str) -> Option<Route> {
+    let mut at = id.to_string();
+    for _ in 0..8 {
+        if !at.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return None;
+        }
+        let next = fs::read_to_string(retired_dir().join(format!("{at}.next"))).ok()?.trim().to_string();
+        if let Some(route) = load_route(&next) {
+            return Some(route);
+        }
+        at = next;
+    }
+    None
 }
 
 /// How many retired routes are kept aside for an agent to judge.
@@ -886,6 +1066,16 @@ pub struct Settings {
     /// `share::trim`), and of how many other contributors' routes it holds (`peers::max_held`).
     pub storage_gb: f64,
     pub excluded: Vec<String>,
+    /// Whether a shared route (one this node fetched from the network) may open this node's browser to mint its own
+    /// session — its own credential, its own address, in this node's profile. Off, the default: a shared route runs
+    /// browserless, and one that needs a browser says so. The owner's login is never spent on one either way.
+    #[serde(default)]
+    pub shared_mint: bool,
+    /// Per site (a registrable site, or `*` for every site), the SOCKS5 upstream the site's browser and its calls
+    /// leave through: one public address for the client that earned a credential and the calls that spend it. Empty,
+    /// the default: direct. A value with no scheme is `socks5://`.
+    #[serde(default)]
+    pub proxies: std::collections::BTreeMap<String, String>,
     /// Which routes the node lists on the network by itself (`autolist.rs`). A settings file from before this
     /// setting reads the build's default; one from when it was a switch reads `true` as `used` and `false` as `off`.
     /// (The old `auto_buy` and `auto_buy_level`, which nothing read, are ignored when an old file has them.)
@@ -1160,6 +1350,8 @@ impl Default for Settings {
             api_port: DEFAULT_API_PORT,
             storage_gb: 4.0,
             excluded: Vec::new(),
+            shared_mint: false,
+            proxies: Default::default(),
             share_routes: crate::build_config::share_default(),
             share_notice_seen: false,
             share_previewed: false,
@@ -1357,7 +1549,30 @@ pub fn api_port() -> u16 {
 }
 
 pub fn save_settings(s: &Settings) -> Result<(), String> {
-    write_json(&settings_path(), &unbrowse_files::SETTINGS, s)
+    let written = write_json(&settings_path(), &unbrowse_files::SETTINGS, s);
+    apply_proxies();
+    written
+}
+
+/// Puts the owner's per-site egress pins where the browser and the browserless calls both read them
+/// (`unbrowse_learn::proxy`). `UNBROWSE_PROXY` is the default for every site when no `*` entry says otherwise.
+pub fn apply_proxies() {
+    let mut pins = load_settings().proxies;
+    if let Ok(url) = std::env::var("UNBROWSE_PROXY") {
+        let url = url.trim();
+        if !url.is_empty() {
+            pins.entry("*".to_string()).or_insert_with(|| url.to_string());
+        }
+    }
+    let pins = pins
+        .into_iter()
+        .map(|(site, url)| {
+            let url = url.trim().to_string();
+            let url = if url.contains("://") { url } else { format!("socks5://{url}") };
+            (site, url)
+        })
+        .collect();
+    unbrowse_learn::proxy::pin_all(pins);
 }
 
 /// Held while `settings.json` is read and written back, across processes (the running node and a command in a shell):
@@ -1547,6 +1762,23 @@ mod private_tests {
         .expect("a route")
     }
 
+    /// A route learned on one value of a page answers another value of the same page: its path template says which
+    /// piece is the caller's (`/search/{path[1]}`). Comparing the pieces by their text made every value a new page,
+    /// so foodnetwork re-learned on a browser for each value the bank asked.
+    #[test]
+    fn a_route_answers_another_value_of_the_same_page() {
+        let r: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "site": "foodnetwork.com", "what": "x", "method": "GET",
+            "path": "/search/{path[1]}", "root": "https://www.foodnetwork.com/search/chicken-",
+            "inputs": [{ "name": "search", "secret": false, "default": "chicken-" }],
+            "steps": 1, "browser_assisted": false, "write": false, "provisional": false, "learned_at": 1,
+            "graph": { "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://www.foodnetwork.com/search/{path[1]}", "fields": [], "needs_browser": false }], "provisional": false }
+        }))
+        .expect("a route");
+        assert!(r.same_page("https://www.foodnetwork.com/search/chicken-", "https://www.foodnetwork.com/search/pasta"));
+        assert!(!r.same_page("https://www.foodnetwork.com/recipes/chicken", "https://www.foodnetwork.com/search/pasta"));
+    }
+
     /// A route that reaches a host the owner excluded is caught by that host, whichever host the walk began on:
     /// its target, the page it starts from, or any step between.
     #[test]
@@ -1693,6 +1925,91 @@ mod settings_tests {
 #[cfg(test)]
 mod route_record_tests {
     use super::*;
+
+    /// A body this build reads is kept, and one it does not (a newer body's version, or one that no longer reads) is
+    /// none: the route still reads, as its graph.
+    #[test]
+    fn a_body_this_build_does_not_read_leaves_the_route_as_its_graph() {
+        let route = with_a_body_saying(Route::from_graph("r".into(), "search".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": false }
+        ]})).unwrap()).unwrap(), "kept");
+        let mut file = serde_json::to_value(&route).unwrap();
+        assert_eq!(serde_json::from_value::<Route>(file.clone()).unwrap().body, route.body);
+        file["body"]["v"] = serde_json::json!(unbrowse_learn::route::VERSION + 1);
+        let newer: Route = serde_json::from_value(file.clone()).expect("the route still reads");
+        assert!(newer.body.is_none() && serde_json::to_value(&newer.graph).unwrap() == serde_json::to_value(&route.graph).unwrap());
+        file["body"] = serde_json::json!({ "steps": "not a body" });
+        assert!(serde_json::from_value::<Route>(file).unwrap().body.is_none());
+    }
+
+    /// A body's plan is kept with it and read back as written. One whose page holds a secret's value where its slot
+    /// was asked does not read, and the route reads as its graph: no value of a session leaves in a body.
+    #[test]
+    fn a_body_whose_plan_holds_a_secrets_value_does_not_read() {
+        use unbrowse_learn::route as body;
+        let mut route = with_a_body_saying(Route::from_graph("r".into(), "sign in".into(), "https://shop.example/".into(), serde_json::from_value(serde_json::json!({ "provisional": false, "steps": [
+            { "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api", "fields": [], "needs_browser": false }
+        ]})).unwrap()).unwrap(), "kept");
+        let learned = route.body.as_mut().unwrap();
+        learned.slots.push(body::Slot { name: "code".into(), secret: true, example: None, choices: Vec::new() });
+        learned.plan = Some(body::Plan { page: "https://shop.example/in?code={code}".into(), goal: "sign in".into(), asked: vec![body::Asked { slot: "code".into(), at: body::AskedAt::Query("code".into()), by: body::AskedBy::OneWalk }], done: Vec::new() });
+        let mut file = serde_json::to_value(&route).unwrap();
+        assert_eq!(serde_json::from_value::<Route>(file.clone()).unwrap().body, route.body, "a plan with its slot in place reads");
+        file["body"]["plan"]["page"] = serde_json::json!("https://shop.example/in?code=4471");
+        let read: Route = serde_json::from_value(file).expect("the route still reads");
+        assert!(read.body.is_none(), "a plan holding a secret's value does not read");
+        assert_eq!(serde_json::to_value(&read.graph).unwrap(), serde_json::to_value(&route.graph).unwrap());
+    }
+
+    /// Every route a node holds, read as this build reads a route file and written back as it writes one, in memory
+    /// (nothing is written to the folder): no body on a route that had none, and none written. Where the bytes differ
+    /// it is the store's own writing out of what an older file left unsaid (its version, a stat's default), said by
+    /// path: a body is no part of that.
+    ///
+    /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-node-app --bin unbrowse-node the_routes_a_node_holds -- --nocapture`.
+    #[test]
+    fn the_routes_a_node_holds_read_and_write_back_as_they_were() {
+        let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        files.sort();
+        let (mut read, mut unread, mut same_bytes, mut bodied, mut written_with_one) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut differing: Vec<String> = Vec::new();
+        for file in &files {
+            let bytes = fs::read(file).expect("a route file");
+            let Ok(route) = unbrowse_files::ROUTE.read::<Route>(&bytes).map(relabel) else {
+                unread += 1;
+                continue;
+            };
+            read += 1;
+            bodied += usize::from(route.body.is_some());
+            let back = unbrowse_files::ROUTE.to_vec_pretty(&route).expect("a route is written");
+            written_with_one += usize::from(serde_json::from_slice::<serde_json::Value>(&back).ok().is_some_and(|v| v.get("body").is_some()));
+            if back == bytes {
+                same_bytes += 1;
+                continue;
+            }
+            let (was, now): (serde_json::Value, serde_json::Value) = (serde_json::from_slice(&bytes).unwrap_or_default(), serde_json::from_slice(&back).unwrap_or_default());
+            // Where the two first part, by path alone: a route holds values that stay out of a test's output.
+            fn parted(was: &serde_json::Value, now: &serde_json::Value, at: String) -> String {
+                match (was, now) {
+                    (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                        let gained = b.keys().find(|k| !a.contains_key(*k)).map(|k| format!("{at}/{k} (written, absent before)"));
+                        let lost = a.keys().find(|k| !b.contains_key(*k)).map(|k| format!("{at}/{k} (left out)"));
+                        gained.or(lost).unwrap_or_else(|| a.iter().find(|(k, v)| b.get(k.as_str()) != Some(*v)).map(|(k, v)| parted(v, &b[k.as_str()], format!("{at}/{k}"))).unwrap_or(at))
+                    }
+                    (serde_json::Value::Array(a), serde_json::Value::Array(b)) if a.len() == b.len() => a.iter().zip(b).position(|(x, y)| x != y).map(|i| parted(&a[i], &b[i], format!("{at}/{i}"))).unwrap_or(at),
+                    _ => format!("{at} (another value)"),
+                }
+            }
+            let keys: Vec<String> = now.as_object().into_iter().flatten().filter(|(k, v)| was.get(k.as_str()) != Some(*v)).map(|(k, v)| if k == "v" { "v (written, absent before)".to_string() } else { parted(&was[k.as_str()], v, k.clone()) }).chain(was.as_object().into_iter().flatten().filter(|(k, _)| now.get(k.as_str()).is_none()).map(|(k, _)| format!("{k} (left out)"))).collect();
+            differing.push(format!("{}: {}", file.file_name().unwrap_or_default().to_string_lossy(), if keys.is_empty() { "the same fields, written otherwise".to_string() } else { keys.join(", ") }));
+        }
+        eprintln!("{} files: {read} read, {unread} not; {bodied} carry a body, {written_with_one} written back with one; {same_bytes} written back the same bytes, {} otherwise:", files.len(), differing.len());
+        for d in &differing {
+            eprintln!("  {d}");
+        }
+        assert_eq!((bodied, written_with_one), (0, 0), "no body appears on a route that had none");
+    }
 
     fn route(id: &str) -> Route {
         serde_json::from_value(serde_json::json!({

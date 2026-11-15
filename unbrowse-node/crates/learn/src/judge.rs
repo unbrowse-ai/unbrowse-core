@@ -358,6 +358,17 @@ impl TypesafeJudge {
     }
 }
 
+thread_local! {
+    /// How many requests this thread has sent to a model: what a call is measured against (`learn.proposer`: no call
+    /// asks a model). A judge's requests are blocking, so they are counted on the thread that asked.
+    static REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The requests this thread has sent to a model so far. The difference across a piece of work is what it asked.
+pub fn requests_made() -> u64 {
+    REQUESTS.with(|n| n.get())
+}
+
 impl TypesafeJudge {
     /// One request to the endpoint, and its answers. An answer that can't be read (the endpoint refused, or answered
     /// in another shape: an answer without its `type`) is no answer, and the rule decides; the node's log says why, so
@@ -368,6 +379,7 @@ impl TypesafeJudge {
             builder = builder.bearer_auth(key);
         }
         let said = |why: String| eprintln!("judge: the decision model's answer was no answer, so the rule decides: {why}");
+        REQUESTS.with(|n| n.set(n.get() + 1));
         let res = match builder.send().and_then(|r| r.error_for_status()) {
             Ok(r) => r,
             Err(e) => {

@@ -246,12 +246,18 @@ A queued report is sent within the next quarter hour, for up to a week.
 
 ## When a page needs you
 
-Some pages only you can get past: a sign-in your vault has no login for, a two-step code, a check that wants a
-person. An agent asks with `unbrowse_browse ["ask_owner", "sign in to LinkedIn"]`, and the app's **Browser** screen
-shows you that page live: click and type on the picture as if it were the page, then press **Done, give it back**.
-You can open Browser any time without being asked. Agents never see what you type, and the session stays in the
-site's profile, so the agent carries on signed in
-([unbrowse-node/README.md](unbrowse-node/README.md#the-owners-hands-on-a-page)).
+The node gets past a site's defenses itself wherever it can, and says so plainly: a challenge, a bot check or a
+clearance cookie is a step to satisfy, not a stop sign. A check an agent can see — an image grid, a slider, a queued
+page — is met with `unbrowse_challenge`: the node shows the agent a picture of the page and takes its clicks one step
+at a time, so the agent's own model reads the check and the page's own answer says whether it passed. Some pages only a
+person can get past: a sign-in your vault has no login for, a two-step code, a check that renders only for a human.
+An agent asks with `unbrowse_browse ["ask_owner", "sign in to LinkedIn"]`, and the app's **Browser** screen shows you
+that page live: click and type on the picture as if it were the page, then press **Done, give it back**. You can open Browser any time without
+being asked. Agents never see what you type, and the session stays in the site's profile, so the agent carries on signed
+in ([unbrowse-node/README.md](unbrowse-node/README.md#the-owners-hands-on-a-page)).
+
+A wall the node cannot clear is reported as `blocked`, never as data. Bypassing anti-bot is part of the product, done
+openly; faking a success the site did not give is not.
 
 ## Website passkeys (on by default)
 

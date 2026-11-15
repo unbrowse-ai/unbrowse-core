@@ -59,6 +59,26 @@ pub(crate) fn is_browser_header(name: &str) -> bool {
     BROWSER_HEADERS.contains(&name) || name.starts_with("sec-")
 }
 
+/// The browser's own shape that a call is judged by, kept on the route as the walk's own word: the client hints it sent
+/// (`sec-ch-ua*`, including the high-entropy ones a site asked for with `Accept-CH`), its fetch metadata, its priority,
+/// and the languages it accepted. A replay presents the shape the site was shown, never a guess.
+///
+/// The page a call was made from rides too (`referer`, and `origin` on a call that isn't a GET): a site's edge reads
+/// where its API was asked from, and a generic `https://host/` is not the page that asked. Where the page's address
+/// carries the caller's own word (`…/search?queryText=antenna`), that word is a value like any other and is swapped for
+/// what the caller sends now (`Step::held`).
+///
+/// Not carried, because they are not the client's shape: `cookie` (the session's, from the jar), the transport's own
+/// framing (`host`, `content-length`, `connection`, `accept-encoding`), and `user-agent` (the identity the transport
+/// presents, measured against the minting browser).
+pub(crate) fn is_carried_browser_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept" | "accept-language" | "priority" | "dnt" | "upgrade-insecure-requests" | "cache-control" | "pragma" | "referer" | "origin"
+    ) || name.starts_with("sec-ch-")
+        || name.starts_with("sec-fetch-")
+}
+
 /// What a request body is, decided by its content: a site may label a JSON body
 /// `application/x-www-form-urlencoded` (Algolia's client does) and its server
 /// still parses the JSON, so the declared type alone can't be trusted.
@@ -159,7 +179,17 @@ pub fn slots(ex: &Exchange) -> Vec<Slot> {
     }
     for (k, v) in &ex.request_headers {
         let k = k.to_ascii_lowercase();
-        if !is_browser_header(&k) {
+        // The request line itself (`:method`, `:path`, `:authority`, `:scheme`) is how the call is addressed and
+        // signed, not a value it carries: the path and query are already here as path pieces and query pairs, and the
+        // authority is the host the route asks. Read as fields they invent dependencies — a third-party script whose
+        // body happens to hold the host was pulled in as the step that "makes" it, and a route that needed no such
+        // step failed on a value that step never answered.
+        if k.starts_with(':') {
+            continue;
+        }
+        // The browser's own shape rides with the call (its hints, fetch metadata, priority, languages); the rest of
+        // what a browser adds on its own (the session's cookie, the transport's framing) does not.
+        if !is_browser_header(&k) || is_carried_browser_header(&k) {
             out.push(Slot { loc: Loc::Header(k), value: v.clone() });
         }
     }
@@ -248,4 +278,43 @@ pub fn json_leaves(value: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     walk(value, String::new(), &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(headers: &[(&str, &str)]) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: "https://www.example.com/api/search?q=lamp".parse().unwrap(),
+            request_headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some("{}".into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("Fetch".into()),
+            main_frame: None,
+        }
+    }
+
+    /// The request line is how a call is addressed, not a value it carries: `:path` is already here as path pieces and
+    /// query pairs, `:authority` is the host the route asks. Read as fields they invented dependencies — a third-party
+    /// script whose body held the host became the step that "made" `:authority`, and the route failed on a value that
+    /// step never answered (Britannica's search, 2026-11-10).
+    #[test]
+    fn the_request_line_is_not_a_field() {
+        let ex = exchange(&[(":authority", "www.example.com"), (":path", "/api/search?q=lamp"), (":method", "GET"), (":scheme", "https"), ("x-sign", "abc")]);
+        let headers: Vec<String> = slots(&ex)
+            .into_iter()
+            .filter_map(|s| match s.loc {
+                Loc::Header(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, vec!["x-sign".to_string()], "only the headers the call carries");
+        let all = slots(&ex);
+        assert!(!all.iter().any(|s| matches!(&s.loc, Loc::Header(h) if h.starts_with(':'))), "no request-line pseudo-header is a field");
+    }
 }

@@ -12,6 +12,77 @@ pub(super) async fn ready(node: &Arc<Node>, need: crate::browsers::Need, how: cr
     tokio::task::spawn_blocking(move || crate::browsers::ensure(&n, need, how)).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map_err(browser_missing)
 }
 
+/// The page as actions, not text: each interactive element the browser's own snapshot names, with its stable ref, role,
+/// accessible name, state and the commands it takes. Nothing is clicked and nothing is paid; a page that isn't open is
+/// the same browser_missing a browse command would give.
+pub(super) async fn do_observe(node: &Arc<Node>, a: &Agent, site: String, session: String, goal: String) -> Result<Value, Fail> {
+    let reply = do_browse(node, a, vec!["snapshot".into(), "-i".into()], site.clone(), goal, &session).await?;
+    let text = reply.get("output").and_then(|o| o.as_str()).unwrap_or_default();
+    Ok(json!({
+        "site": reply.get("site").cloned().unwrap_or(json!(site)),
+        "elements": parse_snapshot(text),
+    }))
+}
+
+/// The interactive elements in a snapshot (`- button "Go" [disabled, ref=e2]`): the ref the browser hands out, the role,
+/// the accessible name, its state and what it takes. A line without a ref is text, not an action.
+pub(crate) fn parse_snapshot(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start().strip_prefix("- ").unwrap_or(line.trim_start());
+        if line.is_empty() {
+            continue;
+        }
+        let first = line.split_whitespace().next().unwrap_or("");
+        let role = first.trim_end_matches(':');
+        let name = {
+            let after = line.find('"').map(|i| &line[i + 1..]).unwrap_or_default();
+            after.find('"').map(|i| after[..i].replace("\\\"", "\"")).unwrap_or_default()
+        };
+        // The first bracket group is the element's own: a later one describes what it does (`clickable [cursor:pointer]`).
+        let attrs = line.find('[').and_then(|open| line[open..].find(']').map(|close| &line[open + 1..open + close])).map(parse_attrs).unwrap_or_default();
+        let Some(reference) = attrs.get("ref").cloned() else { continue };
+        let mut v = json!({ "ref": reference, "role": role, "name": name, "actions": actions_for(role) });
+        if let Some(value) = attrs.get("disabled") {
+            v["disabled"] = json!(value != "false");
+        }
+        if let Some(value) = attrs.get("checked") {
+            v["checked"] = json!(value != "false");
+        }
+        if let Some(value) = attrs.get("value") {
+            v["value"] = json!(value);
+        }
+        out.push(v);
+    }
+    out
+}
+
+fn parse_attrs(body: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for part in body.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part.split_once('=').unwrap_or((part, "true"));
+        let v = v.trim().trim_matches('"').trim_matches('\'');
+        out.insert(k.trim().to_ascii_lowercase(), v.to_string());
+    }
+    out
+}
+
+/// What a role takes: the commands an agent can send at its ref.
+fn actions_for(role: &str) -> Vec<&'static str> {
+    match role {
+        "textbox" | "searchbox" | "combobox" | "spinbutton" => vec!["fill", "type"],
+        "checkbox" | "radio" | "switch" => vec!["check", "uncheck"],
+        "select" | "listbox" => vec!["select"],
+        "file" | "button-file" => vec!["upload"],
+        "button" | "link" | "menuitem" | "tab" | "option" | "treeitem" => vec!["click"],
+        _ => vec!["click"],
+    }
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.
@@ -147,6 +218,17 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 if let Some((r, sent)) = learn::learn_auto(&on, &session, None, &who, &eye) {
                     crate::browse::credit_learned(&on, &session, &r.id, sent);
                 }
+                // The browser is the truth for the session: what a step did to it (signed in, signed out, chose a
+                // country) is what the site's routes run with from now on. A route that still read a members' page
+                // after its browser had signed out was running on a copy the browser no longer held.
+                let site = unbrowse_learn::identity::site_of(&on);
+                let hosts: std::collections::BTreeSet<String> = store::load_routes().into_iter().map(|r| r.site).filter(|h| unbrowse_learn::identity::site_of(h) == site).collect();
+                for host in hosts {
+                    learn::refresh_jar(&host, &on);
+                }
+                // And what the node itself said of the site's routes before the step is said of a site that has
+                // since been acted on: those routes get another try (`store::forget_node_verdicts`).
+                store::forget_node_verdicts(&site);
             }
             n.events.emit("activity", ());
         });
@@ -170,6 +252,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         }
         b
     };
+    // A route judged wrong for a page (by an agent, or by the node when the site showed it deaf to what was asked) is
+    // never handed over as what the browsing learned or as the route for its goal.
+    let routes: Vec<store::Route> = routes.into_iter().filter(|r| r.judged.wrong.is_empty()).collect();
     let learned: Vec<Value> = crate::browse::learned(&on, &session).iter().filter_map(|id| routes.iter().find(|r| &r.id == id)).map(brief).collect();
     let site = unbrowse_learn::identity::site_of(&on);
     let for_goal = Some(opened_for.as_str())
@@ -187,6 +272,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     }
     if crate::browse::runs_script(&args_said) {
         notes.push(EVAL_NOTE);
+    }
+    // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
+    if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
+        notes.push("Before ask_owner, try unbrowse_challenge: it shows you the page's check as a picture and takes your clicks one step at a time (look, click, drag, type, press, done). What the picture can't settle (a sign-in, a code only a person has) is the owner's.");
     }
     if !notes.is_empty() {
         reply["note"] = json!(notes.join(" "));
@@ -325,7 +414,7 @@ async fn approve_checkout(node: &Arc<Node>, a: &Agent, args: &[String], site: &s
         }
         Err(why) => why,
     };
-    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over }).await?;
+    ask_to_pay(node, a, &browser, Some(session), crate::hands::Pay { card: shown, merchant: on.clone(), route: None, inputs: Vec::new(), over, amount }).await?;
     // The approval is for this session's checkout, the one the owner was shown: another session's on the same site
     // asks again.
     crate::browse::grant_card(&on, &card.label, session);
@@ -409,4 +498,90 @@ pub(super) async fn ask_owner(node: &Arc<Node>, a: &Agent, args: &[String], site
         }
     };
     Ok(json!({ "site": on, "output": output, "owner": answer, "url": url, "waited_s": wait.as_secs(), "note": note }))
+}
+
+
+/// Shows a page that asks for a person and takes one step on it, as the agent says: the picture and the page's own
+/// answer come back every time, so the agent sees what its step did. `look` only shows the page; a page given as `url`
+/// is opened in the session first.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn do_challenge(
+    node: &Arc<Node>,
+    a: &Agent,
+    action: String,
+    site: String,
+    session: String,
+    url: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+    text: Option<String>,
+    key: Option<String>,
+    ms: Option<u64>,
+) -> Result<Value, Fail> {
+    ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
+    let session = browse_session(a, &session);
+    let who = a.name.clone();
+    let (action, site, url) = (action.trim().to_string(), site.trim().to_string(), url.trim().to_string());
+    // What the agent asked for, read before the browser: a step that names no point reaches no one.
+    let act = if action == "look" {
+        None
+    } else {
+        Some(unbrowse_learn::challenge::Act::of(&action, x, y, to_x, to_y, text.as_deref(), key.as_deref(), ms).map_err(|e| (StatusCode::BAD_REQUEST, e))?)
+    };
+    let (sess, what) = (session.clone(), action.clone());
+    let out = tokio::task::spawn_blocking(move || match act {
+        None => crate::challenge::look(&who, &site, &sess, &url),
+        Some(act) => crate::challenge::act(&who, &site, &sess, act),
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let out = out.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let asks = out.get("asks").and_then(|v| v.as_bool()).unwrap_or(true);
+    let said_site = out
+        .get("url")
+        .and_then(|u| u.as_str())
+        .and_then(|u| url::Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .unwrap_or_default();
+    node.events.emit("activity", ());
+    store::log_activity(&store::Activity {
+        at: store::now(),
+        who: a.name.clone(),
+        site: said_site,
+        what: if action == "look" { "Showed a page that asks for a person".to_string() } else { format!("Took a step on a page that asks for a person: {what}") },
+        kind: "challenge".into(),
+        result: if asks { "waiting" } else { "done" }.into(),
+        ms: None,
+        unb: None,
+        tx: None,
+        note: None,
+    });
+    Ok(out)
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    /// A snapshot line is an action: its ref, role, name, state and what it takes. A line with no ref is text.
+    #[test]
+    fn an_observed_page_is_actions_not_text() {
+        let text = "- textbox \"Search\" [required, ref=e1]\n- button \"Go\" [disabled, ref=e2]\n- checkbox \"Remember\" [checked=true, ref=e3]\n- heading \"Flights\"";
+        let els = parse_snapshot(text);
+        assert_eq!(els.len(), 3, "{els:?}");
+        assert_eq!(els[0]["ref"], "e1");
+        assert_eq!(els[0]["role"], "textbox");
+        assert_eq!(els[0]["name"], "Search");
+        assert_eq!(els[0]["actions"], json!(["fill", "type"]));
+        assert_eq!(els[1]["disabled"], true);
+        assert_eq!(els[1]["actions"], json!(["click"]));
+        assert_eq!(els[2]["checked"], true);
+        assert_eq!(els[2]["actions"], json!(["check", "uncheck"]));
+        let nested = parse_snapshot("- LabelText \"Stories\" [ref=e4] clickable [cursor:pointer, onclick]");
+        assert_eq!(nested[0]["ref"], "e4", "{nested:?}");
+        assert_eq!(nested[0]["role"], "LabelText");
+        assert_eq!(nested[0]["name"], "Stories");
+    }
 }

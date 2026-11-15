@@ -281,6 +281,7 @@ class CallResult(_CallResultRequired, total=False):
     notes: List[str]
     more: Dict[str, str]
     bounties: BountyAsks
+    browser: bool
     network: CallResultNetwork
 
 
@@ -357,6 +358,47 @@ class ChainStatus(TypedDict):
     deployment: Optional[Deployment]
     settlement_missing: bool
     payments: str
+
+
+class _ChallengeArgsRequired(TypedDict):
+    action: Literal["look", "click", "drag", "type", "press", "wait", "done"]
+    """The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking)."""
+
+
+class ChallengeArgs(_ChallengeArgsRequired, total=False):
+    url: str
+    """A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open."""
+    site: str
+    """Which site's browser, when several are open; defaults to the last one used."""
+    session: str
+    """Which of your browsing sessions this is (as for unbrowse_browse)."""
+    x: float
+    """The click's, or the drag's start, x in CSS pixels of the picture."""
+    y: float
+    """The click's, or the drag's start, y."""
+    to_x: float
+    """The drag's end x."""
+    to_y: float
+    """The drag's end y."""
+    text: str
+    """What to type into the focused field."""
+    key: Literal["Enter", "Tab", "Escape", "Backspace"]
+    """The key to press."""
+    ms: int
+    """How long a wait is, up to 20000. 1000 by default."""
+
+
+class ChallengeReply(TypedDict):
+    site: str
+    url: str
+    title: str
+    text: str
+    asks: bool
+    w: float
+    h: float
+    image: str
+    mime: str
+    said: List[str]
 
 
 class Checked(TypedDict):
@@ -625,6 +667,8 @@ class _HandsAskPayRequired(TypedDict):
 class HandsAskPay(_HandsAskPayRequired, total=False):
     route: str
     inputs: List[str]
+    amount: float
+    over: str
 
 
 class HandsBrowser(TypedDict):
@@ -688,6 +732,24 @@ class ImportSessionResult(TypedDict):
     cookies: int
 
 
+class InspectArgs(TypedDict):
+    route_id: str
+    """The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named."""
+
+
+class InspectResult(TypedDict):
+    route: Dict[str, Any]
+    browser: bool
+    scripts: InspectResultScripts
+    steps: List[Dict[str, Any]]
+    describe: str
+
+
+class InspectResultScripts(TypedDict):
+    count: int
+    bytes: int
+
+
 class _JudgeArgsRequired(TypedDict):
     route_id: str
     """The route, by the id the unbrowse_do or unbrowse_call reply named (route.id, or route_failed.route_id)."""
@@ -704,6 +766,10 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     """What the route's answer really is, in plain words, when its name says something else."""
     fields: List[str]
     """The paths in the answer that are what you asked for (e.g. ["items[].title", "items[].price"]): kept as the route's default fields."""
+    links: List[JudgeArgsLinksItem]
+    """How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."""
+    word: str
+    """With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used."""
     writes: bool
     """true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true."""
     intent: str
@@ -712,6 +778,9 @@ class JudgeArgs(_JudgeArgsRequired, total=False):
     """Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes."""
     report: int
     """The report on that bounty, with bounty."""
+
+
+JudgeArgsLinksItem = TypedDict('JudgeArgsLinksItem', {'step': 'int', 'at': 'str', 'is': 'str'})
 
 
 class JudgeResult(TypedDict):
@@ -929,6 +998,33 @@ class NodeInfo(TypedDict):
     terms_version: str
 
 
+class ObserveArgs(TypedDict, total=False):
+    site: str
+    """Which site's browser, when several are open; defaults to the last one used."""
+    session: str
+    """Which of your browsing sessions this is (as for unbrowse_browse)."""
+    goal: str
+    """What you're doing here, in plain words, so the node can name what the browsing learns."""
+
+
+class ObserveResult(TypedDict):
+    site: str
+    elements: List[ObserveResultElementsItem]
+
+
+class _ObserveResultElementsItemRequired(TypedDict):
+    ref: str
+    role: str
+    name: str
+    actions: List[str]
+
+
+class ObserveResultElementsItem(_ObserveResultElementsItemRequired, total=False):
+    disabled: bool
+    checked: bool
+    value: str
+
+
 class OpenArgs(TypedDict):
     link: str
     """unbrowse://<site>, or unbrowse://<site>/<entry id>"""
@@ -1007,6 +1103,14 @@ class Passkeys(TypedDict):
     on: bool
     never: List[str]
     passkeys: List[Passkey]
+
+
+class _PaymentApproverRequired(TypedDict):
+    approver: Literal["dialog", "sdk"]
+
+
+class PaymentApprover(_PaymentApproverRequired, total=False):
+    since: int
 
 
 class PaymentRefused(TypedDict):
@@ -1247,6 +1351,8 @@ class _SaveSettingsSettingsRequired(TypedDict):
 
 
 class SaveSettingsSettings(_SaveSettingsSettingsRequired, total=False):
+    proxies: Dict[str, str]
+    shared_mint: bool
     share_routes: Union[ShareMode, bool]
     share_notice_seen: bool
     share_previewed: bool
@@ -1300,6 +1406,8 @@ class _SettingsRequired(TypedDict):
     api_port: int
     storage_gb: float
     excluded: List[str]
+    proxies: Dict[str, str]
+    shared_mint: bool
     share_routes: ShareMode
     share_notice_seen: bool
     share_previewed: bool
@@ -1496,6 +1604,49 @@ class VoteCommitted(TypedDict):
     salt: str
 
 
+class _WalkArgsRequired(TypedDict):
+    url: str
+    """The page to walk, e.g. https://example.com/search?q=rust."""
+
+
+class WalkArgs(_WalkArgsRequired, total=False):
+    goal: str
+    """What you want from the page, in plain words: with pick and no what, it names the route."""
+    pick: int
+    """The candidate's index, as the reply names it: keep that candidate as a route."""
+    what: str
+    """Your words for what the picked call is (e.g. 'the flight list'); defaults to goal."""
+    session: str
+    """The walk's session, to read a walk you already made in this session rather than walking again."""
+
+
+class _WalkResultRequired(TypedDict):
+    walk: str
+    url: str
+    site: str
+    candidates: List[WalkResultCandidatesItem]
+
+
+class WalkResult(_WalkResultRequired, total=False):
+    route: Dict[str, Any]
+    """The route kept from pick, as unbrowse_do's route."""
+
+
+class WalkResultCandidatesItem(TypedDict):
+    index: int
+    method: str
+    host: str
+    path: str
+    status: int
+    bytes: int
+    keys: List[str]
+    page: bool
+    shape: str
+    """What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page."""
+    writes: bool
+    """One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it."""
+
+
 class Wallet(TypedDict):
     address: str
     chain_id: int
@@ -1606,11 +1757,15 @@ ShareStanding = Union[ShareStandingListed, ShareStandingLocal, ShareStandingUnsp
 PRIMITIVES: Dict[str, Dict[str, Any]] = {
     "unbrowse_search": {"tool": "unbrowse_search", "method": "GET", "path": "/v1/routes", "renamed": [{"http": "q", "tool": "query"}], "args": ["query"], "required": [], "sdk": ["search"], "cli": "search"},
     "unbrowse_do": {"tool": "unbrowse_do", "method": "POST", "path": "/v1/do", "renamed": [], "args": ["browser", "fields", "goal", "inputs", "pages", "session", "url"], "required": ["goal"], "sdk": ["do"], "cli": "do"},
+    "unbrowse_walk": {"tool": "unbrowse_walk", "method": "POST", "path": "/v1/walk", "renamed": [], "args": ["goal", "pick", "session", "url", "what"], "required": ["url"], "sdk": ["walk"], "cli": "walk"},
     "unbrowse_browse": {"tool": "unbrowse_browse", "method": "POST", "path": "/v1/browse", "renamed": [], "args": ["do", "goal", "session", "site"], "required": ["do"], "sdk": ["browser", "browse"], "cli": "browse"},
+    "unbrowse_challenge": {"tool": "unbrowse_challenge", "method": "POST", "path": "/v1/challenge", "renamed": [], "args": ["action", "key", "ms", "session", "site", "text", "to_x", "to_y", "url", "x", "y"], "required": ["action"], "sdk": ["challenge"], "cli": "challenge"},
+    "unbrowse_observe": {"tool": "unbrowse_observe", "method": "POST", "path": "/v1/observe", "renamed": [], "args": ["goal", "session", "site"], "required": [], "sdk": ["observe"], "cli": "observe"},
     "unbrowse_logins": {"tool": "unbrowse_logins", "method": "GET", "path": "/v1/logins", "renamed": [], "args": [], "required": [], "sdk": ["logins", "cards"], "cli": "logins"},
     "unbrowse_open": {"tool": "unbrowse_open", "method": "GET", "path": "/v1/open", "renamed": [{"http": "q", "tool": "link"}], "args": ["link"], "required": ["link"], "sdk": ["open"], "cli": "open"},
     "unbrowse_call": {"tool": "unbrowse_call", "method": "POST", "path": "/v1/routes/{id}/call", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["fields", "inputs", "route_id"], "required": ["route_id"], "sdk": ["call"], "cli": "call"},
-    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "report", "route_id", "url", "verdict", "what", "why", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
+    "unbrowse_inspect": {"tool": "unbrowse_inspect", "method": "GET", "path": "/v1/routes/{id}/inspect", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["route_id"], "required": ["route_id"], "sdk": ["inspect"], "cli": "inspect"},
+    "unbrowse_judge": {"tool": "unbrowse_judge", "method": "POST", "path": "/v1/routes/{id}/judge", "renamed": [{"http": "id", "tool": "route_id"}], "args": ["bounty", "fields", "intent", "links", "report", "route_id", "url", "verdict", "what", "why", "word", "writes"], "required": ["route_id", "verdict"], "sdk": ["judge"], "cli": "judge"},
     "unbrowse_verify_candidates": {"tool": "unbrowse_verify_candidates", "method": "GET", "path": "/v1/verify", "renamed": [], "args": [], "required": [], "sdk": ["candidates"], "cli": "verify-candidates"},
     "unbrowse_verify": {"tool": "unbrowse_verify", "method": "POST", "path": "/v1/verify", "renamed": [], "args": ["amount", "entry", "route"], "required": ["route", "entry", "amount"], "sdk": ["verify"], "cli": "verify"},
     "unbrowse_whoami": {"tool": "unbrowse_whoami", "method": "GET", "path": "/v1/whoami", "renamed": [], "args": [], "required": [], "sdk": ["whoami"], "cli": "whoami"},
@@ -1848,9 +2003,9 @@ class OwnerCommands:
         """The sites' browsers the owner can take over, the agents' asks waiting on them, and the site being watched."""
         return self.command("hands")
 
-    def hands_give_back(self, site: str, done: Optional[bool] = None) -> HandsGiveBackResult:
-        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed."""
-        return self.command("hands_give_back", _args({"site": site}, done=done))
+    def hands_give_back(self, site: str, done: Optional[bool] = None, ask: Optional[str] = None, via: Optional[str] = None) -> HandsGiveBackResult:
+        """Gives a page back to the agents, telling the one that asked whether the owner did what it needed. `ask` names the ask answered (`hands` lists them): refused when that ask no longer waits, and, with `payment_approver` set to sdk, what lets done approve that ask's card payment without the node's dialog. `via` says where the owner answered ("Telegram"), for the activity they read."""
+        return self.command("hands_give_back", _args({"site": site}, done=done, ask=ask, via=via))
 
     def hands_input(self, site: str, input: HandsInput) -> HandsPage:
         """A click, scroll, text or key on the watched page; the first click or key takes the page from the agents until it is given back."""
@@ -1951,6 +2106,10 @@ class OwnerCommands:
     def passkeys(self) -> Passkeys:
         """The passkeys the node keeps, whether it makes them, and the sites it never does."""
         return self.command("passkeys")
+
+    def payment_approver(self, approver: Optional[Literal["dialog", "sdk"]] = None) -> PaymentApprover:
+        """Who approves a card payment an agent waits on: `dialog` (the default: the owner's yes in the node's dialog, or by passphrase) or `sdk` (`hands_give_back` naming the ask approves it with no dialog, for an owner who answers on another device, such as the daemon hub's Telegram bot). Card payments only: the recovery phrase, vault passwords, spend caps and wallets still wait on the dialog. Turning `sdk` on asks the owner first, in the dialog; `dialog` asks nothing. `approver` sets it; null only reads it."""
+        return self.command("payment_approver", _args({}, approver=approver))
 
     def register_backers(self, id: str) -> int:
         """Freezes every backer of a route that an open fraud proof reaches, answering how many it judged."""

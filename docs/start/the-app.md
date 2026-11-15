@@ -37,6 +37,9 @@ checkout for 10 minutes), and every route call that pays by card waits for you (
 `api/call.rs` `approve_route_payment`). The window brings itself forward only when an
 agent asks for your hands (`api/browse.rs` `ask_owner`, `hands.rs`):
 
+A check the agent can see for itself — a checkbox, an image grid, a slider, a queued page — never brings your window
+forward: `unbrowse_challenge` shows the agent a picture of the page, and the node takes its clicks one step at a time.
+
 | What | When | How long it waits |
 |---|---|---|
 | A page only you can pass | an agent's `ask_owner` (a sign-in the vault has no login for, a two-step code, a check that wants a person): the page shows on Browser | 5 minutes (`hands::ASK_WAIT`), or the agent's `--timeout` up to 1800 seconds |

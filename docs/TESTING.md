@@ -36,7 +36,7 @@ builds, so wall times run high.
 | Telemetry worker | `unbrowse-telemetry/` | `node --test test/*.test.mjs` | 9 passed | `telemetry` |
 | Landing worker | the unbrowse-landing repository | `npm test` | 41 passed, the Anvil ones included (31 October 2026, the watchtower's included) | not here |
 | Test bank | `test-banks/popular-sites/` | `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` | 16 passed | no |
-| QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | pull requests |
+| QA by an agent | `.github/qa/checklist.md` | `qa.yml` | needs a Claude secret | nightly, and a pull request labelled `qa` |
 | Antithesis | `antithesis/` | §8 | setup and every command passed once, locally | no |
 
 ---
@@ -285,17 +285,19 @@ pays anyone (no faucet, no sponsor, spec §76) and that it takes no route on unb
 
 - `test-banks/popular-sites`: `python3 -m unittest discover -s test-banks/popular-sites -p 'test_*.py'` (16 passed)
   and `python3 test-banks/popular-sites/validate.py`. Its `probe_*.py` scripts go to real sites; they are not tests.
-- Agents on the node, in CI: `qa.yml` runs on every pull request. Beside its checklist, which turns other web tools off,
+- Agents on the node, in CI: `qa.yml` runs nightly on staging, and on a pull request given the `qa` label (never on
+  each push: an agent's run spends the Claude subscription's weekly allowance). Beside its checklist, which turns other web tools off,
   `.github/qa/tool_choice.py` runs tasks in fresh Claude Code sessions with `WebFetch` and `WebSearch` on hand, and reads
   from each session's record which web tool it reached for first. Run it by hand with
   `python3 .github/qa/tool_choice.py --mcp-config <file> --out <folder>`.
 - Lundy's bank, nightly: `bank.yml` runs `test-banks/popular-sites/regression.json` through `run_bank.py` on a scratch node
   (`scratch-node.sh`) and holds each site to the checks it passed (`run_bank.py compare`), then Claude works through
-  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own.
+  `.github/qa/writes.md`. It never gates a pull request: live sites change on their own. A pull request runs it when
+  given the `bank` label.
 - `unbrowse-browser`: `npm run test:launcher` (4 passed). Its `evals/`, `benchmarks/` and nested `.github/workflows/`
   come from upstream; GitHub doesn't run that folder.
-- `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml` on
-  pull requests, when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set.
+- `.github/qa/checklist.md`: eight checks an agent runs against a built node through its MCP tools, in `qa.yml`
+  (nightly, and on a pull request labelled `qa`), when `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` is set.
 
 CI ([OPERATIONS.md](OPERATIONS.md) §6) runs none of the ignored tests, the gas scripts, the test bank, the browser's
 launcher test, the landing worker or the Antithesis harness.

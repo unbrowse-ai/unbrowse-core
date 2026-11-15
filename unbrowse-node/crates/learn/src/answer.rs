@@ -12,7 +12,7 @@ use crate::trace::Exchange;
 /// start of its body.
 pub fn site_said(body: &str) -> String {
     let body = body.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(body) {
+    if let Some(v) = crate::trace::body_json(body) {
         if let Some(m) = message_in(&v) {
             return cut(&m, 300);
         }
@@ -84,12 +84,58 @@ fn holds(v: &Value) -> bool {
     }
 }
 
+/// Whether a value is a failure code: a constant in capitals that opens with the word (`FAIL_SYS_TOKEN_EMPTY`,
+/// `ERROR_RATE_LIMITED`, `ERR_BAD_REQUEST`), alone or before what it means (`FAIL_SYS_TOKEN_EMPTY::the token is empty`).
+/// A sentence that mentions failing, or a record's `failed`, is not a code.
+fn failure_code(s: &str) -> bool {
+    let code = s.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or_default();
+    code.len() >= 6
+        && code.contains('_')
+        && code.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && ["FAIL", "ERR"].iter().any(|w| code.starts_with(w))
+}
+
+/// Whether a list is nothing but failure codes: every entry a constant in capitals that opens with the word or closes
+/// with it (`GATE7_ERROR::busy` beside `FAIL_SYS_USER_VALIDATE`), and at least one that opens with it. A code that
+/// only closes with the word is read as one in such company alone: by itself `NO_ERROR` says the opposite.
+fn failure_codes(list: &[Value]) -> bool {
+    let code = |s: &str| s.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap_or_default().to_string();
+    let constant = |c: &str| c.len() >= 6 && c.contains('_') && c.chars().all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_');
+    let closes = |c: &str| ["_ERROR", "_ERR", "_FAIL", "_FAILED", "_FAILURE"].iter().any(|w| c.ends_with(w));
+    !list.is_empty()
+        && list.iter().all(|x| x.as_str().is_some_and(|s| failure_code(s) || (constant(&code(s)) && closes(&code(s)))))
+        && list.iter().any(|x| x.as_str().is_some_and(failure_code))
+}
+
+/// The failure code an answer says at its top, where it holds no record: a member that is a failure code, or a list of
+/// nothing but them (`failure_code`), and no list of things anywhere in it. Small objects beside the code (how big a
+/// dialog to show, where to go instead) are not what was asked for. None for an answer with no code, or with records.
+pub fn failed_by_code(body: &Value) -> Option<String> {
+    fn lists_things(v: &Value, depth: usize) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(|x| x.is_object()) || (depth < 4 && a.iter().any(|x| lists_things(x, depth + 1))),
+            Value::Object(o) => depth < 4 && o.values().any(|x| lists_things(x, depth + 1)),
+            _ => false,
+        }
+    }
+    let code = body.as_object()?.values().find_map(|v| match v {
+        Value::String(s) if failure_code(s) => Some(s.clone()),
+        Value::Array(a) if failure_codes(a) => a.iter().filter_map(Value::as_str).find(|s| failure_code(s)).map(String::from),
+        _ => None,
+    })?;
+    (!lists_things(body, 0)).then(|| cut(&code, 80))
+}
+
 /// Whether a member says the request failed: an error member that holds something, an outcome member of the
-/// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, or `success`/`ok` set
-/// false. A record's own `status: failed` (a job that failed) is the record, not the request failing.
+/// request (`response`, `result`, `outcome`) whose word is a failure, a `status` of `error`, `success`/`ok` set
+/// false, or, under any name, a failure code or a list of nothing but them (`failure_code`). A record's own
+/// `status: failed` (a job that failed) is the record, not the request failing.
 fn says_failed(k: &str, v: &Value) -> bool {
     if error_key(k) {
         return holds(v);
+    }
+    if v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| failure_codes(a)) {
+        return true;
     }
     let k = k.to_ascii_lowercase();
     match v {
@@ -118,25 +164,45 @@ pub fn said_failure(body: &Value) -> Option<String> {
     // A GraphQL answer says how it went in its own shape: errors and no data is a request that failed, whatever its
     // extensions say about how long it took.
     let graphql = o.keys().all(|k| matches!(k.as_str(), "errors" | "data" | "extensions"));
-    if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(Value::is_null) {
+    // Data whose every field came back null is no data either: each field the request asked for failed, and the
+    // answer names them only to say so (`{"searchPosts": null}` beside "Access denied").
+    // Nor is data that holds only the objects the failed fields hang from: each named by its id and its type, the
+    // field asked for null beneath it (`{"search": {"id": "…", "videos": null, "__typename": "Search"}}` beside
+    // "Maximum attempts reached"). A list with anything in it, or any other value, is something answered.
+    fn bare(d: &Value) -> bool {
+        match d {
+            Value::Null => true,
+            Value::Object(m) => m.iter().all(|(k, v)| bare(v) || (matches!(k.as_str(), "id" | "__typename") && !v.is_object() && !v.is_array())),
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        }
+    }
+    let no_data = |d: &Value| d.is_null() || d.as_object().is_some_and(|m| m.values().all(bare));
+    if graphql && o.get("errors").is_some_and(holds) && o.get("data").is_none_or(no_data) {
         return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)));
+    }
+    // A failure code at the top and no list of things anywhere: the request failed, whatever small objects ride along
+    // (how big a dialog to show, where to go instead). The code is the site's own explicit word.
+    if let Some(code) = failed_by_code(body) {
+        return Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or(code));
     }
     let failed: Vec<(&String, &Value)> = o.iter().filter(|(k, v)| says_failed(k, v)).collect();
     if failed.is_empty() {
         return None;
     }
     let others = || o.iter().filter(|(k, _)| !failed.iter().any(|(f, _)| f == k));
-    let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty()));
+    // An object that holds nothing but how the request went (a message, a code, the address the site sends the caller
+    // to instead) is no data: `{"url": "…/hold"}` beside a failure code is where the site sent the call, not an answer.
+    let only_about_the_request = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| !v.is_object() && !v.is_array() && about_the_request(k, v));
+    let data = others().any(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|m| !m.is_empty() && !only_about_the_request(m)));
     let said_besides = others().filter(|(k, v)| !about_the_request(k, v)).count();
-    if data || said_besides > 2 {
+    // A failure code is the site's own explicit word: beside it, with no data, the plain values that ride along (the
+    // API's name, its version, a trace id) are the envelope every answer of that gateway wears, however many there are.
+    let coded = failed.iter().any(|(_, v)| v.as_str().is_some_and(failure_code) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(failure_code))));
+    if data || (said_besides > 2 && !coded) {
         return None;
     }
     Some(message_in(body).map(|m| cut(&m, 300)).unwrap_or_else(|| cut(&body.to_string(), 300)))
-}
-
-/// The body as JSON, when the body itself is JSON (not a page's embedded state).
-fn own_json(body: &str) -> Option<Value> {
-    serde_json::from_str(body.trim()).ok()
 }
 
 /// Why a recorded exchange can't be a route's answer, read from the exchange alone: the site refused it (4xx, 5xx),
@@ -163,7 +229,9 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
             return Some(format!("the site answered {} with nothing", e.status));
         }
     }
-    if let Some(v) = own_json(body) {
+    // The answer's JSON in whatever the site wrapped it in (`Exchange::own_json`): a failure says so in the same words
+    // inside a callback, behind a guard or as a stream's event.
+    if let Some(v) = e.own_json() {
         if crate::verify::challenge_response(&e.url, &v) {
             return Some("it is the site's challenge, not its data".into());
         }
@@ -176,7 +244,7 @@ pub fn not_an_answer(e: &Exchange, write: bool) -> Option<String> {
 
 /// Whether the answer is the site's challenge, read from its own JSON.
 pub fn a_challenge(e: &Exchange) -> bool {
-    own_json(e.response_body.as_deref().unwrap_or_default()).is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
+    e.own_json().is_some_and(|v| crate::verify::challenge_response(&e.url, &v))
 }
 
 /// The page's own address as a page that sends the reader back to it would carry it: host and path, as read.
@@ -226,7 +294,28 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
 /// says "No results for …" or "… - nothing found". That is the answer to the search, not a broken route; a 404 that
 /// says none of what was asked (a page that moved, an id that's gone) still fails.
 pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, String>, got: &Exchange) -> bool {
-    if got.status != 404 || step.status == 404 || crate::ledger::writes(step) {
+    found_nothing_for(Judged::of(step), inputs, got)
+}
+
+/// A step as the judges of an answer read it: the status the walk saw, whether it may change what the site holds
+/// (`ledger::writes`), and whether it sends a secret. A graph's step gives one ([`Judged::of`]), and so does a step
+/// learned by example, so the learner's caller and the node's ask the same judges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub status: u16,
+    pub writes: bool,
+    pub sends_a_secret: bool,
+}
+
+impl Judged {
+    pub fn of(step: &Step) -> Judged {
+        Judged { status: step.status, writes: crate::ledger::writes(step), sends_a_secret: step.fields.iter().any(|f| matches!(f.class, crate::graph::Class::Input { secret: true, .. })) }
+    }
+}
+
+/// [`found_nothing`], for a step as the judges read it.
+pub fn found_nothing_for(step: Judged, inputs: &std::collections::HashMap<String, String>, got: &Exchange) -> bool {
+    if got.status != 404 || step.status == 404 || step.writes {
         return false;
     }
     let body = got.response_body.as_deref().unwrap_or_default();
@@ -240,7 +329,17 @@ pub fn found_nothing(step: &Step, inputs: &std::collections::HashMap<String, Str
 }
 
 pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> Option<String> {
-    if crate::ledger::writes(step) {
+    not_an_answer_for(Judged::of(step), asked, got)
+}
+
+/// [`replayed_not_an_answer`], for a step as the judges read it.
+pub fn not_an_answer_for(step: Judged, asked: &url::Url, got: &Exchange) -> Option<String> {
+    if step.writes {
+        // A step that sends a secret and is answered with a page that asks for one again was refused: a site that
+        // turns a wrong password away serves its sign-in form once more, and says 200 doing it.
+        if step.sends_a_secret && asks_for_a_password(got) {
+            return Some("the site answered with a page that asks for the password again: it did not sign in".into());
+        }
         return None;
     }
     if (200..300).contains(&step.status) && (200..300).contains(&got.status) && got.status != step.status {
@@ -253,6 +352,12 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
             return Some(why);
         }
     }
+    // A page that runs code and says nothing is a gate, whatever its status: a site may answer a navigation `202`
+    // with a script-only stub and serve the page once the code has run (Booking.com does). Answering that stub is
+    // answering nothing; the page needs its own browser.
+    if got.is_main_document() && crate::page::a_door(got.status, got.response_body.as_deref().unwrap_or_default(), &got.url) {
+        return Some(format!("the site answered {} with a page that runs code and says nothing: the page needs its own browser", got.status));
+    }
     if detour(asked, &got.url) {
         return Some(format!("the site sent it to another page ({}) that names this one to come back to: a sign-in or a wall", got.url.path()));
     }
@@ -264,9 +369,14 @@ pub fn replayed_not_an_answer(step: &Step, asked: &url::Url, got: &Exchange) -> 
 
 /// Whether a read landed on another page than the one asked, and that page asks for a password: a site that answers a
 /// lost session with its sign-in page says 200, and only where it landed tells that from the page asked for.
-fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
+pub fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
     let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
-    moved && got.response_body.as_deref().is_some_and(|b| {
+    moved && asks_for_a_password(got)
+}
+
+/// Whether an answer is a page with a field for a password on it.
+fn asks_for_a_password(got: &Exchange) -> bool {
+    got.response_body.as_deref().is_some_and(|b| {
         let password = scraper::Selector::parse("input[type=password i]").expect("static selector");
         crate::page::is_html(b) && scraper::Html::parse_document(b).select(&password).next().is_some()
     })
@@ -274,8 +384,57 @@ fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The walk that exposed it: a shop's page asks its own address for the results, and on a walled run the site
+    /// answered that call with two codes and the address of its check. One code closes with the word where the
+    /// reader wanted it to open with it, and the address sat in an object the reader took for data, so the answer
+    /// was not read as a failure, the page's shell was kept as the search, and words were answered `ok` with a
+    /// title, a header and a footer. Codes that say it failed, and nothing beside them but where to go, is a failure.
+    #[test]
+    fn codes_that_say_it_failed_beside_only_an_address_are_a_failure_not_an_answer() {
+        let walled: Value = serde_json::from_str(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy, try later"],"data":{"url":"https://www.shop.example/find/lamps/hold?t=abc"}}"#).unwrap();
+        assert!(said_failure(&walled).is_some());
+        assert!(failure_code("FAIL_SYS_USER_VALIDATE") && !failure_code("GATE7_ERROR::SM::busy"), "a code that only closes with the word is one in a list beside one that opens with it");
+        assert!(failure_codes(&[Value::from("FAIL_SYS_USER_VALIDATE"), Value::from("GATE7_ERROR::SM::busy")]));
+        assert!(!failure_codes(&[Value::from("NO_ERROR")]) && !failure_codes(&[Value::from("GATE7_ERROR")]) && !failure_codes(&[]));
+        assert!(said_failure(&serde_json::json!({"status": "NO_ERROR", "name": "Lamp", "price": "12.00"})).is_none(), "a healthy answer that names no error is an answer");
+        assert!(!failure_code("ERROR") && !failure_code("Terror_Error") && !failure_code("the request failed"));
+        // Data beside the codes is still an answer: a partial result, or a record that carries a code of its own.
+        let partial: Value = serde_json::from_str(r#"{"ret":["GATE7_ERROR::slow"],"data":{"items":[{"name":"Lamp"}]}}"#).unwrap();
+        assert!(said_failure(&partial).is_none());
+        let named: Value = serde_json::from_str(r#"{"ret":["GATE7_ERROR::slow"],"data":{"name":"Lamp","price":"12.00"}}"#).unwrap();
+        assert!(said_failure(&named).is_none(), "an object that holds more than how the request went is data");
+        // The site's own shape carried more beside the address (how big a dialog to show), which is still no record.
+        let dialog: Value = serde_json::from_str(r#"{"ret":["FAIL_SYS_USER_VALIDATE","GATE7_ERROR::SM::busy"],"data":{"url":"https://www.shop.example/hold","size":{"w":"420","h":"320"}},"size":{"w":"420","h":"320"}}"#).unwrap();
+        assert_eq!(failed_by_code(&dialog).as_deref(), Some("FAIL_SYS_USER_VALIDATE"));
+        assert!(said_failure(&dialog).is_some(), "the one reader of an answer that failed says so for it everywhere");
+        assert!(failed_by_code(&partial).is_none(), "a list of things is an answer, whatever code rides with it");
+        assert!(failed_by_code(&serde_json::json!({"data": {"url": "https://www.shop.example/x"}})).is_none());
+        // An answer with no code at all and only an address is not read as a failure here.
+        let moved: Value = serde_json::from_str(r#"{"data":{"url":"https://www.shop.example/find/lamps"}}"#).unwrap();
+        assert!(said_failure(&moved).is_none());
+    }
     use super::*;
     use serde_json::json;
+
+    /// The walk that exposed it: a sign-in called with a wrong password. The site served its sign-in form again, 200,
+    /// and the call was reported as done. A step that sends a secret and gets a page asking for one was refused; the
+    /// same step answered with the page behind the sign-in was not.
+    #[test]
+    fn a_sign_in_answered_with_the_sign_in_form_again_did_not_sign_in() {
+        let step: Step = serde_json::from_value(json!({
+            "exchange": 0, "method": "POST", "status": 303, "url": "https://club.example/authenticate", "needs_browser": false,
+            "fields": [{ "loc": { "in": "form", "key": "password" }, "class": "input", "name": "password", "secret": true, "default": null }]
+        }))
+        .unwrap();
+        let asked: url::Url = "https://club.example/authenticate".parse().unwrap();
+        let mut form = ex("POST", "https://club.example/login", 200, "<html><body><form><input name=\"username\"><input type=\"password\" name=\"password\"></form></body></html>");
+        form.response_mime = "text/html".into();
+        assert!(replayed_not_an_answer(&step, &asked, &form).is_some_and(|w| w.contains("did not sign in")));
+        let mut inside = ex("POST", "https://club.example/secure", 200, "<html><body><h2>Secure Area</h2><a href=\"/logout\">Logout</a></body></html>");
+        inside.response_mime = "text/html".into();
+        assert_eq!(replayed_not_an_answer(&step, &asked, &inside), None);
+    }
 
     /// A GraphQL answer with errors and no data failed, however much its extensions say; one with data answered, errors
     /// beside it or not.
@@ -311,6 +470,23 @@ mod tests {
         assert!(said_failure(&keyless).is_some_and(|m| m.contains("valid auth key")));
         let graphql = json!({ "data": null, "errors": [{ "message": "Cannot query field" }] });
         assert_eq!(said_failure(&graphql).as_deref(), Some("Cannot query field"));
+        // Every field asked for came back null: refused, however the answer names them.
+        let refused = json!({ "errors": [{ "message": "Access denied", "extensions": {} }], "data": { "searchPosts": null } });
+        assert_eq!(said_failure(&refused).as_deref(), Some("Access denied"));
+        // The field asked for is null under the object it hangs from, which names only itself: nothing was answered.
+        let limited = json!({ "data": { "search": { "id": "U2VhcmNo", "videos": null, "__typename": "Search" } }, "errors": [{ "message": "Maximum attempts reached. Please try again later.", "path": ["search", "videos"], "type": "too_many_requests" }] });
+        assert!(said_failure(&limited).is_some_and(|m| m.contains("Maximum attempts")));
+        let named = json!({ "data": { "search": { "id": "U2VhcmNo", "total": 3, "videos": null } }, "errors": [{ "message": "videos timed out" }] });
+        assert!(said_failure(&named).is_none(), "a count beside the failed field is an answer");
+        // One field failed beside one that answered: a partial result is still an answer.
+        let partial = json!({ "errors": [{ "message": "Timeout" }], "data": { "ads": null, "posts": [{ "title": "a" }] } });
+        assert_eq!(said_failure(&partial), None);
+        // A gateway that answers 200 with its outcome as a list of codes, under a name of its own, and an empty data
+        // member: the code says it failed (a search kept as a route answered "the token is empty" to every call).
+        let coded = json!({ "api": "shop.search.recommend", "data": {}, "ret": ["FAIL_SYS_TOKEN_EMPTY::the token is empty"], "traceId": "d74c5c5217943804162331588e6264", "v": "1.0" });
+        assert!(said_failure(&coded).is_some(), "{:?}", said_failure(&coded));
+        assert!(said_failure(&json!({ "api": "shop.search.recommend", "data": { "items": [1] }, "ret": ["SUCCESS::ok"], "v": "1.0" })).is_none());
+        assert!(said_failure(&json!({ "note": "the build failed to start", "name": "nightly" })).is_none(), "a sentence is not a code");
         // Data beside an error is a partial answer, and an error member that holds nothing is no error.
         assert!(said_failure(&json!({ "data": { "items": [1] }, "errors": [{ "message": "one field failed" }] })).is_none());
         assert!(said_failure(&json!({ "error": null, "results": [] })).is_none());
@@ -319,6 +495,16 @@ mod tests {
         // A record whose own status is a failure, or that keeps an error field among its own, is the record.
         assert!(said_failure(&json!({ "id": 7, "status": "failed", "name": "nightly build" })).is_none());
         assert!(said_failure(&json!({ "id": 7, "error": "compile failed", "name": "nightly", "started": "2026-10-01", "ended": "2026-10-01" })).is_none());
+    }
+
+    /// An answer wrapped in the name its address asked for is read like any other: a failure inside it is no answer.
+    #[test]
+    fn a_failure_wrapped_in_its_callback_is_no_answer() {
+        let body = r#"cb7({"api":"shop.search.recommend","data":{},"ret":["FAIL_SYS_TOKEN_EMPTY::the token is empty"],"v":"1.0"})"#;
+        let failed = ex("GET", "https://api.shop.example/h5/search/1.0/?callback=cb7&q=flask", 200, body);
+        assert!(not_an_answer(&failed, false).is_some_and(|w| w.contains("says it failed")), "{:?}", not_an_answer(&failed, false));
+        let fine = ex("GET", "https://api.shop.example/h5/search/1.0/?callback=cb7&q=flask", 200, r#"cb7({"data":{"items":[{"name":"flask"}]},"ret":["SUCCESS::ok"]})"#);
+        assert!(not_an_answer(&fine, false).is_none());
     }
 
     /// A site's error page opens with its menus, far past where a message is cut. Its headings say what it is, so they
