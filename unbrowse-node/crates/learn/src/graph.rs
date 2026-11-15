@@ -1250,7 +1250,7 @@ pub fn key_of(loc: &Loc) -> Option<String> {
 /// snapshot numbered the control by, `@e129`, or the control's kind, `input`), when it is the key the call sends the
 /// value under (`amount`, `fromAccountId`). A caller passes inputs by these names, and a ref is renumbered by every
 /// snapshot.
-fn input_name(said: &str, loc: &Loc) -> String {
+pub(crate) fn input_name(said: &str, loc: &Loc) -> String {
     match key_of(loc).filter(|k| !k.trim().is_empty() && names_no_field(said)) {
         Some(k) => k,
         None => said.to_string(),

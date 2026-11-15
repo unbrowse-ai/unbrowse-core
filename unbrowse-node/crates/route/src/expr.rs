@@ -745,6 +745,58 @@ impl Expr {
         }
     }
 
+    /// The expression with each slot it reads named as `rename` says, where it says anything: the same ways, filled
+    /// from the caller's value under its new name.
+    pub fn with_slots_renamed(&self, rename: &dyn Fn(&str) -> Option<String>) -> Expr {
+        let mut renamed = self.clone();
+        renamed.each_slot(&mut |e| {
+            if let Expr::Slot { name, .. } | Expr::Given { name } | Expr::File { slot: name, .. } = e {
+                if let Some(new) = rename(name) {
+                    *name = new;
+                }
+            }
+        });
+        renamed
+    }
+
+    /// The expression with no value of the walk kept for a slot `keeps_none` names: a secret's slot sends what the
+    /// caller gives, and nothing in its place.
+    pub fn with_no_walked_value_for(&self, keeps_none: &dyn Fn(&str) -> bool) -> Expr {
+        let mut kept = self.clone();
+        kept.each_slot(&mut |e| {
+            if let Expr::Slot { name, or, .. } = e {
+                if keeps_none(name) {
+                    *or = None;
+                }
+            }
+        });
+        kept
+    }
+
+    /// Calls `f` on every slot this expression reads (`Slot`, `Given`, `File`), wherever it sits.
+    fn each_slot(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Expr::Slot { .. } | Expr::Given { .. } | Expr::File { .. } => f(self),
+            Expr::Pick { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } | Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.each_slot(f),
+            Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.each_slot(f)),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.each_slot(f),
+            Expr::Swap { within, now, .. } => {
+                within.each_slot(f);
+                now.each_slot(f);
+            }
+            Expr::Hmac { key, of, .. } => {
+                key.each_slot(f);
+                of.each_slot(f);
+            }
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|r| r.from.each_slot(f)),
+            Expr::Solve { before, after, .. } => {
+                before.each_slot(f);
+                after.each_slot(f);
+            }
+            _ => {}
+        }
+    }
+
     /// The earlier steps this expression needs answered.
     pub fn reads(&self) -> Vec<&str> {
         self.all()
