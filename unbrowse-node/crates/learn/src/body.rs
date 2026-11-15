@@ -2177,6 +2177,7 @@ pub(crate) mod tests {
     /// The routes are the owner's and live outside the repository; with no folder named there is nothing to read.
     #[test]
     fn the_routes_a_node_holds_fill_as_replay_builds_them() {
+        let _offline = crate::http::offline();
         let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
         let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
@@ -2225,6 +2226,7 @@ pub(crate) mod tests {
     /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-learn the_routes_a_node_holds -- --nocapture`.
     #[test]
     fn the_routes_a_node_holds_run_as_bodies_as_their_graphs_run() {
+        let _offline = crate::http::offline();
         let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
         let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();
