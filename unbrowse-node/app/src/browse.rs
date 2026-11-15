@@ -2322,8 +2322,19 @@ pub fn hold_profile(profile: &Path, what: &str) -> ProfileHeld {
     ProfileHeld(Some(profile.to_path_buf()))
 }
 
+/// Holds the profile at `profile` for `what` as [`hold_profile`] does, only when nothing holds it now: one that is held
+/// is in use, and the caller leaves it, never waits for it (`prune`).
+pub fn try_hold_profile(profile: &Path, what: &str) -> Option<ProfileHeld> {
+    let mut held = PROFILES.locked();
+    if held.iter().any(|p| p.0 == profile) {
+        return None;
+    }
+    held.push((profile.to_path_buf(), what.to_string(), std::time::Instant::now()));
+    Some(ProfileHeld(Some(profile.to_path_buf())))
+}
+
 /// What holds the profile at `profile` and for how long, when something does.
-fn profile_holder(profile: &Path) -> Option<String> {
+pub(crate) fn profile_holder(profile: &Path) -> Option<String> {
     PROFILES.locked().iter().find(|p| p.0 == profile).map(|(_, what, since)| format!("{what} ({} s so far)", since.elapsed().as_secs()))
 }
 
@@ -2352,7 +2363,7 @@ pub fn browser_in(host: &str, profile: &Path) -> Option<String> {
 
 /// The DevTools address the browser running in `profile` wrote there (`DevToolsActivePort`: its port, then its
 /// path), when a browser answers at it as that one.
-fn listening_in(profile: &Path) -> Option<String> {
+pub(crate) fn listening_in(profile: &Path) -> Option<String> {
     use std::io::{Read, Write};
     let written = std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?;
     let mut lines = written.lines();
