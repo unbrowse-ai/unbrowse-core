@@ -1998,6 +1998,7 @@ mod route_record_tests {
     /// `UNBROWSE_ROUTES=<a node's routes folder> cargo test -p unbrowse-node-app --bin unbrowse-node the_routes_a_node_holds -- --nocapture`.
     #[test]
     fn the_routes_a_node_holds_read_and_write_back_as_they_were() {
+        let _offline = unbrowse_learn::http::offline();
         let Some(dir) = std::env::var_os("UNBROWSE_ROUTES") else { return };
         let mut files: Vec<PathBuf> = fs::read_dir(&dir).expect("the routes folder").filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
         files.sort();

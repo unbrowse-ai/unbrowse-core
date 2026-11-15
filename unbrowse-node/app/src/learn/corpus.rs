@@ -89,6 +89,7 @@ fn read_case(dir: &std::path::Path) -> Result<(Learned, Option<Learned>), String
 
 #[test]
 fn the_corpus_reads_as_it_was_kept() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     let keep = std::env::var_os("UNBROWSE_CORPUS_KEEP").is_some();
     store::scratch_home("corpus");
@@ -123,6 +124,7 @@ fn the_corpus_reads_as_it_was_kept() {
 /// them, and what the first walk alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_a_second_walk_says_of_each_sites_calls() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-pairs");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -164,6 +166,7 @@ fn what_a_second_walk_says_of_each_sites_calls() {
 /// second walk's recording where the second walk was asked one of those words, and otherwise it cannot tell. Prints.
 #[test]
 fn what_the_records_offer_where_the_trial_finds_no_word() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-shared-words");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -225,6 +228,7 @@ fn what_the_records_offer_where_the_trial_finds_no_word() {
 /// (`trial::callers_own`). Prints.
 #[test]
 fn the_page_a_bodys_plan_writes_for_the_second_word() {
+    let _offline = unbrowse_learn::http::offline();
     use unbrowse_learn::lab::{compile, kept, sighting::Walk, synth::Lab};
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-plans");
@@ -302,6 +306,7 @@ fn the_page_a_bodys_plan_writes_for_the_second_word() {
 /// this counts what would be tried shorter, not what a site then bears out. Prints; it judges nothing.
 #[test]
 fn how_many_kept_routes_the_least_chain_would_shorten() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-chains");
     let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&corpus).expect("the corpus folder").flatten().map(|f| f.path()).filter(|p| p.join("case.json").exists()).collect();
@@ -341,6 +346,7 @@ fn how_many_kept_routes_the_least_chain_would_shorten() {
 /// site's two walks, beside what the learner made of each from the first walk alone. Prints; it judges nothing.
 #[test]
 fn what_the_picked_call_changes_between_two_values() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-params");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -425,6 +431,7 @@ fn what_the_picked_call_changes_between_two_values() {
 /// alone picked. Prints; it judges nothing. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_two_walks_agree_the_answer_is() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-agree");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, Trace)>> = Default::default();
@@ -465,6 +472,7 @@ fn what_two_walks_agree_the_answer_is() {
 /// other walk as an earlier sighting, and each field it made a recipe. Prints; it judges nothing.
 #[test]
 fn the_recipes_a_second_walk_fits() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     let only = std::env::var("UNBROWSE_GRAPH_SITES").unwrap_or_default();
     store::scratch_home("corpus-recipes");
@@ -501,6 +509,7 @@ fn the_recipes_a_second_walk_fits() {
 /// renders it, the address's value is the caller's, and the records' names are what a call hands back.
 #[test]
 fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
+    let _offline = unbrowse_learn::http::offline();
     store::scratch_home("corpus-reader");
     let walked = |method: &str, url: &str, body: &str, doc: bool| Exchange {
         method: method.into(),
@@ -537,6 +546,7 @@ fn a_kept_walk_reads_its_call_its_inputs_and_its_fields() {
 /// agreed route answers what was asked. `UNBROWSE_CORPUS` as above.
 #[test]
 fn what_a_confirming_browse_says_of_each_route_learned_from_one_walk() {
+    let _offline = unbrowse_learn::http::offline();
     let Some(corpus) = std::env::var_os("UNBROWSE_CORPUS").map(std::path::PathBuf::from) else { return };
     store::scratch_home("corpus-confirm");
     let mut by_site: std::collections::BTreeMap<String, Vec<(String, String, String, Trace)>> = Default::default();
@@ -579,3 +589,39 @@ fn what_a_confirming_browse_says_of_each_route_learned_from_one_walk() {
     }
     println!("confirm over the corpus: {counts:?}");
 }
+
+/// A read of kept walks reaches no site whatever the learn's settings ask of one: two walks of a search page on a
+/// listener that counts every connection made to it, learned by example (whose tests would ask the site), under the
+/// guard every offline read takes (`http::offline`), opens no connection on any thread.
+#[test]
+fn a_read_of_kept_walks_opens_no_connection() {
+    let _offline = unbrowse_learn::http::offline();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let walk = |w: &str, kinds: [&str; 3]| {
+        let rows: Vec<serde_json::Value> = (0..6).map(|n| serde_json::json!({ "id": n, "title": format!("{w} {} {n}", kinds[n % 3]) })).collect();
+        let call = |url: String, body: String, mime: &str| Exchange { method: "GET".into(), url: url::Url::parse(&url).unwrap(), request_headers: Vec::new(), request_body: None, status: 200, response_headers: Vec::new(), response_body: Some(body), response_mime: mime.into(), resource_type: Some("XHR".into()), main_frame: Some(true) };
+        let page = format!("http://127.0.0.1:{port}/search?q={w}");
+        let mut t = Trace { exchanges: vec![call(page.clone(), format!("<html><body><h1>Results for {w}</h1></body></html>"), "text/html"), call(format!("http://127.0.0.1:{port}/api/search?q={w}"), serde_json::json!({ "query": w, "results": rows }).to_string(), "application/json")], inputs: Vec::new() };
+        t.inputs = walk_inputs(&page, &[]);
+        (page, t)
+    };
+    let (page, first) = walk("brass", ["lamp", "knocker", "frame"]);
+    let (_, second) = walk("glass", ["bowl", "jar", "vase"]);
+    let sent = unbrowse_learn::http::sent_here();
+    let route = route_of_by(&first, 1, "search items", &page, true, &[], &[(second, Vec::new())], true).expect("a route");
+    // The site's own asks a learn makes (its tests, its trials) go through the route's client: asked here, offline.
+    assert!(!call_answers(&route.graph, &HashMap::from([("q".to_string(), "jar".to_string())])), "refused, not answered");
+    assert_eq!(unbrowse_learn::http::sent_here(), sent, "nothing went to the wire from this thread");
+    assert!(listener.accept().is_err(), "no connection was opened to the walked site, from any thread");
+    // Without the guard the same call reaches the listener: the test sees a connection when one is made.
+    drop(_offline);
+    let graph = route.graph.clone();
+    let unguarded = std::thread::spawn(move || call_answers(&graph, &HashMap::from([("q".to_string(), "jar".to_string())])));
+    listener.set_nonblocking(false).unwrap();
+    let (conn, _) = listener.accept().expect("the unguarded call connected");
+    drop(conn);
+    let _ = unguarded.join();
+}
+
