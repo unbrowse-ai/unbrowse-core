@@ -134,7 +134,7 @@ fn save_shot(session: &str, png: &[u8]) -> Result<String, String> {
 struct Opened {
     client: Arc<CdpClient>,
     session: String,
-    viewport: (f64, f64),
+    viewport: View,
     url: String,
     title: String,
 }
@@ -150,17 +150,40 @@ async fn open(ws: &str, target: &str) -> Result<Opened, String> {
     Ok(Opened { client, session, viewport, url, title })
 }
 
-async fn layout(client: &CdpClient, session: &str) -> (f64, f64) {
+/// The part of the document the tab shows: where it sits in the document and its size, in CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// The tab's view read from the browser's layout: the visual viewport's place in the document (`pageX`, `pageY`) and its
+/// size. A page scrolled to its form shows the form, not the document's top, so a picture clipped at the document's
+/// origin is of a part nobody can see, blank, while the page still asks.
+fn view_of(metrics: &Value) -> Option<View> {
+    let v = metrics.get("cssVisualViewport")?;
+    let w = v.get("clientWidth")?.as_f64()?;
+    let h = v.get("clientHeight")?.as_f64()?;
+    let x = v.get("pageX").and_then(|n| n.as_f64()).unwrap_or(0.0).max(0.0);
+    let y = v.get("pageY").and_then(|n| n.as_f64()).unwrap_or(0.0).max(0.0);
+    (w > 0.0 && h > 0.0).then_some(View { x, y, w, h })
+}
+
+/// The clip of a picture of what the tab shows: the view's own place in the document, at one image pixel per CSS
+/// pixel, so a point in the picture is the point a click at the same place lands on (clicks are viewport pixels).
+fn clip_of(view: View) -> Value {
+    json!({ "x": view.x, "y": view.y, "width": view.w, "height": view.h, "scale": 1.0 })
+}
+
+async fn layout(client: &CdpClient, session: &str) -> View {
     client
         .send_command("Page.getLayoutMetrics", None, Some(session))
         .await
         .ok()
-        .and_then(|m| {
-            let v = m.get("cssVisualViewport")?;
-            Some((v.get("clientWidth")?.as_f64()?, v.get("clientHeight")?.as_f64()?))
-        })
-        .filter(|(w, h)| *w > 0.0 && *h > 0.0)
-        .unwrap_or((1280.0, 800.0))
+        .and_then(|m| view_of(&m))
+        .unwrap_or(View { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 })
 }
 
 async fn where_it_is(client: &CdpClient, session: &str) -> (String, String) {
@@ -186,7 +209,7 @@ struct CdpPage {
     rt: tokio::runtime::Runtime,
     client: Arc<CdpClient>,
     session: String,
-    viewport: (f64, f64),
+    viewport: View,
     url: String,
     title: String,
 }
@@ -199,11 +222,13 @@ impl CdpPage {
 
 impl Page for CdpPage {
     fn shot(&mut self) -> Result<Shot, String> {
-        let (w, h) = self.viewport;
-        let said = self.send(
-            "Page.captureScreenshot",
-            json!({ "format": "png", "clip": { "x": 0.0, "y": 0.0, "width": w, "height": h, "scale": 1.0 }, "captureBeyondViewport": false }),
-        )?;
+        // Read where the tab is at the moment of the picture: a step may have scrolled it (a focus, a click on a box
+        // below the fold), and the picture is of what the tab shows now.
+        if let Some(view) = self.send("Page.getLayoutMetrics", json!({})).ok().and_then(|m| view_of(&m)) {
+            self.viewport = view;
+        }
+        let View { w, h, .. } = self.viewport;
+        let said = self.send("Page.captureScreenshot", json!({ "format": "png", "clip": clip_of(self.viewport), "captureBeyondViewport": false }))?;
         let b64 = said.get("data").and_then(|d| d.as_str()).ok_or("the browser took no picture")?;
         let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).map_err(|e| e.to_string())?;
         Ok(Shot { png, w, h })
@@ -316,6 +341,29 @@ pub(crate) fn wants_a_person(text: &str) -> bool {
     ["captcha", "验证码", "完成验证", "您是真人", "verify you are human", "verify you're a human", "verify you’re a human", "confirm you’re human", "confirm you're human", "confirm you are human", "prove your humanity", "please slide to verify", "slide to verify", "i'm not a robot", "i am not a robot", "human verification", "security check", "unusual browser activity", "unusual traffic"]
         .iter()
         .any(|w| lower.contains(w))
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    /// The run that exposed it: a sign-up form at document y 718 in a 632 px tab, scrolled to the form. The picture is
+    /// of the part the tab shows, where the form is, not of the document's top.
+    #[test]
+    fn a_picture_is_of_what_the_tab_shows_not_the_document_top() {
+        let metrics = json!({ "cssVisualViewport": { "pageX": 0.0, "pageY": 520.0, "clientWidth": 1280.0, "clientHeight": 632.0 } });
+        let view = view_of(&metrics).unwrap();
+        assert_eq!(view, View { x: 0.0, y: 520.0, w: 1280.0, h: 632.0 });
+        let clip = clip_of(view);
+        assert_eq!(clip["y"], 520.0);
+        assert_eq!(clip["height"], 632.0);
+        assert_eq!(clip["scale"], 1.0, "one image pixel per CSS pixel, so a point in the picture is where a click lands");
+        // A page never scrolled is pictured from its top, as before.
+        let top = view_of(&json!({ "cssVisualViewport": { "clientWidth": 800.0, "clientHeight": 600.0 } })).unwrap();
+        assert_eq!((top.x, top.y), (0.0, 0.0));
+        // A layout with no size is no view: the node falls back to its default size rather than a zero picture.
+        assert!(view_of(&json!({ "cssVisualViewport": { "clientWidth": 0.0, "clientHeight": 600.0 } })).is_none());
+    }
 }
 
 #[cfg(test)]
