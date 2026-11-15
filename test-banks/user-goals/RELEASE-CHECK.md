@@ -44,7 +44,7 @@ not in a hosted runner's secrets.
 
 | # | Blocker | As found on 14 November | What clears it |
 |---|---|---|---|
-| 1 | The deck's disk | 8 GB free on `/home`; the hub's health check reads "down" for it | Lewis chooses what goes; old offload build folders are the likely first candidates |
+| 1 | ~~The deck's disk~~ | Done, 15 November: 9.9 GB free became 32 GB, by removing only Rust build output, eight download and build caches, and the `node_modules` folders an install brings back, none belonging to a project with a job running in it | Nothing. Most of `~/.cache` was left: it holds virtual environments, engines and browsers that jobs on the deck use |
 | 2 | ~~`scratch-node.sh` takes only a debug build~~ | Done: `RELEASE_BUILD=1` lets a release build through on Linux only, with its root key in a file in its own folder; macOS stays refused. Checked on the deck and by tests | Not yet run with a real release node: the first candidate will show whether it starts |
 | 3 | ~~A release candidate's Linux programs~~ | Not a blocker: my first reading was wrong. `release.yml` builds and publishes every `release/*` commit CI passes | Nothing to build. Which of the two the deck fetches (npm `next` or the run's artifact) is chosen when the routine is written |
 | 4 | No browser on the deck | No Chrome or Chromium installed | The node fetches its own (`fetch_browser`); check it does so on SteamOS |
