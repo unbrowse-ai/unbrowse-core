@@ -2752,6 +2752,10 @@ fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
     );
     assert_eq!(looks, 3);
     assert_eq!(crate::browse::came_to_page("open", Some(page), None, Some(&after), landed.as_ref()), Came::Gone { status: 404 });
+    // Past a door to the page itself, the reply names that page, not the door the program returned on.
+    let lamp = capture_line("Document", page, 200, Some("<html><head><title>Brass desk lamp</title></head><body><h1>Brass desk lamp</h1><a href=\"/\">Home</a></body></html>"));
+    let said = crate::browse::landed_said(&landed_in(&(first.clone() + &lamp + "\n"), page).unwrap());
+    assert_eq!(said, format!("✓ Brass desk lamp\n  {page}"));
     // A door that never moves on is read as the check it is, after a bounded wait.
     paused.set(std::time::Duration::ZERO);
     let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), pause);
@@ -2888,6 +2892,51 @@ fn a_step_that_sent_nothing_does_not_wait_for_its_capture() {
     let (found, _) = read_while_written(|| crate::browse::landed_in(&quiet, page), || true, pause);
     assert!(found.is_none() && paused.get() <= LANDED_WAIT, "{:?}", paused.get());
     assert!(LANDED_WAIT <= std::time::Duration::from_millis(200));
+}
+
+/// The run that exposed it: an eval's fetch had its answer before the eval returned, and its line was written by the
+/// browser program only once it settled, after the reply had gone without the note. The reply looks for the line as
+/// long as the program takes to write one, no longer, and not at all once it is there.
+#[test]
+fn an_evals_request_is_looked_for_as_long_as_the_program_takes_to_write_it() {
+    use crate::browse::{holds_within, SCRIPT_SENT_WAIT};
+    let paused = std::cell::Cell::new(std::time::Duration::ZERO);
+    let pause = |d: std::time::Duration| paused.set(paused.get() + d);
+    let page = "https://shop.example/";
+    let fetched = capture_line("Fetch", "https://shop.example/x", 404, Some("{}")) + "\n";
+    // Written 800 ms after the eval returned: found, inside the wait.
+    let found = holds_within(|| paused.get() >= std::time::Duration::from_millis(800) && crate::browse::sent_a_request(&fetched), SCRIPT_SENT_WAIT, pause);
+    assert!(found && paused.get() < SCRIPT_SENT_WAIT, "{:?}", paused.get());
+    // There at once: no pause.
+    paused.set(std::time::Duration::ZERO);
+    assert!(holds_within(|| crate::browse::sent_a_request(&fetched), SCRIPT_SENT_WAIT, pause) && paused.get().is_zero());
+    // A script that sent nothing: bounded.
+    paused.set(std::time::Duration::ZERO);
+    let quiet = capture_line("Document", page, 200, Some("<html></html>")) + "\n";
+    assert!(!holds_within(|| crate::browse::sent_a_request(&quiet), SCRIPT_SENT_WAIT, pause));
+    assert!(paused.get() <= SCRIPT_SENT_WAIT && SCRIPT_SENT_WAIT >= std::time::Duration::from_millis(850), "{:?}", paused.get());
+}
+
+/// Two tabs on one site share its browsing log: a script in one tab hears of the requests its own tab sent, never of
+/// another tab's, nor of a frame's (a line that names no tab). From a program that names no tab at all, as before.
+#[test]
+fn a_script_hears_only_of_its_own_tabs_requests() {
+    let line = |tab: Option<&str>| {
+        let mut v: serde_json::Value = serde_json::from_str(&capture_line("Fetch", "https://shop.example/x", 404, Some("{}"))).unwrap();
+        if let Some(tab) = tab {
+            v["tab"] = json!(tab);
+        }
+        v.to_string() + "\n"
+    };
+    let doc = |tab: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&capture_line("Document", "https://shop.example/", 200, Some("<html></html>"))).unwrap();
+        v["tab"] = json!(tab);
+        v.to_string() + "\n"
+    };
+    assert!(crate::browse::sent_a_request_in(&line(Some("ua")), "ua"));
+    assert!(!crate::browse::sent_a_request_in(&line(Some("ua")), "ub"), "another tab's");
+    assert!(!crate::browse::sent_a_request_in(&(doc("ub") + &line(None)), "ub"), "a frame's");
+    assert!(crate::browse::sent_a_request_in(&line(None), "ub"), "a program that names no tab: as before");
 }
 
 /// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome

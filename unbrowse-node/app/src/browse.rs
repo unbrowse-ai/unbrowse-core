@@ -2627,6 +2627,44 @@ pub fn sent_a_request(lines: &str) -> bool {
     exchange_lines(lines).any(|(kind, _)| matches!(kind.as_str(), "Fetch" | "XHR"))
 }
 
+/// Whether a step's lines hold a request sent from a script in `tab`: the site's tabs share one browsing log, and the
+/// browser program names on each line the tab whose page sent it. A line naming no tab is a frame's or a worker's, not
+/// the tab's script; lines from a program that names none at all are read as before (`sent_a_request`).
+pub fn sent_a_request_in(lines: &str, tab: &str) -> bool {
+    match exchange_lines(lines).any(|(_, v)| v.get("tab").is_some()) {
+        true => exchange_lines(lines).any(|(kind, v)| matches!(kind.as_str(), "Fetch" | "XHR") && v["tab"] == tab),
+        false => sent_a_request(lines),
+    }
+}
+
+/// The longest an eval's reply looks for a request its script sent: the browser program writes a finished request
+/// once it has settled (`SETTLE`, 750 ms: Chrome may report the headers it sent after the answer) and on its next tick
+/// (100 ms), so a fetch the script already had its answer to is not in the log when the eval returns.
+pub const SCRIPT_SENT_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Whether `found` holds, looked at again every 50 ms (`pause`) until it does or `most` has been paused in all.
+pub fn holds_within(found: impl Fn() -> bool, most: std::time::Duration, mut pause: impl FnMut(std::time::Duration)) -> bool {
+    let step = std::time::Duration::from_millis(50);
+    let mut paused = std::time::Duration::ZERO;
+    loop {
+        if found() {
+            return true;
+        }
+        if paused + step > most {
+            return false;
+        }
+        pause(step);
+        paused += step;
+    }
+}
+
+/// Whether a script run in `tab` on `site` since `mark` sent a request (a fetch or an XHR), looked for as long as the
+/// browser program takes to write one (`SCRIPT_SENT_WAIT`), and no longer once one is there. Another tab's requests,
+/// and a frame's, are not this script's (`sent_a_request_in`).
+pub fn script_sent(site: &str, tab: &str, mark: u64) -> bool {
+    holds_within(|| sent_a_request_in(&lines_since(site, mark), tab), SCRIPT_SENT_WAIT, std::thread::sleep)
+}
+
 /// Where `site`'s browsing log ends now: a step's own lines are the ones after it.
 pub fn log_mark(site: &str) -> u64 {
     std::fs::metadata(capture_dir().join(format!("{}.jsonl", session_of(site)))).map(|m| m.len()).unwrap_or(0)
@@ -2724,6 +2762,13 @@ pub fn landed_settled<T>(mut read: impl FnMut() -> (T, Option<unbrowse_learn::tr
         pause(SETTLE_LOOK);
         looks += 1;
     }
+}
+
+/// What a step says of the page it landed on, as the browser program says it (a tick, the page's title, its address),
+/// read from the landed document: for a step whose program returned on another document (a door it waited past).
+pub fn landed_said(doc: &unbrowse_learn::trace::Exchange) -> String {
+    let page = unbrowse_learn::page::read(doc.response_body.as_deref().unwrap_or_default(), &doc.url);
+    format!("✓ {}\n  {}", page["title"].as_str().unwrap_or_default().trim(), doc.url)
 }
 
 /// Whether a navigation's error says the browser never got the page from the site: Chrome's own network error for

@@ -199,6 +199,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // A navigation the browser never got the page for (no address, nothing listening) is a page that isn't there,
         // said as one, not a step that failed.
         let unreached = leaves && matches!(&done, Err(e) if crate::browse::never_reached(e));
+        let mut passed: Option<String> = None;
         let came = match &done {
             Ok(_) if clicks || leaves => {
                 let asked = if leaves { args.get(1).map(String::as_str) } else { None };
@@ -215,13 +216,17 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                     });
                     (after, landed)
                 };
-                let (after, landed) = match leaves {
-                    true => {
-                        let (after, landed, _) = crate::browse::landed_settled(read, std::thread::sleep);
-                        (after, landed)
+                let (after, landed, looks) = match leaves {
+                    true => crate::browse::landed_settled(read, std::thread::sleep),
+                    false => {
+                        let (after, landed) = read();
+                        (after, landed, 0)
                     }
-                    false => read(),
                 };
+                // The program's words name the page it returned on: past a door, that was the door.
+                if looks > 0 {
+                    passed = landed.as_ref().map(crate::browse::landed_said);
+                }
                 crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
             }
             Err(_) if unreached => crate::browse::Came::Gone { status: 0 },
@@ -229,11 +234,12 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         };
         let done = match done {
             Err(e) if unreached => Ok(e),
+            Ok(_) if passed.is_some() => Ok(passed.unwrap_or_default()),
             other => other,
         };
-        // An eval's note on the requests a script sends is for one that sent some: read from the lines written by the
-        // time it returned, with no wait (a request still being written is one its script is still waiting on).
-        let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::sent_a_request(&crate::browse::lines_since(&on, mark));
+        // An eval's note on the requests a script sends is for one that sent some: read from the step's lines, looked
+        // for as long as the browser program takes to write a finished request (`browse::script_sent`).
+        let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::script_sent(&on, &tab, mark);
         let unfillable = no_fill_note(&args, scripted_before, done.is_ok()).is_some();
         // A login made by vault:new: is kept once the site accepted the sign-up, read after every step on the site.
         let kept = match n.key() {
