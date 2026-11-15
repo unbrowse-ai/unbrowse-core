@@ -7975,7 +7975,6 @@ mod tests {
     /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
     #[test]
     fn a_select_nobody_moved_is_still_the_callers_to_choose() {
-        let _classifier = by_the_classifier();
         let _old = crate::learn::own_asks::as_the_old_node();
         let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
         let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;

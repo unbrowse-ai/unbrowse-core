@@ -287,7 +287,58 @@ pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
         .filter_map(|(walk, i)| Some((lab.walks[walk].trace.exchanges.get((*i)?)?.own_json()?, lab.walks[walk].asked.clone())))
         .collect();
     body.meaning = route::meaning::Meaning { kinds, records: crate::lab::meaning::records(&replies) };
+    named_by_their_fields(&mut body);
     Some(body)
+}
+
+/// Each slot named as the classifier names an input (`graph::input_name`): the name the walk asked it by, unless that
+/// name says nothing of the field (a snapshot's ref, `@e7`, renumbered by every snapshot, or the control's kind), when
+/// it is the key the call sends it under. Done once the body is built, since the lab looks each value up by the name
+/// it was asked by. A slot two places would name apart, or whose new name another slot holds, keeps its name.
+fn named_by_their_fields(body: &mut route::Route) {
+    let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for hole in body.steps.iter().flat_map(|s| &s.holes) {
+        let loc = crate::body::loc_of(&hole.at);
+        for name in hole.ways.iter().flat_map(|w| w.expr.slots()) {
+            let new = crate::graph::input_name(name, &loc);
+            if new == name {
+                continue;
+            }
+            match named.get(name) {
+                Some(Some(was)) if *was != new => {
+                    named.insert(name.to_string(), None);
+                }
+                Some(_) => {}
+                None => {
+                    named.insert(name.to_string(), Some(new));
+                }
+            }
+        }
+    }
+    let held: BTreeSet<String> = body.slots.iter().map(|s| s.name.clone()).collect();
+    let rename: BTreeMap<String, String> = named.into_iter().filter_map(|(old, new)| new.filter(|n| !held.contains(n)).map(|n| (old, n))).collect();
+    if rename.is_empty() {
+        return;
+    }
+    let to = |n: &str| rename.get(n).cloned();
+    for way in body.steps.iter_mut().flat_map(|s| s.holes.iter_mut()).flat_map(|h| h.ways.iter_mut()) {
+        way.expr = way.expr.with_slots_renamed(&to);
+    }
+    for slot in body.slots.iter_mut() {
+        if let Some(new) = to(&slot.name) {
+            slot.name = new;
+        }
+    }
+    for (old, new) in &rename {
+        if let Some(kind) = body.meaning.kinds.remove(old) {
+            body.meaning.kinds.insert(new.clone(), kind);
+        }
+    }
+    for says in body.meaning.records.iter_mut().flat_map(|r| r.fields.iter_mut()).filter_map(|f| f.says.as_mut()) {
+        if let Some(new) = to(says) {
+            *says = new;
+        }
+    }
 }
 
 /// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
@@ -682,6 +733,30 @@ mod tests {
         assert_eq!((unexplained.open, &unexplained.ways[0].expr), (true, &Expr::text("2611")));
         assert_eq!(step.url, "https://shop.example/api/search", "the path is the address's own");
         assert_eq!(learned.body.asked(), ["q"]);
+    }
+
+    /// A value the walk asked by the ref its snapshot numbered the control by (`@e7`), or by the control's kind, is
+    /// offered under the key the call sends it as, as the classifier names an input (`graph::input_name`): a ref is
+    /// renumbered by every snapshot, and a caller passes the field by its name. A name that says what it fills stays.
+    #[test]
+    fn a_value_asked_by_a_snapshots_ref_is_offered_by_the_key_the_call_sends_it_as() {
+        use crate::lab::sighting::tests::call;
+        let mut first = crate::trace::Trace {
+            exchanges: vec![
+                call("GET", "https://bank.example/transfer", &[], None, "<html></html>"),
+                call("POST", "https://bank.example/api/transfer?toAccount=28440&amount=15&note=rent", &[], None, r#"{"ok":true,"id":991}"#),
+            ],
+            inputs: vec![crate::trace::Input::new("@e7", "28440"), crate::trace::Input::new("textbox", "15"), crate::trace::Input::new("note", "rent")],
+        };
+        first.exchanges[0].resource_type = Some("Document".into());
+        let is_target = |e: &Exchange| e.url.path() == "/api/transfer";
+        let learned = body_by_example(&first, "https://bank.example/transfer", &[], is_target, None).expect("one walk writes a body");
+        let mut asked = learned.body.asked();
+        asked.sort();
+        assert_eq!(asked, ["amount", "note", "toAccount"], "{}", serde_json::to_string(&learned.body).unwrap());
+        let step = learned.body.steps.iter().find(|s| s.url.contains("/api/transfer")).unwrap();
+        let to = step.holes.iter().find(|h| h.at == route::Place::Query("toAccount".into())).expect("a hole at toAccount");
+        assert_eq!(to.ways[0].expr.slots(), ["toAccount"]);
     }
 
     /// A place one walk cannot explain is sent as walked, plain: "open" is a mark for the learner, for a second

@@ -745,6 +745,41 @@ impl Expr {
         }
     }
 
+    /// The expression with each slot it reads named as `rename` says, where it says anything: the same ways, filled
+    /// from the caller's value under its new name.
+    pub fn with_slots_renamed(&self, rename: &dyn Fn(&str) -> Option<String>) -> Expr {
+        let mut renamed = self.clone();
+        renamed.rename_slots(rename);
+        renamed
+    }
+
+    fn rename_slots(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+        match self {
+            Expr::Slot { name, .. } | Expr::Given { name } | Expr::File { slot: name, .. } => {
+                if let Some(new) = rename(name) {
+                    *name = new;
+                }
+            }
+            Expr::Pick { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } | Expr::Lookup { fits: Fits::Equals { is, .. } | Fits::Holds { is, .. }, .. } => is.rename_slots(rename),
+            Expr::Join { parts, .. } => parts.iter_mut().for_each(|p| p.rename_slots(rename)),
+            Expr::Slice { of, .. } | Expr::Piece { of, .. } | Expr::Written { of, .. } | Expr::Wrapped { of, .. } | Expr::Unwrapped { of, .. } | Expr::Hash { of, .. } | Expr::Format { of, .. } => of.rename_slots(rename),
+            Expr::Swap { within, now, .. } => {
+                within.rename_slots(rename);
+                now.rename_slots(rename);
+            }
+            Expr::Hmac { key, of, .. } => {
+                key.rename_slots(rename);
+                of.rename_slots(rename);
+            }
+            Expr::ProgramReading { reads, .. } => reads.iter_mut().for_each(|f| f.from.rename_slots(rename)),
+            Expr::Solve { before, after, .. } => {
+                before.rename_slots(rename);
+                after.rename_slots(rename);
+            }
+            _ => {}
+        }
+    }
+
     /// The earlier steps this expression needs answered.
     pub fn reads(&self) -> Vec<&str> {
         self.all()
