@@ -84,6 +84,10 @@ fn actions_for(role: &str) -> Vec<&'static str> {
 }
 
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
+    // A command whose words came as one item is the agent's to resend, said before any browser starts.
+    if let Some(said) = crate::browse::words_run_together(&args) {
+        return Err((StatusCode::BAD_REQUEST, said));
+    }
     // Every command runs in the node's browser: none here is `browser_missing`, after fetching it when the owner lets
     // the node.
     ready(node, crate::browsers::Need::Hands, crate::browsers::Use::Auto).await?;
@@ -192,21 +196,40 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
             // What a click set off lands once the page goes quiet: the learn above waited for it; without one, this does.
             crate::browse::settle(&on, std::time::Duration::from_millis(1000), std::time::Duration::from_secs(6));
         }
+        // A navigation the browser never got the page for (no address, nothing listening) is a page that isn't there,
+        // said as one, not a step that failed.
+        let unreached = leaves && matches!(&done, Err(e) if crate::browse::never_reached(e));
         let came = match &done {
             Ok(_) if clicks || leaves => {
-                let after = crate::browse::look(&on, &tab);
                 let asked = if leaves { args.get(1).map(String::as_str) } else { None };
                 // The document the tab shows, read from the step's lines; the page asked for when the tab shows none
                 // of the site's (the browser's own page for a site it couldn't reach). A click that loaded no page
-                // has none, and isn't waited on for one.
-                let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
-                let landed = at.and_then(|at| match leaves {
-                    true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
-                    false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
-                });
+                // has none, and isn't waited on for one. A navigation is read until it lands on a page: past a door
+                // that only waits on its own code, and once its document is written (`browse::landed_settled`).
+                let read = || {
+                    let after = crate::browse::look(&on, &tab);
+                    let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
+                    let landed = at.and_then(|at| match leaves {
+                        true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
+                        false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
+                    });
+                    (after, landed)
+                };
+                let (after, landed) = match leaves {
+                    true => {
+                        let (after, landed, _) = crate::browse::landed_settled(read, std::thread::sleep);
+                        (after, landed)
+                    }
+                    false => read(),
+                };
                 crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
             }
+            Err(_) if unreached => crate::browse::Came::Gone { status: 0 },
             _ => crate::browse::Came::Done,
+        };
+        let done = match done {
+            Err(e) if unreached => Ok(e),
+            other => other,
         };
         // An eval's note on the requests a script sends is for one that sent some: read from the lines written by the
         // time it returned, with no wait (a request still being written is one its script is still waiting on).

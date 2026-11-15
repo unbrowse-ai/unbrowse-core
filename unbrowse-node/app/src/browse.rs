@@ -1341,6 +1341,23 @@ pub(crate) fn binary() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("the node's browser program isn't installed: run `{}`, or set UNBROWSE_BROWSER to it", crate::browsers::INSTALL))
 }
 
+/// A command sent as one item with its words run together (`"open https://…"`, as the tool's text writes it): the node
+/// takes each word as its own item. What to send instead, when the first word is a command it takes; nothing for a
+/// command already in words.
+pub fn words_run_together(args: &[String]) -> Option<String> {
+    let [one, rest @ ..] = args else { return None };
+    let (verb, tail) = one.trim().split_once(char::is_whitespace)?;
+    if !COMMANDS.contains(&verb) {
+        return None;
+    }
+    let words: Vec<String> = std::iter::once(verb).chain(tail.split_whitespace()).map(|w| w.to_string()).chain(rest.iter().cloned()).collect();
+    Some(format!(
+        "each word of a command is its own item of do: send {} instead of [{}]",
+        serde_json::to_string(&words).unwrap_or_default(),
+        serde_json::to_string(one).unwrap_or_default()
+    ))
+}
+
 /// Checks the command is one an agent may give, and says which site it acts on: the opened page's, else the one
 /// named, else the last one `session` browsed.
 fn site_for(args: &[String], site: Option<&str>, session: &str) -> Result<(String, Option<url::Url>), String> {
@@ -2558,6 +2575,11 @@ pub fn came_to_page(verb: &str, asked: Option<&str>, before: Option<&Look>, afte
     if doc.status == 0 {
         return Came::Gone { status: 0 };
     }
+    // An error the site answered with a status no door uses while it decides (`trace::REFUSED`) is the site's own
+    // answer, whatever the page carries beside it: another site's frame on an error page is not a check's widget.
+    if doc.status >= 400 && !unbrowse_learn::trace::REFUSED.contains(&doc.status) {
+        return Came::Gone { status: doc.status };
+    }
     if unbrowse_learn::page::a_door(doc.status, body, &doc.url) || unbrowse_learn::challenge::asks_a_person(body, &doc.url) {
         return Came::Check { at: doc.url.to_string() };
     }
@@ -2662,6 +2684,53 @@ fn log_being_written(site: &str) -> bool {
 /// command returns, and again only while the log is still being written, for at most `LANDED_WAIT`.
 pub fn landed_read<T>(site: &str, mark: u64, read: impl Fn(&str) -> Option<T>) -> Option<T> {
     read_while_written(|| read(&lines_since(site, mark)), || log_being_written(site), std::thread::sleep).0
+}
+
+/// The longest an open waits on a page that only waits on its own code (`page::a_door`, and no check for a person on
+/// it): such a page runs its script and moves on by itself, most within a second or two, to the page the site answers.
+/// An open that replied on it would call the door the page, or a check that never asked anyone anything.
+pub const DOOR_PASSES_WITHIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The longest an open looks for its landed document when its lines hold none yet: the program may return before the
+/// browser has written the document it loaded.
+pub const LANDED_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often an open looks again at where it landed, while it waits (`landed_settled`).
+const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a landed document is a page that only waits on its own code: a door (`page::a_door`) with no check for a
+/// person on it, and an answer that came (a document that got no status is a page that never loaded, not a door).
+pub fn waits_on_its_own_code(doc: &unbrowse_learn::trace::Exchange) -> bool {
+    let body = doc.response_body.as_deref().unwrap_or_default();
+    doc.status != 0 && unbrowse_learn::page::a_door(doc.status, body, &doc.url) && !unbrowse_learn::challenge::shows_a_widget(body, &doc.url)
+}
+
+/// Where a step that navigated landed, read (`read`: what the tab shows, and the document it landed on) until it is a
+/// page: looked at again every `SETTLE_LOOK` while no document is in the step's lines (at most `LANDED_FIRST_WAIT`), and
+/// while the document is a page that only waits on its own code (at most `DOOR_PASSES_WITHIN`). What it read last, and
+/// how many times it paused. The pauses are the caller's (`pause`), so a test counts them.
+pub fn landed_settled<T>(mut read: impl FnMut() -> (T, Option<unbrowse_learn::trace::Exchange>), mut pause: impl FnMut(std::time::Duration)) -> (T, Option<unbrowse_learn::trace::Exchange>, u32) {
+    let mut looks = 0u32;
+    loop {
+        let (tab, doc) = read();
+        let waited = SETTLE_LOOK * looks;
+        let again = match &doc {
+            None => waited < LANDED_FIRST_WAIT,
+            Some(d) => waits_on_its_own_code(d) && waited < DOOR_PASSES_WITHIN,
+        };
+        if !again {
+            return (tab, doc, looks);
+        }
+        pause(SETTLE_LOOK);
+        looks += 1;
+    }
+}
+
+/// Whether a navigation's error says the browser never got the page from the site: Chrome's own network error for
+/// it (`net::ERR_…`: no address, refused, reset, no proxy tunnel, a certificate it won't trust). One the browser
+/// aborted itself, for a newer navigation, is not one: the page went on elsewhere.
+pub fn never_reached(error: &str) -> bool {
+    error.contains("net::ERR_") && !error.contains("net::ERR_ABORTED")
 }
 
 /// The site `session` browsed last, if any.

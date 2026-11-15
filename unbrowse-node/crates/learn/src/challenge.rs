@@ -97,9 +97,13 @@ pub fn page_or_body<'a>(html: &'a str, body: &'a str, cut: bool) -> &'a str {
 /// (`data-sitekey`, the attribute every widget mounts on, whatever its frame does). A property of the page, not a
 /// vendor's name.
 pub fn asks_a_person(html: &str, at: &url::Url) -> bool {
-    if crate::page::a_door(200, html, at) {
-        return true;
-    }
+    crate::page::a_door(200, html, at) || shows_a_widget(html, at)
+}
+
+/// Whether a page shows a check's widget (the second half of `asks_a_person`): a container carrying the widget's
+/// public key, the site's own frame at an address whose path says what it is, or another site's frame on a page that
+/// is nothing else. A door that only waits on its own code shows none: it moves on by itself.
+pub fn shows_a_widget(html: &str, at: &url::Url) -> bool {
     let doc = scraper::Html::parse_document(html);
     if scraper::Selector::parse("[data-sitekey]").is_ok_and(|s| doc.select(&s).next().is_some()) {
         return true;

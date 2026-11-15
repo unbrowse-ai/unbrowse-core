@@ -2726,6 +2726,76 @@ fn an_open_that_lands_on_an_error_page_says_gone() {
     assert_eq!(landed_reply("open", Some(page), Some(page), &[]).0, crate::browse::Came::Done);
 }
 
+/// The walk that exposed it: an open of a page the site has not got landed first on a page that only loads its own
+/// code (a notice for a browser without scripts, an error kept hidden, a loader), and a second later on the site's 404
+/// at the same address. The reply had gone on the first, as answered. An open reads where it landed until it is a page:
+/// past such a door, and bounded when the door never moves on.
+#[test]
+fn an_open_reads_past_a_page_that_only_waits_on_its_own_code() {
+    use crate::browse::{landed_in, landed_settled, Came, DOOR_PASSES_WITHIN, LANDED_FIRST_WAIT};
+    let page = "https://shop.example/item/none-such";
+    let door = "<!DOCTYPE html><html><head><title>One moment</title><style>#e { display: none; }</style></head><body><noscript><span>JavaScript is disabled in your browser.</span><p>Please enable JavaScript to proceed.</p></noscript><div id=\"e\" role=\"alert\">A required part of this site couldn't load.</div><script>var s=document.createElement('script');s.src='/_x/script.js?reload=true';document.body.appendChild(s);</script></body></html>";
+    let missing = "<html><head><title>Not found</title><script src=\"/app.js\"></script></head><body><h1>We looked everywhere</h1><a href=\"/\">Home</a> <a href=\"/search\">Search</a><iframe src=\"https://counter.example/frame\"></iframe></body></html>";
+    let first = capture_line("Document", page, 200, Some(door)) + "\n";
+    let then = first.clone() + &capture_line("Document", page, 404, Some(missing)) + "\n";
+    let after = crate::browse::Look { url: page.into(), content: 1 };
+    let paused = std::cell::Cell::new(std::time::Duration::ZERO);
+    let pause = |d: std::time::Duration| paused.set(paused.get() + d);
+    // The door's document alone for the first looks, then the page the site answered.
+    let seen = std::cell::Cell::new(0);
+    let (_, landed, looks) = landed_settled(
+        || {
+            seen.set(seen.get() + 1);
+            ((), landed_in(if seen.get() > 3 { &then } else { &first }, page))
+        },
+        pause,
+    );
+    assert_eq!(looks, 3);
+    assert_eq!(crate::browse::came_to_page("open", Some(page), None, Some(&after), landed.as_ref()), Came::Gone { status: 404 });
+    // A door that never moves on is read as the check it is, after a bounded wait.
+    paused.set(std::time::Duration::ZERO);
+    let (_, landed, _) = landed_settled(|| ((), landed_in(&first, page)), pause);
+    assert!(paused.get() <= DOOR_PASSES_WITHIN, "{:?}", paused.get());
+    assert!(matches!(crate::browse::came_to_page("open", Some(page), None, Some(&after), landed.as_ref()), Came::Check { .. }));
+    // A check that asks a person doesn't move on by itself: no wait for it.
+    let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
+    let asks = capture_line("Document", page, 200, Some(check)) + "\n";
+    assert_eq!(landed_settled(|| ((), landed_in(&asks, page)), pause).2, 0);
+    // The page itself: read once. Nothing written yet: looked for a little, never long.
+    let found = capture_line("Document", page, 200, Some(missing.replace("We looked everywhere", "Brass desk lamp").as_str())) + "\n";
+    assert_eq!(landed_settled(|| ((), landed_in(&found, page)), pause).2, 0);
+    paused.set(std::time::Duration::ZERO);
+    assert!(landed_settled(|| ((), landed_in("", page)), pause).1.is_none());
+    assert!(paused.get() <= LANDED_FIRST_WAIT, "{:?}", paused.get());
+}
+
+/// An agent that wrote a command as the tool's text does (`open <url>`, one item) is told the node takes each word as
+/// its own item, and what to send: a request to resend, never a list of commands that names the one it sent.
+#[test]
+fn a_command_with_its_words_run_together_says_how_to_send_it() {
+    let one = |s: &[&str]| s.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let said = crate::browse::words_run_together(&one(&["open https://shop.example/item/7"])).expect("said");
+    assert!(said.contains(r#"["open","https://shop.example/item/7"]"#), "{said}");
+    assert!(crate::browse::words_run_together(&one(&["snapshot -i"])).unwrap().contains(r#"["snapshot","-i"]"#));
+    assert_eq!(crate::browse::words_run_together(&one(&["open", "https://shop.example/"])), None, "already in words");
+    assert_eq!(crate::browse::words_run_together(&one(&["launch the page"])), None, "not a command it takes: said as before");
+    assert_eq!(crate::outcome::of_failure("unbrowse_browse", StatusCode::BAD_REQUEST, &said).outcome, crate::outcome::Outcome::BadRequest);
+}
+
+/// An open the browser never got the page for (an address that doesn't resolve, nothing listening, the node's own
+/// tunnel for it refused) is a page that isn't there: gone, status 0, not a step that failed. One the browser aborted
+/// for a newer navigation is not.
+#[test]
+fn a_navigation_that_never_reached_the_site_is_gone() {
+    assert!(crate::browse::never_reached("✗ Navigation failed: net::ERR_SOCKS_CONNECTION_FAILED"));
+    assert!(crate::browse::never_reached("Navigation failed: net::ERR_NAME_NOT_RESOLVED"));
+    assert!(crate::browse::never_reached("net::ERR_CONNECTION_REFUSED at https://shop.example/"));
+    assert!(!crate::browse::never_reached("Navigation failed: net::ERR_ABORTED"));
+    assert!(!crate::browse::never_reached("the command timed out after 30 s"));
+    let said = super::browse::came_said(&crate::browse::Came::Gone { status: 0 }, "shop.example", true).expect("not done");
+    assert_eq!((said.outcome.outcome, said.outcome.from), (crate::outcome::Outcome::Gone, "browse.landed.status"));
+}
+
 /// An open that lands on a check for a person (a page that is only a script and a check's widget) is a challenge, the
 /// agent's to try with unbrowse_challenge before it asks the owner.
 #[test]

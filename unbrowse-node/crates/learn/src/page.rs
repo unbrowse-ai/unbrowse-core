@@ -766,6 +766,15 @@ mod tests {
         }
     }
 
+    /// A page whose whole body is a notice for a browser without scripts, an error kept hidden until its loader fails,
+    /// and an inline script that loads more code: it waits on its own code, so it is a door whatever its status.
+    #[test]
+    fn a_page_that_only_loads_its_own_code_is_a_door() {
+        let at = url::Url::parse("https://shop.example/items/none-such").unwrap();
+        let door = r#"<!DOCTYPE html><html lang="en"><head><meta name="viewport" content="width=device-width, initial-scale=1" /><link href="/_x/assets/styles.css" rel="stylesheet" /><title>One moment</title><style>#loading-error { display: none; }</style></head><body><noscript><div><img src="/_x/icon.svg" alt="" role="presentation" /><span>JavaScript is disabled in your browser.</span><p>Please enable JavaScript to proceed.</p></div></noscript><div id="loading-error" role="alert" aria-live="polite">A required part of this site couldn't load. This may be due to a browser extension, network issues, or browser settings. Please check your connection, disable any ad blockers, or try using a different browser.</div><script>function loadScript(src) { return new Promise((resolve, reject) => { const s = document.createElement('script'); s.onload = resolve; s.onerror = reject; s.src = src; document.body.appendChild(s); }); } loadScript('/_x/errors.js').then(() => loadScript('/_x/script.js?reload=true'));</script></body></html>"#;
+        assert!(a_door(200, door, &at));
+    }
+
     /// Checked against pages that aren't the ones this rule was written from: every document in the walks the node
     /// recorded is a page of its site.
     #[test]
