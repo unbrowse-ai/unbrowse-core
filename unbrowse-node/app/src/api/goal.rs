@@ -148,6 +148,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
             node.events.emit("activity", ());
             let confirmation = match confirmed {
                 Ok(Ok(c)) => c,
+                // The site turned this value away to another page: it has nothing for it. The route stands as it was,
+                // and nothing that page loads is served.
+                Ok(Err(Unlearned::Elsewhere(why))) => {
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    return Ok(json!({ "how": "elsewhere", "why": why, "route": route_json(&route) }));
+                }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
@@ -430,6 +436,12 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
         Err(Unlearned::Unwalkable(why)) => return Err(Failed::new(StatusCode::BAD_REQUEST, why, Said::new(Outcome::NotAllowed, "learn.unwalkable"))),
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
+        // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
+        Err(Unlearned::Elsewhere(why)) => {
+            let mut v = json!({ "how": "elsewhere", "why": why });
+            Said::new(Outcome::AnsweredEmpty, "learn.elsewhere").put(&mut v);
+            v
+        }
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in

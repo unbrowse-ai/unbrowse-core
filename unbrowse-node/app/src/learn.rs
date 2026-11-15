@@ -3849,7 +3849,7 @@ fn lists_others(v: &serde_json::Value, subject: &[String]) -> bool {
 /// 410, and nothing after it), or sent the page to another that names it to come back to (a sign-in, a wall, a check).
 /// Whatever that page loads is that page's, so no call of the walk answers the one asked for.
 fn not_the_page(trace: &Trace, url: &str) -> Option<String> {
-    page_gone(trace).or_else(|| page_detoured(trace, url))
+    page_gone(trace).or_else(|| page_detoured(trace, url)).or_else(|| page_turned_away(trace, url))
 }
 
 /// The walk's main documents, as the browser loaded them: the redirects on the way are not pages.
@@ -3881,10 +3881,38 @@ fn page_detoured(trace: &Trace, url: &str) -> Option<String> {
     unbrowse_learn::answer::sent_to_sign_in(&asked, last).then(|| format!("the site sent the page to {} instead, which asks for a password: the page is for someone signed in. Sign in first (drive that page, or call the route that signs in), then ask again", last.url.path()))
 }
 
+/// Where the site turned the value asked away: the walk ended on another page than the one asked, whose address
+/// carries none of the values the asked address did (`asked_values`), and which says none of them back (`said_lines`,
+/// on two lines, as a confirm holds an answer to saying a new value back). A page that moved keeps the value
+/// (`/search?q=phone` to `/find?q=phone`); a front page or an error page a site sends a value it cannot place to keeps
+/// none of it, whatever marker of its own it adds. Whatever that page loads answers another page, never the value.
+fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
+    let asked = url::Url::parse(url).ok()?;
+    let values = asked_values(url, &[]);
+    if values.is_empty() {
+        return None;
+    }
+    let last = main_pages(trace).into_iter().rfind(|e| (200..300).contains(&e.status))?;
+    let page = |u: &url::Url| format!("{}{}", u.host_str().unwrap_or_default(), u.path().trim_end_matches('/'));
+    if page(&last.url) == page(&asked) || values.iter().any(|v| unbrowse_learn::trace::carries_text(last.url.as_str(), v)) {
+        return None;
+    }
+    let read = unbrowse_learn::page::read(last.response_body.as_deref().unwrap_or_default(), &last.url);
+    let lines = said_lines(&read, &[]);
+    if values.iter().any(|v| lines.iter().filter(|l| l.contains(&v.to_lowercase())).count() >= 2) {
+        return None;
+    }
+    Some(format!("the site sent the page for {} to {} instead, which carries none of it: it has nothing for that value", values.join(", "), last.url.path()))
+}
+
 /// Why a walk didn't reach the page asked for, as what comes next: a page the site says isn't there has nothing to
-/// drive, and a sign-in or a wall it was sent to is what hands are for.
+/// drive, a sign-in or a wall it was sent to is what hands are for, and a value the site turned away to another page
+/// is one it has nothing for.
 fn page_unreached(trace: &Trace, url: &str) -> Option<Unlearned> {
-    page_gone(trace).map(Unlearned::Gone).or_else(|| page_detoured(trace, url).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
+    page_gone(trace)
+        .map(Unlearned::Gone)
+        .or_else(|| page_detoured(trace, url).map(|why| stood_in_the_way(trace, url, Unlearned::Hands(why))))
+        .or_else(|| page_turned_away(trace, url).map(Unlearned::Elsewhere))
 }
 
 /// The page a walk landed on, when the site answered its address with another (a redirect): the first page it loaded.
@@ -4474,13 +4502,16 @@ pub enum Unlearned {
     Unwalkable(String),
     /// The site answered that the page isn't there, to a browser holding the site's session.
     Gone(String),
+    /// The site turned the value asked away to another page (`page_turned_away`): it has nothing for that value, and
+    /// what that page loads is no answer to it.
+    Elsewhere(String),
 }
 
 impl std::fmt::Display for Unlearned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Unlearned::Loading => NEEDS_HANDS,
-            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) => why,
+            Unlearned::Hands(why) | Unlearned::Unwalkable(why) | Unlearned::Gone(why) | Unlearned::Elsewhere(why) => why,
             Unlearned::Door(why, _) | Unlearned::SignIn(why, _) | Unlearned::Check(why, _) => why,
         })
     }
@@ -4498,6 +4529,8 @@ impl Unlearned {
             Unlearned::Check(_, by) => (Outcome::Challenge, by),
             Unlearned::Unwalkable(_) => (Outcome::NotAllowed, "learn.unwalkable"),
             Unlearned::Gone(_) => (Outcome::Gone, "learn.gone"),
+            // The site turned the value away: an answer, of nothing for that value.
+            Unlearned::Elsewhere(_) => (Outcome::AnsweredEmpty, "learn.elsewhere"),
         }
     }
 
@@ -4516,7 +4549,7 @@ impl Unlearned {
 
     /// Whether it is a page someone on it may get further on: what hands, a person or a check are for.
     pub fn for_hands(&self) -> bool {
-        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_))
+        !matches!(self, Unlearned::Unwalkable(_) | Unlearned::Gone(_) | Unlearned::Elsewhere(_))
     }
 }
 
@@ -7858,6 +7891,46 @@ mod tests {
         assert_eq!(not_the_page(&moved, url), None, "a page that moved is the page");
         let recovered = Trace { exchanges: vec![main_page(404, url, "<html></html>"), main_page(200, url, "<html><body>Phones</body></html>")], inputs: vec![] };
         assert_eq!(not_the_page(&recovered, url), None, "a page the site went on to serve");
+    }
+
+    /// A value the site cannot place, turned away to another page (its front page, with a marker of its own and none of
+    /// the value): that page's own calls answer the front page, never the value, so nothing is kept and the site is
+    /// said to have nothing for it. A page that moved and kept the value, or one that says the value back from an
+    /// address that does not carry it, is the page.
+    #[test]
+    fn a_value_the_site_turned_away_to_another_page_keeps_nothing() {
+        let url = "https://stay.example/results?city=zqxvkjwpf";
+        let front = "https://stay.example/index.html?label=gen1&error_city_unknown=city";
+        let copy = r#"{"copy":{"title":"Find your next stay","search_label":"Where are you going?","deals":"Deals for the weekend"}}"#;
+        let xhr = |at: &str, body: &str| Exchange {
+            method: "GET".into(),
+            url: at.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![("content-type".into(), "application/json".into())],
+            response_body: Some(body.into()),
+            response_mime: "application/json".into(),
+            resource_type: Some("XHR".into()),
+            main_frame: None,
+        };
+        let turned = Trace {
+            exchanges: vec![main_page(302, url, ""), main_page(200, front, "<html><head><title>Stays</title></head><body><h1>Find your next stay</h1><a href=\"/deals\">Deals</a></body></html>"), xhr("https://stay.example/api/copy?lang=en", copy)],
+            inputs: walk_inputs(url, &[]),
+        };
+        let why = not_the_page(&turned, url).expect("a value turned away is not the page");
+        assert!(why.contains("/index.html") && why.contains("nothing for that value"), "{why}");
+        assert!(matches!(page_unreached(&turned, url), Some(Unlearned::Elsewhere(_))));
+        store::scratch_home("turned-away");
+        let learned = corpus::read(url, "search stays", turned, &[]);
+        assert!(learned.call.is_empty() && learned.none.as_deref().is_some_and(|w| w.contains("nothing for that value")), "no route from the page it was sent to: {learned:?}");
+        // The page moved and kept the value: the page.
+        let kept = Trace { exchanges: vec![main_page(301, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/stays/lisbon", "<html><body>Stays</body></html>")], inputs: vec![] };
+        assert_eq!(not_the_page(&kept, "https://stay.example/results?city=lisbon"), None);
+        // Another address, which says the value back: the page.
+        let said = "<html><body><h1>Stays in Lisbon</h1><ul><li>Lisbon Old Town flat</li><li>Alfama, Lisbon house</li></ul></body></html>";
+        let by_id = Trace { exchanges: vec![main_page(302, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/r/88120", said)], inputs: vec![] };
+        assert_eq!(not_the_page(&by_id, "https://stay.example/results?city=lisbon"), None);
     }
 
     /// A walk the site sent to a check that names the page to come back to: what that check loads is the check's, so a
