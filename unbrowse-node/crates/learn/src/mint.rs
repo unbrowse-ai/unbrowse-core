@@ -633,7 +633,7 @@ impl BrowserMint {
     /// made that `wanted` names (by method and address) and that the site answered 2xx, with the body the browser
     /// holds for it. A site that refuses a copy of the page's request sent from anywhere else has still answered
     /// the page, and that answer is the call's. None when the page made no such call, or its answer is not text.
-    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str) -> bool) -> Option<crate::trace::Exchange> {
+    pub fn answered_on_page(&self, wanted: &dyn Fn(&str, &str, Option<&str>) -> bool) -> Option<crate::trace::Exchange> {
         let ab = |args: &[&str]| -> Option<serde_json::Value> {
             let mut cmd = cli_at(&self.browser, &self.session, self.profile.as_deref(), self.cdp_endpoint.as_deref());
             cmd.args(args);
@@ -643,12 +643,13 @@ impl BrowserMint {
         let listed = ab(&["--json", "network", "requests"])?;
         let made = listed.pointer("/data/requests")?.as_array()?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
-            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u))).collect();
+            let named: Vec<&serde_json::Value> = made.iter().filter(|r| r.get("method").and_then(|m| m.as_str()).zip(r.get("url").and_then(|u| u.as_str())).is_some_and(|(m, u)| wanted(m, u, r.get("postData").and_then(|b| b.as_str())))).collect();
             eprintln!("   [mint] the open page lists {} requests, {} of them the call asked for, with statuses {:?}", made.len(), named.len(), named.iter().map(|r| r.get("status").cloned().unwrap_or_default()).collect::<Vec<_>>());
         }
         let (id, entry) = made.iter().rev().find_map(|r| {
             let (method, url, status) = (r.get("method")?.as_str()?, r.get("url")?.as_str()?, r.get("status")?.as_i64()?);
-            ((200..300).contains(&status) && wanted(method, url)).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
+            // The request's own body says which operation it asked, where many share one address.
+            ((200..300).contains(&status) && wanted(method, url, r.get("postData").and_then(|b| b.as_str()))).then(|| Some((r.get("requestId")?.as_str()?.to_string(), r.clone())))?
         })?;
         let detail = ab(&["--json", "network", "request", &id])?;
         if std::env::var_os("UNBROWSE_SIGN_DEBUG").is_some() {
