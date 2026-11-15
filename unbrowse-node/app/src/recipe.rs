@@ -1206,6 +1206,38 @@ mod tests {
         assert_eq!(with, without);
     }
 
+    /// A value the page's own code makes travels as the browser's to make, and the scripts that made it stay on the
+    /// node that walked the page: the body names no script and carries none of its code, and the route the caller
+    /// keeps from it holds no script for its sandbox to boot, so the caller's node makes that step in its browser.
+    #[test]
+    fn a_page_signed_value_travels_as_the_browsers_and_its_scripts_stay_home() {
+        let mut r = route_of(serde_json::json!([step("https://shop.example/api/search?q={q}", serde_json::json!([
+            field(serde_json::json!({ "in": "query", "key": "q" }), serde_json::json!({ "class": "input", "name": "q", "secret": false, "default": "lamps" })),
+            field(serde_json::json!({ "in": "header", "key": "x-sig" }), serde_json::json!({ "class": "computed" })),
+        ]))]));
+        r.graph.scripts = vec![unbrowse_learn::signing::Script { url: "https://cdn.shop.example/sign.js".into(), body: "window.signs_with_PAGE_ONLY_CODE = 1;".into() }];
+        let recipe = of_route(&r).unwrap();
+        let t = text(&recipe);
+        assert!(!t.contains("PAGE_ONLY_CODE") && !t.contains("sign.js"), "{t}");
+        let sig = recipe.steps[0].fields.iter().find(|f| f.loc.to_string().ends_with("x-sig")).unwrap();
+        assert_eq!(sig.from, Source::Browser);
+        let bytes = canonical(&recipe);
+        let listing = crate::listing::SignedListing {
+            route_id: "r1".into(),
+            site: "shop.example".into(),
+            content_id: content_id(&bytes),
+            agent_id: "7".into(),
+            version: 1,
+            supersedes: None,
+            terms: crate::listing::Terms { description: "Search the shop".into(), response: recipe.response.clone(), price: crate::listing::Price::default() },
+            sig: String::new(),
+        };
+        let back = into_route(recheck(&bytes, &listing.content_id, Egress::Own).unwrap(), &listing).unwrap();
+        assert!(back.graph.scripts.is_empty(), "the caller's route carries no script");
+        let step = &back.graph.steps[0];
+        assert!(step.fields.iter().any(|f| matches!(f.class, unbrowse_learn::Class::Computed)) && step.is_page_signed(), "{step:?}");
+    }
+
     /// Each kind of personal value is taken out, and what stands in its place names its source: a typed value and a
     /// vault login become parameters, a cookie and a session's header become the caller's session, a value seen once
     /// becomes a parameter; the start page loses its query. Nothing of any value is left in the body.
