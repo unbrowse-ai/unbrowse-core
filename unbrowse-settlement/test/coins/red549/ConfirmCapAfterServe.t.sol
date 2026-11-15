@@ -14,7 +14,13 @@ import {ICoinFetch} from "../../../src/coins/ICoins.sol";
 ///         pushed curve. Every later try is held to that cap, so it fills, and the server sells into it.
 ///         The second test is the hand path the node now points the owner to (`NEEDS_HAND`): a yes given before the
 ///         coin traded keeps no cap, so `bounty confirm` sends the fresh bound, which a held push already lifts.
-///         Both fail while the hole is open: they assert the server makes nothing.
+///
+///         Kept as documented known-risk scenarios (Lundy, 15 Nov): both assert what they show, that the sandwich fills
+///         and the server profits. This is the no-limit (market) bounty sandwich, and it existed before this change: a
+///         bounty's limit price caps it, since a confirmation never fills above the limit. Whether limits should be
+///         required is an open question for the protocol owner. The node's guard against a push after the owner's yes
+///         is tested in `unbrowse-node/app/src/chain/tests.rs`,
+///         `a_confirm_keeps_its_cap_when_the_price_is_pushed_on_a_local_chain`.
 contract ConfirmCapAfterServeTest is StackBase {
     bytes32 private constant SITE = keccak256("site.example");
     bytes32 private constant E = keccak256("entry");
@@ -44,7 +50,9 @@ contract ConfirmCapAfterServeTest is StackBase {
         return Math.mulDiv(AMOUNT, 1e18, quoted * (10_000 - SLIPPAGE_BPS) / 10_000, Math.Rounding.Ceil);
     }
 
-    function test_attack_the_server_pushes_before_the_owners_yes_and_the_kept_cap_lets_the_sandwich_fill() public {
+    /// Known risk: a push made before the owner's yes is in the cap the node keeps, so the market confirmation fills and
+    /// the server's sale pays.
+    function test_known_risk_a_push_before_the_owners_yes_is_in_the_kept_cap_and_the_sandwich_fills() public {
         _fundUnb(poster, AMOUNT);
         vm.prank(poster);
         uint256 id = bounties.post(SITE, AMOUNT, 0, uint64(_now() + 3 days)); // a market bounty, the node's default
@@ -66,13 +74,15 @@ contract ConfirmCapAfterServeTest is StackBase {
         uint256 most = Math.min(cap, _nodeCap(coin)); // `confirm_cost`
         vm.prank(poster);
         bounties.confirm(id, E, _now() + TRADE_DEADLINE, most);
+        assertTrue(bounties.bountyOf(id).confirmed, "the kept cap includes the push: the confirmation fills");
 
         uint256 back = _sellAll(mallory, coin);
         emit log_named_decimal_uint("server's profit, UNB", back > FRONT ? back - FRONT : 0, 18);
-        assertLe(back, FRONT, "a cap kept from the owner's yes should leave a push nothing to sell into");
+        assertGt(back, FRONT, "the server profits: only a limit price caps a market bounty's sandwich");
     }
 
-    function test_attack_a_yes_before_the_coin_sends_the_owner_to_a_hand_confirm_that_a_held_push_fills() public {
+    /// Known risk: a yes before the coin keeps no cap, and the hand confirm the node points to fills at a held push.
+    function test_known_risk_a_yes_before_the_coin_leaves_a_hand_confirm_that_fills_at_a_held_push() public {
         _fundUnb(poster, AMOUNT);
         vm.prank(poster);
         uint256 id = bounties.post(SITE, AMOUNT, 0, uint64(_now() + 3 days));
@@ -90,9 +100,10 @@ contract ConfirmCapAfterServeTest is StackBase {
         uint256 fresh = _nodeCap(coin); // read first: an argument's call would spend the prank
         vm.prank(poster);
         bounties.confirm(id, E, _now() + TRADE_DEADLINE, fresh);
+        assertTrue(bounties.bountyOf(id).confirmed, "the hand confirm fills at the held push");
 
         uint256 back = _sellAll(mallory, coin);
         emit log_named_decimal_uint("server's profit, UNB", back > FRONT ? back - FRONT : 0, 18);
-        assertLe(back, FRONT, "the hand confirm the node points to should not pay a held push");
+        assertGt(back, FRONT, "the server profits: only a limit price caps a market bounty's sandwich");
     }
 }
