@@ -1351,9 +1351,9 @@ impl Fetch for Runner {
         }
         // A bundle simple enough for the sandbox is signed without opening a page — once: a bundle it could not sign
         // is not signable by it later either.
-        if !self.scripts.is_empty() && !self.sandbox_off.get() && !crate::sandbox::available() {
-            eprintln!("   [sign] no signing runtime on this machine: the sandbox is skipped");
-            said(&self.fell_back, "this machine has no runtime to run the page's code in, so the sandbox was skipped".to_string());
+        if let Some(why) = crate::sandbox::unheld().filter(|_| !self.scripts.is_empty() && !self.sandbox_off.get()) {
+            eprintln!("   [sign] {}: the sandbox is skipped", why.said());
+            said(&self.fell_back, format!("{}, so the sandbox was skipped", why.said()));
             self.sandbox_off.set(true);
         }
         // The walk's page carries what the walked page was asked, written into its document (a search the server

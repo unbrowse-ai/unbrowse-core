@@ -1426,6 +1426,35 @@ pub fn available() -> bool {
     runtime().is_some_and(|r| permits(&r).is_some())
 }
 
+/// Why this machine runs no page's code, where it runs none: it has no runtime, or the one it has can't be held
+/// (`permits`). What a learn's note and a call's fallback say, so neither tells an owner with an older Node that it has
+/// none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unheld {
+    NoRuntime,
+    TooOld,
+}
+
+impl Unheld {
+    /// The reason, as a node says it to an agent and in its log.
+    pub fn said(self) -> &'static str {
+        match self {
+            Unheld::NoRuntime => "this machine has no JavaScript runtime to run the page's code in",
+            Unheld::TooOld => "this machine's JavaScript runtime can't be held to the page's code (no child process, no network): running a page's code needs Node 25 or later",
+        }
+    }
+}
+
+/// Why no page's code is run here ([`Unheld`]), or None where it can be ([`available`]).
+pub fn unheld() -> Option<Unheld> {
+    unheld_for(runtime().as_deref())
+}
+
+fn unheld_for(runtime: Option<&str>) -> Option<Unheld> {
+    let Some(runtime) = runtime.filter(|r| program_of(r).is_some()) else { return Some(Unheld::NoRuntime) };
+    permits(runtime).is_none().then_some(Unheld::TooOld)
+}
+
 /// The flags every sandbox child is started with, the trial of a runtime (`permits`) and the run itself
 /// (`contained`) alike, so the one can never be held to less than the other: Node's permission model (no filesystem,
 /// child process, worker, network, inspector, WASI or native code but what a flag grants, and none is granted but a
@@ -3459,6 +3488,18 @@ mod tests {
     }
 
     /// A node runs no door's page on its own until its owner says so, with `UNBROWSE_DOOR_PASS=1` and nothing else.
+    /// A runtime that is there but can't be held is told apart from none: an owner on an older Node is told to update
+    /// it, never that it has no runtime. A name that leads nowhere is no runtime.
+    #[test]
+    fn a_runtime_too_old_to_hold_is_not_said_to_be_none() {
+        assert_eq!(unheld_for(None), Some(Unheld::NoRuntime));
+        assert_eq!(unheld_for(Some("/nonexistent/unbrowse-no-such-runtime")), Some(Unheld::NoRuntime));
+        // A program that is there and fails the trial (`TRIED`) as a runtime without the permission model does.
+        assert_eq!(unheld_for(Some("/usr/bin/false")), Some(Unheld::TooOld));
+        assert!(Unheld::TooOld.said().contains("Node 25 or later") && !Unheld::TooOld.said().contains("no JavaScript runtime"));
+        assert!(Unheld::NoRuntime.said().contains("no JavaScript runtime"));
+    }
+
     #[test]
     fn the_door_pass_is_off_until_it_is_turned_on() {
         assert!(!door_pass_on(None));
