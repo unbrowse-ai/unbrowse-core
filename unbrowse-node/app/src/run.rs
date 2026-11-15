@@ -464,7 +464,13 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             // Fields an agent said are the answer stay the defaults even on an answer that lacks them: a page that
             // came back without its records then reads as empty, for the agent to judge, never as other fields.
             // Defaults chosen before the rule could tell records from counts miss the records: they are chosen again.
-            let stale = !held || unbrowse_learn::fields::misses_the_records(&route.fields, &all) || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
+            // Defaults whose records are empty here while another list holds this answer's records were chosen on another
+            // kind of answer (a search that opened on another tab): they are chosen again, though the page's bookkeeping
+            // they also name is still here.
+            let stale = !held
+                || unbrowse_learn::fields::misses_the_records(&route.fields, &all)
+                || unbrowse_learn::fields::lost_the_records(&route.fields, &all)
+                || route.stats.fields_rule < unbrowse_learn::fields::DEFAULTS_RULE;
             // What the call drew is what it answers with: the links of the markup it carried are the defaults,
             // whatever was chosen from the flags and notes around it, unless an agent said which fields are.
             let links_drawn: Vec<String> = drawn.iter().flat_map(|at| [format!("{at}.links[].text"), format!("{at}.links[].url")]).collect();
@@ -1373,6 +1379,41 @@ mod tests {
         assert_eq!(got.data.as_ref().unwrap()["results"][7]["item"]["sku"], "s7", "{:?}", got.fields);
         assert!(got.data.as_ref().unwrap().get("facets").is_none(), "{:?}", got.fields);
         assert_eq!(store::load_route("search").unwrap().fields, r.fields, "the defaults are kept");
+    }
+
+    /// A route's defaults were chosen on one kind of answer (a search that opened on a shop's certified products): most of
+    /// them name the page's bookkeeping, there on every answer, and the rest the records' list. An answer whose records sit
+    /// in another list (the listing cards, the certified list empty) has its fields chosen again, and shows the listings;
+    /// one with no records anywhere keeps the fields and reads as empty.
+    #[test]
+    fn defaults_whose_records_list_is_empty_are_chosen_again_from_the_list_that_has_them() {
+        store::scratch_home("run-otherlist");
+        let book = r#""Sell":{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6","g":"7"},"Track":{"trackEventQueue":[{"name":"view","at":1},{"name":"scroll","at":2}]},"AppScreenMetrics":{"screenName":"search"},"Meta":{"metaTitle":"Search"},"Gtm":{"serverDataLayer":[{"searchTerm":"lamp"}]},"PageCollection":{"filterClass":"x"}"#;
+        let book = format!(r#"{book},"Footer":{{"about":"{}"}}"#, "A shop for everything. ".repeat(160));
+        let cards: Vec<String> = (0..49).map(|n| format!(r#"{{"id":"l{n}","title":"Desk lamp {n}","price":"S$ {n}","seller":"seller{n}","photo":"https://img.example/{n}.jpg"}}"#)).collect();
+        let listings = format!(r#"{{{book},"SearchProductListing":{{"searchProductResults":[]}},"ListingCards":{{"cards":[{}]}}}}"#, cards.join(","));
+        let none = format!(r#"{{{book},"SearchProductListing":{{"searchProductResults":[]}},"ListingCards":{{"cards":[]}}}}"#);
+        let port = test_site(vec![("/rows", 200, "application/json", listings), ("/none", 200, "application/json", none)]);
+        let fields: Vec<String> = ["Sell.a", "Sell.b", "Sell.c", "Sell.d", "Sell.e", "Sell.f", "Sell.g", "Track.trackEventQueue[].name", "Track.trackEventQueue[].at", "AppScreenMetrics.screenName", "Meta.metaTitle", "Gtm.serverDataLayer[].searchTerm", "PageCollection.filterClass"]
+            .into_iter()
+            .map(String::from)
+            .chain(["id", "name", "price"].map(|k| format!("SearchProductListing.searchProductResults[].{k}")))
+            .collect();
+        for (id, path) in [("search", "/rows"), ("empty", "/none")] {
+            let mut r = read_route(id, &format!("http://127.0.0.1:{port}{path}"));
+            r.what = "search listings with titles and prices".into();
+            r.fields = fields.clone();
+            r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+            store::save_route(&r).unwrap();
+        }
+        let got = call("search", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        let data = got.data.as_ref().unwrap();
+        assert_eq!(data["ListingCards"]["cards"][7]["title"], "Desk lamp 7", "{:?} {data}", got.fields);
+        assert_eq!(data["ListingCards"]["cards"][7]["price"], "S$ 7", "{data}");
+        let got = call("empty", &HashMap::new(), "You").unwrap();
+        assert!(got.ok, "{:?}", got.error);
+        assert_eq!(store::load_route("empty").unwrap().fields, fields, "an answer with no records keeps its fields");
     }
 
     /// A call's defaults read the route's own page: filters that lead back to it are its menu, and the call hands back what

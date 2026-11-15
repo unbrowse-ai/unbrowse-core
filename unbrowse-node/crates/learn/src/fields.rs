@@ -315,6 +315,29 @@ pub fn misses_the_records(chosen: &[String], all: &[Field]) -> bool {
     has_records && !chosen.is_empty() && chosen.iter().all(|p| records_of(p).is_empty())
 }
 
+/// Whether the list of records chosen fields read (the list most of them sit in) is empty or gone in an answer that holds
+/// its records in another list: a search that opens on another tab (a shop's certified products for one word, its listing
+/// cards for the next). The page's bookkeeping, there on every answer, still names most of the chosen fields, so the
+/// count of fields still found can't tell; such defaults are chosen again. An answer with no records anywhere stays as
+/// chosen: an empty search reads as empty.
+pub fn lost_the_records(chosen: &[String], all: &[Field]) -> bool {
+    let mut by_list: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for p in chosen {
+        let list = records_of(p);
+        if !list.is_empty() {
+            *by_list.entry(list).or_default() += 1;
+        }
+    }
+    let Some(most) = by_list.values().copied().max() else { return false };
+    let read: Vec<&str> = by_list.into_iter().filter(|(_, n)| *n == most).map(|(l, _)| l).collect();
+    let filled = |list: &str| all.iter().any(|f| f.path.starts_with(list) && f.kind != "empty");
+    if read.iter().any(|l| filled(l)) {
+        return false;
+    }
+    let found: Vec<&Field> = all.iter().filter(|f| f.kind != "empty" && f.kind != "object").collect();
+    richest_list(&found).is_some_and(|l| !read.contains(&l))
+}
+
 /// The list of records with the most fields, when one has enough to be records rather than a list of settings. A list
 /// only ever seen holding one record wraps the answer and is passed over for one that holds several: a page's state
 /// handed over as `clientData[0][1]` has every field of the page in that one "record", and its results in a list inside.
