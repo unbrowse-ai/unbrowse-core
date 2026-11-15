@@ -393,6 +393,22 @@ async fn a_page(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
             }
             simple("Search items", "fetch('/api/unknown-elsewhere/search?q=' + enc(q)).then(json).then(show);")
         }
+        // The page lists its records in its own document, and its script asks another host about the asked value:
+        // that host's answer is a record about the subject, naming the goal's words only in its keys (`items_url`,
+        // an address template). The page is the answer; the other host's call did not make what the page showed.
+        "foreign-subject" => {
+            let q = asked.get("q").cloned().unwrap_or_default();
+            let listed: String = records(&q).iter().map(|r| format!("<li>{} {}</li>", r["title"].as_str().unwrap_or_default(), r["price"])).collect();
+            Html(format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Search items</title></head><body><nav><a href=\"/\">Home</a> <a href=\"/about\">About this shop</a></nav>\
+                 <h1>Items for {q}</h1><form action=\"\" method=\"get\"><input type=\"search\" name=\"q\" id=\"q\"><button>Search</button></form><ul id=\"results\">{listed}</ul>\
+                 <p><a href=\"http://localhost:{port}/code/{q}\">The code for {q}, elsewhere</a></p>\
+                 <script>fetch('http://localhost:' + location.port + '/api/foreign-subject/about?name=' + encodeURIComponent({qj})).then(function (r) {{ return r.json(); }}).then(function (d) {{ window.about = d; }});</script></body></html>",
+                port = headers.get("host").and_then(|h| h.to_str().ok()).and_then(|h| h.rsplit(':').next()).unwrap_or_default(),
+                qj = serde_json::to_string(&q).unwrap_or_default(),
+            ))
+            .into_response()
+        }
         "unknown-home" => page("Find your next thing", "", "fetch('/api/unknown-home/popular').then(json).then(function (c) { show({ results: c.popular }); });").into_response(),
         "wrapped-state" => {
             let q = asked.get("q").cloned().unwrap_or_default();
@@ -631,6 +647,15 @@ async fn search(State(db): State<Db>, Path(id): Path<String>, Query(asked): Quer
 async fn asks(State(db): State<Db>, Path((id, what)): Path<(String, String)>, Query(asked): Query<HashMap<String, String>>) -> Response {
     match (id.as_str(), what.as_str()) {
         // The front page's own list: things popular on the site, the same whatever anyone asked.
+        ("foreign-subject", "about") => {
+            let name = asked.get("name").cloned().unwrap_or_default();
+            let at = "http://localhost/api/foreign-subject";
+            (
+                [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+                Json(json!({ "id": 41, "full_name": format!("acme/{name}"), "items_url": format!("{at}/{name}/items{{/id}}"), "results_url": format!("{at}/{name}/results{{/id}}"), "search_url": format!("{at}/{name}/search{{?q}}"), "watchers_count": 5100, "default_branch": "main" })),
+            )
+                .into_response()
+        }
         ("unknown-home", "popular") => Json(json!({ "popular": [{ "title": "Kettles for every kitchen", "price": 20 }, { "title": "Teapots of every size", "price": 15 }, { "title": "Saucepans and their lids", "price": 30 }, { "title": "Mugs with a thick wall", "price": 8 }] })).into_response(),
         ("storage-token", "issue") => {
             let token = new_id(&db, "t_");
