@@ -296,6 +296,8 @@ pub const SETTINGS: Format = Format { name: "settings", file: "settings.json", s
 pub const ROUTE: Format = fields("route", "routes/<id>.json");
 /// One line of the activity log: the log is appended to, never written over, so each line carries its version.
 pub const ACTIVITY: Format = fields("activity", "activity.jsonl (each line)");
+/// One line of what each call cost (`app/src/run.rs`): the rung it reached, and whether a browser ran.
+pub const MADE: Format = fields("made", "made.jsonl (each line)");
 pub const PRICING: Format = fields("pricing", "pricing.json");
 pub const HELD: Format = items("held", "held.json");
 // Agents and the vault.
@@ -365,6 +367,9 @@ pub const NODE_AD: Format = fields("node-ad", "~/.unbrowse-network/<address>.jso
 pub const LEAKS: Format = fields("leaks", "leaks/leaks.json");
 // The learner's session store (`crates/learn`), beside the node's records.
 pub const JAR: Format = items("jar", "jars/<host>.json");
+/// The door each site put in front of this node's walks (`unbrowse_learn::graph::Door`): the class it met, the
+/// credential it issues and what earns a fresh one. This node's own record, and never shared.
+pub const DOORS: Format = items("doors", "doors.json");
 /// What a site needs done by hand before it answers (`unbrowse_learn::setup`): the owner's, never shared.
 pub const SETUPS: Format = items("setups", "setups/<site>.json");
 
@@ -373,6 +378,7 @@ pub const ALL: &[&Format] = &[
     &SETTINGS,
     &ROUTE,
     &ACTIVITY,
+    &MADE,
     &PRICING,
     &HELD,
     &AGENTS,
@@ -388,6 +394,7 @@ pub const ALL: &[&Format] = &[
     &REPORTS_STATE,
     &REPORTS_QUEUE,
     &AUTOLIST,
+    &DOORS,
     &LISTINGS,
     &KNOWN_LISTINGS,
     &RESERVE_ROOTS,

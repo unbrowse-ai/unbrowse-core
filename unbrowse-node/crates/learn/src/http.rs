@@ -19,9 +19,67 @@ pub struct ChromeFetch {
     client: wreq::Client,
     rt: tokio::runtime::Runtime,
     user_agent: Option<String>,
+    /// What the minting browser said about itself in `sec-ch-ua*`: Chrome sends these low-entropy hints on every
+    /// request, so a call without them is a Chrome that isn't one. Read from the browser at mint, never guessed.
+    hints: Option<ClientHints>,
     /// Whose rule every request, hop and answer is held to.
     egress: crate::egress::Egress,
 }
+
+/// The low-entropy client hints Chrome sends on every request, as the minting browser reported them
+/// (`navigator.userAgentData`). A site that checks the transport against the profile reads these; one that asked for
+/// high-entropy hints through `Accept-CH` is a per-site shape the walk's own headers carry instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientHints {
+    /// Brand and version, in the browser's own order — the grease brand included, because the browser sent it.
+    pub brands: Vec<(String, String)>,
+    pub mobile: bool,
+    pub platform: String,
+}
+
+impl ClientHints {
+    /// The hints a fingerprint sample carries (`jars/<host>.json.fp`), when the browser reported them. A sample from
+    /// an older mint has no `uaData`, and then there is nothing honest to send.
+    pub fn of(sample: &serde_json::Value) -> Option<Self> {
+        let data = sample.get("uaData")?.as_object()?;
+        let mut brands = Vec::new();
+        for b in data.get("brands")?.as_array()? {
+            let (Some(brand), Some(version)) = (b.get("brand").and_then(|v| v.as_str()), b.get("version").and_then(|v| v.as_str())) else { continue };
+            brands.push((brand.to_string(), version.to_string()));
+        }
+        let platform = data.get("platform").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if brands.is_empty() || platform.is_empty() {
+            return None;
+        }
+        Some(Self { brands, mobile: data.get("mobile").and_then(|v| v.as_bool()).unwrap_or(false), platform })
+    }
+
+    /// The headers a browser sends for these hints, in the browser's shape: one quoted brand list, `?0`/`?1` for the
+    /// mobile flag, and the platform quoted.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let brands = self.brands.iter().map(|(b, v)| format!("\"{b}\";v=\"{v}\"")).collect::<Vec<_>>().join(", ");
+        vec![
+            ("sec-ch-ua", brands),
+            ("sec-ch-ua-mobile", if self.mobile { "?1" } else { "?0" }.to_string()),
+            ("sec-ch-ua-platform", format!("\"{}\"", self.platform)),
+        ]
+    }
+
+    /// Added to a request's headers unless the route already set them: what the site said when it was learned is the
+    /// more specific word, and a hint that disagrees with the walk is worse than the browser's default.
+    pub fn add_to(&self, headers: &mut Vec<(String, String)>) {
+        for (name, value) in self.headers() {
+            if !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(name)) {
+                headers.push((name.to_string(), value));
+            }
+        }
+    }
+}
+
+
+/// Whether this build's TLS stack accepts Chrome 155's RSA-PSS-PSS signature algorithms: asked once per process, so a
+/// stack without them (`vendor/btls-sys` not patched) costs one failed build, not one per call.
+static SIGALGS_HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 impl ChromeFetch {
     pub fn new() -> Result<Self, ReplayError> {
@@ -31,6 +89,12 @@ impl ChromeFetch {
     /// The transport for a call under `egress`: its resolver refuses an answer the rule doesn't allow, so the
     /// address checked is the address connected to, and every request and redirect hop is checked before it is sent.
     pub fn held_to(egress: crate::egress::Egress) -> Result<Self, ReplayError> {
+        Self::held_to_proxy(egress, None)
+    }
+
+    /// [`ChromeFetch::held_to`] through `proxy` when the call's site is pinned: the node's own local proxy, so the
+    /// pin that carries the browser carries the call too and both leave from one public address.
+    pub fn held_to_proxy(egress: crate::egress::Egress, proxy: Option<&str>) -> Result<Self, ReplayError> {
         let rt = tokio::runtime::Runtime::new().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
         // The latest Chrome profile the crate ships, then aligned with the
         // browser actually minting our sessions: measured against the minting
@@ -52,12 +116,23 @@ impl ChromeFetch {
                     wreq::tls::AlpsProtocol::HTTP2,
                 ]));
             }
-            if std::env::var("UNBROWSE_TLS_DEBUG").is_ok() {
-                eprintln!("[tls] ech_grease={} alps={}", tls.enable_ech_grease, tls.alps_protocols.is_some());
+            // Chrome 155's signature algorithms, measured from the minting browser against `tls.peet.ws` (its `ja4_r`
+            // is `…_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601`), begin with the RSA-PSS-PSS trio. Every
+            // other part of the ClientHello already matches (ciphers, extension set and order, HTTP/2 settings and
+            // frame order); these three are what the vendored BoringSSL is patched to offer (`vendor/btls-sys`), so
+            // that a clearance bound to the browser's ClientHello can be spent.
+            if *SIGALGS_HELD.get().unwrap_or(&true) {
+            tls.sigalgs_list = Some(std::borrow::Cow::Borrowed(
+                "rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+            ));
+            }
+            if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
+                eprintln!("[tls] sigalgs={:?}", tls.sigalgs_list.as_deref());
             }
             emulation.tls_options = Some(tls);
         }
-        let builder = wreq::Client::builder()
+        #[allow(unused_mut)]
+        let mut builder = wreq::Client::builder()
             .emulation(emulation)
             // A public name that resolves inside the owner's network is refused before anything is sent, and the
             // client connects to what it resolved itself: no proxy from the environment resolves a name unchecked.
@@ -65,13 +140,45 @@ impl ChromeFetch {
             .dns_resolver(crate::egress::Resolver(egress))
             // Redirects are followed by `send`, hop by hop, so each hop decides what the request still carries.
             .redirect(wreq::redirect::Policy::none());
+        if let Some(p) = proxy {
+            // The node's own proxy: it resolves and checks the name, and carries a pinned site through its upstream.
+            builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
+        }
         #[cfg(feature = "test-roots")]
         let builder = match test_roots()? {
             Some(store) => builder.tls_cert_store(store),
             None => builder,
         };
-        let client = builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?;
-        Ok(Self { client, rt, user_agent: None, egress })
+        let client = match builder.build() {
+            Ok(client) => { let _ = SIGALGS_HELD.set(true); client }
+            // A TLS stack without RSA-PSS-PSS (the crate's own, where `vendor/btls-sys` was not patched) refuses the
+            // set: the call goes out on the shape it can send, rather than not at all. The cost is one build.
+            Err(first) => {
+                let _ = SIGALGS_HELD.set(false);
+                let mut emulation = wreq_util::emulate::Emulation::Chrome149.into_emulation();
+                if let Some(mut tls) = emulation.tls_options.take() {
+                    tls.enable_ech_grease = true;
+                    tls.alps_use_new_codepoint = std::env::var("UNBROWSE_ALPS_OLD").is_err();
+                    if tls.alps_protocols.is_none() {
+                        tls.alps_protocols = Some(std::borrow::Cow::Borrowed(&[wreq::tls::AlpsProtocol::HTTP2]));
+                    }
+                    emulation.tls_options = Some(tls);
+                }
+                let mut builder = wreq::Client::builder()
+                    .emulation(emulation)
+                    .no_proxy()
+                    .dns_resolver(crate::egress::Resolver(egress))
+                    .redirect(wreq::redirect::Policy::none());
+                if let Some(p) = proxy {
+                    builder = builder.proxy(wreq::Proxy::all(p).map_err(|e| ReplayError::BadUrl(e.to_string()))?);
+                }
+                if std::env::var("UNBROWSE_SIGALGS_DEBUG").is_ok() {
+                    eprintln!("[tls] this TLS stack has no RSA-PSS-PSS: the set is not asked for ({first})");
+                }
+                builder.build().map_err(|e| ReplayError::BadUrl(e.to_string()))?
+            }
+        };
+        Ok(Self { client, rt, user_agent: None, hints: None, egress })
     }
 
 }
@@ -101,6 +208,59 @@ impl ChromeFetch {
         self.user_agent = Some(ua.to_string());
         self
     }
+
+    /// The client hints the minting browser sent, so the transport and the profile agree: a Chrome-shaped ClientHello
+    /// with no `sec-ch-ua` is a shape no Chrome has.
+    pub fn with_client_hints(mut self, hints: Option<ClientHints>) -> Self {
+        self.hints = hints;
+        self
+    }
+}
+
+impl ChromeFetch {
+    /// The browser a fingerprint sample names (`jars/<host>.json.fp`), whole: its client hints and the user agent that
+    /// goes with them. A request whose hints say one version and whose user agent says another is a shape no browser
+    /// sends, and a door that reads both refuses it; the transport's own default user agent is whatever version its
+    /// emulation was built for, which is the walk's browser only by chance. A sample without a user agent leaves the
+    /// transport's own.
+    pub fn as_sampled(self, sample: &serde_json::Value) -> Self {
+        let named = sample.get("ua").and_then(|u| u.as_str()).filter(|u| !u.trim().is_empty()).map(String::from);
+        let sampled = self.with_client_hints(ClientHints::of(sample));
+        match named {
+            Some(ua) => sampled.with_identity(&ua),
+            None => sampled,
+        }
+    }
+}
+
+/// The user agent a request must go out with so it names the browser its client hints name, when the one it would
+/// send doesn't: the hints say Chrome (or Chromium) at a major version, and `named` is absent or says another. A
+/// Chrome's user agent is fixed by that version and its platform (the browser reduced it to exactly that), so the
+/// hints say all of it. None when the two already agree, or the hints name no Chrome: nothing is made up for a
+/// browser this transport isn't.
+pub fn agreeing_user_agent(headers: &[(String, String)], named: Option<&str>) -> Option<String> {
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let brands = header("sec-ch-ua")?;
+    // `"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"`: the browser's own brand, not the grease.
+    let version = brands.split(',').find_map(|b| {
+        let (brand, v) = b.split_once(";v=")?;
+        let brand = brand.trim().trim_matches('"');
+        (brand == "Google Chrome" || brand == "Chromium").then(|| v.trim().trim_matches('"').to_string())
+    })?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if named.is_some_and(|ua| ua.contains(&format!("Chrome/{version}."))) {
+        return None;
+    }
+    let system = match header("sec-ch-ua-platform").map(|p| p.trim_matches('"').to_ascii_lowercase()).as_deref() {
+        Some("windows") => "Windows NT 10.0; Win64; x64",
+        Some("linux") => "X11; Linux x86_64",
+        Some("macos") | None => "Macintosh; Intel Mac OS X 10_15_7",
+        // A phone's or another system's user agent has parts the hints don't say.
+        Some(_) => return None,
+    };
+    Some(format!("Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version}.0.0.0 Safari/537.36"))
 }
 
 impl Fetch for ChromeFetch {
@@ -229,7 +389,21 @@ impl ChromeFetch {
             other => wreq::Method::from_bytes(other.as_bytes()).map_err(|e| ReplayError::BadUrl(e.to_string()))?,
         };
         let mut builder = self.client.request(method, req.url.as_str());
-        for (k, v) in &req.headers {
+        // What the browser sends on every request, and this call's own headers win: a route learned under a shape
+        // keeps that shape.
+        let mut headers = req.headers.clone();
+        if let Some(hints) = &self.hints {
+            hints.add_to(&mut headers);
+        }
+        // One browser on the wire, whoever built the request: the user agent says the version the client hints say.
+        // Held here, where every request leaves, so no caller can send the two apart (`agreeing_user_agent`).
+        let named = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()).or(self.user_agent.as_deref());
+        let agreed = agreeing_user_agent(&headers, named);
+        for (k, v) in &headers {
+            // The request's own user agent gives way to the one that agrees, never rides beside it.
+            if agreed.is_some() && k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
             if let (Ok(name), Ok(value)) = (
                 wreq::header::HeaderName::from_bytes(k.as_bytes()),
                 wreq::header::HeaderValue::from_str(v),
@@ -237,8 +411,13 @@ impl ChromeFetch {
                 builder = builder.header(name, value);
             }
         }
-        if let Some(ua) = &self.user_agent {
-            builder = builder.header(wreq::header::USER_AGENT, ua.as_str());
+        match agreed {
+            Some(ua) => builder = builder.header(wreq::header::USER_AGENT, ua.as_str()),
+            None => {
+                if let Some(ua) = &self.user_agent {
+                    builder = builder.header(wreq::header::USER_AGENT, ua.as_str());
+                }
+            }
         }
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
@@ -249,7 +428,7 @@ impl ChromeFetch {
         }
         // What goes on the wire, by name only: values carry the session and stay out of logs.
         if std::env::var("UNBROWSE_WIRE_DEBUG").is_ok() {
-            let names: Vec<&str> = req.headers.iter().map(|(k, _)| k.as_str()).collect();
+            let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
         let resp = self.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
@@ -264,7 +443,17 @@ impl ChromeFetch {
                 response_headers.push((k.as_str().to_string(), v.to_string()));
             }
         }
-        let response_body = match self.egress.answer_max() {
+        let event_stream = resp
+            .headers()
+            .get(wreq::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| m.to_ascii_lowercase().contains("text/event-stream"));
+        let response_body = if event_stream {
+            // The events it has sent are the answer: the stream is the site's to keep open, not the call's to wait on.
+            let body = self.rt.block_on(read_event_stream(resp.bytes_stream()));
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            match self.egress.answer_max() {
             // Someone else's route gets an answer of bounded size, refused as soon as it says or sends more.
             Some(max) => {
                 if resp.content_length().is_some_and(|n| n > max as u64) {
@@ -274,9 +463,98 @@ impl ChromeFetch {
                 String::from_utf8_lossy(&self.rt.block_on(read).map_err(ReplayError::Transport)?).into_owned()
             }
             None => self.rt.block_on(resp.text()).map_err(|e| ReplayError::Transport(format!("{e}")))?,
+            }
         };
         Ok((status, response_headers, response_body))
     }
+}
+
+
+/// How long an event stream may go quiet before what arrived is the answer, how much of it a call keeps, and how long
+/// a stream may hold the call at most. An SSE answer is a stream the site may keep open for as long as it likes:
+/// waiting for its end is waiting for the site to hang up, and a call would pay for every second of that.
+pub(crate) const STREAM_QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const STREAM_MOST: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const STREAM_CAP: usize = 2 * 1024 * 1024;
+
+/// Reads an event stream's answer: the events it sent, until it goes quiet, says `[DONE]`, sends more than a call
+/// carries, or holds the call longer than it may. What the site has said so far is the data an SSE endpoint answers
+/// with; the reader is the site's to end, not the call's.
+pub(crate) async fn read_event_stream<S, B, E>(body: S) -> Vec<u8>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    read_event_stream_with(STREAM_QUIET, STREAM_MOST, STREAM_CAP, body).await
+}
+
+/// [`read_event_stream`] with the marks given, so a test needn't wait out the real ones.
+pub(crate) async fn read_event_stream_with<S, B, E>(quiet: std::time::Duration, most: std::time::Duration, cap: usize, mut body: S) -> Vec<u8>
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    let start = std::time::Instant::now();
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < cap && start.elapsed() < most {
+        match tokio::time::timeout(quiet, body.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                out.extend_from_slice(chunk.as_ref());
+                if out.windows(6).any(|w| w.eq_ignore_ascii_case(b"[DONE]")) {
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) => break,
+            // Nothing for `quiet`: the site has said all it is going to say now.
+            Err(_) => break,
+        }
+    }
+    finished_events(out)
+}
+
+/// [`read_event_stream`] for a blocking body: a reader thread fills a channel, and the call stops at the same quiet
+/// mark. The thread ends when the stream does, or at its next chunk after the call stopped listening.
+pub(crate) fn read_event_stream_blocking(mut body: impl std::io::Read + Send + 'static) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match body.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let start = std::time::Instant::now();
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < STREAM_CAP && start.elapsed() < STREAM_MOST {
+        match rx.recv_timeout(STREAM_QUIET) {
+            Ok(chunk) => {
+                out.extend_from_slice(&chunk);
+                if out.windows(6).any(|w| w.eq_ignore_ascii_case(b"[DONE]")) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    finished_events(out)
+}
+
+/// `out` up to its last finished event: half a line the site was still writing is not data, and an answer that
+/// stops mid-event is read as one that ended.
+fn finished_events(mut out: Vec<u8>) -> Vec<u8> {
+    if let Some(end) = out.windows(2).rposition(|w| w == b"\n\n") {
+        out.truncate(end + 2);
+    }
+    out
 }
 
 /// A cookie a site set on a redirect, kept for the hops after it the way a browser keeps it: by the host (or the
@@ -408,6 +686,114 @@ fn with_causes(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::egress::Egress::{Foreign, Own};
+
+    /// Whoever builds a request, it leaves naming one browser: hints for one version under a user agent for another
+    /// (or none) are brought to agree where the request is sent. Hints that name no Chrome, and a pair that already
+    /// agrees, are left alone.
+    #[test]
+    fn a_request_leaves_naming_the_browser_its_hints_name() {
+        let hints = |v: &str, platform: &str| vec![("sec-ch-ua".to_string(), format!("\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"{v}\", \"Chromium\";v=\"{v}\"")), ("sec-ch-ua-platform".to_string(), format!("\"{platform}\""))];
+        let older = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+        let agreed = agreeing_user_agent(&hints("157", "macOS"), Some(older)).expect("the two disagree");
+        assert!(agreed.contains("Chrome/157.0.0.0") && agreed.contains("Macintosh"), "{agreed}");
+        assert!(agreeing_user_agent(&hints("157", "Windows"), None).is_some_and(|ua| ua.contains("Windows NT 10.0") && ua.contains("Chrome/157.")));
+        assert_eq!(agreeing_user_agent(&hints("149", "macOS"), Some(older)), None, "already one browser");
+        assert_eq!(agreeing_user_agent(&[], Some(older)), None, "no hints: nothing to agree with");
+        assert_eq!(agreeing_user_agent(&[("sec-ch-ua".into(), "\"Brave\";v=\"1\"".into())], None), None, "not a Chrome");
+        assert_eq!(agreeing_user_agent(&hints("157", "Android"), Some(older)), None, "a phone's user agent says more than the hints do");
+    }
+
+    /// The transport names one browser: the user agent the sample holds goes out beside the hints it holds, so the two
+    /// never say different versions (a door that reads both answered 403 to a version-157 hint under the transport's
+    /// own older user agent). A sample that names no user agent leaves the transport's.
+    #[test]
+    fn the_user_agent_is_the_sampled_browsers_beside_its_hints() {
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+        let sample = serde_json::json!({
+            "ua": ua,
+            "uaData": { "brands": [{ "brand": "Chromium", "version": "157" }], "mobile": false, "platform": "macOS" }
+        });
+        let t = ChromeFetch::new().unwrap().as_sampled(&sample);
+        assert_eq!(t.user_agent.as_deref(), Some(ua));
+        assert_eq!(t.hints.as_ref().map(|h| h.brands.clone()), Some(vec![("Chromium".to_string(), "157".to_string())]));
+        let bare = ChromeFetch::new().unwrap().as_sampled(&serde_json::json!({ "lang": "en-US" }));
+        assert!(bare.user_agent.is_none() && bare.hints.is_none());
+    }
+
+    /// The client hints a browser sends are the ones it reported at mint: the greet brands in the browser's own
+    /// order, the mobile flag, and the platform, in Chrome's shape. A sample from a mint that recorded none sends
+    /// nothing rather than a guess.
+    #[test]
+    fn the_client_hints_are_the_browsers_own() {
+        let sample = serde_json::json!({
+            "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+            "uaData": {
+                "brands": [
+                    { "brand": "Chromium", "version": "156" },
+                    { "brand": "Not.A/Brand", "version": "99" },
+                    { "brand": "Google Chrome", "version": "156" }
+                ],
+                "mobile": false,
+                "platform": "macOS"
+            }
+        });
+        let hints = ClientHints::of(&sample).expect("the sample carries the browser's own hints");
+        let h: Vec<(String, String)> = hints.headers().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let got = |n: &str| h.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(got("sec-ch-ua"), Some("\"Chromium\";v=\"156\", \"Not.A/Brand\";v=\"99\", \"Google Chrome\";v=\"156\""));
+        assert_eq!(got("sec-ch-ua-mobile"), Some("?0"));
+        assert_eq!(got("sec-ch-ua-platform"), Some("\"macOS\""));
+        // A sample without them, or one that never had them recorded, says nothing.
+        assert_eq!(ClientHints::of(&serde_json::json!({ "ua": "Mozilla/5.0" })), None);
+        assert_eq!(ClientHints::of(&serde_json::Value::Null), None);
+    }
+
+    /// What the route itself said wins: a walk learned with its own hint shape keeps that shape, and the browser's
+    /// default fills only what the route left open.
+    #[test]
+    fn a_routes_own_hint_shape_wins_over_the_browsers_default() {
+        let hints = ClientHints { brands: vec![("Chromium".into(), "156".into())], mobile: true, platform: "Android".into() };
+        let mut headers = vec![("sec-ch-ua-platform".to_string(), "\"Windows\"".to_string())];
+        hints.add_to(&mut headers);
+        let all = |n: &str| headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        assert_eq!(all("sec-ch-ua-platform"), vec!["\"Windows\""], "the route's own word, not a second one");
+        assert_eq!(all("sec-ch-ua-mobile"), vec!["?1"], "what the route left open is filled");
+        assert_eq!(all("sec-ch-ua").len(), 1);
+    }
+
+    /// An event stream's answer is what it has said so far: `[DONE]` ends it, and half a line the site was still
+    /// writing is not data.
+    #[test]
+    fn an_event_streams_answer_is_what_it_said_so_far() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let parts = |p: Vec<&'static str>| futures_util::stream::iter(p.into_iter().map(|s| Ok::<_, String>(s.as_bytes().to_vec())));
+        let quick = std::time::Duration::from_millis(30);
+        let done = rt.block_on(read_event_stream_with(quick, std::time::Duration::from_secs(1), 4096, parts(vec!["data: {\"a\":1}\n\n", "data: [DONE]\n\n", "data: after"])));
+        assert_eq!(String::from_utf8_lossy(&done), "data: {\"a\":1}\n\ndata: [DONE]\n\n");
+        let cut = rt.block_on(read_event_stream_with(quick, std::time::Duration::from_secs(1), 4096, parts(vec!["data: 1\n\ndata: 2"])));
+        assert_eq!(String::from_utf8_lossy(&cut), "data: 1\n\n", "half an event is not data");
+    }
+
+    /// The blocking reader stops the same way: the stream ends, and the call has its answer rather than waiting for
+    /// the site to hang up.
+    #[test]
+    fn a_blocking_event_streams_answer_is_what_it_said_so_far() {
+        struct Trickle(bool);
+        impl std::io::Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    return Ok(0);
+                }
+                self.0 = true;
+                let bytes = b"data: 1\n\n";
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        let out = read_event_stream_blocking(Trickle(false));
+        assert_eq!(String::from_utf8_lossy(&out), "data: 1\n\n");
+    }
 
     fn req(method: &str, url: &str, body: Option<&str>) -> Request {
         Request {

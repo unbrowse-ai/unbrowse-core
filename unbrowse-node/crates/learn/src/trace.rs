@@ -10,6 +10,83 @@ pub enum TraceError {
 }
 
 #[derive(Clone, Debug)]
+pub struct CookieChange {    pub name: String,
+    /// Its new value, or None for a cookie taken out (set empty, or set to expire).
+    pub value: Option<String>,
+    /// The `Domain` the site set it for, when it said one (`None`: this host alone).
+    pub domain: Option<String>,
+    /// The path it goes to, `/` when the line said none.
+    pub path: String,
+    /// When it runs out, from `Max-Age`, in Unix seconds.
+    pub expires: Option<f64>,
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// The page a route was learned on, as the walk saw it: the last main document on `host`'s site, its head kept whole
+/// (a signing bundle reads a `<meta>` or a `<script>` from it). Capped: a route travels to other nodes, and a page's
+/// state blob can be megabytes. None when the walk saw no such document.
+pub fn page_html_of(trace: &Trace, host: &str) -> Option<String> {
+    // A page's own setup is not all in its head: the state a bundle boots from (`__APP_INITIAL_STATE__`, an inline
+    // `<script>` writing a global) often sits in the body, just past a smaller cut. Measured on Trip.com's results
+    // page: 271 KB, with that state at 129 KB — a 128 KB cap carried the page without the state, and the app stopped
+    // on it. A page that fits is kept whole.
+    const CAP: usize = 512 * 1024;
+    let doc = trace.exchanges.iter().rev().find(|e| {
+        e.is_main_document() && e.url.host_str().is_some_and(|h| crate::identity::same_site(h, host))
+    })?;
+    let body = doc.response_body.as_deref()?.trim_start();
+    if !body.starts_with('<') {
+        return None;
+    }
+    if body.len() <= CAP {
+        return Some(body.to_string());
+    }
+    // A cut at a character boundary: the page's head (where its meta and config tags are) comes first.
+    let mut end = CAP;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    // A cut inside a `<script>` would hand the sandbox half a program, and the half that runs is a syntax error: the
+    // head ends at the last complete element.
+    let head = body[..end].to_lowercase();
+    if let Some(open) = head.rfind("<script") {
+        if head.rfind("</script").is_none_or(|close| close < open) {
+            end = open;
+        }
+    }
+    let mut page = body[..end].to_string();
+    // The page's state travels with its head even when it sits past the cut: a `<script type="application/json">`
+    // block (`__NEXT_DATA__`, `__NFES_DATA__`) is what the page's own code reads as data, and a bundle booted without
+    // it reads nothing. Bounded, and only blocks that are not already in the head.
+    const STATE_CAP: usize = 192 * 1024;
+    let lower = body.to_lowercase();
+    let mut at = 0;
+    let mut kept = 0;
+    while let Some(open) = lower[at..].find("<script") {
+        let open = at + open;
+        let Some(tag_end) = lower[open..].find('>').map(|i| open + i + 1) else { break };
+        let close = lower[tag_end..].find("</script>").map(|i| tag_end + i);
+        let Some(close) = close else { break };
+        let tag = &lower[open..tag_end];
+        let is_state = tag.contains("application/json") || tag.contains("application/ld+json");
+        at = close + 9;
+        if !is_state || open < end {
+            continue;
+        }
+        let block = &body[open..close + 9];
+        if kept + block.len() > STATE_CAP {
+            break;
+        }
+        kept += block.len();
+        page.push_str(block);
+    }
+    Some(page)
+}
+
+#[derive(Clone, Debug)]
 pub struct Exchange {
     pub method: String,
     pub url: Url,
@@ -37,6 +114,20 @@ impl Exchange {
     /// The same, for a page that embeds several JSON blobs: the one shaped `like` (a route's recorded answer), read as
     /// the route was learned (`embedded_json_like`).
     pub fn json_body_like(&self, like: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        if let Some(v) = self.own_json() {
+            return Some(v);
+        }
+        let embedded = embedded_json_like(self.response_body.as_deref()?, like)?;
+        serde_json::from_str(&embedded).ok()
+    }
+
+    /// The answer's own JSON, however the site wrapped it: the body itself, the body inside the name its address
+    /// asked for (`cb({...})`), behind a guard (`)]}'`), as the events of a stream, or encoded again as text
+    /// (`encoded_json`). Never a page's embedded state:
+    /// that is the page's, read by `json_body_like`. This is the one reading of "what JSON did this call answer
+    /// with": learning a call, replaying it, judging whether it failed and paging through it all ask it here, so a
+    /// wrapping one of them can read is one all of them can.
+    pub fn own_json(&self) -> Option<serde_json::Value> {
         let body = self.response_body.as_deref()?;
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             return Some(v);
@@ -44,11 +135,7 @@ impl Exchange {
         if let Some(padded) = self.padded_json() {
             return serde_json::from_str(padded).ok();
         }
-        if let Some(v) = event_stream_json(body) {
-            return Some(v);
-        }
-        let embedded = embedded_json_like(body, like)?;
-        serde_json::from_str(&embedded).ok()
+        guarded_json(body).or_else(|| event_stream_json(body)).or_else(|| encoded_json(body))
     }
 
     /// Every JSON document the body holds: the body itself when it is JSON, a padded or event-stream answer, or each
@@ -126,10 +213,10 @@ impl Exchange {
                 leaf => out.push(leaf),
             }
         }
-        let (Some(sent), Some(body)) = (self.request_body.as_deref(), self.response_body.as_deref()) else {
+        let Some(sent) = self.request_body.as_deref() else {
             return false;
         };
-        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+        let Some(answer) = self.own_json() else {
             return false;
         };
         let mut said = Vec::new();
@@ -241,13 +328,28 @@ impl Exchange {
     /// jar keeps the reach beside the value, so a later call sends the cookie where a browser would — a cookie set
     /// for the site's whole domain rides every host of the site under it, and a host-only one stays on its host.
     pub fn cookie_changes_scoped(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        self.cookie_changes_whole().into_iter().map(|c| (c.name, c.value, c.domain)).collect()
+    }
+
+    /// Every cookie a response set or took out, with what its line said about it: the path it goes to, and when it
+    /// runs out (`Max-Age`, counted from now). A browser sends a request's cookies longest-path first, then oldest
+    /// first, and a site that binds a token to a request reads that order; the jar keeps enough to send them so.
+    pub fn cookie_changes_whole(&self) -> Vec<CookieChange> {
         self.response_headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
             .filter_map(|(_, line)| {
                 let (k, v) = line.split(';').next()?.trim().split_once('=')?;
                 let value = (!v.is_empty() && !crate::http::ends_the_cookie(line)).then(|| v.to_string());
-                Some((k.to_string(), value, agent_browser_core::session::set_cookie_domain(line)))
+                let attr = |name: &str| {
+                    line.split(';').skip(1).find_map(|a| {
+                        let (k, v) = a.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((a.trim(), ""));
+                        k.eq_ignore_ascii_case(name).then(|| v.to_string())
+                    })
+                };
+                let path = attr("path").filter(|p| p.starts_with('/')).unwrap_or_else(|| "/".to_string());
+                let expires = attr("max-age").and_then(|v| v.parse::<i64>().ok()).map(|s| now_secs() + s as f64);
+                Some(CookieChange { name: k.to_string(), value, domain: agent_browser_core::session::set_cookie_domain(line), path, expires })
             })
             .collect()
     }
@@ -282,6 +384,27 @@ pub fn embedded_json(body: &str) -> Option<String> {
 /// each of its events that is JSON, in order, as one list. Read from the body's own shape, whatever its type says:
 /// every line is a field of an event (`data:`, `event:`, `id:`, `retry:`) or a comment (`:`), and a blank line ends one.
 /// None for any other body, and for a stream none of whose events holds JSON.
+/// The data a body holds when the whole of it is that data encoded again as text: base64, in either alphabet, of a
+/// JSON object or list. A site sends an answer this way to keep it out of plain sight, and the page decodes it before
+/// it shows anything. Read from the body alone: it is one run of the encoding's own characters, long enough to hold
+/// something, and what it decodes to is JSON whole. A word, an id or a token decodes to no JSON and is left as it is.
+pub fn encoded_json(body: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    let text = body.trim();
+    let in_alphabet = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '=');
+    if text.len() < 24 || !text.chars().all(in_alphabet) {
+        return None;
+    }
+    let bare = text.trim_end_matches('=');
+    let engines = [base64::engine::general_purpose::STANDARD_NO_PAD, base64::engine::general_purpose::URL_SAFE_NO_PAD];
+    let decoded = engines.iter().find_map(|e| e.decode(bare).ok())?;
+    let inner = std::str::from_utf8(&decoded).ok()?.trim();
+    if !inner.starts_with(['{', '[']) {
+        return None;
+    }
+    serde_json::from_str(inner).ok()
+}
+
 pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
     let lines: Vec<&str> = body.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let field = |l: &str| ["data:", "event:", "id:", "retry:", ":"].iter().any(|f| l.starts_with(f)) || ["data", "event", "id", "retry"].contains(&l);
@@ -304,6 +427,28 @@ pub fn event_stream_json(body: &str) -> Option<serde_json::Value> {
         }
     }
     (!events.is_empty()).then_some(serde_json::Value::Array(events))
+}
+
+/// A body's JSON read from the text alone, for a reader that holds no exchange (what a site said in an error): the
+/// body itself, behind a guard, or a stream's events. A callback's wrapping needs the address that named it, so that
+/// one is `Exchange::own_json`'s to read.
+pub fn body_json(body: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body).ok().or_else(|| guarded_json(body)).or_else(|| event_stream_json(body))
+}
+
+/// The JSON behind a guard: a site may open a JSON answer with a few characters that stop it running as a script on
+/// another site's page (`)]}'` and a line break, `for(;;);`, `while(1);`), and its own code reads past them. The guard
+/// is short, ends where a statement or a line does, and everything after it is one JSON document; text that merely
+/// holds a bracket further in is not that.
+pub fn guarded_json(body: &str) -> Option<serde_json::Value> {
+    let body = body.trim_start();
+    let at = body.find(['{', '['])?;
+    let (guard, rest) = body.split_at(at);
+    let ends = guard.ends_with('\n') || guard.trim_end().ends_with([';', '\'']);
+    if guard.is_empty() || guard.chars().count() > 16 || !ends {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(rest.trim()).ok().filter(|v| v.is_object() || v.is_array())
 }
 
 pub fn embedded_json_like(body: &str, like: Option<&serde_json::Value>) -> Option<String> {
@@ -349,6 +494,24 @@ pub fn shares_top_keys(v: &serde_json::Value, like: &serde_json::Value) -> bool 
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+/// What a page's address asks it for, as names and values: its query, and its fragment where that is written as a
+/// query too (`#q=dividend`, `#/search?q=dividend`). A page that reads its search from the fragment is asked there as
+/// much as one that reads its query; a fragment that names a place on the page (`#reviews`) asks for nothing.
+pub fn asked_pairs(url: &url::Url) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let fragment = url.fragment().unwrap_or_default();
+    let pairs = fragment.split_once('?').map(|(_, q)| q).unwrap_or_else(|| fragment.trim_start_matches(['!', '/']));
+    if pairs.contains('=') {
+        for (k, v) in url::form_urlencoded::parse(pairs.as_bytes()) {
+            let named = !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+            if named && !out.iter().any(|(have, _)| *have == k) {
+                out.push((k.into_owned(), v.into_owned()));
+            }
+        }
+    }
+    out
 }
 
 /// Whether `text` (an address, a body, a frame) sends `value`, read the way a server reads it: each layer of
@@ -461,6 +624,33 @@ pub struct Trace {
     pub inputs: Vec<Input>,
 }
 
+/// One frame of the stack that sent a request, as the browser reports it: the script, and a zero-based line and
+/// column in it (the column in UTF-16 units, as the browser counts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frame {
+    pub script: String,
+    pub line: u32,
+    pub column: u32,
+    pub function: String,
+}
+
+/// What the browser saw the page's own code do for one call (`url`). Either a header it set, with the string it built
+/// just before: what a recipe is fitted from. Or, with no header named, the stack that sent the call (`stack`): where
+/// in the page's code the request was made, which is where a search for what wrote its values starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Probe {
+    pub header: String,
+    pub value: String,
+    pub url: String,
+    pub input: String,
+    /// What the header's payload was before the page encoded it, when the probe could see it (a `btoa` call). Empty
+    /// otherwise: a custom encoder is not a library call, and its input is not observable without hooking it.
+    pub pre: String,
+    /// The frames that sent the call, innermost first, then those that scheduled it where the browser kept them.
+    /// Empty on a probe of a header.
+    pub stack: Vec<Frame>,
+}
+
 impl Exchange {
     /// Whether this may be a page the main frame was served, rather than a call or a frame's own document.
     /// Without frames recorded, every document may be.
@@ -483,6 +673,23 @@ impl Trace {
     /// through to. Everything in between is the door: the challenge, its scripts and probes, the vendor's
     /// frames. The browser passed it at mint time; a route never replays it, and its cookies come from the jar.
     pub fn door(&self, site: &str) -> Vec<usize> {
+        // The page the walk was finally let through to: the last on-site main document that is a page rather than a
+        // gate — one that says something, or is more than a script-only stub. A gate-like document before it is part of
+        // the door even when its status is not a refusal and no vendor's name is on it: a site may answer a navigation
+        // `202` with a page that runs code and says nothing, the way Booking.com does, and the browser passes it.
+        let gate = |e: &Exchange| crate::page::a_door(e.status, e.response_body.as_deref().unwrap_or_default(), &e.url);
+        let real = self
+            .exchanges
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| {
+                e.is_main_document()
+                    && e.url.host_str().is_some_and(|h| crate::identity::on_site(h, site))
+                    && (200..300).contains(&e.status)
+                    && !gate(e)
+            })
+            .map(|(i, _)| i);
         let mut out = Vec::new();
         let mut inside = false;
         for (i, e) in self.exchanges.iter().enumerate() {
@@ -491,7 +698,7 @@ impl Trace {
                 // Another site's document is a waiting room only when it is known to be the main frame's: in a log
                 // without frames it may be an ad's or a widget's frame.
                 if own || e.main_frame == Some(true) {
-                    inside = !own || e.is_refused();
+                    inside = !own || e.is_refused() || (real.is_some_and(|r| i < r) && gate(e));
                 }
             }
             if inside {
@@ -618,7 +825,66 @@ struct HarHeader {
 
 #[cfg(test)]
 mod tests {
-    use super::{carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, Exchange};
+    use super::{asked_pairs, guarded_json, carries_text, carries_whole, embedded_json, embedded_json_like, event_stream_json, page_html_of, Exchange, Trace};
+
+    /// An answer behind a guard is its JSON: the guard is read past as the site's own code reads past it. Text that
+    /// holds a bracket is still text.
+    #[test]
+    fn a_guard_before_the_json_is_read_past() {
+        let guarded = guarded_json(")]}'\n[[\"ramen tokyo\",[[null,\"Ichiran\"]]]]").expect("the JSON behind the guard");
+        assert_eq!(guarded[0][0], "ramen tokyo");
+        assert!(guarded_json("for (;;);{\"ok\":true}").is_some());
+        assert!(guarded_json("while(1);[1,2]").is_some());
+        assert!(guarded_json("Hello [1,2]").is_none(), "a word before a bracket is no guard");
+        assert!(guarded_json("{\"ok\":true}").is_none(), "nothing to read past");
+        assert!(guarded_json(")]}'\n[1,2] and more").is_none(), "what follows is one document");
+    }
+
+    /// A page asked through its fragment is asked as much as one asked through its query; a fragment that names a
+    /// place on the page asks for nothing.
+    #[test]
+    fn a_fragment_written_as_a_query_asks_the_page() {
+        let asked = |u: &str| asked_pairs(&u.parse().unwrap());
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(asked("https://fund.example/search#q=dividend%20growth&sort=date"), vec![pair("q", "dividend growth"), pair("sort", "date")]);
+        assert_eq!(asked("https://fund.example/app?lang=en#/search?q=dividend"), vec![pair("lang", "en"), pair("q", "dividend")]);
+        assert_eq!(asked("https://fund.example/search?q=bonds#q=dividend"), vec![pair("q", "bonds")], "the query's own value stands");
+        assert!(asked("https://fund.example/fund/1#reviews").is_empty());
+        assert!(asked("https://fund.example/fund/1#a sentence = another").is_empty(), "a name is a word");
+    }
+
+    /// A site that answers a navigation `202` with a script-only stub and serves the page once the code has run: the
+    /// stub is part of the door (the browser passed it), so a route never replays it. Measured on Booking.com, whose
+    /// stub is 8.9 KB with no words and no on-site link.
+    #[test]
+    fn a_script_only_stub_before_the_real_page_is_the_door() {
+        let stub = Exchange {
+            method: "GET".into(),
+            url: "https://www.hotels.example/searchresults.html?ss=paris".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 202,
+            response_headers: vec![],
+            response_body: Some(format!("<html><head><title></title><script>{}</script></head><body><div id='app'></div></body></html>", "var a=1;".repeat(500))),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let real = Exchange {
+            method: "GET".into(),
+            url: "https://www.hotels.example/searchresults.html?ss=paris".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(format!("<html><head><title>Paris</title></head><body><h1>Paris</h1>{}</body></html>", "<a href='/h/1'>Hotel Paris</a>".repeat(40))),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace { exchanges: vec![stub, real], inputs: vec![] };
+        assert_eq!(trace.door("hotels.example"), vec![0], "the stub is the door, the real page is not");
+    }
 
     fn script(url: &str, body: &str) -> Exchange {
         Exchange {
@@ -670,6 +936,25 @@ mod tests {
             let e = script(url, body);
             assert!(e.is_asset() && e.is_static_code(), "{url} {body}");
             assert!(e.json_body().is_none(), "{url} {body}");
+        }
+    }
+
+    /// An answer that is its data encoded again as text is read as the data: the whole body is one run of the
+    /// encoding's characters and decodes to JSON whole. A token, an id or a word decodes to no JSON, and stays text.
+    #[test]
+    fn an_answer_encoded_as_text_is_read_as_the_data_it_holds() {
+        use base64::Engine;
+        let data = r#"{"query":"kettle","results":[{"title":"kettle one","price":12}]}"#;
+        for engine in [base64::engine::general_purpose::STANDARD, base64::engine::general_purpose::URL_SAFE_NO_PAD] {
+            let read = super::encoded_json(&format!("  {}\n", engine.encode(data))).expect("the data it holds");
+            assert_eq!(read["results"][0]["title"], "kettle one");
+        }
+        let list = base64::engine::general_purpose::STANDARD.encode(r#"[{"title":"kettle one"},{"title":"kettle two"}]"#);
+        assert!(super::encoded_json(&list).is_some_and(|v| v.as_array().is_some_and(|a| a.len() == 2)));
+        // What isn't data encoded: a token, an id, words, a number encoded, and data cut short.
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        for not_data in ["eyJhbGciOiJIUzI1NiJ9", "0123456789abcdef0123456789abcdef", &b64("just some words, encoded for no reason"), &b64("12345678901234567890"), &b64(&data[..data.len() - 3]), "{\"already\":\"json\", \"not\":\"encoded\"}", ""] {
+            assert_eq!(super::encoded_json(not_data), None, "{not_data}");
         }
     }
 
@@ -745,5 +1030,71 @@ mod tests {
         assert!(!carries_whole(r#"{"ok":true,"expires":12345}"#, "1234"));
         assert!(carries_whole("q=blue+chair&page=1", "blue chair"));
         assert!(!carries_whole("q=blue+chairs", "blue chair"));
+    }
+
+    /// The page a route was learned on is the walk's last main document on its own site: another site's page is not
+    /// it, and a page longer than a route carries keeps its head (where the meta and config tags are).
+    #[test]
+    fn a_routes_page_is_the_walks_own_document() {
+        let doc = |url: &str, body: String| Exchange {
+            method: "GET".into(),
+            url: url.parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let trace = Trace {
+            exchanges: vec![
+                doc("https://ads.other.example/frame", "<html>ad</html>".into()),
+                doc("https://www.shop.example/search?q=lamp", r#"<html><head><meta name="csrf" content="x"></head></html>"#.into()),
+            ],
+            inputs: vec![],
+        };
+        let html = page_html_of(&trace, "shop.example").expect("the walk's own page");
+        assert!(html.contains("csrf"), "{html}");
+        assert!(page_html_of(&trace, "elsewhere.example").is_none(), "another site's document is not the route's page");
+        // A page over the cap keeps its start, where the tags a bundle reads are.
+        let big = format!("<html><head><meta name=\"csrf\" content=\"x\"></head><body>{}</body></html>", "a".repeat(600 * 1024));
+        let long = Trace { exchanges: vec![doc("https://www.shop.example/", big)], inputs: vec![] };
+        let kept = page_html_of(&long, "www.shop.example").expect("a page");
+        assert!(kept.len() <= 512 * 1024 && kept.contains("csrf"), "{}", kept.len());
+        // A page that fits is kept whole: the state a bundle boots from often sits past a smaller cut.
+        let fits = format!("<html><head></head><body>{}</body><script>window.__STATE__=1</script></html>", "a".repeat(200 * 1024));
+        let whole = page_html_of(&Trace { exchanges: vec![doc("https://www.shop.example/", fits)], inputs: vec![] }, "www.shop.example").expect("a page");
+        assert!(whole.contains("window.__STATE__=1"), "a page under the cap is whole");
+    }
+
+    /// A page's state travels with its head even past the cut: the page's own code reads a JSON block as data, and a
+    /// bundle booted without it reads nothing. Markup past the cut stays out.
+    #[test]
+    fn a_pages_state_block_past_the_cut_rides_with_its_head() {
+        let doc = |body: String| Exchange {
+            method: "GET".into(),
+            url: "https://www.shop.example/search".parse().unwrap(),
+            request_headers: vec![],
+            request_body: None,
+            status: 200,
+            response_headers: vec![],
+            response_body: Some(body),
+            response_mime: "text/html".into(),
+            resource_type: Some("Document".into()),
+            main_frame: Some(true),
+        };
+        let state = r#"{"page":"search","sig":"s-1"}"#;
+        let body = format!(
+            r#"<html><head><meta name="csrf" content="x"></head><body>{}</body><script type="application/json" id="__DATA__">{state}</script><div id="painted">later</div></html>"#,
+            "a".repeat(600 * 1024)
+        );
+        let trace = Trace { exchanges: vec![doc(body)], inputs: vec![] };
+        let kept = page_html_of(&trace, "shop.example").expect("a page");
+        assert!(kept.contains("csrf"), "the head");
+        assert!(kept.contains(state), "the page's state, past the cut");
+        assert!(!kept.contains("painted"), "markup past the cut stays in the walk");
+        assert!(kept.len() < 512 * 1024 + 192 * 1024, "{}", kept.len());
     }
 }

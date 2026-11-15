@@ -47,10 +47,13 @@ pub fn read(body: &str, base: &url::Url) -> Value {
     states.extend(attribute_states(&doc));
     let state = states.into_iter().filter(|(_, v)| v.is_object() || v.is_array()).max_by_key(|(n, _)| *n).map(|(_, v)| v);
 
-    let skip = sel("script, style, noscript, template, svg");
+    // The page's chrome is not its answer: a search's results sit below a header's menu and a footer's links, and a
+    // menu of a hundred labels would spend the text budget before the results are reached (Food Network's search
+    // answered with its own navigation). Scripts and styles were already out; nav, header, footer and aside go too.
+    let skip = sel("script, style, noscript, template, svg, nav, header, footer, aside, [role=navigation], [role=banner], [role=contentinfo]");
     let skipped: std::collections::HashSet<_> = doc.select(&skip).flat_map(|e| e.descendants().map(|n| n.id())).collect();
-    let mut text = String::new();
-    if let Some(root) = doc.select(&sel("body")).next() {
+    let text_under = |root: scraper::ElementRef<'_>| {
+        let mut text = String::new();
         for node in root.descendants() {
             if skipped.contains(&node.id()) {
                 continue;
@@ -66,11 +69,40 @@ pub fn read(body: &str, base: &url::Url) -> Value {
                 break;
             }
         }
+        text
+    };
+    // The page's own content first: a search's results live in its main region, and a header's menu (a hundred links
+    // and labels) would spend the whole text budget before the results are reached. `main`, its ARIA role, the ids
+    // pages use for it, or an article; the body when a page names none. A region is the page's main one for what it
+    // holds, not for its name: one that sits in the page's chrome or reads nothing (a "skip to main content" link,
+    // a header called `navbar-main`) is passed over, or a page full of results would read as empty.
+    let (main, mut text) = doc
+        .select(&sel("main, [role=main], #main, #content, #main-content, [id*=main], article"))
+        .filter(|e| !skipped.contains(&e.id()))
+        .map(|e| (Some(e.id()), text_under(e)))
+        .find(|(_, text)| !text.is_empty())
+        .unwrap_or((None, String::new()));
+    if main.is_none() {
+        if let Some(body) = doc.select(&sel("body")).next() {
+            text = text_under(body);
+        }
     }
 
     let mut links = Vec::new();
-    for a in doc.select(&sel("a[href]")) {
-        let label = squash(&a.text().collect::<String>());
+    // The content region's own links before the page's: a search's results are its main region's anchors, and a menu's
+    // hundred links would fill the budget first.
+    let mut anchors: Vec<_> = doc.select(&sel("a[href]")).collect();
+    if let Some(id) = main {
+        anchors.sort_by_key(|a| if a.ancestors().any(|n| n.id() == id) { 0 } else { 1 });
+    }
+    for a in anchors {
+        // A chrome link (a menu's, a footer's) is not a result.
+        if skipped.contains(&a.id()) {
+            continue;
+        }
+        // What the link says, never what styles or scripts it: a card drawn as a component carries its stylesheet
+        // inside the anchor, and that is no part of its name.
+        let label = squash(&a.descendants().filter(|n| !skipped.contains(&n.id())).filter_map(|n| n.value().as_text().map(|t| t.to_string())).collect::<Vec<_>>().join(" "));
         let Some(href) = a.value().attr("href").and_then(|h| base.join(h).ok()) else { continue };
         if label.is_empty() || !matches!(href.scheme(), "http" | "https") {
             continue;
@@ -255,10 +287,25 @@ pub fn option_value(body: &str, label: &str) -> Option<String> {
     found.and_then(|o| o.value().attr("value")).filter(|v| !v.is_empty()).map(String::from)
 }
 
+/// The `content` of the page's `<meta name="…">` (or `property="…"`): a token a page states in its head and a route
+/// sends as a header (an anti-forgery token, a build id). None when the page says no such thing.
+pub fn meta_content(body: &str, name: &str) -> Option<String> {
+    let selector = Selector::parse("meta").expect("static selector");
+    let doc = Html::parse_document(body);
+    doc.select(&selector)
+        .find(|m| {
+            let said = m.value().attr("name").or_else(|| m.value().attr("property")).unwrap_or_default();
+            said.eq_ignore_ascii_case(name)
+        })
+        .and_then(|m| m.value().attr("content"))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+}
+
 /// Whether a page offers `key` as a select, by the control's name or its id: what a form sends under that key is a choice
 /// the page holds out, whether or not anyone moved it.
-pub fn offers_a_choice(body: &str, key: &str) -> bool {
-    let select = Selector::parse("select").expect("static selector");
+pub fn offers_a_choice(body: &str, key: &str) -> bool {    let select = Selector::parse("select").expect("static selector");
     let doc = Html::parse_document(body);
     let offered = doc.select(&select).any(|s| s.value().attr("name") == Some(key) || s.value().id() == Some(key));
     offered
@@ -385,6 +432,43 @@ fn squash(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A page's main region is the one that holds its content, whatever is named like one: a "skip to main content"
+    /// link and a header called `navbar-main` come first in the document and read nothing, and the results below them
+    /// are still the page (Amazon Japan's search read as an empty page, so a 239-byte script stood as its answer).
+    #[test]
+    fn a_region_named_main_that_reads_nothing_is_not_the_main_region() {
+        let body = r##"<!doctype html><html><head><title>Results</title></head><body>
+            <a href="#skip" id="nav-assist-skip-to-main-content"></a>
+            <header id="navbar-main"><a href="/cart">Cart</a></header>
+            <div id="search"><a href="/dp/1">Steel flask 500 ml</a><span>1,980</span></div>
+            <footer>About</footer></body></html>"##;
+        let page = read(body, &"https://www.shop.example/s?k=flask".parse().unwrap());
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains("Steel flask 500 ml") && text.contains("1,980"), "{text:?}");
+        assert!(!text.contains("Cart") && !text.contains("About"), "the chrome stays out: {text:?}");
+        // A main region that does hold the content is still read alone.
+        let body = r#"<!doctype html><html><body><div id="promo">Deals today</div><main><p>Steel flask</p></main></body></html>"#;
+        let page = read(body, &"https://www.shop.example/s?k=flask".parse().unwrap());
+        assert_eq!(page["text"].as_str().unwrap(), "Steel flask");
+    }
+
+    /// A search page's results are its main region's: a header's menu of a hundred links would spend the answer's text
+    /// budget before the results are reached, and the page would answer with its own navigation (Food Network's
+    /// server-rendered search did exactly that).
+    #[test]
+    fn a_pages_results_are_read_before_its_menu() {
+        let menu: String = (0..120).map(|i| format!("<li><a href=\"/recipes/category-{i}\">Category {i}</a></li>")).collect();
+        let body = format!(
+            "<html><head><title>Search</title></head><body><nav><ul>{menu}</ul></nav><main><h1>Chicken</h1><a href=\"/recipes/chicken-piccata\">Chicken Piccata</a><p>Lemon, capers, butter.</p></main></body></html>"
+        );
+        let read = read(&body, &url::Url::parse("https://shop.example/search?q=chicken").unwrap());
+        let text = read["text"].as_str().unwrap_or_default();
+        assert!(text.contains("Chicken Piccata"), "the result is read: {}", &text[..text.len().min(160)]);
+        let links = read["links"].as_array().cloned().unwrap_or_default();
+        assert!(links.iter().any(|l| l["url"].as_str().is_some_and(|u| u.ends_with("/recipes/chicken-piccata"))), "its link is kept");
+        assert!(links[0]["url"].as_str().is_some_and(|u| u.ends_with("/recipes/chicken-piccata")), "the result's link comes before the menu's");
+    }
+
     /// A page whose text lists prices, embedding a state with the same words and its prices as bare numbers, answers
     /// with its text: what a reader sees. A state that writes its prices as prices is the answer, as before.
     #[test]
@@ -420,7 +504,7 @@ mod tests {
     fn reads_a_server_rendered_page() {
         let html = r#"<!DOCTYPE html><html><head><title> Search results </title></head><body>
             <nav><a href="/login">Sign in</a></nav>
-            <main><h1>3 packages found</h1><p>playwright <b>1.56</b></p></main>
+            <main><h1>3 packages found</h1><p><a href="/packages/playwright">playwright</a> <b>1.56</b></p></main>
             <script>window.__context__ = {"context":{"objects":[{"package":{"name":"playwright","version":"1.56.0"}}],"total":3}}; var x = 1;</script>
             <script>console.log("a == b")</script>
             <style>.x{}</style></body></html>"#;
@@ -432,7 +516,9 @@ mod tests {
         assert_eq!(v["state"]["context"]["objects"][0]["package"]["name"], "playwright");
         assert!(v["text"].as_str().unwrap().contains("3 packages found"));
         assert!(!v["text"].as_str().unwrap().contains("console.log"));
-        assert_eq!(v["links"][0]["url"], "https://www.example.com/login");
+        // The result's link, not the menu's: a page's chrome is not its answer.
+        assert_eq!(v["links"][0]["url"], "https://www.example.com/packages/playwright");
+        assert!(!v["links"].as_array().unwrap().iter().any(|l| l["url"] == "https://www.example.com/login"));
     }
 
     #[test]
@@ -632,6 +718,29 @@ mod tests {
         assert!(a_check_not_the_page(&results, &["coral reef bleaching"]).is_none());
         // A route asked nothing worth looking for is never judged by it.
         assert!(a_check_not_the_page(&check, &["ab"]).is_none() && a_check_not_the_page(&check, &[]).is_none());
+    }
+
+    /// A page's `<meta name="…">` is read by that name, in either attribute order: it is where a page states a token
+    /// its own calls carry (an anti-forgery token, a build id), and a route sends it as a header.
+    #[test]
+    fn a_pages_meta_tag_is_read_by_its_name() {
+        let body = r#"<html><head><meta name="csrf-token" content="tok-123"><meta content="b-7" property="build"><meta name="other" content="no"></head></html>"#;
+        assert_eq!(meta_content(body, "csrf-token").as_deref(), Some("tok-123"));
+        assert_eq!(meta_content(body, "build").as_deref(), Some("b-7"), "a property is read too, and the order doesn't matter");
+        assert_eq!(meta_content(body, "missing"), None);
+        assert_eq!(meta_content("<html><meta name='csrf-token' content='q'><html>", "csrf-token").as_deref(), Some("q"), "either quote");
+    }
+
+    /// The walk that exposed it: a marketplace's listing cards, each a link holding a stylesheet for the component it
+    /// is drawn with. The link's text came out as the stylesheet. A link says its words, not its styles.
+    #[test]
+    fn a_links_text_is_what_it_says_not_what_styles_it() {
+        let base: url::Url = "https://www.market.example/search".parse().unwrap();
+        let html = r#"<html><body><a href="/listing/1/wool-scarf"><template shadowrootmode="open"><style>:host{box-sizing:border-box}</style></template><style>.card{color:red}</style><h3>Wool scarf, hand knitted</h3><span>$12.00</span></a></body></html>"#;
+        let read = read(html, &base);
+        let text = read["links"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Wool scarf, hand knitted") && text.contains("$12.00"), "{text}");
+        assert!(!text.contains("box-sizing") && !text.contains("color:red"), "{text}");
     }
 
 }

@@ -19,10 +19,14 @@
     "tools": [
       "unbrowse_search",
       "unbrowse_do",
+      "unbrowse_walk",
       "unbrowse_browse",
+      "unbrowse_challenge",
+      "unbrowse_observe",
       "unbrowse_logins",
       "unbrowse_open",
       "unbrowse_call",
+      "unbrowse_inspect",
       "unbrowse_judge",
       "unbrowse_verify_candidates",
       "unbrowse_verify",
@@ -37,7 +41,16 @@
     "unbrowse_do": {
       "sideEffecting": true
     },
+    "unbrowse_walk": {
+      "sideEffecting": true
+    },
     "unbrowse_browse": {
+      "sideEffecting": true
+    },
+    "unbrowse_challenge": {
+      "sideEffecting": true
+    },
+    "unbrowse_observe": {
       "sideEffecting": true
     },
     "unbrowse_logins": {
@@ -48,6 +61,9 @@
     },
     "unbrowse_call": {
       "sideEffecting": true
+    },
+    "unbrowse_inspect": {
+      "replaySafe": true
     },
     "unbrowse_judge": {
       "sideEffecting": true

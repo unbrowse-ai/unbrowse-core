@@ -543,6 +543,7 @@ mod tests {
     #[ignore = "needs a browser on this machine"]
     fn a_browser_import_reads_a_profile_with_no_page_open() {
         let work = std::env::temp_dir().join(format!("unbrowse-import-live-{}", std::process::id()));
+        browsers::for_this_test(browsers::on_this_machine());
         let exe = browsers::current().expect("a browser on this machine");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let cookie = json!({ "name": "sid", "value": "abc", "domain": "shop.example", "path": "/", "secure": true, "expires": store::now() as f64 + 3600.0 });

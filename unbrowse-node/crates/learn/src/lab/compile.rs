@@ -1,0 +1,677 @@
+//! A call, as the walks bear it out, written as a step of a body; and the steps its reads need before it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+use unbrowse_route as route;
+use unbrowse_route::{Expr, Way};
+
+use crate::body::{exchange_of, place_of, step_id};
+use crate::lab::answer::{settle, Unsettled};
+use crate::graph::Graph;
+use crate::lab::sighting::Walk;
+use crate::ledger;
+use crate::trace::Trace;
+use crate::lab::synth::{Hole, Kind, Lab};
+use crate::slots::{body_kind, BodyKind, Loc};
+use crate::trace::Exchange;
+
+/// What a hole sends when the walks found no way to make it: what the first walk sent, marked open. An open hole
+/// that kept the first walk's own reading sends that, and is open still.
+fn ways_of(hole: &Hole) -> (Vec<Way>, bool) {
+    let open = hole.kind == Kind::Open;
+    match (&hole.ways[..], hole.sent.first().and_then(|v| v.as_deref())) {
+        ([], Some(walked)) => (vec![Way { rung: 0, expr: Expr::text(walked) }], true),
+        (ways, _) => (ways.to_vec(), open),
+    }
+}
+
+/// The call's address as a template: its origin and its path, with `{path[i]}` where piece `i` is made for each
+/// call. The query is written from the holes that sit in it.
+fn address(e: &Exchange, made: &BTreeSet<usize>) -> String {
+    let origin = &e.url[..url::Position::BeforePath];
+    let pieces: Vec<String> = e.url.path().split('/').skip(1).enumerate().map(|(i, piece)| if made.contains(&i) { format!("{{path[{i}]}}") } else { piece.to_string() }).collect();
+    format!("{origin}/{}", pieces.join("/"))
+}
+
+/// The kind of leaf the walk sent at `pointer`, as a body's template records it.
+fn leaf_kind(body: &Value, pointer: &str) -> &'static str {
+    match body.pointer(pointer) {
+        Some(Value::Number(_)) => "number",
+        Some(Value::Bool(_)) => "bool",
+        _ => "string",
+    }
+}
+
+/// The texts a hole sends as its walk sent them and the route holds as its own: a fixed text, or the fixed pieces of
+/// a join around the caller's word. A value the caller, the session or an earlier reply makes is none of the route's.
+fn own_texts(hole: &route::Hole) -> Vec<&str> {
+    match hole.ways.first().map(|w| &w.expr) {
+        Some(Expr::Text { is }) => vec![is.as_str()],
+        Some(Expr::Join { parts, .. }) => parts.iter().filter_map(|p| if let Expr::Text { is } = p { Some(is.as_str()) } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the step may change what the site holds, asked of the one rule the ledger has ([`ledger::Call::writes`]):
+/// the step as written (with what its walk's call answered: whether it set a cookie), and the route's own text in its
+/// body and address. Whether the page sent the call by itself as it loaded is not read from a walk here, so the rule's
+/// exception for such a call is never taken: a POST is a read only where its address or its own text says it asks.
+pub fn writes(step: &route::Step) -> bool {
+    use std::borrow::Cow;
+    let mut body: Vec<(Loc, Cow<'_, str>)> = Vec::new();
+    match &step.body {
+        Some(route::Form::Json { template, .. }) => body.extend(crate::slots::json_leaves(template).into_iter().map(|(pointer, leaf)| (Loc::Json(pointer), Cow::Owned(leaf)))),
+        Some(route::Form::Fields { fields }) => body.extend(fields.iter().filter_map(|(name, fixed)| Some((Loc::Form(name.clone()), Cow::Borrowed(fixed.as_deref()?))))),
+        Some(route::Form::Multipart { parts, .. }) => {
+            for p in parts {
+                if let Some(json) = &p.json {
+                    body.extend(crate::slots::json_leaves(json).into_iter().map(|(pointer, leaf)| (Loc::Part(p.name.clone(), pointer), Cow::Owned(leaf))));
+                }
+                if let Some(text) = &p.text {
+                    body.push((Loc::Part(p.name.clone(), String::new()), Cow::Borrowed(text.as_str())));
+                }
+            }
+        }
+        Some(route::Form::Upload { .. } | route::Form::Other) | None => {}
+    }
+    let mut query: Vec<Cow<'_, str>> = Vec::new();
+    for hole in &step.holes {
+        let texts = own_texts(hole).into_iter().map(Cow::Borrowed);
+        match &hole.at {
+            route::Place::Json(pointer) => body.extend(texts.map(|t| (Loc::Json(pointer.clone()), t))),
+            route::Place::Form(name) => body.extend(texts.map(|t| (Loc::Form(name.clone()), t))),
+            route::Place::Part(name, pointer) => body.extend(texts.map(|t| (Loc::Part(name.clone(), pointer.clone()), t))),
+            route::Place::Query(_) => query.extend(texts),
+            _ => {}
+        }
+    }
+    ledger::Call { method: &step.method, address: &step.url, status: step.expect, foreign: false, on_load: step.on_load, sets_cookie: step.sets_cookie, body, query }.writes()
+}
+
+/// The call the first walk made at `at`, as a step: each place the walks say is made for the call is a hole with
+/// the ways they bear out, and the rest is the step's own text. None when the first walk made no such call.
+pub fn step(lab: &Lab, at: usize) -> Option<route::Step> {
+    step_of_holes(lab, at, &lab.holes(at))
+}
+
+/// The test a step was learned against (`route::Test`): for each walk that made the call, each place it sent, where
+/// the value came from and what it looked like. Read from the same places `step` is written from; a value made for the
+/// call is kept where the step has a hole for it, as the body sends it. Never a value.
+fn test_of(at: usize, holes: &[Hole], step: &route::Step) -> route::Test {
+    let from = |kind: Kind| match kind {
+        Kind::Fixed => route::Source::Fixed,
+        Kind::Callers => route::Source::Caller,
+        Kind::Session => route::Source::Session,
+        Kind::Read => route::Source::Read,
+        Kind::Clock => route::Source::Clock,
+        Kind::Digest => route::Source::Digest,
+        Kind::Function => route::Source::Function,
+        Kind::Pick => route::Source::Pick,
+        Kind::Browsers => route::Source::Browser,
+        Kind::Open => route::Source::Open,
+    };
+    let walks = holes.iter().map(|h| h.sent.len()).max().unwrap_or(0);
+    let sightings = (0..walks)
+        .map(|walk| route::Sighting {
+            seen: holes
+                .iter()
+                .filter(|h| matches!(h.kind, Kind::Fixed | Kind::Browsers) || step.holes.iter().any(|b| b.at == place_of(&h.at)))
+                .filter_map(|h| h.sent.get(walk)?.as_deref().map(|value| route::Seen { at: place_of(&h.at), from: from(h.kind), shape: route::Shape::of(value) }))
+                .collect(),
+        })
+        .filter(|s| !s.seen.is_empty())
+        .collect();
+    route::Test { step: step_id(at), sightings, over_scripts: Vec::new() }
+}
+
+fn step_of_holes(lab: &Lab, at: usize, holes: &[Hole]) -> Option<route::Step> {
+    let e = lab.walks.first()?.trace.exchanges.get(at)?;
+    let fixed = |hole: &Hole| hole.kind == Kind::Fixed && matches!(hole.ways.as_slice(), [Way { expr: Expr::Text { .. }, .. }]);
+    let made_pieces: BTreeSet<usize> = holes.iter().filter(|h| !fixed(h)).filter_map(|h| if let Loc::Path(i) = h.at { Some(i) } else { None }).collect();
+    let json: Option<Value> = (body_kind(e) == BodyKind::Json).then(|| e.request_body.as_deref().and_then(|b| serde_json::from_str(b).ok())).flatten();
+    let mut template = json.clone();
+    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut fields: Vec<(String, Option<String>)> = Vec::new();
+    let mut out: Vec<route::Hole> = Vec::new();
+    for hole in holes {
+        let (ways, open) = ways_of(hole);
+        if ways.is_empty() {
+            continue;
+        }
+        let body_hole = |ways: Vec<Way>| route::Hole { at: place_of(&hole.at), ways, over: false, open };
+        match &hole.at {
+            // A piece of the path that is fixed is the address's own text.
+            Loc::Path(i) if !made_pieces.contains(i) => {}
+            Loc::Json(pointer) => {
+                // A fixed leaf stays in the template as the kind of leaf it is. A made one is emptied there, and the
+                // hole writes it back as the kind the walk sent.
+                if fixed(hole) && !open {
+                    continue;
+                }
+                if let (Some(body), Some(walked)) = (template.as_mut(), json.as_ref()) {
+                    types.insert(pointer.clone(), leaf_kind(walked, pointer).to_string());
+                    if let Some(leaf) = body.pointer_mut(pointer) {
+                        *leaf = Value::Null;
+                    }
+                }
+                out.push(body_hole(ways));
+            }
+            Loc::Form(name) => {
+                if fixed(hole) && !open {
+                    fields.push((name.clone(), hole.sent.first().cloned().flatten()));
+                } else {
+                    fields.push((name.clone(), None));
+                    out.push(body_hole(ways));
+                }
+            }
+            _ => out.push(body_hole(ways)),
+        }
+    }
+    let body = match body_kind(e) {
+        _ if e.request_body.as_deref().is_none_or(str::is_empty) => None,
+        BodyKind::Json => template.map(|template| route::Form::Json { template, types, follows: Vec::new() }),
+        BodyKind::Form => Some(route::Form::Fields { fields }),
+        // A multipart body, and one that is neither JSON nor a form, are not written by this learner yet.
+        BodyKind::Multipart | BodyKind::Other => Some(route::Form::Other),
+    };
+    // A call a page's script made goes out from that page; a page is asked for as a page.
+    let page = e.resource_type.as_deref() == Some("Document");
+    let from = e.request_header("origin").map(String::from).or_else(|| e.request_header("referer").and_then(crate::graph::origin_of));
+    let mut step = route::Step {
+        id: step_id(at),
+        method: e.method.clone(),
+        url: address(e, &made_pieces),
+        holes: out,
+        body,
+        expect: e.status,
+        script: (!page).then_some(route::Caller { origin: from }),
+        page: false,
+        writes: true,
+        // Whether the page sent it by itself as it loaded is not read from a walk here yet.
+        on_load: false,
+        sets_cookie: !e.set_cookies().is_empty(),
+        lifetime: None,
+        // The shape of its reply, as a graph's step keeps it (`graph::build`): one reader for both.
+        shape: crate::graph::answer_shape(e, &inputs_of(&lab.walks[0])),
+    };
+    step.writes = writes(&step);
+    Some(step)
+}
+
+/// A route for the call the first walk made at `at`: its step, and before it every step one of its reads needs,
+/// and theirs, in the order the walk made them.
+pub fn route(lab: &Lab, at: usize, site: &str) -> Option<route::Route> {
+    let mut steps: BTreeMap<usize, route::Step> = BTreeMap::new();
+    let mut tests: BTreeMap<usize, route::Test> = BTreeMap::new();
+    let mut wanted = vec![at];
+    while let Some(next) = wanted.pop() {
+        if steps.contains_key(&next) {
+            continue;
+        }
+        let holes = lab.holes(next);
+        let step = step_of_holes(lab, next, &holes)?;
+        // A reply is read only from a call made before the one that reads it: anything else is no source.
+        wanted.extend(step.holes.iter().flat_map(|h| &h.ways).flat_map(|w| w.expr.reads()).filter_map(exchange_of).filter(|&source| source < next));
+        let mut test = test_of(next, &holes, &step);
+        // Where this step hashed a constant of the script that sent it, or ran that script's own function as a
+        // program, the script's hash is kept on its test, so a deploy that changes the script (and may change the
+        // constant or the function) is seen when the body is checked again.
+        let runs_its_script = hashes_a_constant(&step) || step.holes.iter().flat_map(|h| &h.ways).any(|w| w.expr.holds_code());
+        if runs_its_script {
+            test.over_scripts = lab.sender_sha_for(next).map(|sha| vec![sha.to_string()]).unwrap_or_default();
+        }
+        tests.insert(next, test);
+        steps.insert(next, step);
+    }
+    let steps: Vec<route::Step> = steps.into_values().collect();
+    let tests: Vec<route::Test> = tests.into_values().collect();
+    let mut slots: Vec<route::Slot> = Vec::new();
+    for expr in steps.iter().flat_map(|s| &s.holes).flat_map(|h| &h.ways).flat_map(|w| w.expr.all()) {
+        if let Expr::Slot { name, or, .. } = expr {
+            if !slots.iter().any(|s| s.name == *name) {
+                slots.push(route::Slot { name: name.clone(), secret: false, example: or.clone(), choices: Vec::new() });
+            }
+        }
+    }
+    // Whether the answer is the page read rather than a state it embeds, as a graph's step says it.
+    let page = crate::graph::reads_page(lab.walks.first()?.trace.exchanges.get(at)?, &inputs_of(&lab.walks[0]));
+    Some(route::Route { v: route::VERSION, tests, plan: None, site: site.to_string(), slots, steps, answer: route::Answer { step: step_id(at), page } })
+}
+
+/// The plan to learn a route again (`route::Plan`): the page it was learned on (`page`, the first walk's own address),
+/// with each place a value was asked written `{name}`, the goal, which name each came under, and how each was found.
+///
+/// Where other walks of the page are in hand (`again`, their addresses), the places are what the addresses differ by
+/// (`sighting::apart`): a piece or a value that differs from another walk's is asked, inside the page's own marks
+/// where it wraps the value in some (`{word}-`), and one the same on every walk is the page's own, whatever one walk
+/// reads it as. Each is named as the walk named the value there (`asked`), else by its key, else by the path's word
+/// before it, else by its place. Where no other walk differs, one walk's reading stands, and each place says so: a
+/// place holds a value of `asked` where it is that value whole and a word (a letter in it, not a flag, two characters
+/// or more), the places a second walk of the page for another word puts the word in (`experiment::for_another_word`).
+/// A browser never sends an address's fragment, so where `page` asks in its fragment and no other address carries one
+/// (another walk's address read from its document), the fragment's places are one walk's reading too.
+///
+/// A secret's value (`secret`, by name) is never written into the page, whatever it is made of: its place stands as
+/// `{name}` too, and nothing else of it is kept.
+pub fn plan_of(page: &str, again: &[&str], goal: &str, asked: &[(String, String)], secret: &[(String, String)], done: Vec<route::Done>) -> Option<route::Plan> {
+    use crate::lab::sighting::{apart, Apart};
+    use route::AskedAt;
+    let mut u = url::Url::parse(page).ok()?;
+    let mut differ: Vec<Apart> = Vec::new();
+    for other in again.iter().filter_map(|a| url::Url::parse(a).ok()) {
+        for d in apart(&u, &other) {
+            if !differ.iter().any(|have| have.at == d.at) {
+                differ.push(d);
+            }
+        }
+    }
+    // The fragment, where no other address can say what it asked.
+    let fragment_unsaid = again.iter().filter_map(|a| url::Url::parse(a).ok()).all(|o| o.fragment().is_none_or(str::is_empty));
+    let segments: Vec<String> = u.path_segments().map(|s| s.map(|p| percent_encoding::percent_decode_str(p).decode_utf8_lossy().into_owned()).collect()).unwrap_or_default();
+    // The name of each place found apart: the walk's own name for the value there, else the place's key, else the
+    // path's word before it (one the walks share), else its place. Two places holding one value share its name.
+    let mut named: Vec<(&Apart, String)> = Vec::new();
+    for d in &differ {
+        let walks = asked.iter().find(|(_, v)| v.eq_ignore_ascii_case(&d.first) || (matches!(d.at, AskedAt::Path(_)) && crate::slots::piece_holds(&d.first, v))).map(|(n, _)| n.clone());
+        let word_before = |i: usize| -> Option<String> {
+            let j = i.checked_sub(1)?;
+            let w = segments.get(j)?;
+            let shared = !differ.iter().any(|o| o.at == AskedAt::Path(j));
+            (shared && w.chars().any(char::is_alphabetic) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| w.to_lowercase().replace('-', "_"))
+        };
+        let base = walks.unwrap_or_else(|| match &d.at {
+            AskedAt::Query(k) | AskedAt::Fragment(k) => k.clone(),
+            AskedAt::Path(i) => word_before(*i).unwrap_or_else(|| format!("part{i}")),
+        });
+        let name = match named.iter().find(|(o, n)| *n == base && o.first != d.first) {
+            None => base,
+            Some(_) => (2..).map(|k| format!("{base}_{k}")).find(|n| !named.iter().any(|(_, have)| have == n)).unwrap_or(base),
+        };
+        named.push((d, name));
+    }
+    let a_word = |v: &str| v.chars().any(char::is_alphabetic) && !crate::slots::is_flag(v) && v.chars().count() >= 2;
+    // What stands at a place in the plan's page, and the name it was asked under and how that was found (none for a
+    // secret's place, named in the page and nowhere else). None where the page's own value stands.
+    let write = |at: &AskedAt, v: &str| -> Option<(Option<(String, route::AskedBy)>, String)> {
+        if let Some((d, name)) = named.iter().find(|(d, _)| d.at == *at) {
+            return Some((Some((name.clone(), route::AskedBy::TwoWalks)), format!("{}{{{name}}}{}", d.before, d.after)));
+        }
+        let one_walk = differ.is_empty() || (matches!(at, AskedAt::Fragment(_)) && fragment_unsaid);
+        if let Some((name, _)) = asked.iter().find(|(_, value)| one_walk && value == v && a_word(v)) {
+            return Some((Some((name.clone(), route::AskedBy::OneWalk)), format!("{{{name}}}")));
+        }
+        secret.iter().find(|(_, value)| !value.is_empty() && value == v).map(|(name, _)| (None, format!("{{{name}}}")))
+    };
+    let mut places: Vec<route::Asked> = Vec::new();
+    let mut keep = |name: Option<(String, route::AskedBy)>, at: AskedAt| {
+        if let Some((slot, by)) = name {
+            places.push(route::Asked { slot, at, by });
+        }
+    };
+    let pairs: Vec<(String, String)> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    if pairs.iter().any(|(k, v)| write(&AskedAt::Query(k.clone()), v).is_some()) {
+        let moved: Vec<(String, String)> = pairs
+            .into_iter()
+            .map(|(k, v)| match write(&AskedAt::Query(k.clone()), &v) {
+                Some((name, written)) => {
+                    keep(name, AskedAt::Query(k.clone()));
+                    (k, written)
+                }
+                None => (k, v),
+            })
+            .collect();
+        u.query_pairs_mut().clear().extend_pairs(moved);
+    }
+    if segments.iter().enumerate().any(|(i, p)| write(&AskedAt::Path(i), p).is_some()) {
+        let moved: Vec<String> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match write(&AskedAt::Path(i), p) {
+                Some((name, written)) => {
+                    keep(name, AskedAt::Path(i));
+                    written
+                }
+                None => p.clone(),
+            })
+            .collect();
+        u.path_segments_mut().ok()?.clear().extend(moved.iter().map(String::as_str));
+    }
+    if let Some((lead, held)) = u.fragment().and_then(route::fragment_pairs).map(|(l, p)| (l.to_string(), p.to_string())) {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(held.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        if pairs.iter().any(|(k, v)| write(&AskedAt::Fragment(k.clone()), v).is_some()) {
+            let moved: String = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs.into_iter().map(|(k, v)| match write(&AskedAt::Fragment(k.clone()), &v) {
+                    Some((name, written)) => {
+                        keep(name, AskedAt::Fragment(k.clone()));
+                        (k, written)
+                    }
+                    None => (k, v),
+                }))
+                .finish();
+            u.set_fragment(Some(&format!("{lead}{moved}")));
+        }
+    }
+    // Written as a person reads it: a place as `{name}`, not its encoding.
+    let page = u.to_string().replace("%7B", "{").replace("%7D", "}");
+    Some(route::Plan { page, goal: goal.to_string(), asked: places, done })
+}
+
+/// The page a second walk for `word` goes to, from the plan alone: `word` written at every place the plan says a
+/// slot was asked, as the trial writes another word wherever the first walk was asked one. None when the plan was
+/// asked nothing: then there is no other page to walk.
+pub fn page_for_another_word(plan: &route::Plan, word: &str) -> Option<String> {
+    if plan.asked.is_empty() {
+        return None;
+    }
+    plan.address(&plan.asked.iter().map(|a| (a.slot.clone(), word.to_string())).collect())
+}
+
+/// What was done on the page, as a plan keeps it (`route::Done`): each step that acted on the page (not a navigation,
+/// which is the plan's page, nor the engine's own reading of it), by kind and the field it was done to, and the slot
+/// a value typed or chosen there fills, where it is the value of one in `asked`. What was typed is never kept, and a
+/// step typed as a secret keeps no slot. A target that spells a value given (a selector naming the typed text) has
+/// the value written as its slot's `{name}`; one that spells a secret's value is not kept at all.
+pub fn done_of(actions: &[crate::session::Action], asked: &[(String, String)], secret: &[(String, String)]) -> Vec<route::Done> {
+    let spelled = |text: &str, value: &str| value.chars().count() >= 2 && text.contains(value);
+    actions
+        .iter()
+        .filter(|a| !matches!(a.kind.as_str(), "navigate" | "read"))
+        .filter_map(|a| {
+            let target = a.field.clone().or_else(|| a.locator.clone()).or_else(|| a.selector.clone())?;
+            let typed = a.value.as_deref().unwrap_or_default();
+            if secret.iter().any(|(_, v)| spelled(&target, v)) || (a.secret && spelled(&target, typed)) {
+                return None;
+            }
+            let target = asked.iter().fold(target, |t, (name, v)| if spelled(&t, v) { t.replace(v.as_str(), &format!("{{{name}}}")) } else { t });
+            let slot = (!a.secret).then(|| asked.iter().find(|(_, v)| !typed.is_empty() && v == typed).map(|(name, _)| name.clone())).flatten();
+            Some(route::Done { kind: a.kind.clone(), target, slot })
+        })
+        .collect()
+}
+
+/// Why a learn wrote no route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unlearned {
+    /// The walks settle no answer, and none is guessed.
+    Unsettled(Unsettled),
+    /// The answer's call is not one the first walk made: its place there.
+    Unwritten(usize),
+}
+
+impl std::fmt::Display for Unlearned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unlearned::Unsettled(why) => write!(f, "the walks settle no answer: {why}"),
+            Unlearned::Unwritten(at) => write!(f, "call {at} of the first walk could not be written as a step"),
+        }
+    }
+}
+
+/// The route a learn's walks bear out, with nothing kept from another learn: which call is the answer, as the two
+/// walks say it ([`crate::lab::answer`]), and that call with the steps its reads need, as [`route`] writes it. A
+/// route whose answer is the page read, not a state it embeds, says so. Where the walks settle nothing, nothing is written and the
+/// reason is said: what one walk would guess is no answer here.
+pub fn learn(walks: &[Walk], site: &str) -> Result<route::Route, Unlearned> {
+    let at = settle(walks).map_err(Unlearned::Unsettled)?;
+    route(&Lab::new(walks), at, site).ok_or(Unlearned::Unwritten(at))
+}
+
+/// The graph the node's caller runs for the call a learn has chosen (the last call of `first` that `is_target`
+/// says is it), learned by example from every walk of its page the node has in hand: `first`, asked what its inputs
+/// say (never a secret), and each of `others`, another walk of the page, asked what its own address asks under those
+/// names (`sighting::asked_again`, against `page`, the address `first` walked). Each walk's door is set aside as
+/// `build` sets it aside, so no step is a door's. The call is the node's choice, not the lab's pick; the route is
+/// that call and the steps its reads need (`route`), said as a graph (`body::to_graph`).
+///
+/// Every walk in hand is a sighting, and not only the newest: a walk for the same word says what does not move
+/// with the time, and one for another word says what moves with the word, and a learn that has both should not
+/// read as if it had one.
+///
+/// Err: why no graph was written, for the node to say beside the classifier's graph it keeps.
+pub fn graph_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool) -> Result<Graph, String> {
+    let learned = body_by_example(first, page, others, is_target, None)?;
+    learned.graph.map_err(|unsaid| format!("the body cannot be said as a graph: {unsaid}"))
+}
+
+/// What the learner by example writes for a call: the body, and the graph that says it where a graph can.
+#[derive(Clone, Debug)]
+pub struct ByExample {
+    pub body: route::Route,
+    /// The graph `body::to_graph` says the body as, or where and why it cannot.
+    pub graph: Result<Graph, crate::body::Unsaid>,
+}
+
+/// [`graph_by_example`], handing back the body as well as what a graph makes of it, so the node keeps the body beside
+/// whichever graph stands. `recording`, when the walk kept one, names the script that sent the call and holds its
+/// body, whose string literals the digest search may hash a signature over (`slice::literals`). Err: why no body was
+/// written.
+pub fn body_by_example(first: &Trace, page: &str, others: &[&Trace], is_target: impl Fn(&Exchange) -> bool, recording: Option<&crate::recording::Recording>) -> Result<ByExample, String> {
+    let first = crate::graph::without_its_door(first, &is_target);
+    let at = first.exchanges.iter().rposition(&is_target).ok_or("the walk does not hold the call")?;
+    let walked = url::Url::parse(page).map_err(|e| format!("the page's address does not read: {e}"))?;
+    let asked: Vec<(String, String)> = first.inputs.iter().filter(|i| !i.secret).map(|i| (i.name.clone(), i.value.clone())).collect();
+    // A walk with no page of its own was asked nothing that can be read, and is no sighting.
+    let again: Vec<(Trace, Vec<(String, String)>)> = others
+        .iter()
+        .map(|other| crate::graph::without_its_door(other, &is_target))
+        .filter_map(|other| {
+            let page = other.exchanges.iter().find(|e| e.is_main_document())?.url.clone();
+            let asked = crate::lab::sighting::asked_again(&walked, &asked, &page);
+            Some((other, asked))
+        })
+        .collect();
+    if again.is_empty() {
+        return Err("no other walk of the page has a page of its own".into());
+    }
+    let mut walks = vec![Walk { trace: &first, asked, session: 1 }];
+    walks.extend(again.iter().map(|(trace, asked)| Walk { trace, asked: asked.clone(), session: 1 }));
+    let site = walked.host_str().map(crate::identity::site_of).unwrap_or_default();
+    // What the recording says of the target call, matched by what it sent (the lab's trace has its doors struck out,
+    // so its indices are not the recording's): the script that sent it and its string literals (constants a digest
+    // of the call may be hashed over), the frame that sent it (`sender`, whose function a program may be cut from),
+    // and the scripts the walk fetched (what that function calls).
+    let target = first.exchanges.get(at);
+    let (literals, sha) = recording
+        .zip(target)
+        .and_then(|(rec, target)| {
+            let (script, _) = rec.sent_by_value(&target.method, target.url.as_str())?;
+            let sha = script.sha256.clone()?;
+            let body = rec.body(&sha)?;
+            Some((crate::slice::literals(&String::from_utf8_lossy(body)), sha))
+        })
+        .map_or((Vec::new(), None), |(lits, sha)| (lits, Some(sha)));
+    let sender = recording.zip(target).and_then(|(rec, target)| {
+        let (script, frame) = rec.sent_by_value(&target.method, target.url.as_str())?;
+        let body = rec.body(script.sha256.as_deref()?)?;
+        Some(crate::signing::Producer { script: frame.url.clone(), at: crate::slice::offset_at(&String::from_utf8_lossy(body), frame.line as u32, frame.column as u32)?, frame: true })
+    });
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    if let Some(rec) = recording {
+        for s in &rec.scripts {
+            let Some(body) = s.sha256.as_deref().and_then(|sha| rec.body(sha)) else { continue };
+            if !s.url.is_empty() && !scripts.iter().any(|(u, _)| *u == s.url) {
+                scripts.push((s.url.clone(), String::from_utf8_lossy(body).into_owned()));
+            }
+        }
+    }
+    let saw_sender = sender.is_some();
+    let lab = Lab::new(&walks).reading(at, literals, sha, sender, scripts);
+    let body = route(&lab, at, &site).ok_or("the lab wrote no step for the call")?;
+    // A fallback says so (`AGENTS.md`): without a JavaScript runtime, the sending script's constants (the digest
+    // search's parts) and its functions (a cut program) cannot be searched, so a header the script makes stays open.
+    // Say it once, naming the places, when a sender was in hand and a runtime would have been the only thing to try.
+    if saw_sender && !crate::sandbox::available() {
+        let open: Vec<route::Place> = lab.holes(at).into_iter().filter(|h| h.kind == Kind::Open && matches!(h.at, Loc::Header(_))).map(|h| place_of(&h.at)).collect();
+        if let Some(line) = no_runtime_note(&open) {
+            eprintln!("   [route] {line}");
+        }
+    }
+    let graph = crate::body::to_graph(&body);
+    Ok(ByExample { body, graph })
+}
+
+/// The line a learn says when it has no JavaScript runtime and so searched the sending script neither for the
+/// constants a digest is made over ([`crate::slice::literals`]) nor for a function to cut and run
+/// ([`crate::lab::synth::Lab::program`]): a header the script makes stays open, and the line names which. None when
+/// nothing was left open, so a machine with a runtime, or one with no such header, says nothing.
+pub fn no_runtime_note(open: &[route::Place]) -> Option<String> {
+    (!open.is_empty()).then(|| {
+        let places = open.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        format!("the search ran without the sending script's constants or functions: no JavaScript runtime on this machine; left open: {places}")
+    })
+}
+
+/// A body's size, as [`counted`] says a graph's: its steps, and the slots it asks a caller for.
+pub fn counted_body(body: &route::Route) -> String {
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{}, {}", plural(body.steps.len(), "step"), plural(body.asked().len(), "input"))
+}
+
+/// A graph's size, as a person reads it beside another's: its steps, and the inputs it asks a caller for.
+pub fn counted(graph: &Graph) -> String {
+    let mut inputs: Vec<&str> = graph.steps.iter().flat_map(|s| &s.fields).filter_map(|f| if let crate::graph::Class::Input { name, .. } = &f.class { Some(name.as_str()) } else { None }).collect();
+    inputs.sort_unstable();
+    inputs.dedup();
+    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    format!("{}, {}", plural(graph.steps.len(), "step"), plural(inputs.len(), "input"))
+}
+
+/// Whether a step hashes a constant of its sending script: a way of its is a hash over a join that holds a fixed
+/// text. The text is the script's constant (`fit_by_search_with` keeps a page constant as `Expr::Text`), so the
+/// script's hash is worth noting on the step's test.
+fn hashes_a_constant(step: &route::Step) -> bool {
+    step.holes.iter().flat_map(|h| &h.ways).any(|w| {
+        matches!(&w.expr, Expr::Hash { of, .. } if matches!(of.as_ref(), Expr::Join { parts, .. } if parts.iter().any(|p| matches!(p, Expr::Text { .. }))))
+    })
+}
+
+/// What a walk was asked, as the engine's readers of a reply take it.
+fn inputs_of(walk: &Walk) -> Vec<crate::trace::Input> {
+    walk.asked.iter().map(|(name, value)| crate::trace::Input::new(name, value)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Without a JavaScript runtime the sending script's constants and functions are not searched, so a header the
+    /// script makes stays open: a learn says one line that names which, and says why. A machine with a runtime, or a
+    /// call that left no such header open, says nothing.
+    #[test]
+    fn without_a_runtime_the_search_says_so_and_names_what_it_left_open() {
+        assert_eq!(no_runtime_note(&[]), None, "nothing open: nothing said");
+        let line = no_runtime_note(&[route::Place::Header("x-sig".into())]).expect("a header left open says so");
+        assert!(line.contains("no JavaScript runtime"), "it says why: {line}");
+        assert!(line.contains("constants or functions"), "it says what was not searched: {line}");
+        assert!(line.contains("x-sig"), "it names the place left open: {line}");
+    }
+
+    /// The plan's page holds each word it was asked as that slot's `{name}`, in the query, the path and the fragment;
+    /// a count stays as walked. A secret's value is never written into the page, whatever it looks like, and the plan
+    /// names no slot for it.
+    #[test]
+    fn a_plan_is_its_page_with_each_asked_word_as_its_slot_and_never_a_secrets_value() {
+        let plan = plan_of("https://a.example/s?q=brass+lamp&adults=2", &[], "search", &pairs(&[("q", "brass lamp"), ("adults", "2")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/s?q={q}&adults=2");
+        assert_eq!(plan.asked, vec![route::Asked { slot: "q".into(), at: route::AskedAt::Query("q".into()), by: route::AskedBy::OneWalk }]);
+        let plan = plan_of("https://a.example/search/iphone%2015/", &[], "search", &pairs(&[("search", "iphone 15")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/search/{search}/");
+        assert_eq!(plan.asked[0].at, route::AskedAt::Path(1));
+        let plan = plan_of("https://a.example/find#q=bonds&tab=all", &[], "search", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/find#q={q}&tab=all");
+        let plan = plan_of("https://a.example/in?user=lewis&code=4471", &[], "sign in", &pairs(&[("user", "lewis")]), &pairs(&[("code", "4471")]), Vec::new()).unwrap();
+        assert!(!plan.page.contains("4471"), "{}", plan.page);
+        assert_eq!(plan.asked.iter().map(|a| a.slot.as_str()).collect::<Vec<_>>(), ["user"]);
+    }
+
+    /// What was done on the page keeps its kind, the field it was done to and the slot its value fills, and never the
+    /// value: a word typed in the search box is the slot `q`, a password typed is a step with no slot, and a target
+    /// that spells the typed word names its slot instead. A navigation is the plan's page, not a step done on it.
+    #[test]
+    fn what_was_done_keeps_its_kind_target_and_slot_and_never_a_typed_value() {
+        let act = |kind: &str, field: Option<&str>, locator: Option<&str>, value: Option<&str>, secret: bool| crate::session::Action {
+            t: 0.0,
+            kind: kind.into(),
+            selector: Some("#e12".into()),
+            field: field.map(String::from),
+            locator: locator.map(String::from),
+            value: value.map(String::from),
+            secret,
+        };
+        let actions = [
+            act("navigate", None, None, Some("https://a.example/"), false),
+            act("type", Some("Search the shop"), None, Some("brass lamp"), false),
+            act("click", None, Some("text=brass lamp"), None, false),
+            act("type", Some("Password"), None, Some("hunter22"), true),
+            act("click", None, Some("button[value=hunter22]"), None, false),
+            act("press", None, None, Some("Enter"), false),
+        ];
+        let done = done_of(&actions, &pairs(&[("q", "brass lamp")]), &pairs(&[("password", "hunter22")]));
+        let seen: Vec<(&str, &str, Option<&str>)> = done.iter().map(|d| (d.kind.as_str(), d.target.as_str(), d.slot.as_deref())).collect();
+        assert_eq!(seen, [("type", "Search the shop", Some("q")), ("click", "text={q}", None), ("type", "Password", None), ("press", "#e12", None)]);
+        let kept = serde_json::to_string(&done).unwrap();
+        assert!(!kept.contains("hunter22") && !kept.contains("brass lamp"), "{kept}");
+    }
+
+    /// A piece of the path the site wrote itself stays the page's, though one walk reads it as a value: two walks of
+    /// the page differ only where the caller's value stands, so that is the one place asked, and the plan says it was
+    /// read from two walks.
+    #[test]
+    fn a_path_piece_that_is_the_sites_word_stays_the_pages() {
+        let one_walk = pairs(&[("s", "lisbon"), ("part2", "homes"), ("adults", "2")]);
+        let plan = plan_of("https://a.example/s/lisbon/homes?adults=2", &["https://a.example/s/bangkok/homes?adults=2"], "search stays", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/s/{s}/homes?adults=2");
+        assert_eq!(plan.asked, vec![route::Asked { slot: "s".into(), at: route::AskedAt::Path(1), by: route::AskedBy::TwoWalks }]);
+        assert_eq!(page_for_another_word(&plan, "oslo").as_deref(), Some("https://a.example/s/oslo/homes?adults=2"));
+        // With one walk, that walk's reading stands, and the plan says so.
+        let alone = plan_of("https://a.example/s/lisbon/homes?adults=2", &[], "search stays", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(alone.page, "https://a.example/s/{s}/{part2}?adults=2");
+        assert!(alone.asked.iter().all(|a| a.by == route::AskedBy::OneWalk), "{:?}", alone.asked);
+    }
+
+    /// A value of the query that is the same on both walks is the page's, whatever its key and however much it looks
+    /// like a word; one that differs is asked, under the walk's own name for it. Where nothing differs, one walk's
+    /// reading stands.
+    #[test]
+    fn a_query_value_the_same_on_both_walks_is_the_pages() {
+        let one_walk = pairs(&[("searching", "all_posts"), ("dcity", "sha"), ("acity", "sin")]);
+        let plan = plan_of("https://a.example/flights?dcity=sha&acity=sin&searching=all_posts", &["https://a.example/flights?dcity=bjs&acity=sin&searching=all_posts"], "flights", &one_walk, &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/flights?dcity={dcity}&acity=sin&searching=all_posts");
+        assert_eq!(page_for_another_word(&plan, "hkg").as_deref(), Some("https://a.example/flights?dcity=hkg&acity=sin&searching=all_posts"));
+        let same = plan_of("https://a.example/s?q=lamp", &["https://a.example/s?q=lamp"], "search", &pairs(&[("q", "lamp")]), &[], Vec::new()).unwrap();
+        assert_eq!((same.page.as_str(), same.asked[0].by), ("https://a.example/s?q={q}", route::AskedBy::OneWalk), "two walks for one word say nothing apart");
+    }
+
+    /// A word the page wraps in marks of its own (the same on both walks) is asked inside them: the plan writes the
+    /// marks as the page's, and another word goes between them. A value one walk did not read at all is found by the
+    /// two, named for the path's word before it.
+    #[test]
+    fn a_word_the_page_wraps_in_its_own_marks_is_asked_inside_them() {
+        let plan = plan_of("https://a.example/search/chicken-", &["https://a.example/search/pasta-"], "recipes", &[], &[], Vec::new()).unwrap();
+        assert_eq!(plan.page, "https://a.example/search/{search}-");
+        assert_eq!(page_for_another_word(&plan, "lamb").as_deref(), Some("https://a.example/search/lamb-"));
+        let fragment = plan_of("https://a.example/funds#/search?q=bonds&tab=all", &["https://a.example/funds#/search?q=gilts&tab=all"], "funds", &pairs(&[("q", "bonds")]), &[], Vec::new()).unwrap();
+        assert_eq!(fragment.page, "https://a.example/funds#/search?q={q}&tab=all");
+        assert_eq!(page_for_another_word(&fragment, "cash").as_deref(), Some("https://a.example/funds#/search?q=cash&tab=all"));
+        // Another walk's address read from its document carries no fragment (a browser never sends one): what the
+        // fragment asked is one walk's reading, and the rest of the address is still read from the two.
+        let unsent = plan_of("https://a.example/funds/uk#q=bonds&tab=all", &["https://a.example/funds/us"], "funds", &pairs(&[("q", "bonds"), ("tab", "all"), ("market", "uk")]), &[], Vec::new()).unwrap();
+        assert_eq!(unsent.page, "https://a.example/funds/{market}#q={q}&tab={tab}");
+        assert_eq!(unsent.asked.iter().map(|a| (a.slot.as_str(), a.by)).collect::<Vec<_>>(), [("market", route::AskedBy::TwoWalks), ("q", route::AskedBy::OneWalk), ("tab", route::AskedBy::OneWalk)]);
+    }
+
+    /// From the plan alone, the page for another word: the word at every place a slot was asked, and nothing when the
+    /// plan was asked nothing.
+    #[test]
+    fn the_page_for_another_word_is_written_from_the_plan_alone() {
+        let plan = plan_of("https://a.example/s?q=brass&sort=new", &[], "search", &pairs(&[("q", "brass")]), &[], Vec::new()).unwrap();
+        assert_eq!(page_for_another_word(&plan, "zqx").as_deref(), Some("https://a.example/s?q=zqx&sort=new"));
+        let none = plan_of("https://a.example/s?adults=2", &[], "search", &pairs(&[("adults", "2")]), &[], Vec::new()).unwrap();
+        assert_eq!(page_for_another_word(&none, "zqx"), None);
+    }
+}

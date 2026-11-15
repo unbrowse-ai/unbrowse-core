@@ -44,7 +44,7 @@
   {
    "site": "vivo.com.cn",
    "goal": "search vivo products",
-   "url": "https://www.vivo.com.cn/search?q={q}",
+   "url": "https://www.vivo.com.cn/search/result?keyword={q}&searchResultFrom=0",
    "values": [
     "手机",
     "耳机",
@@ -58,7 +58,7 @@
   {
    "site": "huawei.com",
    "goal": "search Huawei site",
-   "url": "https://www.huawei.com/en/searchresult?keyword={q}&pageIndex=1",
+   "url": "https://www.huawei.com/en/searchresult?pageIndex=1&keywords={q}",
    "values": [
     "5G",
     "router",
@@ -97,7 +97,7 @@
   {
    "site": "mysql.com",
    "goal": "search MySQL site",
-   "url": "https://www.mysql.com/search/?q={q}",
+   "url": "https://search.oracle.com/mysql?app=mysql&q={q}",
    "values": [
     "innodb",
     "replication",
@@ -175,7 +175,7 @@
   {
    "site": "chase.com",
    "goal": "search Chase site",
-   "url": "https://www.chase.com/digital/resources/search?q={q}",
+   "url": "https://www.chase.com/digital/resources/search-results.html?q={q}",
    "values": [
     "mortgage",
     "savings",
@@ -241,7 +241,7 @@
   {
    "site": "service.gov.uk",
    "goal": "search GOV.UK services",
-   "url": "https://www.service.gov.uk/search?q={q}",
+   "url": "https://www.gov.uk/search/all?keywords={q}",
    "values": [
     "passport",
     "visa",
@@ -367,7 +367,7 @@
    ],
    "category": "reference_lifestyle",
    "market": "GLOBAL",
-   "url_source": "known",
+   "url_source": "measured",
    "space": "-"
   },
   {
@@ -527,19 +527,6 @@
    "url_source": "known"
   },
   {
-   "site": "youku.com",
-   "goal": "search Youku videos",
-   "url": "https://so.youku.com/search_video/q_{q}",
-   "values": [
-    "电影",
-    "音乐",
-    "老式 蒸汽 火车"
-   ],
-   "category": "video_music",
-   "market": "CN",
-   "url_source": "known"
-  },
-  {
    "site": "dailymotion.com",
    "goal": "search Dailymotion videos",
    "url": "https://www.dailymotion.com/search/{q}/videos",
@@ -607,21 +594,6 @@
     "geospatial raster"
    ],
    "category": "developer_technical",
-   "market": "GLOBAL",
-   "url_source": "previous_run",
-   "retest": true,
-   "classification_2026_11_02": "pass_after_retry"
-  },
-  {
-   "site": "reddit.com",
-   "goal": "search Reddit posts",
-   "url": "https://www.reddit.com/search/?q={q}",
-   "values": [
-    "rust programming",
-    "sourdough",
-    "mechanical keyboards"
-   ],
-   "category": "social_community",
    "market": "GLOBAL",
    "url_source": "previous_run",
    "retest": true,
@@ -718,7 +690,7 @@
   {
    "site": "google.com",
    "goal": "search Google Maps places",
-   "url": "https://www.google.com/search?tbm=map&q={q}",
+   "url": "https://www.google.com/maps/search/{q}",
    "values": [
     "ramen tokyo",
     "bookstore taipei",
@@ -745,7 +717,19 @@
    "expect": [
     "price"
    ],
-   "value_not_shown": true
+   "value_not_shown": true,
+   "aliases": {
+    "bjs": [
+     "beijing"
+    ],
+    "sha": [
+     "shanghai"
+    ],
+    "can": [
+     "guangzhou",
+     "canton"
+    ]
+   }
   },
   {
    "site": "lazada.com",

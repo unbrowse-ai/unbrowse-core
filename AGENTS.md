@@ -51,6 +51,15 @@ mint   -> walk   -> trace   -> route        -> call
 5. **call** — `RouteClient` replays the route over a Chrome-shaped transport,
    drawing session values from the jar.
 
+## The meta pattern
+
+A route the learner cannot work out generically is still a general problem
+before it is a site's: generation may **propose** a shape from the walk (which
+step, which value is the caller's, which page to carry, which producer), the
+engine **applies** it to the same generic graph, and the **site verifies** it by
+replay. Generation at learn time only, never in the call path and never as
+per-site code; a wall is a problem to solve, not a boundary. The full rule is in `CLAUDE.md`.
+
 ## The pattern, learned the hard way
 
 **The door checks three things, in order of how often they matter:**
@@ -88,6 +97,59 @@ instrument, and each has a cheap verifier:
 **The capture is the asset.** A walk is worth more than any heuristic: it is
 the site's own account of what it does, in order, with the values it issued.
 Learn from it; do not reconstruct it.
+
+## One question, one reader
+
+Most of what breaks on a new site is not a missing capability. The primitive
+exists and one path does not use it: the sample held the browser's user agent
+and the transport was never handed it; a reader of callback-wrapped JSON
+existed and the failure check parsed only plain JSON; a memo existed and the
+candidate list never started it. Each such path then fell back to something
+that still answered `ok: true` (the browser, the page's frame, a second walk),
+so nothing showed until someone timed a call or read an answer.
+
+- **A question about a walk or a call has one reader, and every path asks
+  it.** Learning, calling, healing, signing and judging must read the same
+  thing the same way. The readers today:
+
+  | Question | Reader |
+  |---|---|
+  | What JSON did this call answer with? | `Exchange::own_json` (the body, inside a callback, behind a guard, a stream's events); `json_body_like` adds a page's embedded state; `trace::body_json` where only the text is at hand |
+  | Did the site say the request failed? | `answer::not_an_answer`, and `replayed_not_an_answer` at call time |
+  | What does this page's address ask for? | `trace::asked_pairs` (its query, and a fragment written as one) |
+  | Which browser does this request say it is? | `ChromeFetch::as_sampled` (the walk's client hints and user agent together); the transport itself brings the two to agree on every request (`http::agreeing_user_agent`) |
+  | Is this the same call on another walk? | `graph::the_same_call_there` (`align`): each is the other's best match, and a path piece that differs is one the walk can source; a step against a request is `same_call` in the node |
+  | Where did this value come from? | `graph::unsourced_among`, under a `provenance::Memo` whenever more than one value is asked |
+  | Is this step a value of the caller's? | `Action::gives_a_value` (text typed, an option selected, a radio or box chosen by a click) |
+  | Is this body data to keep whole? | `session::is_data` in the browser core, by what the body is and not only its type |
+
+  Before parsing a body, reading a query or building a transport by hand, look
+  for the reader. A second copy will handle fewer cases than the first, and the
+  site that needs the missing case fails silently in that one path.
+  `crates/learn/tests/one_reader.rs` reads the source for the copies it can
+  recognise (a response body parsed by hand, a wrapping read outside
+  `trace.rs`, a Chrome-shaped transport built in a new place) and fails with
+  the reader's name.
+- **A new case goes into the reader, not beside it.** When a site shows a
+  wrapping, an address shape or a header the reader does not know, teach the
+  reader; every path gains it at once. `an_answer_reads_the_same_at_learn_time_and_at_call_time_however_it_is_wrapped`
+  holds learn time and call time to one reading: add the new case there.
+- **A fallback says so.** A path that gives up on the cheap way and takes a
+  dearer one records why (`RouteClient::fell_back`), and the reply carries it
+  in `notes`. `browser: true` on a warm call is a defect to explain, not a
+  detail: the bank's `browserless` finding fails a site whose warm calls
+  needed the browser, whatever they answered.
+- **A check that did not run is not a pass.** A trial that was skipped, a
+  sandbox with no runtime, a walk that waited on another: each leaves a line
+  saying which and why. `null` is a finding.
+- **Test the fixture the site sent, not the one you imagined.** A failure
+  check passed its test and missed the real answer, which carried one more
+  field than the fixture. Build the regression from the capture
+  (`examples/page_probe`, `fields_probe`, `get_probe` read one for you).
+- **Search with the real tool.** A shell's `grep` may be an alias that skips
+  ignored paths, and a worktree under `.agent-grid/` is one: a limit that
+  "appears nowhere in the repo" was a constant the alias never read. Use
+  `git grep` from the checkout, or `/usr/bin/grep`.
 
 ## The network
 
@@ -137,6 +199,34 @@ finds the rest through a Kademlia table keyed by site (`crates/net`, spec §53):
 - **Pages are the browser's job; calls are the node's.** A route is the site's
   API surface. The goal page is kept only when the goal is a page.
 
+## Testing against sites: one at a time, driven by the agent
+
+Lewis, 13 November 2026: test "one by one not all at one shot", and "you must always drive it as claude not with some
+weird deterministic code".
+
+- **One site at a time.** Take one site, learn it, ask it a second and a third value, read what came back, and say
+  what you found before the next. No batch over a list of sites, no bank run started to see what falls out, no two
+  nodes working through sites side by side.
+- **The agent is the caller.** Call the node's own tools (`unbrowse_do`, `unbrowse_call`, `unbrowse_walk`,
+  `unbrowse_browse`, `unbrowse_observe`, `unbrowse_challenge`, `unbrowse_inspect`) one call at a time, as a calling
+  agent would, and decide the next call from the last answer. A script that loops over sites and scores answers by
+  counting words is the bank's reader by another name: it misreads right answers and cannot follow up.
+- **Judge by reading.** Open the data: the names, the prices, the picture. "ok: true" and a byte count are not a
+  verdict. Say what you read.
+- **A helper sends one call.** A small script that sends one tool call, or prints one route or one stretch of the
+  node's log, is fine. One that decides what to ask next, or whether an answer is right, is not.
+- **Comparing two builds** is the same thing twice: the same site, by hand, on each build, one after the other. A
+  difference is checked again by hand before it is called a regression: a site's door moves between two asks.
+- **A wait is for one thing.** Waiting for one learn's background check is fine. Parking a turn on a run over many
+  sites is not.
+- **A route is never fixed by hand.** Lewis, 13 November 2026: "fixing the route by hand or fixing the general engine
+  by hand to solve the route??", and of the second: "keep that as your deterministic rule". When a site fails, change
+  the engine so every learn does what was missing, naming no site. Never edit a route, and never use a tool that
+  changes one route on one node (`unbrowse_judge` with links or fields) to make a site pass: those are for a caller
+  to say what it knows. The proof is a fresh learn on a fresh node where the agent types only the ask and the calls
+  that read the result, and then the same build on a site that did not expose the gap. Driving by hand finds a gap
+  and judges a result; it never closes one.
+
 ## Branching rules (mandatory)
 
 - Never push directly to main, staging, or release/*. Always open a PR.
@@ -174,4 +264,9 @@ The papers repo's `AGENTS.md` says the same.
 - Replaying one bare request at a page that expects a sequence.
 - Hard-coding a site's shape into the engine: site knowledge belongs in the
   walk, the jar and the route, never in the transport.
+- Answering a question the engine already has a reader for with a second,
+  smaller copy of it (see "One question, one reader").
+- Letting a fallback answer without saying it was one.
 - Trusting what a peer says about itself, or a listing because a peer sent it.
+- Testing sites in a batch, or with a script that scores answers, instead of driving one site at a time and
+  reading what it answers.

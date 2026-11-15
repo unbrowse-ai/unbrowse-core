@@ -39,6 +39,7 @@ fn checks() -> Vec<Check> {
         // The old switch reads as a mode, and settings nothing reads any more are left out.
         Check { format: &f::SETTINGS, at: "settings.json", round: round::<store::Settings>, found: |v| v["paused"] == true && v["share_routes"] == "off" && v["api_port"] == 7790 && v.get("auto_buy").is_none() },
         Check { format: &f::ROUTE, at: "routes/route-items.json", round: round::<store::Route>, found: |v| v["id"] == "route-items" && v["stats"]["calls"] == 3 && v["graph"]["steps"][0]["status"] == 200 },
+        Check { format: &f::MADE, at: "made-line.json", round: round::<crate::run::CallMade>, found: |v| v["rung"] == 3 && v["steps"][1] == 3 && v["browser"] == false },
         Check { format: &f::ACTIVITY, at: "activity-line.json", round: round::<store::Activity>, found: |v| v["what"] == "Called Search items" && v["ms"] == 120 },
         Check { format: &f::PRICING, at: "pricing.json", round: round::<store::Pricing>, found: |v| v["auto"] == false && v["lines"] == 7 },
         Check { format: &f::HELD, at: "held.json", round: round::<Vec<store::HeldRoute>>, found: |v| v[0]["site"] == "shop.example" && v[0]["fee"] == 0.02 },
@@ -97,6 +98,8 @@ fn checks() -> Vec<Check> {
         // A cookie named `v` is a cookie, never the version.
         Check { format: &f::SETUPS, at: "setups/shop.example.json", round: round::<Vec<unbrowse_learn::setup::Setup>>, found: |v| v[0]["asks"] == "Choose your country" && v[0]["steps"][0]["at"] == "#us" },
         Check { format: &f::JAR, at: "jars/shop.example.json", round: round::<BTreeMap<String, String>>, found: |v| v["sid"] == "s-123" && v["v"] == "a cookie named v" },
+        // The doors a node has met, by site: the wall's class, the statuses it answers, the credential it issues.
+        Check { format: &f::DOORS, at: "doors.json", round: round::<BTreeMap<String, unbrowse_learn::graph::Door>>, found: |v| v["www.shop.example"]["credential"] == "cf_clearance" && v["www.shop.example"]["earn"] == "browser" },
     ]
 }
 

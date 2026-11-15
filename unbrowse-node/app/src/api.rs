@@ -10,6 +10,9 @@
 //!
 //!   HTTP   POST /v1/do                   {"goal": "search HN stories", "url": "https://hn.algolia.com/?q=rust"}
 //!          POST /v1/browse               {"do": ["open", "https://example.com"]}, then {"do": ["click", "@e3"]}
+//!          POST /v1/challenge            {"action": "look", "url": "https://example.com/verify"}, then
+//!                                        {"action": "click", "x": 120, "y": 88}: a page that asks for a person,
+//!                                        shown as a picture and driven one step at a time by the agent
 //!          GET  /v1/routes?q=hn+search
 //!          POST /v1/routes/{id}/call     {"inputs": {"q": "tauri"}}
 //!                                        an input listed with "kind": "file" takes a path, inside the node's file
@@ -19,7 +22,7 @@
 //!          POST /v1/report               {"kind": "wrong_data", "summary": "…", "expected": "…", "got": "…"}
 //!          POST /v1/routes/{id}/judge    {"verdict": "wrong", "url": "…", "why": "no listings: the page opened on another tab"}
 //!          GET  /v1/node/proof?challenge=…  the node proving it is itself, before a client sends it a token
-//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_search,
+//!   MCP    POST /mcp  (Streamable HTTP, JSON responses): tools unbrowse_do, unbrowse_browse, unbrowse_challenge, unbrowse_search,
 //!          unbrowse_call, unbrowse_judge, unbrowse_report
 
 use std::collections::HashMap;
@@ -266,11 +269,57 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         },
     },
     Primitive {
+        tool: "unbrowse_walk",
+        method: "POST",
+        path: "/v1/walk",
+        renamed: &[],
+        description: "List the calls a page makes, so you can pick the one that does your goal instead of guessing. Walks url once in the node's browser (or reuses the walk this session already made) and returns its candidates: index (the exchange index to pick), method, host, path, status, bytes, the top-level keys of the answer, page (true when it is the page itself, not a call), shape (records, words, object, text, empty or page: what the answer holds), and writes (true when the page's own scripts write one of the call's request keys whose value the walk cannot source, so a route on it can compute that value in the sandbox). Each candidate is one of the site's own calls, read from its traffic: nothing is called and no route is kept unless you pick. Pick one with pick and name it with what: the node keeps it as a route and returns it in route, ready for unbrowse_call. Use this when unbrowse_do's learned answer isn't the one you wanted, when a page makes several calls, or when you want to read the calls before choosing. The walk records only the page's own traffic; it opens the page in the node's browser and starts no interaction, so a page that needs clicks or typing still needs unbrowse_browse.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "url": { "type": "string", "description": "The page to walk, e.g. https://example.com/search?q=rust." },
+                "goal": { "type": "string", "description": "What you want from the page, in plain words: with pick and no what, it names the route." },
+                "pick": { "type": "integer", "description": "The candidate's index, as the reply names it: keep that candidate as a route." },
+                "what": { "type": "string", "description": "Your words for what the picked call is (e.g. 'the flight list'); defaults to goal." },
+                "session": { "type": "string", "description": "The walk's session, to read a walk you already made in this session rather than walking again." }
+            },
+            "required": ["url"]
+        }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "walk": { "type": "string" },
+                "url": { "type": "string" },
+                "site": { "type": "string" },
+                "candidates": list(json!({
+                    "type": "object",
+                    "properties": {
+                        "index": { "type": "integer" }, "method": { "type": "string" }, "host": { "type": "string" },
+                        "path": { "type": "string" }, "status": { "type": "integer" }, "bytes": { "type": "integer" },
+                        "keys": { "type": "array", "items": { "type": "string" } }, "page": { "type": "boolean" },
+                        "shape": { "type": "string", "description": "What the answer holds, read from its own shape: records (a list of objects with fields: what a reader came for), words (a list of plain strings: a search's suggestions), object, text, empty, or page." },
+                        "writes": { "type": "boolean", "description": "One of the call's request keys is a name in the page's own scripts, and its value is one the walk cannot source: the page's own code made it, so a route on this call computes it in the sandbox and needs no browser for it." }
+                    },
+                    "required": ["index", "method", "host", "path", "status", "bytes", "keys", "page", "shape", "writes"],
+                    "additionalProperties": false
+                })),
+                "route": { "type": "object", "description": "The route kept from pick, as unbrowse_do's route." }
+            },
+            "required": ["walk", "url", "site", "candidates"],
+            "additionalProperties": false
+        }),
+        sdk: &["walk"],
+        cli: "walk",
+        run: |node, a, args| Box::pin(async move {
+            do_walk(node, a, text_arg(&args, "url"), text_arg(&args, "goal"), args.get("pick").and_then(|v| v.as_u64()), text_arg(&args, "what"), text_arg(&args, "session")).await
+        }),
+    },
+    Primitive {
         tool: "unbrowse_browse",
         method: "POST",
         path: "/v1/browse",
         renamed: &[],
-        description: "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it), and when the page asks for a security code the vault doesn't keep, ask_owner and the owner types it on the page: the first fill on a checkout waits for the owner to approve the payment unless you add --amount <what it costs>, that amount is on the page, and it fits the owner's limit for that card and site; you never see the card. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
+        description: "The node's browser, by hand, for what unbrowse_do says needs hands (how: browse): open a page, read it, click, type, upload. Never for reading a page unbrowse_do already answered (how: called or learned), or another page of the same kind: unbrowse_do with that page's url calls the route instead, without the browser. The only browser to use: every step is recorded and the node learns from it as you go, with nothing to ask: a call that sends what you typed becomes a route as soon as it lands, and a page you only read becomes one when you leave it. Each reply lists what this browsing has learned (learned), and opening a page with a goal a route already does names it (route_for_goal): from then on call that route instead of clicking. Your session has its own tab in the site's browser: other agents browsing the same site never move your page, and you never read theirs. A page your tab opens (a popup, a sign-in or 3-D Secure window) is yours: your next command acts in it, and in your tab again once it closes. A tab unused for 30 minutes closes. It runs in the site's own profile, so logins hold. When the page needs the owner (a sign-in the vault has no login for, a two-step code, a check only a person can pass), ask_owner <what you need> shows it in the owner's window, where they click and type on it themselves: the call waits (5 minutes; --timeout <seconds> up to 1800) and answers owner: done, declined or no_answer, then the page is yours again, signed in. You never see what they type. A step that needs the owner says so: a click that changed nothing (the same address, the same page) and a page that landed on a sign-in instead of the one asked for come back with needs_owner: true and next: [\"ask_owner\", …], never as done; ask the owner rather than click again. An eval's own requests (a fetch or XHR your script makes) are never learned: a call you wrote isn't the site's own, and only driving the page (click, fill, press) teaches the node a route. To pay, fill a card's fields from the vault (fill <ref> vault:card:<label>:number, :expiry, :name, and :cvv only where unbrowse_logins lists it), and when the page asks for a security code the vault doesn't keep, ask_owner and the owner types it on the page: the first fill on a checkout waits for the owner to approve the payment unless you add --amount <what it costs>, that amount is on the page, and it fits the owner's limit for that card and site; you never see the card. A form inside a frame (a card form a payment provider hosts in its own frame) is in snapshot with refs you fill like any other; frame <ref|selector> points the selectors after it into a frame, frame main back to the page. Commands: open <url>, snapshot -i, click <ref>, fill <ref> <text>, type, press <key>, select, check, scroll, upload <ref> <file>, get url|title|text <ref>, frame <ref>|main, wait, back, reload, eval <js> (a script has 30 s; eval --timeout <ms> <js> gives it up to 300000), screenshot, ask_owner <what you need>, close (your tab).",
         schema: || json!({
             "type": "object",
             "properties": {
@@ -294,6 +343,84 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 do_browse(node, a, steps, text_arg(&args, "site"), text_arg(&args, "goal"), &text_arg(&args, "session")).await
             })
         },
+    },
+    Primitive {
+        tool: "unbrowse_challenge",
+        method: "POST",
+        path: "/v1/challenge",
+        renamed: &[],
+        description: "A page that asks for a person, met with your own eyes. The node shows the page as a picture (image, at w x h CSS pixels, also saved at the path in image) with its address, title, text and asks (whether it still asks for a person), and does one step you name: look, click x y, drag x y to_x to_y, type text, press Enter|Tab|Escape|Backspace, wait ms, or done. Every reply is the page again, so you see what your step did, and asks is the page's own answer. Read the picture, decide the next step, and carry on until asks is false; done says you think it is finished. Use it when unbrowse_browse says a page needs the owner and the check is one you can see (a checkbox, an image grid, a slider, a queued page). What the picture can't settle (a sign-in, a code only a person has) is still the owner's: ask_owner.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["look", "click", "drag", "type", "press", "wait", "done"], "description": "The step: look (show the page), click, drag, type, press, wait, or done (the page should have stopped asking)." },
+                "url": { "type": "string", "description": "A page to open in the session before looking, e.g. https://example.com/verify. Leave it out to meet the page already open." },
+                "site": { "type": "string", "description": "Which site's browser, when several are open; defaults to the last one used." },
+                "session": { "type": "string", "description": "Which of your browsing sessions this is (as for unbrowse_browse)." },
+                "x": { "type": "number", "description": "The click's, or the drag's start, x in CSS pixels of the picture." },
+                "y": { "type": "number", "description": "The click's, or the drag's start, y." },
+                "to_x": { "type": "number", "description": "The drag's end x." },
+                "to_y": { "type": "number", "description": "The drag's end y." },
+                "text": { "type": "string", "description": "What to type into the focused field." },
+                "key": { "type": "string", "enum": ["Enter", "Tab", "Escape", "Backspace"], "description": "The key to press." },
+                "ms": { "type": "integer", "description": "How long a wait is, up to 20000. 1000 by default." }
+            },
+            "required": ["action"]
+        }),
+        returns: || r("ChallengeReply"),
+        sdk: &["challenge"],
+        cli: "challenge",
+        run: |node, a, args| Box::pin(async move {
+            do_challenge(
+                node, a, text_arg(&args, "action"), text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "url"),
+                args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64),
+                args.get("to_x").and_then(Value::as_f64), args.get("to_y").and_then(Value::as_f64),
+                args.get("text").and_then(Value::as_str).map(String::from), args.get("key").and_then(Value::as_str).map(String::from),
+                args.get("ms").and_then(Value::as_u64),
+            ).await
+        }),
+    },
+    Primitive {
+        tool: "unbrowse_observe",
+        method: "POST",
+        path: "/v1/observe",
+        renamed: &[],
+        description: "The page in the node's browser as actions, not text: each interactive element with its stable ref, role, accessible name, state (disabled, checked, value) and the commands it takes (click, fill, type, select, check, uncheck, upload). Use it before unbrowse_browse to decide what to do, with the same session and site. Nothing is clicked and nothing is paid: the page is read. A page that isn't open gives the same browser_missing a browse command would.",
+        schema: || json!({
+            "type": "object",
+            "properties": {
+                "site": { "type": "string", "description": "Which site's browser, when several are open; defaults to the last one used." },
+                "session": { "type": "string", "description": "Which of your browsing sessions this is (as for unbrowse_browse)." },
+                "goal": { "type": "string", "description": "What you're doing here, in plain words, so the node can name what the browsing learns." }
+            }
+        }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "site": { "type": "string" },
+                "elements": list(json!({
+                    "type": "object",
+                    "properties": {
+                        "ref": { "type": "string" },
+                        "role": { "type": "string" },
+                        "name": { "type": "string" },
+                        "actions": { "type": "array", "items": { "type": "string" } },
+                        "disabled": { "type": "boolean" },
+                        "checked": { "type": "boolean" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["ref", "role", "name", "actions"],
+                    "additionalProperties": false
+                }))
+            },
+            "required": ["site", "elements"],
+            "additionalProperties": false
+        }),
+        sdk: &["observe"],
+        cli: "observe",
+        run: |node, a, args| Box::pin(async move {
+            do_observe(node, a, text_arg(&args, "site"), text_arg(&args, "session"), text_arg(&args, "goal")).await
+        }),
     },
     Primitive {
         tool: "unbrowse_logins",
@@ -337,7 +464,30 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
         returns: || r("CallResult"),
         sdk: &["call"],
         cli: "call",
-        run: |node, a, args| Box::pin(async move { do_call_fields(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+        run: |node, a, args| Box::pin(async move { do_call_when_settled(node, a, text_arg(&args, "route_id"), strings(args.get("inputs")), list_arg(&args, "fields")).await }),
+    },
+    Primitive {
+        tool: "unbrowse_inspect",
+        method: "GET",
+        path: "/v1/routes/{id}/inspect",
+        renamed: &[("id", "route_id")],
+        description: "Read a route's values before you call or change it: every step, every field's place in the request (at, the name unbrowse_judge takes in links), its class and where its value comes from (an input, a constant, an earlier answer, the session, a recipe, a generated program, the page's code, or the browser), where a script or program comes from, whether a step needs a browser, the scripts the route carries, and the route's own description. Nothing is called and nothing is paid, and no value is shown: only its class and where it came from. Use it to see why a call needs a browser, what an input is, or what a generated producer rests on.",
+        schema: || json!({ "type": "object", "properties": { "route_id": { "type": "string", "description": "The route, by the id unbrowse_do, unbrowse_call or unbrowse_walk named." } }, "required": ["route_id"] }),
+        returns: || json!({
+            "type": "object",
+            "properties": {
+                "route": { "type": "object" },
+                "browser": { "type": "boolean" },
+                "scripts": { "type": "object", "properties": { "count": { "type": "integer" }, "bytes": { "type": "integer" } }, "required": ["count", "bytes"], "additionalProperties": false },
+                "steps": list(json!({ "type": "object" })),
+                "describe": { "type": "string" }
+            },
+            "required": ["route", "browser", "scripts", "steps", "describe"],
+            "additionalProperties": false
+        }),
+        sdk: &["inspect"],
+        cli: "inspect",
+        run: |_, _, args| Box::pin(async move { do_inspect(text_arg(&args, "route_id")) }),
     },
     Primitive {
         tool: "unbrowse_judge",
@@ -354,6 +504,12 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
                 "why": { "type": "string", "description": "What you saw, in a line, for the owner to read: e.g. 'no listings: the page opened on the Certified tab'. Needed with verdict wrong and url." },
                 "what": { "type": "string", "description": "What the route's answer really is, in plain words, when its name says something else." },
                 "fields": { "type": "array", "items": { "type": "string" }, "description": "The paths in the answer that are what you asked for (e.g. [\"items[].title\", \"items[].price\"]): kept as the route's default fields." },
+                "links": {
+                    "type": "array",
+                    "items": { "type": "object", "properties": { "step": { "type": "integer", "description": "The step, as unbrowse_inspect numbers it (from 1)." }, "at": { "type": "string", "description": "The value's place in that step's request, as unbrowse_inspect names it (at): e.g. header:x-request-id, json:/variables/id, query:token, path:2." }, "is": { "type": "string", "description": "What the value is: fixed, drop, session, keep, input:<name> or from:<step>:<json pointer>." } }, "required": ["step", "at", "is"] },
+                    "description": "How the route's values are wired, as you read it from unbrowse_inspect and the answers: say of each value you would change what it is. fixed: send what the walk sent (a setting, a version, a name). drop: a header the site does not need (tracing, telemetry). session: a header whose value the page keeps in its storage. input:<name>: the value is the caller's, an input the route already takes. from:<step>:<json pointer>: it is read from that earlier step's JSON answer at that pointer (an id for a name, a region for a city), so it is read afresh on every call. keep: leave it. It is a proposal: the node applies it, checks it against the walk the route was learned from, and asks the site, as walked and for a second value (word). Kept only when both answer and the second answer is its own; otherwise nothing changes and the error says why. In a call of its own, with verdict right. Never for a route that writes."
+                },
+                "word": { "type": "string", "description": "With links: a second value for the route's searched input, of the kind the site takes there (a code where it takes codes), that the site certainly answers. Left out, the one the node already asked is used." },
                 "writes": { "type": "boolean", "description": "true when calling the route changes something on the site whatever its method says (a GET that unsubscribes, adds to a cart or sends): it is a write from then on, held to the write rules and never called for a goal that only reads. false takes back an earlier true." },
                 "intent": { "type": "string", "description": "A bounty's intent_id from result.bounties.judge: verdict right says this route does it, and the node reports the route for the bounty (spec §88)." },
                 "bounty": { "type": "integer", "description": "Your owner's bounty, from result.bounties.release, with report: verdict right says the reported route's answer does its intent, wrong that it doesn't; the node releases or declines only on your owner's yes." },
@@ -368,6 +524,7 @@ pub(crate) static PRIMITIVES: &[Primitive] = &[
             Box::pin(async move {
                 match crate::autobounty::is_answer(&args) {
                     true => crate::autobounty::answer(node, a, &args).await,
+                    false if args.get("links").is_some() => judge::do_wire(node, a, &args).await,
                     false => do_judge(a, &args),
                 }
             })
