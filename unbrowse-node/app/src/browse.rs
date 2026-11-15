@@ -664,13 +664,24 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
         if !runs_script(args) && picture_hides_secrets(site, shown_in(site, tab)) {
             return Ok(());
         }
-        return Err(HELD_FROM_SCRIPTS.into());
+        return Err(held_from_scripts());
     }
     Ok(())
 }
 
 /// What an agent hears when a page holding a secret refuses its script or picture.
-pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it (a script could read it), and takes a picture only while the secret is painted nowhere (a picture shows what is painted). Submit the form or open another page first";
+pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it (a script could read it), and takes a picture only while the secret is painted nowhere (a picture shows what is painted). ";
+
+/// What releases a hold, said wherever one refuses: true to [`holds_at`] and [`scripts_closed`]. A hold is kept by the
+/// site and the page's address, not by the tab: a reload, a new tab or another session at the same address holds
+/// still (going back in history may give the fields what was typed back), and only the site's whole browser closing
+/// ends it. Another address is another page.
+pub(crate) const HOLD_RELEASES: &str = "The hold is kept for this address while the site's browser is open, whatever tab or session opens it, reloaded or not: scripts and pictures work on another address of the site (submitting the form usually lands on one). To use this address again, close the site's browser (close, from the only session with a tab on the site) and open the page again.";
+
+/// [`HELD_FROM_SCRIPTS`] with what releases it.
+pub(crate) fn held_from_scripts() -> String {
+    format!("{HELD_FROM_SCRIPTS}{HOLD_RELEASES}")
+}
 
 // The two safeguards around a secret, and what neither is about.
 //
@@ -758,7 +769,7 @@ pub(crate) fn may_picture(site: &str, tab: &str, shown: impl FnOnce() -> Option<
     if !holds_at(site, document_of(site, tab).as_deref(), &now) || picture_hides_secrets(site, shown()) {
         return Ok(());
     }
-    Err("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), submit the form, or open the page again and meet the check before filling".into())
+    Err(format!("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), or meet the check before the fill next time. {HOLD_RELEASES}"))
 }
 
 /// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
@@ -783,7 +794,7 @@ fn no_read_where_nothing_hides(site: &str, tab: &str, args: &[String]) -> Result
     let places: Vec<Place> = UNHEARD.locked().iter().filter(|p| p.site == site).cloned().collect();
     let known = KNOWN.locked();
     if unhidden_at(in_doubt(site), &places, &|name| known.iter().any(|(s, _, n)| s == site && n == name), document_of(site, tab).as_deref(), &now) {
-        return Err("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. Close it (close) and open the page again, or open another page".into());
+        return Err(format!("this page held a secret when the node restarted, and the node no longer has what it would hide from you, so it says nothing of this page: anything it read back could be that secret. {HOLD_RELEASES}"));
     }
     Ok(())
 }
@@ -3869,7 +3880,7 @@ mod order_tests {
         assert!(!picture_hides_secrets(site, Some(Shown { texts: vec![], unread: true })));
         // A script stays refused on the held page whatever it paints: no browser here, so the page can't be named and
         // holds (fail closed), and an eval is code, never a picture.
-        assert_eq!(no_script_near_a_login(site, "t-o1", &[ "eval".into(), "1".into() ]), Err(HELD_FROM_SCRIPTS.to_string()));
+        assert_eq!(no_script_near_a_login(site, "t-o1", &[ "eval".into(), "1".into() ]), Err(held_from_scripts()));
     }
 
     /// A hold whose secret the node no longer knows (the last run's, `UNHEARD`), or a browser in doubt, can't be
@@ -3914,4 +3925,23 @@ mod order_tests {
         assert!(Shown::of("undefined").is_none() && Shown::of("42").is_none());
         assert!(shown_js("a\"b.example").contains(r#"const site="a\"b.example";"#), "the site goes in as a string, quoted");
     }
+
+    /// The run that exposed it: the refusal said "submit the form or open another page first", and the agent reloaded,
+    /// opened a new tab and a new session at the same address, each refused. What the refusal says releases the hold
+    /// is what does: another address is free at once, the same address (another document, reloaded) holds, and the
+    /// site's browser closing ends it.
+    #[test]
+    fn a_hold_says_what_releases_it_and_that_is_what_does() {
+        let site = "release.example";
+        hold_secret(site, "Release-Pass-62", "vault:release.example:me", "document:R1", "https://release.example/signup");
+        keep_place(site, "vault:release.example:me", "document:R1", "https://release.example/signup");
+        assert!(holds_at(site, Some("document:R2"), "https://release.example/signup"), "reloaded, or opened in a new tab: held");
+        assert!(!holds_at(site, Some("document:R3"), "https://release.example/welcome"), "another address: free");
+        let said = held_from_scripts();
+        assert!(said.contains("another address") && said.contains("close the site's browser"), "{said}");
+        assert!(!said.contains("open another page first"), "{said}");
+        scripts_closed_with(site, None, || Some(0));
+        assert!(!holds_at(site, Some("document:R4"), "https://release.example/signup"), "the site's browser closed: free");
+    }
 }
+
