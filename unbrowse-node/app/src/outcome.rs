@@ -113,8 +113,15 @@ impl Outcome {
     }
 }
 
+/// What every step the owner's pause stops answers, in its words: the one reading of `paused`. A failure with another
+/// cause at the same status (the node waiting on its key, the vault unread, an entry off the ranking) is not paused.
+pub(crate) const PAUSED: &str = "the node is paused by its owner";
+
 /// The tools whose every reply names an outcome.
 pub(crate) const TOOLS: &[&str] = &["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge"];
+
+/// The tools a `next` may name: those, and the search for a page or a route when no page was given.
+pub(crate) const NEXT_TOOLS: &[&str] = &["unbrowse_do", "unbrowse_call", "unbrowse_browse", "unbrowse_challenge", "unbrowse_search"];
 
 /// An outcome, the reader that decided it, and the call to make next.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,13 +187,15 @@ impl Failed {
 
     /// A route's call that failed and ends what called it: what the call's status says, read as the call's.
     pub(crate) fn of_call((status, error): (StatusCode, String)) -> Failed {
-        let said = Said { from: "call.status", ..of_failure("unbrowse_call", status) };
+        let said = Said { from: "call.status", ..of_failure("unbrowse_call", status, &error) };
         Failed::new(status, error, said)
     }
 }
 
-/// What a failure's status says it came to, for a failure nothing said more of.
-pub(crate) fn of_failure(tool: &str, status: StatusCode) -> Said {
+/// What a failure's status says it came to, for a failure nothing said more of. A 503 is `paused` only when it is the
+/// owner's pause (`PAUSED`), and the owner's to give when the node waits on them for its key; any other is a step that
+/// failed, its cause in its words.
+pub(crate) fn of_failure(tool: &str, status: StatusCode, error: &str) -> Said {
     let browsing = matches!(tool, "unbrowse_browse" | "unbrowse_challenge");
     let outcome = match status.as_u16() {
         400 | 409 => Outcome::BadRequest,
@@ -198,7 +207,9 @@ pub(crate) fn of_failure(tool: &str, status: StatusCode) -> Said {
         408 => Outcome::Stopped,
         410 => Outcome::Gone,
         424 => Outcome::BrowserMissing,
-        503 => Outcome::Paused,
+        503 if error == PAUSED => return Said::new(Outcome::Paused, "settings.paused"),
+        // The node waits on the owner to let it read its key (the system's dialog): theirs to give, not a pause.
+        503 if error == crate::WAITING_FOR_KEY => return Said::new(Outcome::NeedsPerson, "node.locked"),
         _ => Outcome::CallFailed,
     };
     Said::new(outcome, "status")
@@ -305,7 +316,7 @@ pub(crate) fn stamp(tool: &str, r: &mut Result<Value, Failed>) {
         Ok(_) => {}
         Err(f) => {
             if f.said.is_none() {
-                f.said = Some(of_failure(tool, f.status));
+                f.said = Some(of_failure(tool, f.status, &f.error));
             }
         }
     }
