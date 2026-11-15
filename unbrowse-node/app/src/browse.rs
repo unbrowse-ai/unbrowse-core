@@ -484,7 +484,7 @@ pub(crate) fn know(site: &str, secret: &str, name: &str) {
 
 /// `text` from `site`'s browser, with every password the node filled there from the vault, and every one the vault
 /// holds for the site, said as its login's name, whether the page says it as itself or as an address carries it.
-fn unsaid(site: &str, text: String) -> String {
+pub(crate) fn unsaid(site: &str, text: String) -> String {
     let text = FILLED.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name, _)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)));
     KNOWN.locked().iter().filter(|(s, ..)| s == site).fold(text, |t, (_, password, name)| said_forms(password).iter().fold(t, |t, form| t.replace(form.as_str(), name)))
 }
@@ -635,7 +635,7 @@ fn scripts_closed_with(site: &str, tab: Option<&str>, unnamed: impl FnOnce() -> 
 /// Refuses a vault secret in a tab an agent's script ran in since it opened.
 fn no_secret_after_a_script(site: &str, tab: &str) -> Result<(), String> {
     if script_may_have_run(site, Scope::Tab(tab)) {
-        return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script".into());
+        return Err("an agent script ran in this tab since it opened, and what it left on the page could read what the node types: the node fills no secret here. Close this tab (close), open the page again, and fill before running any script: click, type, press and unbrowse_challenge's steps for a human check run no code of yours, so they keep the tab fillable".into());
     }
     Ok(())
 }
@@ -659,9 +659,106 @@ fn no_script_near_a_login(site: &str, tab: &str, args: &[String]) -> Result<(), 
     let now = ask(&["get", "url"]).unwrap_or_default();
     let holds = holds_at(site, document.as_deref(), &now);
     if holds {
-        return Err("this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script and takes no picture here while it may still hold it: a script could read it, and a picture shows it. Submit the form or open another page first".into());
+        // A picture is no script: it shows what the page paints, and a page whose secret is painted nowhere (a password
+        // box paints dots) shows none. The node's own read of what is painted decides, never the agent's.
+        if !runs_script(args) && picture_hides_secrets(site, shown_in(site, tab)) {
+            return Ok(());
+        }
+        return Err(HELD_FROM_SCRIPTS.into());
     }
     Ok(())
+}
+
+/// What an agent hears when a page holding a secret refuses its script or picture.
+pub(crate) const HELD_FROM_SCRIPTS: &str = "this page holds a secret the node filled from the vault or the owner typed by hand, so it runs no script here while it may still hold it (a script could read it), and takes a picture only while the secret is painted nowhere (a picture shows what is painted). Submit the form or open another page first";
+
+// The two safeguards around a secret, and what neither is about.
+//
+// 1. **No listener before a secret** ([`no_secret_after_a_script`]): no vault secret is typed into a tab an agent's
+//    own script ran in since it opened, since what the script left behind hears what the node types.
+// 2. **No reader after a secret** ([`no_script_near_a_login`], [`picture_hides_secrets`]): on a page that may hold a
+//    secret, no agent script runs (it could read the field and send it anywhere), and no picture is handed out that
+//    could show it.
+//
+// Neither is about the node's own fixed reads and the agent's hands: a click, a drag, a key, typed text the agent
+// gave, and the node's own read of the page run no code of the agent's, so they leave a tab fillable and may touch a
+// held page. That is the order a sign-up with a human check takes, either way round: the check met with
+// `unbrowse_challenge` (its steps are hands and its reads the node's) before the fill keeps the tab fillable; a check
+// met after the fill is pictured only while [`picture_hides_secrets`] holds.
+
+/// What the node reads of a page to say whether a picture of it could show a secret: the page's text, the value of
+/// every field that paints its value (any but a hidden one, or a password box still masked), in the page and every
+/// frame it can enter; and whether a frame it can't enter could be the site's own (a secret goes only into a field of
+/// the login's own site, so another site's frame, such as a check's widget, holds none). `{site}` is the site's name.
+const SHOWN_JS: &str = r#"JSON.stringify((()=>{const site={site};const texts=[];let unread=false;const walk=(d)=>{if(!d)return;texts.push((d.body&&d.body.innerText)||'');for(const e of d.querySelectorAll('input,textarea')){const t=String(e.type||'').toLowerCase();if(t==='hidden')continue;if(t==='password'){const st=getComputedStyle(e);const sec=st.webkitTextSecurity||st.getPropertyValue('-webkit-text-security');if(sec&&sec!=='none')continue;}texts.push(String(e.value||''));}for(const f of d.querySelectorAll('iframe,frame')){let c=null;try{c=f.contentDocument}catch(_){}if(c){walk(c);continue;}let h='';try{h=new URL(f.src||'',d.baseURI).hostname}catch(_){}if(!h||h===site||h.endsWith('.'+site))unread=true;}};walk(document);return {texts:texts,unread:unread};})())"#;
+
+/// [`SHOWN_JS`] for `site`.
+pub(crate) fn shown_js(site: &str) -> String {
+    SHOWN_JS.replace("{site}", &serde_json::to_string(site).unwrap_or_else(|_| "\"\"".into()))
+}
+
+/// What the node's own read found a page paints: its texts and field values, and whether a frame of the site's own
+/// could not be read.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct Shown {
+    #[serde(default)]
+    pub texts: Vec<String>,
+    #[serde(default)]
+    pub unread: bool,
+}
+
+impl Shown {
+    /// The read's answer, as a script's value: the JSON object itself, or a string holding it. `None` for anything else.
+    pub(crate) fn of(said: &str) -> Option<Shown> {
+        let v: serde_json::Value = serde_json::from_str(said.trim()).ok()?;
+        let v = match v {
+            serde_json::Value::String(inner) => serde_json::from_str(&inner).ok()?,
+            v => v,
+        };
+        v.is_object().then(|| serde_json::from_value(v).ok()).flatten()
+    }
+}
+
+/// The node's own read of what `tab` on `site` paints ([`SHOWN_JS`]), through the browser; `None` when it couldn't
+/// read it. The node's own script, never the agent's: it marks nothing.
+fn shown_in(site: &str, tab: &str) -> Option<Shown> {
+    let out = run(site, Some(tab), &["eval", shown_js(site).as_str()]).ok().filter(|o| o.status.success())?;
+    Shown::of(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether a picture of a page holding `site`'s secrets would show none of them, from what the node's own read found
+/// it paints (`shown`). Fails closed: a browser in doubt, a hold the node no longer knows the secret of, a read that
+/// failed, or a frame of the site's own it could not read, and the picture waits. Otherwise it waits only when a
+/// secret held or known on the site is painted, as itself or in any way a page says a value back ([`said_forms`]).
+/// What a page paints outside its text and fields (a canvas, a pseudo-element's content) is the site's own page
+/// showing it, which no agent's code wrote: no agent script runs on a held page.
+pub(crate) fn picture_hides_secrets(site: &str, shown: Option<Shown>) -> bool {
+    if in_doubt(site) || UNHEARD.locked().iter().any(|p| p.site == site) {
+        return false;
+    }
+    let mut secrets: Vec<(String, String)> = FILLED.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name, _)| (secret.clone(), name.clone())).collect();
+    secrets.extend(KNOWN.locked().iter().filter(|(s, ..)| s == site).map(|(_, secret, name)| (secret.clone(), name.clone())));
+    if PLACES.locked().iter().filter(|p| p.site == site).any(|p| !secrets.iter().any(|(_, name)| *name == p.name)) {
+        return false;
+    }
+    let Some(shown) = shown.filter(|s| !s.unread) else {
+        return false;
+    };
+    !secrets.iter().any(|(secret, _)| said_forms(secret).iter().any(|form| shown.texts.iter().any(|t| t.contains(form.as_str()))))
+}
+
+/// Refuses a picture of `tab` on `site` while the page may hold a secret a picture could show ([`picture_hides_secrets`],
+/// over `shown`, the node's own read of what the page paints). For a caller that pictures the page itself, as the
+/// check tool does: a picture is a picture whoever takes it.
+pub(crate) fn may_picture(site: &str, tab: &str, shown: impl FnOnce() -> Option<Shown>) -> Result<(), String> {
+    if !FILLED.locked().iter().any(|(s, ..)| s == site) && !PLACES.locked().iter().any(|p| p.site == site) && !in_doubt(site) {
+        return Ok(());
+    }
+    let now = run(site, Some(tab), &["get", "url"]).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if !holds_at(site, document_of(site, tab).as_deref(), &now) || picture_hides_secrets(site, shown()) {
+        return Ok(());
+    }
+    Err("this page holds a secret the node filled from the vault or the owner typed by hand, and the node can't say the secret is painted nowhere on it (a field showing it as text, the page saying it, a frame of the site's it can't read), so it takes no picture of it: a picture shows what is painted. Mask the field again (the page's own show/hide), submit the form, or open the page again and meet the check before filling".into())
 }
 
 /// Whether a command's answer says what is on the page: its fields, its markup, its text, or the address a form sent by
@@ -3739,5 +3836,82 @@ mod tests {
         assert_eq!(frame_site(&p), "https://example.org:2083");
         let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
         assert_eq!(frame_site(&g), "github.com");
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn shown(texts: &[&str]) -> Option<Shown> {
+        Some(Shown { texts: texts.iter().map(|t| t.to_string()).collect(), unread: false })
+    }
+
+    /// The run that exposed it: a sign-up with a password box and a human check had no order of steps. After the fill
+    /// no picture was taken, so the check could not be seen; after a script no fill went in. The order kept here: the
+    /// agent's hands and the node's own reads touch a held page, the agent's code never does, and a picture of a held
+    /// page waits whenever the secret could be painted on it.
+    #[test]
+    fn a_held_page_is_pictured_only_while_its_secret_is_painted_nowhere() {
+        let site = "order.example";
+        hold_secret(site, "Order-Pass-83", "vault:new:order.example:me", "document:O1", "https://order.example/signup");
+        // The password box paints dots: the read never sees a masked box's value, so the page's text and the other
+        // fields say nothing of it, and the check above it can be pictured.
+        assert!(picture_hides_secrets(site, shown(&["Create your account\nI am human", "me@mail.example", ""])));
+        // The page's own "show password" made the box a text field: its value is painted, so no picture.
+        assert!(!picture_hides_secrets(site, shown(&["Create your account", "Order-Pass-83"])));
+        // Said back in any way a page says a value: the picture waits.
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "Order-Pass-83");
+        assert!(!picture_hides_secrets(site, shown(&[&format!("token {b64}")])));
+        assert!(!picture_hides_secrets(site, shown(&["pw=Order%2DPass%2D83"])));
+        // A read that failed, or a frame of the site's own the read could not enter, can't say: the picture waits.
+        assert!(!picture_hides_secrets(site, None));
+        assert!(!picture_hides_secrets(site, Some(Shown { texts: vec![], unread: true })));
+        // A script stays refused on the held page whatever it paints: no browser here, so the page can't be named and
+        // holds (fail closed), and an eval is code, never a picture.
+        assert_eq!(no_script_near_a_login(site, "t-o1", &[ "eval".into(), "1".into() ]), Err(HELD_FROM_SCRIPTS.to_string()));
+    }
+
+    /// A hold whose secret the node no longer knows (the last run's, `UNHEARD`), or a browser in doubt, can't be
+    /// checked against what the page paints: no picture.
+    #[test]
+    fn a_hold_the_node_cannot_read_takes_no_picture() {
+        let site = "unread-hold.example";
+        UNHEARD.locked().push(Place { site: site.into(), name: "vault:unread-hold.example:me".into(), page: "document:U1".into(), at: "https://unread-hold.example/in".into() });
+        assert!(!picture_hides_secrets(site, shown(&["nothing of it"])));
+        UNHEARD.locked().retain(|p| p.site != site);
+        // A place held by a name the node keeps no secret for is one it can't check either.
+        keep_place(site, "vault:unread-hold.example:gone", "document:U2", "https://unread-hold.example/in");
+        assert!(!picture_hides_secrets(site, shown(&["nothing of it"])));
+    }
+
+    /// The check met before the fill: the node's own read and the agent's hands mark no tab, so the tab the check was
+    /// passed in still takes the fill. An agent's script marks it, and the fill is refused, as before.
+    #[test]
+    fn a_check_met_with_hands_before_the_fill_leaves_the_tab_fillable() {
+        let site = "check-first.example";
+        for hands in [&["click", "@e3"][..], &["press", "Enter"], &["type", "@e2", "me@mail.example"], &["screenshot"]] {
+            assert!(!runs_script(&args(hands)), "{hands:?} runs no code of the agent's");
+        }
+        assert!(no_secret_after_a_script(site, "t-c1").is_ok(), "a tab only hands touched takes the fill");
+        mark_scripted(site, "t-c2");
+        assert!(no_secret_after_a_script(site, "t-c2").is_err(), "a tab an agent's script ran in takes none");
+        scripts_closed_with(site, Some("t-c2"), || Some(0));
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The read's answer comes as a script's value: the object, or a string holding it.
+    #[test]
+    fn what_a_page_paints_is_read_from_either_form_of_the_answer() {
+        let obj = r#"{"texts":["a","b"],"unread":true}"#;
+        let s = Shown::of(obj).unwrap();
+        assert_eq!((s.texts.len(), s.unread), (2, true));
+        let quoted = serde_json::to_string(obj).unwrap();
+        assert_eq!(Shown::of(&quoted).unwrap().texts, vec!["a", "b"]);
+        assert!(Shown::of("undefined").is_none() && Shown::of("42").is_none());
+        assert!(shown_js("a\"b.example").contains(r#"const site="a\"b.example";"#), "the site goes in as a string, quoted");
     }
 }
