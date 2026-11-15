@@ -3252,3 +3252,27 @@ fn a_value_the_site_sent_elsewhere_is_told_apart_from_an_empty_list() {
     crate::outcome::answered_with(&mut empty, &["zqxv".to_string()]);
     assert_eq!((empty["outcome"].as_str(), empty["outcome_from"].as_str()), (Some("answered_empty"), Some("call.data")), "an empty list is read by its own reader: {empty}");
 }
+
+/// A learn whose only reader of the answer is the page's own code, on a machine with no runtime: no route, said as the
+/// sandbox's reader (`sandbox.no_runtime`), with the owner's step and the page in the browser as what answers meanwhile.
+#[test]
+fn a_learn_left_to_page_code_with_no_runtime_says_the_sandboxs_reader() {
+    use unbrowse_learn::sandbox::Unheld;
+    let url = "https://shop.example/search?q=lamp";
+    let v = super::goal::unheld_with(&format!("the page's answer is read only by the page's own code: {}", Unheld::NoRuntime.said()), url, Some(Unheld::NoRuntime));
+    assert_eq!((v["outcome"].as_str(), v["outcome_from"].as_str(), v["how"].as_str()), (Some("no_route"), Some("sandbox.no_runtime"), Some("unheld")), "{v}");
+    assert_eq!(v["held_back"]["outcome_from"], "sandbox.no_runtime");
+    assert!(v["held_back"]["owner_can"].as_str().unwrap().contains("Node 25 or later"), "{v}");
+    assert!(v["held_back"]["meanwhile"].as_str().unwrap().contains("unbrowse_browse"), "{v}");
+    assert_eq!(v["next"], json!({ "tool": "unbrowse_browse", "args": { "do": ["open", url] } }));
+}
+
+/// The same with a runtime too old to be held: `sandbox.too_old`, never said as no runtime.
+#[test]
+fn a_learn_left_to_page_code_on_a_runtime_too_old_says_so() {
+    use unbrowse_learn::sandbox::Unheld;
+    let v = super::goal::unheld_with(&format!("the page's answer is read only by the page's own code: {}", Unheld::TooOld.said()), "https://shop.example/", Some(Unheld::TooOld));
+    assert_eq!((v["outcome"].as_str(), v["outcome_from"].as_str()), (Some("no_route"), Some("sandbox.too_old")), "{v}");
+    assert!(v["held_back"]["owner_can"].as_str().unwrap().contains("first on the node's PATH"));
+    assert!(!v["why"].as_str().unwrap().contains("no JavaScript runtime"), "{v}");
+}

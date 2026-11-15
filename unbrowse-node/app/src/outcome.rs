@@ -266,6 +266,12 @@ fn repeated_from(result: &Value) -> Option<&'static str> {
 /// the fact as the sandbox says it, what the owner can do, and what answers meanwhile. A call that failed for it
 /// names it as its outcome's reader too (`unheld_said`).
 pub(crate) fn held_back(u: unbrowse_learn::sandbox::Unheld) -> Value {
+    held_back_with(u, "the browser runs what the page's code would: unbrowse_do on the page with browser \"auto\" answers through it, slower")
+}
+
+/// [`held_back`], with what answers meanwhile said for where it is said (a call; a learn, whose page is the browser's
+/// to read).
+pub(crate) fn held_back_with(u: unbrowse_learn::sandbox::Unheld, meanwhile: &str) -> Value {
     use unbrowse_learn::sandbox::Unheld;
     let owner_can = match u {
         Unheld::NoRuntime => "install Node 25 or later on the node's PATH (or set SIGNING_PROGRAM to it), then restart the node",
@@ -275,7 +281,7 @@ pub(crate) fn held_back(u: unbrowse_learn::sandbox::Unheld) -> Value {
         "outcome_from": unheld_from(u),
         "fact": u.said(),
         "owner_can": owner_can,
-        "meanwhile": "the browser runs what the page's code would: unbrowse_do on the page with browser \"auto\" answers through it, slower",
+        "meanwhile": meanwhile,
     })
 }
 

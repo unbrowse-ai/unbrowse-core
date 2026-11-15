@@ -440,6 +440,8 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
         Err(Unlearned::Gone(why)) => return Err(Failed::new(StatusCode::BAD_GATEWAY, why, Said::new(Outcome::Gone, "learn.gone"))),
         // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
         Err(Unlearned::Elsewhere(why)) => elsewhere(&why),
+        // Only the page's own code reads the answer, and this machine runs none: no route, said as the sandbox's reader.
+        Err(Unlearned::Runtime(why)) => unheld(&why, &url),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(why) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => return Err(stopped(&why, &url)),
         // Loading the page doesn't answer the goal by itself: it needs clicks or typing, a sign-in or a check stood in
@@ -1613,6 +1615,24 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
         });
     }
     Ok((route, by))
+}
+
+/// The reply to a learn whose only reader of the answer is the page's own code, on a machine that runs none
+/// (`Unlearned::Runtime`): no route, from the sandbox's reader (`sandbox.too_old`, `sandbox.no_runtime`), with what the
+/// owner can do and what answers meanwhile: the page in the node's browser, whose own code reads it.
+pub(super) fn unheld(why: &str, url: &str) -> Value {
+    unheld_with(why, url, unbrowse_learn::sandbox::unheld())
+}
+
+/// [`unheld`], with the sandbox's reader's answer given.
+pub(super) fn unheld_with(why: &str, url: &str, u: Option<unbrowse_learn::sandbox::Unheld>) -> Value {
+    let mut v = json!({ "how": "unheld", "why": why });
+    if let Some(u) = u {
+        v["held_back"] = crate::outcome::held_back_with(u, "the page's own code runs in the node's browser: open the page with unbrowse_browse and read it there");
+    }
+    let from = u.map(crate::outcome::unheld_from).unwrap_or("sandbox.unheld");
+    Said::new(Outcome::NoRoute, from).then("unbrowse_browse", json!({ "do": ["open", url] })).put(&mut v);
+    v
 }
 
 /// The reply to a value the site turned away to another page (`Unlearned::Elsewhere`): the site has nothing for it.
