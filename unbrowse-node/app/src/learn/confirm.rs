@@ -237,6 +237,62 @@ fn as_records(v: &serde_json::Value) -> serde_json::Value {
     text.and_then(unbrowse_learn::answer::markup_records).unwrap_or_else(|| v.clone())
 }
 
+/// A key by its name: the part before anything a site writes into it (`search({"input":…})` is `search`), so the
+/// place of an answer's records reads the same whatever value the answer is for.
+fn key_name(k: &str) -> &str {
+    k.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).next().unwrap_or(k)
+}
+
+/// Where `v`, an answer for `words`, holds its records: the list of objects that names a word on the most of its
+/// objects (two at least), said as its keys by name (`key_name`) joined by `/`, `[]` for a list on the way. None where
+/// no list of objects names a word twice: an answer with no records of its own has no place to keep.
+pub(crate) fn records_place(v: &serde_json::Value, words: &[String]) -> Option<String> {
+    let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).filter(|w| w.chars().count() >= 2).collect();
+    let mut best: Option<(usize, String)> = None;
+    fn walk(v: &serde_json::Value, at: &mut Vec<String>, words: &[String], best: &mut Option<(usize, String)>) {
+        match v {
+            serde_json::Value::Array(a) => {
+                let naming = a.iter().filter(|x| x.is_object() && words.iter().any(|w| x.to_string().to_lowercase().contains(w.as_str()))).count();
+                if naming >= 2 && best.as_ref().is_none_or(|(n, _)| naming > *n) {
+                    *best = Some((naming, at.join("/")));
+                }
+                at.push("[]".into());
+                for x in a {
+                    walk(x, at, words, best);
+                }
+                at.pop();
+            }
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    at.push(key_name(k).to_string());
+                    walk(x, at, words, best);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, &mut Vec::new(), &words, &mut best);
+    best.map(|(_, place)| place)
+}
+
+/// Whether `data`, an answer of `route`, lacks the place its records were seen at (`Heard::records_at`): no list there,
+/// down the keys by name. An empty list there is the site saying it found nothing, and is an answer; an answer without
+/// the place (the page's title, its chrome, the session's earlier searches) holds no records for the value asked.
+pub(crate) fn lacks_its_records(route: &Route, data: &serde_json::Value) -> bool {
+    let Some(place) = route.heard.records_at.as_deref() else { return false };
+    fn there(v: &serde_json::Value, path: &[&str]) -> bool {
+        match (path.split_first(), v) {
+            (None, v) => v.is_array(),
+            (Some((&"[]", rest)), serde_json::Value::Array(a)) => a.iter().any(|x| there(x, rest)),
+            (Some((name, rest)), serde_json::Value::Object(o)) => o.iter().any(|(k, x)| key_name(k) == *name && there(x, rest)),
+            _ => false,
+        }
+    }
+    let path: Vec<&str> = if place.is_empty() { Vec::new() } else { place.split('/').collect() };
+    !there(data, &path)
+}
+
 /// Whether `was`, one answer to an ask, holds the records `now`, another answer to the same ask, holds: at most a
 /// tenth of its lines are its own. A site ranks a page of results afresh for each ask, so two asks of one word may
 /// fill the page's last places with other records; an answer for another word, or another call's, shares little
@@ -359,9 +415,13 @@ pub fn confirm_by_use(walks: &Walks, url: &str, goal: &str, who: &str, route: &R
         _ if nothing && standing.id != first.id => first_stands(&first, &standing),
         Confirmed::Agreed => {
             let word = moved(&first, given).first().map(|(_, _, now)| now.to_string());
+            let place = browsers.as_ref().and_then(|v| records_place(v, &word.iter().cloned().collect::<Vec<_>>()));
             let confirmed = store::update_route(&standing.id, |r| {
                 r.provisional = false;
                 r.heard.said_back = word.clone();
+                if place.is_some() {
+                    r.heard.records_at = place.clone();
+                }
             })
             .ok()
             .flatten()
@@ -1047,5 +1107,23 @@ mod tests {
         r.graph.steps[0].exchange = 0;
         let answer = unbrowse_learn::answer::data_of(&second.exchanges[0], None).unwrap();
         assert_eq!(compared(Some(&first), &r, Ok(&answer), &second, &glass()), Confirmed::Agreed);
+    }
+
+    /// A confirming browse saw the records of a results page's state under a key the site writes the search into:
+    /// the place is kept by the keys' names, so another value's answer holds it (an empty list there is the site
+    /// finding nothing), and an answer that holds only the page's title, or the session's earlier searches, lacks it.
+    #[test]
+    fn an_answer_without_the_place_its_records_were_seen_at_holds_none() {
+        let results = |w: &str, n: usize| serde_json::json!({ "STATE": { format!("search({{\"input\":{{\"text\":\"{w}\"}}}})"): { "results": (0..n).map(|k| serde_json::json!({ "name": format!("{w} stay {k}") })).collect::<Vec<_>>() }, "meta": { "title": format!("Stays in {w}") } } });
+        let place = records_place(&results("osaka", 6), &["osaka".into()]).expect("a place");
+        assert_eq!(place, "STATE/search/results");
+        let mut r = route();
+        assert!(!lacks_its_records(&r, &serde_json::json!({})), "a route with no place seen lacks nothing");
+        r.heard.records_at = Some(place);
+        assert!(!lacks_its_records(&r, &results("tokyo", 6)));
+        assert!(!lacks_its_records(&r, &results("zqxv", 0)), "an empty list there is the site finding nothing");
+        assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "meta": { "title": "Stays in tokyo" } } })), "only the title");
+        assert!(lacks_its_records(&r, &serde_json::json!({ "STATE": { "earlier": [{ "name": "osaka" }, { "name": "tokyo" }] } })), "the session's earlier searches");
+        assert_eq!(records_place(&serde_json::json!({ "title": "osaka" }), &["osaka".into()]), None, "no records, no place");
     }
 }

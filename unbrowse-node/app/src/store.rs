@@ -466,6 +466,11 @@ pub struct Heard {
     /// back (`learn::trial`): the route is known to answer a second value, not only the walked one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_back: Option<String>,
+    /// Where the answer holds its records, as a confirming browse saw them for a value the route was not learned on
+    /// (`confirm::records_place`): the keys by name down to the list, `[]` for a list on the way. A later answer
+    /// without that place holds no records for its value, whatever else it says (`confirm::lacks_its_records`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_at: Option<String>,
 }
 
 impl Heard {
