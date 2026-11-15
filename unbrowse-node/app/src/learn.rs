@@ -2504,11 +2504,38 @@ fn environment_of(graph: &unbrowse_learn::graph::Graph, walk: &Trace, root: &str
 }
 
 /// Whether a learn writes its route by example where it has two walks of the page (`docs/REBUILD.md`), and a call of a
-/// route that keeps the body it was learned as runs that body (`run`): off unless `UNBROWSE_LEARN_BY_EXAMPLE` is set,
-/// read once.
+/// route that keeps the body it was learned as runs that body (`run`): the default since the A/B of 15 November (the
+/// matrix 25 of 25 by example, 16 of 25 by the classifier); `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier
+/// alone, kept for one release. Read once.
 pub(crate) fn learns_by_example() -> bool {
+    #[cfg(test)]
+    if BY_THE_CLASSIFIER.with(std::cell::Cell::get) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_some())
+    *ON.get_or_init(|| std::env::var("UNBROWSE_LEARN_BY_EXAMPLE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static BY_THE_CLASSIFIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Holds this thread to the classifier's learn (`UNBROWSE_LEARN_BY_EXAMPLE=0`) while it lives: a test of what the
+/// classifier keeps takes it on its first line.
+#[cfg(test)]
+pub(crate) struct ByTheClassifier(bool);
+
+#[cfg(test)]
+impl Drop for ByTheClassifier {
+    fn drop(&mut self) {
+        BY_THE_CLASSIFIER.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn by_the_classifier() -> ByTheClassifier {
+    ByTheClassifier(BY_THE_CLASSIFIER.with(|c| c.replace(true)))
 }
 
 /// Candidate `index` of a trace, as a route rooted at `root`: the dependency graph from the page to that call, with
@@ -6680,6 +6707,7 @@ mod tests {
     /// the trial sends the route's own fields, and an answer drops the producers, the scripts and the page.
     #[test]
     fn a_page_signed_step_the_site_answers_without_is_made_plain() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://shop.example/search",
@@ -6718,6 +6746,7 @@ mod tests {
     /// with its lists emptied was given nothing: the page's values stay.
     #[test]
     fn a_call_answered_with_its_lists_emptied_was_not_answered() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let was = serde_json::json!({ "data": { "search": { "videos": { "edges": [{ "node": { "title": "a" } }], "pageInfo": { "hasNextPage": true } } } } });
         let emptied = serde_json::json!({ "data": { "search": { "videos": { "edges": [], "pageInfo": { "hasNextPage": false } } } } });
         let gone = serde_json::json!({ "data": { "search": { "videos": { "edges": null } } } });
@@ -6760,6 +6789,7 @@ mod tests {
     /// refusal or nothing found is the site hearing the word. A route the page signs, or one that writes, is not asked.
     #[test]
     fn the_site_says_whether_a_route_hears_its_caller() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let route = |signed: bool| {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
                 "provisional": false,
@@ -6826,6 +6856,7 @@ mod tests {
     /// trial still runs. A search whose page writes only a tracing header went to the browser on every call for it.
     #[test]
     fn an_optional_input_the_walk_never_set_does_not_stop_the_trial() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://shop.example/search?q={q}",
@@ -6862,6 +6893,7 @@ mod tests {
     /// The same header with no call in the walk that issued it (a key the page kept) is still the session's.
     #[test]
     fn a_value_a_call_issued_during_the_visit_is_never_kept_as_the_sessions() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let token = "03AFcWeA7mG2kq9vXtR5nB8yLpZ1dQ4sU6wJ0hC3eK";
         let route = || {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
@@ -6895,6 +6927,7 @@ mod tests {
     /// left out and the rest are tried as the walk sent them: the session keeps what the site answered to.
     #[test]
     fn a_value_issued_this_visit_is_left_out_and_the_rest_are_tried() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let visitor = "3B95790B58A541D9AE4A2EF3A549214A";
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
@@ -7106,6 +7139,7 @@ mod tests {
     /// not the page signs it.
     #[test]
     fn a_chain_that_does_not_answer_is_tried_shorter_though_no_page_signs_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [
@@ -7156,6 +7190,7 @@ mod tests {
     /// it sent as the walk sent it: a site that answers needed the call, not the page.
     #[test]
     fn a_chain_is_tried_without_the_pages_it_reads() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "page": "https://stay.example/en/search/?query={query}",
@@ -7233,6 +7268,7 @@ mod tests {
     /// asked for a made-up query it still answers. The piece is where the call lives.
     #[test]
     fn a_path_piece_the_call_cannot_do_without_is_its_address() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{
@@ -7279,6 +7315,7 @@ mod tests {
     /// the id keeps its chain.
     #[test]
     fn a_read_whose_headers_earlier_steps_filled_is_tried_alone() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let route = || {
             let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
                 "provisional": false,
@@ -7312,6 +7349,7 @@ mod tests {
     /// the site, asked the word twice over each way, answers only the dashed one with results of its own.
     #[test]
     fn two_words_go_into_the_address_the_way_the_site_answers_them() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         use unbrowse_learn::graph::Written;
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
@@ -7360,6 +7398,7 @@ mod tests {
     /// the run of letters was chance and the route is left alone.
     #[test]
     fn a_word_inside_a_packed_value_is_kept_where_the_site_hears_it() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{
@@ -8046,6 +8085,8 @@ mod tests {
     /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
     #[test]
     fn a_select_nobody_moved_is_still_the_callers_to_choose() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
         let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;
         let done = r#"{"message":"Successfully transferred $1 from account #28329 to account #28440"}"#;
@@ -8497,6 +8538,8 @@ mod tests {
     /// (aljazeera.com's `SearchQuery`, 2026-11-11).
     #[test]
     fn a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let root = "https://www.news.example/search/gaza";
         let page = walked("GET", root, "<html></html>", true);
         let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
@@ -8604,9 +8647,10 @@ mod tests {
         assert_ne!(graph(&[&kettle], true).1, graph(&[], true).1, "a walk with records is a second sighting of the call");
     }
 
-    /// The route every caller of `route_of` gets, with the switch off: a test reads, and never sets, the switch.
+    /// The route `route_of` gives with the switch off (`UNBROWSE_LEARN_BY_EXAMPLE=0`, the classifier's), on this thread.
     fn as_every_caller_gets(trace: &Trace, index: usize, root: &str, history: &[(Trace, Vec<unbrowse_learn::trace::Probe>)]) -> Option<String> {
-        std::env::var_os("UNBROWSE_LEARN_BY_EXAMPLE").is_none().then(|| serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
+        let _classifier = by_the_classifier();
+        Some(serde_json::to_string(&route_of(trace, index, "search the shop", root, true, &[], history).unwrap()).unwrap())
     }
 
     /// One walk ties a number the search sends to an advert's earlier reply that holds it; both walks send the same
@@ -8614,6 +8658,7 @@ mod tests {
     /// one `route_of` gives every caller.
     #[test]
     fn by_example_a_value_two_walks_send_the_same_is_the_calls_own_text() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let advert = |_: &str| walked("GET", "https://ads.shop.example/slot", r#"{"placement":"8842190117"}"#, false);
         let search = |word: &str| walked("GET", &format!("https://shop.example/api/search?q={word}&placement=8842190117"), &records(word), false);
         let (first, history) = walked_twice(&advert, &search);
@@ -8636,6 +8681,7 @@ mod tests {
     /// route: the same route by example as with the switch off, with the body it was learned as beside it.
     #[test]
     fn by_example_a_call_the_learner_cannot_say_as_a_graph_keeps_the_classifiers_route() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let token = |word: &str| walked("GET", "https://shop.example/api/token", &format!(r#"{{"token":"tok_{}"}}"#, if word == "lamp" { "9f8e7d6c5b4a" } else { "1a2b3c4d5e6f" }), false);
         let search = |word: &str| {
             let mut e = walked("POST", "https://shop.example/api/search", &records(word), false);
@@ -8890,6 +8936,7 @@ mod tests {
     /// and body untouched.
     #[test]
     fn a_route_whose_call_drifts_is_replaced_by_one_learned_from_its_plan_and_the_old_is_retired_not_edited() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         store::scratch_home("learned-again");
         let (base, asked) = a_site_on_this_machine(a_shop_whose_search_moved);
         let old = learned_by_example_on(&base, "/api/search");
@@ -9307,6 +9354,8 @@ mod tests {
     /// would turn the call's own `ajax=true` into an option nobody sends, and every call after into the page.
     #[test]
     fn trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/tag/lamp/?q=lamp";
         let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
         let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
@@ -10796,6 +10845,8 @@ $(document).ready(function() {
     /// item's internal id the call sends is read from that page.
     #[test]
     fn what_was_sent_from_a_page_names_the_page_by_its_address() {
+        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
         let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
             let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
             format!(
@@ -11196,6 +11247,7 @@ mod own_ask_tests {
     /// that, unasked, where the trial would have asked the site for its first and next pages.
     #[test]
     fn a_held_paging_trial_asks_the_site_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://paging-held.example/api/search?q={q}&page={page}", "needs_browser": false,
@@ -11231,6 +11283,7 @@ mod own_ask_tests {
     /// try is not due says nothing.
     #[test]
     fn a_held_try_starts_no_browser() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let due = a_route_on("try-held.example");
         let now = PAGE_TRY_GAP + 1;
         assert!(page_try_starts(&due, now, "a test"), "unheld, the try is due and starts");

@@ -1263,6 +1263,7 @@ mod tests {
 
     #[test]
     fn a_chain_is_asked_of_the_site_as_its_last_call_alone_without_what_the_page_writes() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let route = || {
             let mut r = Route::from_graph("r".into(), "search stays".into(), "https://www.stay.example/search?dest=paris".into(), chain()).unwrap();
             r.write = false;

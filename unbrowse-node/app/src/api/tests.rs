@@ -1135,6 +1135,7 @@ fn a_value_that_never_reaches_the_answer_is_said() {
 /// the agent's. Nothing here reads the answer's words: the site answers an empty list as readily as a full one.
 #[test]
 fn a_route_an_agent_judged_wrong_for_a_page_is_passed_over_there() {
+    let _old = crate::learn::own_asks::as_the_old_node();
     use std::io::{BufRead, Write};
     let home = store::scratch_home("judged");
     let h = home.clone();
@@ -2112,6 +2113,7 @@ fn a_route_just_learned_answers_to_the_same_checks_as_a_stored_one() {
 /// and says what failed. Here the call is refused for a value only the agent's ask holds.
 #[test]
 fn a_read_that_errors_goes_on_wherever_it_stood_in_the_order() {
+    let _old = crate::learn::own_asks::as_the_old_node();
     let (home, rt, node, a, port) = node_and_site("first-read-errs", vec![(200, r#"{"items":[{"id":1,"name":"desk lamp"}]}"#)]);
     let url = format!("http://127.0.0.1:{port}/api/items?q=lamp");
     let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };

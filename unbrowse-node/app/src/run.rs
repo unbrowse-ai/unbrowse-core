@@ -886,6 +886,7 @@ mod found_nothing_tests {
     /// records: the route stands, and the frame is what the site says when it finds nothing.
     #[test]
     fn an_answer_without_its_list_for_another_value_is_a_search_that_found_nothing() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({"steps": [{
             "exchange": 0, "method": "GET", "status": 200, "needs_browser": false, "url": "https://papers.example/find?q={q}",
             "fields": [{"loc": {"in": "query", "key": "q"}, "class": "input", "name": "q", "default": "antenna", "secret": false}]
