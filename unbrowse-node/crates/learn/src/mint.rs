@@ -192,6 +192,89 @@ pub fn on_its_own(cmd: &mut Command, home: &std::path::Path) -> Result<(), Strin
     Ok(())
 }
 
+/// A session of the browser program the node gave a command in: the program, the session, and the folder the program
+/// keeps the session's files in (`sockets`; None: the program's own default for the node's environment). The program's
+/// daemon outlives the command by design, until idle for [`PROGRAM_IDLE`], and the node's record of the browsers it
+/// launched itself (`agent_browser_core::cdp::launched`) holds none of the program's: so these are noted apart, and
+/// closed with the node ([`close_program_sessions`]). Kept on disk as well, beside that record, for a node that died.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProgramSession {
+    pub program: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockets: Option<std::path::PathBuf>,
+}
+
+static PROGRAM_SESSIONS: std::sync::Mutex<std::collections::BTreeSet<ProgramSession>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Where the program-session records of a home are kept: beside the record of the browsers the node launched.
+fn program_sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("browsers-launched")
+}
+
+fn program_session_file(home: &std::path::Path, s: &ProgramSession) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    program_sessions_dir(home).join(format!("program-{:016x}.session", h.finish()))
+}
+
+/// Notes a session of the browser program the node gives a command in (`sockets`: the folder it names for the
+/// program's files, if it names one), once.
+pub fn noted_program_session(program: &str, session: &str, sockets: Option<&std::path::Path>) {
+    let s = ProgramSession { program: program.to_string(), session: session.to_string(), sockets: sockets.map(std::path::Path::to_path_buf) };
+    let new = PROGRAM_SESSIONS.lock().map(|mut all| all.insert(s.clone())).unwrap_or(false);
+    if new {
+        let home = unbrowse_files::private::home();
+        let _ = std::fs::create_dir_all(program_sessions_dir(&home));
+        if let Ok(text) = serde_json::to_string(&s) {
+            let _ = std::fs::write(program_session_file(&home, &s), text);
+        }
+    }
+}
+
+/// The folder the program keeps a session's files in: the one the node named, else the program's default for this
+/// environment (as `connection::get_socket_dir` reads it: a runtime folder, else the home's `.agent-browser`).
+fn program_files_of(s: &ProgramSession) -> Option<std::path::PathBuf> {
+    s.sockets.clone().or_else(|| {
+        std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(|d| std::path::PathBuf::from(d).join("agent-browser")).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".agent-browser")))
+    })
+}
+
+/// Closes every session of the browser program the node noted (in this process, and on disk by a node of this home
+/// that died) whose daemon is still there (its pid file in the session's folder), by the program's own `close`: it
+/// reaches only the daemon listening for that session, which closes its browser and exits. A session with no daemon
+/// left is not asked, so no daemon is started to be closed. Every record is removed. Answers how many it closed.
+pub fn close_program_sessions(home: &std::path::Path) -> usize {
+    let mut all: std::collections::BTreeSet<ProgramSession> = PROGRAM_SESSIONS.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
+    let dir = program_sessions_dir(home);
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "session")) {
+        if let Some(s) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<ProgramSession>(&t).ok()) {
+            all.insert(s);
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+    let mut closed = 0;
+    for s in &all {
+        let _ = std::fs::remove_file(program_session_file(home, s));
+        if !program_files_of(s).is_some_and(|d| d.join(format!("{}.pid", s.session)).exists()) {
+            continue;
+        }
+        let mut cmd = Command::new(&s.program);
+        if on_its_own(&mut cmd, home).is_err() {
+            continue;
+        }
+        if let Some(d) = &s.sockets {
+            cmd.env("AGENT_BROWSER_SOCKET_DIR", d);
+        }
+        cmd.args(["--session", &s.session, "close"]);
+        if ran(cmd, std::time::Duration::from_secs(10)).is_ok_and(|o| o.status.success()) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
 /// How long a browser the node starts through the browser program stays open without a command before its daemon
 /// closes it: the browse sessions' own idle time (a tab idle this long is closed), so a session nobody drives, or one
 /// whose node ended without closing it (a test process, a crash), never holds a browser for good. Stated to the
@@ -299,6 +382,7 @@ fn cli(browser: &str, session: &str, profile: Option<&str>) -> Command {
 /// at a time, so a second launch on it would be refused (and the page it needed never load). `--cdp` puts these
 /// commands in the browser the node already has, which is also the one whose cookies the jar came from.
 fn cli_at(browser: &str, session: &str, profile: Option<&str>, cdp: Option<&str>) -> Command {
+    noted_program_session(browser, session, None);
     let mut cmd = Command::new(browser);
     cmd.args(["--session", session]);
     if let Some(endpoint) = cdp {
@@ -1427,6 +1511,36 @@ mod tests {
 
     /// An ask's stop flag reaches what its thread does, and is gone once the ask's work ends: the next ask a pooled
     /// thread works for never inherits it.
+    /// A session of the browser program the node gave a command in is closed with the node, by the program's own
+    /// `close`, where its daemon is still there (its pid file): one whose daemon already went is not asked, and every
+    /// record goes, in this process and on disk.
+    #[test]
+    #[cfg(unix)]
+    fn the_programs_sessions_close_with_the_node_where_their_daemon_is_still_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("unbrowse-program-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let sockets = home.join("browser");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let said = home.join("said.txt");
+        let program = home.join("program.sh");
+        std::fs::write(&program, format!("#!/bin/sh\necho \"$*\" >> {}\n", said.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(sockets.join("live.pid"), "4242").unwrap();
+        let p = program.to_string_lossy().into_owned();
+        for session in ["live", "gone"] {
+            let s = ProgramSession { program: p.clone(), session: session.into(), sockets: Some(sockets.clone()) };
+            std::fs::create_dir_all(program_sessions_dir(&home)).unwrap();
+            std::fs::write(program_session_file(&home, &s), serde_json::to_string(&s).unwrap()).unwrap();
+        }
+        assert_eq!(close_program_sessions(&home), 1);
+        let asked = std::fs::read_to_string(&said).unwrap_or_default();
+        assert!(asked.contains("--session live close"), "{asked}");
+        assert!(!asked.contains("gone"), "a session whose daemon went is not asked: {asked}");
+        assert_eq!(std::fs::read_dir(program_sessions_dir(&home)).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "session")).count(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_stop_flag_holds_for_its_asks_work_alone() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
