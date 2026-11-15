@@ -941,7 +941,7 @@ mod tests {
         let (whole, cut) = (records("glass"), serde_json::json!({ "query": "glass", "results": [records("glass")["results"][0]] }));
         let path = home.join("whole.json");
         std::fs::write(&path, serde_json::to_vec(&whole).unwrap()).unwrap();
-        let t = crate::run::Truncated { kept_bytes: 10, total_bytes: 100, cuts: Vec::new(), whole: Some(path.to_string_lossy().into_owned()), note: String::new() };
+        let t = crate::run::Truncated { kept_bytes: 10, total_bytes: 100, cuts: Vec::new(), whole: Some(path.to_string_lossy().into_owned()), left_out: Vec::new(), next_page: None, note: String::new() };
         assert_eq!(the_whole(Some(cut.clone()), Some(&t)), Some(whole.clone()));
         assert_eq!(the_whole(Some(cut.clone()), None), Some(cut.clone()));
         let gone = crate::run::Truncated { whole: None, ..t };

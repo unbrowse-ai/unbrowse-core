@@ -59,9 +59,12 @@ pub struct CallResult {
     pub learned_again: Option<String>,
 }
 
-/// How much answer a reply carries. An answer over it is cut down, never silently: the reply's `truncated` says
-/// which lists and texts were cut, how many of each were kept, and where the whole answer was kept.
-pub const REPLY_BUDGET: usize = 64 * 1024;
+/// How much answer a reply carries, at most: a ceiling, not a default. It bounds what one reply costs an agent's
+/// context. An answer over it is cut down, the fields the caller named kept first, never silently: the reply's
+/// `truncated` says which lists and texts were cut, how many of each were kept, the field paths under them to name
+/// for less, the next page's inputs, and where the whole answer was kept, and the reply answers `answered_cut`. The
+/// fields a reply leaves out by default (`fields.more`, `fields.copies`) are no cut: that reply still answers.
+pub const REPLY_BUDGET: usize = 32 * 1024;
 
 /// A list or a text the reply cut: at its JSON pointer in `data`, `kept` of its `total` items or characters.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -83,7 +86,84 @@ pub struct Truncated {
     pub cuts: Vec<Cut>,
     /// The whole answer, as a file on the node's machine, when it could be kept.
     pub whole: Option<String>,
+    /// The fields under what was cut, each by the path to name in `fields` for a call that brings it alone, so fewer
+    /// fields fit (at most `fields::MORE_LISTED`).
+    pub left_out: Vec<String>,
+    /// The inputs that read on to the list's next page, when the route pages and the answer says there is one.
+    pub next_page: Option<HashMap<String, String>>,
     pub note: String,
+}
+
+impl Truncated {
+    /// What a reply cut to `REPLY_BUDGET` says of it: the cuts `fit_reply` made, the fields under them, the next page
+    /// (`next_page`), and the whole answer, kept as a file for `route`.
+    fn of(route: &str, (kept_bytes, total_bytes, cuts, all): (usize, usize, Vec<Cut>, serde_json::Value), next_page: Option<HashMap<String, String>>) -> Truncated {
+        let whole = keep_whole(route, &all);
+        let left_out = left_out(&all, &cuts);
+        let mut ask = Vec::new();
+        // One field under the cut is no fewer to name: its next page, or the whole answer, has the rest.
+        if left_out.len() > 1 {
+            ask.push(format!("call again with fields naming only some of the paths in left_out ({})", left_out.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(next) = next_page.as_ref() {
+            let mut inputs: Vec<String> = next.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            inputs.sort();
+            ask.push(format!("call again with next_page's inputs ({}) for the next page", inputs.join(", ")));
+        }
+        if let Some(p) = whole.as_ref() {
+            ask.push(format!("read the whole answer in {p} on the node's machine"));
+        }
+        ask.push("ask the route for less: a smaller page or a narrower query".to_string());
+        let ask = format!(" To have what was left out: {}.", ask.join("; or "));
+        let note = format!(
+            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{ask}",
+            total_bytes / 1024,
+            REPLY_BUDGET / 1024,
+        );
+        Truncated { kept_bytes, total_bytes, cuts, whole, left_out, next_page, note }
+    }
+}
+
+/// A JSON pointer in an answer as a field's path names it: each list's index read as `[]`, keys joined by `.`
+/// (`/items/3/title` is `items[].title`).
+fn pointer_path(v: &serde_json::Value, at: &str) -> String {
+    let mut path = String::new();
+    let mut here = Some(v);
+    for part in at.split('/').skip(1) {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        match here {
+            Some(serde_json::Value::Array(a)) => {
+                path.push_str("[]");
+                here = key.parse::<usize>().ok().and_then(|i| a.get(i));
+            }
+            other => {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(&key);
+                here = other.and_then(|o| o.get(&key));
+            }
+        }
+    }
+    path
+}
+
+/// The fields of `all` under the lists and texts cut, by their paths, the cut's own path where none sits under it.
+fn left_out(all: &serde_json::Value, cuts: &[Cut]) -> Vec<String> {
+    let fields = unbrowse_learn::fields::paths(all);
+    let mut out: Vec<String> = Vec::new();
+    for cut in cuts {
+        let at = pointer_path(all, &cut.at);
+        let under: Vec<String> = fields.iter().map(|f| f.path.clone()).filter(|p| at.is_empty() || p == &at || p.starts_with(&format!("{at}.")) || p.starts_with(&format!("{at}[]"))).collect();
+        let found = if under.is_empty() && !at.is_empty() { vec![at] } else { under };
+        for p in found {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.truncate(unbrowse_learn::fields::MORE_LISTED);
+    out
 }
 
 /// Numbers each call, so a window can pair a call's `end` with its `start` when many run at once.
@@ -503,17 +583,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
             let (v, s) = shown_of(&route, &v, &defaults, asked_for);
             let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
             shown = Some(s);
-            let (v, cut) = fit_reply(v, REPLY_BUDGET);
-            truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
-                let whole = keep_whole(&route.id, &all);
-                let note = format!(
-                    "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{} Or ask the route for less: fewer fields, a smaller page or a narrower query.",
-                    total_bytes / 1024,
-                    REPLY_BUDGET / 1024,
-                    whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
-                );
-                Truncated { kept_bytes, total_bytes, cuts, whole, note }
-            });
+            let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
+            truncated = cut.map(|cut| Truncated::of(&route.id, cut, more.clone()));
             (true, Some(v), None, None)
         }
         Err((told, whole)) => (false, None, Some(scrub.text(&told)), Some(scrub.text(&whole))),
@@ -918,17 +989,8 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
     };
     let (v, shown) = shown_of(route, &v, &defaults, asked_for);
     let v = unbrowse_learn::fields::without_addresses(v, &route.what, asked_for);
-    let (v, cut) = fit_reply(v, REPLY_BUDGET);
-    let truncated = cut.map(|(kept_bytes, total_bytes, cuts, all)| {
-        let whole = keep_whole(&route.id, &all);
-        let note = format!(
-            "The answer is {} KB, over the {} KB a reply carries: each list and text in cuts keeps only its first kept items or characters.{}",
-            total_bytes / 1024,
-            REPLY_BUDGET / 1024,
-            whole.as_ref().map(|p| format!(" The whole answer is in {p} on the node's machine.")).unwrap_or_default()
-        );
-        Truncated { kept_bytes, total_bytes, cuts, whole, note }
-    });
+    let (v, cut) = fit_reply(v, REPLY_BUDGET, asked_for);
+    let truncated = cut.map(|cut| Truncated::of(&route.id, cut, None));
     serde_json::json!({ "ok": true, "data": v, "error": null, "truncated": truncated, "fields": shown, "answered_by": "the browser's walk for this value" })
 }
 
@@ -962,16 +1024,18 @@ pub(crate) fn served_by_the_browser(route: &store::Route, ok: bool, ms: u64, err
     });
 }
 
-/// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut. The
-/// cut answer, its size, the whole answer's size, the cuts, and the whole answer, when it was cut.
+/// An answer as a reply carries it: whole when it fits `budget`, else cut down to about it, with what was cut, the
+/// fields the caller `named` (their paths, `fields`) kept first. The cut answer, its size, the whole answer's size,
+/// the cuts, and the whole answer, when it was cut.
 #[allow(clippy::type_complexity)]
-fn fit_reply(v: serde_json::Value, budget: usize) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
+fn fit_reply(v: serde_json::Value, budget: usize, named: &[String]) -> (serde_json::Value, Option<(usize, usize, Vec<Cut>, serde_json::Value)>) {
     let total = size(&v);
     if total <= budget {
         return (v, None);
     }
     let mut cuts = Vec::new();
-    let kept = fit(v.clone(), budget, "", &mut cuts);
+    let named: Vec<&str> = named.iter().map(String::as_str).filter(|n| *n != unbrowse_learn::fields::ALL).collect();
+    let kept = fit(v.clone(), budget, "", "", &named, &mut cuts);
     cuts.truncate(20);
     (kept.clone(), Some((size(&kept), total, cuts, v)))
 }
@@ -985,8 +1049,9 @@ const SHORT_TEXT: usize = 1000;
 
 /// `v` cut to about `budget` bytes: a list keeps its first items that fit, an object gives each member a fair share
 /// (members smaller than their share stay whole, and the rest split what is left), and a long text keeps its start.
-/// Each list or text cut is noted in `cuts` at its JSON pointer.
-fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> serde_json::Value {
+/// Each list or text cut is noted in `cuts` at its JSON pointer. A member at or above a field the caller `named`
+/// (`path`, as fields name it) is given what it needs before the rest share what is left.
+fn fit(v: serde_json::Value, budget: usize, at: &str, path: &str, named: &[&str], cuts: &mut Vec<Cut>) -> serde_json::Value {
     use serde_json::Value;
     let whole = size(&v);
     if whole <= budget {
@@ -1009,7 +1074,7 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
                 // bulk (a key, then the data filed under it), and ending the list there would hand back the key and
                 // none of the answer. A list of like records has spent its share by the time one does not fit.
                 if out.is_empty() || budget.saturating_sub(used) * 2 >= budget {
-                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), cuts));
+                    out.push(fit(item, budget.saturating_sub(used), &format!("{at}/{i}"), &format!("{path}[]"), named, cuts));
                 }
                 break;
             }
@@ -1020,19 +1085,27 @@ fn fit(v: serde_json::Value, budget: usize, at: &str, cuts: &mut Vec<Cut>) -> se
             let members: Vec<(String, Value, usize)> = m.into_iter().map(|(k, v)| { let s = size(&v); (k, v, s) }).collect();
             let overhead = whole.saturating_sub(members.iter().map(|(_, _, s)| s).sum::<usize>());
             let mut room = budget.saturating_sub(overhead);
-            // Max-min fair shares: the smallest members first, each kept whole while it fits its share.
-            let mut order: Vec<usize> = (0..members.len()).collect();
-            order.sort_by_key(|&i| members[i].2);
+            let paths: Vec<String> = members.iter().map(|(k, _, _)| if path.is_empty() { k.clone() } else { format!("{path}.{k}") }).collect();
+            // A member the caller named, or one a named field sits in, is kept first: the rest are left what it leaves.
+            let is_named = |p: &str| named.iter().any(|n| *n == p || n.starts_with(&format!("{p}.")) || n.starts_with(&format!("{p}[]")));
+            let firsts: Vec<usize> = (0..members.len()).filter(|&i| is_named(&paths[i])).collect();
             let mut share = vec![0usize; members.len()];
-            for (n, &i) in order.iter().enumerate() {
-                let fair = room / (members.len() - n);
-                share[i] = members[i].2.min(fair);
-                room = room.saturating_sub(share[i]);
+            // Max-min fair shares: the smallest members first, each kept whole while it fits its share; the named
+            // ones among themselves first, then the rest.
+            for group in [firsts.clone(), (0..members.len()).filter(|i| !firsts.contains(i)).collect::<Vec<usize>>()] {
+                let mut order = group;
+                order.sort_by_key(|&i| members[i].2);
+                let count = order.len();
+                for (n, &i) in order.iter().enumerate() {
+                    let fair = room / (count - n);
+                    share[i] = members[i].2.min(fair);
+                    room = room.saturating_sub(share[i]);
+                }
             }
             let mut out = serde_json::Map::new();
             for (i, (k, v, _)) in members.into_iter().enumerate() {
-                let path = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
-                out.insert(k, fit(v, share[i], &path, cuts));
+                let pointer = format!("{at}/{}", k.replace('~', "~0").replace('/', "~1"));
+                out.insert(k, fit(v, share[i], &pointer, &paths[i], named, cuts));
             }
             Value::Object(out)
         }
@@ -1395,11 +1468,12 @@ mod tests {
     #[test]
     fn an_answer_is_whole_or_says_what_was_cut() {
         store::scratch_home("run-truncated");
+        // 2000 records (3000 when the ceiling was 64 KB): their ids alone, the default fields, fit the 32 KB ceiling.
         let rows: Vec<serde_json::Value> = (0..183).map(|i| serde_json::json!({ "day": format!("2026-04-{i:03}"), "subscribers": 1000 + i })).collect();
-        let items: Vec<serde_json::Value> = (0..3000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
+        let items: Vec<serde_json::Value> = (0..2000).map(|i| serde_json::json!({ "id": i, "title": "x".repeat(900) })).collect();
         let port = test_site(vec![
             ("/rows", 200, "application/json", serde_json::json!({ "count": 183, "historical_daily": rows }).to_string()),
-            ("/big", 200, "application/json", serde_json::json!({ "count": 3000, "items": items }).to_string()),
+            ("/big", 200, "application/json", serde_json::json!({ "count": 2000, "items": items }).to_string()),
         ]);
         read_route("rows", &format!("http://127.0.0.1:{port}/rows"));
         let r = call("rows", &HashMap::new(), "You").unwrap();
@@ -1412,7 +1486,7 @@ mod tests {
         // left out are listed for the caller to add.
         let r = call("big", &HashMap::new(), "You").unwrap();
         assert!(r.ok && r.truncated.is_none(), "{:?}", r.truncated);
-        assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 3000);
+        assert_eq!(r.data.as_ref().unwrap()["items"].as_array().unwrap().len(), 2000);
         let shown = r.fields.as_ref().expect("the fields it handed back");
         assert!(shown.more.iter().any(|f| f.path == "items[].title" && f.kind == "long text"), "{shown:?}");
         // Asked for the whole of it, the answer is over a reply, and is cut.
@@ -1421,24 +1495,103 @@ mod tests {
         assert!(r.ok, "{:?}", r.error);
         let t = r.truncated.expect("a cut answer says so");
         let kept = r.data.as_ref().unwrap()["items"].as_array().unwrap().len();
-        assert!(kept > 0 && kept < 3000);
-        assert_eq!(t.cuts.first(), Some(&Cut { at: "/items".into(), kept, total: 3000, unit: "items" }), "{:?}", t.cuts);
-        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > 2_000_000, "{} of {}", t.kept_bytes, t.total_bytes);
+        assert!(kept > 0 && kept < 2000);
+        assert_eq!(t.cuts.first(), Some(&Cut { at: "/items".into(), kept, total: 2000, unit: "items" }), "{:?}", t.cuts);
+        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > 1_500_000, "{} of {}", t.kept_bytes, t.total_bytes);
         let whole: serde_json::Value = serde_json::from_slice(&std::fs::read(t.whole.as_ref().expect("the whole answer is kept")).unwrap()).unwrap();
-        assert_eq!(whole["items"].as_array().unwrap().len(), 3000);
+        assert_eq!(whole["items"].as_array().unwrap().len(), 2000);
         assert!(t.note.contains("3000") || t.note.contains("KB"), "{}", t.note);
         // The walk that exposed it: a stays search whose page files its data under the request's key, a pair: the
         // key, then 340 KB of results. The key fit and the data did not, so the list ended at the key and the reply
-        // was 2 KB of a 64 KB budget with none of the answer in it. The bulk is cut down to what is left instead.
+        // was 2 KB of a 64 KB budget (the ceiling then) with none of the answer in it. The bulk is cut down to what is left instead.
         let filed = serde_json::json!({ "client": [["StaysSearch:key", { "data": { "results": (0..3000).map(|i| serde_json::json!({ "title": format!("Home number {i}"), "note": "x".repeat(100) })).collect::<Vec<_>>() } }]] });
-        let (kept, cut) = fit_reply(filed, REPLY_BUDGET);
+        let (kept, cut) = fit_reply(filed, REPLY_BUDGET, &[]);
         assert!(cut.is_some());
         let results = kept["client"][0][1]["data"]["results"].as_array().expect("the data is still there, cut");
         assert!(results.len() > 100 && results.len() < 3000, "{}", results.len());
         // A long text is cut to its start, and said.
-        let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET);
+        let (v, cut) = fit_reply(serde_json::json!({ "title": "post", "text": "y".repeat(300_000) }), REPLY_BUDGET, &[]);
         let (_, _, cuts, _) = cut.expect("cut");
         assert_eq!((v["title"].as_str(), cuts[0].at.as_str(), cuts[0].unit, cuts[0].total), (Some("post"), "/text", "chars", 300_000));
+    }
+
+    /// The outcome a call's reply says, read as the reply leaves the node.
+    fn outcome_of_call(r: &CallResult) -> crate::outcome::Outcome {
+        crate::outcome::outcome_of("unbrowse_call", &serde_json::to_value(r).unwrap()).outcome
+    }
+
+    /// An answer over the reply's ceiling is cut, the fields the caller named kept first, and the reply answers
+    /// `answered_cut`: it says which fields were left out by the paths to name for less, the inputs of the next page,
+    /// and the file the whole answer is kept in.
+    #[test]
+    fn a_cut_reply_says_what_it_left_out_and_how_to_ask_for_it() {
+        store::scratch_home("run-cut-says");
+        let items: Vec<serde_json::Value> = (0..400).map(|i| serde_json::json!({ "id": i, "name": format!("item {i}"), "body": "z".repeat(400) })).collect();
+        let port = test_site(vec![("/rows", 200, "application/json", serde_json::json!({ "summary": "s".repeat(30_000), "items": items, "next": "page-2" }).to_string())]);
+        let mut r = read_route("pages", &format!("http://127.0.0.1:{port}/rows"));
+        r.paging = Some(unbrowse_learn::paging::Paging::Token { input: "cursor".into(), from: "/next".into() });
+        store::save_route(&r).unwrap();
+        let asked = vec![unbrowse_learn::fields::ALL.to_string(), "summary".to_string()];
+        let res = call_with(store::load_route("pages").unwrap(), &crate::vault::Filled::plain(HashMap::new()), "You", None, &asked, None).unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::AnsweredCut);
+        let t = res.truncated.as_ref().expect("a reply over the ceiling is cut, and says so");
+        assert!(t.kept_bytes <= REPLY_BUDGET + REPLY_BUDGET / 10 && t.total_bytes > REPLY_BUDGET * 4, "{} of {}", t.kept_bytes, t.total_bytes);
+        let data = res.data.as_ref().unwrap();
+        assert_eq!(data["summary"].as_str().map(str::len), Some(30_000), "the field the caller named is kept whole first");
+        assert!(t.cuts.iter().any(|c| c.at == "/items" && c.unit == "items" && c.total == 400 && c.kept < 400), "{:?}", t.cuts);
+        assert!(["items[].id", "items[].name", "items[].body"].iter().all(|p| t.left_out.contains(&p.to_string())), "{:?}", t.left_out);
+        assert_eq!(t.next_page, Some(HashMap::from([("cursor".to_string(), "page-2".to_string())])));
+        let whole = t.whole.as_ref().expect("the whole answer is kept");
+        assert!(t.note.contains("items[].id") && t.note.contains("cursor=page-2") && t.note.contains(whole.as_str()) && t.note.contains("32 KB"), "{}", t.note);
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(whole).unwrap()).unwrap();
+        assert_eq!(kept["items"].as_array().unwrap().len(), 400);
+    }
+
+    /// A reply at or under the ceiling is never cut, however many records it carries: it answers `answered`.
+    #[test]
+    fn a_reply_under_the_ceiling_is_never_cut() {
+        store::scratch_home("run-under-ceiling");
+        let filler = |n: usize| serde_json::json!({ "rows": (0..n).map(|i| serde_json::json!({ "n": i, "text": "w".repeat(80) })).collect::<Vec<_>>() });
+        // The largest answer that fits the ceiling exactly, and a byte past it.
+        let mut n = 1;
+        while size(&filler(n + 1)) <= REPLY_BUDGET {
+            n += 1;
+        }
+        let fits = filler(n);
+        assert!(size(&fits) <= REPLY_BUDGET && size(&fits) > REPLY_BUDGET - 200);
+        let (kept, cut) = fit_reply(fits.clone(), REPLY_BUDGET, &[]);
+        assert!(cut.is_none() && kept == fits);
+        assert!(fit_reply(filler(n + 1), REPLY_BUDGET, &[]).1.is_some(), "past the ceiling it is cut");
+        let port = test_site(vec![("/rows", 200, "application/json", fits.to_string())]);
+        read_route("fits", &format!("http://127.0.0.1:{port}/rows"));
+        let res = call_with(store::load_route("fits").unwrap(), &crate::vault::Filled::plain(HashMap::new()), "You", None, &[unbrowse_learn::fields::ALL.to_string()], None).unwrap();
+        assert!(res.ok && res.truncated.is_none(), "{:?}", res.truncated);
+        assert_eq!(res.data.as_ref().unwrap()["rows"].as_array().unwrap().len(), n);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::Answered);
+    }
+
+    /// Fields a reply leaves out by default (the long texts in `fields.more`, the marked copies in `fields.copies`)
+    /// are no cut: the caller can name them, nothing was lost to the ceiling, and the reply answers `answered`.
+    #[test]
+    fn fields_left_out_by_default_are_not_a_cut() {
+        store::scratch_home("run-left-out-not-cut");
+        let hit = |n: u32| serde_json::json!({ "title": format!("Story number {n}"), "story_id": 1000 + n, "body": "b".repeat(1500),
+            "_marked": { "title": { "value": format!("<em>Story</em> number {n}"), "level": "full", "words": ["story"] } } });
+        let answer = serde_json::json!({ "hits": (0..30).map(hit).collect::<Vec<_>>(), "page": 0 });
+        let port = test_site(vec![("/rows", 200, "application/json", answer.to_string())]);
+        let mut r = read_route("hits", &format!("http://127.0.0.1:{port}/rows"));
+        // Defaults an agent's proposer named with the copy in them: the reply keeps the field it copies and names it.
+        r.fields = vec!["hits[]._marked.title.value".into(), "hits[].story_id".into()];
+        r.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&r).unwrap();
+        let res = call("hits", &HashMap::new(), "You").unwrap();
+        assert!(res.ok, "{:?}", res.error);
+        let shown = res.fields.as_ref().expect("the fields it handed back");
+        assert!(!shown.whole && shown.more.iter().any(|f| f.path == "hits[].body"), "{shown:?}");
+        assert_eq!(shown.copies, ["hits[]._marked.title"]);
+        assert!(res.truncated.is_none(), "{:?}", res.truncated);
+        assert_eq!(outcome_of_call(&res), crate::outcome::Outcome::Answered);
     }
 
     /// An ask the browser served for a route (a confirming browse) is a line of `made.jsonl` at the browser's rung,

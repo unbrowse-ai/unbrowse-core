@@ -780,7 +780,15 @@ export type ShareStatus = {
 export type Site = { host: string; walked: number | null };
 export type Split = { contributor: number; site: number; platform: number; serving: number; burn: number };
 export type TermsText = { version: string; terms: string; privacy: string };
-export type Truncated = { kept_bytes: number; total_bytes: number; cuts: Cut[]; whole: string | null; note: string };
+export type Truncated = {
+  kept_bytes: number;
+  total_bytes: number;
+  cuts: Cut[];
+  whole: string | null;
+  left_out?: string[];
+  next_page?: Record<string, string> | null;
+  note: string;
+};
 export type UpdateStatus = {
   running: string;
   enabled: boolean;

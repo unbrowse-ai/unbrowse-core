@@ -96,7 +96,7 @@ pub fn types() -> Map<String, Value> {
         ("Outcome", one_of(&crate::outcome::Outcome::ALL.map(|o| o.word()))),
         ("Next", obj(json!({ "tool": one_of(crate::outcome::NEXT_TOOLS), "args": { "type": "object" } }), &["tool", "args"])),
         ("Cut", all(json!({ "at": s(), "kept": int(), "total": int(), "unit": one_of(&["items", "chars"]) }))),
-        ("Truncated", all(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "note": s() }))),
+        ("Truncated", obj(json!({ "kept_bytes": int(), "total_bytes": int(), "cuts": list(r("Cut")), "whole": s_null(), "left_out": list(s()), "next_page": or_null(json!({ "type": "object", "additionalProperties": s() })), "note": s() }), &["kept_bytes", "total_bytes", "cuts", "whole", "note"])),
         ("AnswerField", obj(json!({ "path": s(), "kind": one_of(&["text", "long text", "number", "true/false", "money", "link", "date", "address", "list", "object", "empty"]), "example": s() }), &["path", "kind"])),
         (
             "Fields",

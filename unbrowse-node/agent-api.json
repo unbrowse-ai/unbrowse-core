@@ -4987,6 +4987,25 @@
             "null"
           ]
         },
+        "left_out": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next_page": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "note": {
           "type": "string"
         }
