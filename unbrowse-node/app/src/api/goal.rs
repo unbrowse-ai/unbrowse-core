@@ -126,6 +126,12 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
             node.events.emit("activity", ());
             let confirmation = match confirmed {
                 Ok(Ok(c)) => c,
+                // The site turned this value away to another page: it has nothing for it. The route stands as it was,
+                // and nothing that page loads is served.
+                Ok(Err(Unlearned::Elsewhere(why))) => {
+                    crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
+                    return Ok(json!({ "how": "elsewhere", "why": why, "route": route_json(&route) }));
+                }
                 Ok(Err(why)) => {
                     let why = format!("the browser's walk for this value learned nothing: {why}");
                     crate::run::served_by_the_browser(&route, false, began.elapsed().as_millis() as u64, Some(why.clone()));
@@ -398,6 +404,8 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         // Nothing done on the page changes these: the agent hears why, as for a plain request refused above.
         Err(Unlearned::Unwalkable(why)) => return Err((StatusCode::BAD_REQUEST, why)),
         Err(Unlearned::Gone(why)) => return Err((StatusCode::BAD_GATEWAY, why)),
+        // The site turned the value away to another page: it has nothing for it, and no route is kept from that page.
+        Err(Unlearned::Elsewhere(why)) => json!({ "how": "elsewhere", "why": why }),
         // The agent gave up on this ask (cancelled it, or hung up): nothing more is opened for it.
         Err(_) if super::mcp::ask_stop().load(std::sync::atomic::Ordering::Relaxed) => {
             return Err((StatusCode::REQUEST_TIMEOUT, agent_browser_core::session::STOPPED.to_string()))
