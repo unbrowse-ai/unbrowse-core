@@ -149,6 +149,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let tab = crate::browse::tab_of(&session);
         let clicks = matches!(verb2.as_str(), "click" | "dblclick");
         let before = if clicks { crate::browse::look(&on, &tab) } else { None };
+        // Where the browsing log ends before the step: the step's own lines (the page it landed on, what a script
+        // sent) are the ones after.
+        let mark = crate::browse::log_mark(&on);
         let done = match (crate::browse::card_fill(&args), crate::browse::vault_fill(&args)) {
             (Some(_), _) => n.key().and_then(|keys| crate::browse::fill_card(&args, named, &who2, &session, keys)),
             (None, Some(_)) => n.key().and_then(|keys| crate::browse::fill_from_vault(&args, named, &who2, &session, keys)),
@@ -186,11 +189,22 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         let came = match &done {
             Ok(_) if clicks || leaves => {
                 let after = crate::browse::look(&on, &tab);
-                crate::browse::came_to(&verb2, if leaves { args.get(1).map(String::as_str) } else { None }, before.as_ref(), after.as_ref())
+                let asked = if leaves { args.get(1).map(String::as_str) } else { None };
+                // The document the tab shows, read from the step's lines; the page asked for when the tab shows none
+                // of the site's (the browser's own page for a site it couldn't reach). A click that loaded no page
+                // has none, and isn't waited on for one.
+                let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
+                let landed = at.and_then(|at| match leaves {
+                    true => crate::browse::step_read(&on, &tab, mark, |lines| crate::browse::landed_in(lines, &at)),
+                    false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
+                });
+                crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
             }
             _ => crate::browse::Came::Done,
         };
-        done.map(|text| (on, text, came))
+        // An eval's note on the requests a script sends is for one that sent some.
+        let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::step_read(&on, &tab, mark, |lines| crate::browse::sent_a_request(lines).then_some(())).is_some();
+        done.map(|text| (on, text, came, sent))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -198,7 +212,7 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
     let on = match &out {
-        Ok((on, _, _)) => Some(on.clone()),
+        Ok((on, ..)) => Some(on.clone()),
         Err(_) => crate::browse::last_site(&session),
     };
     if let (true, Some(on)) = (leaves && !learning, &on) {
@@ -234,18 +248,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         });
     }
     // A step the owner's pause stopped is the pause, not a step that failed.
-    let (on, output, came) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
+    let (on, output, came, sent) = out.map_err(|e| (if e == crate::outcome::PAUSED { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::UNPROCESSABLE_ENTITY }, e))?;
     let mut reply = json!({ "site": on, "output": output });
-    // A step that landed elsewhere than asked, or a click that changed nothing, isn't done: the page needs the owner.
-    if let Some((said, ask)) = needs_owner(&came, &on) {
-        reply["output"] = json!(said);
-        reply["needs_owner"] = json!(true);
-        // A click that changed nothing needs hands the agent hasn't got; a page sent to a sign-in or a check, a person.
-        let outcome = match came {
-            crate::browse::Came::Walled { .. } => crate::outcome::Outcome::NeedsPerson,
-            _ => crate::outcome::Outcome::NeedsHands,
-        };
-        crate::outcome::Said::new(outcome, "browse.came_to").then("unbrowse_browse", json!({ "do": ["ask_owner", ask], "site": on })).put(&mut reply);
+    // A step that landed elsewhere than asked, on a page that isn't there or asks for a person, or a click that
+    // changed nothing, isn't done: the reply says where it landed, and what to do next.
+    if let Some(landed) = came_said(&came, &on) {
+        reply["output"] = json!(landed.said);
+        if landed.needs_owner {
+            reply["needs_owner"] = json!(true);
+        }
+        landed.outcome.put(&mut reply);
     }
     // What this browsing has learned so far, and a route that already does what the page was opened for: from here the
     // agent calls the route, no more clicking through that flow.
@@ -276,8 +288,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if !learned.is_empty() || for_goal.is_some() {
         notes.push("A route does this now: call it with unbrowse_call (route_id, inputs) instead of clicking through the flow again. Ask first when write is true.");
     }
-    if crate::browse::runs_script(&args_said) {
-        notes.push(EVAL_NOTE);
+    if let Some(note) = eval_note(&args_said, sent) {
+        notes.push(note);
     }
     // A page that needs a person may be one the agent can see and finish itself: say so before it asks the owner.
     if reply.get("needs_owner").and_then(|v| v.as_bool()) == Some(true) {
@@ -295,19 +307,68 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
 /// What an `eval`'s reply says: the requests the agent's own script makes are never learned, and what is.
 pub(super) const EVAL_NOTE: &str = "The requests your script makes (a fetch or an XHR of your own) are never learned: a call you wrote isn't the site's own. Drive the page instead (click, fill, press, select) and the call the site's page sends becomes a route.";
 
-/// What the reply says, and what to ask the owner, when a step came to something the owner must do (`browse::came_to`).
-fn needs_owner(came: &crate::browse::Came, site: &str) -> Option<(String, String)> {
-    match came {
-        crate::browse::Came::Done => None,
-        crate::browse::Came::Unchanged => Some((
+/// The note an eval's reply carries: that the requests its script sent are never learned, for a script that sent one
+/// (`sent`, read from the step's lines of the browsing log). A script that sent nothing hears nothing of it.
+pub(super) fn eval_note(args: &[String], sent: bool) -> Option<&'static str> {
+    (crate::browse::runs_script(args) && sent).then_some(EVAL_NOTE)
+}
+
+/// What a step that didn't come to what it asked says: the words in place of the browser's, what it came to with the
+/// call to make next, and whether the page needs the owner.
+pub(super) struct Landed {
+    pub(super) said: String,
+    pub(super) outcome: crate::outcome::Said,
+    pub(super) needs_owner: bool,
+}
+
+/// What the reply says when a step came to something other than done (`browse::came_to_page`): a page that isn't there
+/// is gone, with nothing to do on it; a check for a person is the agent's to try (`unbrowse_challenge`); a sign-in, a
+/// wall or a click that changed nothing needs the owner (`ask_owner`).
+pub(super) fn came_said(came: &crate::browse::Came, site: &str) -> Option<Landed> {
+    use crate::browse::Came;
+    use crate::outcome::{Outcome, Said};
+    let owner = |said: String, outcome: Outcome, from: &'static str, ask: String| Landed {
+        said,
+        outcome: Said::new(outcome, from).then("unbrowse_browse", json!({ "do": ["ask_owner", ask], "site": site })),
+        needs_owner: true,
+    };
+    Some(match came {
+        Came::Done => return None,
+        // A click that changed nothing needs hands the agent hasn't got; a page sent to a sign-in or a check, a person.
+        Came::Unchanged => owner(
             "The click changed nothing: the page is at the same address and shows the same as before. A control that does nothing usually needs a sign-in, so this page needs the owner: ask_owner, then take a snapshot and carry on. Don't click it again.".into(),
+            Outcome::NeedsHands,
+            "browse.came_to",
             format!("sign in to {site}: the page's controls do nothing signed out"),
-        )),
-        crate::browse::Came::Walled { at } => Some((
+        ),
+        Came::Walled { at } => owner(
             format!("The site sent the page to {at} instead of the one asked for, naming it to come back to: a sign-in or a check. The page needs the owner: ask_owner, and the page is yours again once they are done."),
+            Outcome::NeedsPerson,
+            "browse.came_to",
             format!("sign in to {site}: it sent the page to its sign-in"),
-        )),
-    }
+        ),
+        Came::SignIn { at } => owner(
+            format!("The page landed on {at} instead of the one asked for, and it asks for a password: a sign-in. Fill it from the vault when unbrowse_logins lists a login for {site}; else the page needs the owner: ask_owner, and the page is yours again once they are done."),
+            Outcome::NeedsPerson,
+            "browse.landed.sign_in",
+            format!("sign in to {site}: it sent the page to its sign-in"),
+        ),
+        Came::Check { at } => Landed {
+            said: format!("The page landed on {at}, a check that asks for a person, not the page asked for. Try it yourself with unbrowse_challenge (look, then click, drag, type, press, done); what the picture can't settle is the owner's: ask_owner."),
+            outcome: Said::new(Outcome::Challenge, "browse.landed.check").then("unbrowse_challenge", json!({ "action": "look", "site": site })),
+            needs_owner: false,
+        },
+        Came::Gone { status: 0 } => Landed {
+            said: "The page didn't load: the browser got no answer from the site (offline, or an address that doesn't resolve), and shows its own error page. There is nothing on it to drive.".into(),
+            outcome: Said::new(Outcome::Gone, "browse.landed.status"),
+            needs_owner: false,
+        },
+        Came::Gone { status } => Landed {
+            said: format!("The page answered {status}: the site's error page, not the page asked for. There is nothing on it to drive; check the address."),
+            outcome: Said::new(Outcome::Gone, "browse.landed.status"),
+            needs_owner: false,
+        },
+    })
 }
 
 /// The browsing session an agent's command belongs to: its key, and the session it runs in (`session`: the MCP
