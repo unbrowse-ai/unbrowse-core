@@ -3929,6 +3929,13 @@ fn page_turned_away(trace: &Trace, url: &str) -> Option<String> {
     if values.iter().any(|v| lines.iter().filter(|l| l.contains(&v.to_lowercase())).count() >= 2) {
         return None;
     }
+    // Nor did the page it landed on ask for the value by a call of its own: a site that moves its search to another
+    // page, whose script then searches, kept the value. A value turned away is gone from everything after the landing.
+    let landed_at = trace.exchanges.iter().position(|e| std::ptr::eq(e, last)).unwrap_or(0);
+    let sends = |e: &Exchange| values.iter().any(|v| unbrowse_learn::trace::carries_text(e.url.as_str(), v) || e.request_body.as_deref().is_some_and(|b| unbrowse_learn::trace::carries_text(b, v)));
+    if trace.exchanges.iter().skip(landed_at + 1).any(sends) {
+        return None;
+    }
     Some(format!("the site sent the browser to another page ({}) instead of the page for {}, and that page carries none of it: the site has nothing for that value. No answer page came back at all, which is not an answer that lists nothing", last.url.path(), values.join(", ")))
 }
 
@@ -7965,6 +7972,16 @@ mod tests {
         // The page moved and kept the value: the page.
         let kept = Trace { exchanges: vec![main_page(301, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/stays/lisbon", "<html><body>Stays</body></html>")], inputs: vec![] };
         assert_eq!(not_the_page(&kept, "https://stay.example/results?city=lisbon"), None);
+        // Another page, whose own call then searches for the value: the page (the site moved its search there).
+        let moved_search = Trace {
+            exchanges: vec![
+                main_page(302, "https://www.db.example/search?q=replication", ""),
+                main_page(200, "https://search.vendor.example/db", "<html><body><div id=app></div></body></html>"),
+                xhr("https://search.vendor.example/api/db?q=replication&lang=en", r#"{"hits":[{"title":"Replication in depth"},{"title":"Replication howto"}]}"#),
+            ],
+            inputs: vec![],
+        };
+        assert_eq!(not_the_page(&moved_search, "https://www.db.example/search?q=replication"), None, "the page's own call searched for it");
         // Another address, which says the value back: the page.
         let said = "<html><body><h1>Stays in Lisbon</h1><ul><li>Lisbon Old Town flat</li><li>Alfama, Lisbon house</li></ul></body></html>";
         let by_id = Trace { exchanges: vec![main_page(302, "https://stay.example/results?city=lisbon", ""), main_page(200, "https://stay.example/r/88120", said)], inputs: vec![] };
