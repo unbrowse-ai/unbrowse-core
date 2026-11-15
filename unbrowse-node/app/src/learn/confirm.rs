@@ -137,7 +137,7 @@ fn leaves_out(step: &unbrowse_learn::Step, key: &str) -> bool {
 /// (`page::answer_like`), and any other reply as its data or the text it serves as data (`answer::data_of`). So the
 /// route's answer and the walk's are compared by what each said: a reply of JSON lines, or one the page's script
 /// deciphers, reads as what it holds on both sides, never as nothing on the walk's.
-fn as_the_route_reads(route: &Route, e: &Exchange, asked: &[String]) -> Option<serde_json::Value> {
+pub(crate) fn as_the_route_reads(route: &Route, e: &Exchange, asked: &[String]) -> Option<serde_json::Value> {
     let mut e = e.clone();
     if let Some(d) = route.body.as_ref().and_then(|b| b.answer.decode.as_ref()) {
         if let Some(text) = unbrowse_learn::trace::decoded_answer(&d.source, e.response_body.as_deref().unwrap_or_default(), &unbrowse_learn::generated::Environment::default()) {

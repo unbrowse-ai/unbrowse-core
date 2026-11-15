@@ -115,9 +115,13 @@ impl Shown {
     /// `search`) turns up in a vendor's settings and in a page's tabs alike; and a value that is only the site's name
     /// is on every page.
     pub fn says(&self, e: &Exchange) -> bool {
-        let Some(answer) = e.json_body() else { return false };
+        e.json_body().is_some_and(|answer| self.says_of(&answer))
+    }
+
+    /// [`Shown::says`], of an answer in hand: whether one of its values is one the page showed.
+    pub fn says_of(&self, answer: &Value) -> bool {
         let mut values = Vec::new();
-        said(&answer, &mut values);
+        said(answer, &mut values);
         values.into_iter().take(MOST_VALUES).any(|v| {
             let telling = match &v {
                 Said::Figure(_) => true,

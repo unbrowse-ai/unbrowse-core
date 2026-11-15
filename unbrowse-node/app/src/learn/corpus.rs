@@ -62,6 +62,9 @@ pub(super) fn read(url: &str, goal: &str, mut trace: Trace, probes: &[unbrowse_l
         Ok(route) => route,
         Err(why) => return none(why),
     };
+    if let Some(why) = the_walk_found_nothing(&trace, index, &route, url, &query_values) {
+        return none(why);
+    }
     // The fields, as a first call of the route chooses them (`run`): from the answer, by what the caller asked for.
     let asked: Vec<String> = route.inputs.iter().filter(|i| !i.secret && !i.file).filter_map(|i| i.default.clone()).filter(|v| !unbrowse_learn::slots::bound_by_key(v)).collect();
     let fields = picked.own_json().map(|v| unbrowse_learn::fields::defaults_on(&unbrowse_learn::fields::paths(&v), goal, &asked, &route.root)).unwrap_or_default();
