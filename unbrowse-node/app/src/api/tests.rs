@@ -2674,6 +2674,43 @@ fn an_eval_that_sent_nothing_carries_no_request_note() {
     assert_eq!(super::browse::eval_note(&["click".to_string(), "@e2".to_string()], true), None, "only a script's step says it");
 }
 
+/// A step's read of its capture waits for nothing that isn't there: a capture already complete when the command
+/// returns is read once with no pause, whether it holds the landed document or nothing at all; one still being written
+/// is looked at again only while it is, never past `LANDED_WAIT`. The pauses are counted, not timed.
+#[test]
+fn a_step_that_sent_nothing_does_not_wait_for_its_capture() {
+    use crate::browse::{read_while_written, LANDED_WAIT};
+    let page = "https://shop.example/";
+    let complete = [capture_line("Image", "https://shop.example/logo.png", 200, None), capture_line("Document", page, 200, Some("<html></html>"))].join("\n") + "\n";
+    let quiet = capture_line("Image", "https://shop.example/logo.png", 200, None) + "\n";
+    let paused = std::cell::Cell::new(std::time::Duration::ZERO);
+    let pause = |d: std::time::Duration| paused.set(paused.get() + d);
+    // Complete, with the document: found at once.
+    let (found, looks) = read_while_written(|| crate::browse::landed_in(&complete, page), || true, pause);
+    assert!(found.is_some() && looks == 0 && paused.get().is_zero());
+    // Complete, with nothing to find: no pause either.
+    let (found, looks) = read_while_written(|| crate::browse::landed_in(&quiet, page), || false, pause);
+    assert!(found.is_none() && looks == 0 && paused.get().is_zero(), "{looks} looks");
+    // An eval that sent nothing reads the lines once: no request, no note.
+    assert!(!crate::browse::sent_a_request(&quiet));
+    // Still being written, the document lands on the second look: two pauses.
+    let seen = std::cell::Cell::new(0);
+    let (found, looks) = read_while_written(
+        || {
+            seen.set(seen.get() + 1);
+            (seen.get() > 2).then(|| crate::browse::landed_in(&complete, page)).flatten()
+        },
+        || true,
+        pause,
+    );
+    assert!(found.is_some() && looks == 2, "{looks}");
+    // Written for ever and never holding it: bounded.
+    paused.set(std::time::Duration::ZERO);
+    let (found, _) = read_while_written(|| crate::browse::landed_in(&quiet, page), || true, pause);
+    assert!(found.is_none() && paused.get() <= LANDED_WAIT, "{:?}", paused.get());
+    assert!(LANDED_WAIT <= std::time::Duration::from_millis(200));
+}
+
 /// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome
 /// `browser_declined`, what it declined and what would answer it, nothing to install and no route search, and next the
 /// same call letting the browser. Its code is the one an SDK raises for it, as before.

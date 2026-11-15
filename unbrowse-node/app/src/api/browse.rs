@@ -195,15 +195,16 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
                 // has none, and isn't waited on for one.
                 let at = after.as_ref().map(|l| l.url.clone()).or_else(|| asked.map(String::from));
                 let landed = at.and_then(|at| match leaves {
-                    true => crate::browse::step_read(&on, &tab, mark, |lines| crate::browse::landed_in(lines, &at)),
+                    true => crate::browse::landed_read(&on, mark, |lines| crate::browse::landed_in(lines, &at)),
                     false => crate::browse::landed_in(&crate::browse::lines_since(&on, mark), &at),
                 });
                 crate::browse::came_to_page(&verb2, asked, before.as_ref(), after.as_ref(), landed.as_ref())
             }
             _ => crate::browse::Came::Done,
         };
-        // An eval's note on the requests a script sends is for one that sent some.
-        let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::step_read(&on, &tab, mark, |lines| crate::browse::sent_a_request(lines).then_some(())).is_some();
+        // An eval's note on the requests a script sends is for one that sent some: read from the lines written by the
+        // time it returned, with no wait (a request still being written is one its script is still waiting on).
+        let sent = done.is_ok() && crate::browse::runs_script(&args) && crate::browse::sent_a_request(&crate::browse::lines_since(&on, mark));
         done.map(|text| (on, text, came, sent))
     })
     .await

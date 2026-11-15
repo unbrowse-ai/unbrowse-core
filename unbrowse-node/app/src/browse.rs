@@ -2397,18 +2397,45 @@ pub fn lines_since(site: &str, mark: u64) -> String {
     String::from_utf8_lossy(&bytes[..whole]).into_owned()
 }
 
-/// How long a request the browser finished waits before it is written to the log (the browser's `SETTLE`), and a
-/// little more: a step's lines are read again once past it.
-const WRITTEN_WITHIN: std::time::Duration = std::time::Duration::from_millis(900);
+/// The longest a step that navigated waits for its landed document's line, past the moment its command returned: the
+/// program returns once the page has loaded, so the line is there already or being written. It is looked for again
+/// only while the browsing log is still being written (`LOOK_EVERY`), and never past this.
+pub const LANDED_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// What `read` finds in `site`'s lines since `mark`, read again once the browser has written what it finished (a
-/// command of the tab's, which writes what has settled) when it found nothing the first time.
-pub fn step_read<T>(site: &str, tab: &str, mark: u64, read: impl Fn(&str) -> Option<T>) -> Option<T> {
-    read(&lines_since(site, mark)).or_else(|| {
-        std::thread::sleep(WRITTEN_WITHIN);
-        let _ = run(site, Some(tab), &["get", "url"]);
-        read(&lines_since(site, mark))
-    })
+/// How often a step that navigated looks again for its landed document, and how lately the log must have been written
+/// to count as still being written.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// What `read` finds, looked for again (every `LOOK_EVERY`, at most `LANDED_WAIT` in all) only while `writing` says the
+/// log is still being written: a log that is complete when the command returns is read once, and nothing waits. The
+/// answer, and how many times it paused.
+pub fn read_while_written<T>(read: impl Fn() -> Option<T>, mut writing: impl FnMut() -> bool, mut pause: impl FnMut(std::time::Duration)) -> (Option<T>, u32) {
+    let mut looks = 0u32;
+    loop {
+        if let Some(found) = read() {
+            return (Some(found), looks);
+        }
+        if LOOK_EVERY * (looks + 1) > LANDED_WAIT || !writing() {
+            return (None, looks);
+        }
+        pause(LOOK_EVERY);
+        looks += 1;
+    }
+}
+
+/// Whether `site`'s browsing log was written within the last two looks: the browser is still writing what it finished.
+fn log_being_written(site: &str) -> bool {
+    std::fs::metadata(capture_dir().join(format!("{}.jsonl", session_of(site))))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|ago| ago < LOOK_EVERY * 2)
+}
+
+/// What `read` finds in the lines `site`'s browsing log gained since `mark`, for a step that navigated: read when its
+/// command returns, and again only while the log is still being written, for at most `LANDED_WAIT`.
+pub fn landed_read<T>(site: &str, mark: u64, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    read_while_written(|| read(&lines_since(site, mark)), || log_being_written(site), std::thread::sleep).0
 }
 
 /// The site `session` browsed last, if any.
