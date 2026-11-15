@@ -679,6 +679,7 @@ mod tests {
     /// that answers the same for both, or does not answer, says nothing.
     #[test]
     fn a_piece_whose_replacement_is_no_page_is_the_address() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/search/iphone%2015/";
         let in_path = vec![("part0".to_string(), "search".to_string()), ("part1".to_string(), "iphone 15".to_string())];
         let mut site = |address: &str| Some(if address.contains("/search/") { 200 } else { 404 });
@@ -736,6 +737,7 @@ mod tests {
     /// concluded, and the hold is said once.
     #[test]
     fn a_held_second_look_sends_no_made_up_word() {
+        let _old = crate::learn::own_asks::as_the_old_node();
         let graph: unbrowse_learn::Graph = serde_json::from_value(serde_json::json!({
             "provisional": false,
             "steps": [{ "exchange": 0, "method": "GET", "status": 200, "url": "https://shop.example/api/search?q={q}", "needs_browser": false,
