@@ -2544,6 +2544,9 @@ pub enum Came {
     Check { at: String },
     /// The page landed on is another than the one asked for, and asks for a password (`answer::sent_to_sign_in`).
     SignIn { at: String },
+    /// The page asked for, carrying a check for a person among its own content (`challenge::a_page_with_a_check`):
+    /// done, and said to carry it.
+    CarriesCheck { at: String },
 }
 
 /// What a step of `verb` came to: `asked` is the page it opened (for open, goto and navigate), `before` and `after`
@@ -2581,6 +2584,14 @@ pub fn came_to_page(verb: &str, asked: Option<&str>, before: Option<&Look>, afte
         return Came::Gone { status: doc.status };
     }
     if unbrowse_learn::page::a_door(doc.status, body, &doc.url) || unbrowse_learn::challenge::asks_a_person(body, &doc.url) {
+        // The page itself, with a check among its own content (a form with a person check before its submit):
+        // the page asked for, said as carrying a check.
+        if unbrowse_learn::challenge::a_page_with_a_check(body, &doc.url) && doc.status < 400 {
+            return match came_to(verb, asked, before, after) {
+                Came::Done => Came::CarriesCheck { at: doc.url.to_string() },
+                other => other,
+            };
+        }
         return Came::Check { at: doc.url.to_string() };
     }
     if doc.status >= 400 {

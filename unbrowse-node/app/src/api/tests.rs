@@ -2816,6 +2816,22 @@ fn an_open_that_lands_on_a_check_says_challenge() {
     assert!(matches!(came, crate::browse::Came::Check { .. }), "{came:?}");
 }
 
+/// The walk that exposed it: an open of a sign-up form whose check's widget sits among its fields was told "a check
+/// that asks for a person, not the page asked for". A page of the site that asks for what a person types, or links
+/// around its site, and carries a widget is the page asked for, said as carrying a check; a page that is only the
+/// check is still a check.
+#[test]
+fn an_open_of_a_form_with_a_check_on_it_is_the_page() {
+    let page = "https://shop.example/account/register/";
+    let form = "<html><head><title>Create an account</title><script src=\"/app.js\"></script></head><body><h1>Create an account</h1><form><input name=\"email\"><input name=\"username\"><input type=\"password\" name=\"pw\"><div class=\"widget\" data-sitekey=\"0x4AAAAAAAB\"></div><button disabled>Create account</button></form><a href=\"/\">Home</a></body></html>";
+    let (came, said) = landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(form))]);
+    assert_eq!(came, crate::browse::Came::CarriesCheck { at: page.into() });
+    assert!(said.is_none(), "the page, not a landing elsewhere");
+    assert!(super::browse::CARRIES_A_CHECK.contains("unbrowse_challenge"));
+    let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
+    assert_eq!(landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(check))]).0, crate::browse::Came::Check { at: page.into() });
+}
+
 /// An open that lands on another page of the site, which asks for a password, is a sign-in the owner gives: it needs
 /// a person, with ask_owner next and the page marked as needing the owner.
 #[test]
