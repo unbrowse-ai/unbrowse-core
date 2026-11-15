@@ -304,34 +304,9 @@ pub(crate) fn answered_with<'a>(reply: &mut Value, asked: impl IntoIterator<Item
     }
 }
 
-/// Whether an answer lists nothing: the site answered and has nothing for the value. A page read as the answer
-/// (`page::read`: its title, state, text and links) that links nowhere and whose state holds no records; or JSON
-/// (`own_json`'s) with a list and every list in it empty, that says nothing else but the values asked (`asked`, the
-/// request echoed back), counts and flags. An answer with no list says nothing of having one to fill.
-pub(crate) fn lists_nothing(data: &Value, asked: &[&str]) -> bool {
-    let read_page = data.as_object().is_some_and(|o| o.contains_key("links") && o.contains_key("text") && o.keys().all(|k| matches!(k.as_str(), "title" | "state" | "text" | "links")));
-    if read_page {
-        return data["links"].as_array().is_some_and(Vec::is_empty) && (data["state"].is_null() || lists_nothing(&data["state"], asked));
-    }
-    // (lists seen, something said besides the ask)
-    fn walk(v: &Value, asked: &[&str], depth: usize, seen: &mut (usize, bool)) {
-        if depth > 32 || seen.1 {
-            return;
-        }
-        match v {
-            Value::Array(items) => {
-                seen.0 += 1;
-                seen.1 |= !items.is_empty();
-            }
-            Value::Object(o) => o.values().for_each(|x| walk(x, asked, depth + 1, seen)),
-            Value::String(s) => seen.1 |= !s.trim().is_empty() && !asked.iter().any(|a| a.trim().eq_ignore_ascii_case(s.trim())),
-            _ => {}
-        }
-    }
-    let mut seen = (0, false);
-    walk(data, asked, 0, &mut seen);
-    seen.0 > 0 && !seen.1
-}
+/// Whether an answer lists nothing, by the one reader of an empty answer (`answer::lists_nothing`), which a confirming
+/// browse asks too.
+pub(crate) use unbrowse_learn::answer::lists_nothing;
 
 /// Several pages at once: still working while any is pending, answered when any page answered, else what the first
 /// page came to.
