@@ -49,12 +49,6 @@ pub(super) async fn mcp(State(node): State<Arc<Node>>, headers: HeaderMap, Json(
     answer.into_response()
 }
 
-tokio::task_local! {
-    /// The stop flag of the tool call this task answers: set when the agent cancels it (`notifications/cancelled`) or
-    /// its request goes (the connection dropped), and handed to every walk the call starts (`ask_stop`).
-    static ASK_STOP: Arc<std::sync::atomic::AtomicBool>;
-}
-
 /// The tool calls being answered, by the client's session and the call's id, with their stop flags: what a
 /// `notifications/cancelled` names. A client that sends no session is one session of its own.
 static ASKS: std::sync::Mutex<Vec<((String, String), Arc<std::sync::atomic::AtomicBool>)>> = std::sync::Mutex::new(Vec::new());
@@ -64,9 +58,11 @@ fn ask_key(headers: &HeaderMap, id: &Value) -> (String, String) {
     (session, id.to_string())
 }
 
-/// The stop flag of the ask this task works for: the tool call's, or, outside one, a flag of its own nobody sets.
+/// The stop flag of the ask this task works for (`asks::current`): the tool call's, set when the agent cancels it
+/// (`notifications/cancelled`) or its request goes (the connection dropped), and handed to every walk the call starts;
+/// or, outside one, a flag of its own nobody sets.
 pub(super) fn ask_stop() -> Arc<std::sync::atomic::AtomicBool> {
-    ASK_STOP.try_with(|s| s.clone()).unwrap_or_default()
+    super::asks::current().map(|a| a.stop.clone()).unwrap_or_default()
 }
 
 /// Sets an ask's stop flag when dropped unanswered: an agent that hangs up drops the request's future, and the work it
@@ -148,13 +144,20 @@ pub(super) async fn mcp_answer(node: Arc<Node>, headers: &HeaderMap, msg: Value)
             if let Some(k) = missing_arg(p, &args) {
                 return err(-32602, format!("{name} needs {k}"));
             }
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ask = super::asks::Ask::begin(p.tool);
+            let stop = ask.stop.clone();
             let key = ask_key(headers, &id);
             ASKS.lock().unwrap_or_else(|p| p.into_inner()).push((key.clone(), stop.clone()));
-            let unanswered = StopsUnlessAnswered(Some(stop.clone()));
-            let r = ASK_STOP.scope(stop.clone(), run_primitive(p, &node, &a, args, p.tool)).await;
-            unanswered.answered();
-            ASKS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, s)| !(*k == key && Arc::ptr_eq(s, &stop)));
+            /// Takes the call off `ASKS` however it ends, answered or dropped.
+            struct Listed((String, String), Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Listed {
+                fn drop(&mut self) {
+                    ASKS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, s)| !(*k == self.0 && Arc::ptr_eq(s, &self.1)));
+                }
+            }
+            let listed = Listed(key, stop);
+            let r = run_as_ask(p, &node, &a, args, p.tool, ask).await;
+            drop(listed);
             match r {
                 // A reply that carries a picture of a page is given to the agent as an MCP image content block beside
                 // its text: the agent's own model looks at it (`unbrowse_challenge`).

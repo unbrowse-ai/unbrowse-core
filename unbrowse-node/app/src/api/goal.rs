@@ -1536,7 +1536,7 @@ pub(super) async fn do_walk(node: &Arc<Node>, a: &Agent, url: String, goal: Stri
         if !cfg!(test) {
             let (n, walk, id, url, goal) = (node.clone(), view.walk.clone(), route.id.clone(), url.clone(), if goal.trim().is_empty() { route.what.clone() } else { goal.clone() });
             learn::verification_begins(&url);
-            std::thread::spawn(move || learn::hold_picked(&n.walks, &walk, &id, &url, &goal));
+            super::asks::spawn_behind("hold_picked", move || learn::hold_picked(&n.walks, &walk, &id, &url, &goal));
         }
     }
     Ok(out)
@@ -1570,7 +1570,8 @@ pub(super) async fn learn_page(node: &Arc<Node>, who: &str, url: &str, goal: &st
     if !cfg!(test) && !learn::own_asks::held_at(learn::own_asks::Ask::SecondLook, "api::goal::learn_page") {
         let (n, who, url, goal, first) = (node.clone(), asked_by, page, wanted, route.clone());
         learn::verification_begins(&url);
-        std::thread::spawn(move || {
+        // Work of this ask behind its reply (`asks::spawn_behind`), its walks ending on the ask's stop flag.
+        super::asks::spawn_behind("second_look", move || {
             // The first answer goes first. The route was learned for an ask that is being answered now, and a route
             // that runs through the site's one browser found it held by this second walk: the answer timed out behind
             // the experiment it was meant not to wait for. Bounded, so a route nobody calls is still checked.

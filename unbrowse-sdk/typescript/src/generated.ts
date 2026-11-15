@@ -152,6 +152,7 @@ export type BrowseReply = {
   outcome?: Outcome;
   outcome_from?: string;
   next?: Next;
+  ask?: string;
 };
 export type BrowserFound = { name: string; path: string; downloaded: boolean };
 export type BrowserState = "present" | "missing" | "installing";
@@ -187,6 +188,7 @@ export type CallResult = {
   outcome?: Outcome;
   outcome_from?: string;
   next?: Next;
+  ask?: string;
   network?: {
     entry_id: string;
     content_id: string;
@@ -252,6 +254,7 @@ export type ChallengeReply = {
   outcome?: Outcome;
   outcome_from?: string;
   next?: Next;
+  ask?: string;
 };
 export type Checked = { route: string; entry: string; claim: string | null; stake: RouteStake };
 export type Cut = { at: string; kept: number; total: number; unit: "items" | "chars" };
@@ -278,6 +281,7 @@ export type DoResult =
       outcome?: Outcome;
       outcome_from?: string;
       next?: Next;
+      ask?: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -292,6 +296,7 @@ export type DoResult =
       outcome?: Outcome;
       outcome_from?: string;
       next?: Next;
+      ask?: string;
     }
   | {
       how: "browse";
@@ -302,6 +307,7 @@ export type DoResult =
       outcome?: Outcome;
       outcome_from?: string;
       next: Next;
+      ask?: string;
       route_failed?: RouteFailure;
       network_skipped?: NetworkSkipped;
       network_offers?: NetworkOffers;
@@ -318,6 +324,7 @@ export type DoResult =
       outcome?: Outcome;
       outcome_from?: string;
       next?: Next;
+      ask?: string;
     };
 export type DomainProof = {
   domain: string;
