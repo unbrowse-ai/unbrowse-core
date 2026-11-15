@@ -8,7 +8,19 @@ use super::*;
 
 /// The MCP tools: the primitives, as MCP lists them.
 pub(super) fn tools() -> Value {
-    Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": (p.schema)() })).collect())
+    Value::Array(PRIMITIVES.iter().map(|p| json!({ "name": p.tool, "description": p.description, "inputSchema": listed((p.schema)()) })).collect())
+}
+
+/// A primitive's input as a model's tool schema takes it: without a combinator at its top level (`anyOf`, `oneOf`,
+/// `allOf`), which the Anthropic API refuses there (OpenAI's strict mode too). What one said (a call has a goal or an
+/// ask) is checked where the call is answered, and the SDKs and plugins read it from the manifest.
+pub(crate) fn listed(mut schema: Value) -> Value {
+    if let Some(o) = schema.as_object_mut() {
+        for k in ["anyOf", "oneOf", "allOf"] {
+            o.remove(k);
+        }
+    }
+    schema
 }
 
 /// A tool's object of values, each as a string (a number sent bare is its text).

@@ -2816,6 +2816,22 @@ fn an_open_that_lands_on_a_check_says_challenge() {
     assert!(matches!(came, crate::browse::Came::Check { .. }), "{came:?}");
 }
 
+/// The walk that exposed it: an open of a sign-up form whose check's widget sits among its fields was told "a check
+/// that asks for a person, not the page asked for". A page of the site that asks for what a person types, or links
+/// around its site, and carries a widget is the page asked for, said as carrying a check; a page that is only the
+/// check is still a check.
+#[test]
+fn an_open_of_a_form_with_a_check_on_it_is_the_page() {
+    let page = "https://shop.example/account/register/";
+    let form = "<html><head><title>Create an account</title><script src=\"/app.js\"></script></head><body><h1>Create an account</h1><form><input name=\"email\"><input name=\"username\"><input type=\"password\" name=\"pw\"><div class=\"widget\" data-sitekey=\"0x4AAAAAAAB\"></div><button disabled>Create account</button></form><a href=\"/\">Home</a></body></html>";
+    let (came, said) = landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(form))]);
+    assert_eq!(came, crate::browse::Came::CarriesCheck { at: page.into() });
+    assert!(said.is_none(), "the page, not a landing elsewhere");
+    assert!(super::browse::CARRIES_A_CHECK.contains("unbrowse_challenge"));
+    let check = "<html><head><title>One moment</title><script src=\"/check.js\"></script></head><body><div class=\"box\" data-sitekey=\"0x4AAAAAAAB\"></div></body></html>";
+    assert_eq!(landed_reply("open", Some(page), Some(page), &[capture_line("Document", page, 200, Some(check))]).0, crate::browse::Came::Check { at: page.into() });
+}
+
 /// An open that lands on another page of the site, which asks for a password, is a sign-in the owner gives: it needs
 /// a person, with ask_owner next and the page marked as needing the owner.
 #[test]
@@ -2937,6 +2953,33 @@ fn a_script_hears_only_of_its_own_tabs_requests() {
     assert!(!crate::browse::sent_a_request_in(&line(Some("ua")), "ub"), "another tab's");
     assert!(!crate::browse::sent_a_request_in(&(doc("ub") + &line(None)), "ub"), "a frame's");
     assert!(crate::browse::sent_a_request_in(&line(None), "ub"), "a program that names no tab: as before");
+}
+
+/// The run that exposed it: on a machine whose runtime can't hold page code, a page-signed route's new value was
+/// served by the browser, and the reply said nothing of why (a call of the same route says `held_back`). A reply the
+/// browser served for a route that needs the page's code says the sandbox's reader beside it; one whose route needs
+/// none, or a machine whose runtime holds it, says nothing.
+#[test]
+fn a_browser_served_answer_says_the_sandbox_held_back() {
+    use unbrowse_learn::sandbox::Unheld;
+    let held = super::goal::held_back_beside(true, Some(Unheld::TooOld)).expect("said");
+    assert_eq!(held["outcome_from"], "sandbox.too_old");
+    assert!(held["owner_can"].as_str().unwrap().contains("Node 25 or later"), "{held}");
+    assert!(super::goal::held_back_beside(false, Some(Unheld::TooOld)).is_none());
+    assert!(super::goal::held_back_beside(true, None).is_none());
+}
+
+/// cf0983df made `goal` optional so an `ask` alone collects, and the plugins' check of a call missing its argument went
+/// with it. The schema says "goal or ask" (`anyOf`), which the SDKs and plugins read; the MCP server lists no
+/// combinator at a tool schema's top level, which a model's API refuses.
+#[test]
+fn do_needs_a_goal_or_an_ask_and_the_listed_schema_takes_no_combinator() {
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    assert_eq!((p.schema)()["anyOf"], json!([{ "required": ["goal"] }, { "required": ["ask"] }]));
+    for t in super::mcp::tools().as_array().unwrap() {
+        let schema = t["inputSchema"].as_object().unwrap();
+        assert!(["anyOf", "oneOf", "allOf"].iter().all(|k| !schema.contains_key(*k)), "{}", t["name"]);
+    }
 }
 
 /// A call that said `browser: never` for a page only the browser can answer is told it declined the browser: outcome

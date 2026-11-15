@@ -338,6 +338,9 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     if unfillable {
         notes.push(NO_FILL_AFTER_A_SCRIPT);
     }
+    if matches!(came, crate::browse::Came::CarriesCheck { .. }) {
+        notes.push(CARRIES_A_CHECK);
+    }
     let sign_up = sign_up_note(&kept, &waiting);
     if let Some(said) = &sign_up {
         notes.push(said.as_str());
@@ -354,6 +357,10 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     }
     Ok(reply)
 }
+
+/// What an open of a page that carries a check for a person among its own content says: it is the page, and the check
+/// is met when it stands in the way, with unbrowse_challenge.
+pub(super) const CARRIES_A_CHECK: &str = "This page carries a check for a person (a widget among its own fields): it is the page asked for. Fill and click as usual; when the check stands in the way (a submit stays disabled, or the check opens), meet it with unbrowse_challenge (look, click, done) before ask_owner.";
 
 /// What the reply to the first script in a tab says: the tab takes no vault fill from then on, and the order that keeps
 /// one possible (`browse::no_secret_after_a_script`).
@@ -412,7 +419,7 @@ pub(super) fn came_said(came: &crate::browse::Came, site: &str, can_ask: bool) -
         },
     };
     Some(match came {
-        Came::Done => return None,
+        Came::Done | Came::CarriesCheck { .. } => return None,
         // A click that changed nothing needs hands the agent hasn't got; a page sent to a sign-in or a check, a person.
         Came::Unchanged => owner(
             "The click changed nothing: the page is at the same address and shows the same as before. A control that does nothing usually needs a sign-in, so this page needs the owner: ask_owner, then take a snapshot and carry on. Don't click it again.".into(),

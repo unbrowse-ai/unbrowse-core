@@ -1773,17 +1773,34 @@ fn wait_for_sign_up(site: &str, tab: &str, r: &crate::vault::Ref, secret: &str, 
     ups.push(SignUp { site: site.into(), tab: tab.into(), r: r.clone(), secret: secret.into(), who: who.into(), mark, answered: false });
 }
 
-/// What the site's answer to a sign-up said, read from the browsing log's lines: `Some(true)` when the last request
-/// that carried the new password (as itself, or as its login's name, as the walk record writes it) was answered with
-/// success (below 400), `Some(false)` when it was refused, `None` when no request carried it.
+/// What the site's answer to a sign-up said, read from the browsing log's lines: `Some(true)` when the last answer to
+/// the sign-up was a success (below 400), `Some(false)` when it was a refusal, `None` when there is none yet. The
+/// sign-up is each request that carried the new password (as itself, or as its login's name, as the walk record writes
+/// it), and any later one of the same method to the same address: a door that held the sign-up sends it again once
+/// it lets the browser through, and the log need not hold that request's body. A door's own page (`page::a_door`) is
+/// no answer either way: the site has not said yet.
 fn sign_up_answer(lines: &str, carried: &[String]) -> Option<bool> {
-    exchange_lines(lines)
-        .filter(|(_, v)| {
-            let request = v.pointer("/entry/request").map(|r| r.to_string()).unwrap_or_default();
-            carried.iter().any(|c| unbrowse_learn::trace::carries_text(&request, c))
-        })
-        .map(|(_, v)| v.pointer("/entry/response/status").and_then(|s| s.as_u64()).is_some_and(|s| (200..400).contains(&s)))
-        .last()
+    let mut sent: Vec<(String, String)> = Vec::new();
+    let mut answer = None;
+    for (_, v) in exchange_lines(lines) {
+        let request = v.pointer("/entry/request").map(|r| r.to_string()).unwrap_or_default();
+        let method = v.pointer("/entry/request/method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+        let url = v.pointer("/entry/request/url").and_then(|u| u.as_str()).unwrap_or_default().to_string();
+        let carries = carried.iter().any(|c| unbrowse_learn::trace::carries_text(&request, c));
+        if carries && !sent.contains(&(method.clone(), url.clone())) {
+            sent.push((method.clone(), url.clone()));
+        }
+        if !(carries || (method != "GET" && sent.contains(&(method, url.clone())))) {
+            continue;
+        }
+        let status = v.pointer("/entry/response/status").and_then(|s| s.as_u64()).unwrap_or(0) as u16;
+        let body = v.pointer("/entry/response/content/text").and_then(|t| t.as_str()).unwrap_or_default();
+        let door = url::Url::parse(&url).is_ok_and(|at| unbrowse_learn::page::a_door(status, body, &at));
+        if !door && status != 0 {
+            answer = Some((200..400).contains(&status));
+        }
+    }
+    answer
 }
 
 /// Keeps every login a `vault:new:` fill made on `site` that the site has accepted: a request that carried its
@@ -2559,6 +2576,9 @@ pub enum Came {
     Check { at: String },
     /// The page landed on is another than the one asked for, and asks for a password (`answer::sent_to_sign_in`).
     SignIn { at: String },
+    /// The page asked for, carrying a check for a person among its own content (`challenge::a_page_with_a_check`):
+    /// done, and said to carry it.
+    CarriesCheck { at: String },
 }
 
 /// What a step of `verb` came to: `asked` is the page it opened (for open, goto and navigate), `before` and `after`
@@ -2596,6 +2616,14 @@ pub fn came_to_page(verb: &str, asked: Option<&str>, before: Option<&Look>, afte
         return Came::Gone { status: doc.status };
     }
     if unbrowse_learn::page::a_door(doc.status, body, &doc.url) || unbrowse_learn::challenge::asks_a_person(body, &doc.url) {
+        // The page itself, with a check among its own content (a form with a person check before its submit):
+        // the page asked for, said as carrying a check.
+        if unbrowse_learn::challenge::a_page_with_a_check(body, &doc.url) && doc.status < 400 {
+            return match came_to(verb, asked, before, after) {
+                Came::Done => Came::CarriesCheck { at: doc.url.to_string() },
+                other => other,
+            };
+        }
         return Came::Check { at: doc.url.to_string() };
     }
     if doc.status >= 400 {
@@ -4202,6 +4230,16 @@ mod order_tests {
         assert_eq!(sign_ups_accepted(site, |_| Some(false), keep), vec!["vault:signup-accept.example:me".to_string()]);
         assert_eq!(*kept.borrow(), vec![("vault:signup-accept.example:me".to_string(), "agent".to_string())]);
         assert!(sign_ups_waiting(site).is_empty() && sign_ups_accepted(site, |_| Some(false), keep).is_empty(), "kept once");
+        // The run that exposed it: the site answered the sign-up with a door that only runs its own code, then the
+        // door sent the same request again (its body not in the log) and the site answered it 303. The door's page is
+        // no answer; the request sent again to the same address is the sign-up's answer.
+        let door = |body: &str| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST", "postData": { "text": body } }, "response": { "status": 200, "content": { "mimeType": "text/html", "text": "<html><head><title>One moment</title></head><body><noscript>Please enable JavaScript to proceed.</noscript><script>document.body.appendChild(document.createElement('script')).src='/_x/script.js'</script></body></html>" } } } }));
+        let again = |status: u64| format!("{}\n", serde_json::json!({ "type": "exchange", "resourceType": "Document", "entry": { "request": { "url": "https://signup-accept.example/account/register", "method": "POST" }, "response": { "status": status } } }));
+        let held = "user=other&password=vault:signup-accept.example:other";
+        assert_eq!(sign_up_answer(&door(held), &["vault:signup-accept.example:other".into()]), None, "a door's page says nothing yet");
+        assert_eq!(sign_up_answer(&(door(held) + &again(303)), &["vault:signup-accept.example:other".into()]), Some(true), "sent again past the door: accepted");
+        assert_eq!(sign_up_answer(&(door(held) + &again(400)), &["vault:signup-accept.example:other".into()]), Some(false));
+        assert_eq!(sign_up_answer(&again(303), &["vault:signup-accept.example:other".into()]), None, "a request that never carried it is not its answer");
         // A sign-up never accepted before the site's browser closed made no account: nothing is kept after.
         wait_for_sign_up(site, "t-s2", &crate::vault::Ref::parse("vault:new:signup-accept.example:other").unwrap(), "Other-Pass-9921", "agent", log_mark(site));
         scripts_closed_with(site, None, || Some(0));
