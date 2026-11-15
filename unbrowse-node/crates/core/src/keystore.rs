@@ -271,9 +271,92 @@ impl KeyStore for MemoryStore {
     }
 }
 
+/// A store whose key is read once a run and then held in memory: the node seals every vault secret under the root key,
+/// and a keystore that asks the owner for each read (the Keychain, for a build that isn't granted "Always Allow")
+/// would ask on every request. One read of the item is one prompt at most. A key the node itself sets is held as set;
+/// one changed by another program is read at the next start. The seed words are read each time they are asked for,
+/// which only the owner does.
+pub struct Remembered<S> {
+    inner: S,
+    key: Mutex<Option<Zeroizing<Vec<u8>>>>,
+}
+
+impl<S> Remembered<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner, key: Mutex::new(None) }
+    }
+}
+
+impl<S: KeyStore> KeyStore for Remembered<S> {
+    fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        let mut held = self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = held.as_ref() {
+            return Ok(Some(key.clone()));
+        }
+        let read = self.inner.get()?;
+        held.clone_from(&read);
+        Ok(read)
+    }
+
+    fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+        let mut held = self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner.set(secret)?;
+        *held = Some(Zeroizing::new(secret.to_vec()));
+        Ok(())
+    }
+
+    fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        self.inner.seed()
+    }
+
+    fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+        self.inner.set_seed(entropy)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that counts its reads, as the Keychain could ask the owner at each.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemoryStore,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyStore for Counting {
+        fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get()
+        }
+        fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
+            self.inner.set(secret)
+        }
+        fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+            self.inner.seed()
+        }
+        fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
+            self.inner.set_seed(entropy)
+        }
+    }
+
+    /// The root key is read from its item once a run, however many requests use it, and a key the node sets is the one
+    /// it holds from then on. No key yet is not held: the first run's key is read once it is made.
+    #[test]
+    fn the_root_key_is_read_once_a_run() {
+        let store = Remembered::new(Counting::default());
+        assert!(store.get().unwrap().is_none());
+        store.inner.inner.set(&[1u8; 32]).unwrap();
+        for _ in 0..50 {
+            assert_eq!(store.get().unwrap().unwrap().as_slice(), [1u8; 32]);
+        }
+        assert_eq!(store.inner.reads.load(std::sync::atomic::Ordering::SeqCst), 2, "once with none there, once for the key");
+        store.set(&[2u8; 32]).unwrap();
+        assert_eq!(store.get().unwrap().unwrap().as_slice(), [2u8; 32]);
+        assert_eq!(store.inner.inner.get().unwrap().unwrap().as_slice(), [2u8; 32], "written through");
+        assert_eq!(store.inner.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     #[test]
     #[cfg(unix)]

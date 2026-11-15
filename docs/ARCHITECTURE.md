@@ -276,7 +276,7 @@ the one step past it: `unbrowse-node vault move <site>`, approving the one promp
 
 *Who reads what.* Listings (`unbrowse_logins`, the window's vault screen, `vault list`) read the indexes only
 (`vault.json`, `cards.json`). Hiding a site's passwords reads that site's logins only, once a run. Filling reads the
-one login or card it fills. Starting the node reads
+one login or card it fills. The root key is read from the keystore once a run (`Remembered`). Starting the node reads
 no secret from the keystore: the pass that forgets card codes the owner didn't choose to keep reads sealed cards only,
 and a card moved later loses its code as it is sealed.
 
