@@ -551,6 +551,9 @@ pub enum Need {
     Walk,
     /// Browsing by hand: the browser program, driving a Chromium.
     Hands,
+    /// A walk that serves a value a route learned from one sighting was not learned on, the route compared beside it
+    /// (`learn::confirm`): a route answers the page, and the browser confirms it. A walk's parts.
+    Confirm,
 }
 
 /// The parts `need` lacks now: `program`, `chromium`.
@@ -658,6 +661,7 @@ impl Missing {
         let what = match need {
             Need::Walk => "no route answers it, and the page has to be walked in the node's browser to learn the call that does",
             Need::Hands => "the page needs clicks or typing in the node's browser",
+            Need::Confirm => "a route answers this page, learned from one sighting, and a value it was not learned on is served by the node's browser with the route compared beside it, so a route that answers another value's records is never handed over as this one's",
         };
         Missing {
             message: format!("this needs the node's browser, and the call said browser: never, so the node opened none: {what}. The same call with browser: \"auto\" lets it use the browser"),
@@ -981,6 +985,19 @@ mod tests {
 
 #[cfg(test)]
 mod profile_tests {
+    /// The run that exposed it: a page whose route was learned from one sighting, asked a new value with
+    /// `browser: never`, was told "no route answers it, and the page has to be walked to learn the call": a route
+    /// did answer it. A declined confirming walk says a route answers the page and why the browser was wanted.
+    #[test]
+    fn a_declined_confirm_says_a_route_answers_the_page() {
+        use super::{lacking, Missing, Need};
+        let confirm = Missing::declined(Need::Confirm).message;
+        assert!(confirm.contains("a route answers this page") && confirm.contains("browser: \"auto\""), "{confirm}");
+        assert!(!confirm.contains("no route answers it"), "{confirm}");
+        assert!(Missing::declined(Need::Walk).message.contains("no route answers it"));
+        assert_eq!(lacking(Need::Confirm), lacking(Need::Walk), "a walk's parts");
+    }
+
 
     /// A panic in a fetch is a failed fetch: the window says so, and it can be tried again.
     #[test]
