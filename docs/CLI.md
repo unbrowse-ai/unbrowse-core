@@ -45,6 +45,43 @@ Exit codes: 0 done, 1 failed (the reason on stderr), 2 a usage error (the usage 
 doesn't know is not a usage error: `main()` falls through to starting the node, so a typo, or `agent` without `new`,
 starts a node rather than printing usage. Within a command, a subcommand it doesn't know prints the usage line.
 
+### What the node asks of a site, and the switches that bring the old asks back
+
+Since 15 November the node asks a site nothing nobody asked for: browsing is the only fallback. A route learned from
+one sighting answers its first new value through the browser, a walk of the agent's own page, with the route called
+once beside it and compared (`learn/confirm.rs`); the walk is the route's second sighting. The learner writes routes by
+example from those walks (`UNBROWSE_LEARN_BY_EXAMPLE`) and a call runs the body it was learned as
+(`UNBROWSE_FILL_BODY`). The A/B behind this is in REBUILD §12. The old behaviour is kept for one release, behind one
+scheme (`app/src/learn/own_asks.rs`):
+
+| Family (log name) | What it asks | Default | Back on |
+|---|---|---|---|
+| `second-look` | a second walk of a just-learned page behind the reply | held | `UNBROWSE_OWN_ASKS=second-look` |
+| `nonsense` | a made-up value sent to see whether a call hears its caller | held | `…=nonsense` |
+| `shrink` | leave-one-out asks for the least of a chain the site still answers | held | `…=shrink` |
+| `try` | the page's controls tried in a browser behind a route | held | `…=try` |
+| `paging` | a next page asked to learn how a route reads on | held | `…=paging` |
+| `recheck` | the route asked its own value again at call time | held | `…=recheck` |
+| `heal` | a failed call's own refetch, sign-in or re-walk | held | `…=heal` |
+| `again` | an empty read sent again at once | held | `…=again` |
+| `page-values` | the page's other values sent to a route learned without a browser | held | `…=page-values` |
+| `rewalk` | the page walked once more when the agent's walk ended before the page asked for anything | **runs** | — |
+| `setups` | the owner's own choice on a site (a store, a region, a sign-in) made again where the site asks it again | **runs** | — |
+
+`rewalk` and `setups` run because they serve the agent's own request: a walk that ended before the page asked for
+its data has not answered the agent yet, and a choice the owner made is the owner's answer to the site's question, not
+a probe. The rule is "nothing nobody asked for", not "never twice". When they run, the node's log says
+`   [own-ask] for the agent's request: <family> at <function>`, so the x-ray and the harness do not count them as the
+node's own; a held ask says `   [own-ask] held: <family> at <function>`.
+
+- `UNBROWSE_OWN_ASKS=<family>,<family>` asks those families again; `all` asks every one.
+- `UNBROWSE_NO_<FAMILY>=0` asks one family again; `=1` holds it whatever else is set (the A/B's names, kept).
+- `UNBROWSE_CONFIRM_BY_USE=0` serves a route of one sighting by its call, with no confirming browse.
+- `UNBROWSE_ARM_A=1` is the old node whole: every family asked, no confirming browse. The scratch node's `ARM_A=1`
+  and `ARM_B=1`, and the matrix's `MATRIX_ARM=a|b`, run the two arms of the A/B.
+- `UNBROWSE_LEARN_BY_EXAMPLE=0` learns by the classifier alone; `UNBROWSE_FILL_BODY=0` builds a call's request the
+  old way.
+
 ---
 
 ## 2. `unbrowse-node` commands
