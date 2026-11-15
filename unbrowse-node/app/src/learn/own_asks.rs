@@ -14,6 +14,15 @@
 //!   session, a sign-in, a browser's walk of the page and the call made again on what it found
 //!   (`RouteClient::call_with_ledger`, told by `RouteClient::holding_the_heal`). Held, the call fails as it failed, and
 //!   the ask goes on to the browser as any failed call's does.
+//! - `UNBROWSE_NO_AGAIN`: a read that came back with nothing in it sent again at once, the same call
+//!   (`api::goal::came_back_empty`). Held, the empty answer is the call's answer.
+//! - `UNBROWSE_NO_PAGE_VALUES`: the page's own other values sent to a route just learned without a browser, to see
+//!   whether it hears its caller (`api::goal::deaf_to`).
+//! - `UNBROWSE_NO_REWALK`: the page walked once more, warm, when the agent's walk ended before the page asked for
+//!   anything (`learn::learn_goal_from`). The agent's own request is not yet answered there, so arm B keeps it.
+//! - `UNBROWSE_NO_SETUPS`: a choice the owner made on the site (a store, a region, a sign-in) made again because the
+//!   site asks it again, during a learn (`setups::run`) or at call time (`setups::earn`). It serves the agent's own
+//!   request with the owner's own answer, so arm B keeps it.
 //!
 //! Beside them, `UNBROWSE_CONFIRM_BY_USE` is the serving path arm B is measured on: a route learned from one sighting
 //! answers its first ask for a new value through the browser, the route called once beside it (`confirm`).
@@ -31,12 +40,16 @@ pub enum Ask {
     Paging,
     Recheck,
     Heal,
+    Again,
+    PageValues,
+    Rewalk,
+    Setups,
 }
 
 impl Ask {
     /// Every family a switch holds.
     #[cfg(test)]
-    pub const EVERY: [Ask; 7] = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try, Ask::Paging, Ask::Recheck, Ask::Heal];
+    pub const EVERY: [Ask; 11] = [Ask::SecondLook, Ask::Nonsense, Ask::Shrink, Ask::Try, Ask::Paging, Ask::Recheck, Ask::Heal, Ask::Again, Ask::PageValues, Ask::Rewalk, Ask::Setups];
 
     /// The environment switch that holds this family.
     pub fn switch(self) -> &'static str {
@@ -48,6 +61,10 @@ impl Ask {
             Ask::Paging => "UNBROWSE_NO_PAGING",
             Ask::Recheck => "UNBROWSE_NO_RECHECK",
             Ask::Heal => "UNBROWSE_NO_HEAL",
+            Ask::Again => "UNBROWSE_NO_AGAIN",
+            Ask::PageValues => "UNBROWSE_NO_PAGE_VALUES",
+            Ask::Rewalk => "UNBROWSE_NO_REWALK",
+            Ask::Setups => "UNBROWSE_NO_SETUPS",
         }
     }
 
@@ -61,6 +78,10 @@ impl Ask {
             Ask::Paging => "paging",
             Ask::Recheck => "recheck",
             Ask::Heal => "heal",
+            Ask::Again => "again",
+            Ask::PageValues => "page-values",
+            Ask::Rewalk => "rewalk",
+            Ask::Setups => "setups",
         }
     }
 }

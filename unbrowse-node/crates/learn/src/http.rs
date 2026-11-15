@@ -472,6 +472,11 @@ impl ChromeFetch {
             let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
             eprintln!("[wire] {} {} headers={names:?} body={}b", req.method, req.url, req.body.as_ref().map_or(0, |b| b.len()));
         }
+        // A read of kept walks or kept routes (`offline`) asks no site: refused before a connection is opened.
+        if OFFLINE.with(std::cell::Cell::get) {
+            return Err(ReplayError::Refused(OFFLINE_WHY.into()));
+        }
+        SENT_HERE.with(|n| n.set(n.get() + 1));
         let resp = self.shared.rt.block_on(builder.send()).map_err(|e| match crate::egress::refusal_in(&e) {
             // The resolver refused the address before a connection was made: nothing was sent.
             Some(why) => ReplayError::Refused(why),
@@ -535,6 +540,37 @@ impl ChromeFetch {
 /// The requests this process has put on the wire and been answered for, the ones a sent log has a line each for
 /// (`UNBROWSE_SENT_LOG`), counted whether or not one is kept: the difference across a stretch of work is what it sent.
 static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this thread is reading kept walks or kept routes (`offline`): every request is refused unsent.
+    static OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Requests this thread handed to the wire, refused ones not counted (`sent_here`).
+    static SENT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Why a request made while `offline` was not sent.
+pub const OFFLINE_WHY: &str = "offline: a read of kept walks or kept routes asks no site";
+
+/// Holds this thread offline while it lives (`offline`).
+pub struct Offline(bool);
+
+impl Drop for Offline {
+    fn drop(&mut self) {
+        OFFLINE.with(|o| o.set(self.0));
+    }
+}
+
+/// Holds this thread offline until the guard is dropped: every request it makes is refused before a connection is
+/// opened (`OFFLINE_WHY`), so a read of a corpus, the lab's walks or a node's kept routes reaches no site by
+/// construction, whatever the learn's own settings ask of a site. The first line of every such test.
+pub fn offline() -> Offline {
+    Offline(OFFLINE.with(|o| o.replace(true)))
+}
+
+/// The requests this thread has handed to the wire so far: what a stretch of work on one thread sent.
+pub fn sent_here() -> u64 {
+    SENT_HERE.with(std::cell::Cell::get)
+}
 
 /// The requests this process has sent so far and been answered for (`SENT`), across every thread.
 pub fn sent_so_far() -> u64 {

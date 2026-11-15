@@ -285,6 +285,99 @@ pub fn text_answer(content_type: &str, body: &str) -> Option<Value> {
     text.then(|| serde_json::json!({ "content_type": if ct.is_empty() { "text/plain".to_string() } else { ct.clone() }, "text": body }))
 }
 
+/// The records of a markup text a site serves as data (a feed, an XML list): its repeated element, the one that
+/// holds elements of its own and occurs most (the outermost of equals), each occurrence read as its child elements'
+/// texts by name (an empty child's `href`, as a link written as an attribute). A text of one line reads as one of many
+/// lines. `{"records": [...]}`; None where no element with children repeats.
+pub fn markup_records(text: &str) -> Option<Value> {
+    let tags = markup_tags(text);
+    // (name, start of each occurrence's content, end), for elements that open and close.
+    let mut spans: std::collections::BTreeMap<String, Vec<(usize, usize, usize)>> = Default::default();
+    let mut open: Vec<(String, usize, usize)> = Vec::new();
+    for t in &tags {
+        match t.kind {
+            Tag::Open => open.push((t.name.clone(), t.end, t.start)),
+            Tag::Close => {
+                if let Some(at) = open.iter().rposition(|(n, _, _)| *n == t.name) {
+                    let (name, from, first) = open.remove(at);
+                    open.truncate(at);
+                    spans.entry(name).or_default().push((from, t.start, first));
+                }
+            }
+            Tag::Empty => {}
+        }
+    }
+    let holds = |&(from, to, _): &(usize, usize, usize)| tags.iter().any(|t| t.start >= from && t.end <= to && t.kind != Tag::Close);
+    let (_, list) = spans.iter().filter(|(_, v)| v.len() >= 2 && v.iter().all(holds)).max_by_key(|(_, v)| (v.len(), std::cmp::Reverse(v.iter().map(|s| s.2).min().unwrap_or(0))))?;
+    let records: Vec<Value> = list
+        .iter()
+        .map(|&(from, to, _)| {
+            let inner = &text[from..to];
+            let mut o = serde_json::Map::new();
+            for t in markup_tags(inner) {
+                let value = match t.kind {
+                    Tag::Open => inner[t.end..].find(&format!("</{}", t.name)).map(|e| markup_text(&inner[t.end..t.end + e])),
+                    Tag::Empty => t.href.clone(),
+                    Tag::Close => None,
+                };
+                if let Some(v) = value.filter(|v| !v.is_empty() && !v.contains('<')) {
+                    o.entry(t.name.clone()).or_insert(Value::String(v));
+                }
+            }
+            Value::Object(o)
+        })
+        .collect();
+    Some(serde_json::json!({ "records": records }))
+}
+
+#[derive(PartialEq)]
+enum Tag {
+    Open,
+    Close,
+    Empty,
+}
+
+struct MarkupTag {
+    name: String,
+    kind: Tag,
+    start: usize,
+    end: usize,
+    href: Option<String>,
+}
+
+/// The element tags of a markup text, in order: declarations, comments and character data are no tags.
+fn markup_tags(text: &str) -> Vec<MarkupTag> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find('<').map(|i| at + i) {
+        if text[i..].starts_with("<![CDATA[") {
+            at = text[i..].find("]]>").map_or(text.len(), |e| i + e + 3);
+            continue;
+        }
+        let Some(e) = text[i..].find('>').map(|e| i + e) else { break };
+        let inside = &text[i + 1..e];
+        at = e + 1;
+        if inside.starts_with('?') || inside.starts_with('!') {
+            continue;
+        }
+        let (kind, body) = if let Some(b) = inside.strip_prefix('/') { (Tag::Close, b) } else if let Some(b) = inside.strip_suffix('/') { (Tag::Empty, b) } else { (Tag::Open, inside) };
+        let name = body.split(|c: char| c.is_whitespace()).next().unwrap_or_default().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let href = body.split("href=").nth(1).and_then(|h| h.trim_start_matches(['"', '\'']).split(['"', '\'']).next()).map(String::from);
+        out.push(MarkupTag { name, kind, start: i, end: e + 1, href });
+    }
+    out
+}
+
+/// An element's text: character data unwrapped, the five standard entities read.
+fn markup_text(inner: &str) -> String {
+    let t = inner.trim();
+    let t = t.strip_prefix("<![CDATA[").and_then(|x| x.strip_suffix("]]>")).unwrap_or(t);
+    t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&").trim().to_string()
+}
+
 /// A reply that is no page, as a route's call hands it back: its own JSON however the site wrapped it, read in the
 /// shape the route recorded (`like`, [`Exchange::json_body_like`]), else the text a site serves as data
 /// ([`text_answer`]). The call reads its live target here, and a reader that holds a walk's record of the same call
@@ -642,5 +735,24 @@ mod tests {
         let mut moved = ex("GET", "https://shop.example/new-home", 200, "<html><body><h1>Lamps</h1></body></html>");
         moved.response_mime = "text/html".into();
         assert_eq!(replayed_not_an_answer(&step("GET", 200), &asked, &moved), None, "a page that moved is still the page");
+    }
+
+    /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries
+    /// (a link written as an attribute read by its href), and any list of repeated elements with children. A text
+    /// with no repeated element of its own reads as no records.
+    #[test]
+    fn a_feed_is_read_by_its_items() {
+        let rss = r#"<?xml version="1.0"?><rss><channel><title>zig - News</title><item><title>Zig 0.14 released</title><link>https://a.example/1</link><pubDate>Mon</pubDate></item><item><title>Why we chose Zig</title><link>https://b.example/2</link></item><item><title><![CDATA[Zig &amp; C]]></title></item></channel></rss>"#;
+        let r = markup_records(rss).expect("records");
+        let titles: Vec<&str> = r["records"].as_array().unwrap().iter().filter_map(|x| x["title"].as_str()).collect();
+        assert_eq!(titles, ["Zig 0.14 released", "Why we chose Zig", "Zig & C"]);
+        assert_eq!(r["records"][0]["link"], "https://a.example/1");
+        let atom = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>t</title>\n<entry><title>One rust post</title><link href=\"https://c.example/1\"/><author><name>A</name></author></entry>\n<entry><title>Two rust posts</title><link href=\"https://c.example/2\"/><author><name>B</name></author></entry></feed>";
+        let a = markup_records(atom).expect("records");
+        assert_eq!(a["records"].as_array().unwrap().len(), 2);
+        assert_eq!((a["records"][1]["title"].as_str(), a["records"][1]["link"].as_str()), (Some("Two rust posts"), Some("https://c.example/2")));
+        let list = "<results><row><name>lamp</name></row><row><name>jar</name></row></results>";
+        assert_eq!(markup_records(list).unwrap()["records"][1]["name"], "jar");
+        assert!(markup_records(r#"<?xml version="1.0"?><rss><channel><title>nothing - News</title></channel></rss>"#).is_none());
     }
 }
