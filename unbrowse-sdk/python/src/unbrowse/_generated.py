@@ -1592,12 +1592,17 @@ class TermsText(TypedDict):
     privacy: str
 
 
-class Truncated(TypedDict):
+class _TruncatedRequired(TypedDict):
     kept_bytes: int
     total_bytes: int
     cuts: List[Cut]
     whole: Optional[str]
     note: str
+
+
+class Truncated(_TruncatedRequired, total=False):
+    left_out: List[str]
+    next_page: Optional[Dict[str, str]]
 
 
 class UpdateStatus(TypedDict):
