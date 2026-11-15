@@ -142,7 +142,9 @@ pub(super) fn chain_of(graph: &Graph, walked: &Trace, again: Option<&Trace>, sto
     // What the site gave the session to hold and hand back (a cookie's value, a token an answer delivered) is told to
     // a proposer by its shape, never shown: how long it is and what it is written in say whether it is a key, and
     // the key itself is the owner's.
-    let held = unbrowse_learn::provenance::session_values(walked);
+    // Both walks' sessions: the second walk's values are shown too, and the site may have handed it values of its own.
+    let mut held = unbrowse_learn::provenance::session_values(walked);
+    held.extend(again.map(unbrowse_learn::provenance::session_values).unwrap_or_default());
     let cut = |v: String| {
         // What the page keeps in its storage is the session's too, as an agent's script is shown it.
         if super::sitegraph::of_the_session(&v, &held) || of_the_store(stored, &v) || super::sitegraph::reads_as_a_key(&v) {
@@ -1267,6 +1269,14 @@ mod tests {
         // What two walks leave open is shown to a proposer with both values.
         let rows = chain_of(&chain(), &walk(), Some(&again), &Default::default(), "search stays");
         assert_eq!((rows["steps"][2]["values"][2]["value"].as_str(), rows["steps"][2]["values"][2]["again"].as_str()), (Some("00-aa-bb-01"), Some("00-cc-dd-01")));
+
+        // What the site handed the second walk's session (a cookie that walk alone was set) is the session's too: a
+        // plain-looking value of it, sent in a value the first walk never classed as the session's, is told by its shape.
+        let mut held_again = again.clone();
+        held_again.exchanges[0].request_headers = vec![("traceparent".into(), "riverquietly".into()), ("cookie".into(), "sid=riverquietly".into())];
+        let rows = chain_of(&chain(), &walk(), Some(&held_again), &Default::default(), "search stays");
+        let shown = rows["steps"][2]["values"][2]["again"].as_str().unwrap_or_default();
+        assert!(shown.starts_with("{session}") && !rows.to_string().contains("riverquietly"), "{shown}");
     }
     /// The walk that exposed it: a picture search whose answer lists a filter bar before its results, so the fields
     /// chosen by their names were the filters and a caller got no pictures. Which fields are the result is a
