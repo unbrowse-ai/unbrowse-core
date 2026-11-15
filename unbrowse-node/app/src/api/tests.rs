@@ -3109,3 +3109,68 @@ fn a_reply_is_never_over_the_ceiling() {
     assert!(serde_json::to_vec(&v).unwrap().len() <= ceiling && v["outcome"] == "answered_cut", "{}", v["truncated"]);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A batch (`unbrowse_do` with `pages`) is one ask, and each of its pages an ask of its own. Answered within its
+/// caller's wait while a page is still being learned, the batch says `still_working` with the pages answered so far,
+/// in the order given, each naming its ask, the pending one `how: working` with the call that collects it alone; the
+/// batch's ask collects the whole batch, each page walked once. The pages are learns made slow by a test
+/// (`goal::slow`): nothing is walked.
+#[test]
+fn a_batch_names_its_ask_and_each_page_its_own() {
+    let (home, rt, node, headers) = node_with_a_token("batch-asks");
+    let (quick, slow) = ("https://slow.example/items?case=batch-quick", "https://slow.example/items?case=batch-slow");
+    let q = goal::slow::make(quick, Some(std::time::Duration::from_millis(20)));
+    let s = goal::slow::make(slow, Some(std::time::Duration::from_millis(700)));
+    let (r, took) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "pages": [quick, slow], "wait_ms": 250 }));
+    assert!(took < std::time::Duration::from_millis(650), "answered within its wait: {took:?}");
+    let batch = r["ask"].as_str().expect("the batch names its ask").to_string();
+    assert_eq!((r["how"].as_str(), r["outcome"].as_str(), r["outcome_from"].as_str()), (Some("pages"), Some("still_working"), Some("pages.pending")), "{r}");
+    assert_eq!(r["next"], json!({ "tool": "unbrowse_do", "args": { "ask": batch } }), "the batch's ask collects the whole batch: {r}");
+    let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
+    crate::apischema::check(&(p.returns)(), &r, &crate::apischema::types()).unwrap_or_else(|e| panic!("{r}: {e}"));
+    let pages = r["pages"].as_array().unwrap();
+    assert_eq!(pages.iter().map(|p| p["url"].as_str().unwrap()).collect::<Vec<_>>(), [quick, slow], "every page, in the order given");
+    assert_eq!((pages[0]["how"].as_str(), pages[0]["outcome"].as_str()), (Some("learned"), Some("answered")), "{r}");
+    assert_eq!((pages[1]["how"].as_str(), pages[1]["outcome"].as_str()), (Some("working"), Some("still_working")), "{r}");
+    assert_eq!(r["pending"], json!([slow]));
+    let own: Vec<String> = pages.iter().map(|p| p["ask"].as_str().expect("each page names its ask").to_string()).collect();
+    assert!(own[0] != own[1] && !own.contains(&batch), "an ask of its own each: {batch} {own:?}");
+    assert_eq!(pages[1]["next"], json!({ "tool": "unbrowse_do", "args": { "ask": own[1] } }), "{r}");
+    assert_eq!(*q.asks.lock().unwrap(), std::slice::from_ref(&own[0]), "each page's work is its own ask's");
+    assert_eq!(*s.asks.lock().unwrap(), std::slice::from_ref(&own[1]));
+    // The quick page's ask replied as the batch heard it; the slow one's when the batch replied, still working.
+    assert_eq!(ask_events(&home, &own[0]), ["started", "reply", "ended"]);
+    assert_eq!(super::asks::tests::events(&home, &own[1])[1]["outcome"], "still_working");
+    let (whole, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": batch, "wait_ms": 3000 }));
+    assert_eq!((whole["how"].as_str(), whole["outcome"].as_str(), whole["ask"].as_str()), (Some("pages"), Some("answered"), Some(batch.as_str())), "{whole}");
+    let pages = whole["pages"].as_array().unwrap();
+    assert!(pages.iter().all(|p| p["outcome"] == "answered" && p["data"]["items"][0]["name"] == "desk lamp"), "{whole}");
+    assert_eq!(pages.iter().map(|p| p["ask"].as_str().unwrap().to_string()).collect::<Vec<_>>(), own, "the same asks");
+    assert!(whole.get("pending").is_none(), "{whole}");
+    crate::apischema::check(&(p.returns)(), &whole, &crate::apischema::types()).unwrap_or_else(|e| panic!("{whole}: {e}"));
+    assert_eq!((q.started.load(std::sync::atomic::Ordering::SeqCst), s.started.load(std::sync::atomic::Ordering::SeqCst)), (1, 1), "each page walked once");
+    assert_eq!(ask_events(&home, &own[1]), ["started", "reply", "behind", "ended"], "its work ended behind the batch's reply");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A page still pending when its batch replied is collected alone by its own ask, with the answer one `unbrowse_do`
+/// of it gives; and a later `unbrowse_do` of a pending page alone joins its walk in flight, naming the page's ask.
+#[test]
+fn a_pending_page_of_a_batch_can_be_collected_by_its_ask() {
+    let (home, rt, node, headers) = node_with_a_token("batch-page-collects");
+    let (one, two) = ("https://slow.example/items?case=pending-one", "https://slow.example/items?case=pending-two");
+    let first = goal::slow::make(one, Some(std::time::Duration::from_millis(400)));
+    let second = goal::slow::make(two, Some(std::time::Duration::from_millis(400)));
+    let (r, _) = do_over_mcp(&rt, &node, &headers, 1, json!({ "goal": "list the items", "pages": [one, two], "wait_ms": 100 }));
+    assert_eq!(r["outcome"], "still_working", "{r}");
+    let asks: Vec<String> = r["pages"].as_array().unwrap().iter().map(|p| p["ask"].as_str().unwrap().to_string()).collect();
+    assert_eq!(r["pending"], json!([one, two]), "{r}");
+    let (got, _) = do_over_mcp(&rt, &node, &headers, 2, json!({ "ask": asks[0], "wait_ms": 3000 }));
+    assert_eq!((got["how"].as_str(), got["outcome"].as_str(), got["ask"].as_str()), (Some("learned"), Some("answered"), Some(asks[0].as_str())), "{got}");
+    assert_eq!(got["result"]["data"]["items"][0]["name"], "desk lamp", "{got}");
+    // The second page asked alone, while its walk goes on: joined, not walked again.
+    let (alone, _) = do_over_mcp(&rt, &node, &headers, 3, json!({ "goal": "list the items", "url": two, "wait_ms": 3000 }));
+    assert_eq!((alone["outcome"].as_str(), alone["ask"].as_str()), (Some("answered"), Some(asks[1].as_str())), "{alone}");
+    assert_eq!((first.started.load(std::sync::atomic::Ordering::SeqCst), second.started.load(std::sync::atomic::Ordering::SeqCst)), (1, 1), "each page walked once");
+    let _ = std::fs::remove_dir_all(&home);
+}

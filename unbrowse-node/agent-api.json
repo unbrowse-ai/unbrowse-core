@@ -3467,7 +3467,8 @@
             "learned",
             "network",
             "browse",
-            "error"
+            "error",
+            "working"
           ]
         },
         "ms": {
@@ -3516,6 +3517,9 @@
         },
         "route_failed": {
           "$ref": "#/types/RouteFailure"
+        },
+        "ask": {
+          "type": "string"
         }
       },
       "required": [
@@ -5574,7 +5578,7 @@
           },
           "ask": {
             "type": "string",
-            "description": "The ask a still_working reply named: collects its answer (waiting again, up to wait_ms, while the work goes on). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already."
+            "description": "The ask a still_working reply named, or a page's of several: collects its answer (waiting again, up to wait_ms, while the work goes on; a batch's ask collects the whole batch). The answer is kept 5 minutes after the work ends. Give it alone; goal and the rest are the ask's already."
           },
           "url": {
             "type": "string",
@@ -5620,7 +5624,7 @@
                 "url"
               ]
             },
-            "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The reply comes within 40 seconds: pages still being learned then are listed in pending and go on learning, so ask again for them and they come back at once. At most 100."
+            "description": "Several pages at once, in place of url, e.g. [{\"url\": \"https://example.com/prices/bitcoin\"}, {\"url\": \"https://example.com/prices/ether\"}] (a url alone, as a string, is fine too): the node does each as it does one url, all side by side, and answers how: pages, with each page's how, ms and data (or error), in the order given; fields lists the fields each route can add, once per route. A page's own goal and inputs win over the call's. Within a site its first page goes first, so a route learned there answers the site's other pages in one call each. A page that needs clicks or typing says so (how: browse) and isn't opened: ask for it alone. The batch is one ask and each page an ask of its own, named in each entry's ask. The reply comes within wait_ms (40 seconds unsaid): pages still being learned then are entries with how: working and are listed in pending, and the reply says still_working with the pages answered so far; the work goes on. Call unbrowse_do with the reply's ask (as in next) to collect the whole batch, or with a page's own ask to collect that page alone; an unbrowse_do of that page alone joins its walk. At most 100."
           },
           "browser": {
             "type": "string",

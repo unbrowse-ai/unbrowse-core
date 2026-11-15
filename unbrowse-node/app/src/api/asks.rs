@@ -10,6 +10,10 @@
 //! with its ask and the call that collects the answer, and the work goes on: the reply was given, so its stop flag is
 //! not set, until the work behind the reply has run `WALL`, when it is. The answer is kept `KEPT` after the work ends,
 //! for its ask to collect (`collect`), and a second ask of the same goal on the same page joins the work in flight.
+//!
+//! A batch (`unbrowse_do` with `pages`) is one ask, answered within its caller's wait like one do, its still-working
+//! reply the pages answered so far (`Ask::so_far`); each of its pages is an ask too (`enlist`), adopted by the batch
+//! (`Ask::adopt`), collected alone by its id, and joined by a later do of that page.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +41,11 @@ pub(crate) struct Ask {
     hurry: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set when the work behind its reply ran `WALL` and its stop flag was set for it.
     walled: AtomicBool,
+    /// The asks of the pages a batch's work asked for (`enlist`): each said to have replied when the batch replies, so
+    /// its work behind the reply is bounded as the batch's own is.
+    children: Mutex<Vec<Arc<Ask>>>,
+    /// What a batch's work has answered so far: what a still-working reply of the batch says (`so_far`).
+    so_far: Mutex<Option<Value>>,
 }
 
 /// How long `unbrowse_do` waits for its work before it answers still working, when the call says no `wait_ms`:
@@ -86,6 +95,8 @@ impl Ask {
             phase: Mutex::new("started"),
             hurry: tokio::sync::watch::Sender::new(None),
             walled: AtomicBool::new(false),
+            children: Mutex::default(),
+            so_far: Mutex::default(),
         });
         ask.write(json!({ "event": "started", "tool": tool }));
         LIVE.locked().push(ask.clone());
@@ -114,6 +125,11 @@ impl Ask {
         }
         st.replied = true;
         self.write(json!({ "event": "reply", "tool": self.tool, "outcome": outcome }));
+        // A page not yet answered when its batch replies goes on behind that reply, still working; one answered has
+        // replied already, with its own outcome.
+        for child in std::mem::take(&mut *self.children.locked()) {
+            child.replied(Some(crate::outcome::Outcome::StillWorking.word()));
+        }
         if st.behind.is_empty() {
             self.end(&mut st);
             return;
@@ -137,6 +153,23 @@ impl Ask {
             drop(ask);
             std::thread::sleep(left.min(std::time::Duration::from_millis(250)));
         });
+    }
+
+    /// `child` is the ask of a page this batch's work asked for: it replies when the batch does, if not before.
+    pub(crate) fn adopt(&self, child: Arc<Ask>) {
+        // Under the batch's own lock: a batch replying now takes the child with it, or has replied before it came.
+        let st = self.state.locked();
+        if st.replied {
+            drop(st);
+            child.replied(Some(crate::outcome::Outcome::StillWorking.word()));
+        } else {
+            self.children.locked().push(child);
+        }
+    }
+
+    /// What its work has answered so far, for a still-working reply to say.
+    pub(crate) fn so_far(&self, v: Value) {
+        *self.so_far.locked() = Some(v);
     }
 
     /// Whether its work was ended at `WALL` behind its reply.
@@ -302,39 +335,100 @@ pub(crate) async fn answer_within<F>(agent: &str, key: String, wait: std::time::
 where
     F: std::future::Future<Output = Result<Value, crate::outcome::Failed>> + Send + 'static,
 {
-    forget_kept(std::time::Instant::now());
-    let joined = DOING.locked().iter().find(|d| d.agent == agent && d.key == key && (d.ended.is_none() || !d.had)).map(|d| (d.ask.clone(), d.done.subscribe()));
-    let (ask, done) = match joined {
-        Some(joined) => joined,
-        None => {
-            let ask = current().unwrap_or_else(|| Ask::begin("unbrowse_do"));
-            let (tx, rx) = tokio::sync::watch::channel(None);
-            DOING.locked().push(Doing { ask: ask.clone(), agent: agent.to_string(), key, done: tx, ended: None, had: false });
-            let work = start();
-            let (a, behind) = (ask.clone(), ask.behind("do"));
-            tokio::spawn(async move {
-                // Its own task, so a panic in the work is an answer too, not a wait for ever.
-                let ran = tokio::spawn(within(a.clone(), work)).await;
-                let mut r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
-                // Work ended at its wall says so, its own words kept.
-                if a.walled() {
-                    if let Err(f) = &mut r {
-                        let said = crate::outcome::Said::new(crate::outcome::Outcome::BudgetSpent, "param.ask.wall");
-                        *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", WALL.as_secs(), f.error), said);
-                    }
-                }
-                let mut doing = DOING.locked();
-                if let Some(d) = doing.iter_mut().find(|d| Arc::ptr_eq(&d.ask, &a)) {
-                    d.ended = Some(std::time::Instant::now());
-                    d.done.send_replace(Some(r));
-                }
-                drop(doing);
-                drop(behind);
-            });
-            (ask, rx)
-        }
-    };
+    let Enlisted { ask, done, starter } = enlist(agent, key, || current().unwrap_or_else(|| Ask::begin("unbrowse_do")));
+    if let Some(starter) = starter {
+        starter.start(start());
+    }
     waited(ask, done, wait).await
+}
+
+/// The work for `agent` and `key`, found or made (`enlist`): its ask, its answer once there is one, and, when this
+/// caller made it, what starts it.
+pub(crate) struct Enlisted {
+    pub(crate) ask: Arc<Ask>,
+    pub(crate) done: tokio::sync::watch::Receiver<Option<Result<Value, crate::outcome::Failed>>>,
+    /// None when the work was already going on, or its answer kept and not yet had: it is joined.
+    pub(crate) starter: Option<Starter>,
+}
+
+/// The work already going on for `agent` and `key`, or its answer kept and not yet had; else work of a new ask (`ask`
+/// makes it), enlisted now so that a later ask of the same key joins it, to be started by the caller (`Starter`).
+pub(crate) fn enlist(agent: &str, key: String, ask: impl FnOnce() -> Arc<Ask>) -> Enlisted {
+    forget_kept(std::time::Instant::now());
+    let mut doing = DOING.locked();
+    if let Some(d) = doing.iter().find(|d| d.agent == agent && d.key == key && (d.ended.is_none() || !d.had)) {
+        return Enlisted { ask: d.ask.clone(), done: d.done.subscribe(), starter: None };
+    }
+    let ask = ask();
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    doing.push(Doing { ask: ask.clone(), agent: agent.to_string(), key, done: tx, ended: None, had: false });
+    let behind = Some(ask.behind("do"));
+    Enlisted { ask: ask.clone(), done: rx, starter: Some(Starter { ask, behind }) }
+}
+
+/// What starts an enlisted ask's work. Dropped unstarted, its ask answers that the work never started.
+pub(crate) struct Starter {
+    ask: Arc<Ask>,
+    behind: Option<Behind>,
+}
+
+impl Starter {
+    /// Runs `work` in a task of its own, working for the ask; its answer is kept for the ask (`collect`) and goes to
+    /// every ask that joined it.
+    pub(crate) fn start<F>(mut self, work: F)
+    where
+        F: std::future::Future<Output = Result<Value, crate::outcome::Failed>> + Send + 'static,
+    {
+        let (a, behind) = (self.ask.clone(), self.behind.take());
+        tokio::spawn(async move {
+            // Its own task, so a panic in the work is an answer too, not a wait for ever.
+            let ran = tokio::spawn(within(a.clone(), work)).await;
+            let r = ran.unwrap_or_else(|e| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the work stopped: {e}")))));
+            answered(&a, r);
+            drop(behind);
+        });
+    }
+
+    /// The work's answer, had without running it (one kept elsewhere).
+    pub(crate) fn finish(mut self, r: Result<Value, crate::outcome::Failed>) {
+        answered(&self.ask, r);
+        self.behind.take();
+    }
+}
+
+impl Drop for Starter {
+    fn drop(&mut self) {
+        if self.behind.take().is_some() {
+            answered(&self.ask, Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "the work was never started".to_string()))));
+        }
+    }
+}
+
+/// The work of `ask` ended with `r`: kept for it, and heard by every ask that waits on it. Work ended at its wall says
+/// so, its own words kept.
+fn answered(ask: &Arc<Ask>, mut r: Result<Value, crate::outcome::Failed>) {
+    if ask.walled() {
+        if let Err(f) = &mut r {
+            let said = crate::outcome::Said::new(crate::outcome::Outcome::BudgetSpent, "param.ask.wall");
+            *f = crate::outcome::Failed::new(axum::http::StatusCode::GATEWAY_TIMEOUT, format!("the work went on {} s behind its reply and was ended there: {}", WALL.as_secs(), f.error), said);
+        }
+    }
+    let mut doing = DOING.locked();
+    if let Some(d) = doing.iter_mut().find(|d| Arc::ptr_eq(&d.ask, ask)) {
+        d.ended = Some(std::time::Instant::now());
+        d.done.send_replace(Some(r));
+    }
+}
+
+/// The answer of enlisted work, waited for as long as it takes, and said to have been had: the work of a batch's page
+/// hears it this way, and hands it on in the batch's reply.
+pub(crate) async fn heard(ask: &Arc<Ask>, mut done: tokio::sync::watch::Receiver<Option<Result<Value, crate::outcome::Failed>>>) -> Result<Value, crate::outcome::Failed> {
+    let r = done.wait_for(Option::is_some).await.ok().and_then(|r| r.clone());
+    let r = r.unwrap_or_else(|| Err(crate::outcome::Failed::from((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "the work ended with no answer".to_string()))));
+    if let Some(d) = DOING.locked().iter_mut().find(|d| Arc::ptr_eq(&d.ask, ask)) {
+        d.had = true;
+    }
+    r
 }
 
 /// The answer kept for the ask `id` of `agent`, waited for within `wait` while its work goes on.
@@ -375,6 +469,15 @@ async fn waited(ask: Arc<Ask>, mut done: tokio::sync::watch::Receiver<Option<Res
 
 /// The reply of an ask whose work goes on: its ask, what the work is doing, and the call that collects its answer.
 fn still_working(ask: &Ask, from: &'static str) -> Value {
+    // A batch's work: the pages answered so far, and the ones still pending, each with its own ask.
+    if let Some(mut reply) = ask.so_far.locked().clone() {
+        let pending = reply["pending"].as_array().map_or(0, Vec::len);
+        reply["ask"] = json!(ask.id);
+        reply["note"] = json!(format!("The node is still working on {pending} of these pages (in pending) and goes on after this reply. Call unbrowse_do with ask (as in next) to collect the whole batch, or with a pending page's own ask to collect that page alone: each waits for the work again, and the answer is kept {} minutes after the work ends.", KEPT.as_secs() / 60));
+        let from = if from == "ask.wait" { "pages.pending" } else { from };
+        crate::outcome::Said::new(crate::outcome::Outcome::StillWorking, from).then("unbrowse_do", json!({ "ask": ask.id })).put(&mut reply);
+        return reply;
+    }
     let phase = *ask.phase.locked();
     let mut reply = json!({ "how": "working", "ask": ask.id, "phase": phase,
         "note": format!("The node is still working on this ask ({phase}) and goes on after this reply. Call unbrowse_do with ask (as in next) to collect its answer: it waits for the work again, and the answer is kept {} minutes after the work ends.", KEPT.as_secs() / 60) });

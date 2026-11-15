@@ -63,6 +63,14 @@ function answer(req, body) {
       const working = { how: "working", ask: "ask_1", phase: "walk", outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask: "ask_1" } } };
       const slow = { id: "slow", site: "shop.example", what: "list the items", method: "GET", path: "/api/items", write: false, listed: false, yours: true, inputs: [] };
       const learned = { how: "learned", picked_by: "the rule", route: slow, ask: "ask_1", outcome: "answered", result: { ok: true, ms: 9, data: { items: [{ name: "desk lamp" }] }, error: null, paid_unb: null, possible_commit: false, retry: "as_is" } };
+      // A batch: one ask, and each page its own; still working while a page is pending, the whole batch once collected.
+      const page = (url, ask, done) => (done ? { url, how: "learned", ms: 9, ok: true, route_id: "slow", data: { items: [{ name: "desk lamp" }] }, ask, outcome: "answered", outcome_from: "result.outcome" }
+        : { url, how: "working", ms: 200, ok: false, ask, outcome: "still_working", outcome_from: "ask.wait", next: { tool: "unbrowse_do", args: { ask } } });
+      const batch = (done) => ({ how: "pages", ms: 200, count: done ? { learned: 2 } : { learned: 1, working: 1 }, fields: {}, ask: "ask_batch",
+        pages: [page("https://shop.example/items/1", "ask_p1", true), page("https://shop.example/items/2", "ask_p2", done)],
+        ...(done ? { outcome: "answered", outcome_from: "pages" } : { pending: ["https://shop.example/items/2"], outcome: "still_working", outcome_from: "pages.pending", next: { tool: "unbrowse_do", args: { ask: "ask_batch" } } }) });
+      if (body.ask === "ask_batch") return [200, batch(true)];
+      if (body.pages) return [200, batch(false)];
       // Collected: still working while a collect says a short wait, else the answer.
       if (body.ask === "ask_1") return [200, body.wait_ms === 10 ? working : learned];
       if (body.goal === "list the items slowly") return [200, working];
@@ -230,6 +238,21 @@ test("do says still working with its ask, and the ask collects the answer", asyn
   assert.equal(whole.how, "learned");
   assert.ok(!("wait_ms" in seen[before].body));
   assert.deepEqual(last().body, { ask: "ask_1", session: n.session });
+});
+
+test("doPages names the batch's ask and each page's own, and the batch's ask collects the whole batch", async () => {
+  const n = node();
+  const r = await n.doPages("list the items", ["https://shop.example/items/1", "https://shop.example/items/2"], { waitMs: 200 });
+  assert.equal(last().body.wait_ms, 200);
+  assert.equal(r.stillWorking, true);
+  assert.equal(r.ask, "ask_batch");
+  assert.deepEqual(r.pages.map((p) => [p.how, p.ask]), [["learned", "ask_p1"], ["working", "ask_p2"]]);
+  assert.deepEqual(r.pending, ["https://shop.example/items/2"]);
+  const whole = await n.doPages("", [], { ask: r.ask });
+  assert.deepEqual(last().body, { ask: "ask_batch", session: n.session });
+  assert.equal(whole.stillWorking, false);
+  assert.deepEqual(whole.pages.map((p) => [p.how, p.ask]), [["learned", "ask_p1"], ["learned", "ask_p2"]]);
+  assert.deepEqual(whole.pending, []);
 });
 
 test("do answers with another contributor's route the node paid for itself", async () => {

@@ -183,12 +183,17 @@ export type DoPagesOptions = CallOptions & {
   inputs?: Record<string, string | number | boolean>;
   /** As `DoOptions.browser`. */
   browser?: BrowserUse;
+  /** How long the node waits for the batch, in milliseconds (its 40 s unsaid, at most 300000). */
+  waitMs?: number;
+  /** A batch's `ask` (a reply that said `stillWorking`): collects the whole batch; goal and pages are the ask's already. */
+  ask?: string;
 };
 
 /** One page's answer among several: how it went, its time, and its data, or why it has none. */
 export type PageAnswer<T = Json> = {
   url: string;
-  how: "called" | "learned" | "network" | "browse" | "error";
+  /** `working`: still being learned when the reply came; `do("", { ask })` with its `ask` collects it alone. */
+  how: "called" | "learned" | "network" | "browse" | "error" | "working";
   ms: number;
   ok: boolean;
   routeId: string | null;
@@ -197,6 +202,8 @@ export type PageAnswer<T = Json> = {
   /** For `browse`: why the page needs clicks or typing. Ask `do` for it alone to open it. */
   why: string | null;
   routeFailed: RouteFailure | null;
+  /** The page's own ask: collects it alone, and a `do` of this page alone joins its walk. Null from an older node. */
+  ask: string | null;
 };
 
 /** What `doPages` did: each page's answer in the order asked, how many went each way, and the whole run's time. */
@@ -208,6 +215,10 @@ export type PagesResult<T = Json> = {
   fields: Record<string, { path: string; kind: string; example?: string }[]>;
   /** Pages still being learned when the reply came (within 40 seconds): they go on learning, so ask again for them. */
   pending: string[];
+  /** The batch's ask: `doPages("", [], { ask })` collects the whole batch. Null from an older node. */
+  ask: string | null;
+  /** Whether pages were still being learned when the reply came (`outcome: still_working`). */
+  stillWorking: boolean;
 };
 
 /** How a call may use the node's browser (`DoOptions.browser`). */
