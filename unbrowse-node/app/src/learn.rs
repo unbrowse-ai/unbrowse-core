@@ -8085,7 +8085,6 @@ mod tests {
     /// from its accounts call, so the page names them and holds no option. A hidden token next to them is no choice.
     #[test]
     fn a_select_nobody_moved_is_still_the_callers_to_choose() {
-        let _classifier = by_the_classifier();
         let _old = crate::learn::own_asks::as_the_old_node();
         let form = r#"<html><body><form><input type=hidden name=token value=abc123456><input id=amount><select id=fromAccountId></select><select id=toAccountId></select></form></body></html>"#;
         let accounts = r#"[{"id":28329,"balance":100},{"id":28440,"balance":50}]"#;
@@ -8538,7 +8537,6 @@ mod tests {
     /// (aljazeera.com's `SearchQuery`, 2026-11-11).
     #[test]
     fn a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
-        let _classifier = by_the_classifier();
         let _old = crate::learn::own_asks::as_the_old_node();
         let root = "https://www.news.example/search/gaza";
         let page = walked("GET", root, "<html></html>", true);
@@ -8560,8 +8558,10 @@ mod tests {
         // walk that did not — the one the stale route came from.
         let named = Trace { exchanges: vec![page.clone(), with_word, empty.clone()], inputs: vec![unbrowse_learn::trace::Input::new("search", "gaza")] };
         let unnamed = Trace { exchanges: vec![page, empty], inputs: Vec::new() };
-        let carried = route_of(&named, 1, "search the news", root, true, &[], &[]).expect("the call that carries the word");
-        let stale = route_of(&unnamed, 1, "search the news", root, true, &[], &[]).expect("the call that binds nothing");
+        // The classifier's graph says how the word rides (`UNBROWSE_LEARN_BY_EXAMPLE=0`); the twin below holds the
+        // default learner to the same behaviour.
+        let carried = route_of_by(&named, 1, "search the news", root, true, &[], &[], false).expect("the call that carries the word");
+        let stale = route_of_by(&unnamed, 1, "search the news", root, true, &[], &[], false).expect("the call that binds nothing");
         let step = carried.graph.steps.last().expect("a target");
         let held = step.held.iter().find(|h| h.sits == "gaza").unwrap_or_else(|| panic!("the word is held: {:?}", step.held));
         assert_eq!(held.written, unbrowse_learn::graph::Written::Json, "it rides inside the JSON");
@@ -8574,6 +8574,33 @@ mod tests {
         assert_ne!(carried.id, stale.id, "the call that carries the word is a route of its own");
         let stale_step = stale.graph.steps.last().expect("a target");
         assert!(stale_step.held.iter().all(|h| h.sits != "gaza"), "the one from the walk that never named the word binds nothing");
+        assert!(stale_step.url.contains("%7B%7D"), "and keeps the empty JSON: {}", stale_step.url);
+    }
+
+    /// [`a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own`] on the default learner: the call that
+    /// carries the caller's word inside its JSON takes the word from the caller, and is a route of its own beside the
+    /// same endpoint asked with `variables={}`, which binds nothing and keeps its empty JSON.
+    #[test]
+    fn by_default_a_picked_call_that_carries_the_callers_word_is_a_route_of_its_own() {
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let root = "https://www.news.example/search/gaza";
+        let page = walked("GET", root, "<html></html>", true);
+        let variables = r#"{"query":"gaza","start":1,"sort":"relevance"}"#;
+        let carried = format!(
+            "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables={}&extensions=%7B%7D",
+            url::form_urlencoded::byte_serialize(variables.as_bytes()).collect::<String>()
+        );
+        let with_word = walked("GET", &carried, r#"{"data":{"searchPosts":[{"title":"gaza"}]}}"#, false);
+        let empty = walked("GET", "https://www.news.example/graphql?wp-site=aje&operationName=SearchQuery&variables=%7B%7D&extensions=%7B%7D", r#"{"data":{"searchPosts":[]}}"#, false);
+        let named = Trace { exchanges: vec![page.clone(), with_word, empty.clone()], inputs: vec![unbrowse_learn::trace::Input::new("search", "gaza")] };
+        let unnamed = Trace { exchanges: vec![page, empty], inputs: Vec::new() };
+        let carried = route_of(&named, 1, "search the news", root, true, &[], &[]).expect("the call that carries the word");
+        let stale = route_of(&unnamed, 1, "search the news", root, true, &[], &[]).expect("the call that binds nothing");
+        let takes_the_word = |r: &Route| r.inputs.iter().any(|i| i.default.as_deref().is_some_and(|d| d.contains("gaza")));
+        assert!(takes_the_word(&carried), "the word is the caller's: {:?}", carried.inputs);
+        assert_ne!(carried.id, stale.id, "the call that carries the word is a route of its own");
+        assert!(!takes_the_word(&stale), "the one from the walk that never named the word binds nothing: {:?}", stale.inputs);
+        let stale_step = stale.graph.steps.last().expect("a target");
         assert!(stale_step.url.contains("%7B%7D"), "and keeps the empty JSON: {}", stale_step.url);
     }
 
@@ -9354,7 +9381,27 @@ mod tests {
     /// would turn the call's own `ajax=true` into an option nobody sends, and every call after into the page.
     #[test]
     fn trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
-        let _classifier = by_the_classifier();
+        let _old = crate::learn::own_asks::as_the_old_node();
+        let url = "https://shop.example/tag/lamp/?q=lamp";
+        let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
+        let data = |page: &str| walked("GET", &format!("https://shop.example/tag/lamp/?ajax=true&page={page}&q=lamp"), &answer, false);
+        let learned = Trace { exchanges: vec![data("1")], inputs: walk_inputs(url, &[]) };
+        // The classifier's graph (`UNBROWSE_LEARN_BY_EXAMPLE=0`) says the call's own `ajax=true` is its constant; the
+        // twin below holds the default learner to the same behaviour.
+        let mut route = route_of_by(&learned, 0, "search lamps", url, true, &[], &[], false).unwrap();
+        let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
+        what_the_page_took(&mut route, &tried);
+        let step = route.graph.steps.last().unwrap();
+        let ajax = step.fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("ajax".into())).unwrap();
+        assert!(matches!(&ajax.class, unbrowse_learn::Class::Constant { value, .. } if value == "true"), "{:?}", ajax.class);
+        assert!(route.inputs.iter().all(|i| i.name != "ajax"), "{:?}", route.inputs);
+        assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }), "its own repeats still say what it does");
+    }
+
+    /// [`trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call`] on the default learner: after trying the
+    /// page, the call still sends its own `ajax=true`, nobody is asked for it, and its own repeats say how it pages.
+    #[test]
+    fn by_default_trying_the_page_never_takes_the_page_for_a_repeat_of_its_data_call() {
         let _old = crate::learn::own_asks::as_the_old_node();
         let url = "https://shop.example/tag/lamp/?q=lamp";
         let answer = serde_json::json!({ "mods": { "listItems": [{ "name": "desk lamp", "price": "9.99" }] } }).to_string();
@@ -9364,8 +9411,12 @@ mod tests {
         let tried = Trace { exchanges: vec![walked("GET", url, "<html><body>lamps</body></html>", true), data("1"), data("2")], inputs: Vec::new() };
         what_the_page_took(&mut route, &tried);
         let step = route.graph.steps.last().unwrap();
-        let ajax = step.fields.iter().find(|f| f.loc == unbrowse_learn::Loc::Query("ajax".into())).unwrap();
-        assert!(matches!(&ajax.class, unbrowse_learn::Class::Constant { value, .. } if value == "true"), "{:?}", ajax.class);
+        // Its own value, whether the learner calls it the site's constant or, from one walk, a value sent as walked.
+        let sends_its_own = step.fields.iter().any(|f| {
+            f.loc == unbrowse_learn::Loc::Query("ajax".into())
+                && matches!(&f.class, unbrowse_learn::Class::Constant { value, .. } | unbrowse_learn::Class::Unconfirmed { value } if value == "true")
+        });
+        assert!(sends_its_own, "the call sends its own ajax=true: {} {:?}", step.url, step.fields);
         assert!(route.inputs.iter().all(|i| i.name != "ajax"), "{:?}", route.inputs);
         assert_eq!(route.paging, Some(unbrowse_learn::paging::Paging::Count { input: "page".into(), step: 1 }), "its own repeats still say what it does");
     }
@@ -10845,7 +10896,6 @@ $(document).ready(function() {
     /// item's internal id the call sends is read from that page.
     #[test]
     fn what_was_sent_from_a_page_names_the_page_by_its_address() {
-        let _classifier = by_the_classifier();
         let _old = crate::learn::own_asks::as_the_old_node();
         let line = |t: f64, kind: &str, method: &str, url: &str, mime: &str, post: &str, body: &str| {
             let post = if post.is_empty() { String::new() } else { format!(r#","postData":{{"mimeType":"application/json","text":{}}}"#, serde_json::to_string(post).unwrap()) };
