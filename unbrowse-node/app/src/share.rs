@@ -2637,11 +2637,12 @@ mod tests {
             })
         }
 
-        /// The node's own session for the site: what its jar sends with every call there.
-        fn signed_in(&self, port: u16, sid: &str) {
+        /// The node's own session for the site: what its jar sends with every call there. A jar is named for the host,
+        /// whatever port the shop answers on (`client::jar_name`).
+        fn signed_in(&self, sid: &str) {
             let jars = self.home.join("jars");
             std::fs::create_dir_all(&jars).unwrap();
-            std::fs::write(jars.join(format!("shop.localtest.me:{port}.json")), serde_json::json!({ "sid": sid }).to_string()).unwrap();
+            std::fs::write(jars.join("shop.localtest.me.json"), serde_json::json!({ "sid": sid }).to_string()).unwrap();
         }
 
         fn calls(&self, agent: &crate::agents::Agent, entry: &str) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
@@ -2865,9 +2866,9 @@ mod tests {
             tokio::spawn(async move { crate::api::serve(at, door, "owner".into()).await });
         });
         let (agent_b, agent_c, agent_d) = (b.caller(), c.caller(), d.caller());
-        b.signed_in(shop.port, "b-session");
-        c.signed_in(shop.port, "c-session");
-        d.signed_in(shop.port, "d-session");
+        b.signed_in("b-session");
+        c.signed_in("c-session");
+        d.signed_in("d-session");
         a.join(door);
         for (p, port) in [(&b, 1), (&c, 2), (&d, 3)] {
             p.join(port);
