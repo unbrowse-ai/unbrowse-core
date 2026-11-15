@@ -324,7 +324,7 @@ pub(super) fn page_answer(url: &str, took: std::time::Duration, r: Result<Value,
     crate::outcome::stamp("unbrowse_do", &mut r);
     let r = match r {
         Ok(r) => r,
-        Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error }), f.said.as_ref()),
+        Err(f) => return crate::outcome::failure_body(json!({ "url": url, "how": "error", "ms": ms, "ok": false, "error": f.error.clone() }), &f),
     };
     let how = r["how"].as_str().unwrap_or_default().to_string();
     let mut out = json!({ "url": url, "how": how, "ms": ms });

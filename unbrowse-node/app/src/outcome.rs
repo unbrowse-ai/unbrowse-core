@@ -157,17 +157,19 @@ pub(crate) struct Failed {
     pub(crate) error: String,
     /// Said where the failure was made; else read from the status as it leaves the node (`stamp`).
     pub(crate) said: Option<Said>,
+    /// What stood in the way, where the failure's words are another's: an ask stopped while its walk met a check.
+    pub(crate) why: Option<String>,
 }
 
 impl From<(StatusCode, String)> for Failed {
     fn from((status, error): (StatusCode, String)) -> Failed {
-        Failed { status, error, said: None }
+        Failed { status, error, said: None, why: None }
     }
 }
 
 impl Failed {
     pub(crate) fn new(status: StatusCode, error: impl Into<String>, said: Said) -> Failed {
-        Failed { status, error: error.into(), said: Some(said) }
+        Failed { status, error: error.into(), said: Some(said), why: None }
     }
 
     /// The status and the words alone, for a caller that reads only those.
@@ -269,10 +271,13 @@ pub(crate) fn stamp(tool: &str, r: &mut Result<Value, Failed>) {
     }
 }
 
-/// A failure's body, with what it came to beside its words.
-pub(crate) fn failure_body(mut body: Value, said: Option<&Said>) -> Value {
-    if let Some(said) = said {
+/// A failure's body, with what it came to beside its words, and what stood in the way where that is said apart.
+pub(crate) fn failure_body(mut body: Value, f: &Failed) -> Value {
+    if let Some(said) = &f.said {
         said.put(&mut body);
+    }
+    if let Some(why) = &f.why {
+        body["why"] = json!(why);
     }
     body
 }

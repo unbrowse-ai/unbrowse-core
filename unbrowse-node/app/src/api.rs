@@ -81,13 +81,12 @@ fn browser_missing(m: crate::browsers::Missing) -> Fail {
 /// code and what it lacked, so a client from before the code reads it as the browser's 422 it always was.
 /// A tool that names its outcomes keeps them on a failure too (`outcome::Failed`): over HTTP and over MCP alike.
 fn answer_of(f: &Failed) -> (StatusCode, Value) {
-    let said = f.said.as_ref();
     if f.status == BROWSER_MISSING {
         let mut body = crate::browsers::Missing::now(crate::browsers::Need::Hands).body();
         body["error"] = json!(f.error);
-        return (StatusCode::UNPROCESSABLE_ENTITY, crate::outcome::failure_body(body, said));
+        return (StatusCode::UNPROCESSABLE_ENTITY, crate::outcome::failure_body(body, f));
     }
-    (f.status, crate::outcome::failure_body(json!({ "error": f.error }), said))
+    (f.status, crate::outcome::failure_body(json!({ "error": f.error }), f))
 }
 
 fn refuse(status: StatusCode, msg: &str) -> Reply {
@@ -661,9 +660,9 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     }
     let started = std::time::Instant::now();
     // What a failure came to rides beside it, past what reads only the status.
-    let (mut r, said) = match (p.run)(node, a, args.clone()).await {
-        Ok(v) => (Ok(v), None),
-        Err(f) => (Err((f.status, f.error)), f.said),
+    let (mut r, said, why) = match (p.run)(node, a, args.clone()).await {
+        Ok(v) => (Ok(v), None, None),
+        Err(f) => (Err((f.status, f.error)), f.said, f.why),
     };
     // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
     if let Ok(v) = &mut r {
@@ -679,7 +678,7 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
             report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
         }
     }
-    let mut r = r.map_err(|(status, error)| Failed { status, error, said });
+    let mut r = r.map_err(|(status, error)| Failed { status, error, said, why });
     // One place for both surfaces: every reply of a tool that names outcomes leaves with one.
     crate::outcome::stamp(p.tool, &mut r);
     r
