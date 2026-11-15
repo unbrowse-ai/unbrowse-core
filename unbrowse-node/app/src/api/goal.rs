@@ -202,7 +202,9 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                         let nothing = tokio::task::spawn_blocking(move || found_nothing_of_the_goal(&held, &given, &wanted, &mut crate::run::asked_plainly)).await.unwrap_or(false);
                         if nothing {
                             eprintln!("   [goal] {} {} found nothing for this value: its answer lacks only what the goal asks of each result, and the site still gives that for the value the route was learned on", route.method, route.site);
-                            return Ok(json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) }));
+                            let mut reply = json!({ "how": "called", "route": route_json(&route), "result": own_records(r, &subject, &body.fields) });
+                            Said::new(Outcome::AnsweredEmpty, "goal.found_nothing_of_the_goal").put(&mut reply);
+                            return Ok(reply);
                         }
                     }
                     // No answer for this value from a route that hears its caller and still answers its own: the
@@ -210,7 +212,11 @@ async fn do_goal_unsaid(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result<Val
                     let (held, given, reply) = (route.clone(), asked.clone(), r.clone());
                     let told = tokio::task::spawn_blocking(move || nothing_for_this_value(&held, &given, &reply, &mut crate::run::asked_plainly)).await.ok().flatten();
                     match told {
-                        Some(said) => return Ok(json!({ "how": "called", "route": route_json(&route), "result": said })),
+                        Some(said) => {
+                            let mut reply = json!({ "how": "called", "route": route_json(&route), "result": said });
+                            Said::new(Outcome::AnsweredEmpty, "goal.nothing_for_this_value").put(&mut reply);
+                            return Ok(reply);
+                        }
                         None if learn::own_asks::confirms_by_use() && !url.is_empty() && !route.write && !browsed => {
                             // With the browser the one fallback (`UNBROWSE_CONFIRM_BY_USE`), a read whose answer was
                             // not taken is served by the browser, the route called beside it (`learn::confirm`): a

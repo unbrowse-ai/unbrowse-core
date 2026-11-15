@@ -2377,6 +2377,7 @@ fn every_do_reply_names_one_outcome() {
         (json!({ "how": "called", "route": route, "result": result(true, Value::Null) }), Outcome::Answered),
         (json!({ "how": "learned", "picked_by": "the walk", "route": route, "result": result(true, cut.clone()) }), Outcome::AnsweredCut),
         (json!({ "how": "called", "route": route, "result": result(false, Value::Null) }), Outcome::CallFailed),
+        (json!({ "how": "called", "route": route, "result": { "ok": true, "ms": 3, "data": { "results": [], "total": 0 }, "error": null, "paid_usdc": 0.0, "paid_unb": 0.0, "possible_commit": false, "retry": "as_is", "truncated": null } }), Outcome::AnsweredEmpty),
         (json!({ "how": "network", "entry": entry, "result": result(true, Value::Null) }), Outcome::Answered),
         (json!({ "how": "pages", "ms": 5, "count": { "called": 1 }, "pages": [{ "url": "https://shop.example/?q=lamp", "how": "called", "ms": 4, "ok": true, "outcome": "answered", "outcome_from": "result.ok" }], "fields": {} }), Outcome::Answered),
     ];
