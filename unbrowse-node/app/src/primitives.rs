@@ -1368,7 +1368,10 @@ mod one_row {
             eprintln!("== row {} (by example {}, second look {second_look})", r.id, learn::learns_by_example());
             let sent_before = lines_in(&sent_log);
             let mut cost = Cost::default();
-            let mut line = if r.person {
+            // A row a person passes, and a row whose first walk is of a value the site has nothing for, are judged by
+            // what the learn keeps (`run_row`): no route, said as such. Their learn ends without a route by design, so
+            // the learn-then-call arms read it as not learned.
+            let mut line = if r.person || nothing_for(r.walked()) {
                 json!({ "row": r.id, "family": r.family, "ceiling": r.ceiling, "verdict": match run_row(&base, &r) { Ok(()) => "pass".to_string(), Err(why) => format!("fail: {why}") } })
             } else if arm_b {
                 store::scratch_home(&format!("matrix-{}", r.id));
