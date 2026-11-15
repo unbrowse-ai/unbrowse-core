@@ -165,7 +165,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
         }
         let asked = inputs.clone();
         let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-        if came_back_empty(&called, &route, &url) {
+        if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
             called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
         }
         let this = match called {
@@ -340,7 +340,7 @@ pub(crate) async fn do_goal(node: &Arc<Node>, a: &Agent, body: DoBody) -> Result
                 let given = inputs.clone();
                 let ask = Asked { url: &url, goal: &goal, subject: &subject, reworded: false, sibling: false, given: &given };
                 let mut called = do_call_fields(node, a, route.id.clone(), inputs.clone(), body.fields.clone()).await;
-                if came_back_empty(&called, &route, &url) {
+                if came_back_empty(&called, &route, &url) && !learn::own_asks::held_at(learn::own_asks::Ask::Again, "api::goal::came_back_empty") {
                     called = do_call_fields(node, a, route.id.clone(), inputs, body.fields.clone()).await;
                 }
                 match called {
@@ -979,6 +979,9 @@ pub(super) fn deaf_to_the_goal(route: &store::Route, goal: &str) -> Option<Strin
 /// a value the site reads as a setting (a locale) changes nothing either way. A call that fails says nothing: a site may
 /// refuse a value that isn't one of its own.
 async fn deaf_to(node: &Arc<Node>, a: &Agent, route: &store::Route, given: &HashMap<String, String>, url: &str) -> Option<String> {
+    if learn::own_asks::held_at(learn::own_asks::Ask::PageValues, "api::goal::deaf_to") {
+        return None;
+    }
     let tries = second_values(route, given, &page_values(url));
     if tries.is_empty() {
         return None;
