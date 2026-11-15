@@ -217,6 +217,12 @@ pub fn stops_with<T>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, work: 
     work()
 }
 
+/// The stop flag of the ask this thread works for, if it works for one ([`stops_with`]): what a thread it hands work
+/// to runs under, and what names the ask to the node.
+pub fn stop_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    STOP.with(|s| s.borrow().clone())
+}
+
 /// Whether the ask this thread works for has given up.
 pub fn asked_to_stop() -> bool {
     STOP.with(|s| s.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)))

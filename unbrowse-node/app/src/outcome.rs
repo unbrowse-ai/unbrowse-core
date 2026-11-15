@@ -158,7 +158,7 @@ impl Said {
 }
 
 /// A primitive's failure as an agent hears it: the status (kept over HTTP), the words, and what it came to.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Failed {
     pub(crate) status: StatusCode,
     pub(crate) error: String,
@@ -166,17 +166,19 @@ pub(crate) struct Failed {
     pub(crate) said: Option<Said>,
     /// What stood in the way, where the failure's words are another's: an ask stopped while its walk met a check.
     pub(crate) why: Option<String>,
+    /// The ask it answers (`api::asks`).
+    pub(crate) ask: Option<String>,
 }
 
 impl From<(StatusCode, String)> for Failed {
     fn from((status, error): (StatusCode, String)) -> Failed {
-        Failed { status, error, said: None, why: None }
+        Failed { status, error, said: None, why: None, ask: None }
     }
 }
 
 impl Failed {
     pub(crate) fn new(status: StatusCode, error: impl Into<String>, said: Said) -> Failed {
-        Failed { status, error: error.into(), said: Some(said), why: None }
+        Failed { status, error: error.into(), said: Some(said), why: None, ask: None }
     }
 
     /// The status and the words alone, for a caller that reads only those.
@@ -331,6 +333,9 @@ pub(crate) fn failure_body(mut body: Value, f: &Failed) -> Value {
     }
     if let Some(why) = &f.why {
         body["why"] = json!(why);
+    }
+    if let Some(ask) = &f.ask {
+        body["ask"] = json!(ask);
     }
     body
 }

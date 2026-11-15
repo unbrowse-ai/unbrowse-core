@@ -2349,6 +2349,53 @@ fn node_with_a_token(name: &str) -> (std::path::PathBuf, tokio::runtime::Runtime
     (home, rt, node, headers)
 }
 
+/// Every reply of a tool that names its outcome names its ask too, answered or failed, over MCP and HTTP alike: an id
+/// of its own each time (`ask_` and 16 hex digits), and the one its line in `asks.jsonl` says, with the reply's
+/// outcome and nothing of what was asked.
+#[test]
+fn every_reply_carries_its_ask_id() {
+    let (home, rt, node, headers) = node_with_a_token("every-reply-ask");
+    let site = crate::run::test_site(vec![("/api/items", 200, "application/json", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#.to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let over_mcp = |id: u64, tool: &str, args: Value| {
+        let (n, h) = (node.clone(), headers.clone());
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+        serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap()
+    };
+    let over_http = |tool: &str, args: Value| {
+        let p = PRIMITIVES.iter().find(|p| p.tool == tool).unwrap();
+        let (n, h, body) = (node.clone(), headers.clone(), args.to_string());
+        rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), body.as_bytes()).await }).1 .0
+    };
+    let replies = [
+        over_mcp(1, "unbrowse_call", json!({ "route_id": route.id, "inputs": { "q": "lamp" } })),
+        over_mcp(2, "unbrowse_call", json!({ "route_id": "nothing-by-this-id" })),
+        over_mcp(3, "unbrowse_do", json!({ "goal": "search the items", "url": url, "browser": "never" })),
+        over_mcp(4, "unbrowse_do", json!({ "goal": "book a table" })),
+        over_http("unbrowse_do", json!({ "goal": "search the items", "url": url, "browser": "never" })),
+        over_http("unbrowse_do", json!({ "goal": "book a table" })),
+    ];
+    let mut ids = std::collections::BTreeSet::new();
+    for r in &replies {
+        let id = r["ask"].as_str().unwrap_or_else(|| panic!("names its ask: {r}"));
+        assert!(id.len() == 20 && id.starts_with("ask_") && id[4..].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        assert!(ids.insert(id.to_string()), "an id of its own: {id}");
+        let lines = super::asks::tests::events(&home, id);
+        let events: Vec<&str> = lines.iter().map(|l| l["event"].as_str().unwrap()).collect();
+        assert_eq!(&events[..2], ["started", "reply"], "{lines:?}");
+        assert_eq!(lines[1]["outcome"], r["outcome"], "the log says the reply's outcome: {lines:?}");
+        let said = serde_json::to_string(&lines).unwrap();
+        assert!(!said.contains("lamp") && !said.contains("table") && !said.contains("127.0.0.1"), "names and shapes only: {said}");
+    }
+    assert_eq!(replies[0]["outcome"], "answered", "{}", replies[0]);
+    assert_eq!(replies[3]["outcome"], "no_route", "{}", replies[3]);
+    // A tool that names no outcome names no ask either.
+    assert!(over_mcp(9, "unbrowse_whoami", json!({})).get("ask").is_none());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// The outcome a reply names, held to the closed set: one word of it, the reader that decided it, and a next that is
 /// a call (`{tool, args}`) or absent, never a sentence.
 fn names_one_outcome(v: &Value) -> crate::outcome::Outcome {
@@ -2448,7 +2495,12 @@ fn an_error_over_mcp_keeps_its_outcome() {
     assert_eq!(said["next"], json!({ "tool": "unbrowse_search", "args": { "query": "book a table" } }), "{said}");
     let p = PRIMITIVES.iter().find(|p| p.tool == "unbrowse_do").unwrap();
     let (n, h) = (node.clone(), headers.clone());
-    let (status, Json(over_http)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), br#"{"goal":"book a table"}"#).await });
+    let (status, Json(mut over_http)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), br#"{"goal":"book a table"}"#).await });
+    // Each is an ask of its own, and names its own (`asks`): the rest is the same.
+    let mut said = said;
+    assert!(said["ask"].as_str().is_some() && over_http["ask"].as_str().is_some() && said["ask"] != over_http["ask"], "{said} {over_http}");
+    said.as_object_mut().unwrap().remove("ask");
+    over_http.as_object_mut().unwrap().remove("ask");
     assert_eq!((status, over_http), (StatusCode::NOT_FOUND, said), "HTTP says the same, with its status");
     // A tool whose failure nothing read more of names it by its status.
     let (n, h) = (node.clone(), headers.clone());

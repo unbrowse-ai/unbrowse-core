@@ -777,6 +777,9 @@
         },
         "next": {
           "$ref": "#/types/Next"
+        },
+        "ask": {
+          "type": "string"
         }
       },
       "required": [
@@ -978,6 +981,9 @@
         },
         "next": {
           "$ref": "#/types/Next"
+        },
+        "ask": {
+          "type": "string"
         },
         "network": {
           "type": "object",
@@ -1325,6 +1331,9 @@
         },
         "next": {
           "$ref": "#/types/Next"
+        },
+        "ask": {
+          "type": "string"
         }
       },
       "required": [
@@ -1493,6 +1502,9 @@
             "next": {
               "$ref": "#/types/Next"
             },
+            "ask": {
+              "type": "string"
+            },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
             },
@@ -1542,6 +1554,9 @@
             },
             "next": {
               "$ref": "#/types/Next"
+            },
+            "ask": {
+              "type": "string"
             }
           },
           "required": [
@@ -1580,6 +1595,9 @@
             },
             "next": {
               "$ref": "#/types/Next"
+            },
+            "ask": {
+              "type": "string"
             },
             "route_failed": {
               "$ref": "#/types/RouteFailure"
@@ -1653,6 +1671,9 @@
             },
             "next": {
               "$ref": "#/types/Next"
+            },
+            "ask": {
+              "type": "string"
             }
           },
           "required": [

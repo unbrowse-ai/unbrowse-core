@@ -5477,7 +5477,8 @@ fn page_tried(route: &mut Route, trace: Option<&Trace>, now: u64) {
 fn try_the_page_later(route: &Route, at: &str) {
     if !cfg!(test) && page_try_starts(route, store::now(), at) {
         let id = route.id.clone();
-        std::thread::spawn(move || try_the_page(&id));
+        // Work of the ask that learned or called the route, behind its reply, and ending on its stop flag.
+        crate::api::asks::spawn_behind("page_try", move || try_the_page(&id));
     }
 }
 

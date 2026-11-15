@@ -49,6 +49,7 @@ mod judge;
 mod open;
 mod peers;
 mod mcp;
+pub(crate) mod asks;
 mod window;
 pub(crate) use open::do_open;
 pub(crate) use search::*;
@@ -685,9 +686,9 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
     }
     let started = std::time::Instant::now();
     // What a failure came to rides beside it, past what reads only the status.
-    let (mut r, said, why) = match (p.run)(node, a, args.clone()).await {
-        Ok(v) => (Ok(v), None, None),
-        Err(f) => (Err((f.status, f.error)), f.said, f.why),
+    let (mut r, said, why, ask) = match (p.run)(node, a, args.clone()).await {
+        Ok(v) => (Ok(v), None, None, None),
+        Err(f) => (Err((f.status, f.error)), f.said, f.why, f.ask),
     };
     // What the node asks the agent about bounties, beside a passed call's answer (spec §88).
     if let Ok(v) = &mut r {
@@ -703,9 +704,25 @@ async fn run_primitive(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args:
             report::internal_error(p.tool, args.get("route_id").and_then(Value::as_str), m);
         }
     }
-    let mut r = r.map_err(|(status, error)| Failed { status, error, said, why });
+    let mut r = r.map_err(|(status, error)| Failed { status, error, said, why, ask });
     // One place for both surfaces: every reply of a tool that names outcomes leaves with one.
     crate::outcome::stamp(p.tool, &mut r);
+    r
+}
+
+/// Runs a primitive as an ask of its own (`asks`): what it starts works for the ask and ends on its stop flag, which
+/// is set when the request is dropped before it is answered (the agent hung up); the reply of a tool that names its
+/// outcome names the ask (`ask`); and the ask's reply is written to its log, with what came of it.
+async fn run_as_ask(p: &'static Primitive, node: &Arc<Node>, a: &Agent, args: Value, counted_as: &str, ask: Arc<asks::Ask>) -> Result<Value, Failed> {
+    let replying = asks::Replying(ask.clone());
+    let unanswered = StopsUnlessAnswered(Some(ask.stop.clone()));
+    let mut r = asks::within(ask.clone(), run_primitive(p, node, a, args, counted_as)).await;
+    unanswered.answered();
+    if crate::outcome::TOOLS.contains(&p.tool) {
+        asks::put(&ask.id, &mut r);
+    }
+    ask.replied(asks::outcome_word(&r).as_deref());
+    drop(replying);
     r
 }
 
@@ -728,7 +745,7 @@ pub(crate) async fn answer_http(p: &'static Primitive, node: Arc<Node>, headers:
         let k = p.renamed.iter().find(|(http, _)| *http == k).map(|(_, tool)| tool.to_string()).unwrap_or(k);
         args.insert(k, Value::String(v));
     }
-    reply(run_primitive(p, &node, &a, Value::Object(args), p.path).await)
+    reply(run_as_ask(p, &node, &a, Value::Object(args), p.path, asks::Ask::begin(p.tool)).await)
 }
 
 /// What a failed call means, as every client names it: the code (from the answer's status, or the code its body names),

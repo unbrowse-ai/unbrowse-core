@@ -233,6 +233,7 @@ class BrowseReply(_BrowseReplyRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
 
 
 class BrowserFound(TypedDict):
@@ -287,6 +288,7 @@ class CallResult(_CallResultRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
     network: CallResultNetwork
 
 
@@ -410,6 +412,7 @@ class ChallengeReply(_ChallengeReplyRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
 
 
 class Checked(TypedDict):
@@ -488,6 +491,7 @@ class DoResultBrowse(_DoResultBrowseRequired, total=False):
     note: str
     outcome: Outcome
     outcome_from: str
+    ask: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -505,6 +509,7 @@ class DoResultCalled(_DoResultCalledRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
     route_failed: RouteFailure
     network_skipped: NetworkSkipped
     network_offers: NetworkOffers
@@ -523,6 +528,7 @@ class DoResultNetwork(_DoResultNetworkRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
 
 
 class _DoResultPagesRequired(TypedDict):
@@ -539,6 +545,7 @@ class DoResultPages(_DoResultPagesRequired, total=False):
     outcome: Outcome
     outcome_from: str
     next: Next
+    ask: str
 
 
 class DomainProof(TypedDict):
