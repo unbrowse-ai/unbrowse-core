@@ -30,6 +30,7 @@
     { "id": "signed-reads", "family": "sources", "page": "/p/signed-reads", "ceiling": 2, "person": false, "what": "a header made by a function of the site's own that reads a cookie and a seed the page keeps in its storage" },
     { "id": "pow", "family": "sources", "page": "/p/pow", "ceiling": 1, "person": false, "what": "a proof-of-work nonce the page searches for: a count whose hash of the challenge and it opens with zeros" },
     { "id": "cipher-answer", "family": "codecs", "page": "/p/cipher-answer", "ceiling": 2, "person": false, "what": "an answer only the site's own function unpacks: the reply is XORed then base64, and the page's own decoder reads it" },
-    { "id": "foreign-subject", "family": "sources", "page": "/p/foreign-subject", "ceiling": 0, "person": false, "what": "the page lists its records in its own document, and its script asks another host about the value: a record about the subject, naming the goal's words only in its keys; the page is the answer" }
+    { "id": "foreign-subject", "family": "sources", "page": "/p/foreign-subject", "ceiling": 0, "person": false, "what": "the page lists its records in its own document, and its script asks another host about the value: a record about the subject, naming the goal's words only in its keys; the page is the answer" },
+    { "id": "foreign-named", "family": "sources", "page": "/p/foreign-named", "ceiling": 0, "person": false, "first": true, "goal": "release history of this item", "what": "as foreign-subject, and the other host's record names the value back as a field of its own (its name, its topics): naming what was asked is not saying what the page showed" }
   ]
 }
