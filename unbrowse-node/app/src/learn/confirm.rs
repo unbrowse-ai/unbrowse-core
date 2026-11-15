@@ -187,7 +187,14 @@ pub fn compared(first: Option<&Trace>, route: &Route, answer: Result<&serde_json
     // The first walk's answer to the call, as the route reads it: what a page for the new value is held beside, its
     // links that both carry being the page's frame (`answer::lists_nothing_beside`).
     let old_read = there.and_then(|(a, i)| as_the_route_reads(route, &a.exchanges[i], &asked_of(route, &HashMap::new())));
-    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref()) || nothing_at_its_records(route, read);
+    // Where the route has no records place yet (one sighting) and the first walk's answer held records naming its
+    // value, an answer in which no list names the value asked nor that one, and which is no single record saying either
+    // back (`records_place` finds none), holds no records where the first walk had them: it found nothing. One that
+    // names the old value answers another value, and one alike on both walks naming neither answers something else:
+    // each is judged as such below.
+    let first_had_records = old_read.as_ref().is_some_and(|v| records_place(v, &was).is_some());
+    let for_the_value = |read: &serde_json::Value| route.heard.records_at.is_none() && first_had_records && records_place(read, &now).is_none() && records_place(read, &was).is_none();
+    let nothing = |read: &serde_json::Value| found_nothing(&second.exchanges[j], read, &now, old_read.as_ref()) || nothing_at_its_records(route, read) || for_the_value(read);
     if ours.is_empty() {
         // Nothing found on both sides (empty lists, no line of its own) is no difference: it confirms nothing.
         if nothing(answer) && nothing(&walked) {
@@ -1282,6 +1289,9 @@ mod tests {
         assert!(nothing_at_its_records(&r, &state(word, 0)) && !nothing_at_its_records(&r, &state("glass", 6)));
         assert_eq!(compared(Some(&first), &r, Ok(&state(word, 0)), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
         assert!(sighting_found_nothing(Some(&first), &r, &second, &asked), "the browser's walk for the value found nothing");
+        // A route of one sighting, with no records place yet: the first walk's records named its value, and this answer
+        // names none: it found nothing too.
+        assert_eq!(compared(Some(&first), &route(), Ok(&state(word, 0)), &second, &asked), Confirmed::CannotTell { why: NO_RECORDS.into() });
         // Another value with records of its own still agrees.
         assert_eq!(compared(Some(&first), &r, Ok(&state("glass", 6)), &at("glass", 6), &glass()), Confirmed::Agreed);
     }
